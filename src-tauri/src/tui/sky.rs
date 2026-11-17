@@ -21,6 +21,11 @@
 //! amber line under its star, an error one ruby line, and a sub-agent in either state turns its satellite that colour.
 //! Which of «trabajando» and «ejecutando herramienta» a bright star is doing is read in the detail panel.
 //!
+//! Attention and unread (terminal-manager S8). A star that needs the user also wears its badge right after its name,
+//! the state's own glyph in its colour (`◆` amber, `✕` ruby), so it is found on the row itself; and a star whose
+//! observed activity changed since the user last selected it (or had its terminal open) wears the cyan «unread» dot
+//! `•` after that. Both are what the telemetry bar counts («N avisos», «N sin leer»).
+//!
 //! A constellation. The project name, then its root sessions in the tree's order, each star indented by the next step
 //! of a zigzag (`ZIG`) and joined to the one before it by a dot, so a project reads as a figure and not as a list. The
 //! sub-agents of a star are satellites, one `∗` each right after its name; while the star or one of them is selected
@@ -38,7 +43,7 @@
 //! `project`, the functions the sky is drawn with: that is why they are visible to it, and why a mark has one look.
 use super::radar::{age_text, clean, RadarRow};
 use super::theme;
-use super::tree::{TreeLine, CURSOR};
+use super::tree::{needs_user, TreeLine, CURSOR};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::ops::Range;
@@ -161,14 +166,39 @@ pub(super) fn project(name: &str, hides: Option<usize>, inside: bool, picked: bo
     spans
 }
 
-/// A root session: its brand glyph and name, bright while it is not idle; its sub-agents as satellites unless the
-/// constellation is `open`; its age while it rests.
+/// The «unread» dot (terminal-manager S8): what the session did since the user last selected it is not seen yet.
+pub(super) const UNREAD: &str = "•";
+
+/// The badge of a root session that needs the user (terminal-manager S8, `tree::needs_user`, what the «avisos» pill of
+/// the telemetry bar counts): its state glyph, bold in the state's colour (◆ a permission wait, ✕ an error).
+pub(super) fn badge(row: &RadarRow) -> Option<Span<'static>> {
+    if row.depth > 0 || !needs_user(row) {
+        return None;
+    }
+    let (glyph, colour) = theme::state_glyph(row.state);
+    Some(Span::styled(glyph, Style::new().fg(colour).add_modifier(Modifier::BOLD)))
+}
+
+/// The «unread» dot, bright cyan like the keys and the cursor.
+pub(super) fn unread() -> Span<'static> {
+    Span::styled(UNREAD, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))
+}
+
+/// A root session: its brand glyph and name, bright while it is not idle; then its badge when it needs the user and its
+/// «unread» dot (terminal-manager S8); its sub-agents as satellites unless the constellation is `open`; its age while it
+/// rests.
 pub(super) fn star(row: &RadarRow, kids: &[&RadarRow], open: bool, selected: bool) -> Vec<Span<'static>> {
     let who = theme::identity_of(&row.agent, row.source.as_deref());
     let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
     let idle = row.state == "idle";
     let style = if idle { quiet(selected) } else { Style::new().fg(who.color).add_modifier(Modifier::BOLD) };
-    let mut spans = vec![gutter(selected), Span::styled(format!("{} {name}", who.icon), style)];
+    // The name this computer gave the terminal (`/alias`, `r`) follows the program's (terminal-manager S8).
+    let named = row.alias.as_deref().map(|alias| format!(" «{alias}»")).unwrap_or_default();
+    let mut spans = vec![gutter(selected), Span::styled(format!("{} {name}{named}", who.icon), style)];
+    for mark in [badge(row), row.unread.then(unread)].into_iter().flatten() {
+        spans.push(Span::raw(" "));
+        spans.push(mark);
+    }
     if !open && !kids.is_empty() {
         spans.push(Span::raw(" "));
         for kid in kids.iter().take(SATELLITES_MAX) {

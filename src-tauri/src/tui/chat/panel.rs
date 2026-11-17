@@ -1,11 +1,23 @@
 //! The live side of AETHER's panel (T16c; S22): the engine, its event stream and the one background turn.
 //!
 //! Threading. The UI thread never waits for a turn. Enter (`submit`) starts ONE `std::thread` that calls the engine's
-//! `say` (blocking, up to six model calls) and reports its result through a channel; while it is alive further Enters are
-//! refused with a visible note (never queued). The engine's own events (`AetherEvent`) arrive on the receiver the assembly
-//! built and are drained with `try_recv`, at most `MAX_PER_TICK` per `poll` (the loop polls on every tick and after every
-//! key), so a burst cannot hold a frame. The result is only looked at once the queue is empty, so an answer is never
-//! shown after its own error.
+//! `say` (blocking, up to six model calls) and reports its result through a channel. The engine's own events
+//! (`AetherEvent`) arrive on the receiver the assembly built and are drained with `try_recv`, at most `MAX_PER_TICK` per
+//! `poll` (the loop polls on every tick and after every key), so a burst cannot hold a frame. The result is only looked
+//! at once the events are drained, so an answer is never shown after its own error.
+//!
+//! The message queue (aether-tui-terminal-manager S14). An Enter while a turn runs is not refused: the message (its
+//! chips already expanded by the key machine, so the queued text is what will be sent) waits in `queue` with the radar
+//! row it was typed under, and `poll` sends the oldest one through the very path of Enter (`send_now`) once no turn runs.
+//! The queue lives here, not in the engine, whose `cancel_turn` drops whatever it still had to deliver: cancelling a
+//! turn keeps the queue, whose next message then goes. A question waiting for its answer pauses it (`question_waits`),
+//! so a queued line never answers a question; it goes on once the question is answered, cancelled or expired. Up on an
+//! empty input takes the newest message back to be edited (`unqueue_last`, `keys` rule 19).
+//!
+//! The open question (S14). A `Confirm` is kept as `question` (its danger and its expiry), and once no turn runs `poll`
+//! asks the engine whether it still holds it (`sync_question`): then the card's keys answer it (`question_keys`); past
+//! its expiry the card says it expired and `asking` ends; an answered one is closed. While a turn runs nothing is
+//! decided: the engine announces a question before it stores it.
 //!
 //! Cancelling. Explicit Ctrl+X calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
 //! discards that question). The turn then ends by itself (its provider notices the stop flag) and its error, if any, is shown.
@@ -13,29 +25,61 @@
 //! Quitting. `shutdown` cancels a running turn and waits at most `QUIT_WAIT` for it to end. If it does not, the thread is
 //! left to the process exit: it only owns the engine and a channel and never touches the terminal, so the terminal guard
 //! restores the screen right after, as before. `Drop` runs the same shutdown, so a panic or an early return cannot leave a turn behind.
+//!
+//! Agent commands (aether-tui-terminal-manager S11). `/agents`, `/tail`, `/send`, `/stop`, `/new`, `/open`, `/mission`,
+//! `/missions`, `/diff` and `/recommend` run on that same turn thread (they ask the terminal host, which may block) through
+//! `Engine::direct`: AETHER's own tools with no model call, behind the confirmation and audit of the model's calls. They
+//! are refused while a turn runs, like a message. What they print lands in the log as an `Entry::Output`; a question
+//! arrives as the usual card and is answered by the user's next message. What only the loop can do (open a terminal view)
+//! is left in `take_requests`. `/help` and `/status` answer at once, on the UI thread, from what is already known.
+//!
+//! Work control (S13). `/approve`, `/deny`, `/interrupt`, `/restart`, `/alerts`, `/worktrees`, `/project`, `/memory` and
+//! `/profile` run on that same turn thread. `/profile <perfil>` sets the Gentle Shell profile `/new gentle-shell` (and a
+//! `/restart` of Gentle Shell) takes for this run; it is never saved. `/watch <agente>` keeps a terminal in a list of
+//! this panel: on each listing the host observation already makes (no thread of its own), `poll` posts one entry when a
+//! watched agent ends, starts waiting for permission or goes idle after working, and leaves a `Request::Bell`.
+//!
+//! Conversations (S12). `/reset`, `/resume` and `/rename` run on that same turn thread against AETHER's conversations
+//! (`conversation`); a switch replaces what is on screen with the new current conversation's turns.
+//!
+//! The `!` prefix (S14, `bang`). A line the user typed with a `!` first runs in the system shell on a thread of its own,
+//! never the turn thread: it is no turn (`busy` stays false), it is never queued, said to the engine, stored or resent
+//! by `/retry`, and it runs even while a turn does. Its output is an `Entry::Output` in the log. Only the loop starts one,
+//! for the key machine's `Action::Shell`; Ctrl+C (`kill_shell`) and `shutdown` stop its whole process tree.
 use crate::tui::assistant;
 use crate::tui::commands;
+use crate::tui::commands::conversation::Conv;
+use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
-use super::{Entry, Log};
-use crate::tui::keys::Scroll;
+use super::{Card, Entry, Log};
+use crate::tui::keys::{Question, Scroll};
+use std::collections::VecDeque;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
+use crate::tui::theme;
 use crate::deepseek_balance::{self, KeyStore};
 use crate::persistence::AuditEntry;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use ratatui::text::Line;
 use crate::aether::{self, AetherEvent};
+use crate::aether::conversation::Conversation;
 use crate::observer::backend::Backend;
-#[cfg(test)]
 use crate::persistence::AetherTurn;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod bang;
+mod conversation;
+mod direct;
+mod export;
+mod find;
+mod prompt;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 /// How long the header's engine label and the model hint may go without being read again when nothing in the panel changed them.
 const ENGINE_VIEW_EVERY: Duration = Duration::from_secs(5);
@@ -80,6 +124,20 @@ const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue 
 const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear.";
 const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
 const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
+/// An engine without AETHER's tools (a fake) answering a command.
+const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
+/// A typed write while a question waits for its answer.
+const QUESTION_FIRST: &str = "Hay una pregunta pendiente: responde sí o no primero.";
+/// The state a command's job starts in, before the tool reports one.
+const STATE_COMMAND: &str = "actuando";
+/// What `/plan` and Shift+Tab say (S14).
+const PLAN_ON: &str = "Modo plan activado: AETHER solo lee e investiga; cualquier herramienta que escriba, lance, envíe o detenga se rechaza antes de preguntarte. Tus comandos (/send, /new…) siguen funcionando y piden tu «sí». Shift+Tab o /plan lo desactiva.";
+const PLAN_OFF: &str = "Modo plan desactivado: AETHER vuelve a poder actuar, con tu confirmación donde hace falta.";
+const PLAN_WITHDREW: &str = "La pregunta que esperaba tu respuesta quedó cancelada: no se hizo nada.";
+const NO_PLAN_CHAT: &str = "Sin chat no hay modo plan: no hay AETHER que limitar.";
+/// The plan-mode line of `/status` and `/context`.
+const PLAN_LINE_ON: &str = "Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)";
+const PLAN_LINE_OFF: &str = "Modo plan: desactivado";
 const KEY_ACTION: &str = "deepseek_key";
 const NO_SESSION: &str = "Chat no disponible: esta sesión no tiene datos de Radar con los que armarlo.";
 const DIED: &str = "AETHER se detuvo de forma inesperada";
@@ -97,6 +155,39 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn cancel(&self);
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
+    /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
+    /// the turn thread. The default engine has none.
+    fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
+    /// The exact host terminal id the user's word names (`/open`). Blocking.
+    fn resolve_terminal(&self, _reference: &str) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
+    /// The folder of a radar row (`/new` without `@carpeta`). Blocking.
+    fn session_folder(&self, _row: &str) -> Option<String> { None }
+    /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
+    fn question_expires(&self) -> Option<u64> { None }
+    /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
+    /// The default engine has no tools to limit.
+    fn set_plan_mode(&self, _on: bool) {}
+    /// The state each session's events last showed (`/watch`), in order; `None` when unknown. Reads memory only: called
+    /// on the UI thread. The default engine knows none.
+    fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
+    /// The stored conversations, the most recently used first (S12 `/resume`). Blocking: the turn thread.
+    fn conversations(&self) -> Result<Vec<Conversation>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/reset`: a new conversation becomes the current one. Blocking.
+    fn reset_conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/resume <n|id>`: that conversation becomes current; its last turns for the screen. Blocking.
+    fn resume_conversation(&self, _reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/rename <título>`. Blocking.
+    fn rename_conversation(&self, _title: &str) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// The last turns of the current conversation (`Panel::show_current`). Reads the database.
+    fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
+    /// `/undo`: deletes the last exchange of the current conversation and returns its lines. Blocking.
+    fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// The current conversation (`/context`). One database read: called on the UI thread, like `/status`'s reads.
+    fn conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/compact`: one model call, then a new conversation that starts with the summary. Blocking (the model).
+    fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/export`: the current conversation and every turn it keeps. Blocking.
+    fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
 }
 
 impl Engine for aether::Aether {
@@ -109,6 +200,88 @@ impl Engine for aether::Aether {
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
+    fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
+        self.run_direct(call)
+    }
+    fn resolve_terminal(&self, reference: &str) -> Result<String, String> {
+        aether::Aether::resolve_terminal(self, reference)
+    }
+    fn session_folder(&self, row: &str) -> Option<String> {
+        aether::Aether::session_folder(self, row)
+    }
+    fn question_expires(&self) -> Option<u64> {
+        aether::Aether::question_expires(self)
+    }
+    fn set_plan_mode(&self, on: bool) {
+        aether::Aether::set_plan_mode(self, on)
+    }
+    fn session_states(&self, sessions: &[String]) -> Vec<Option<&'static str>> {
+        aether::Aether::session_states(self, sessions)
+    }
+    fn conversations(&self) -> Result<Vec<Conversation>, String> {
+        aether::Aether::conversations(self)
+    }
+    fn reset_conversation(&self) -> Result<Conversation, String> {
+        self.new_conversation()
+    }
+    fn resume_conversation(&self, reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        aether::Aether::resume_conversation(self, reference)
+    }
+    fn rename_conversation(&self, title: &str) -> Result<Conversation, String> {
+        aether::Aether::rename_conversation(self, title)
+    }
+    fn current_turns(&self) -> Vec<AetherTurn> {
+        self.history()
+    }
+    fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
+        aether::Aether::undo_exchange(self)
+    }
+    fn conversation(&self) -> Result<Conversation, String> {
+        self.current_conversation()
+    }
+    fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> {
+        aether::Aether::compact_conversation(self)
+    }
+    fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        self.conversation_export()
+    }
+}
+
+/// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Request {
+    /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
+    OpenTerminal(String),
+    /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
+    /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
+    Bell,
+    /// `/copy` (S12): put this text on the clipboard (native, or OSC 52 where there is none). The note already says what
+    /// is being copied; the loop may report the outcome with `Panel::tell`. Nothing else was done.
+    Copy(String),
+    /// `/prompt <nombre>` (S14): put this saved prompt's text into the input, to be edited; nothing was sent.
+    Fill(String),
+}
+
+/// What a finished job changes in the panel itself (S13).
+#[derive(Debug)]
+enum Effect {
+    /// `/watch <agente>`: watch this host terminal (its exact id, without `t-`).
+    Watch(String),
+    /// `/profile <perfil>`: the Gentle Shell profile of `/new gentle-shell` for the rest of this run.
+    Profile(String),
+    /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
+    Switched(Vec<AetherTurn>),
+    /// S12 `/undo`: these stored lines were deleted (the user's first); the screen drops them too.
+    Undone(Vec<AetherTurn>),
+}
+
+/// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
+#[derive(Debug, Default)]
+struct Finished {
+    output: Option<(String, String)>,
+    request: Option<Request>,
+    note: Option<String>,
+    effect: Option<Effect>,
 }
 
 /// The view before the first draw tells the real one.
@@ -120,8 +293,8 @@ const LINE_STEP: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Submit {
     Sent,
-    /// A turn is running: refused, the note says so.
-    Busy,
+    /// A turn is running: the message waits in the queue and goes once the turns before it end (S14).
+    Queued,
     /// There is no chat: refused.
     Unavailable,
     /// Blank text.
@@ -139,13 +312,27 @@ pub(in crate::tui) struct Activity {
     pub(in crate::tui) cancelling: bool,
 }
 
+/// A message Enter queued while a turn ran (S14): the text as it will be sent and the radar row it was typed under.
+#[derive(Debug)]
+struct Queued {
+    text: String,
+    session: Option<String>,
+}
+
+/// The newest question a `Confirm` announced (S14): whether it is dangerous and when it expires (ms since the epoch).
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    danger: bool,
+    expires_at: u64,
+}
+
 struct Turn {
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
-    done: Receiver<Result<(), String>>,
+    done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
-    result: Option<Option<Result<(), String>>>,
+    result: Option<Option<Result<Finished, String>>>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -177,6 +364,36 @@ pub(in crate::tui) struct Panel {
     _backend: Option<Backend>,
     /// The cached header label and model choices (T3, S11).
     view_cache: EngineView,
+    /// What commands asked of the loop since it last took them (`take_requests`).
+    requests: Vec<Request>,
+    /// The terminals `/watch` keeps an eye on in this run.
+    watch: watch::Watch,
+    /// The Gentle Shell profile `/profile` chose for this run (never saved).
+    profile: Option<String>,
+    /// The last message the user sent in the current conversation (`/retry`), never an answer to a question; forgotten
+    /// when the conversation changes.
+    last_submitted: Option<String>,
+    /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
+    exports: Option<std::path::PathBuf>,
+    /// The spend log the DeepSeek provider of this chat writes to (`/cost`); `None` without a chat.
+    spend: Option<Arc<crate::assistant_deepseek::SpendLog>>,
+    /// The quota brief AETHER's world reads (`/cost`); `None` without a chat.
+    quota: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// Messages Enter queued while a turn ran (S14), oldest first.
+    queue: VecDeque<Queued>,
+    /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
+    question: Option<Asked>,
+    /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
+    using: Option<(String, String)>,
+    /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
+    plan: bool,
+    /// The open chat search (S14, `Ctrl+F`), as the key machine's query last said.
+    find: Option<find::Find>,
+    /// The `!` line running now (S14), never a turn of AETHER's.
+    shell: Option<bang::Job>,
+    /// What runs a `!` line (the system shell; a test's fake), and how long it may.
+    shell_runner: Arc<dyn crate::tui::shell::Runner>,
+    shell_timeout: Duration,
 }
 
 impl EngineView {
@@ -184,8 +401,13 @@ impl EngineView {
 }
 
 impl Panel {
-    pub(in crate::tui) fn observe_host(mut self, hidden: crate::persistence::Hidden) -> Self {
-        self.host = Some(assistant::HostObservation::start(Arc::new(assistant::HostTerminals::system()), hidden));
+    pub(in crate::tui) fn observe_host(self, hidden: crate::persistence::Hidden) -> Self {
+        self.observe_host_with(Arc::new(assistant::HostTerminals::system()), hidden)
+    }
+
+    /// `observe_host` over any terminals (a test's fake host).
+    pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assistant::actions::Terminals>, hidden: crate::persistence::Hidden) -> Self {
+        self.host = Some(assistant::HostObservation::start(terminals, hidden));
         self
     }
 
@@ -202,7 +424,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -254,7 +476,15 @@ impl Panel {
     /// A command line of the input bar (prefix stripped) that the chat panel answers in its note on the same redraw (T10):
     /// `provider <name>` saves the choice, `model [name]` shows or saves the active provider's model (T3), `login` answers with a fixed word, anything else is said not to exist.
     /// Nothing typed after the command word is ever echoed, and no command reaches the model.
+    /// `run_command_scoped` without a radar selection.
     pub(in crate::tui) fn run_command(&mut self, text: &str) {
+        self.run_command_scoped(text, None);
+    }
+
+    /// `run_command` with the radar row the user has selected (`tui::radar::host_row_id`: a linked session id or `t-<id>`),
+    /// which `/new` uses: without a folder typed the agent starts in that row's folder. The agent commands (S11) start a
+    /// job on the turn thread; `/help` and `/status` (S12) print at once; the rest answer in the note as before.
+    pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match word {
@@ -265,9 +495,277 @@ impl Panel {
             "model" => self.note = Some(self.model_command(arg)),
             "effort" => self.note = Some(self.effort_command(arg)),
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
-            _ => self.note = Some(commands::unknown_note()),
+            "help" => self.help_command(arg),
+            "status" => self.status_command(arg),
+            "theme" => self.note = Some(theme_note(arg)),
+            "plan" => self.plan_command(arg),
+            // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
+            "prompt" => self.prompt_command(arg, None),
+            // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
+            // chat had something after the word.
+            "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
+            _ => match Conv::parse(word, arg) {
+                Some(Ok(command)) => self.conversation_command(command, session),
+                Some(Err(usage)) => self.note = Some(usage),
+                None => match Direct::parse(word, arg) {
+                    Some(Ok(command)) => self.direct_command(command, session),
+                    Some(Err(usage)) => self.note = Some(usage),
+                    // The user's own commands (S14) come after every built-in, which always wins.
+                    None if self.user_command(word, arg, session) => {}
+                    None => self.note = Some(commands::unknown_note()),
+                },
+            },
         }
         self.refresh_engine_view();
+    }
+
+    /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
+    fn plan_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "" => !self.plan,
+            "on" | "sí" | "si" | "activar" => true,
+            "off" | "no" | "desactivar" => false,
+            _ => {
+                self.note = Some(commands::direct::usage_note("plan"));
+                return;
+            }
+        };
+        self.set_plan(on);
+    }
+
+    /// Shift+Tab in the input (S14, `keys` rule 20): plan mode switches, exactly as a bare `/plan`.
+    pub(in crate::tui) fn toggle_plan(&mut self) {
+        self.set_plan(!self.plan);
+    }
+
+    /// Plan mode on or off, told to the engine at once (its next tool call already follows it), said in the note.
+    /// Without a chat there is no AETHER to limit and nothing changes.
+    fn set_plan(&mut self, on: bool) {
+        let Some(engine) = self.engine.as_ref() else {
+            self.note = Some(NO_PLAN_CHAT.to_owned());
+            return;
+        };
+        // Turning plan mode on withdraws a question that still waits (`Aether::set_plan_mode`); the note says so.
+        let withdrawn = on && engine.question_expires().is_some();
+        engine.set_plan_mode(on);
+        self.plan = on;
+        self.note = Some(match (on, withdrawn) {
+            (true, true) => format!("{PLAN_ON} {PLAN_WITHDREW}"),
+            (true, false) => PLAN_ON.to_owned(),
+            (false, _) => PLAN_OFF.to_owned(),
+        });
+        self.sync_question();
+    }
+
+    /// Plan mode is on (S14): AETHER's model may only read.
+    pub(in crate::tui) fn plan_mode(&self) -> bool {
+        self.plan
+    }
+
+    /// `Modo plan: …` of `/status` and `/context`.
+    fn plan_line(&self) -> String {
+        if self.plan { PLAN_LINE_ON.to_owned() } else { PLAN_LINE_OFF.to_owned() }
+    }
+
+    /// What commands asked of the loop since the last call (S11 `/open`, S13 `/watch`, S12 `/copy`), oldest first. The
+    /// loop takes them after every `poll`.
+    pub(in crate::tui) fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Tests only: `request` waits for the loop as if a command had left it.
+    #[cfg(test)]
+    pub(in crate::tui) fn push_request(&mut self, request: Request) {
+        self.requests.push(request);
+    }
+
+    /// What the last listing showed of a watched terminal (`None`: not watched, or no baseline yet).
+    #[cfg(test)]
+    pub(in crate::tui) fn watched(&self, id: &str) -> Option<String> {
+        self.watch.activity_of(id)
+    }
+
+    /// Puts what a command printed at the bottom of the log, and the view with it.
+    fn print(&mut self, (title, body): (String, String)) {
+        self.log.push(Entry::Output { title, body });
+        self.rendered.take();
+        self.scroll.set(0);
+    }
+
+    /// `/help` (S12): every command of the table and where the shortcuts are. Works with or without a chat.
+    fn help_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("help"));
+            return;
+        }
+        self.note = None;
+        self.print(commands::direct::help_text());
+    }
+
+    /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
+    /// question. Only what is already known here: the host as its observation last saw it, never asked again on this thread.
+    fn status_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("status"));
+            return;
+        }
+        self.note = None;
+        let body = self.status_text();
+        self.print(("Estado".to_owned(), body));
+    }
+
+    fn status_text(&self) -> String {
+        let mut lines = vec![self.engine_line()];
+        lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
+            None => "Host de terminales: sin observar todavía".to_owned(),
+            Some(seen) if seen.connected == Some(false) => "Host de terminales: no está activo (ábrelo desde Radar)".to_owned(),
+            Some(seen) => {
+                let up = if seen.connected == Some(true) { "conectado · " } else { "" };
+                format!("Host de terminales: {up}{} terminales ({} activas, {} terminadas)", seen.alive + seen.ended, seen.alive, seen.ended)
+            }
+        });
+        lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
+        lines.push(self.question_line());
+        lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
+        lines.push(self.plan_line());
+        if !self.queue.is_empty() {
+            lines.push(format!("Mensajes en cola: {}", self.queue.len()));
+        }
+        lines.join("\n")
+    }
+
+    /// `Pregunta pendiente: …` of `/status` and `/context`.
+    fn question_line(&self) -> String {
+        let now = crate::collector::now_ms();
+        match self.engine.as_ref().and_then(|e| e.question_expires()) {
+            Some(at) => format!("Pregunta pendiente: sí, responde «sí» o «no» (caduca en {} s)", at.saturating_sub(now).div_ceil(1000)),
+            None => "Pregunta pendiente: no".to_owned(),
+        }
+    }
+
+    /// `Proveedor: … · modelo: … · esfuerzo: …` of `/status`, `/context` and the header of `/export`.
+    fn engine_line(&self) -> String {
+        match self._backend.as_ref() {
+            Some(backend) => {
+                let assistant = &backend.assistant;
+                let info = assistant.engine_info();
+                let engine = info.effective;
+                let provider = if info.engine == "auto" { format!("auto (responde {engine})") } else { info.engine.clone() };
+                let model = assistant.engine_model(engine);
+                let model = models::canonical(engine, &model);
+                let name = models::display_name(engine, model).filter(|n| *n != model).map(|n| format!("{n} ({model})")).unwrap_or_else(|| model.to_owned());
+                let effort = if models::effort_is_in_model(engine) {
+                    "el del modelo".to_owned()
+                } else if models::efforts_for(engine, model).is_empty() {
+                    "sin niveles".to_owned()
+                } else {
+                    assistant.engine_effort(engine).unwrap_or_else(|| match models::default_effort(engine, model) {
+                        Some(default) => format!("{default} (predeterminado)"),
+                        None => "predeterminado".to_owned(),
+                    })
+                };
+                format!("Proveedor: {provider} · modelo: {name} · esfuerzo: {effort}")
+            }
+            None => "Proveedor: sin chat (no hay base de datos de Aether con la que armarlo)".to_owned(),
+        }
+    }
+
+    /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, a write comes while a question
+    /// waits for its answer (only one is open at a time: the new one would replace it), or `/new` or `/project` has no
+    /// folder to go to; otherwise a job on the turn thread (`direct::run`). Its result lands in the log when `poll` sees
+    /// it end. `/watch` alone and `/watch off` answer at once from the panel's own list.
+    fn direct_command(&mut self, command: Direct, session: Option<&str>) {
+        match &command {
+            Direct::WatchList => return self.watch_list(),
+            Direct::Unwatch { agent } => {
+                let agent = agent.clone();
+                return self.unwatch(&agent);
+            }
+            _ => {}
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.note = Some(format!("Sin chat no hay AETHER que ejecute /{}.", command.name()));
+            return;
+        };
+        if self.turn.is_some() {
+            self.note = Some(BUSY_NOTE.to_owned());
+            return;
+        }
+        if command.is_write() && self.question_waits() {
+            self.note = Some(QUESTION_FIRST.to_owned());
+            return;
+        }
+        if command.needs_selected_folder() && session.is_none() {
+            self.note = Some(commands::direct::refusal(direct::NO_FOLDER, "new"));
+            return;
+        }
+        if matches!(command, Direct::Project { folder: None }) && session.is_none() {
+            self.note = Some(commands::direct::refusal(direct::NO_PROJECT, "project"));
+            return;
+        }
+        let (session, profile) = (session.map(str::to_owned), self.profile.clone());
+        self.start(engine, STATE_COMMAND, move |engine| direct::run(engine, command, session, profile));
+    }
+
+    /// `/watch` alone: the terminals watched in this run.
+    fn watch_list(&mut self) {
+        let labels = self.watch.labels();
+        if labels.is_empty() {
+            self.note = Some(format!("No vigilas ningún agente. {}", commands::direct::usage_note("watch")));
+            return;
+        }
+        self.note = None;
+        let mut body = labels.join("\n");
+        body.push_str("\nTe aviso cuando terminen, pidan permiso o queden en reposo tras trabajar. /watch off <agente> deja de vigilar uno.");
+        self.print((format!("Vigilados ({})", labels.len()), body));
+    }
+
+    /// `/watch off <agente>`: stops watching one of the watched terminals (its ref, id or the start of its program or title).
+    fn unwatch(&mut self, agent: &str) {
+        self.note = Some(match self.watch.remove(agent) {
+            Ok(label) => format!("Ya no vigilo {label}."),
+            Err(many) if many.is_empty() => commands::direct::refusal(&format!("no vigilas ningún agente «{}»; /watch los lista", crate::assistant::clean(agent, 40)), "watch"),
+            Err(many) => commands::direct::refusal(&format!("«{}» puede ser varios agentes vigilados: {}; escribe su ref t-…", crate::assistant::clean(agent, 40), many.join(", ")), "watch"),
+        });
+    }
+
+    /// Compares the newest host listing with the last one for the watched terminals (`poll`). The UI thread only reads
+    /// memory here: the listing the observation already made and the engine's events. True when an entry was posted.
+    fn observe_watch(&mut self) -> bool {
+        if self.watch.is_empty() {
+            return false;
+        }
+        let Some((seq, list)) = self.host.as_ref().and_then(|h| h.latest_after(self.watch.seen())) else { return false };
+        let sessions = self.watch.sessions(&list);
+        let states = self.engine.as_ref().map(|e| e.session_states(&sessions)).unwrap_or_default();
+        let said = self.watch.observe(seq, &list, &states);
+        for text in &said {
+            self.log.push(Entry::Notice(text.clone()));
+            self.requests.push(Request::Bell);
+        }
+        !said.is_empty()
+    }
+
+    /// Starts `work` on the one background thread (`aether-turn`). False when the thread could not be started (said in
+    /// the log). The caller has already refused a second one.
+    fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
+        let (tx, done) = channel();
+        let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
+            let _ = tx.send(work(&*engine));
+        }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
+                return false;
+            }
+        };
+        self.note = None;
+        self.state = state;
+        (self.frame, self.cancelling, self.using) = (0, false, None);
+        self.rendered.take();
+        self.scroll.set(0);
+        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
+        true
     }
 
     /// `/clear` (tui-five-adjustments S3): empties the conversation on screen for this session and puts the view back at
@@ -488,8 +986,9 @@ impl Panel {
 
     /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
-        let assistant::Chat { backend, events } = chat;
+        let assistant::Chat { backend, events, exports, spend, quota } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        (panel.exports, panel.spend, panel.quota) = (Some(exports), Some(spend), Some(quota));
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
         panel.memory_state = backend.aether.memory_status();
         panel._backend = Some(backend);
@@ -555,7 +1054,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty() }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -599,12 +1098,21 @@ impl Panel {
         Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
     }
 
+    /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
+    /// between tools.
+    pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
+        self.turn.as_ref()?;
+        self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
+    }
+
     /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
     /// so a turn repaints four times a second and a panel at rest never does. Separate from `poll`, which reports events only.
     pub(in crate::tui) fn animate(&mut self) -> bool {
-        let Some(turn) = &self.turn else { return false };
+        // A running `!` line has a live row of its own (S14), whether or not a turn runs.
+        let shell = self.animate_shell();
+        let Some(turn) = &self.turn else { return shell };
         let frame = (turn.started.elapsed().as_millis() / FRAME.as_millis()) as usize;
-        std::mem::replace(&mut self.frame, frame) != frame
+        (std::mem::replace(&mut self.frame, frame) != frame) || shell
     }
 
     /// Puts the live row at `frame` without waiting for the clock.
@@ -705,7 +1213,8 @@ impl Panel {
         self.submit_scoped(text, None)
     }
 
-    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one.
+    /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one. While a
+    /// turn runs the message is queued with that row (S14) and sent by `poll` once the turns before it end.
     pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
@@ -715,32 +1224,119 @@ impl Panel {
             return Submit::Empty;
         }
         if self.turn.is_some() {
-            self.note = Some(BUSY_NOTE.to_owned());
-            return Submit::Busy;
+            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned) });
+            return Submit::Queued;
         }
-        let (tx, done) = channel();
-        let (said, scope) = (text.to_owned(), session.map(str::to_owned));
-        let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
-            let _ = tx.send(engine.say(&said, scope.as_deref()));
-        }) {
-            Ok(handle) => handle,
-            Err(_) => {
-                self.log.push(Entry::Error("no se pudo iniciar el turno".into()));
-                return Submit::Unavailable;
-            }
-        };
-        self.note = None;
-        self.asking = false;
-        self.state = STATE_HEARD;
-        (self.frame, self.cancelling) = (0, false);
-        self.log.push(Entry::User(text.to_owned()));
-        self.rendered.take();
-        self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
-        Submit::Sent
+        if self.send_now(engine, text, session) { Submit::Sent } else { Submit::Unavailable }
     }
 
-    /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation.
+    /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
+    /// log. False when the thread could not be started (said in the log).
+    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>) -> bool {
+        // Read before the turn starts: the engine takes the question as soon as it hears the words.
+        let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
+        let (said, scope) = (text.to_owned(), session.map(str::to_owned));
+        if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
+            return false;
+        }
+        self.asking = false;
+        // The words answer the card or move past it: it is no longer the open one. Should the engine keep the question
+        // (a plain «sí» to a dangerous one), the card opens again when the turn ends (`sync_question`).
+        if self.question.is_some() {
+            self.log.set_card(Card::Closed);
+        }
+        // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
+        if !answers {
+            self.last_submitted = Some(text.to_owned());
+        }
+        self.log.push(Entry::User(text.to_owned()));
+        self.rendered.take();
+        true
+    }
+
+    /// The oldest queued message, sent once no turn runs and no question waits for its answer (S14): a queued line never
+    /// answers a question. True when one was sent. One whose turn could not start is dropped, its error in the log (the
+    /// message is still in the input's history).
+    fn send_queued(&mut self) -> bool {
+        if self.turn.is_some() || self.queue.is_empty() || self.question_waits() {
+            return false;
+        }
+        let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
+        self.send_now(engine, &next.text, next.session.as_deref());
+        true
+    }
+
+    /// The queued messages, oldest first, as they will be sent (S14).
+    pub(in crate::tui) fn queued(&self) -> Vec<&str> {
+        self.queue.iter().map(|q| q.text.as_str()).collect()
+    }
+
+    /// How many messages wait in the queue (S14).
+    pub(in crate::tui) fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The queue waits for the answer to a question, not for a turn (S14).
+    pub(in crate::tui) fn queue_paused(&self) -> bool {
+        self.turn.is_none() && !self.queue.is_empty() && self.question_waits()
+    }
+
+    /// Up on an empty input (S14, `keys` rule 19): the newest queued message leaves the queue, to be edited and sent again.
+    pub(in crate::tui) fn unqueue_last(&mut self) -> Option<String> {
+        self.queue.pop_back().map(|q| q.text)
+    }
+
+    /// What the keys of the open question may answer now (S14, `keys` rule 18): only while no turn runs and the engine
+    /// still holds that question unexpired, never from what the panel remembers. Reads the engine's slot.
+    pub(in crate::tui) fn question_keys(&self) -> Question {
+        match self.question {
+            Some(asked) if self.turn.is_none() && self.engine.as_ref().is_some_and(|e| e.question_expires().is_some()) => {
+                if asked.danger { Question::Danger } else { Question::Plain }
+            }
+            _ => Question::None,
+        }
+    }
+
+    /// The newest card follows the engine's question once no turn runs (S14): open while the engine holds it (and then
+    /// `asking` too), expired past its time (nothing answers it, `asking` ends), closed once answered or cancelled. An
+    /// engine that does not say (a fake) leaves a card nobody answered as it was. While a turn runs nothing is decided:
+    /// the engine announces a question before it stores it. True when the card changed.
+    fn sync_question(&mut self) -> bool {
+        let Some(asked) = self.question.filter(|_| self.turn.is_none()) else { return false };
+        let live = self.engine.as_ref().is_some_and(|e| e.question_expires().is_some());
+        let card = if live {
+            self.asking = true;
+            Card::Keys
+        } else if crate::collector::now_ms() > asked.expires_at {
+            self.asking = false;
+            self.question = None;
+            Card::Expired
+        } else if self.asking {
+            Card::Ask
+        } else {
+            self.question = None;
+            Card::Closed
+        };
+        let changed = self.log.set_card(card);
+        if changed {
+            self.rendered.take();
+        }
+        changed
+    }
+
+    /// Whether a question waits for the user's answer: one was shown and not answered, or the engine still holds one.
+    fn question_waits(&self) -> bool {
+        self.asking || self.engine.as_ref().is_some_and(|engine| engine.question_expires().is_some())
+    }
+
+    /// A turn runs and no Ctrl+C or Ctrl+X has cancelled it yet (`keys` rule 2). The turn of a queued message that starts
+    /// after a cancelled one is a new turn: it can be cancelled too.
+    pub(in crate::tui) fn uncancelled(&self) -> bool {
+        self.turn.is_some() && !self.cancelling
+    }
+
+    /// Explicit cancellation: cancels the turn or pending question. Kept separate from focus navigation. The queue stays
+    /// (S14): its next message goes once the cancelled turn ends.
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
         if self.turn.is_none() && !self.asking {
@@ -749,6 +1345,13 @@ impl Panel {
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
         self.cancelling = self.turn.is_some();
         engine.cancel();
+        if self.turn.is_none() {
+            // The question was cancelled: its card is closed and its keys answer nothing.
+            self.question = None;
+            if self.log.set_card(Card::Closed) {
+                self.rendered.take();
+            }
+        }
         self.asking = false;
         self.note = Some(note.to_owned());
         true
@@ -759,6 +1362,9 @@ impl Panel {
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
+        changed |= self.observe_watch();
+        // A `!` line that ended (S14): its output, like a command's, at the bottom.
+        changed |= self.poll_shell();
         if changed { self.rendered.take(); }
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
@@ -773,6 +1379,9 @@ impl Panel {
             let grown = self.rendered_rows().len().saturating_sub(rows);
             self.scroll.set(self.scroll.get() + grown);
         }
+        // The open question first (S14): it decides whether the queue may go on.
+        changed |= self.sync_question();
+        changed |= self.send_queued();
         changed
     }
 
@@ -798,12 +1407,29 @@ impl Panel {
                     Ok(AetherEvent::State { state }) => {
                         changed |= self.state != state;
                         self.state = state;
+                        // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
+                        // tools that send no `Tool` of their own (`list_projects`, `memory_status`, …). A tool's own
+                        // «investigando» keeps its row.
+                        if matches!(state, "pensando" | "hablando") {
+                            changed |= self.using.take().is_some();
+                        }
+                    }
+                    // The tool in use (S14): a live row while the turn runs, not an entry of the log.
+                    Ok(AetherEvent::ToolStart { tool, summary }) => {
+                        self.using = Some((tool, summary));
+                        changed = true;
                     }
                     Ok(event) => {
-                        if matches!(event, AetherEvent::Confirm { .. }) {
+                        // A tool's result, the question it asked or the final answer: no tool is in use any more.
+                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                            changed |= self.using.take().is_some();
+                        }
+                        if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.asking = true;
+                            self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
                             self.asking = false;
+                            self.question = None;
                         }
                         changed |= self.log.apply(&event);
                     }
@@ -825,9 +1451,26 @@ impl Panel {
         }
         self.note = None;
         self.cancelling = false;
+        self.using = None;
         self.refresh_engine_view();
         match result {
-            Some(Ok(())) => {}
+            Some(Ok(Finished { output, request, note, effect })) => {
+                if let Some(output) = output {
+                    self.log.push(Entry::Output { title: output.0, body: output.1 });
+                }
+                self.requests.extend(request);
+                self.note = note;
+                match effect {
+                    Some(Effect::Watch(id)) => {
+                        let list = self.host.as_ref().and_then(|h| h.latest_after(None)).map(|(_, list)| list);
+                        if !self.watch.add(id.clone(), list.as_deref()) { self.note = Some(format!("Ya vigilas t-{id}.")); }
+                    }
+                    Some(Effect::Profile(name)) => self.profile = Some(name),
+                    Some(Effect::Switched(turns)) => self.show_turns(&turns),
+                    Some(Effect::Undone(removed)) => self.drop_exchange(&removed),
+                    None => {}
+                }
+            }
             Some(Err(message)) => self.log.push(Entry::Error(message)),
             None => self.log.push(Entry::Error(DIED.into())),
         }
@@ -835,8 +1478,10 @@ impl Panel {
     }
 
     /// Cancels a running turn and waits at most `wait` for it to end. False when it did not end in time (the thread is
-    /// left to the process exit); true when there was none or it ended. Safe to call again.
+    /// left to the process exit); true when there was none or it ended. Safe to call again. A running `!` line (S14) is
+    /// stopped first, its whole process tree with it, and waited for the same bounded time.
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
+        self.stop_shell(wait);
         let Some(turn) = self.turn.take() else { return true };
         if let Some(engine) = &self.engine {
             engine.cancel();
@@ -849,6 +1494,18 @@ impl Panel {
             }
         }
     }
+}
+
+/// `/theme [nombre]` (terminal-manager S12): alone, the themes there are, the one in use marked; with a name, that theme
+/// from the next frame on, saved for the next start (`theme::set_theme`), said as `Applied::sentence`. A name no theme
+/// has changes nothing and its refusal lists the valid ones. Works with or without a chat: the theme is the screen's.
+fn theme_note(arg: &str) -> String {
+    if arg.trim().is_empty() {
+        let active = theme::active_theme();
+        let names: Vec<String> = theme::theme_names().iter().map(|name| if *name == active { format!("{name} (actual)") } else { (*name).to_owned() }).collect();
+        return format!("Temas: {}. Cambia con /theme <nombre>.", names.join(", "));
+    }
+    theme::set_theme(arg).map_or_else(|refusal| refusal, |applied| applied.sentence())
 }
 
 /// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.

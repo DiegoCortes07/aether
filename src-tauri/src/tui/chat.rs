@@ -1,6 +1,7 @@
 //! The conversation AETHER panel shows (T16c; S22): an ordered log of what the user said and what AETHER did, fed by the
 //! `AetherEvent`s of the running engine. It opens empty on every start (T20b, S27): the turns of earlier sessions stay in
-//! the `tui` conversation, where the engine reads them as context, and are not drawn again.
+//! the current conversation of the `tui` family, where the engine reads them as context, and are not drawn again until
+//! the user asks (`/resume`; aether-tui-terminal-manager S12).
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
@@ -24,7 +25,9 @@
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
 //! clock (`Panel::animate`, four frames a second), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
-//! says the same phase. Nothing here is asked of the model: no state, no row.
+//! says the same phase. Nothing here is asked of the model: no state, no row. While one of the model's tools runs
+//! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
+//! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -33,8 +36,14 @@
 //! Answering a confirmation. AETHER asks and the turn ends; the answer is the user's NEXT message, read by Rust before
 //! anything else (`aether::protocol::parse_answer`, `answer_pending`): «sí» (also dale, ok, vale, hazlo, confirmo,
 //! adelante...) or «no» (cancela, olvídalo...), and for something dangerous the exact phrase `AUTORIZO PELIGRO`
-//! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. So no key of its own
-//! is needed: `i`, the words, Enter. The question lasts 60 s in AETHER's memory.
+//! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. The question
+//! lasts 60 s in AETHER's memory. The newest card says how it is answered now (`Card`, terminal-manager S14): while the
+//! engine still holds it and no turn runs, `y` on an empty input answers «sí» and `n` «no» (`keys` rule 18; a
+//! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; an
+//! answered, cancelled or replaced card keeps only what it asked.
+//!
+//! The queue (S14). A message sent while a turn runs waits in the panel's queue and is drawn under the conversation as
+//! «en cola (N)», one row per message (its first line), until the turns before it end; `Panel` sends it then.
 //!
 //! Text is sanitized by `last::sanitize` before it enters the log, wherever it comes from (history, events, errors): no
 //! escape sequences or control characters reach the terminal. Validated memory-save approvals and their exact next
@@ -46,7 +55,6 @@ use super::universe::{self, NIGHT};
 use ratatui::buffer::Buffer;
 use crate::aether::AetherEvent;
 use crate::assistant::policy::MAX_PHRASE;
-#[cfg(test)]
 use crate::persistence::AetherTurn;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -60,7 +68,7 @@ mod memory_confirmation;
 #[cfg(test)]
 mod tests;
 
-pub(super) use panel::{Panel, Submit, QUIT_WAIT};
+pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -76,16 +84,16 @@ pub(super) const USER_BG: Color = theme::USER_BG;
 /// A fenced code block: darker than the night, like a slot cut into it.
 pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 /// Code, fenced or inline: a cool white, apart from the prose.
-const CODE: Color = Color::Rgb(186, 222, 255);
+pub(super) const CODE: Color = Color::Rgb(186, 222, 255);
 /// The background of inline code.
-const CHIP_BG: Color = Color::Rgb(28, 33, 62);
+pub(super) const CHIP_BG: Color = Color::Rgb(28, 33, 62);
 /// `**bold**` in an answer: a warm gold, so what the model stresses stands out from the prose (paler than the amber of a warning).
-const STRONG: Color = Color::Rgb(255, 214, 140);
+pub(super) const STRONG: Color = Color::Rgb(255, 214, 140);
 /// Inline code: a brighter cyan than a fenced block's text, on its chip.
-const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
+pub(super) const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
 /// A string and a number inside a fenced block.
-const CODE_STRING: Color = Color::Rgb(158, 230, 180);
-const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
+pub(super) const CODE_STRING: Color = Color::Rgb(158, 230, 180);
+pub(super) const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
 /// The colour of a heading, a bullet or any other mark at nesting `level` (0 is the outermost): lavender, cyan, then emerald.
 fn level_colour(level: usize) -> Color {
     [LAVENDER, theme::CYAN, theme::EMERALD][level.min(2)]
@@ -119,6 +127,33 @@ const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 const HAZARD: &str = "▞";
 /// What follows the chip of a tool that failed; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
+/// How an open card is answered with its keys (keys rule 18).
+const CARD_KEYS: &str = "y sí · n no";
+/// How an open dangerous card is answered: its phrase is typed, `n` still says no.
+const CARD_PHRASE: &str = "escribe la frase de confirmación";
+/// What an expired card says instead of how to answer it.
+const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
+/// The head of the queue rows (S14).
+const QUEUE_HEAD: &str = "en cola";
+/// Queued messages drawn one per row; the rest are counted.
+const QUEUE_ROWS: usize = 3;
+
+/// How the newest confirmation card says it is answered (terminal-manager S14). The panel sets it from the engine's
+/// question once no turn runs (`Panel::poll`); every older card is `Closed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Card {
+    /// What a card always said: answer with the words («sí» or «no», or the phrase). An engine that does not tell
+    /// whether its question is still open (a fake) leaves the card here.
+    #[default]
+    Ask,
+    /// The engine still holds the question and no turn runs: its keys answer it (`y` «sí», `n` «no»; a dangerous
+    /// one takes only `n`).
+    Keys,
+    /// It expired unanswered: nothing was done and no key answers it.
+    Expired,
+    /// Answered, cancelled or replaced: the card keeps only what it asked.
+    Closed,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
@@ -128,7 +163,13 @@ pub(super) enum Entry {
     Confirm { title: String, what: String, danger: Vec<String> },
     Notice(String),
     Error(String),
+    /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
+    /// never stored with the conversation and never sent to the model.
+    Output { title: String, body: String },
 }
+
+/// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
+pub(crate) const OUTPUT_CHARS: usize = 16_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Log {
@@ -137,17 +178,25 @@ pub(super) struct Log {
     pushed: usize,
     /// True while the last entry is an in-progress `SayDelta` draft awaiting `Say`.
     draft: bool,
+    /// How the newest `Confirm` entry is answered (S14); a new card starts at `Card::Ask`.
+    card: Card,
 }
 
 impl Log {
-    /// Stored turns as a log, oldest first (the chat itself opens empty; the tests and the preview seed one with this).
-    #[cfg(test)]
+    /// Stored turns as a log, oldest first (the chat itself opens empty; `/resume` and `Panel::show_current` show a
+    /// conversation's turns with this, and the tests and the preview seed one).
     pub(super) fn from_history(turns: &[AetherTurn]) -> Self {
         let mut log = Log::default();
-        for t in turns {
-            log.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
-        }
+        log.show_history(turns);
         log
+    }
+
+    /// Empties what is on screen and shows `turns` instead (oldest first). `pushed` keeps counting, like `clear`.
+    pub(super) fn show_history(&mut self, turns: &[AetherTurn]) {
+        self.clear();
+        for t in turns {
+            self.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
+        }
     }
 
     #[cfg(test)]
@@ -158,6 +207,34 @@ impl Log {
     /// How many entries were ever pushed.
     pub(super) fn pushed(&self) -> usize {
         self.pushed
+    }
+
+    /// How the newest card is answered now (S14). True when that changed what it draws.
+    pub(super) fn set_card(&mut self, card: Card) -> bool {
+        std::mem::replace(&mut self.card, card) != card
+    }
+
+    /// How the newest card is answered (S14).
+    #[cfg(test)]
+    pub(super) fn card(&self) -> Card {
+        self.card
+    }
+
+    /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
+    pub(super) fn replies(&self) -> Vec<&str> {
+        self.entries.iter().rev().filter_map(|e| match e { Entry::Aether { text, is_final: true } => Some(text.as_str()), _ => None }).collect()
+    }
+
+    /// `/undo` on screen: drops the last `User` entry whose text is `user` (as the log keeps it) and the conversation
+    /// that followed it (answers, tools, cards, notices), keeping what commands printed. False when that message is not
+    /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
+    pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
+        let user = last::sanitize_bounded(user, last::MAX_CHARS);
+        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
+        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. })).collect();
+        self.entries.extend(tail);
+        self.draft = false;
+        true
     }
 
     /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
@@ -181,6 +258,7 @@ impl Log {
             Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Error(t) => Entry::Error(clean(t)),
+            Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
         self.entries.push_back(entry);
         self.pushed += 1;
@@ -228,6 +306,9 @@ impl Log {
             }
             AetherEvent::Confirm { title, what, danger, .. } => {
                 self.drop_draft();
+                // A new question: the card before it is no longer the open one, and this one is answered with words
+                // until the panel knows the engine holds it.
+                self.card = Card::Ask;
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
@@ -243,7 +324,8 @@ impl Log {
                 self.push(Entry::Notice(format!("respondió {engine}; {from} falló{why}")));
             }
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
-            AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } => return false,
+            // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
+            AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
         true
     }
@@ -534,7 +616,7 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
 /// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
 /// stored text and copy stay unchanged. Only wholly ASCII prose tokens are split: combining marks,
 /// emoji and wide graphemes remain in their original spans and are measured by ratatui as before.
-const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+pub(super) const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
 fn accent_prose(lines: &mut [Line<'static>]) {
     let (mut words, mut painted) = (0, 0);
     for line in lines {
@@ -659,8 +741,9 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// A confirmation (S26): a banner on a tinted block behind a `▌` bar, amber for an ordinary question and ruby, under
 /// one hazard rule, for a dangerous one (tui-constelacion S6: the bar on every row closes the block, so no second rule
 /// follows it). It says what will be done, why it is dangerous and how to answer; the exact phrase a dangerous one
-/// needs is drawn as a badge.
-fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Vec<Line<'static>> {
+/// needs is drawn as a badge. How it says to answer follows `card` (S14): the words, its keys, that it expired, or
+/// nothing once it was answered.
+fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card: Card) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
@@ -668,8 +751,18 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
     let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("⚠ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
     rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, on.fg(theme::RUBY).add_modifier(Modifier::BOLD))]));
-    let answer = if danger.is_empty() { "responde «sí» o «no»".to_owned() } else { format!("escribe exactamente {MAX_PHRASE} o «no»") };
-    for row in last::wrap(&answer, room) {
+    let answer = match (card, danger.is_empty()) {
+        (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
+        (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
+        (Card::Keys, true) => Some(CARD_KEYS.to_owned()),
+        (Card::Keys, false) => Some(format!("{CARD_PHRASE} {MAX_PHRASE} · n no")),
+        (Card::Expired, _) => None,
+        (Card::Closed, _) => None,
+    };
+    if card == Card::Expired {
+        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED).add_modifier(Modifier::ITALIC))]));
+    }
+    for row in answer.iter().flat_map(|answer| last::wrap(answer, room)) {
         let bold = on.add_modifier(Modifier::BOLD);
         rows.push(match row.split_once(MAX_PHRASE) {
             Some((before, after)) => vec![Span::styled(before.to_owned(), bold), Span::styled(MAX_PHRASE, bold.fg(NIGHT).bg(theme::RUBY)), Span::styled(after.to_owned(), bold)],
@@ -691,8 +784,8 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize) -> Ve
     lines
 }
 
-/// The lines of one entry for `width` columns (margin included).
-fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
+/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered.
+fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
@@ -722,9 +815,17 @@ fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
             }
             vec![Line::from(spans)]
         }
-        Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner),
+        Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner, card),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
+        Entry::Output { title, body } => {
+            // A head in AETHER's colour, then the lines as they came, indented under it.
+            let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(l, aether.add_modifier(Modifier::BOLD))])).collect();
+            lines.extend(last::wrap(body, inner.saturating_sub(INDENT).max(1)).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(l, base().fg(TEXT))])));
+            lines
+        }
     }
 }
 
@@ -736,8 +837,11 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
+    // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
+    let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     for (index, entry) in log.entries.iter().enumerate().rev() {
-        let mut lines = entry_lines(entry, width);
+        let card = if Some(index) == open_card { log.card } else { Card::Closed };
+        let mut lines = entry_lines(entry, width, card);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
@@ -851,6 +955,78 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The row of the tool the running turn uses now (S14), right above its live row: a spinner that turns with that row's
+/// frame (a quarter turn behind it), «usando», the tool's name as the chip its finished row will be, and what it acts
+/// on, cleaned like every text of the log and cut to the width with «…».
+fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(2 * MARGIN + INDENT);
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let name = super::commands::clip(&last::sanitize(tool).replace('\n', " "), room.saturating_sub(12).max(1));
+    let mut spans = vec![
+        margin(),
+        Span::styled(" ".repeat(INDENT), base()),
+        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)),
+        Span::styled("usando ", quiet),
+        Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)),
+    ];
+    let used: usize = spans.iter().map(Span::width).sum::<usize>() - MARGIN;
+    let summary = last::sanitize(summary).replace('\n', " ");
+    let tail = if summary.trim().is_empty() { " …".to_owned() } else { format!(" {} …", summary.trim()) };
+    let left = width.saturating_sub(MARGIN + used + MARGIN);
+    if left > 1 {
+        spans.push(Span::styled(super::commands::clip(&tail, left), quiet));
+    }
+    Line::from(spans)
+}
+
+/// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
+/// how to stop it. The line is cleaned like every text of the log and cut to the width with «…».
+fn shell_line(line: &str, frame: usize, secs: u64, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(2 * MARGIN);
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let lit = base().fg(theme::AMBER).add_modifier(Modifier::BOLD);
+    let shown = last::sanitize(line).replace('\n', " ");
+    let head = super::commands::clip(&format!("{} ejecutando !{}", spinner(frame), shown.trim()), room);
+    let mut spans = vec![margin(), Span::styled(head.clone(), lit)];
+    let mut used = MARGIN + head.chars().count();
+    for extra in [format!("  {}", elapsed(secs)), "  ·  Ctrl+C lo detiene".to_owned()] {
+        if used + extra.chars().count() + MARGIN > width {
+            break;
+        }
+        used += extra.chars().count();
+        spans.push(Span::styled(extra, quiet));
+    }
+    Line::from(spans)
+}
+
+/// The queue under the conversation (S14): `en cola (N)` and how to take one back, then the first line of each queued
+/// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. `paused`: a question waits for its
+/// answer, which no queued line gives, so the queue says it waits too. Nothing while the queue is empty.
+fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>> {
+    if queued.is_empty() || width <= 2 * MARGIN {
+        return Vec::new();
+    }
+    let room = width - 2 * MARGIN;
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let why = if paused { " · espera a que respondas la pregunta" } else { " · ↑ edita el último" };
+    let head = super::commands::clip(&format!("{QUEUE_HEAD} ({}){why}", queued.len()), room);
+    let count = head.chars().take_while(|c| *c != ')').count() + 1;
+    let (lit, rest): (String, String) = (head.chars().take(count).collect(), head.chars().skip(count).collect());
+    let mut lines = vec![Line::from(vec![margin(), Span::styled(lit, base().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(rest, quiet)])];
+    for text in queued.iter().take(QUEUE_ROWS) {
+        // The start of its first line, cleaned like every text that reaches the screen.
+        let first: String = text.split('\n').next().unwrap_or_default().chars().take(room + 1).collect();
+        let first = last::sanitize(&first);
+        let more = if text.contains('\n') { " …" } else { "" };
+        let row = super::commands::clip(&format!("  › {}{more}", first.trim()), room);
+        lines.push(Line::from(vec![margin(), Span::styled(row, base().fg(theme::NEUTRAL))]));
+    }
+    if queued.len() > QUEUE_ROWS {
+        lines.push(Line::from(vec![margin(), Span::styled(super::commands::clip(&format!("  … y {} más", queued.len() - QUEUE_ROWS), room), quiet)]));
+    }
+    lines
+}
+
 /// AETHER's state as a pill, in words alone (tui-constelacion S6: the colour says the state, no glyph does): neutral at
 /// rest, the phase of the running turn in its colour, amber while a question waits for its answer. The spinner turns
 /// on the live row only.
@@ -925,23 +1101,50 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     frame.render_widget(Paragraph::new(head).style(base()), head_area);
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
-    // A running turn keeps the last row of the body for its live row, and the row above it blank when there is room, so
-    // what AETHER is doing stays in view wherever the conversation is scrolled.
+    // A running turn keeps the last rows of the body for its live row, and the queued messages under it (S14), with a
+    // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
+    // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let (width, height) = (usize::from(body.width), usize::from(body.height));
-    let live = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|activity| activity_line(&activity, width));
-    let reserved = match (&live, height) {
-        (None, _) => 0,
-        (Some(_), 4..) => 2,
-        (Some(_), _) => 1,
+    let activity = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN);
+    // The tool in use, right above the live row (S14).
+    let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
+    let live = activity.map(|activity| activity_line(&activity, width));
+    // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
+    let shell = panel.shell_activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
+    let queued = panel.queued();
+    let mut queue = queue_lines(&queued, panel.queue_paused(), width);
+    // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
+    let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
+    let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
+    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
+    queue.truncate(height - live.len() - shell.len() - tool.len());
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
+    let reserved = match tail.len() {
+        0 => 0,
+        rows if height >= rows + 3 => rows + 1,
+        rows => rows,
     };
-    let talk = height - reserved;
+    let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
-    if let Some(live) = live {
-        if reserved == 2 && !lines.is_empty() {
+    // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
+    // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
+    if let Some((hits, current)) = panel.find_view() {
+        let start = panel.rendered_rows().len().saturating_sub(panel.scroll_offset()).saturating_sub(lines.len());
+        for (i, line) in lines.iter_mut().enumerate() {
+            let row = start + i;
+            let first = hits.partition_point(|hit| hit.row < row);
+            let marks: Vec<(usize, usize, bool)> = hits[first..].iter().enumerate().take_while(|(_, hit)| hit.row == row).map(|(n, hit)| (hit.start, hit.len, first + n == current)).collect();
+            if !marks.is_empty() {
+                *line = super::search::highlight(std::mem::take(line), &marks);
+            }
+        }
+    }
+    if !tail.is_empty() {
+        if reserved > tail.len() && !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.push(live);
+        lines.extend(tail);
     } else if lines.is_empty() && width > 2 * MARGIN {
         // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
         let room = width - 2 * MARGIN;

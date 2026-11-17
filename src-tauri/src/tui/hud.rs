@@ -9,10 +9,18 @@
 //! read. The usage strip that used to be a second row moved to the quota panel (`quota.rs`, S23); the model still
 //! carries that panel's data (`HudModel::quota`) because the 250 ms tick compares whole models to decide whether to
 //! redraw, and both are built from the same observer view.
-use super::quota::{quota_model, Quota};
+//!
+//! The fixed status bar (terminal-manager S14: «proveedor · modelo · esfuerzo · tokens/cuota · agentes · alertas»):
+//! `status_bar` adds what the chat and the host know (`Chat`): the provider · model · effort AETHER answers with (the
+//! chat's cached label, read by no frame), the hosted agents that are alive, «PLAN» while plan mode is on, and from the
+//! model the quota that is left (`HudModel::left`: the lowest share left of each provider's windows, as the quota panel
+//! reads it, and DeepSeek's balance). The alerts are the amber pill it already had. PLAN never gives way, like the
+//! pills; the quota is the first to give way, then the sentence, then the label.
+use super::quota::{quota_model, Balance, Body, Quota};
+use crate::model::Agent;
 use crate::observer::status_view::ObserverFacts;
 use super::theme;
-use crate::usage::{ClaudeUsageStatus, PlanUsage};
+use crate::usage::{ClaudeUsageStatus, PlanUsage, UsageWindow};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -39,6 +47,9 @@ pub(super) struct HudModel {
     pub(super) segments: Vec<String>,
     /// The joined observer is from another build than this terminal (S22).
     stale_build: bool,
+    /// What is left of each quota provider (S14): its name and the lowest share left among its windows, as the quota
+    /// panel says it; a provider without a reading is absent, never 0.
+    left: Vec<(&'static str, u8)>,
 }
 
 impl HudModel {
@@ -75,14 +86,42 @@ impl HudModel {
 /// (`ui/app.js:344`, waiting for the status line).
 pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus>, now_ms: u64) -> HudModel {
     let quota = quota_model(usage, claude, now_ms);
+    let left = [(Agent::Claude, "Claude"), (Agent::Codex, "Codex"), (Agent::Agy, "Antigravity")]
+        .into_iter()
+        .filter_map(|(agent, name)| usage.iter().find(|u| u.agent == agent)?.windows.iter().filter_map(|w| left_of(w, now_ms)).min().map(|left| (name, left)))
+        .collect();
     HudModel {
         word: word.to_string(),
         #[cfg(test)]
         segments: quota.segments(),
         quota,
         stale_build: false,
+        left,
     }
 }
+
+/// The share of a window that is left, as the quota panel reads it: a window that has reset is whole, one without a
+/// finite share has no reading.
+fn left_of(w: &UsageWindow, now_ms: u64) -> Option<u8> {
+    if w.resets_at.is_some_and(|at| at <= now_ms) {
+        return Some(100);
+    }
+    w.used_percent.is_finite().then(|| 100 - (w.used_percent.clamp(0.0, 100.0) + 0.5).floor() as u8)
+}
+
+/// What the status bar adds from AETHER's chat and the host (terminal-manager S14). The default adds nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Chat {
+    /// `<provider> · <model> · <effort>` as the chat's header shows it (`Panel::engine_label`); `None` without a chat.
+    pub(super) engine: Option<String>,
+    /// The hosted agents whose terminal is alive.
+    pub(super) agents: usize,
+    /// Plan mode is on: AETHER may only read.
+    pub(super) plan: bool,
+}
+
+/// The pill of plan mode (S14).
+pub(super) const PLAN: &str = "PLAN";
 
 /// What the status pill of the bar says. The words come from the fixed tables of `observer` (a port of the desktop's
 /// badge): only an exact known head maps to a signal, so nothing unknown is ever painted as live.
@@ -160,14 +199,20 @@ pub(super) struct Stats {
     pub(super) working: usize,
     /// The lines that need the user (`tree::needs_user`): a permission wait, an error.
     pub(super) alerts: usize,
+    /// The sessions whose activity the user has not seen yet (terminal-manager S8: the «unread» dot of the sky).
+    pub(super) unread: usize,
 }
+
+/// The pill of the unread sessions (terminal-manager S8).
+pub(super) const UNREAD_WORDS: &str = "sin leer";
 
 /// What Engram reads while it is well: it is then not named on the bar.
 const MEMORY_AVAILABLE: &str = "available";
 
 /// The telemetry bar (S26, tui-constelacion S2) for `width` cells. It is quiet while things go well: the brand, one
-/// sentence about the radar (` 6 sesiones · 3 trabajando`), one amber pill when something needs the user (` 2 avisos `)
-/// and, at the right edge, `● en línea` and this build's version.
+/// sentence about the radar (` 6 sesiones · 3 trabajando`), one amber pill when something needs the user (` 2 avisos `),
+/// one cyan pill when sessions did something the user has not seen yet (` • 3 sin leer `, terminal-manager S8) and, at
+/// the right edge, `● en línea` and this build's version.
 ///
 /// A service is named only while it is not well, right after the brand, so what is wrong is read first. The observer's
 /// chip is its signal; its own word follows when it says more than the chip (a detail, a lost or partial state), and so
@@ -175,8 +220,18 @@ const MEMORY_AVAILABLE: &str = "available";
 /// chip. `memory` is the chat's Engram state (`Panel::memory_state`), `None` without a chat: Engram's chip and where it
 /// listens are drawn for any state but `available`. «en línea» is drawn only when no service is named. Everything shown
 /// is real data: no latency is measured anywhere, so none is drawn. What does not fit goes in this order: the version,
-/// Engram's address, the sentence, «en línea»; the pill and a named service always stay (the terminal cuts the rest).
+/// Engram's address, the sentence, «en línea»; the pills and a named service always stay (the terminal cuts the rest).
+/// It is `status_bar` with nothing from the chat.
+#[cfg(test)]
 pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, width: usize) -> Line<'static> {
+    status_bar(model, stats, memory, &Chat::default(), width)
+}
+
+/// `bar` plus what `chat` says (terminal-manager S14), in this order after the brand: «PLAN» (a pill that never gives
+/// way), the named services, the provider · model · effort, the sentence with the hosted agents that are alive, the
+/// pills, then what is left of the quotas (each low share in its level's colour). What does not fit goes in this order:
+/// the version, Engram's address, the quotas, the sentence, the provider · model · effort, «en línea».
+pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, width: usize) -> Line<'static> {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
         None => (Signal::None, NO_READING, false),
@@ -185,6 +240,10 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
     let observer_well = model.is_some() && signal == Signal::Live && signal.says(word) && !stale;
     let engram = memory.filter(|state| *state != MEMORY_AVAILABLE).map(memory_reading);
     let mut named = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD))];
+    if chat.plan {
+        named.push(Span::raw(" "));
+        named.push(theme::pill(PLAN, theme::LAVENDER));
+    }
     if !observer_well {
         let (reading, accent) = signal.reading();
         named.push(theme::divider());
@@ -208,22 +267,60 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
             sentence.push(Span::styled(format!(" · {} trabajando", stats.working), muted));
         }
     }
-    let pill = (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER));
+    // The hosted agents that are alive (S14) follow the radar's sessions.
+    if chat.agents > 0 {
+        let agents = plural(chat.agents, "agente alojado", "agentes alojados");
+        sentence.push(if sentence.is_empty() { Span::styled(agents, Style::new().fg(theme::NEUTRAL)) } else { Span::styled(format!(" · {agents}"), muted) });
+    }
+    // AETHER's provider · model · effort (S14), in its colour.
+    let engine: Vec<Span<'static>> = chat.engine.iter().flat_map(|label| [theme::divider(), Span::styled(label.clone(), Style::new().fg(theme::LAVENDER))]).collect();
+    // What is left of each quota provider and of DeepSeek's balance (S14); a low share wears its level's colour.
+    let mut quota: Vec<Span<'static>> = Vec::new();
+    for (name, left) in model.map_or(&[][..], |m| m.left.as_slice()) {
+        let accent = if *left < 10 { theme::RUBY } else if *left <= 30 { theme::AMBER } else { theme::MUTED };
+        quota.push(Span::styled(format!("{}{name} ", if quota.is_empty() { "" } else { " · " }), muted));
+        quota.push(Span::styled(format!("{left}%"), Style::new().fg(accent)));
+    }
+    let balance = model.and_then(|m| m.quota.entries.iter().find_map(|e| match &e.body {
+        Body::Balance(Balance::Left(amount)) => Some(format!("{} {amount}", e.name)),
+        Body::Balance(Balance::Empty) => Some(format!("{} sin saldo", e.name)),
+        _ => None,
+    }));
+    if let Some(balance) = balance {
+        quota.push(Span::styled(format!("{}{balance}", if quota.is_empty() { "" } else { " · " }), muted));
+    }
+    // What needs the user, then what changed unseen (terminal-manager S8): the amber pill counts the sky's badges, the
+    // cyan one its «unread» dots. Both always stay on the bar.
+    let pills: Vec<Span<'static>> = [
+        (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER)),
+        (stats.unread > 0).then(|| theme::pill(format!("• {} {UNREAD_WORDS}", stats.unread), theme::CYAN)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let online = observer_well && engram.is_none();
     // The row for one set of optional parts: what goes at the left and what is pushed to the right edge.
-    let row = |version: bool, address: bool, counts: bool, reading: bool| {
+    let row = |version: bool, address: bool, shares: bool, counts: bool, label: bool, reading: bool| {
         let mut left = named.clone();
         if address && engram.is_some() {
             left.push(Span::styled(format!(" {MEMORY_ENDPOINT}"), muted));
+        }
+        if label {
+            left.extend(engine.iter().cloned());
         }
         let counts = counts && !sentence.is_empty();
         if counts {
             left.push(theme::divider());
             left.extend(sentence.iter().cloned());
         }
-        if let Some(pill) = &pill {
-            left.push(if counts { Span::raw("  ") } else { theme::divider() });
+        for (i, pill) in pills.iter().enumerate() {
+            left.push(if i > 0 || counts { Span::raw("  ") } else { theme::divider() });
             left.push(pill.clone());
+        }
+        // What is left of the quotas follows what needs the user.
+        if shares && !quota.is_empty() {
+            left.push(theme::divider());
+            left.extend(quota.iter().cloned());
         }
         let mut right = Vec::new();
         if reading && online {
@@ -243,12 +340,20 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
     };
     let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
     // The fullest row that fits, in the order its parts give way; with no room at all, the one with nothing optional.
-    let ladder = [(true, true, true, true), (false, true, true, true), (false, false, true, true), (false, false, false, true), (false, false, false, false)];
+    let ladder = [
+        (true, true, true, true, true, true),
+        (false, true, true, true, true, true),
+        (false, false, true, true, true, true),
+        (false, false, false, true, true, true),
+        (false, false, false, false, true, true),
+        (false, false, false, false, false, true),
+        (false, false, false, false, false, false),
+    ];
     let (mut spans, right) = ladder
         .into_iter()
-        .map(|(version, address, counts, reading)| row(version, address, counts, reading))
+        .map(|(version, address, shares, counts, label, reading)| row(version, address, shares, counts, label, reading))
         .find(|(left, right)| used(left) + if right.is_empty() { 0 } else { 2 + used(right) } <= width)
-        .unwrap_or_else(|| row(false, false, false, false));
+        .unwrap_or_else(|| row(false, false, false, false, false, false));
     if !right.is_empty() {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used(&spans) + used(&right)))));
         spans.extend(right);

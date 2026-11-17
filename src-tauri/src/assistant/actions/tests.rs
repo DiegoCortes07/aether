@@ -394,17 +394,17 @@ fn credentials_are_refused_even_before_a_token_exists_and_a_dangerous_message_ne
     assert!(serde_json::to_value(&plain).unwrap().get("danger").is_none(), "an ordinary proposal carries no danger key");
     // A click without the phrase runs nothing and keeps the token so the user can type it.
     for wrong in [None, Some(""), Some("autorizo peligro"), Some("OK")] {
-        let err = reg.execute_confirmed(&risky.token, &risky.proposal, wrong, &w, Some(&mem), NOW + 1).unwrap_err();
+        let err = reg.execute_confirmed(&risky.token, &risky.proposal, wrong, &w, Some(&mem), &[], NOW + 1).unwrap_err();
         assert_eq!(err.code, "action_phrase", "{wrong:?}");
     }
     assert!(w.log().is_empty() && mem.audit_list(5).is_empty());
-    let out = reg.execute_confirmed(&risky.token, &risky.proposal, Some("  AUTORIZO PELIGRO "), &w, Some(&mem), NOW + 2).unwrap();
+    let out = reg.execute_confirmed(&risky.token, &risky.proposal, Some("  AUTORIZO PELIGRO "), &w, Some(&mem), &[], NOW + 2).unwrap();
     assert_eq!(out.status, "ok");
     assert_eq!(w.log().len(), 2);
     // The plain execute (no phrase) is how ordinary proposals have always run.
     assert!(reg.execute(&plain.token, &plain.proposal, &w, Some(&mem), NOW + 3).is_ok());
     // And the phrase cannot be used to run an ordinary token twice or to skip the other checks.
-    assert_eq!(reg.execute_confirmed(&risky.token, &risky.proposal, Some(MAX_PHRASE_FOR_TESTS), &w, Some(&mem), NOW + 4).unwrap_err().code, "action_unknown");
+    assert_eq!(reg.execute_confirmed(&risky.token, &risky.proposal, Some(MAX_PHRASE_FOR_TESTS), &w, Some(&mem), &[], NOW + 4).unwrap_err().code, "action_unknown");
 }
 
 const MAX_PHRASE_FOR_TESTS: &str = super::super::policy::MAX_PHRASE;
@@ -592,4 +592,80 @@ fn nothing_is_typed_alone_into_an_agent_that_is_waiting_at_its_own_permission_pr
     assert!(matches!(reg.issue_with(&raw("term_kill", "t-con1", ""), &w, &[], &ctx, NOW + 2).unwrap(), Issued::Auto(_)));
 }
 
+/// A host that forgets: `Fake` with the host's `forget` (an exited terminal leaves the list).
+struct Forgetting(Fake);
+impl Terminals for Forgetting {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.0.programs() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.0.write_guarded(id, bytes, owner) }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.0.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.0.tail(id, lines) }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.0.spawn(program, cwd, title) }
+    fn forget(&self, id: &str) -> Result<(), TermError> {
+        self.0.log.lock().unwrap().push(format!("forget {id}"));
+        self.0.sessions.lock().unwrap().retain(|s| s.id != id);
+        Ok(())
+    }
+}
+
+fn typed(settings: AutonomySettings, mem: Option<&Memory>) -> AutoContext<'_> {
+    AutoContext { settings, memory: mem, only_sessions: None, waiting: &[], roots: &[], confirm_only: true }
+}
+
+#[test]
+fn forgetting_an_ended_terminal_is_a_typed_command_only_never_alone_and_refused_while_it_is_alive() {
+    let w = Forgetting(world());
+    let reg = Registry::new();
+    let mem = memory();
+    // The model's proposal (no `confirm_only`) is refused, whatever the switches say, and leaves no token.
+    for ctx in [AutoContext { confirm_only: false, ..typed(all_on(), Some(&mem)) }, AutoContext { confirm_only: false, ..typed(AutonomySettings::default(), None) }] {
+        let why = reg.issue_with(&raw(ACTION_FORGET, "t-dead", ""), &w, &[], &ctx, NOW).err().unwrap();
+        assert!(why.message.contains("comando que escribiste"), "{}", why.message);
+    }
+    assert!(reg.issue(&raw(ACTION_FORGET, "t-dead", ""), &w, &[], NOW).is_err());
+    assert_eq!(reg.pending_count(), 0);
+    // An alive terminal is refused with the way to close it.
+    let why = reg.issue_with(&raw(ACTION_FORGET, "t-gs1", ""), &w, &[], &typed(all_on(), Some(&mem)), NOW).err().unwrap();
+    assert_eq!(why.message, forget_alive("gs1"));
+    // An ended one waits for the user's yes even with every switch on: the card names it and what forgetting does.
+    let Issued::Pending(issued) = reg.issue_with(&raw(ACTION_FORGET, "t-dead", ""), &w, &[], &typed(all_on(), Some(&mem)), NOW).unwrap() else { panic!("never alone") };
+    assert!(issued.proposal.title.starts_with("olvidar t-dead (gentle-shell · alpha), que ya terminó"), "{}", issued.proposal.title);
+    assert!(w.0.log().is_empty() && mem.audit_list(5).is_empty(), "nothing ran or was recorded before the yes");
+    assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).is_ok());
+    assert_eq!(w.0.log(), ["forget dead"]);
+    let audit = mem.audit_list(5);
+    assert_eq!((audit.len(), audit[0].action_kind.as_str(), audit[0].approved_by_user, audit[0].execution_status.as_str()), (1, ACTION_FORGET, true, "ok"));
+    assert!(audit[0].target_session.as_deref().is_some_and(|t| t.contains("t-dead") && t.contains("host=dead")), "{:?}", audit[0].target_session);
+}
+
+#[test]
+fn a_terminal_that_came_back_or_left_after_the_card_is_not_forgotten_and_a_host_that_cannot_forget_says_so() {
+    let reg = Registry::new();
+    let mem = memory();
+    let ask = |w: &dyn Terminals| match reg.issue_with(&raw(ACTION_FORGET, "t-dead", ""), w, &[], &typed(AutonomySettings::default(), Some(&mem)), NOW).unwrap() {
+        Issued::Pending(issued) => issued,
+        Issued::Auto(_) => panic!("never alone"),
+    };
+    let alive = |w: &Forgetting, alive: bool| w.0.sessions.lock().unwrap().iter_mut().filter(|s| s.id == "dead").for_each(|s| s.alive = alive);
+    let w = Forgetting(world());
+    // Alive again by the yes.
+    let issued = ask(&w);
+    alive(&w, true);
+    assert_eq!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err().message, "La terminal volvió a estar viva; no se olvidó nada");
+    alive(&w, false);
+    // Gone from the host by the yes.
+    let issued = ask(&w);
+    w.0.sessions.lock().unwrap().retain(|s| s.id != "dead");
+    assert_eq!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err().message, "La terminal ya no está en el host; no se olvidó nada");
+    assert!(w.0.log().is_empty());
+    // A host without `forget` (the trait's default) refuses at the yes, and says so.
+    let plain = world();
+    let issued = ask(&plain);
+    assert_eq!(reg.execute(&issued.token, &issued.proposal, &plain, Some(&mem), NOW + 1).unwrap_err().message, "Este host no puede olvidar terminales; no se olvidó nada");
+    let statuses: Vec<String> = mem.audit_list(10).into_iter().filter(|a| a.action_kind == ACTION_FORGET).map(|a| a.execution_status).collect();
+    assert_eq!(statuses, ["failed", "failed", "failed"], "each yes is audited with what happened");
+}
+
+
+// The launch and spawn tests (dropped by mistake in 6a3eb80; T6b verifier B1).
 mod launch_tests;

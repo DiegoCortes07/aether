@@ -38,17 +38,96 @@ alive/exit values are explicitly labeled as previous; stale telemetry does not
 render as a current working-session detail or increment work/rest counters. A
 successful observation clears the warning even when the process facts are unchanged.
 
-### Open an existing hosted terminal (S2/S7)
+### Open an existing hosted terminal (S2/S7, terminal-manager S9)
 
-In navigation mode select the hosted agent in Radar and press **o**. The view
-attaches to that exact host ID; it does not launch another shell or agent. It
-replays the host's bounded ANSI scrollback, then passes live output to the native
-terminal full-screen (ratatui does not draw concurrently). Normal typing, arrows,
-paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns to Radar without
-killing or stopping the process. Press **o** again to recover the same terminal's
-scrollback. The retained replay is a byte ring, not an unlimited screen archive;
-complex full-screen programs may redraw after resize. Reopening replays retained
-bytes and may duplicate text in the native history; it is not a screen emulator.
+In navigation mode select the hosted agent in Radar and press **o**. The
+terminal opens in a pane inside the normal screen, where the radar and the
+detail were; AETHER's chat stays beside it (below it under 100 columns) and keeps
+answering, and the HUD and the radar keep updating. The view attaches to that
+exact host ID; it does not launch another shell or agent, and it never kills,
+forgets or restarts one.
+
+The pane is a screen model (crate `vt100`): the host's bounded ANSI scrollback is
+replayed into a fresh screen of the pane's size, then live output is parsed and
+drawn as it arrives (colours, bold/italic/underline/inverse, the child's cursor).
+The hosted terminal is resized to the pane's inner size when it opens and
+whenever the pane changes size. Every output frame reaches the screen; nothing is
+queued between the host and the pane, so a burst is never dropped. Output and
+exits of other hosted terminals are ignored by exact ID. The child's cursor
+position queries (`ESC [ 6 n`) are answered from the pane's screen, and its title
+(OSC 0/2) shows in the status bar.
+
+While the terminal has the focus every key goes to the child with the same byte
+mapping as the full-screen view: typing, arrows with their modifiers, paste
+(bracketed when the child asks for it) and **Ctrl+C**, which is the child's byte,
+never Aether's quit. **Ctrl+]** detaches and returns to Radar without stopping the
+process; it does so from the chat's input too (no typing uses it; AltGr+] still
+types `]` there), with a modal or the secret entry keeping their keys.
+
+**Ctrl+B** is a tmux-style prefix; the key after it is a command of the view:
+
+| After Ctrl+B | Does |
+|---|---|
+| `c` or Tab | the chat's input takes the keys (every input-editor key works there); **Ctrl+B** or **Esc** gives them back to the terminal, keeping the draft |
+| `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists them |
+| `%` | split: the next hosted terminal side by side; `o` or an arrow moves the focus between the two panes |
+| `x` | close the focused pane (it detaches); with one pane, the same as `d` |
+| `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile, except **Ctrl+C**: one press leaves the mode (a search too) for the live screen and is sent to the child |
+| `z` | zoom: the pane takes the whole body and the chat is hidden; again to bring it back |
+| `y` | copy the text the pane shows (the live screen, or the history rows in view) to the clipboard (terminal-manager S5) |
+| `d` | detach, like Ctrl+] |
+| `?` | a one-line hint of these keys in the status bar |
+| Ctrl+B | send a literal Ctrl+B to the child |
+
+Any other key after the prefix is dropped with a short hint, never sent. The
+character after the prefix counts whatever Shift or AltGr it took to type it. A
+click on AETHER (or its input bar) also gives the keys to the chat.
+
+The mouse over a pane: if the child asked for mouse reporting (DEC 1000/1002/1003)
+its clicks, drags and wheel go to it at the pane's own cells (SGR with 1006,
+otherwise legacy bytes), as in the full-screen view. Otherwise the wheel moves the
+pane's own scrollback (5000 rows kept) and the status bar says `historial −N`;
+new output does not move what you are reading, and a key or scrolling back down
+returns to the live screen. A left drag selects the cells drawn in the pane (never
+past it) and copies them to the clipboard, with the same note as the chat's drag;
+a right click pastes the clipboard into the child. A press on a pane gives it the
+keys. Clicks and the wheel over AETHER keep the chat's behaviour.
+
+The status bar under the pane shows the program and its title, `t-<id>`, the
+state (`vivo`, or `finalizado (código N)`), how far back in the history it is
+(`historial −N`, and `modo historial` in that mode), where the keys go, and
+«Ctrl+B prefijo · Ctrl+] volver» («Ctrl+B terminal · Ctrl+] volver» while the chat
+has the keys), or the hint of the last key. A notice of the attachment (an
+unreadable output frame, a cursor-position answer that could not be queued, or a
+write the host refused: «No se pudo escribir en la terminal: …») takes that place
+for three seconds, then the way out is back. A refused write keeps the terminal
+attached and its state true: the next alive check, run right after it, tells an
+ended terminal (`finalizado`) or a lost host (`desconectada`) from a refusal the
+terminal lives through (`vivo`).
+When the child exits the pane keeps its last screen and says so until you
+detach; keys are refused with a note. Input the view cannot queue (more than
+64 KiB, or a full queue) is refused with a note in the status bar, never dropped
+silently.
+
+A pane never shrinks the hosted terminal below 20 columns × 4 rows. On a screen
+too small for that (or for the attached layout itself) the pane shows «pantalla
+demasiado pequeña: agranda la ventana para ver la terminal», sends no resize, and
+the host terminal keeps its size; the first frame with room gives it the pane's
+size. Pressing `o` on such a screen attaches without resizing.
+
+**O** (Shift+o) opens the same terminal in the raw full-screen passthrough
+instead, described below: ratatui is suspended while it is open.
+
+### Raw full-screen passthrough (`O`)
+
+The raw view replays the host's bounded ANSI scrollback, then passes live output
+to the native terminal full-screen (ratatui does not draw concurrently). Normal
+typing, arrows, paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns
+to Radar without killing or stopping the process. Press **O** again to recover the
+same terminal's scrollback. The retained replay is a byte ring, not an unlimited
+screen archive; complex full-screen programs may redraw after resize. Reopening
+replays retained bytes and may duplicate text in the native history; it is not a
+screen emulator.
 
 The view leaves Aether's alternate screen without clearing the user's main
 screen or scrollback. Programs that stay on the main screen and do not request
@@ -1351,6 +1430,8 @@ Pure logic in `tui/keys.rs` (state machine) and `tui/layout.rs` (rects), wired i
 **Key events.** Only `Press` counts; `Release` is ignored. `Repeat` is honored only for Up/Down in
 navigation and in the modal, and for characters, Backspace, Delete, Left and Right while typing
 (holding a key types); a repeated `q`, Enter or Esc never fires twice. Ctrl+C is `Quit` everywhere.
+(Superseded: Ctrl+C now needs a second press, and pastes keep their line breaks or become chips; see «Input editor»
+and «Ctrl+C and Ctrl+D» below.)
 
 **Input in bursts (tui-five-adjustments S4).** The loop no longer draws a frame after every key. After an action that
 changes the screen it reads again with a zero wait (`next_event(Duration::ZERO)`), so every key already queued, from a
@@ -2324,12 +2405,13 @@ arrows still select suggestions, and Radar arrows still navigate the tree.
 **Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
 (`parse_answer`): «sí» (dale, ok, vale, hazlo, confirmo, adelante...) or «no» (cancela, olvídalo...); for something dangerous
 the exact phrase `AUTORIZO PELIGRO`; anything else cancels the question and is a new message. The question lasts 60 s in
-AETHER's memory. There is no extra key: `i`, the words, Enter.
+AETHER's memory. Since terminal-manager S14 an open card also takes `y`/`n` on an empty input (see «Chat
+behaviour»).
 
 **Concurrency (risk items 2 and 4).**
 - One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
-  While it runs, another Enter is refused with a visible note («AETHER sigue con el turno anterior… Ctrl+X para cancelarlo»),
-  never queued; the refused text stays in the input as a draft. (`Aether::say` has its own per-process turn lock as well.)
+  While it runs, another Enter queues the message in the panel (terminal-manager S14: «Chat behaviour»),
+  sent when the turn ends; it is no longer refused. (`Aether::say` has its own per-process turn lock as well.)
 - The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
   after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
 - Quit (`q`, Ctrl+C) and any other exit of the loop (error, panic: `Drop`) cancel a running turn and wait at most 2 s for its
@@ -2397,7 +2479,8 @@ screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, 
   (`tui/clipboard.rs`: Win32 `CF_UNICODETEXT`, declared by hand). The chat says `Copiado al portapapeles: N caracteres.`
   (or `No se pudo copiar al portapapeles.`). The highlight stays until the next key, press or resize.
 - Ctrl+V in the input or the secret entry pastes the clipboard (`Action::PasteClipboard`); a right click pastes it into the
-  input from anywhere, focusing the input first, as the Windows console does. Windows Terminal pastes on Ctrl+V by
+  input from anywhere, focusing the input first, as the Windows console does (an image, when the clipboard has no text:
+  see «Image paste»). Windows Terminal pastes on Ctrl+V by
   itself, as keystrokes (see «Input in bursts»). A paste is one line: the line breaks and tabs at its ends go and each
   run of them inside it is one space. An unreadable clipboard says `No se pudo leer el portapapeles.`
 - The tests use an in-memory clipboard per test thread and never touch the user's.
@@ -2659,8 +2742,519 @@ tool chip is quiet text on the pill colour and says nothing when the tool went w
 danger confirmation keeps every word under one stripe row.
 
 **Keys (S8, `keys.rs`).** In navigation `!` selects the next line that needs the user (wrapping; a folded project that
-holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky as a floating window
-that any key or click closes. In the input both are text. The input row's legend names them.
+holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky. In the input both are
+text. The input row's key bar names them. Since terminal-manager T6a the legend is the first section of the help window
+(below, «Help window and key bar»): Esc, `q`, `?` or F1 close it, and no other key does anything under it.
 
 **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` (from `src-tauri`) still writes
 every scene of the screen as an HTML page; `?s=<n>` shows one.
+
+## Input editor (terminal-manager T1; S1, S2, S6)
+
+The input bar now edits like the input of other agent terminals (Claude Code, Codex). The rules live in the key machine
+(`tui/keys.rs`, rules 11–13); the loop (`tui.rs`) only reads pastes and draws the bar. Every shortcut is also listed in
+one table, `tui/shortcuts.rs` (key, context «radar» / «entrada» / «ventana» / «selector» / «terminal», what it does),
+which the help window draws (terminal-manager T6a).
+
+**Paste chips (S1).** A paste of 3 lines or more, or of more than 200 characters, becomes one chip in the input:
+`[Pasted text #1 +4 lines]` (the lines after the first) or, for one long line, `[Pasted text #2 · 512 chars]`. A chip is
+one character of the input (a private-use sentinel), so the cursor jumps over it, one Backspace or Delete removes it,
+and the word motions and deletions treat it as one word. Enter sends the line with every chip expanded to the pasted
+text: `\r\n` and a lone `\r` arrive as `\n`, and control characters other than `\n` and Tab are removed (as before).
+The numbers count from 1 again once a message is sent. A message the panel refuses (a turn running, no chat) comes back
+to the input as it was typed, chips included. A shorter paste is typed inline and keeps its line breaks; only the
+breaks at its ends are dropped. The secret entry (`/key deepseek`) takes a paste exactly as before: no chip, no break.
+
+**Keystroke pastes.** Windows Terminal types a paste as keys and keeps Ctrl+V to itself, so `Event::Paste` rarely
+arrives there. When a text key arrives with more text keys already queued behind it (a zero-wait read), the loop
+(`keystroke_paste`) joins the whole run into one paste and hands it to the same chip rule; an Enter or a Tab inside the
+run is a line break or a tab of the paste, while one at its end, with nothing typed behind it, keeps its meaning (an
+Enter the user types still sends, a Tab still completes). Bracketed paste, Ctrl+V and the right click go through the
+same rule. (This replaces `text_follows`, which typed such an Enter as a space.) A paste that the terminal delivers in
+pieces with a pause between them can still arrive as two pastes.
+
+**Multiline input (S2).** Shift+Enter, Alt+Enter, Ctrl+J, and Enter right after a `\` (the backslash becomes the break)
+insert a line break; a plain Enter sends. The bar grows one row per line while it is typed into, up to 6 rows
+(`layout::INPUT_MAX_ROWS`, never taking the rows the four panels need), scrolls to keep the cursor's line in view and
+is one row again after the message is sent. Later lines are indented under the prompt. The layout of the panels, the
+hit-testing of the mouse and the clamping of the detail windows all use the same rows (`screen_for`,
+`layout::layout_with`). Up/Down move between the lines first and browse the history only from the first (Up) or the
+last (Down) line; the command preview keeps them while it is shown. Home/End move within the current line.
+
+**Readline editing (S6), in the input.**
+
+| Key | Effect |
+|---|---|
+| Ctrl+A / Ctrl+E | start / end of the current line (like Home / End) |
+| Ctrl+W, Alt+Backspace | delete the previous word (blanks, then a run of non-blank characters, or one chip) |
+| Ctrl+U / Ctrl+K | delete to the start / end of the line; at that edge, the line break |
+| Ctrl+← / Ctrl+→, Alt+← / Alt+→, Alt+B / Alt+F | jump a word back / forward |
+| Ctrl+Z | undo the last edit (up to 100 steps; a run of typed characters is one step) |
+| Ctrl+R | search the message history backwards: typed characters extend the query (case is ignored), Ctrl+R again goes to the next older match, Enter or → puts the match in the input without sending it (Ctrl+Z brings the draft back), Esc leaves with the draft untouched. The bar reads `BUSCAR historial ❯ <query>  <match>` or «sin coincidencias» |
+| Ctrl+L | clear the conversation on screen, exactly as `/clear` |
+
+Ctrl+↑/↓ and Ctrl+Home/End still scroll the chat, Ctrl+X still cancels the turn, Ctrl+V still pastes and Ctrl+Alt on a
+character (AltGr) still types it.
+
+## Image paste (terminal-manager T4; S3)
+
+A copied picture (a screenshot, an image copied from a browser or an editor) can go into a message the way Claude Code
+takes one: as the path of a PNG file that the agent reading the message opens.
+
+- **Alt+V** in the input (the chord Claude Code uses on Windows, where Windows Terminal keeps Ctrl+V to itself and pastes
+  only text) reads the clipboard's image first; with no image it pastes the clipboard's text exactly as Ctrl+V does, and
+  with neither the chat's note says «El portapapeles no tiene ninguna imagen ni texto que pegar.»
+- **A right click** keeps pasting the clipboard's text first, as it always did (Excel and Word put a picture of the
+  copied cells next to their text, and the text is what that paste meant); a clipboard with only an image pastes the
+  image. Ctrl+V, where a terminal lets it through, does the same.
+- The image is read as `CF_DIBV5` (else `CF_DIB`): 24- and 32-bit `BI_RGB`, 32-bit `BI_BITFIELDS` (masks after a
+  40-byte header or inside a V2–V5 header), bottom-up or top-down, a colour table skipped (`tui/clipboard/dib.rs`). A
+  32-bit image whose alpha is 0 everywhere is taken as opaque. It is encoded as an RGBA PNG (the `png` crate) and written
+  as a new file `paste-<ms since the epoch>-<n>.png` (the first free `n`, never overwriting) in the `pastes` folder of the
+  desktop's data root, the folder the TUI already joins (`%APPDATA%\dev.diegocortes.agentradar\pastes`, created when
+  missing); never the working directory or the repository.
+- The input shows one `[Image #N]` chip: atomic like a text chip (one Backspace removes it, Ctrl+Z brings it back), and
+  numbered apart from the text chips (`[Pasted text #1 …]`, `[Image #1]`, `[Pasted text #2 …]`); both count from 1
+  again after a message is sent. Enter sends the chip as the file's absolute path, quoted when it holds a blank, with a
+  space between it and a word that touches it. The secret entry, the history search and the modals take no image.
+- Refused, with one sentence in the chat's note and nothing inserted or written: another layout (paletted, 16-bit,
+  compressed, an embedded PNG or JPEG) «La imagen del portapapeles tiene un formato que no se puede pegar.»; more than
+  50 MB of RGBA or 32 768 pixels on a side (a 4K screenshot is about 33 MB) «La imagen del portapapeles es demasiado
+  grande para pegarla.»; a file that cannot be written «No se pudo guardar la imagen pegada.»
+- The tests give the in-memory clipboard an image slot (setting text empties it, as `EmptyClipboard` does) and
+  `save_image` a data root under the test temp, so they never touch the user's clipboard or data folder.
+
+## Copy without the mouse, and beyond Windows (terminal-manager T4; S4, S5)
+
+**Keys (S5).** In navigation focus `y` runs the chat's own `/copy` (AETHER's last answer on screen) and `Y` (Shift+y)
+its `/copy código` (the content of the last fenced code block of that answer, without its fences; a fence left open runs
+to the end, a blank block is passed over), so the answer and its block are taken in one place
+(`docs/aether-tui-commands.md`). The chat hands the text to the loop as a `Request::Copy`, which the loop puts on the
+clipboard after its next poll: the chat's note then says `Copiado al portapapeles: N caracteres.`, as for a drag, or why
+the clipboard refused it. With nothing to copy the note is the chat's refusal («No hay ninguna respuesta de AETHER en
+pantalla que copiar. Uso: /copy [n|código]», «La última respuesta de AETHER no tiene ningún bloque de código. Uso: …»)
+and the clipboard keeps what it had. In the input both letters are text. Ctrl+Shift+C stays Windows Terminal's own copy.
+
+**Ctrl+B y** in an attached terminal copies the text the focused pane shows: its live screen, or, after the wheel or in
+the history mode (`Ctrl+B [`), the rows of its history in view, exactly as the last frame drew them. Each row's blank end
+and the blank rows above and below the text are dropped. The chat's note and the pane's status bar say what was copied
+(«La terminal no muestra texto; no se copió nada.» for a blank pane); nothing reaches the child.
+
+**OSC 52 (S4).** Where there is no native clipboard (builds other than Windows), `clipboard::set` asks the terminal to
+copy: it writes `ESC ] 52 ; c ; <base64 of the UTF-8 text> BEL` to the terminal between two frames. A text over 75 000
+bytes (its base64 would pass 100 000, about where terminals stop taking the sequence) is refused, not cut, and the copy's
+note says «El texto es demasiado largo para copiarlo a través de la terminal.» A terminal without OSC 52 ignores the
+sequence. Reading the clipboard still fails there, so a paste is the terminal's own: its paste shortcut types the text,
+which the loop reads as one paste (chips included). Windows keeps the Win32 clipboard. The non-Windows path is not
+compiled on the Windows development machine; its byte sequence and bound are unit-tested (`clipboard::osc52`).
+
+## Ctrl+C and Ctrl+D (terminal-manager T1; S7)
+
+Ctrl+C no longer quits on the first press (it replaces «Ctrl+C is `Quit` everywhere», keys rule 2):
+
+- In the input with text, it clears the input; Ctrl+Z brings the text back, chips included.
+- With an empty input (or in navigation focus) while a `!` line runs (terminal-manager S14), it stops that line and
+  its whole process tree first; a second press then goes on with the rules below.
+- With an empty input (or in navigation focus) while AETHER runs a turn, it cancels the turn exactly as Ctrl+X does.
+  Once a key has cancelled the turn, the next Ctrl+C arms the quit even if the turn has not ended yet, so a turn that
+  ignores the stop never traps the user.
+- Otherwise, and always under a modal (the picker, the help window) or in the secret entry, the first press arms the quit:
+  the input bar reads «Pulsa Ctrl+C otra vez para salir» and a second Ctrl+C within 2 seconds quits. Any other key press
+  (or a paste) disarms it; a key release or a held Ctrl+C does not. The loop drops an arm that got no second press in
+  time on its next tick, and the hint goes with it. In the Ctrl+R search, Ctrl+C leaves the search; in the Ctrl+F
+  search of the chat, it closes that search and leaves the input as it was.
+- Ctrl+D with an empty input arms or confirms the quit the same way («Pulsa Ctrl+D otra vez para salir»); with text it
+  does nothing.
+- `q` in navigation still quits at once. Inside an attached terminal Ctrl+C is still a byte for the child.
+
+The key machine stays pure: the loop tells it the time (`State::now_ms`) and whether a turn that no key has cancelled
+is running (`State::busy`) before every key. Tests that script the loop through `one_at_a_time` end it with one Ctrl+C,
+which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
+the real key over.
+
+## Chat behaviour: queue, cards, tool in use, status bar, plan mode (terminal-manager T5a; S14)
+
+**Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
+queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
+any accepted message). Chips are expanded when the line is queued, so the queue holds exactly what will be sent, with
+the radar row selected when it was typed. Under the conversation, below the live row of the running turn, the queue
+reads «en cola (N) · ↑ edita el último» and one row per message with its first line («› …», at most three rows and «… y
+N más»). Each time a turn ends, `poll` sends the oldest queued message through the same path as Enter (`send_now`), so
+the conversation, `/retry` and the answer rules see it as a typed message. The queue lives in the panel, not in the
+engine: cancelling a turn (Ctrl+X, or Ctrl+C on an empty input) keeps it, and its next message goes once the cancelled
+turn ends; that turn is a new one, which Ctrl+C or Ctrl+X cancels again (`Panel::uncancelled` replaced the loop's
+«already cancelled» flag, so a queued turn that starts right after a cancelled one is not mistaken for it). Up on an
+empty input takes the newest queued message back into the input to be edited (`Action::Unqueue`, keys rule 19); with
+text in the input Up keeps moving between lines and through the history. Quitting drops what is still queued.
+
+**A question pauses the queue.** While a question of AETHER's waits for its answer, nothing queued is sent («en cola (N)
+· espera a que respondas la pregunta»): a queued line never answers a question. What the user types and sends then goes
+at once, as before (it answers the question, or is a new message that moves past it); the queue goes on once the
+question was answered, cancelled or expired.
+
+**Cards with keys.** The newest confirmation card says how it is answered now (`chat::Card`), decided once no turn runs
+from the ENGINE's question (`Engine::question_expires`), never from what the panel remembers (the engine announces a
+question before it stores it, so nothing is decided while a turn runs):
+
+- Open, ordinary: «y sí · n no». In input focus with an EMPTY input, `y` sends «sí» and `n` sends «no», exactly
+  as typing the word and Enter would (keys rule 18; the loop reads `Panel::question_keys` before every key). With any
+  text typed, in command mode, with AltGr, or in navigation (where `y` copies the last reply), the letters are text.
+- Open, dangerous: «escribe la frase de confirmación AUTORIZO PELIGRO · n no». `y` is typed (the exact phrase
+  is what authorizes it), `n` still answers «no». A plain «sí» typed to it leaves the question open in the engine, and
+  the card opens again when that turn ends.
+- Expired (60 s): «la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres». No key answers it, the chat
+  no longer says it waits for an answer (`asking` ends, so the state pill, `/clear` and typed writes agree), and the
+  queue goes on.
+- Answered, cancelled (Esc, Ctrl+X) or replaced: the card keeps only what it asked. Older cards are always drawn so.
+- An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
+  «no»»), and its keys stay text.
+
+**The tool in use.** Before each of the model's tool calls runs, `Aether::think` emits `AetherEvent::ToolStart { tool,
+summary }` (additive: the desktop's `ui/aether.js` ignores a type it does not know). `summary` is one fixed argument that
+names what the call acts on (`target`, `mission`, `session`, `sessionId`, `path`, `folder`, `repo`, `base`, `project`,
+`pattern`, `query`, `program`, the first one present), passed through `clean` (one line, credentials redacted, 60
+characters): never a message's text, a task or contents. While the turn runs, the chat draws it on a live row right above
+the turn's own live row: «◓ usando ` terminal_agents ` t-gs1 …», its spinner turning with that row's frame (the existing
+250 ms tick) and its text cleaned like every text of the log. The row goes when the tool's `Tool` event arrives (its
+finished chip is drawn as before: the name, and «falló» only when it failed), when a question or the final answer
+arrives, and when the turn ends. A short chat keeps the live row first, then the tool row, then the queue.
+
+**Status bar.** The HUD row is the fixed status bar of S14 («proveedor · modelo · esfuerzo · tokens/cuota · agentes ·
+alertas»; `hud::status_bar`, `hud::Chat`): after the brand, «PLAN» while plan mode is on (a lavender pill that never
+gives way), the services that are not well (as before), AETHER's provider · model · effort (the chat's cached header
+label, so drawing reads no credential), the radar's sentence with the hosted agents whose terminal is alive («2 agentes
+alojados»), the alert and unread pills (as before), then what is left of the quotas the HUD model already carries: the
+lowest share left of each provider's windows as the quota panel reads it («Claude 25% · Codex 5%», amber from 30 % down,
+ruby under 10 %; a provider without a reading is absent, never 0 %) and DeepSeek's balance. What does not fit gives way
+in this order: the version, Engram's address, the quotas, the sentence, the provider · model · effort, «en línea»; PLAN,
+a named service and the pills always stay. Without a chat and without a quota reading the row is the one it was.
+
+**Plan mode.** `/plan` switches it (`/plan on`, `/plan off` set it), and so does Shift+Tab in input focus (reported as
+BackTab, or Tab with Shift; keys rule 20, taken before the command preview could read it as Tab; in navigation it does
+nothing), as in Claude Code. The panel tells the engine at once (`Engine::set_plan_mode` → `Aether::set_plan_mode`) and
+says «Modo plan activado: AETHER solo lee e investiga; …» or «Modo plan desactivado: …» in its note; without a chat it
+says there is no AETHER to limit. While it is on, AETHER's model may only call its read-only tools, and every other call
+is refused in `Aether::think` before any confirmation, question or audit row (see `docs/aether-dispatch.md`, «Plan
+mode»); the prompt tells the model so, so it answers with a plan. The user's typed commands (`/send`, `/new`, `/stop`,
+`/mission`, …) are not limited and still ask for «sí». It is session-only state, never saved: the HUD shows «PLAN»,
+`/status` and `/context` read «Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)» or «Modo
+plan: desactivado».
+
+## Help window and key bar (terminal-manager T6a; S10)
+
+**Help window (`tui/help.rs`).** `?` in navigation, or F1 from any focus (the input, command mode, a detail window, the
+secret entry, an attached terminal), or the command `/keys` with nothing after it (the key machine opens it, as for
+`?`; `/keys` with an argument is answered with its usage), opens one floating window titled «Ayuda» over the panels: first the legend of the
+sky (`legend::lines`, its samples still drawn by the sky's own functions), then every row of `tui/shortcuts.rs` under
+the heading of its context («En cualquier sitio», «Radar», «Ventana», «Radar y entrada», «Entrada», «Sugerencias de
+comandos», «Sugerencias de menciones», «Búsqueda en el historial», «Búsqueda en el chat», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
+order they first appear in the table. An explanation too long for the window wraps under its own column; nothing is
+cut. The window is up to 104 cells wide, centred in the body, one row free above and below when the body has more than
+ten rows; the lavender halo and the lifted surface of a floating window; its bottom border says «Esc, q o ? cierra · ↑ ↓
+desplaza» and, at the right, «↑ más» / «↓ más» while there is more.
+
+Keys (`keys.rs` rule 10): Up/Down, `j`/`k`, PageUp/PageDown and Home/End scroll it, a held one keeps scrolling; Esc,
+`q`, `?` and F1 close it, on a press only, so a held key never closes it (nor opens it twice); every other key does
+nothing at all while it is open, so nothing under it can fire by accident. Ctrl+C keeps its rule (it arms the quit and
+leaves the window open). The scroll is bounded by what the window shows: the loop measures the window it draws
+(`help::bounds`) into `State::help_bounds` before every key, so the last page is the end and Up answers at once. F1
+types nothing; under the picker it does nothing. With an attached terminal F1 reaches the loop, not the child (the pane
+sends no byte for F1 anyway), and while the window is open the keys go to it, not to the terminal. Mouse (`mouse.rs`
+rule 2): the wheel scrolls it, a click outside closes it, a click on it does nothing.
+
+The modal keeps its name `keys::Modal::Legend` (the dev preview, `tui/preview.rs`, names it); its badge reads «AYUDA».
+
+**Key bar (`tui/keybar.rs`, `shortcuts::BAR_*`).** The input row is the contextual key bar. Each bar is a short list of
+hints, a cap and one word, and each hint names a row of the shortcut table (a test pins it), so the bar never offers a
+key the help does not describe:
+
+| Context | Bar |
+|---|---|
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Alt+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
+| Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
+| A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
+| Typing | `Enter` envía · `Shift+Enter` línea · `↑` historial · `Ctrl+R` buscar · `Esc` radar · `F1` ayuda |
+| A command with suggestions | `↑ ↓` elegir · `Tab` completar · `Enter` ejecutar · `Esc` ocultar · `F1` ayuda |
+| An `@` word with mentions | `↑ ↓` elegir · `Tab` completar · `Esc` ocultar · `F1` ayuda |
+| Ctrl+R search | `Ctrl+R` anterior · `Enter` usar · `Esc` salir |
+| Chat search (Ctrl+F) | `Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar |
+| Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
+| Help window | `↑ ↓` desplazar · `PgUp PgDn` página · `Esc` cerrar |
+| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `Alt+1–9` saltar · `F1` ayuda |
+
+Where the row has nothing to type into (navigation with nothing typed, a modal, the help, an attached terminal) the bar
+takes the whole row after the badge; while a one-line draft is typed (or parked in navigation), and in the Ctrl+R
+search, it takes the free cells at the right end of the row, three cells after the text, and gives way as the text
+grows. A draft of several lines keeps the grown bar to its lines. The secret entry offers no keys. A row too narrow for
+every hint keeps the first ones whole and drops the rest (the bars list the most useful key first); a hint is never cut.
+
+Why no row of its own: a separate bar row would take one row from the body of every screen, and the panel sizes are
+pinned by the detail windows' tests (the mascot's 48×12 at 158×52, the two header rows at 100×32). Merged into the input
+row, the bar costs no body row at any size, so small screens keep their body and `layout::layout_with` / `screen_for`
+are unchanged. The placeholder of the empty input is now «escribe a AETHER»; the bar beside it says how to send and
+leave.
+
+## Radar filter, quick jumps, badges and unread (terminal-manager T6a; S8)
+
+**Filter (`keys.rs` rule 16, `radar::filtered`, `Board::set_filter`).** `f` in navigation (no detail window on screen)
+opens the filter in the input row: ` FILTRO  filtro ❯ <query>`, its keys at the right. Every character is a letter of
+the query, `q` and the other shortcuts included (AltGr types too), and the radar narrows as it is typed: a row matches
+when the query is in its agent or the name it is drawn with (`gentle-shell`), its model, its project's folder name, its
+state word («en reposo», «esperando permiso»…), a sub-agent's role, or, for a hosted terminal, the host's title and
+program of it. Case and Spanish accents are folded (`radar::fold`). A whole family is kept when one of its rows matches
+(a matching sub-agent keeps its star), and a project header stays with the sessions it keeps. Up/Down move the
+selection among what is left; Enter keeps the filter and gives the keys back to the radar (an empty query is no
+filter); Esc or Ctrl+C clear it. A kept filter stays until Esc in navigation clears it or `f` opens it again with its
+query. The radar's top border says ` filtro «<query>» · N de M ` (sessions shown of the radar's) in cyan, its bottom
+border counts what is shown, and a filter that leaves nothing reads «sin coincidencias». The selection always stays on
+a row the filter shows (the nearest one, by the radar's selection rule). The telemetry bar keeps counting the whole
+radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
+key machine's query to the board after every key, and its Esc rule for a pending confirmation comes after the filter's.
+
+**Quick jumps (`keys.rs` rule 17).** Alt+1 … Alt+9 select the n-th hosted terminal in the radar's order (the order the
+radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never under a
+modal or in the secret entry. Alt alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish layout).
+With a terminal attached, Alt+N switches the pane to that terminal (the old one detaches, never stops; the zoom and
+which side has the keys are kept), and the loop takes Alt+N from the pane's focus too, so the child never gets it.
+Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so the fallback for the next and previous hosted
+terminal is `>` and `<` in navigation: on the Spanish layout `<` is a key of its own and `>` its Shift (plain keys for
+the key machine), while `[` and `]` need AltGr. They wrap; from a row that is not a terminal they go to the first (or
+the last).
+
+**Badges and unread (`sky::badge`, `sky::unread`, `Board::note_activity`).** A root session that needs the user
+(`tree::needs_user`: a permission wait or an error, what the amber «N avisos» pill already counted) wears its badge after
+its name, its state glyph bold in its colour: `⬡ codex ◆`, `✦ agy ✕`. A root session whose observed activity (its last
+event and its state) moved since the user last selected it wears the cyan «unread» dot `•` after that: `ϟ opencode •`.
+Selecting it (any way: keys, a click, `!`, a jump) reads it, and so does having its terminal attached in a pane. What is
+on the radar when the TUI starts is read, a session seen for the first time is read, the age ticking alone is no
+activity, and a host that stops answering (its rows read «host sin observación actual») marks nothing. The telemetry
+bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
+sky names both marks.
+
+## Themes: the engine and `/theme` (terminal-manager T6a, TM-a; S12 `/theme`)
+
+**Command.** `/theme` alone lists the themes, the one in use marked: «Temas: constelación (actual), alto-contraste,
+claro. Cambia con /theme <nombre>.». `/theme <nombre>` calls `theme::set_theme` and says its `Applied::sentence()`; an
+unknown name changes nothing and says which names there are. The chat panel answers it (`theme_note` in
+`tui/chat/panel.rs`), with or without a chat; the next frame is drawn in the new palette. What follows is what it calls.
+
+**Engine (`tui/theme.rs`).** The ~230 uses of the `theme::` constants are not rewritten. Every frame is drawn with the
+default palette and, once drawn and before the terminal gets it, the loop's `draw` passes it through `theme::repaint`:
+every cell's foreground and background is taken to the active palette. `theme::SOURCE` lists every colour drawn on
+purpose, once each (the 19 constants of `theme.rs`, the chat's code background, code, chip, strong-text and prose
+colours, and the night sky's and the figure's ring of `universe.rs`, all referenced by their names there, never copied
+as values); a palette gives each of them its
+colour. A colour that is a mix of two of them, which is how `tint` makes every pill's background, the chat its code
+labels, the picker its shadow and the quota panel its bar shades, becomes the same mix of their colours in the palette
+(the nearest pair within 1.25 per channel), so a pill is a light tint on the light theme. Dark mixes of the canvas
+colours may be found between other dark neighbours; they still come out of the right kind (light on «claro»). Anything
+else is kept: the agents' brand colours, the figure's sprites, named colours. Inside an attached terminal's pane only the
+table's exact colours change (the pane's default text and background), never the program's own colours. The default
+palette returns at once and changes nothing.
+
+**Palettes.** «constelación» (the default, the table itself), «alto-contraste» (black backgrounds, white text, brighter
+accents and borders) and «claro» (near-white canvas and bars, dark text, deep accents). `theme/tests.rs` checks every
+palette against the contrast rules of the default one, on the colours as they are drawn there (a pill's accent on its
+remapped tint): text and the neutral grey AAA on every row background, the accents AAA on the canvas, the bars, the
+night sky and the selected row, ruby AAA on the canvas and AA elsewhere, the muted grey AA on the plain backgrounds,
+pills AA, badges and key caps AAA.
+
+**API for `/theme`.** `theme::theme_names()` is `["constelación", "alto-contraste", "claro"]`; `theme::active_theme()`
+names the one in use; `theme::set_theme(name) -> Result<Applied, String>` takes a name however it is written (case,
+accents, blanks and underscores do not matter: «Alto contraste», «constelacion»), applies it from the next frame and
+saves it. `Applied { name, saved }` says which theme is now in use and whether the choice was saved;
+`Applied::sentence()` is what the chat says: «Tema «claro» activado.», or «Tema «claro» activado solo en esta sesión: no
+se pudo guardar la elección.» when it could not be saved. An unknown name changes nothing and is
+`Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro.")`. The active theme is one per process (one
+per test thread under `cfg(test)`, since tests run in parallel).
+
+**Settings file (`tui/settings.rs`).** `tui-settings.json` in the data root the TUI already joins (the desktop's folder,
+`root::data_root`, where the image pastes live too): `{"theme": "claro"}`. `run()` reads it once before the first frame
+(`theme::load_saved`). A missing, unreadable or corrupt file, a value that is not text or a name no palette has, starts
+with the default: never an error, never a crash. Saving keeps every other key of the file, creates the folder when it is
+missing and writes a temporary file that is renamed over the real one. Without a data root (off Windows) nothing is
+read or saved and the theme applies to the session only. The tests never touch the real folder: under `cfg(test)` the
+root is only the one a test thread set (`settings::set_root`).
+
+## Managing terminals from the radar («Gestionar terminales desde el radar», terminal-manager T6b; S8)
+
+The radar manages the terminals the host runs with the typed commands of S11 and S13, never with a path of its own: a
+key runs the same line `/new`, `/stop`, `/restart` or `/forget` would (`Panel::run_command_scoped`, with the radar's
+selection), so AETHER's confirmation card asks «sí» before anything starts, stops or is forgotten, the action is
+audited, a question that already waits refuses it, and the model is never reached. `r` and `/alias` only name a terminal
+on this computer, so they ask nothing. The keys work in navigation focus with no detail window on screen, like `f`
+(`keys.rs` rule 21); in the input they are text.
+
+| Key | On a hosted row | Elsewhere |
+|-----|-----------------|-----------|
+| `n` | Opens the new-terminal picker | The same (the folder list starts from that row's project) |
+| `x` | `/stop t-<id>`; an ended terminal says «t-<id> ya terminó: no hay nada que cerrar. d la olvida; R la reinicia.» | «Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.» |
+| `R` | `/restart t-<id>`: in its folder, resuming its linked session when it can | «Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).» |
+| `d` | `/forget t-<id>` once it ended; an alive one says «La terminal t-<id> está viva; ciérrala con x o /stop.» | «Esa fila no es una terminal que aloje Radar: solo olvido las que alojo, cuando ya terminaron.» |
+| `r` | Opens the name prompt; Enter runs `/alias t-<id> <nombre>` | «Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.» |
+
+**Forgetting (`/forget`, `term_forget`).** An ended terminal leaves the host's list with the output it kept
+(`TerminalClient::forget`, through `Terminals::forget`, which `HostTerminals` implements and whose default refuses). It is
+a typed-only action of the supervised registry, like `term_key` and `term_restart`: the model's tool table does not know
+`forget_terminal`, and a proposal of the action is refused unless it comes from a typed command (`confirm_only`). It
+always asks, whatever the autonomy switches say; the card reads «olvidar t-<id> (<programa> · <carpeta>), que ya
+terminó: sale de la lista y se borra su salida guardada»; an alive terminal is refused before any card; and on «sí» the
+registry checks again that the terminal is still listed and still ended («La terminal volvió a estar viva; no se olvidó
+nada», «La terminal ya no está en el host; no se olvidó nada»). Every answer is audited.
+
+**Names (`/alias`, `r`).** A hosted terminal can wear a name of its own on this computer, kept by host id in
+`tui-settings.json` under `aliases` (`{"aliases": {"<id>": "<nombre>"}}`, every other key of the file kept;
+`settings::save_alias`): one line, its blanks collapsed, at most 40 characters; an empty name removes it, and the last
+one removed takes the key away. `/alias <agente> [nombre]` is the terminal client's own command, answered by the loop
+(`alias_command`), not by AETHER, over the terminals the radar has now: the agent is a terminal's exact `t-` ref or id
+first (a name never hides another terminal's ref), then the name a terminal already has (a name several terminals share
+lists their refs and changes nothing), then the rules of every typed command (`aether::direct::pick_terminal`: a unique
+start of its program or title); an ambiguous word lists the candidates and changes nothing. It says «t-<id> se llama ahora «<nombre>» en
+este equipo.» or «t-<id> ya no tiene nombre propio.»; a name that cannot be saved applies to this session and says so.
+`r` opens a one-line prompt over the radar, «nombre ❯ », starting from the name the terminal has, typed like the filter
+(AltGr too; a paste is one line); Enter saves, Esc or Ctrl+C change nothing. The name is shown in the radar's filter
+(`f` finds a terminal by its name) and its text model, on the attached pane's tab (` 1:<nombre> `) and status bar
+(`<nombre> · <programa> · <título>`), in `/agents` and `/tail` (`t-<id> «<nombre>» · …`), and in the radar's detail line
+(`terminal: t-<id> «<nombre>» · <programa>`) for a hosted terminal without session telemetry. Not yet drawn: the stars
+of the sky (`sky.rs`, which still reads the program) and the «Sesión» sheet a terminal with a linked session shows in
+the detail instead of that line. The loop reads the names once at start.
+
+**The new-terminal picker (`tui/picker.rs`).** A floating window over the radar, styled like the provider picker, in
+three steps. *Programa*: the programs the host can start (`protocol::programs`, the list the host reads, without the bare
+console: `actions::spawnable`); Up/Down or `j`/`k` move, Enter goes on, Esc or `q` close it. *Carpeta*: the selected
+session's project first (Enter twice starts there), then the selected hosted terminal's folder, the other projects of
+the radar and the missions' worktrees, each once and as it was reported (a long one keeps its end in view), and a last
+row «escribir otra carpeta…»; Enter on a folder runs `/new <programa> @"<carpeta>"` with no task, so the agent opens
+idle; Esc goes back to the programs. *Escribe la carpeta*: every character is text (AltGr too, `q` and `j` included),
+Backspace deletes, a paste is one line of it, Enter runs `/new` with it (empty, nothing) and Esc goes back to the
+folders. Ctrl+C closes the picker from any step, as it clears the filter. While it is open it takes every key and paste,
+and the mouse does nothing under it. The folder is only offered: `/new`'s own gate decides (a folder inside your working
+roots or where a hosted terminal runs or ran), and the card names it. With no program installed, `n` says «No encuentro
+ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).»
+
+## Chat search (terminal-manager T5b; S14 «Búsqueda en la conversación (`Ctrl+F`)»)
+
+**Keys (`keys.rs` rule 22).** Ctrl+F in the input (not in command mode) or in navigation opens a one-line search over
+the conversation: the input row reads ` BUSCAR  buscar en el chat ❯ <query>  N de M` («sin coincidencias» when nothing
+matches), its keys at the right (`Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar). While it is open every
+character (AltGr included) and Backspace edit the query, never the input; a paste adds its first line to the query.
+Enter and Up go to the previous (older) match, Shift+Enter and Down to the next (newer) one, wrapping at both ends. Esc,
+or Ctrl+C, closes it and the input is exactly as it was: its text, chips, cursor and undo. The chat scroll keys and
+Ctrl+X keep working; no command preview, keystroke paste or image paste happens while it is open, and the loop's Esc
+never cancels a waiting question while the search takes the key. In the secret entry, under a modal and in the Ctrl+R
+search, Ctrl+F does nothing.
+
+**What is searched (`tui/search.rs`, `chat/panel/find.rs`).** The rows the conversation draws (`Panel::rendered_rows`),
+case-insensitively one character at a time, never the text behind them: what the log cleans out (escape sequences,
+control characters), the marks of the Markdown it draws (`**`, backticks, fences) and what never enters the log (the
+DeepSeek key of the secret entry) cannot be matched or revealed. A match lies in one row; a word the wrapping cut is two
+rows. A new query starts on the newest match; the view scrolls the least that brings the match it is on into view, and
+closing the search leaves the view where it is. Every match in view is lit amber and the current one cyan, at draw time
+(the cached rows are never changed). The matches are found again only when the drawn rows or the query change.
+
+Manual check owed: Windows Terminal leaves Ctrl+F to the application (its own find is Ctrl+Shift+F); confirm in a real
+Windows Terminal that Ctrl+F reaches the TUI.
+
+## `@` mentions (terminal-manager T5b; S14 «Mención con `@` y autocompletado: `@agente`, `@archivo`, `@misión`»)
+
+**Keys (`keys.rs` rule 23).** In a message (not a command line, not command mode), a word that starts with `@` (after a
+blank or at the start of the input: `ana@correo.es` is no mention) and ends at the cursor opens the same popup the `/`
+commands use (`commands::Preview::Mentions`, titled «Menciones», bar `↑ ↓` elegir · `Tab` completar · `Esc` ocultar).
+Up/Down choose, Tab or Enter complete the chosen one, and a click on a row does the same: only that word is replaced,
+by `@<referencia>` and a space, as one undo step (Ctrl+Z gives the typed word back). Enter on an `@` word always
+completes and sends nothing; the next Enter sends the line. Esc hides the popup for that word only; editing it, or a
+later `@` word, shows it again. With nothing to mention there is no popup and Enter sends as before.
+
+**Candidates (`tui/mention.rs`), in this order.**
+
+- The radar's hosted terminals: `@t-<id>`, found by the start of their ref or id, or of the name `/alias` gave them on
+  this computer; the row says «terminal «<nombre>» · <programa> · <carpeta>».
+- The missions of this run: their slug, the word `/diff`, `/merge` and `/discard` already take (read from the name of
+  the mission's worktree, `<repo>-worktrees/<slug>`; a name that is no slug is not offered); «misión · <repo>».
+- The files of the radar-selected session's project folder, else of the selected hosted terminal's folder (the first
+  folders `n` offers, `Board::selected_folder`), else of Aether's working folder: paths relative to it with `/`, found by
+  the start of the path, then of the file name, then anywhere in the path; «archivo». A path with blanks is inserted
+  quoted, `@"notas varias/a b.txt"`; a name with a control character or a double quote is not offered.
+
+At most 50 rows are listed at once (the popup scrolls with its cursor). A completed mention is plain text in the
+message: it goes to the model as the user's own words through the usual send path (radar scope, queue, plan mode), and
+nothing is attached or read for it.
+
+**Files, off the UI thread.** `git -c core.fsmonitor=false ls-files -z --cached --others --exclude-standard` (no command a
+repository's config names, such as an fsmonitor, ever runs for it) in the folder when it is in a git
+repository (tracked files and the untracked ones git does not ignore; git is stopped after 2000 names), else a walk,
+breadth first and by name, of files at most four levels below the folder that never enters `.git`, `target`,
+`node_modules`, `dist`, `build`, `.venv` or `__pycache__` nor follows a link; at most 2000 entries either way.
+`mention::Files` (kept on the `Board`) lists each folder once on a thread of its own and keeps the list, listing it again
+in the background once it is a minute old; while the first listing runs the popup offers the terminals and missions,
+and the files appear on the frame after they come in. Typing never waits for the disk.
+
+## `/prompt` and your own commands (terminal-manager T5b; S14 «Plantillas/prompts guardados (`/prompt <nombre>`) y comandos propios del usuario en un archivo»)
+
+The files, the names, `/prompt`, `/prompt <nombre>`, `/prompt guardar <nombre>` and how an own command is sent are in
+`docs/aether-tui-commands.md`, «Saved prompts and your own commands». On the TUI's side:
+
+- **The command table** has `/prompt` right after `/plan` (`COMMANDS`, 47 rows); `/p`, `/pr` and `/pro` still complete to
+  `/provider` and `/pl` to `/plan`.
+- **The `/` preview** (`commands::Preview::List` now carries `own`) lists the user's own commands after every built-in
+  that matches the typed word, with «comando propio»; Tab completes one with a space after it, a click too, and Enter on
+  its whole name runs it like a built-in's (`keys::State::word_is_command` knows them). The loop reads the names from the
+  chat's data root (`Panel::own_commands`) while a command line is typed, at most once a second (`sync_own_commands`).
+  A pinned test checks every 1–3 letter prefix of the names the table had before T5b: each still completes to the same
+  command, with own commands of the same prefixes present.
+- **`/prompt <nombre>`** leaves `Request::Fill(text)`; the loop puts the text into the input at the cursor
+  (`keys::State::fill`: cleaned like a paste, never a chip, one undo step, the input focused). Nothing is sent.
+- **`/prompt guardar <nombre>`** is intercepted by the loop, which hands the panel the newest line of the input's own
+  history (`keys::State::last_sent`), since only the key machine keeps it.
+- **`/help`** ends with three lines for what is typed that is no command of the table: own commands, `@` mentions and
+  Ctrl+F.
+
+## The `!` prefix (terminal-manager T5b; S14 «Prefijo `!comando`: ejecutar un comando de shell directo»)
+
+S14's assumption, as built: `!` runs only the user's own typed line, in the selected project's folder (or Aether's), with
+a time limit and a bounded output shown in the chat; its output is not sent to the model.
+
+**What counts as a `!` line (`keys.rs` rule 24).** Only a `!` the user TYPES with a key as the first character of a
+message line (not in command mode). The key machine keeps it as a private sentinel (`keys::SHELL_BANG`, drawn as `!`;
+the badge reads ` SHELL `), which no key types and every paste drops, so nothing else can make one: not a paste
+(bracketed, the clipboard, or the keystrokes of a paste the loop reads as one), not `/prompt`'s text, not a queued
+message taken back, not the history of a message whose chip began with `!`. Enter on a line whose first character is a
+`!` that was not typed runs nothing and says so («Ese «!» no lo escribiste tú … empieza la línea con un espacio para
+enviarla a AETHER»); the line stays in the input. Enter on a typed `!` line with nothing after it, with a line break or
+with a chip is refused the same way, with its own note. Only the user's own Enter runs a typed `!` line: the line break
+a keystroke paste ends with (a Ctrl+V the terminal types as keys, after a typed `!`) is the paste's, so the line waits in
+the input for the next Enter (`keys::State::burst_break`). On a `!` line, Enter right after a `\` sends (a path may end in
+one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` is still the next alert.
+
+**How it runs (`tui/shell.rs`, `chat/panel/bang.rs`).** Enter is `Action::Shell(<line>)`; the loop hands it to
+`Panel::run_shell` with the radar-selected session's project folder, else the selected hosted terminal's folder (the
+folders `n` starts with, `Board::selected_folder`), else Aether's working folder; a folder that does not exist runs
+nothing. On Windows: the system's own `powershell.exe` (by its absolute path, never one in the folder) with
+`-NoProfile -NonInteractive -Command`, the line after a prefix that makes PowerShell print UTF-8
+(`shell::UTF8_PREFIX`); elsewhere `sh -c <line>` in a process group of its own (not exercised by the tests). stdin is
+null and stdout and stderr share one pipe, so their lines keep their order. The shell starts suspended inside a job
+object (`verify::exec::job_containment`, the container the project checks use) with a hidden console of its own, and only
+then runs: everything it starts is in the job, and a timeout (30 s, `shell::TIMEOUT`), Ctrl+C or the quit kill the whole
+tree; whatever it leaves running when it exits is killed too. The run is on a thread of its own, never the turn thread:
+it starts at once, even while AETHER runs a turn, is never queued, and the line runs once.
+
+**In the chat.** While it runs, a live row above AETHER's own reads «◐ ejecutando !<línea>  3 s  ·  Ctrl+C lo detiene».
+Then an output block: its title is `!<línea> · terminó con código N · en <carpeta>` (or «tiempo agotado a los 30 s: lo
+detuve con todo lo que había iniciado», «detenido con Ctrl+C», «no se ejecutó: …»), its body the last 200 lines and at
+most 16 KB of the output with escape sequences and control characters removed (a progress bar's carriage returns become
+lines), headed by «[… salida anterior omitida …]» when something was left out, or «(sin salida)». One line runs at a
+time: a second `!` while one runs is refused («Ya hay un comando «!» en curso …»). Ctrl+C with an empty input stops it
+(«deteniendo el comando «!»…»), before it would cancel AETHER's turn or arm the quit; with text, Ctrl+C clears the input
+first, as before.
+
+**Never AETHER's.** The line and its output never reach the model: no `say`, no turn, no stored turn (neither
+`aether_turns` nor the TUI's conversation; a test counts both on a real database), no prompt, and `/retry` resends the
+last message, never the line. The output block is shown only, like a command's. The line stays in the input's history,
+raw, so Up and Ctrl+R bring it back with its typed `!`. Nothing the model says (its answer, a draft, a card), no queued
+message, no own command (its text is a message), no `/prompt`, no radar key and no paste can start one: the loop's
+`Action::Shell` is the only way in.
+
+Manual checks owed in a real Windows Terminal: a `!` typed quickly enough that the terminal delivers it together with
+the next keys is read as a paste and refused (retype it); PowerShell's startup time on the machine; a command that waits
+for input (stdin is null, so it gets end of input) and one that opens a window.

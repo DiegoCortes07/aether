@@ -130,7 +130,7 @@ pub(super) fn guarded(requested: &str, access: &Access, scan: bool) -> Result<Pa
     let env=LookupEnv{folders:vec![requested.to_owned()],roots:vec![],terminals:None,memory:None};
     lookups::resolve(&env,requested,"").map(|(_,path)|path).map_err(|_|Refusal::Denied)
 }
-fn display_path(path: &Path) -> String {
+pub(super) fn display_path(path: &Path) -> String {
     let raw=path.to_string_lossy();
     let text=raw.strip_prefix("\\\\?\\").filter(|rest|rest.as_bytes().get(1)==Some(&b':')).unwrap_or(&raw);
     crate::assistant::redact(text)

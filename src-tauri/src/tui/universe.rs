@@ -36,7 +36,7 @@ pub(super) const STAR_COLORS: [Color; 3] = [Color::Rgb(124, 106, 178), Color::Rg
 pub(super) const BRIGHT_STAR: Color = Color::Rgb(230, 220, 255);
 #[cfg(test)]
 pub(super) const BODY: Color = figure::BODY;
-#[cfg(test)]
+/// The figure's ring, named here for the theme's table of colours (`theme::SOURCE`).
 pub(super) const RING: Color = figure::RING;
 
 /// Smallest area that gets the small figure.

@@ -34,6 +34,10 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 # Standalone terminal UI (src/tui/, bin aether-tui). One crossterm: ratatui's backend must resolve to the direct 0.29.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
+# The screen model of a hosted terminal attached inside the TUI (src/tui/terminal_view/): cells, colours, scrollback.
+vt100 = "0.18"
+# A copied image pasted into the TUI's input is saved as a PNG (src/tui/clipboard/dib.rs); already in the lock through tauri.
+png = "0.18"
 
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

@@ -129,7 +129,7 @@ fn well() -> HudModel {
 
 /// Six sessions, three of them working, two that need the user.
 fn fleet() -> Stats {
-    Stats { sessions: 6, working: 3, alerts: 2 }
+    Stats { sessions: 6, working: 3, alerts: 2, unread: 0 }
 }
 
 /// The row with every run of spaces as one.
@@ -142,7 +142,7 @@ const ACCENTS: [Color; 4] = [theme::EMERALD, theme::AMBER, theme::RUBY, theme::C
 #[test]
 fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
     // tui-constelacion S2: seven pieces of state became one sentence and one reading.
-    let line = bar(Some(&well()), Stats { sessions: 6, working: 3, alerts: 0 }, Some("available"), 120);
+    let line = bar(Some(&well()), Stats { sessions: 6, working: 3, alerts: 0, unread: 0 }, Some("available"), 120);
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando ● en línea {VERSION}"));
     assert_eq!(line.width(), 120, "the reading and the version end at the right edge");
     assert!(text(&line).ends_with(&format!("● en línea  {VERSION} ")), "{:?}", text(&line));
@@ -162,9 +162,9 @@ fn a_bar_with_nothing_wrong_is_the_brand_one_sentence_and_en_linea() {
 #[test]
 fn the_sentence_counts_the_sessions_and_the_ones_that_work() {
     let sentence = |stats: Stats| words(&bar(Some(&well()), stats, None, 200));
-    assert_eq!(sentence(Stats { sessions: 1, working: 1, alerts: 0 }), format!("✦ AETHER │ 1 sesión · 1 trabajando ● en línea {VERSION}"));
+    assert_eq!(sentence(Stats { sessions: 1, working: 1, alerts: 0, unread: 0 }), format!("✦ AETHER │ 1 sesión · 1 trabajando ● en línea {VERSION}"));
     // Nothing works: the count alone, no «0 trabajando».
-    assert_eq!(sentence(Stats { sessions: 4, working: 0, alerts: 0 }), format!("✦ AETHER │ 4 sesiones ● en línea {VERSION}"));
+    assert_eq!(sentence(Stats { sessions: 4, working: 0, alerts: 0, unread: 0 }), format!("✦ AETHER │ 4 sesiones ● en línea {VERSION}"));
     // No session on the radar: no sentence and no divider waiting for one.
     assert_eq!(sentence(Stats::default()), format!("✦ AETHER ● en línea {VERSION}"));
 }
@@ -175,9 +175,9 @@ fn what_needs_the_user_is_one_amber_pill_and_it_is_absent_at_zero() {
     assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
     let pill = line.spans.iter().find(|s| s.content.contains("avisos")).unwrap();
     assert_eq!((pill.content.as_ref(), pill.style), (" 2 avisos ", theme::pill("x", theme::AMBER).style));
-    let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1 }, None, 200);
+    let one = bar(Some(&well()), Stats { sessions: 2, working: 0, alerts: 1, unread: 0 }, None, 200);
     assert!(text(&one).contains("2 sesiones   1 aviso "), "{:?}", text(&one));
-    assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0 }, None, 200)).contains("aviso"));
+    assert!(!text(&bar(Some(&well()), Stats { sessions: 2, working: 1, alerts: 0, unread: 0 }, None, 200)).contains("aviso"));
     // The pill is the only thing on the row with a background, and the only amber.
     let tinted: Vec<&str> = line.spans.iter().filter(|s| s.style.bg.is_some()).map(|s| s.content.as_ref()).collect();
     assert_eq!(tinted, [" 2 avisos "]);
@@ -313,4 +313,97 @@ fn a_balance_reading_changes_the_model_only_when_what_it_shows_changes() {
     assert_ne!(with(Some(&left(4.99, 1))), with(Some(&left(5.0, 1))));
     assert_eq!(with(Some(&left(5.0, 1))).segments.last().map(String::as_str), Some("DeepSeek Saldo $5.00"));
     assert_eq!(with(Some(&left(5.0, 1))).line(), HEAD, "the status row says nothing of money");
+}
+
+#[test]
+fn what_changed_unseen_is_a_cyan_pill_after_the_avisos_and_it_stays_at_every_width() {
+    // terminal-manager S8: «the HUD shows the count of rows needing attention and of unread rows». The amber pill keeps
+    // counting what needs the user (the sky's badges); the cyan one counts the sky's «unread» dots.
+    let stats = Stats { unread: 3, ..fleet() };
+    let line = bar(Some(&well()), stats, None, 200);
+    assert_eq!(words(&line), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos • 3 sin leer ● en línea {VERSION}"));
+    let pill = line.spans.iter().find(|s| s.content.contains(UNREAD_WORDS)).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style), (" • 3 sin leer ", theme::pill("x", theme::CYAN).style));
+    assert!(text(&line).contains(" 2 avisos    • 3 sin leer "), "two cells between the pills: {:?}", text(&line));
+    // Alone, it follows the sentence as the amber one would.
+    let alone = bar(Some(&well()), Stats { unread: 1, ..Stats { sessions: 2, working: 0, alerts: 0, unread: 0 } }, None, 200);
+    assert!(text(&alone).contains("2 sesiones   • 1 sin leer "), "{:?}", text(&alone));
+    // At zero there is none, and the amber pill is as it was.
+    assert!(!text(&bar(Some(&well()), fleet(), None, 200)).contains(UNREAD_WORDS));
+    // Like the amber pill it never gives way: the optional parts go first.
+    for width in [0, 30, 60, 90] {
+        let line = text(&bar(Some(&well()), stats, Some("available"), width));
+        assert!(line.contains("2 avisos") && line.contains("• 3 sin leer"), "{width}: {line:?}");
+    }
+}
+
+// ---------- terminal-manager S14: the fixed status bar ----------
+
+fn with_quota() -> HudModel {
+    use crate::deepseek_balance::Report;
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 75.4, None)]),
+        plan(Agent::Codex, vec![window("5 hours", Some(300), 95.0, None)]),
+    ];
+    hud_model(WORD, &usage, None, NOW).with_balance(Some(&Report::Ok { available: true, currency: "USD".into(), total: 5.0, granted: 0.0, topped_up: 5.0, updated_ms: 1 }))
+}
+
+fn chat(plan: bool) -> Chat {
+    Chat { engine: Some("deepseek · deepseek-chat · high".into()), agents: 2, plan }
+}
+
+#[test]
+fn the_status_bar_shows_provider_model_effort_the_quota_left_the_hosted_agents_and_the_alerts() {
+    // S14: «Barra de estado fija: proveedor · modelo · esfuerzo · tokens/cuota · agentes · alertas».
+    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), 220);
+    assert_eq!(
+        words(&line),
+        format!("✦ AETHER │ deepseek · deepseek-chat · high │ 6 sesiones · 3 trabajando · 2 agentes alojados 2 avisos │ Claude 25% · Codex 5% · DeepSeek $5.00 ● en línea {VERSION}")
+    );
+    // The lowest share left of each provider, in its level's colour once it runs low; the label in AETHER's colour.
+    let fg = |part: &str| line.spans.iter().find(|s| s.content == part).unwrap_or_else(|| panic!("{part}")).style.fg;
+    assert_eq!([fg("25%"), fg("5%")], [Some(theme::AMBER), Some(theme::RUBY)]);
+    assert_eq!(fg("deepseek · deepseek-chat · high"), Some(theme::LAVENDER));
+    // One agent, and agents with no session on the radar.
+    let one = Chat { agents: 1, ..chat(false) };
+    assert!(words(&status_bar(Some(&well()), Stats::default(), None, &one, 200)).contains("│ 1 agente alojado"), "{:?}", text(&status_bar(Some(&well()), Stats::default(), None, &one, 200)));
+    // A share well above the low mark is quiet, and a provider with no reading is absent, never 0 %.
+    let quiet = status_bar(Some(&hud_model(WORD, &[plan(Agent::Codex, vec![window("5 hours", Some(300), 10.0, None)])], None, NOW)), Stats::default(), None, &Chat::default(), 200);
+    assert!(text(&quiet).contains("│ Codex 90%") && !text(&quiet).contains("Claude") && !text(&quiet).contains(" 0%"), "{:?}", text(&quiet));
+    assert_eq!(quiet.spans.iter().find(|s| s.content == "90%").unwrap().style.fg, Some(theme::MUTED));
+}
+
+#[test]
+fn plan_mode_is_a_pill_after_the_brand_that_never_gives_way() {
+    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), 240);
+    assert!(words(&line).starts_with("✦ AETHER PLAN │ deepseek · deepseek-chat · high │"), "{:?}", words(&line));
+    let pill = line.spans.iter().find(|s| s.content.contains(PLAN)).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style), (" PLAN ", theme::pill("x", theme::LAVENDER).style));
+    for width in 0..240 {
+        let line = text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), width));
+        assert!(line.contains(" PLAN ") && line.contains("2 avisos"), "{width}: {line:?}");
+        assert!(!text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width)).contains("PLAN"));
+    }
+}
+
+#[test]
+fn the_status_bar_gives_way_quota_first_then_the_sentence_then_the_label_and_never_overflows() {
+    let at = |width: usize| text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width));
+    let mut seen = [false; 3];
+    for width in 0..240 {
+        let line = at(width);
+        let (quota, sentence, label) = (line.contains("DeepSeek $5.00"), line.contains("6 sesiones"), line.contains("deepseek-chat"));
+        assert!((!quota || sentence) && (!sentence || label), "{width}: the quota goes first, then the sentence, then the label: {line:?}");
+        seen = [seen[0] || quota, seen[1] || sentence, seen[2] || label];
+        assert!(width < 30 || status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width).width() <= width, "{width}: {line:?}");
+    }
+    assert_eq!(seen, [true; 3], "each part is shown when it fits");
+    assert!(!at(30).contains("deepseek-chat") && at(30).contains("2 avisos"), "{:?}", at(30));
+}
+
+#[test]
+fn without_anything_from_the_chat_or_a_quota_reading_the_status_bar_is_the_bar_it_always_was() {
+    assert_eq!(words(&status_bar(Some(&well()), fleet(), None, &Chat::default(), 200)), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
+    let failing = text(&status_bar(Some(&well()), Stats::default(), Some("offline"), &Chat::default(), 200));
+    assert!(failing.starts_with(" ✦ AETHER │  Engram  ✕ sin conexión  127.0.0.1:7437") && !failing.contains("PLAN") && !failing.contains('%'), "{failing:?}");
 }

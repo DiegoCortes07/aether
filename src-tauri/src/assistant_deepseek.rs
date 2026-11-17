@@ -61,18 +61,29 @@ impl SpendLog {
 
     pub fn since(&self, since_ms: u64) -> AetherSpend {
         let rows = self.rows.lock().unwrap();
-        let (mut calls, mut hit, mut miss, mut output, mut est_usd) = (0u64, 0u64, 0u64, 0u64, 0f64);
-        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) {
-            calls += 1;
-            hit += u.cache_hit;
-            miss += u.cache_miss;
-            output += u.output;
-            // An upper bound: each call at its own model's peak-hour prices (`peak_rates`).
-            let (r_hit, r_miss, r_out) = peak_rates(model);
-            est_usd += (u.cache_hit as f64 * r_hit + u.cache_miss as f64 * r_miss + u.output as f64 * r_out) / 1e6;
-        }
-        AetherSpend { calls, input: hit + miss, output, cache_hit: hit, est_usd }
+        let mut spend = AetherSpend::default();
+        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) { count_call(&mut spend, model, u); }
+        spend
     }
+
+    /// `since`, one row per model that answered since then, by model name (read only). A model without calls has no
+    /// row: nothing is ever shown as zero.
+    pub fn by_model(&self, since_ms: u64) -> Vec<(String, AetherSpend)> {
+        let rows = self.rows.lock().unwrap();
+        let mut per: std::collections::BTreeMap<&str, AetherSpend> = std::collections::BTreeMap::new();
+        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) { count_call(per.entry(model).or_default(), model, u); }
+        per.into_iter().map(|(model, spend)| (model.to_owned(), spend)).collect()
+    }
+}
+
+/// One call of `model` added to `spend`; its cost is an upper bound: the model's own peak-hour prices (`peak_rates`).
+fn count_call(spend: &mut AetherSpend, model: &str, u: &Usage) {
+    let (r_hit, r_miss, r_out) = peak_rates(model);
+    spend.calls += 1;
+    spend.input += u.cache_hit + u.cache_miss;
+    spend.cache_hit += u.cache_hit;
+    spend.output += u.output;
+    spend.est_usd += (u.cache_hit as f64 * r_hit + u.cache_miss as f64 * r_miss + u.output as f64 * r_out) / 1e6;
 }
 
 pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog>, model: String, effort: Option<String> }
@@ -346,6 +357,31 @@ mod tests {
         let unknown = SpendLog::new();
         unknown.add_for("something-new", 1, usage());
         assert!(unknown.since(0).est_usd >= p, "an unknown model is priced at the highest known rates, never below a real price");
+    }
+
+    #[test]
+    fn the_spend_is_read_per_model_by_name_with_each_models_own_rates_and_sums_to_the_total() {
+        let log = SpendLog::new();
+        assert!(log.by_model(0).is_empty(), "no calls, no rows: never a model with zeros");
+        log.add_for("deepseek-v4-pro", 5, Usage { cache_hit: 800, cache_miss: 200, output: 50 });
+        log.add_for("deepseek-flash", 1, Usage { cache_hit: 1_000, cache_miss: 2_000, output: 500 });
+        log.add_for("deepseek-flash", 9, Usage { cache_hit: 0, cache_miss: 1_000, output: 100 });
+        let rows = log.by_model(0);
+        let names: Vec<&str> = rows.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(names, ["deepseek-flash", "deepseek-v4-pro"], "by model name");
+        let (flash, pro) = (&rows[0].1, &rows[1].1);
+        assert_eq!((flash.calls, flash.input, flash.cache_hit, flash.output), (2, 4_000, 1_000, 600));
+        assert!((flash.est_usd - (1_000.0 * 0.006 + 3_000.0 * 0.30 + 600.0 * 1.20) / 1e6).abs() < 1e-12, "{}", flash.est_usd);
+        assert_eq!((pro.calls, pro.input, pro.cache_hit, pro.output), (1, 1_000, 800, 50));
+        assert!((pro.est_usd - (800.0 * 0.044 + 200.0 * 1.32 + 50.0 * 3.96) / 1e6).abs() < 1e-12, "{}", pro.est_usd);
+        let all = log.since(0);
+        assert_eq!((flash.calls + pro.calls, flash.input + pro.input, flash.cache_hit + pro.cache_hit, flash.output + pro.output), (all.calls, all.input, all.cache_hit, all.output));
+        assert!((flash.est_usd + pro.est_usd - all.est_usd).abs() < 1e-12);
+        // The same time filter as `since`: a model whose calls are all older is not listed.
+        let recent = log.by_model(5);
+        assert_eq!(recent.iter().map(|(m, s)| (m.as_str(), s.calls)).collect::<Vec<_>>(), [("deepseek-flash", 1), ("deepseek-v4-pro", 1)]);
+        assert_eq!(log.by_model(6).iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["deepseek-flash"]);
+        assert!(log.by_model(u64::MAX).is_empty());
     }
 
     #[test]

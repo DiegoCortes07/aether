@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, tree};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {
@@ -84,10 +84,10 @@ fn the_fleet_is_four_constellations_in_view_at_the_width_of_a_140_column_termina
         drawn(&sky, 93),
         [
             "   agent-radar                                                     voybus",
-            "    ❀ gentle-shell ∗∗∗        hackamine2026                         ✦ agy",
+            "    ❀ gentle-shell ∗∗∗        hackamine2026                         ✦ agy ✕",
             "                               ✻ claude ∗∗                          error · 4 min",
             "                                  ·                                    ·",
-            "                                     ⬡ codex                              ◈ deepseek 50 min",
+            "                                     ⬡ codex ◆                            ◈ deepseek 50 min",
             "                                     espera permiso · 3 min",
             "",
             "   notes",
@@ -143,10 +143,13 @@ fn a_star_is_its_brand_glyph_and_name_bright_while_it_works_and_dim_with_its_age
     let deepseek = marks_of(&sky, DEEPSEEK)[0];
     assert_eq!(text(deepseek), "  ◈ deepseek 50 min");
     assert!(deepseek.spans.iter().all(|s| s.content.trim().is_empty() || s.style == Style::new().fg(theme::MUTED)), "{deepseek:?}");
-    // No star says its state with a glyph or with the working colours.
+    // No star says its state with a glyph or with the working colours; only one that needs the user wears its badge
+    // (terminal-manager S8: ◆ for a permission wait, ✕ for an error, `sky::badge`).
     for mark in &sky.marks {
+        let badge = mark.line.and_then(|at| match &lines()[at] { TreeLine::Session { row, .. } => badge(row), TreeLine::Header { .. } => None });
         for glyph in ["●", "⚙", "○", "✕", "◆"] {
-            assert!(!text(mark).contains(glyph), "{:?}", text(mark));
+            let worn = badge.as_ref().is_some_and(|badge| badge.content == glyph) && mark.spans.iter().any(|s| s.content == glyph);
+            assert!(worn || !text(mark).contains(glyph), "{:?}", text(mark));
         }
         assert!(!colours(mark).contains(&theme::EMERALD) && !colours(mark).contains(&theme::CYAN), "{mark:?}");
     }
@@ -164,7 +167,8 @@ fn only_what_needs_a_look_is_amber_or_ruby() {
     assert_eq!(colours(failed), [theme::RUBY]);
     // The star itself stays in its brand colour: the alert is the line, not a repainted name.
     assert_eq!(star.spans[1].style.fg, Some(theme::identity("agy").color));
-    // Elsewhere the only accent is the satellite of the sub-agent that failed.
+    // Elsewhere the only accents are the satellite of the sub-agent that failed and the badges of the two stars
+    // (terminal-manager S8).
     let accents: Vec<(String, Color)> = sky
         .marks
         .iter()
@@ -172,7 +176,7 @@ fn only_what_needs_a_look_is_amber_or_ruby() {
         .filter(|s| matches!(s.style.fg, Some(c) if c == theme::AMBER || c == theme::RUBY))
         .map(|s| (s.content.to_string(), s.style.fg.unwrap()))
         .collect();
-    assert_eq!(accents, [("∗".to_string(), theme::RUBY), ("espera permiso · 3 min".to_string(), theme::AMBER), ("error · 4 min".to_string(), theme::RUBY)]);
+    assert_eq!(accents, [("∗".to_string(), theme::RUBY), ("◆".to_string(), theme::AMBER), ("espera permiso · 3 min".to_string(), theme::AMBER), ("✕".to_string(), theme::RUBY), ("error · 4 min".to_string(), theme::RUBY)]);
     // A star with nothing wrong has one mark only.
     assert_eq!(marks_of(&sky, CLAUDE).len(), 1);
 }
@@ -233,7 +237,7 @@ fn the_selected_line_has_the_cursor_and_the_band_and_its_project_name_is_brighte
     // A star: the cyan cursor, the band from the cursor to one cell past the name, nothing reversed.
     let sky = sky_at(CODEX);
     let star = marks_of(&sky, CODEX)[0];
-    assert_eq!(text(star), "❯ ⬡ codex ");
+    assert_eq!(text(star), "❯ ⬡ codex ◆ ", "its badge inside the band (terminal-manager S8)");
     assert_eq!(star.spans[0].style, Style::new().fg(theme::CYAN).bg(theme::SELECTED_BG).add_modifier(Modifier::BOLD));
     assert!(band(star) && star.spans.iter().all(|s| !s.style.add_modifier.contains(Modifier::REVERSED)));
     // Its rows include the alert under it, so the scroll keeps both in view.
@@ -338,4 +342,52 @@ fn a_sky_taller_than_the_panel_scrolls_just_enough_to_show_the_selection() {
         }
     }
     assert_eq!(scroll(&narrow(Some(14)), 0), 0, "a panel with no row draws nothing");
+}
+
+// ---------- terminal-manager S8: the badge of a session that needs the user, and the «unread» dot ----------
+
+fn plain(spans: &[Span]) -> String {
+    spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn a_star_that_needs_the_user_wears_its_badge_and_an_unseen_one_the_unread_dot() {
+    let waiting = row("w", 0, "codex", "p", "waiting-permission", 3);
+    let failed = row("e", 0, "agy", "p", "error", 4);
+    let working = row("k", 0, "claude", "p", "working", 0);
+    assert_eq!(plain(&star(&waiting, &[], false, false)), "  ⬡ codex ◆");
+    assert_eq!(plain(&star(&failed, &[], false, false)), "  ✦ agy ✕");
+    assert_eq!(plain(&star(&working, &[], false, false)), "  ✻ claude", "nothing that needs a look: no badge");
+    let unseen = RadarRow { unread: true, ..working.clone() };
+    assert_eq!(plain(&star(&unseen, &[], false, false)), "  ✻ claude •");
+    let both = RadarRow { unread: true, ..waiting.clone() };
+    assert_eq!(plain(&star(&both, &[], false, false)), "  ⬡ codex ◆ •", "the badge first, then the dot");
+    let resting = RadarRow { unread: true, ..row("r", 0, "deepseek", "p", "idle", 50) };
+    assert_eq!(plain(&star(&resting, &[], false, false)), "  ◈ deepseek • 50 min");
+    // Their styles: the state's glyph and colour, bold; the dot bright cyan, bold. Selected, they keep the band.
+    assert_eq!(badge(&waiting), Some(Span::styled("◆", Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD))));
+    assert_eq!(badge(&failed), Some(Span::styled("✕", Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD))));
+    assert_eq!(unread(), Span::styled(UNREAD, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)));
+    assert!(star(&both, &[], false, true).iter().all(|span| span.style.bg == Some(theme::SELECTED_BG)));
+    // A sub-agent is its star's business (tree::needs_user): its satellite takes the colour, it gets no badge.
+    assert_eq!(badge(&row("s", 1, "claude", "p", "error", 1)), None);
+    assert_eq!(badge(&row("s", 1, "claude", "p", "waiting-permission", 1)), None);
+    // In a sky, the badge and the dot sit on the star's own row.
+    let fleet = vec![waiting.clone(), RadarRow { unread: true, ..working.clone() }];
+    let sky = sky(&tree(&fleet, &HashSet::new()), None, 120);
+    let texts: Vec<String> = sky.marks.iter().map(|m| plain(&m.spans)).collect();
+    assert!(texts.iter().any(|t| t.ends_with("⬡ codex ◆")) && texts.iter().any(|t| t.ends_with("✻ claude •")), "{texts:?}");
+}
+
+#[test]
+fn a_named_terminal_wears_its_name_after_the_program_and_before_its_marks() {
+    // terminal-manager S8: `r` / `/alias` name a hosted terminal on this computer; its star says the name.
+    let named = RadarRow { alias: Some("revisor".into()), ..row("k", 0, "claude", "p", "working", 0) };
+    assert_eq!(plain(&star(&named, &[], false, false)), "  ✻ claude «revisor»");
+    let waiting = RadarRow { alias: Some("api".into()), unread: true, ..row("w", 0, "codex", "p", "waiting-permission", 3) };
+    assert_eq!(plain(&star(&waiting, &[], false, false)), "  ⬡ codex «api» ◆ •", "the name, then the badge and the dot");
+    let resting = RadarRow { alias: Some("docs".into()), ..row("r", 0, "deepseek", "p", "idle", 50) };
+    assert_eq!(plain(&star(&resting, &[], false, false)), "  ◈ deepseek «docs» 50 min");
+    // A terminal nobody named draws as before.
+    assert_eq!(plain(&star(&row("k", 0, "claude", "p", "working", 0), &[], false, false)), "  ✻ claude");
 }

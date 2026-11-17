@@ -1,0 +1,615 @@
+//! The attached terminal view (terminal-manager S9): a hosted terminal in a pane of the normal screen, where the radar
+//! and the detail were, with AETHER's chat beside it. The loop owns one `Attached` while it is open and draws it every
+//! frame; the pane's output wakes the loop (`take_dirty`) so it is drawn as it comes.
+//!
+//! Keys: with the terminal focused every key goes to the child with the passthrough's byte mapping (`input`), Ctrl+C
+//! included. Ctrl+] detaches (from the chat too: the loop asks `is_detach`). Ctrl+B is a tmux-style prefix (`command`):
+//! `c`/Tab give the chat the keys, `n`/`p` move the pane to the next or previous hosted terminal (tabs), `%` splits with
+//! a second one, `o`/arrows move the focus between panes, `x` closes the focused one, `[` opens the history mode
+//! (`history_key`: move, search, `q`/Esc leave; Ctrl+C leaves it and is still the child's), `z` zooms, `d` detaches, `y`
+//! copies the text the focused pane shows (its live screen, or the rows of its history in view; terminal-manager S5),
+//! `?` explains, Ctrl+B Ctrl+B is a literal Ctrl+B; anything else is dropped with a hint.
+//!
+//! A pane smaller than `MIN_SCREEN` resizes nothing: the host terminal keeps its size and the pane says
+//! «pantalla demasiado pequeña» (`TOO_SMALL`) until a frame has room for it.
+//!
+//! Mouse (`mouse`): a child that asked for the mouse gets it at its own cells; otherwise the wheel moves the pane's own
+//! history (5000 rows, «historial −N» in the status bar; a key or scrolling back down returns to the live screen,
+//! output does not), a left drag selects the pane's cells for the clipboard and a right click pastes into the child.
+//!
+//! Detaching never stops a terminal: it stays hosted and the radar keeps showing it. A terminal that ends stays on
+//! screen, with its exit in the status bar, until the user detaches.
+
+use super::pane::{self, Pane};
+use super::DETACHED;
+use crate::terminal::client::ClientConfig;
+use crate::terminal::protocol::SessionInfo;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Margin, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::Frame;
+use std::thread::JoinHandle;
+
+use super::super::theme;
+
+#[cfg(test)]
+mod tests;
+
+/// Where the keys go while a terminal is attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    /// The focused pane's child.
+    Terminal,
+    /// AETHER's input: every key of the input editor works.
+    Chat,
+}
+
+/// What the loop does after a key or a paste of the view.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Nothing on screen changed (the child's answer comes as output).
+    None,
+    Redraw,
+    /// The focus went to the chat's input.
+    FocusChat,
+    /// Every pane detached; the note goes to the chat.
+    Detach(String),
+    /// `Ctrl+B y` (terminal-manager S5): the text the focused pane shows, for the clipboard.
+    Copy(String),
+}
+
+/// What the loop does after a mouse event of the view.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pointer {
+    /// Not over a pane's cells: the loop handles it as it does on the board (the chat, the input, a selection).
+    Pass,
+    /// The pane took it and nothing on screen changed (it went to the child, or changed nothing).
+    Taken,
+    Redraw,
+    /// A left press on a pane whose child asked for no mouse: the anchor of a selection bounded to these cells.
+    Select(Rect),
+    /// A right click on such a pane: the clipboard goes to the child, as in the Windows console.
+    Paste,
+}
+
+/// The view of the attached terminals.
+pub(crate) struct Attached {
+    panes: Vec<Pane>,
+    focused: usize,
+    pub(crate) focus: Focus,
+    /// The pane takes the whole body; the chat is hidden.
+    pub(crate) zoom: bool,
+    /// One line for the status bar, until the next key.
+    hint: Option<String>,
+    /// Ctrl+B was pressed: the next key is a command of the view, not the child's.
+    prefix: bool,
+    /// `Ctrl+B [`: the keys move through the focused pane's history instead of reaching the child.
+    history_mode: bool,
+    /// `/` in the history mode: the text being typed to search for.
+    search: Option<String>,
+    /// The last text searched for, which `n` looks for again further back.
+    query: Option<String>,
+    /// The host new panes attach to (`Ctrl+B n`, `p`, `%`).
+    config: ClientConfig,
+    /// Workers of detached panes still finishing their detach; waited for only when Aether quits (`close`).
+    leaving: Vec<JoinHandle<()>>,
+    /// The pane area of the last frame (tabs, panes, status bar): where the mouse finds the panes.
+    area: Rect,
+    /// The names this computer gives the hosted terminals (`/alias`, terminal-manager S8), by host id: the loop sets them
+    /// before every frame; a named terminal wears its name on its tab and in the status bar.
+    pub(crate) aliases: std::collections::BTreeMap<String, String>,
+}
+
+/// What `Ctrl+B ?` shows in the status bar: every key the prefix takes.
+pub(crate) const PREFIX_HELP: &str = "Tras Ctrl+B: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · [ historial · y copiar lo que se ve · z zoom · d separar · Ctrl+B envía Ctrl+B";
+/// What the history mode says of itself, and when a key has no use there.
+const HISTORY_HELP: &str = "historial: PageUp/PageDown ↑/↓ Home/End · / buscar · n siguiente · Ctrl+B y copia · q o Esc sale";
+/// Rows the wheel moves the history per notch, as it moves the chat.
+const WHEEL_ROWS: usize = 3;
+/// The status bar while the prefix waits for its key.
+const PREFIX_ARMED: &str = "Ctrl+B… (? muestra las teclas)";
+const PREFIX_UNKNOWN: &str = "Ctrl+B: tecla sin función (Ctrl+B ? muestra las teclas)";
+const NO_OTHER: &str = "No hay otra terminal alojada.";
+const NO_SPLIT: &str = "Sin vista dividida: Ctrl+B % divide.";
+const TWO_PANES: &str = "Ya hay dos paneles: Ctrl+B x cierra el enfocado.";
+/// The way out the status bar offers while the terminal has the keys, and while the chat has them (Ctrl+B there gives
+/// them back to the terminal; it is no prefix).
+const WAY_OUT: &str = "Ctrl+B prefijo · Ctrl+] volver";
+const WAY_OUT_OF_CHAT: &str = "Ctrl+B terminal · Ctrl+] volver";
+/// The smallest screen (columns, rows) a pane gives its terminal. A smaller pane resizes nothing, since a host terminal
+/// shrunk to a few cells garbles what the child draws; it says `TOO_SMALL` instead.
+const MIN_SCREEN: (u16, u16) = (20, 4);
+/// What a pane without room for `MIN_SCREEN` shows, and the attached screen when the layout itself has no room.
+pub(crate) const TOO_SMALL: &str = "pantalla demasiado pequeña: agranda la ventana para ver la terminal";
+
+/// Ctrl+B, the prefix (tmux's): as a letter of either case or as the control character itself, never with Alt.
+pub(crate) fn is_prefix(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('b' | 'B' | '\u{2}'))
+}
+
+/// The character of a key after the prefix, whatever Shift or AltGr (reported as Ctrl+Alt) it took to type it: `%`, `?`
+/// or `[` need them on many layouts. A key with Ctrl alone or Alt alone is no character.
+fn typed(key: KeyEvent) -> Option<char> {
+    let mods = key.modifiers.difference(KeyModifiers::SHIFT);
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Char(c) if mods.is_empty() || mods == altgr => Some(c),
+        _ => None,
+    }
+}
+
+/// The rows of the pane area: the tab strip on top, the status bar at the bottom, the panes between.
+const CHROME_ROWS: u16 = 2;
+
+/// The frames of `count` panes side by side in the pane `area` (between its tab strip and its status bar).
+fn frames(area: Rect, count: usize) -> Vec<Rect> {
+    let body = Rect::new(area.x, area.y.saturating_add(1), area.width, area.height.saturating_sub(CHROME_ROWS));
+    if count < 2 {
+        return vec![body];
+    }
+    let left = body.width / 2;
+    vec![Rect::new(body.x, body.y, left, body.height), Rect::new(body.x + left, body.y, body.width - left, body.height)]
+}
+
+/// The cells of the child's screen inside a pane's frame (its border taken off).
+fn inside(frame: Rect) -> Rect {
+    frame.inner(Margin::new(1, 1))
+}
+
+/// The size the pane at `index` of `count` panes in `area` gives its terminal (columns, rows).
+fn screen_at(area: Rect, count: usize, index: usize) -> (u16, u16) {
+    let inner = inside(frames(area, count)[index]);
+    (inner.width, inner.height)
+}
+
+/// A screen of `size` is big enough to give the host terminal (`MIN_SCREEN`).
+fn roomy((cols, rows): (u16, u16)) -> bool {
+    cols >= MIN_SCREEN.0 && rows >= MIN_SCREEN.1
+}
+
+/// A pane attaching `session` with a screen of `size`; without room for it the host terminal keeps its size until a
+/// frame with room fits it (`render`).
+fn attach(session: &SessionInfo, size: (u16, u16), config: ClientConfig) -> Pane {
+    if roomy(size) { Pane::open(session, size, config) } else { Pane::unfitted(session, config) }
+}
+
+/// `TOO_SMALL`, wrapped into whatever room there is.
+fn too_small() -> Paragraph<'static> {
+    Paragraph::new(TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true })
+}
+
+/// `t-` and the first characters of a host id, as the status bar names a terminal.
+fn short(id: &str) -> String {
+    format!("t-{}", id.chars().take(8).collect::<String>())
+}
+
+impl Attached {
+    /// Attaches `session` into a pane of `area` (the pane area of the attached layout, empty when the screen has no room
+    /// for that layout).
+    pub(crate) fn open(session: &SessionInfo, area: Rect, config: ClientConfig) -> Self {
+        let pane = attach(session, screen_at(area, 1, 0), config.clone());
+        Self {
+            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false,
+            history_mode: false, search: None, query: None, config, leaving: Vec::new(), area, aliases: Default::default(),
+        }
+    }
+
+    /// The terminal the keys go to.
+    pub(crate) fn current(&self) -> &Pane {
+        &self.panes[self.focused]
+    }
+
+    /// The chat's input takes the keys; the chat comes back on screen if the pane was zoomed.
+    pub(crate) fn focus_chat(&mut self) {
+        self.focus = Focus::Chat;
+        self.zoom = false;
+        self.prefix = false;
+    }
+
+    /// The focused pane takes the keys again.
+    pub(crate) fn focus_terminal(&mut self) {
+        self.focus = Focus::Terminal;
+    }
+
+    /// A mouse event at screen cells. Over a pane's cells: a child that asked for the mouse gets it at its own cells
+    /// (the passthrough's encoding); otherwise the wheel moves that pane's history, a left press anchors a selection of
+    /// its cells and a right click pastes. A press also gives that pane the keys. Anywhere else it is the loop's.
+    pub(crate) fn mouse(&mut self, event: MouseEvent) -> Pointer {
+        let at = ratatui::layout::Position::new(event.column, event.row);
+        let found = frames(self.area, self.panes.len()).into_iter().map(inside).enumerate().find(|(_, inner)| inner.contains(at));
+        let Some((index, inner)) = found else { return Pointer::Pass };
+        let press = matches!(event.kind, MouseEventKind::Down(_));
+        let moved = press && (index != self.focused || self.focus != Focus::Terminal);
+        if press {
+            self.focused = index;
+            self.focus = Focus::Terminal;
+            self.prefix = false;
+        }
+        let pane = &mut self.panes[index];
+        let modes = pane.term().modes();
+        if modes.mouse != 0 {
+            let local = MouseEvent { column: event.column - inner.x, row: event.row - inner.y, ..event };
+            let bytes = modes.mouse_input(local);
+            if let Err(note) = if bytes.is_empty() { Ok(()) } else { pane.send(bytes) } {
+                self.hint = Some(note.into());
+                return Pointer::Redraw;
+            }
+            return if moved { Pointer::Redraw } else { Pointer::Taken };
+        }
+        let history = pane.history();
+        match event.kind {
+            MouseEventKind::ScrollUp if pane.scroll < history => {
+                pane.scroll = (pane.scroll + WHEEL_ROWS).min(history);
+                Pointer::Redraw
+            }
+            MouseEventKind::ScrollDown if pane.scroll > 0 => {
+                pane.scroll = pane.scroll.saturating_sub(WHEEL_ROWS);
+                Pointer::Redraw
+            }
+            MouseEventKind::Down(MouseButton::Left) => Pointer::Select(inner),
+            MouseEventKind::Down(MouseButton::Right) => Pointer::Paste,
+            _ if moved => Pointer::Redraw,
+            _ => Pointer::Taken,
+        }
+    }
+
+    /// Output, an exit or a problem arrived in any pane since the last call: the frame must be drawn again.
+    pub(crate) fn take_dirty(&self) -> bool {
+        self.panes.iter().fold(false, |dirty, pane| pane.take_dirty() || dirty)
+    }
+
+    /// Detaches every pane. The workers are handed back so Aether can wait for them when it quits.
+    pub(crate) fn close(self) -> Vec<JoinHandle<()>> {
+        let mut workers = self.leaving;
+        workers.extend(self.panes.into_iter().filter_map(Pane::detach));
+        workers
+    }
+
+    /// A key while the terminal has the focus. `hosted` is every terminal the host lists, in the radar's order: where
+    /// `Ctrl+B n`, `p` and `%` find the next one.
+    pub(crate) fn key(&mut self, key: KeyEvent, hosted: &[SessionInfo]) -> Outcome {
+        // Windows reports releases too: only presses (and repeats) act, so a release never takes the prefix.
+        if key.kind == KeyEventKind::Release {
+            return Outcome::None;
+        }
+        let had_hint = self.hint.take().is_some();
+        // Ctrl+] is the passthrough's own way out: `input` has no bytes for it. It works after the prefix too.
+        let Some(bytes) = self.current().term().modes().input(Event::Key(key)) else {
+            return Outcome::Detach(DETACHED.into());
+        };
+        if std::mem::take(&mut self.prefix) {
+            return self.command(key, bytes, hosted);
+        }
+        if is_prefix(key) {
+            self.prefix = true;
+            return Outcome::Redraw;
+        }
+        // Ctrl+C stays the child's in the history mode too (S7): the one press leaves the mode, search included, for the
+        // live screen and is sent.
+        let left = self.history_mode && bytes == [3];
+        if self.history_mode && !left {
+            return self.history_key(key);
+        }
+        if left {
+            self.history_mode = false;
+            self.search = None;
+        }
+        let snapped = std::mem::take(&mut self.panes[self.focused].scroll) > 0;
+        let sent = if bytes.is_empty() { Outcome::None } else { self.deliver(bytes) };
+        if sent == Outcome::None && (had_hint || snapped || left) { Outcome::Redraw } else { sent }
+    }
+
+    /// A paste while the terminal has the focus: its text goes to the child, bracketed when the child asked for it.
+    pub(crate) fn paste(&mut self, text: &str) -> Outcome {
+        self.hint = None;
+        let bytes = self.current().term().paste(text);
+        // A paste is typing: it ends the history mode and goes back to the live screen.
+        self.history_mode = false;
+        self.search = None;
+        self.panes[self.focused].scroll = 0;
+        match self.deliver(bytes) {
+            Outcome::None => Outcome::Redraw,
+            other => other,
+        }
+    }
+
+    /// Queues `bytes` for the focused child, or says why not.
+    fn deliver(&mut self, bytes: Vec<u8>) -> Outcome {
+        let pane = &self.panes[self.focused];
+        let exit = pane.term().exit;
+        let refused = match exit {
+            Some(code) => Some(format!("{}: no recibe teclas. Ctrl+] para volver.", ended(code))),
+            None => pane.send(bytes).err().map(str::to_owned),
+        };
+        match refused {
+            Some(note) => self.say(note),
+            None => Outcome::None,
+        }
+    }
+
+    /// What the loop has to say in the status bar until the next key (what `Ctrl+B y` copied).
+    pub(crate) fn tell(&mut self, note: impl Into<String>) {
+        self.hint = Some(note.into());
+    }
+
+    /// Puts `note` in the status bar until the next key.
+    fn say(&mut self, note: impl Into<String>) -> Outcome {
+        self.hint = Some(note.into());
+        Outcome::Redraw
+    }
+
+    /// The key after the prefix (`bytes` is what it would have sent the child). Anything without a command is dropped
+    /// with a hint, never sent.
+    fn command(&mut self, key: KeyEvent, bytes: Vec<u8>, hosted: &[SessionInfo]) -> Outcome {
+        if is_prefix(key) {
+            return self.deliver(bytes);
+        }
+        match (key.code, typed(key)) {
+            (KeyCode::Tab, _) | (_, Some('c')) => {
+                self.focus_chat();
+                Outcome::FocusChat
+            }
+            (_, Some('n')) => self.cycle(1, hosted),
+            (_, Some('p')) => self.cycle(-1, hosted),
+            (_, Some('%')) => self.split(hosted),
+            (KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down, _) | (_, Some('o')) => {
+                if self.panes.len() < 2 {
+                    return self.say(NO_SPLIT);
+                }
+                self.focused = 1 - self.focused;
+                Outcome::Redraw
+            }
+            (_, Some('x')) => {
+                if self.panes.len() < 2 {
+                    return Outcome::Detach(DETACHED.into());
+                }
+                let closed = self.panes.remove(self.focused);
+                self.leaving.extend(closed.detach());
+                self.focused = 0;
+                Outcome::Redraw
+            }
+            (_, Some('z')) => {
+                self.zoom = !self.zoom;
+                Outcome::Redraw
+            }
+            (_, Some('[')) => {
+                self.history_mode = true;
+                Outcome::Redraw
+            }
+            (_, Some('d')) => Outcome::Detach(DETACHED.into()),
+            // What the focused pane shows: the live screen, or the rows of its history in view (S5).
+            (_, Some('y')) => {
+                let pane = &self.panes[self.focused];
+                let mut term = pane.term();
+                // The rows the last frame showed: history that grew since then pushed them further back (`render`).
+                let back = if pane.scroll > 0 { pane.scroll + term.history().saturating_sub(pane.seen) } else { 0 };
+                Outcome::Copy(term.text(back))
+            }
+            (_, Some('?')) => self.say(PREFIX_HELP),
+            _ => self.say(PREFIX_UNKNOWN),
+        }
+    }
+
+    /// A key in the history mode (`Ctrl+B [`): it moves through the focused pane's history, searches it (`/`, then `n`
+    /// for the next older match), and `q` or Esc go back to the live screen. Nothing reaches the child.
+    fn history_key(&mut self, key: KeyEvent) -> Outcome {
+        if let Some(search) = self.search.as_mut() {
+            match key.code {
+                KeyCode::Enter => {
+                    let query = self.search.take().unwrap_or_default();
+                    return self.find(query);
+                }
+                KeyCode::Esc => self.search = None,
+                KeyCode::Backspace => { search.pop(); }
+                _ => {
+                    if let Some(c) = typed(key) {
+                        search.push(c);
+                    }
+                }
+            }
+            return Outcome::Redraw;
+        }
+        let pane = &self.panes[self.focused];
+        let (scroll, history, page) = (pane.scroll, pane.history(), usize::from(pane.size.1.max(1)));
+        let next = match (key.code, typed(key)) {
+            (KeyCode::PageUp, _) => (scroll + page).min(history),
+            (KeyCode::PageDown, _) => scroll.saturating_sub(page),
+            (KeyCode::Up, _) => (scroll + 1).min(history),
+            (KeyCode::Down, _) => scroll.saturating_sub(1),
+            (KeyCode::Home, _) => history,
+            (KeyCode::End, _) => 0,
+            (KeyCode::Esc, _) | (_, Some('q')) => {
+                self.history_mode = false;
+                0
+            }
+            (_, Some('/')) => {
+                self.search = Some(String::new());
+                return Outcome::Redraw;
+            }
+            (_, Some('n')) => match self.query.clone() {
+                Some(query) => return self.find(query),
+                None => return self.say(HISTORY_HELP),
+            },
+            _ => return self.say(HISTORY_HELP),
+        };
+        self.panes[self.focused].scroll = next;
+        Outcome::Redraw
+    }
+
+    /// Shows the nearest row older than the top of the view that holds `query`, or says there is none.
+    fn find(&mut self, query: String) -> Outcome {
+        if query.is_empty() {
+            return Outcome::Redraw;
+        }
+        let pane = &self.panes[self.focused];
+        let found = pane.term().find(pane.scroll, &query);
+        self.query = Some(query.clone());
+        match found {
+            Some(back) => {
+                self.panes[self.focused].scroll = back;
+                Outcome::Redraw
+            }
+            None => self.say(format!("sin más coincidencias para «{query}» (n busca otra vez, q sale)")),
+        }
+    }
+
+    /// The hosted terminal `step` places after (or before) the focused one in `hosted`, skipping the one the other pane
+    /// shows; `None` when there is no other.
+    fn neighbour(&self, step: isize, hosted: &[SessionInfo]) -> Option<SessionInfo> {
+        let current = &self.current().id;
+        let other = (self.panes.len() == 2).then(|| &self.panes[1 - self.focused].id);
+        let choices: Vec<&SessionInfo> = hosted.iter().filter(|s| Some(&s.id) != other).collect();
+        let at = choices.iter().position(|s| &s.id == current);
+        let len = choices.len() as isize;
+        let next = match at {
+            Some(at) => (at as isize + step).rem_euclid(len.max(1)),
+            None => 0,
+        };
+        choices.get(next as usize).filter(|s| &s.id != current).map(|s| (*s).clone())
+    }
+
+    /// `Ctrl+B n` / `p`: the focused pane detaches its terminal and attaches the next (or previous) hosted one.
+    fn cycle(&mut self, step: isize, hosted: &[SessionInfo]) -> Outcome {
+        let Some(next) = self.neighbour(step, hosted) else { return self.say(NO_OTHER) };
+        // The size of the focused pane's frame in the last frame: none on a screen without room for it.
+        let pane = attach(&next, screen_at(self.area, self.panes.len(), self.focused), self.config.clone());
+        let old = std::mem::replace(&mut self.panes[self.focused], pane);
+        self.leaving.extend(old.detach());
+        Outcome::Redraw
+    }
+
+    /// `Ctrl+B %`: a second pane beside the first with the next hosted terminal, which takes the focus.
+    fn split(&mut self, hosted: &[SessionInfo]) -> Outcome {
+        if self.panes.len() == 2 {
+            return self.say(TWO_PANES);
+        }
+        let Some(next) = self.neighbour(1, hosted) else { return self.say(NO_OTHER) };
+        // The right half of the last frame; the next frame fits the left pane to its half.
+        self.panes.push(attach(&next, screen_at(self.area, 2, 1), self.config.clone()));
+        self.focused = 1;
+        Outcome::Redraw
+    }
+
+    /// Draws the view into the pane `area`: the tab strip, the panes, the status bar. Each pane's terminal gets the size
+    /// of its frame first, so the child redraws for what is shown; a frame without room for `MIN_SCREEN` resizes nothing
+    /// and says `TOO_SMALL`. While the terminal has the focus the cursor is the child's.
+    pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, hosted: &[SessionInfo]) {
+        self.area = area;
+        if area.height <= CHROME_ROWS + 2 || area.width < 4 {
+            frame.render_widget(too_small(), area);
+            return;
+        }
+        frame.render_widget(Paragraph::new(self.tabs(hosted)).style(Style::new().bg(theme::SURFACE)), Rect::new(area.x, area.y, area.width, 1));
+        let count = self.panes.len();
+        for (i, outer) in frames(area, count).into_iter().enumerate() {
+            let inner = inside(outer);
+            let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
+            let pane = &mut self.panes[i];
+            frame.render_widget(theme::panel(&pane.program, halo), outer);
+            if !roomy((inner.width, inner.height)) {
+                frame.render_widget(too_small(), inner);
+                continue;
+            }
+            pane.fit(inner.width, inner.height);
+            // Rows that went into the history since the last frame while the user reads back keep what they read in view.
+            let history = pane.history();
+            if pane.scroll > 0 {
+                pane.scroll += history.saturating_sub(pane.seen);
+            }
+            pane.seen = history;
+            let (shown, cursor) = pane::paint(&mut pane.term(), pane.scroll, frame.buffer_mut(), inner);
+            pane.scroll = shown;
+            if let (Some(position), true) = (cursor, i == self.focused && self.focus == Focus::Terminal) {
+                frame.set_cursor_position(position);
+            }
+        }
+        let bar = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+        frame.render_widget(Paragraph::new(self.status()).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), bar);
+    }
+
+    /// The tab strip: every hosted terminal by its short name (the name this computer gave it, else its program), the
+    /// attached ones lit, the focused one brightest.
+    fn tabs(&self, hosted: &[SessionInfo]) -> Line<'static> {
+        let mut spans = Vec::new();
+        let mut names: Vec<(&str, &str)> = hosted.iter().map(|s| (s.id.as_str(), s.program.as_str())).collect();
+        // A terminal the host stopped listing is still on screen until it is detached.
+        for pane in &self.panes {
+            if !names.iter().any(|(id, _)| *id == pane.id) {
+                names.push((&pane.id, &pane.program));
+            }
+        }
+        for (n, (id, program)) in names.iter().enumerate() {
+            let style = match self.panes.iter().position(|p| p.id == *id) {
+                Some(i) if i == self.focused => Style::new().fg(theme::CANVAS).bg(theme::CYAN).add_modifier(Modifier::BOLD),
+                Some(_) => Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD),
+                None => Style::new().fg(theme::MUTED),
+            };
+            let name = self.aliases.get(*id).map_or(*program, String::as_str);
+            spans.push(Span::styled(format!(" {}:{name} ", n + 1), style));
+            spans.push(Span::raw(" "));
+        }
+        Line::from(spans)
+    }
+
+    /// The status bar of the focused pane: the name this computer gave it (`/alias`), program and title, `t-<id>`, vivo
+    /// or finalizado (código), the history it shows, where the keys go, then the hint of the last key or the way out.
+    pub(crate) fn status(&self) -> Line<'static> {
+        let pane = self.current();
+        let term = pane.term();
+        let muted = Style::new().fg(theme::MUTED);
+        let title = term.parser.callbacks().title.clone().unwrap_or_else(|| pane.title.clone());
+        let name = if title.is_empty() || title == pane.program { pane.program.clone() } else { format!("{} · {title}", pane.program) };
+        let name = match self.aliases.get(&pane.id) {
+            Some(alias) => format!("{alias} · {name}"),
+            None => name,
+        };
+        let (state, accent) = match (term.exit, &term.problem) {
+            (Some(code), _) => (ended(code), theme::AMBER),
+            (None, Some(_)) => ("desconectada".to_owned(), theme::RUBY),
+            (None, None) => ("vivo".to_owned(), theme::EMERALD),
+        };
+        let mut spans = vec![
+            Span::styled(format!(" {name} "), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(short(&pane.id), muted),
+            theme::divider(),
+            Span::styled(state, Style::new().fg(accent).add_modifier(Modifier::BOLD)),
+        ];
+        if pane.scroll > 0 {
+            spans.push(theme::divider());
+            spans.push(Span::styled(format!("historial −{}", pane.scroll), Style::new().fg(theme::AMBER)));
+        }
+        if self.history_mode {
+            spans.push(theme::divider());
+            spans.push(Span::styled("modo historial", Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+        }
+        spans.push(theme::divider());
+        spans.push(Span::styled(if self.focus == Focus::Terminal { "foco: terminal" } else { "foco: chat" }, Style::new().fg(theme::CYAN)));
+        spans.push(theme::divider());
+        if self.prefix {
+            spans.push(Span::styled(PREFIX_ARMED, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)));
+        } else if let Some(search) = &self.search {
+            spans.push(Span::styled(format!("buscar: {search}▏ (Enter busca, Esc cancela)"), Style::new().fg(theme::CYAN)));
+        } else {
+            match self.hint.as_deref().or(term.problem.as_deref()).or(term.notice()) {
+                Some(hint) => spans.push(Span::styled(hint.to_owned(), Style::new().fg(theme::AMBER))),
+                None if self.history_mode => spans.push(Span::styled(HISTORY_HELP, muted)),
+                None if self.focus == Focus::Chat => spans.push(Span::styled(WAY_OUT_OF_CHAT, muted)),
+                None => spans.push(Span::styled(WAY_OUT, muted)),
+            }
+        }
+        Line::from(spans)
+    }
+}
+
+/// «finalizado (código N)», or without a code when the host does not know it.
+fn ended(code: Option<i64>) -> String {
+    match code {
+        Some(code) => format!("finalizado (código {code})"),
+        None => "finalizado".to_owned(),
+    }
+}

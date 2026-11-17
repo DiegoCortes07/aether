@@ -20,7 +20,7 @@ fn hosted_terminal_open_is_a_navigation_action_not_chat_text() {
     let mut input = typing();
     assert_eq!(input.handle(ch('o')), Action::Redraw);
     assert_eq!(input.input, "o");
-    assert_eq!(State::default().handle(ctrl_c()), Action::Quit);
+    assert_eq!(State::default().handle(ctrl_c()), Action::QuitArmed, "terminal-manager S7: the first press only arms the quit");
 }
 
 fn typing() -> State {
@@ -161,7 +161,8 @@ fn navigation_table() {
         (ch('i'), Action::FocusInput),
         (key(K::Tab), Action::ToggleGroup),
         (ch(' '), Action::ToggleGroup),
-        (ch('x'), Action::None),
+        // `x` closes the selected terminal since terminal-manager S8 (rule 21); `z` is still no key of the radar.
+        (ch('z'), Action::None),
         (key(K::Esc), Action::None),
     ];
     for (k, want) in rows {
@@ -220,13 +221,16 @@ fn shift_letter_inserts_the_uppercase_char() {
 }
 
 #[test]
-fn ctrl_c_quits_from_every_focus_and_mode() {
+fn ctrl_c_quits_from_every_focus_and_mode_on_the_second_press() {
+    // terminal-manager S7 (it used to quit on the first press): with nothing typed and no turn running, the first press
+    // arms the quit and the second quits.
     let upper = ev(K::Char('C'), M::CONTROL | M::SHIFT, Kind::Press);
     for k in [ctrl_c(), upper] {
-        assert_eq!(State::default().handle(k), Action::Quit);
-        assert_eq!(typing().handle(k), Action::Quit);
-        assert_eq!(commanding().handle(k), Action::Quit);
-        assert_eq!(with_modal().handle(k), Action::Quit);
+        for mut s in [State::default(), typing(), commanding(), with_modal()] {
+            assert_eq!(s.handle(k), Action::QuitArmed, "{k:?}");
+            assert_eq!(s.quit_hint(), Some(QUIT_HINT));
+            assert_eq!(s.handle(k), Action::Quit, "{k:?}");
+        }
     }
     let mut s = typing();
     s.handle(ctrl_c());
@@ -293,9 +297,11 @@ fn alt_and_ctrl_combos_insert_nothing_in_input() {
         assert_eq!(s.handle(ev(K::Char('q'), mods, Kind::Press)), Action::None, "{mods:?}");
         assert_eq!(s.input, "");
     }
+    // A word jump with no word to jump over moves nothing; Alt+Enter is a line break now (terminal-manager S2, tested there).
     let mut s = typing();
     assert_eq!(s.handle(ev(K::Left, M::CONTROL, Kind::Press)), Action::None);
-    assert_eq!(s.handle(ev(K::Enter, M::ALT, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Char('q'), M::CONTROL | M::SHIFT, Kind::Press)), Action::None);
+    assert_eq!(s.input, "");
 }
 
 #[test]
@@ -438,12 +444,13 @@ fn alt_keys_do_nothing_in_the_modal() {
 
 #[test]
 fn paste_strips_control_characters_in_input_focus() {
-    // tui-five-adjustments S5: a line break or a tab inside the text is one space (the input is one line); the breaks at
-    // its ends go, and every other control character is dropped.
+    // terminal-manager S1 (supersedes the one-line flattening of tui-five-adjustments S5): three lines are a chip, whose
+    // text keeps its line breaks (as `\n`) and tabs and loses every other control character.
     let mut s = typing();
     s.handle(ch('>'));
     assert_eq!(s.paste("\r\na\tb\r\n\r\nc\u{1b}[31m\u{7f}ñ\r\n"), Action::Redraw);
-    assert_eq!(s.input, ">a b c[31mñ");
+    assert_eq!(s.input.chars().count(), 2, "«>» and the chip");
+    assert_eq!(s.text(), ">\na\tb\n\nc[31mñ\n");
     assert_eq!(s.cursor, s.input.len());
 }
 
@@ -788,12 +795,14 @@ fn a_bare_slash_lists_every_command_in_a_plain_line_in_command_mode_and_with_the
 
 #[test]
 fn the_list_filters_by_the_prefix_of_the_first_word_ignoring_case() {
-    assert_eq!(listed(&slashing("/pr")), ["provider"]);
-    assert_eq!(listed(&slashing("/PR")), ["provider"]);
-    assert_eq!(listed(&slashing("/m")), ["model"]);
+    // Every command whose name starts with the word, in the table's order.
+    assert_eq!(listed(&slashing("/pr")), ["provider", "project", "profile", "prompt"]);
+    assert_eq!(listed(&slashing("/PR")), ["provider", "project", "profile", "prompt"]);
+    assert_eq!(listed(&slashing("/prov")), ["provider"]);
+    assert_eq!(listed(&slashing("/mo")), ["model"]);
     let mut s = commanding();
     type_str(&mut s, "pr");
-    assert_eq!(listed(&s), ["provider"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"]);
 }
 
 #[test]
@@ -824,7 +833,7 @@ fn up_and_down_choose_a_suggestion_and_clamp_at_both_ends_without_touching_the_i
     assert_eq!(s.handle(key(K::Up)), Action::None, "clamped at the first");
     assert_eq!(s.handle(key(K::Down)), Action::Redraw);
     assert_eq!(chosen(&s), Some(1));
-    for _ in 0..10 {
+    for _ in 0..COMMANDS.len() {
         s.handle(key(K::Down));
     }
     assert_eq!(chosen(&s), Some(COMMANDS.len() - 1), "clamped at the last");
@@ -928,9 +937,9 @@ fn esc_in_command_mode_hides_the_popup_first_and_then_drops_the_command() {
 #[test]
 fn enter_runs_a_complete_word_and_completes_a_partial_one_never_running_a_suggestion() {
     let mut s = slashing("/pro");
-    s.handle(key(K::Down)); // the choice is `key`, the line is still `/pro`
+    s.handle(key(K::Down)); // `pro` lists provider, project, profile: the choice is `project`, the line is still `/pro`
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "T1: `pro` is not a command, Enter completes the chosen one");
-    assert_eq!(s.input, "/provider ", "the chosen one is `provider`, the only match of `pro`");
+    assert_eq!(s.input, "/project ", "the chosen one, not the first match");
     let mut s = commanding();
     type_str(&mut s, "pro");
     assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
@@ -960,7 +969,8 @@ fn the_shortcut_letters_stay_text_while_the_popup_is_open() {
 fn a_paste_opens_the_popup_like_typing() {
     let mut s = typing();
     s.paste("/pr");
-    assert_eq!(listed(&s), ["provider"]);
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"]);
+    assert_eq!(listed(&s), listed(&slashing("/pr")), "the same list as typing it");
 }
 
 #[test]
@@ -974,7 +984,7 @@ fn the_popup_is_hidden_during_secret_entry_and_while_the_modal_is_open() {
     s.modal = Some(Modal::Provider);
     assert!(s.preview().is_none());
     s.close_modal();
-    assert_eq!(listed(&s), ["provider"], "back after the modal");
+    assert_eq!(listed(&s), ["provider", "project", "profile", "prompt"], "back after the modal");
 }
 
 #[test]
@@ -997,6 +1007,22 @@ fn a_click_fills_the_input_like_tab_and_refuses_an_index_that_is_not_listed() {
     let mut s = slashing("/provider ");
     assert!(!s.complete(0), "a usage hint is not a suggestion");
     assert_eq!(s.input, "/provider ");
+}
+
+#[test]
+fn slash_keys_opens_the_help_window_as_question_mark_does_and_with_an_argument_stays_a_command() {
+    for line in ["/keys", "/KEYS "] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::OpenHelp, "{line:?}");
+        assert_eq!((s.modal, s.help_scroll(), s.input.as_str()), (Some(Modal::Legend), 0, ""), "{line:?}");
+    }
+    let mut s = commanding();
+    assert_eq!(enter_key(&mut s, "keys"), Action::OpenHelp, "`:keys` too");
+    assert_eq!(s.modal, Some(Modal::Legend));
+    // Anything after the word is not the help window: the line goes on as a command, and the chat says its usage.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/keys todas"), Action::Command("keys todas".into()));
+    assert!(s.modal.is_none());
 }
 
 #[test]
@@ -1095,14 +1121,18 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((s.input.as_str(), chosen(&s)), ("", None));
     type_str(&mut s, "/");
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
-    assert_eq!(press_all(&mut s, &[K::Down; 6]), Action::None, "clamped at the last one");
-    assert_eq!(chosen(&s), Some(5));
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
-    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(press_all(&mut s, &vec![K::Down; COMMANDS.len()]), Action::None, "clamped at the last one");
+    assert_eq!(chosen(&s), Some(COMMANDS.len() - 1));
+    // Back up to the last command that takes an argument (`clear`, the last row, takes none): its completed line is a
+    // hint row, where Tab has nothing left to do.
+    let target = COMMANDS.iter().rposition(|c| c.takes_args).expect("a command with arguments");
+    assert!(target < COMMANDS.len() - 1, "at least one Up");
+    for _ in target..COMMANDS.len() - 1 {
+        assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    }
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
     assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
-    assert_eq!(s.input, "/login ");
+    assert_eq!(s.input, format!("/{} ", COMMANDS[target].name));
     // The first Enter after a Tab on /model (it waits for a name) runs it bare; the line is then empty and free again.
     let mut s = slashing("/mo");
     press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);
@@ -1163,7 +1193,8 @@ fn with_a_window_open_esc_the_arrows_the_page_keys_and_enter_act_on_the_window()
     // Every other navigation key keeps its meaning with a window open.
     let kept = [
         (ch('q'), Action::Quit),
-        (ctrl_c(), Action::Quit),
+        // terminal-manager S7: the first Ctrl+C arms the quit there as anywhere.
+        (ctrl_c(), Action::QuitArmed),
         (ch(' '), Action::ToggleGroup),
         (key(K::Tab), Action::ToggleGroup),
         (ch('i'), Action::FocusInput),
@@ -1258,12 +1289,17 @@ fn enter_on_effort_runs_it_as_a_command() {
     assert_eq!(s.handle(key(K::Enter)), Action::Command("effort high".into()));
 }
 
-// ---- tui-constelacion S8: `!` (the next line that needs the user) and `?` (the legend of the sky) ----
+// ---- tui-constelacion S8 and terminal-manager S10: `!` (the next line that needs the user) and `?`/F1 (the help) ----
 
-fn with_legend() -> State {
+fn with_help() -> State {
     let mut s = State::default();
-    assert_eq!(s.handle(ch('?')), Action::OpenLegend);
+    assert_eq!(s.handle(ch('?')), Action::OpenHelp);
+    s.help_bounds = (40, 10);
     s
+}
+
+fn f1() -> KeyEvent {
+    key(K::F(1))
 }
 
 /// What a key may have moved besides the action it returned: focus, typed text, command mode, the open modal.
@@ -1286,11 +1322,12 @@ fn bang_in_navigation_asks_for_the_next_line_that_needs_the_user_and_moves_no_ke
 }
 
 #[test]
-fn question_mark_in_navigation_opens_the_legend_and_changes_nothing_else() {
+fn question_mark_in_navigation_opens_the_help_and_changes_nothing_else() {
     for k in [ch('?'), ev(K::Char('?'), M::SHIFT, Kind::Press)] {
         let mut s = State::default();
-        assert_eq!(s.handle(k), Action::OpenLegend, "{k:?}");
+        assert_eq!(s.handle(k), Action::OpenHelp, "{k:?}");
         assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
+        assert_eq!(s.help_scroll(), 0, "it opens at its top");
     }
     for k in [ev(K::Char('?'), M::ALT, Kind::Press), ev(K::Char('?'), M::CONTROL, Kind::Press), ev(K::Char('?'), M::NONE, Kind::Repeat), ev(K::Char('?'), M::NONE, Kind::Release)] {
         let mut s = State::default();
@@ -1300,48 +1337,129 @@ fn question_mark_in_navigation_opens_the_legend_and_changes_nothing_else() {
 }
 
 #[test]
-fn any_key_closes_the_legend_and_does_nothing_else() {
-    // Every key that means something in navigation, a modal or the input, and a few that mean nothing anywhere.
+fn f1_opens_the_help_from_every_focus_and_types_nothing() {
+    // terminal-manager S10: «F1 opens it from any focus (also in input focus, without typing anything)».
+    let mut drafted = typing();
+    type_str(&mut drafted, "hola");
+    let mut window = State::default();
+    window.window = true;
+    let mut secret = typing();
+    type_str(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(key(K::Enter)), Action::SecretStart);
+    for (what, mut s) in [("navigation", State::default()), ("input", typing()), ("draft", drafted), ("command", commanding()), ("window", window), ("secret", secret)] {
+        let before = (s.focus, s.input.clone(), s.cursor, s.command_mode, s.secret.as_ref().map(|secret| secret.bullets()));
+        assert_eq!(s.handle(f1()), Action::OpenHelp, "{what}");
+        assert_eq!(s.modal, Some(Modal::Legend), "{what}");
+        assert_eq!((s.focus, s.input.clone(), s.cursor, s.command_mode, s.secret.as_ref().map(|secret| secret.bullets())), before, "{what}: nothing typed, nothing moved");
+        // F1 closes it again, and the focus is where it was.
+        assert_eq!(s.handle(f1()), Action::CloseHelp, "{what}");
+        assert_eq!((s.modal, s.focus), (None, before.0), "{what}");
+    }
+    // A held F1 opens nothing; under the picker it does nothing (the picker keeps its keys).
+    assert_eq!(State::default().handle(ev(K::F(1), M::NONE, Kind::Repeat)), Action::None);
+    let mut picker = with_modal();
+    assert_eq!(picker.handle(f1()), Action::None);
+    assert_eq!(picker.modal, Some(Modal::Provider));
+}
+
+#[test]
+fn esc_q_question_mark_and_f1_close_the_help_and_nothing_else_does_anything() {
+    for k in [key(K::Esc), ch('q'), ch('?'), ev(K::Char('?'), M::SHIFT, Kind::Press), f1()] {
+        let mut s = with_help();
+        assert_eq!(s.handle(k), Action::CloseHelp, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{k:?}: the help closed and nothing else moved");
+    }
+    // Every key that means something in navigation, a modal or the input, and a few that mean nothing anywhere: under
+    // the help they do nothing at all (no accidental action), and the window stays open.
     let keys = [
-        ch('q'), ch('j'), ch('k'), ch('m'), ch('i'), ch('/'), ch(':'), ch('!'), ch('?'), ch(' '), ch('0'), ch('1'), ch('4'), ch('x'), ch('ñ'),
-        key(K::Tab), key(K::Enter), key(K::Esc), key(K::Up), key(K::Down), key(K::PageUp), key(K::PageDown), key(K::Home), key(K::End), key(K::Backspace), key(K::F(1)),
-        ev(K::Char('x'), M::ALT, Kind::Press), ev(K::Up, M::CONTROL, Kind::Press), ev(K::Char('?'), M::SHIFT, Kind::Press),
+        ch('m'), ch('i'), ch('/'), ch(':'), ch('!'), ch(' '), ch('0'), ch('1'), ch('4'), ch('x'), ch('o'), ch('O'), ch('y'), ch('ñ'),
+        key(K::Tab), key(K::Enter), key(K::Backspace), key(K::Left), key(K::Right),
+        ev(K::Char('x'), M::ALT, Kind::Press), ev(K::Char('v'), M::CONTROL, Kind::Press), ev(K::Char('x'), M::CONTROL, Kind::Press),
     ];
     for k in keys {
-        let mut s = with_legend();
-        assert_eq!(s.handle(k), Action::CloseLegend, "{k:?}");
-        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "{k:?}: the legend closed and nothing else moved");
+        let mut s = with_help();
+        assert_eq!(s.handle(k), Action::None, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)), "{k:?}");
         assert!(s.secret.is_none() && s.preview().is_none(), "{k:?}");
     }
-    // The second press of the same key does what it always did: the legend took only the first.
-    let mut s = with_legend();
+    // The key after the one that closed it is an ordinary key again.
+    let mut s = with_help();
     s.handle(ch('q'));
     assert_eq!(s.handle(ch('q')), Action::Quit);
 }
 
 #[test]
-fn only_a_press_closes_the_legend_and_ctrl_c_still_quits_from_it() {
-    // A held `?` opens the legend once: its repeats, and the release, leave it open (rule 1).
-    for k in [ev(K::Char('?'), M::SHIFT, Kind::Repeat), ev(K::Down, M::NONE, Kind::Repeat), ev(K::PageDown, M::NONE, Kind::Repeat), ev(K::Char('?'), M::SHIFT, Kind::Release), ev(K::Esc, M::NONE, Kind::Release)] {
-        let mut s = with_legend();
+fn the_help_scrolls_with_the_arrows_j_k_and_the_page_keys_within_its_bounds() {
+    let mut s = with_help();
+    assert_eq!(s.handle(key(K::Up)), Action::None, "already at the top");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(ch('j')), Action::Redraw);
+    assert_eq!(s.help_scroll(), 2);
+    assert_eq!(s.handle(ch('k')), Action::Redraw);
+    assert_eq!(s.help_scroll(), 1);
+    assert_eq!(s.handle(key(K::PageDown)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 11, "one page is what the loop measured");
+    for _ in 0..5 {
+        s.handle(key(K::PageDown));
+    }
+    assert_eq!(s.help_scroll(), 40, "never past the last page");
+    assert_eq!(s.handle(key(K::Down)), Action::None, "at the end Down moves nothing, so no extra presses are needed to come back");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 39);
+    assert_eq!(s.handle(key(K::Home)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 0);
+    assert_eq!(s.handle(key(K::End)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 40);
+    assert_eq!(s.handle(key(K::PageUp)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 30);
+    // A smaller screen since the last key: the view is clamped to what it scrolls now.
+    s.help_bounds = (12, 5);
+    assert_eq!(s.help_scroll(), 12);
+    assert_eq!(s.handle(key(K::Down)), Action::None);
+    // Opening it again starts at the top.
+    s.handle(key(K::Esc));
+    s.handle(ch('?'));
+    assert_eq!(s.help_scroll(), 0);
+}
+
+#[test]
+fn a_held_key_scrolls_the_help_but_never_closes_it_and_ctrl_c_still_quits_from_it() {
+    // A held `?` opens the help once: its repeats, and the releases, leave it open (rule 1).
+    for k in [ev(K::Char('?'), M::SHIFT, Kind::Repeat), ev(K::Esc, M::NONE, Kind::Repeat), ev(K::Char('q'), M::NONE, Kind::Repeat), ev(K::F(1), M::NONE, Kind::Repeat), ev(K::Char('?'), M::SHIFT, Kind::Release), ev(K::Esc, M::NONE, Kind::Release)] {
+        let mut s = with_help();
         assert_eq!(s.handle(k), Action::None, "{k:?}");
         assert_eq!(s.modal, Some(Modal::Legend), "{k:?}");
     }
-    let mut s = with_legend();
+    // A held scroll key keeps scrolling.
+    let mut s = with_help();
+    for k in [ev(K::Down, M::NONE, Kind::Repeat), ev(K::Char('j'), M::NONE, Kind::Repeat), ev(K::PageDown, M::NONE, Kind::Repeat)] {
+        assert_eq!(s.handle(k), Action::Redraw, "{k:?}");
+    }
+    assert_eq!(s.help_scroll(), 12);
+    let mut s = with_help();
     assert_eq!(s.paste("hola"), Action::None, "a paste is not a key and types nothing in navigation");
     assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, Some(Modal::Legend)));
-    assert_eq!(s.handle(ctrl_c()), Action::Quit, "rule 2 comes before every modal");
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "rule 2 comes before every modal");
+    assert_eq!(s.modal, Some(Modal::Legend), "the first press leaves the help open");
+    assert_eq!(s.handle(ctrl_c()), Action::Quit);
 }
 
 #[test]
 fn bang_and_question_mark_are_text_in_the_input_in_command_mode_and_in_the_secret_entry() {
     // Plain input (S14): typed, never a shortcut.
     let mut s = typing();
+    for c in ['?', '!'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(key_state(&s), (Focus::Input, "?!".to_owned(), false, None));
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("?!".into()), "and sent as the message they are");
+    // terminal-manager S14 (T5b): a `!` typed FIRST makes a shell line (rule 24); it is still typed, never a shortcut.
+    let mut s = typing();
     for c in ['!', '?'] {
         assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
     }
-    assert_eq!(key_state(&s), (Focus::Input, "!?".to_owned(), false, None));
-    assert_eq!(s.handle(key(K::Enter)), Action::Submit("!?".into()), "and sent as the message they are");
+    assert_eq!((s.focus, s.text(), s.command_mode, s.modal), (Focus::Input, "!?".to_owned(), false, None));
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("?".into()), "Enter hands the line to the shell, never to AETHER");
     // Command mode, from `/` and from its `:` alias.
     for prefix in ['/', ':'] {
         let mut s = State::default();
@@ -1398,4 +1516,1277 @@ fn ctrl_v_asks_for_the_clipboard_in_the_input_and_the_secret_entry_only() {
     let mut modal = typing();
     modal.modal = Some(Modal::Provider);
     assert_eq!(modal.handle(ctrl_v(Kind::Press)), Action::None);
+}
+
+// ---------- terminal-manager S5: y and Y copy in navigation ----------
+
+#[test]
+fn y_copies_the_last_reply_and_shift_y_its_last_code_block_in_navigation_only() {
+    assert_eq!(State::default().handle(ch('y')), Action::CopyReply);
+    assert_eq!(State::default().handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::CopyCode);
+    assert_eq!(State::default().handle(ev(K::Char('y'), M::SHIFT, Kind::Press)), Action::CopyCode, "a host that reports Shift+y in lowercase");
+    assert_eq!(State::default().handle(ch('Y')), Action::CopyCode);
+    let mut window = State { window: true, ..State::default() };
+    assert_eq!(window.handle(ch('y')), Action::CopyReply, "a detail window keeps only its own keys");
+    // In the input both are text (rule 5), and Ctrl or Alt with them is nothing.
+    let mut s = typing();
+    assert_eq!((s.handle(ch('y')), s.handle(ch('Y'))), (Action::Redraw, Action::Redraw));
+    assert_eq!(s.input, "yY");
+    for mods in [M::CONTROL, M::ALT] {
+        assert_eq!(State::default().handle(ev(K::Char('y'), mods, Kind::Press)), Action::None, "{mods:?}");
+    }
+    // A held key copies once.
+    assert_eq!(State::default().handle(ev(K::Char('y'), M::NONE, Kind::Repeat)), Action::None);
+}
+
+#[test]
+fn the_navigation_keys_that_existed_keep_their_actions() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('j')), Action::Move(Dir::Down));
+    assert_eq!(s.handle(ch('k')), Action::Move(Dir::Up));
+    assert_eq!(s.handle(ch('o')), Action::OpenTerminal);
+    assert_eq!(s.handle(ch('O')), Action::OpenRawTerminal);
+    assert_eq!(s.handle(ch('!')), Action::NextAlert);
+    assert_eq!(s.handle(key(K::Enter)), Action::Select);
+    assert_eq!(s.handle(ch('q')), Action::Quit);
+}
+
+// ---------- terminal-manager S3: Alt+V and image chips ----------
+
+#[test]
+fn alt_v_asks_for_the_clipboard_image_in_the_input_only() {
+    let mut s = typing();
+    for mods in [M::ALT, M::ALT | M::SHIFT] {
+        assert_eq!(s.handle(ev(K::Char('v'), mods, Kind::Press)), Action::PasteImage, "{mods:?}");
+    }
+    assert_eq!(s.handle(ev(K::Char('V'), M::ALT | M::SHIFT, Kind::Press)), Action::PasteImage);
+    assert_eq!(s.input, "", "the key itself types nothing");
+    assert_eq!(s.handle(ev(K::Char('v'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "Ctrl+Alt is AltGr: it types the v");
+    assert_eq!(s.input, "v");
+    assert_eq!(State::default().handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "navigation focus");
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "no image in the secret entry");
+    let mut search = typing();
+    search.handle(ev(K::Char('r'), M::CONTROL, Kind::Press));
+    assert_eq!(search.handle(ev(K::Char('v'), M::ALT, Kind::Press)), Action::None, "nor in the history search");
+}
+
+#[test]
+fn an_image_chip_numbers_apart_from_text_chips_and_both_start_over_after_a_send() {
+    let mut s = typing();
+    s.paste(&block(3, "\n"));
+    assert_eq!(s.paste_image("C:\\datos\\pastes\\paste-1-1.png"), Action::Redraw);
+    s.paste(&block(4, "\n"));
+    s.paste_image("C:\\datos\\pastes\\paste-1-2.png");
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Pasted text #1 +2 lines]", "[Image #1]", "[Pasted text #2 +3 lines]", "[Image #2]"]);
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.paste_image("C:\\datos\\pastes\\paste-1-3.png");
+    s.paste(&block(3, "\n"));
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Image #1]", "[Pasted text #1 +2 lines]"], "a new message counts both from 1 again");
+}
+
+#[test]
+fn enter_sends_an_image_chip_as_its_path_apart_from_the_words_around_it() {
+    let mut s = typing();
+    type_str(&mut s, "mira");
+    s.paste_image("C:\\datos\\pastes\\paste-7-1.png");
+    type_str(&mut s, "y dime");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira C:\\datos\\pastes\\paste-7-1.png y dime".into()));
+    // Blanks already around it are kept as they are; a path with a blank is quoted.
+    type_str(&mut s, "ver ");
+    s.paste_image("C:\\Users\\Ana Paz\\pastes\\paste-7-2.png");
+    s.paste_image("C:\\p\\paste-7-3.png");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("ver \"C:\\Users\\Ana Paz\\pastes\\paste-7-2.png\" C:\\p\\paste-7-3.png".into()));
+}
+
+#[test]
+fn an_image_chip_is_one_character_that_backspace_removes_and_undo_brings_back() {
+    let mut s = typing();
+    type_str(&mut s, "a");
+    s.paste_image("C:\\p\\paste-1-1.png");
+    assert_eq!(s.input.chars().count(), 2, "{:?}", s.input);
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("a", "a"), "one Backspace removes the whole chip");
+    assert_eq!(s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press)), Action::Redraw);
+    assert_eq!(s.text(), "a C:\\p\\paste-1-1.png", "Ctrl+Z brings it back, path and all");
+    // A refused message comes back with it.
+    let Action::Submit(text) = s.handle(key(K::Enter)) else { panic!("sent") };
+    s.restore_submitted(&text);
+    assert_eq!(s.input.chars().filter_map(|c| s.chip_label(c)).collect::<Vec<_>>(), ["[Image #1]"]);
+    assert_eq!(s.text(), text);
+}
+
+#[test]
+fn no_image_chip_goes_into_the_secret_entry_the_history_search_a_modal_or_navigation() {
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert!(!secret.takes_image());
+    assert_eq!(secret.paste_image("C:\\p\\x.png"), Action::None);
+    let mut search = typing();
+    search.handle(ev(K::Char('r'), M::CONTROL, Kind::Press));
+    assert!(!search.takes_image());
+    let mut modal = typing();
+    modal.modal = Some(Modal::Provider);
+    assert!(!modal.takes_image());
+    let mut navigation = State::default();
+    assert!(navigation.takes_image(), "the loop focuses the input for a right click");
+    assert_eq!(navigation.paste_image("C:\\p\\x.png"), Action::None, "...and only then is the chip put in");
+    for s in [&secret, &search, &modal, &navigation] {
+        assert_eq!(s.input, "");
+    }
+}
+
+// ---------- terminal-manager S1: paste chips ----------
+
+/// A paste of `lines` lines of 10 characters each, joined by `sep`.
+fn block(lines: usize, sep: &str) -> String {
+    (1..=lines).map(|n| format!("linea {n:04}")).collect::<Vec<_>>().join(sep)
+}
+
+#[test]
+fn a_paste_of_three_lines_is_one_chip_that_is_sent_expanded_exactly() {
+    let mut s = typing();
+    type_str(&mut s, "mira: ");
+    let pasted = block(3, "\n");
+    assert_eq!(s.paste(&pasted), Action::Redraw);
+    assert_eq!(s.input.chars().count(), "mira: ".chars().count() + 1, "the chip is one character of the input: {:?}", s.input);
+    let chip = s.input.chars().last().unwrap();
+    assert_eq!(s.chip_label(chip).as_deref(), Some("[Pasted text #1 +2 lines]"));
+    assert_eq!(s.cursor, s.input.len(), "the cursor is after the chip");
+    assert_eq!(s.text(), format!("mira: {pasted}"));
+    type_str(&mut s, " fin");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(format!("mira: {pasted} fin")), "Enter sends the chip expanded");
+    assert_eq!((s.input.as_str(), s.cursor), ("", 0));
+}
+
+#[test]
+fn a_long_single_line_is_a_chip_counted_in_characters_and_200_characters_stay_inline() {
+    let mut s = typing();
+    s.paste(&"x".repeat(201));
+    let chip = s.input.chars().next().unwrap();
+    assert_eq!((s.input.chars().count(), s.chip_label(chip).as_deref()), (1, Some("[Pasted text #1 · 201 chars]")));
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("x".repeat(201)));
+    let mut s = typing();
+    s.paste(&"x".repeat(200));
+    assert_eq!(s.input, "x".repeat(200), "200 characters are typed inline");
+    // Two long lines: a chip, counted in lines.
+    let mut s = typing();
+    s.paste(&format!("{}\n{}", "a".repeat(150), "b".repeat(150)));
+    assert_eq!(s.chip_label(s.input.chars().next().unwrap()).as_deref(), Some("[Pasted text #1 +1 lines]"));
+}
+
+#[test]
+fn chips_count_from_one_per_draft_and_line_breaks_are_normalised() {
+    let mut s = typing();
+    s.paste(&block(4, "\r\n"));
+    s.paste(&block(3, "\r"));
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Pasted text #1 +3 lines]", "[Pasted text #2 +2 lines]"]);
+    assert_eq!(s.text(), format!("{}{}", block(4, "\n"), block(3, "\n")), "CRLF and a lone CR arrive as \\n");
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.paste(&block(3, "\n"));
+    assert_eq!(s.chip_label(s.input.chars().next().unwrap()).as_deref(), Some("[Pasted text #1 +2 lines]"), "a new message counts from 1 again");
+}
+
+#[test]
+fn one_backspace_or_delete_removes_a_whole_chip_and_the_cursor_jumps_over_it() {
+    let mut s = typing();
+    type_str(&mut s, "a");
+    s.paste(&block(5, "\n"));
+    type_str(&mut s, "b");
+    let chip_end = s.input.len() - 1;
+    assert_eq!(s.handle(key(K::Left)), Action::Redraw);
+    assert_eq!(s.cursor, chip_end);
+    assert_eq!(s.handle(key(K::Left)), Action::Redraw);
+    assert_eq!(s.cursor, 1, "one Left crosses the whole chip");
+    assert_eq!(s.handle(key(K::Delete)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("ab", "ab"), "one Delete removes the chip");
+    s.paste(&block(5, "\n"));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("ab", 1), "one Backspace removes the chip");
+}
+
+#[test]
+fn a_short_paste_is_inline_and_keeps_its_line_breaks_and_tabs() {
+    // Supersedes the flattening of tui-five-adjustments S5: the breaks at the ends go, the ones inside stay.
+    let mut s = typing();
+    s.handle(ch('>'));
+    assert_eq!(s.paste("\r\na\tb\r\nc\u{1b}[31m\u{7f}ñ\r\n"), Action::Redraw);
+    assert_eq!(s.input, ">a\tb\nc[31mñ");
+    assert_eq!(s.cursor, s.input.len());
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(">a\tb\nc[31mñ".into()));
+}
+
+#[test]
+fn nothing_types_a_chip_sentinel_and_a_pasted_one_is_dropped() {
+    let mut s = typing();
+    let sentinel = char::from_u32(0xF0000).unwrap();
+    assert_eq!(s.handle(ch(sentinel)), Action::None);
+    assert_eq!(s.paste(&format!("a{sentinel}b")), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("ab", "ab"));
+}
+
+#[test]
+fn the_secret_entry_takes_a_long_multiline_paste_as_before_without_chips() {
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/key deepseek"), Action::SecretStart);
+    // Long enough for a chip anywhere else (more than 200 characters, three lines), short enough for the buffer.
+    assert_eq!(s.paste(&format!("sk-{}\nmás\r\notra", "x".repeat(220))), Action::Redraw);
+    assert_eq!(s.input, "", "nothing reaches the input");
+    assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(3 + 220 + 3 + 4), "the line breaks are dropped, no chip");
+}
+
+#[test]
+fn a_refused_message_comes_back_with_its_chips_and_cursor() {
+    let mut s = typing();
+    type_str(&mut s, "ver ");
+    s.paste(&block(3, "\n"));
+    let (input, cursor) = (s.input.clone(), s.cursor);
+    let Action::Submit(text) = s.handle(key(K::Enter)) else { panic!("sent") };
+    s.restore_submitted(&text);
+    assert_eq!((&s.input, s.cursor, s.text()), (&input, cursor, text.clone()));
+    // Accepted, the next refusal of another line has nothing of it left to restore.
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.accepted_message(&text);
+    s.restore_submitted("otra");
+    assert_eq!(s.input, "otra");
+}
+
+// ---------- terminal-manager S2: multiline input ----------
+
+#[test]
+fn shift_enter_alt_enter_ctrl_j_and_backslash_enter_break_the_line_and_send_nothing() {
+    for (name, keys) in [
+        ("Shift+Enter", vec![kev(K::Enter, M::SHIFT)]),
+        ("Alt+Enter", vec![kev(K::Enter, M::ALT)]),
+        ("Ctrl+J", vec![kev(K::Char('j'), M::CONTROL)]),
+        ("\\ + Enter", vec![ch('\\'), key(K::Enter)]),
+    ] {
+        let mut s = typing();
+        type_str(&mut s, "uno");
+        for k in keys {
+            assert_eq!(s.handle(k), Action::Redraw, "{name}");
+        }
+        type_str(&mut s, "dos");
+        assert_eq!((s.input.as_str(), s.input_lines()), ("uno\ndos", 2), "{name}");
+        assert_eq!(s.handle(key(K::Enter)), Action::Submit("uno\ndos".into()), "{name}: a plain Enter still sends");
+    }
+    // AltGr+J (Ctrl+Alt) types the letter, a backslash elsewhere is text.
+    let mut s = typing();
+    s.handle(ev(K::Char('j'), M::CONTROL | M::ALT, Kind::Press));
+    type_str(&mut s, "\\x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("j\\x".into()));
+}
+
+#[test]
+fn up_and_down_move_between_lines_first_and_recall_history_only_from_the_edges() {
+    let mut s = typing();
+    s.accepted_message("anterior");
+    type_str(&mut s, "primera");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "2ª");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "tercera");
+    s.handle(key(K::Left));
+    s.handle(key(K::Left));
+    let column = |s: &State| s.input[s.input[..s.cursor].rfind('\n').map_or(0, |i| i + 1)..s.cursor].chars().count();
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!((s.input[..s.cursor].matches('\n').count(), column(&s)), (1, 2), "the same column, clamped to the shorter line");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!((s.input[..s.cursor].matches('\n').count(), column(&s)), (0, 2));
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw, "from the first line Up recalls the history");
+    assert_eq!(s.input, "anterior");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw, "and Down on its only line brings the draft back");
+    assert_eq!(s.input, "primera\n2ª\ntercera");
+}
+
+#[test]
+fn home_and_end_stay_on_the_current_line() {
+    let mut s = typing();
+    type_str(&mut s, "ab");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "cd");
+    s.handle(key(K::Left));
+    assert_eq!(s.handle(key(K::Home)), Action::Redraw);
+    assert_eq!(s.cursor, 3);
+    assert_eq!(s.handle(key(K::End)), Action::Redraw);
+    assert_eq!(s.cursor, 5);
+}
+
+#[test]
+fn the_command_preview_keeps_up_and_down_over_the_lines_and_the_history() {
+    let mut s = slashing("/");
+    s.accepted_message("anterior");
+    assert_eq!(chosen(&s), Some(0));
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!((chosen(&s), s.input.as_str()), (Some(1), "/"), "the popup chose, the input and the history are untouched");
+}
+
+// ---------- terminal-manager S6: readline editing ----------
+
+/// A typing state with `text` typed (a `\n` through Shift+Enter) and the cursor `back` characters before its end.
+fn edited(text: &str, back: usize) -> State {
+    let mut s = typing();
+    for c in text.chars() {
+        if c == '\n' { s.handle(kev(K::Enter, M::SHIFT)); } else { s.handle(ch(c)); }
+    }
+    for _ in 0..back {
+        s.handle(key(K::Left));
+    }
+    s
+}
+
+#[test]
+fn ctrl_a_and_ctrl_e_go_to_the_start_and_end_of_the_line() {
+    let mut s = edited("uno\ndos tres", 4);
+    assert_eq!(s.handle(kev(K::Char('a'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.cursor, 4);
+    assert_eq!(s.handle(kev(K::Char('a'), M::CONTROL)), Action::None);
+    assert_eq!(s.handle(kev(K::Char('e'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.cursor, s.input.len());
+    assert_eq!(s.input, "uno\ndos tres", "nothing is typed");
+}
+
+#[test]
+fn ctrl_w_and_alt_backspace_delete_the_previous_word_and_a_chip_is_one_word() {
+    for delete in [kev(K::Char('w'), M::CONTROL), kev(K::Backspace, M::ALT)] {
+        let mut s = edited("hola mundo  ", 0);
+        assert_eq!(s.handle(delete), Action::Redraw, "{delete:?}");
+        assert_eq!((s.input.as_str(), s.cursor), ("hola ", 5), "{delete:?}: the blanks and the word");
+        s.paste(&block(3, "\n"));
+        type_str(&mut s, "x");
+        s.handle(key(K::Left));
+        assert_eq!(s.handle(delete), Action::Redraw);
+        assert_eq!((s.input.as_str(), s.cursor), ("hola x", 5), "{delete:?}: the chip alone, not the word before it");
+        s.handle(delete);
+        assert_eq!(s.input, "x");
+        assert_eq!(s.handle(delete), Action::None);
+    }
+}
+
+#[test]
+fn ctrl_u_and_ctrl_k_delete_to_the_edges_of_the_line_then_its_line_break() {
+    let mut s = edited("uno\ndos tres\ncuatro", "res\ncuatro".chars().count());
+    assert_eq!(s.handle(kev(K::Char('k'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.input, "uno\ndos t\ncuatro");
+    assert_eq!(s.handle(kev(K::Char('k'), M::CONTROL)), Action::Redraw, "at the end of the line: its line break");
+    assert_eq!(s.input, "uno\ndos tcuatro");
+    assert_eq!(s.handle(kev(K::Char('u'), M::CONTROL)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("uno\ncuatro", 4));
+    assert_eq!(s.handle(kev(K::Char('u'), M::CONTROL)), Action::Redraw, "at the start of the line: the line break before it");
+    assert_eq!((s.input.as_str(), s.cursor), ("unocuatro", 3));
+}
+
+#[test]
+fn ctrl_and_alt_arrows_and_alt_b_f_jump_words_and_over_a_chip() {
+    let left = [kev(K::Left, M::CONTROL), kev(K::Left, M::ALT), kev(K::Char('b'), M::ALT)];
+    let right = [kev(K::Right, M::CONTROL), kev(K::Right, M::ALT), kev(K::Char('f'), M::ALT)];
+    for (l, r) in left.into_iter().zip(right) {
+        let mut s = edited("uno  dós", 0);
+        s.paste(&block(3, "\n"));
+        type_str(&mut s, " tres");
+        let after_chip = s.input.len() - " tres".len();
+        assert_eq!(s.handle(l), Action::Redraw);
+        assert_eq!(s.cursor, after_chip + 1, "{l:?}: the start of «tres»");
+        s.handle(l);
+        assert_eq!(s.cursor, "uno  dós".len(), "{l:?}: the chip is one word");
+        s.handle(l);
+        assert_eq!(s.cursor, "uno  ".len(), "{l:?}: «dós», multi-byte");
+        s.handle(l);
+        assert_eq!(s.cursor, 0);
+        assert_eq!(s.handle(l), Action::None);
+        s.handle(r);
+        assert_eq!(s.cursor, "uno".len(), "{r:?}: the end of the word");
+        s.handle(r);
+        assert_eq!(s.cursor, "uno  dós".len());
+        s.handle(r);
+        assert_eq!(s.cursor, after_chip, "{r:?}: past the chip");
+        s.handle(r);
+        assert_eq!(s.cursor, s.input.len());
+        assert_eq!(s.handle(r), Action::None);
+        assert_eq!(s.text(), format!("uno  dós{} tres", block(3, "\n")), "nothing changed");
+    }
+}
+
+#[test]
+fn ctrl_z_undoes_edits_and_a_run_of_typed_characters_is_one_step() {
+    let mut s = typing();
+    type_str(&mut s, "hola");
+    s.handle(key(K::Left));
+    type_str(&mut s, "XY");
+    s.handle(key(K::Backspace));
+    s.paste(&block(3, "\n"));
+    let undo = kev(K::Char('z'), M::CONTROL);
+    assert_eq!(s.handle(undo), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("holXa", 4), "the paste");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("holXYa", 5), "the Backspace");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("hola", 3), "«XY», typed after a move, is one step");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("", 0), "«hola» is one step");
+    assert_eq!(s.handle(undo), Action::None);
+}
+
+#[test]
+fn the_undo_stack_is_bounded() {
+    let mut s = typing();
+    for _ in 0..UNDO_LIMIT + 20 {
+        s.handle(ch('a'));
+        s.handle(key(K::Left));
+    }
+    let undo = kev(K::Char('z'), M::CONTROL);
+    let steps = std::iter::from_fn(|| (s.handle(undo) == Action::Redraw).then_some(())).count();
+    assert_eq!(steps, UNDO_LIMIT);
+}
+
+#[test]
+fn ctrl_r_searches_the_history_backwards_and_enter_or_right_puts_the_match_in_the_input_without_sending() {
+    for accept in [K::Enter, K::Right] {
+        let mut s = typing();
+        for text in ["git status", "hola", "git log", "adiós"] {
+            s.accepted_message(text);
+        }
+        type_str(&mut s, "borrador");
+        let ctrl_r = kev(K::Char('r'), M::CONTROL);
+        assert_eq!(s.handle(ctrl_r), Action::Redraw);
+        assert_eq!(s.search_view(), Some(("", None)));
+        type_str(&mut s, "GIT");
+        assert_eq!(s.search_view(), Some(("GIT", Some("git log"))), "the newest match, ignoring case");
+        assert_eq!(s.handle(ctrl_r), Action::Redraw);
+        assert_eq!(s.search_view(), Some(("GIT", Some("git status"))), "Ctrl+R again: the next older one");
+        assert_eq!(s.handle(ctrl_r), Action::None, "no older match: it stays");
+        assert_eq!(s.input, "borrador", "the draft is untouched while searching");
+        assert_eq!(s.handle(key(accept)), Action::Redraw, "{accept:?}");
+        assert_eq!((s.input.as_str(), s.cursor, s.search_view()), ("git status", "git status".len(), None), "{accept:?}: in the input, not sent");
+        assert_eq!(s.handle(kev(K::Char('z'), M::CONTROL)), Action::Redraw);
+        assert_eq!(s.input, "borrador", "Ctrl+Z brings the draft back");
+    }
+}
+
+#[test]
+fn esc_leaves_the_search_with_the_draft_untouched_and_backspace_shortens_the_query() {
+    let mut s = typing();
+    s.accepted_message("primero");
+    s.accepted_message("segundo");
+    type_str(&mut s, "mi borrador");
+    s.handle(kev(K::Char('r'), M::CONTROL));
+    type_str(&mut s, "primx");
+    assert_eq!(s.search_view(), Some(("primx", None)));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.search_view(), Some(("prim", Some("primero"))));
+    assert_eq!(s.preview(), None);
+    assert_eq!(s.handle(key(K::Up)), Action::None, "other keys do nothing while it is open");
+    assert_eq!(s.paste("pegado"), Action::None, "nor does a paste");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.search_view(), s.focus), ("mi borrador", None, Focus::Input));
+    // Command mode has no history to search.
+    let mut c = commanding();
+    assert_eq!(c.handle(kev(K::Char('r'), M::CONTROL)), Action::None);
+}
+
+#[test]
+fn ctrl_l_clears_the_conversation_as_the_clear_command_and_leaves_the_input() {
+    let mut s = edited("borrador", 0);
+    assert_eq!(s.handle(kev(K::Char('l'), M::CONTROL)), Action::Command("clear".into()));
+    assert_eq!(s.input, "borrador");
+    assert_eq!(State::default().handle(kev(K::Char('l'), M::CONTROL)), Action::None, "navigation: nothing");
+}
+
+#[test]
+fn the_keys_that_already_had_a_meaning_keep_it_in_input_focus() {
+    let mut s = edited("abc", 0);
+    assert_eq!(s.handle(kev(K::Up, M::CONTROL)), Action::ChatScroll(Scroll::LineUp));
+    assert_eq!(s.handle(kev(K::Home, M::CONTROL)), Action::ChatScroll(Scroll::Top));
+    assert_eq!(s.handle(kev(K::Char('x'), M::CONTROL)), Action::CancelTurn);
+    assert_eq!(s.handle(kev(K::Char('v'), M::CONTROL)), Action::PasteClipboard);
+    assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr still types");
+    assert_eq!(s.input, "abc@");
+}
+
+// ---------- terminal-manager S7: Ctrl+C and Ctrl+D ----------
+
+#[test]
+fn ctrl_c_clears_a_non_empty_input_and_ctrl_z_brings_it_back_chips_included() {
+    let mut s = typing();
+    type_str(&mut s, "hola ");
+    s.paste(&block(3, "\n"));
+    let text = s.text();
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor, s.quit_hint()), ("", 0, None), "cleared, nothing armed");
+    assert_eq!(s.handle(kev(K::Char('z'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.text(), text, "Ctrl+Z restores the cleared text");
+    // In command mode too; the parked draft stays parked.
+    let mut c = typing();
+    type_str(&mut c, "borrador");
+    c.handle(key(K::Esc));
+    c.handle(ch(':'));
+    type_str(&mut c, "prov");
+    assert_eq!(c.handle(ctrl_c()), Action::Redraw);
+    assert_eq!((c.input.as_str(), c.command_mode), ("", true));
+    assert_eq!(c.handle(key(K::Esc)), Action::Redraw, "the empty command line lists every command: Esc hides the list");
+    assert_eq!(c.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!(c.input, "borrador");
+}
+
+#[test]
+fn ctrl_c_with_an_empty_input_or_in_navigation_cancels_a_running_turn() {
+    let mut s = typing();
+    s.busy = true;
+    assert_eq!(s.handle(ctrl_c()), Action::CancelTurn);
+    assert_eq!(s.quit_hint(), None, "a cancel arms nothing");
+    let mut nav = typing();
+    type_str(&mut nav, "borrador");
+    nav.handle(key(K::Esc));
+    nav.busy = true;
+    assert_eq!(nav.handle(ctrl_c()), Action::CancelTurn, "navigation focus, even with a draft kept");
+    assert_eq!(nav.input, "borrador");
+    // Text in the input comes first: it is cleared, the turn keeps running.
+    let mut t = typing();
+    t.busy = true;
+    type_str(&mut t, "x");
+    assert_eq!(t.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(t.handle(ctrl_c()), Action::CancelTurn);
+}
+
+#[test]
+fn the_second_press_quits_only_within_two_seconds_of_the_first() {
+    let mut s = State { now_ms: 10_000, ..State::default() };
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+    s.now_ms += QUIT_WINDOW_MS;
+    assert_eq!(s.handle(ctrl_c()), Action::Quit, "at two seconds");
+    let mut late = State { now_ms: 10_000, ..State::default() };
+    late.handle(ctrl_c());
+    late.now_ms += QUIT_WINDOW_MS + 1;
+    assert_eq!(late.handle(ctrl_c()), Action::QuitArmed, "too late: it arms again");
+    late.now_ms += 500;
+    assert_eq!(late.handle(ctrl_c()), Action::Quit);
+}
+
+#[test]
+fn the_loop_clears_an_expired_arm_on_its_tick() {
+    let mut s = State { now_ms: 1_000, ..State::default() };
+    s.handle(ctrl_c());
+    assert!(!s.expire_quit(1_000 + QUIT_WINDOW_MS), "still armed");
+    assert_eq!(s.quit_hint(), Some(QUIT_HINT));
+    assert!(s.expire_quit(1_001 + QUIT_WINDOW_MS));
+    assert_eq!(s.quit_hint(), None);
+    assert!(!s.expire_quit(9_999), "nothing left to expire");
+}
+
+#[test]
+fn any_other_key_or_a_paste_disarms_but_a_release_or_a_held_ctrl_c_does_not() {
+    for disarm in [ch('j'), key(K::Esc), ev(K::Down, M::NONE, Kind::Repeat), kev(K::Char('x'), M::ALT)] {
+        let mut s = State::default();
+        s.handle(ctrl_c());
+        s.handle(disarm);
+        assert_eq!(s.quit_hint(), None, "{disarm:?}");
+        assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "{disarm:?}: armed again, not quit");
+    }
+    let mut s = typing();
+    s.handle(ctrl_c());
+    assert_eq!(s.paste("hola"), Action::Redraw);
+    assert_eq!(s.quit_hint(), None, "a paste is typing");
+    for keep in [ev(K::Char('c'), M::CONTROL, Kind::Release), ev(K::Char('c'), M::CONTROL, Kind::Repeat), ev(K::Char('j'), M::NONE, Kind::Release)] {
+        let mut s = State::default();
+        s.handle(ctrl_c());
+        assert_eq!(s.handle(keep), Action::None, "{keep:?}");
+        assert_eq!(s.handle(ctrl_c()), Action::Quit, "{keep:?} kept the quit armed");
+    }
+}
+
+#[test]
+fn ctrl_d_on_an_empty_input_arms_and_confirms_the_quit_like_ctrl_c() {
+    let ctrl_d = kev(K::Char('d'), M::CONTROL);
+    for mut s in [State::default(), typing()] {
+        assert_eq!(s.handle(ctrl_d), Action::QuitArmed);
+        assert_eq!(s.quit_hint(), Some(QUIT_HINT_D));
+        assert_eq!(s.handle(ctrl_d), Action::Quit);
+    }
+    let mut mixed = typing();
+    mixed.handle(ctrl_c());
+    assert_eq!(mixed.handle(ctrl_d), Action::Quit, "a Ctrl+D confirms a Ctrl+C");
+    let mut mixed = typing();
+    mixed.handle(ctrl_d);
+    assert_eq!(mixed.handle(ctrl_c()), Action::Quit, "and the other way round");
+    let mut text = typing();
+    type_str(&mut text, "ab");
+    assert_eq!(text.handle(ctrl_d), Action::None, "with text it does nothing");
+    assert_eq!((text.input.as_str(), text.quit_hint()), ("ab", None));
+    let mut held = typing();
+    held.handle(ctrl_d);
+    assert_eq!(held.handle(ev(K::Char('d'), M::CONTROL, Kind::Repeat)), Action::None, "a held Ctrl+D never confirms");
+    assert_eq!(with_modal().handle(ctrl_d), Action::None, "the modal does not take it");
+}
+
+#[test]
+fn under_a_modal_in_the_secret_entry_or_the_search_ctrl_c_never_quits_on_the_first_press() {
+    for mut s in [with_modal(), with_help()] {
+        let modal = s.modal;
+        assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+        assert_eq!(s.modal, modal, "the modal stays open");
+        assert_eq!(s.handle(ctrl_c()), Action::Quit);
+    }
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    type_str(&mut secret, "sk-algo");
+    assert_eq!(secret.handle(ctrl_c()), Action::QuitArmed, "the key typed so far is not a text to clear");
+    assert!(secret.secret.as_ref().is_some_and(|k| !k.is_empty()));
+    assert_eq!(secret.handle(ctrl_c()), Action::Quit);
+    let mut search = typing();
+    type_str(&mut search, "borrador");
+    search.handle(kev(K::Char('r'), M::CONTROL));
+    assert_eq!(search.handle(ctrl_c()), Action::Redraw, "it leaves the search");
+    assert_eq!((search.search_view(), search.input.as_str()), (None, "borrador"));
+}
+
+#[test]
+fn q_in_navigation_still_quits_at_once() {
+    assert_eq!(State::default().handle(ch('q')), Action::Quit);
+}
+
+#[test]
+fn paste_key_tells_text_from_line_breaks_and_from_keys_that_are_no_paste() {
+    assert_eq!(paste_key(ch('a')), Some(PasteKey::Text('a')));
+    assert_eq!(paste_key(ev(K::Char('a'), M::NONE, Kind::Repeat)), Some(PasteKey::Text('a')));
+    assert_eq!(paste_key(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Some(PasteKey::Text('@')), "AltGr");
+    assert_eq!(paste_key(key(K::Enter)), Some(PasteKey::Break('\n')));
+    assert_eq!(paste_key(key(K::Tab)), Some(PasteKey::Break('\t')));
+    for k in [ev(K::Char('a'), M::NONE, Kind::Release), kev(K::Char('v'), M::CONTROL), kev(K::Char('b'), M::ALT), kev(K::Enter, M::ALT), ev(K::Enter, M::NONE, Kind::Repeat), key(K::Left), key(K::Esc), key(K::Backspace)] {
+        assert_eq!(paste_key(k), None, "{k:?}");
+    }
+}
+
+// ---------- terminal-manager S8: the radar filter (rule 16) and the quick jumps (rule 17) ----------
+
+fn filtering(text: &str) -> State {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('f')), Action::Redraw);
+    type_str(&mut s, text);
+    s
+}
+
+#[test]
+fn f_opens_the_filter_and_every_character_types_its_query_none_a_shortcut() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('f')), Action::Redraw);
+    assert!(s.filter_typing());
+    assert_eq!(s.filter_query(), Some(""), "open, waiting for its first letter");
+    // `q`, `j`, `i`, `/`, `?`, `!`, `o`, a digit and a space are letters of the query, never their shortcuts.
+    for c in ['q', 'j', 'i', '/', '?', '!', 'o', '1', ' ', 'ñ', 'É'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ"));
+    assert_eq!((s.focus, s.input.as_str(), s.modal, s.command_mode), (Focus::Navigation, "", None, false), "nothing else moved");
+    // AltGr (reported as Ctrl+Alt) types too; Ctrl or Alt alone does not.
+    assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
+    assert_eq!(s.handle(ev(K::Char('x'), M::CONTROL, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Char('x'), M::ALT, Kind::Press)), Action::None);
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ@"));
+    // A held letter repeats; Backspace takes the last one, and on an empty query it does nothing.
+    assert_eq!(s.handle(ev(K::Char('z'), M::NONE, Kind::Repeat)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.filter_query(), Some("qji/?!o1 ñÉ@"));
+    let mut empty = filtering("");
+    assert_eq!(empty.handle(key(K::Backspace)), Action::None);
+    // In the input, command mode and the secret entry `f` is text (rule 5).
+    let mut input = typing();
+    assert_eq!(input.handle(ch('f')), Action::Redraw);
+    assert_eq!((input.input.as_str(), input.filter_query()), ("f", None));
+    // With a detail window on screen `f` does nothing.
+    let mut window = State::default();
+    window.window = true;
+    assert_eq!(window.handle(ch('f')), Action::None);
+    assert_eq!(window.filter_query(), None);
+}
+
+#[test]
+fn enter_keeps_the_filter_esc_clears_it_and_the_arrows_move_the_selection() {
+    let mut s = filtering("claude");
+    assert_eq!(s.handle(key(K::Down)), Action::Move(Dir::Down), "the selection walks what is left");
+    assert_eq!(s.handle(ev(K::Up, M::NONE, Kind::Repeat)), Action::Move(Dir::Up), "a held arrow too");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert!(!s.filter_typing());
+    assert_eq!(s.filter_query(), Some("claude"), "kept on the radar");
+    // Kept: the radar has its keys back, and Esc clears it.
+    assert_eq!(s.handle(ch('j')), Action::Move(Dir::Down));
+    assert_eq!(s.handle(ch('f')), Action::Redraw, "`f` opens it again with its query");
+    assert_eq!((s.filter_typing(), s.filter_query()), (true, Some("claude")));
+    s.handle(key(K::Enter));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    assert_eq!(s.handle(key(K::Esc)), Action::None, "with no filter Esc does nothing in navigation, as before");
+    // Esc while typing clears it at once; Enter on an empty query is no filter.
+    let mut s = filtering("abc");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    let mut s = filtering("  ");
+    s.handle(key(K::Enter));
+    assert_eq!(s.filter_query(), None);
+    // Ctrl+C clears the query being typed, as it clears a typed line; then it arms the quit as before (rule 2).
+    let mut s = filtering("abc");
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(s.filter_query(), None);
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+    // F1 opens the help over it and the query survives.
+    let mut s = filtering("ab");
+    assert_eq!(s.handle(key(K::F(1))), Action::OpenHelp);
+    s.handle(key(K::Esc));
+    assert_eq!((s.filter_typing(), s.filter_query()), (true, Some("ab")));
+}
+
+#[test]
+fn alt_and_a_digit_jumps_from_navigation_and_the_input_and_altgr_still_types() {
+    for n in 1..=9u8 {
+        let digit = char::from(b'0' + n);
+        let k = ev(K::Char(digit), M::ALT, Kind::Press);
+        assert_eq!(State::default().handle(k), Action::Jump(usize::from(n)), "{digit}");
+        let mut s = typing();
+        type_str(&mut s, "hola");
+        assert_eq!(s.handle(k), Action::Jump(usize::from(n)), "{digit} from the input");
+        assert_eq!((s.focus, s.input.as_str()), (Focus::Input, "hola"), "nothing typed");
+        assert_eq!(filtering("ab").handle(k), Action::Jump(usize::from(n)), "{digit} from the filter");
+    }
+    // Alt+0, a held or released Alt+1, and the modals and the secret entry: no jump.
+    for k in [ev(K::Char('0'), M::ALT, Kind::Press), ev(K::Char('1'), M::ALT, Kind::Repeat), ev(K::Char('1'), M::ALT, Kind::Release)] {
+        assert_ne!(State::default().handle(k), Action::Jump(1), "{k:?}");
+    }
+    let alt1 = ev(K::Char('1'), M::ALT, Kind::Press);
+    assert_eq!(with_modal().handle(alt1), Action::None);
+    assert_eq!(with_help().handle(alt1), Action::None);
+    let mut secret = typing();
+    enter_key(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(alt1), Action::None);
+    // AltGr (Ctrl+Alt) on a digit is a character of the layout: typed in the input, never a jump.
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
+    assert_eq!(s.input, "2");
+    assert_eq!(State::default().handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::None);
+    assert_eq!(jump_key(alt1), Some(1));
+    assert_eq!(jump_key(ev(K::Char('1'), M::ALT | M::SHIFT, Kind::Press)), None);
+}
+
+#[test]
+fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() {
+    // On the Spanish layout `<` is a key of its own and `>` its Shift: both plain keys (rule 4).
+    for (k, dir) in [(ch('>'), Dir::Down), (ev(K::Char('>'), M::SHIFT, Kind::Press), Dir::Down), (ch('<'), Dir::Up)] {
+        assert_eq!(State::default().handle(k), Action::CycleTerminal(dir), "{k:?}");
+    }
+    let mut s = typing();
+    assert_eq!(s.handle(ch('>')), Action::Redraw);
+    assert_eq!(s.input, ">", "text in the input");
+    assert_eq!(State::default().handle(ev(K::Char('>'), M::NONE, Kind::Repeat)), Action::None, "a held one fires once");
+}
+
+// ---------- terminal-manager S14: the keys of AETHER's question (rule 18) and the queue (rule 19) ----------
+
+#[test]
+fn y_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() {
+    for (c, answer) in [('y', "sí"), ('Y', "sí"), ('n', "no"), ('N', "no")] {
+        let mut s = typing();
+        s.question = Question::Plain;
+        assert_eq!(s.handle(ch(c)), Action::Submit(answer.into()), "{c}");
+        assert!(s.input.is_empty(), "{c}: nothing was typed");
+    }
+    // `s` is typed: «sí», «sigue…» and «solo…» start with it, and typing «sí» + Enter answers as it always did.
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('s')), Action::Redraw);
+    assert_eq!(s.input, "s");
+    // Shift reported as a modifier is still the plain letter.
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::Submit("sí".into()));
+}
+
+#[test]
+fn a_dangerous_question_takes_only_n_and_y_or_s_is_typed() {
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('y')), Action::Redraw);
+    assert_eq!(s.input, "y", "the phrase is what authorizes it, so the letter is text");
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('s')), Action::Redraw);
+    let mut s = typing();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+}
+
+#[test]
+fn the_question_keys_are_text_once_something_is_typed_without_an_open_question_in_command_mode_and_with_altgr() {
+    let mut s = typing();
+    s.question = Question::Plain;
+    type_str(&mut s, "ok");
+    assert_eq!(s.handle(ch('n')), Action::Redraw);
+    assert_eq!(s.input, "okn", "with text, every key is typed (rule 5)");
+    let mut s = typing();
+    assert_eq!(s.handle(ch('y')), Action::Redraw, "no question: typed");
+    assert_eq!(s.input, "y");
+    let mut s = State::default();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('/')), Action::FocusInput);
+    assert_eq!(s.handle(ch('n')), Action::Redraw, "command mode: typed");
+    assert_eq!(s.input, "n");
+    let mut s = typing();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ev(K::Char('y'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr types");
+    assert_eq!(s.input, "y");
+    // In navigation `y` keeps copying the last reply (rule 15).
+    let mut s = State::default();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('y')), Action::CopyReply);
+}
+
+#[test]
+fn up_on_an_empty_input_takes_the_newest_queued_message_back_and_otherwise_keeps_its_meaning() {
+    let mut s = typing();
+    s.accepted_message("anterior");
+    s.queued = 2;
+    assert_eq!(s.handle(key(K::Up)), Action::Unqueue);
+    assert!(s.input.is_empty(), "the loop puts the message in");
+    s.take_back("en cola\nsegunda");
+    assert_eq!((s.input.as_str(), s.cursor), ("en cola\nsegunda", "en cola\nsegunda".len()));
+    // With text, Up moves between the lines and then browses the history, as before (rule 12).
+    s.queued = 1;
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.input, "en cola\nsegunda", "the line above");
+    s.handle(key(K::Up));
+    assert_eq!(s.input, "anterior", "then the history");
+    // Ctrl+Z undoes the take-back.
+    let mut s = typing();
+    s.queued = 1;
+    type_str(&mut s, "x");
+    s.handle(key(K::Backspace));
+    assert_eq!(s.handle(key(K::Up)), Action::Unqueue);
+    s.take_back("vuelve");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "");
+    // Nothing queued: the history, as before.
+    let mut s = typing();
+    s.accepted_message("anterior");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.input, "anterior");
+}
+
+#[test]
+fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_does_nothing_in_navigation() {
+    // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code» (rule 20).
+    let mut s = typing();
+    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.handle(ev(K::BackTab, M::NONE, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.handle(ev(K::Tab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    type_str(&mut s, "/pl");
+    assert!(s.preview().is_some());
+    assert_eq!(s.handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::TogglePlan);
+    assert_eq!(s.input, "/pl", "nothing was completed");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw, "plain Tab still completes");
+    assert_eq!(s.input, "/plan ");
+    assert_eq!(State::default().handle(ev(K::BackTab, M::SHIFT, Kind::Press)), Action::None, "navigation: nothing, as before");
+    assert_eq!(State::default().handle(key(K::Tab)), Action::ToggleGroup, "and Tab still folds a group there");
+}
+
+// ---------- terminal-manager S8: managing the hosted terminals from the radar (rule 21) ----------
+
+#[test]
+fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
+    for (k, manage) in [
+        (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
+        (ch('d'), Manage::Forget), (ch('r'), Manage::Rename),
+    ] {
+        assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
+    }
+    // In the input they are text (rule 5), and a held key fires once.
+    let mut s = typing();
+    for c in ['n', 'x', 'R', 'd', 'r'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw);
+    }
+    assert_eq!(s.input, "nxRdr");
+    assert_eq!(State::default().handle(ev(K::Char('x'), M::NONE, Kind::Repeat)), Action::None, "a held x closes nothing");
+    // Like `f`, `!` and `?` they belong to the radar: with a detail window on screen, under a modal or in command mode
+    // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut (Ctrl+Alt+D keeps being rule 2's Ctrl+D).
+    let mut window = State::default();
+    window.window = true;
+    for c in ['n', 'x', 'R', 'd', 'r'] {
+        assert_eq!(window.handle(ch(c)), Action::None, "{c} with a window open");
+        assert_eq!(with_modal().handle(ch(c)), Action::None, "{c} under the picker");
+        let altgr = State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press));
+        assert!(!matches!(altgr, Action::Manage(_)), "{c} with AltGr: {altgr:?}");
+    }
+}
+
+#[test]
+fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
+    let cases = [
+        (ch('q'), Action::Quit), (ch('o'), Action::OpenTerminal), (ch('O'), Action::OpenRawTerminal), (ch('j'), Action::Move(Dir::Down)),
+        (ch('k'), Action::Move(Dir::Up)), (key(K::Enter), Action::Select), (ch(' '), Action::ToggleGroup), (key(K::Tab), Action::ToggleGroup),
+        (ch('1'), Action::Window(Win::Open(Pane::Subagents))), (ch('0'), Action::Window(Win::Open(Pane::Session))), (ch('i'), Action::FocusInput),
+        (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::NextAlert),
+        (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
+        (ch('/'), Action::FocusInput), (ch(':'), Action::FocusInput),
+    ];
+    for (k, action) in cases {
+        assert_eq!(State::default().handle(k), action, "{k:?}");
+    }
+}
+
+// ---- terminal-manager S14: the chat search (rule 22) ----------------------------------------------------------------
+
+fn ctrl(c: char) -> KeyEvent {
+    ev(K::Char(c), M::CONTROL, Kind::Press)
+}
+
+#[test]
+fn ctrl_f_opens_the_chat_search_and_its_keys_edit_the_query_never_the_input() {
+    let mut s = typing();
+    type_str(&mut s, "borrador ñ");
+    s.handle(key(K::Left));
+    let (input, cursor) = (s.input.clone(), s.cursor);
+    assert_eq!(s.handle(ctrl('f')), Action::Redraw);
+    assert_eq!(s.find_query(), Some(""));
+    type_str(&mut s, "Hola");
+    assert_eq!(s.find_query(), Some("Hola"));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.find_query(), Some("Hol"));
+    // Enter and Up go to the older match, Shift+Enter and Down to the newer one; none is a line break or a send.
+    assert_eq!(s.handle(key(K::Enter)), Action::FindStep(Dir::Up));
+    assert_eq!(s.handle(key(K::Up)), Action::FindStep(Dir::Up));
+    assert_eq!(s.handle(ev(K::Enter, M::SHIFT, Kind::Press)), Action::FindStep(Dir::Down));
+    assert_eq!(s.handle(key(K::Down)), Action::FindStep(Dir::Down));
+    // A paste goes to the query (its first line), and no keystroke paste or image chip may reach the input.
+    assert_eq!(s.paste("a\nb"), Action::Redraw);
+    assert_eq!(s.find_query(), Some("Hola"));
+    assert!(!s.takes_paste_keys() && !s.takes_image() && s.preview().is_none());
+    // The chat still scrolls and Ctrl+X still cancels.
+    assert_eq!(s.handle(key(K::PageUp)), Action::ChatScroll(Scroll::PageUp));
+    assert_eq!(s.handle(ctrl('x')), Action::CancelTurn);
+    assert_eq!((s.input.as_str(), s.cursor), (input.as_str(), cursor), "nothing reached the input");
+    // Esc closes it and the input is exactly as it was: text, cursor and the undo of what was typed.
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.find_query(), None);
+    assert_eq!((s.input.as_str(), s.cursor, s.focus), (input.as_str(), cursor, Focus::Input));
+    s.handle(ctrl('z'));
+    assert_eq!(s.input, "", "the undo step of the typing is the one it was");
+}
+
+#[test]
+fn ctrl_c_closes_the_chat_search_first_and_then_keeps_its_old_rules() {
+    let mut s = typing();
+    type_str(&mut s, "texto");
+    s.handle(ctrl('f'));
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw, "the search closes");
+    assert_eq!((s.find_query(), s.input.as_str()), (None, "texto"), "the input is kept");
+    // Unchanged (rule 2): with text, Ctrl+C clears it; then, empty and idle, it arms the quit.
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(s.input, "");
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+}
+
+#[test]
+fn ctrl_f_also_searches_from_the_radar_and_its_letters_never_reach_the_radar() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ctrl('f')), Action::Redraw);
+    assert_eq!(s.focus, Focus::Navigation, "the focus stays where it was");
+    for c in ['q', 'j', 'f', 'n', 'x'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c} is a letter of the query");
+    }
+    assert_eq!(s.find_query(), Some("qjfnx"));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.handle(ch('q')), Action::Quit, "closed: the radar has its keys again");
+}
+
+#[test]
+fn ctrl_f_does_nothing_in_command_mode_the_secret_entry_a_modal_or_the_history_search() {
+    let mut s = commanding();
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "command mode");
+    let mut s = with_modal();
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "modal");
+    let mut s = typing();
+    s.handle(ctrl('r'));
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "history search");
+    let mut s = typing();
+    type_str(&mut s, "/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "secret entry");
+}
+
+#[test]
+fn ctrl_r_keeps_searching_the_message_history_as_before() {
+    let mut s = typing();
+    type_str(&mut s, "uno");
+    s.handle(key(K::Enter));
+    s.accepted_message("uno");
+    s.handle(ctrl('r'));
+    type_str(&mut s, "un");
+    assert_eq!(s.search_view(), Some(("un", Some("uno"))));
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "uno");
+}
+
+// ---- terminal-manager S14: `@` mentions (rule 23) --------------------------------------------------------------------
+
+fn with_mentions() -> State {
+    let mut s = typing();
+    let terminals = vec![("1a2b".to_owned(), Some("revisor".to_owned()), "claude".to_owned(), "C:/p".to_owned())];
+    let missions = vec![("C:/r-worktrees/arreglo-login".to_owned(), "C:/r".to_owned())];
+    let files = vec!["src/main.rs".to_owned(), "notas varias/a b.txt".to_owned()];
+    s.set_mentions(Arc::new(mention::candidates(&terminals, &missions, &files)));
+    s
+}
+
+fn mentioned(s: &State) -> Vec<String> {
+    match s.preview() {
+        Some(Preview::Mentions { items, .. }) => items.iter().map(|m| m.insert.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn an_at_word_shows_its_mentions_and_tab_or_enter_completes_only_that_word() {
+    let mut s = with_mentions();
+    type_str(&mut s, "mira ");
+    assert!(s.preview().is_none() && !s.wants_mentions());
+    type_str(&mut s, "@");
+    assert!(s.wants_mentions());
+    assert_eq!(mentioned(&s), ["t-1a2b", "arreglo-login", "src/main.rs", "\"notas varias/a b.txt\""]);
+    type_str(&mut s, "rev");
+    assert_eq!(mentioned(&s), ["t-1a2b"], "the name /alias gave it finds it");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("mira @t-1a2b ", "mira @t-1a2b ".len()));
+    assert!(s.preview().is_none(), "the word is done");
+    type_str(&mut s, "y @not");
+    // Enter on an `@` word completes it and sends nothing; the next Enter sends the line as the user's own text.
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    s.handle(key(K::Backspace));
+    type_str(&mut s, "notas");
+    assert_eq!(mentioned(&s), ["\"notas varias/a b.txt\""]);
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "mira @t-1a2b y @\"notas varias/a b.txt\" ", "a path with blanks is quoted");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira @t-1a2b y @\"notas varias/a b.txt\" ".to_owned()));
+}
+
+#[test]
+fn up_and_down_choose_a_mention_and_esc_hides_them_for_that_word_only() {
+    let mut s = with_mentions();
+    type_str(&mut s, "@");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert!(matches!(s.preview(), Some(Preview::Mentions { cursor: 2, .. })));
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "@src/main.rs ");
+    type_str(&mut s, "@ar");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw, "Esc hides the popup, the input keeps the focus");
+    assert_eq!((s.preview(), s.focus), (None, Focus::Input));
+    type_str(&mut s, "r");
+    assert!(s.preview().is_none(), "still hidden while that word is typed");
+    type_str(&mut s, " @ar");
+    assert_eq!(mentioned(&s), ["arreglo-login", "\"notas varias/a b.txt\""], "a new @ word shows its own");
+    // Ctrl+Z undoes a completion in one step.
+    s.handle(key(K::Tab));
+    assert_eq!(s.input, "@src/main.rs @arr @arreglo-login ");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "@src/main.rs @arr @ar");
+}
+
+#[test]
+fn an_at_inside_a_word_a_command_or_command_mode_shows_no_mentions() {
+    let mut s = with_mentions();
+    type_str(&mut s, "ana@");
+    assert!(s.preview().is_none(), "an e-mail-like word");
+    let mut s = with_mentions();
+    type_str(&mut s, "/send t-1 @");
+    assert!(!matches!(s.preview(), Some(Preview::Mentions { .. })), "a command line keeps its own preview");
+    let mut s = commanding();
+    s.set_mentions(with_mentions().mentions.clone());
+    type_str(&mut s, "@");
+    assert!(s.preview().is_none());
+    let mut s = typing();
+    type_str(&mut s, "@");
+    assert!(s.preview().is_none(), "nothing to mention: no popup");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("@".to_owned()), "and Enter sends as before");
+}
+
+#[test]
+fn the_slash_preview_and_enter_on_a_message_keep_their_rules() {
+    // Pinned as they were before mentions: `/pr` + Tab completes the first match with a space, Enter on a half word
+    // completes it and runs nothing, Enter on a plain message sends it.
+    let mut s = with_mentions();
+    type_str(&mut s, "/pr");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "/provider ");
+    let mut s = with_mentions();
+    type_str(&mut s, "/mo");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "/model ", "the space waits for its name, as before");
+    let mut s = with_mentions();
+    type_str(&mut s, "hola");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola".to_owned()));
+}
+
+// ---- terminal-manager S14: own commands in the `/` preview, and `/prompt`'s fill --------------------------------------
+
+#[test]
+fn own_commands_complete_after_the_built_ins_and_a_complete_one_runs_on_enter() {
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned(), "plantilla".to_owned()]);
+    assert!(!s.wants_own_commands());
+    type_str(&mut s, "/pl");
+    assert!(s.wants_own_commands());
+    assert_eq!(listed(&s), ["plan"], "the built-ins first");
+    assert!(matches!(s.preview(), Some(Preview::List { ref own, .. }) if own == &["plantilla".to_owned()]));
+    s.handle(key(K::Down));
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!(s.input, "/plantilla ", "a space waits for its text");
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned()]);
+    type_str(&mut s, "/dep");
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "a half word completes");
+    assert_eq!(s.input, "/deploy ");
+    type_str(&mut s, "prod");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("deploy prod".to_owned()));
+    let mut s = typing();
+    s.set_own_commands(vec!["deploy".to_owned()]);
+    type_str(&mut s, "/deploy");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("deploy".to_owned()), "a whole own command runs, as a built-in does");
+}
+
+#[test]
+fn a_filled_prompt_is_cleaned_typed_at_the_cursor_undone_in_one_step_and_never_sent() {
+    let mut s = State::default();
+    s.fill("Revisa\r\neste\u{1b}[31m código\n");
+    assert_eq!((s.input.as_str(), s.focus), ("Revisa\neste[31m código", Focus::Input), "line breaks kept, control characters gone, the input focused");
+    let chip = char::from_u32(0xF0000).unwrap();
+    let mut s = typing();
+    type_str(&mut s, "ab");
+    s.handle(key(K::Left));
+    s.fill(&format!("X{chip}Y"));
+    assert_eq!((s.input.as_str(), s.cursor), ("aXYb", 3), "at the cursor; a chip sentinel in a file is no chip");
+    s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press));
+    assert_eq!(s.input, "ab", "one undo step");
+}
+
+#[test]
+fn the_last_sent_line_is_the_newest_of_the_history() {
+    let mut s = typing();
+    assert_eq!(s.last_sent(), None);
+    s.accepted_message("primero");
+    s.accepted_message("segundo");
+    assert_eq!(s.last_sent().as_deref(), Some("segundo"));
+}
+
+// ---- terminal-manager S14: the `!` prefix (rule 24) ------------------------------------------------------------------
+
+#[test]
+fn a_typed_bang_first_makes_a_shell_line_that_enter_hands_over_and_the_history_brings_back() {
+    let mut s = typing();
+    type_str(&mut s, "!git status");
+    assert_eq!(s.input.chars().next(), Some(SHELL_BANG), "the typed `!` is the sentinel");
+    assert_eq!(s.text(), "!git status", "drawn and expanded as a `!`");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("git status".to_owned()));
+    assert_eq!(s.input, "", "the input is cleared");
+    s.accepted_shell();
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.text(), "!git status", "Up brings it back");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("git status".to_owned()), "with its typed `!`");
+    // `!` typed at the start of a line that already has text, after moving there, is typed too.
+    let mut s = typing();
+    type_str(&mut s, "dir");
+    s.handle(key(K::Home));
+    type_str(&mut s, "!");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell("dir".to_owned()));
+    // On a `!` line, Enter after a `\` sends: a path may end in one.
+    let mut s = typing();
+    type_str(&mut s, r"!dir C:\");
+    assert_eq!(s.handle(key(K::Enter)), Action::Shell(r"dir C:\".to_owned()));
+}
+
+#[test]
+fn an_empty_multiline_or_chip_bang_line_is_refused_and_left_as_it_was() {
+    let mut s = typing();
+    type_str(&mut s, "!  ");
+    let before = (s.input.clone(), s.cursor);
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_EMPTY));
+    assert_eq!((s.input.clone(), s.cursor), before, "nothing of the input changed");
+    let mut s = typing();
+    type_str(&mut s, "!echo a");
+    s.handle(ev(K::Enter, M::SHIFT, Kind::Press));
+    type_str(&mut s, "echo b");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_LINES));
+    assert!(s.input.contains('\n'));
+    let mut s = typing();
+    type_str(&mut s, "!cat ");
+    s.paste(&"una línea larga ".repeat(20));
+    assert!(s.input.chars().any(|c| chip_index(c).is_some()), "the paste is a chip");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_CHIP));
+}
+
+#[test]
+fn a_bang_that_was_not_typed_never_makes_a_shell_line() {
+    // A paste (bracketed, the clipboard, or the keystrokes of one the loop reads as a paste).
+    let mut s = typing();
+    s.paste("!echo pegado");
+    assert_eq!(s.input, "!echo pegado", "a plain `!`, no sentinel");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    assert_eq!(s.input, "!echo pegado", "left in the input");
+    // A pasted sentinel is dropped like a chip's.
+    let mut s = typing();
+    s.paste(&format!("{SHELL_BANG}echo"));
+    assert_eq!(s.input, "echo");
+    // `/prompt`'s text.
+    let mut s = typing();
+    s.fill("!echo del prompt");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    // A queued message taken back, and the history of a message whose chip began with `!`.
+    let mut s = typing();
+    s.take_back("!echo en cola");
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    let mut s = typing();
+    s.accepted_message("!echo de un chip");
+    s.handle(key(K::Up));
+    assert_eq!(s.handle(key(K::Enter)), Action::ShellRefused(SHELL_NOT_TYPED));
+    // A typed sentinel character (no key types it) is nothing.
+    let mut s = typing();
+    assert_eq!(s.handle(ch(SHELL_BANG)), Action::None);
+    assert_eq!(s.input, "");
+}
+
+#[test]
+fn a_bang_anywhere_else_is_text_as_before() {
+    let mut s = typing();
+    type_str(&mut s, "hola!");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola!".to_owned()));
+    let mut s = commanding();
+    type_str(&mut s, "!x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("!x".to_owned()), "command mode keeps it a command");
+    let mut s = typing();
+    type_str(&mut s, " !no");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(" !no".to_owned()), "a blank first: a message");
+    assert_eq!(State::default().handle(ch('!')), Action::NextAlert, "in the radar `!` is still the next alert");
+}
+
+#[test]
+fn ctrl_c_stops_a_running_bang_line_after_clearing_the_input_and_before_the_turn() {
+    let mut s = typing();
+    s.shell = true;
+    s.busy = true;
+    type_str(&mut s, "texto");
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw, "text first: it is cleared");
+    assert_eq!(s.handle(ctrl_c()), Action::KillShell, "then the `!` line, before AETHER's turn");
+    s.shell = false;
+    assert_eq!(s.handle(ctrl_c()), Action::CancelTurn, "then the turn, as before");
+    let mut s = State::default();
+    s.shell = true;
+    assert_eq!(s.handle(ctrl_c()), Action::KillShell, "from the radar too");
+    s.shell = false;
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "nothing runs: the quit arms as before");
 }

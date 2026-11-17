@@ -32,6 +32,43 @@ pub mod launch;
 pub const ACTION_WRITE: &str = "term_write";
 pub const ACTION_KILL: &str = "term_kill";
 pub const ACTION_SPAWN: &str = "term_spawn";
+/// One allowlisted key pressed in an agent's terminal (`/approve`, `/deny`, `/interrupt`). Offered only to a command the
+/// user typed (`AutoContext::confirm_only`), never to a model's proposal, and never run alone.
+pub const ACTION_KEY: &str = "term_key";
+/// Stop a terminal (when it still runs) and start its program again in the same folder, resuming its linked session
+/// when it has one (`/restart`). Typed commands only, like `ACTION_KEY`, and never run alone.
+pub const ACTION_RESTART: &str = "term_restart";
+/// Drop an ended terminal from the host's list, with the output it kept (`/forget`, `d` on the radar). Typed commands
+/// only, like `ACTION_KEY`, never run alone, and refused while the terminal is alive.
+pub const ACTION_FORGET: &str = "term_forget";
+
+/// Why a terminal that still runs is not forgotten: close it first.
+pub fn forget_alive(id: &str) -> String {
+    format!("La terminal t-{id} está viva; ciérrala con x o /stop")
+}
+
+/// What a `term_key` may press: one fixed key per intent, never bytes from anyone. Enter picks the highlighted default
+/// answer of a permission prompt in Claude Code and Codex («Yes»); Esc declines it, and is also their interrupt key.
+const KEYS: [(&str, &str, &[u8]); 3] = [("approve", "Enter", b"\r"), ("deny", "Esc", b"\x1b"), ("interrupt", "Esc", b"\x1b")];
+/// Lines of the agent's screen a key action shows on its card and, for an answer, compares before pressing.
+pub const KEY_SCREEN_LINES: usize = 6;
+/// Lines read from the host to find them (blank ones are dropped).
+const KEY_SCREEN_READ: usize = 40;
+const KEY_LINE_CHARS: usize = 240;
+
+/// The key name and bytes of an intent (`approve`, `deny`, `interrupt`); `None` for anything else.
+pub fn key_for(intent: &str) -> Option<(&'static str, &'static [u8])> {
+    KEYS.iter().find(|(name, _, _)| *name == intent).map(|(_, key, bytes)| (*key, *bytes))
+}
+
+/// Whether an intent answers a permission prompt, so the agent must be waiting at one.
+pub fn answers_prompt(intent: &str) -> bool { matches!(intent, "approve" | "deny") }
+
+/// The last non-blank lines of a terminal, one line each, redacted: what a key action shows and compares.
+fn screen_of(raw: &[String]) -> Vec<String> {
+    let lines: Vec<String> = raw.iter().map(|l| redact(&clean(l, KEY_LINE_CHARS))).filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(KEY_SCREEN_LINES)..].to_vec()
+}
 
 /// The terminal host as the actions see it. The real one is Radar's `TerminalClient`.
 pub trait Terminals: Send + Sync {
@@ -49,9 +86,23 @@ pub trait Terminals: Send + Sync {
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
         if options.is_empty() { self.spawn(program, cwd, title) } else { Err(TermError::launch_unsupported()) }
     }
+    /// `spawn_launch` continuing the agent session `resume` (the host validates the id and refuses a program that cannot
+    /// resume). The default host cannot, and refuses instead of starting a session the user did not ask for.
+    fn spawn_resume(&self, _program: &str, _cwd: &str, _title: &str, _resume: &str, _options: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
+        Err(TermError::resume_unsupported())
+    }
+    /// Whether `spawn_resume` works on this host, asked before a restart is offered. The default host cannot.
+    fn resumes(&self) -> bool { false }
     /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words
     /// instead of being offered and failing after the user said yes. The default is a host that can.
     fn spawn_refusal(&self) -> Option<&'static str> { None }
+    /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
+    /// starting one). `None` when it cannot tell, the default.
+    fn connected(&self) -> Option<bool> { None }
+    /// Drops an ended terminal and the output it kept (`ACTION_FORGET`). The default host cannot, and says so.
+    fn forget(&self, _id: &str) -> Result<(), TermError> {
+        Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))
+    }
 }
 
 /// What the model may ask for. Unknown fields are refused.
@@ -102,6 +153,9 @@ pub struct IssuedProposal {
     /// Why this needs maximum permission (warning + typed phrase); empty for an ordinary proposal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub danger: Vec<String>,
+    /// A `term_key`'s view of the agent's screen when it was proposed (masked, display only): what the key answers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub screen: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -222,6 +276,12 @@ enum Plan {
     Write { hosted_id: String, owner: ExpectedOwner, text: String },
     Kill { hosted_id: String, owner: Option<ExpectedOwner> },
     Spawn { program: String, cwd: String, launch: LaunchOptions },
+    /// One allowlisted key to the owner. `expect`: the screen an answer was proposed for, which must still be there.
+    Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<Vec<String>> },
+    /// `stop`: the owner the terminal had when it was proposed, when it still ran (it is stopped first).
+    Restart { hosted_id: String, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
+    /// An ended terminal, which must still be listed and ended when the user says yes.
+    Forget { hosted_id: String },
 }
 
 #[derive(Default)]
@@ -306,6 +366,7 @@ impl Registry {
         let title = clean(&visible(&raw.title), 120);
         let explanation = clean(&visible(&raw.explanation), 600);
         let mut danger: Vec<String> = Vec::new();
+        let mut screen: Vec<String> = Vec::new();
         let (proposal, plan, target_label) = match raw.action.as_str() {
             ACTION_WRITE | ACTION_KILL => {
                 let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
@@ -347,12 +408,80 @@ impl Registry {
                 (Proposal { title, target_session: cwd.clone(), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
                     Plan::Spawn { program: program.id.clone(), cwd: cwd.clone(), launch: chosen.clone() }, format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200)))
             }
+            ACTION_KEY => {
+                if !auto.confirm_only { return Err(invalid("Una tecla solo se pulsa desde un comando que escribiste, siempre con tu confirmación")); }
+                let intent = raw.payload.trim();
+                let (_, bytes) = key_for(intent).ok_or_else(|| invalid("Esa tecla no está permitida: solo approve, deny o interrupt"))?;
+                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+                let target = targets(&list).into_iter().take(MAX_TARGETS).find(|t| t.reference == raw.target_session)
+                    .ok_or_else(|| invalid("La terminal elegida no existe, ya no está activa o no la aloja Radar"))?;
+                let owner = target.owner.clone().ok_or_else(|| invalid("Esa terminal no tiene un agente identificado al que escribirle"))?;
+                // An answer needs a question: the agent's own permission request, as its events show it.
+                if answers_prompt(intent) && !auto.waiting.contains(&owner.session_id) {
+                    return Err(invalid("Radar no ve que ese agente esté esperando un permiso ahora (su estado es otro o es desconocido); no se envió nada"));
+                }
+                let raw_screen = term.tail(&target.hosted_id, KEY_SCREEN_READ).map_err(|_| invalid("No se pudo leer la terminal del agente; no se envió nada"))?;
+                screen = screen_of(&raw_screen);
+                let expect = answers_prompt(intent).then(|| screen.clone());
+                (Proposal { title, target_session: target.reference.clone(), action: raw.action.clone(), payload: intent.to_owned(), explanation, launch: LaunchOptions::default() },
+                    Plan::Key { hosted_id: target.hosted_id.clone(), owner, bytes, expect }, label(&target))
+            }
+            ACTION_RESTART => {
+                if !auto.confirm_only { return Err(invalid("Un reinicio solo se hace desde un comando que escribiste, siempre con tu confirmación")); }
+                if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
+                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+                let session = raw.target_session.strip_prefix("t-").filter(|id| safe_id(id)).and_then(|id| list.iter().find(|s| s.id == id))
+                    .ok_or_else(|| invalid("La terminal elegida no existe o no la aloja Radar"))?;
+                let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
+                let program = programs.iter().find(|p| p.id == session.program && spawnable(p))
+                    .ok_or_else(|| invalid(&launch::refuse_program(&session.program, &programs)))?;
+                let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+                // The terminal's own folder, under the same rule as any start.
+                let wanted = norm(&session.cwd);
+                let cwd = eligible_projects(&list, known_projects).into_iter().find(|p| norm(p) == wanted)
+                    .or_else(|| under_root(&session.cwd, auto.roots))
+                    .ok_or_else(|| invalid("Solo se puede reiniciar un agente en una carpeta de tus raíces de trabajo o donde ya corre o corrió una terminal de Radar"))?;
+                if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid("La carpeta de esa terminal ya no está disponible en este equipo")); }
+                // Its linked session, when the program and this host can continue one and the id is safe on a command line.
+                let resume = session.linked_session_id.as_deref()
+                    .filter(|_| program.can_resume && term.resumes())
+                    .filter(|r| crate::terminal::protocol::validate_resume_id(r.strip_prefix("agy:").unwrap_or(r)).is_ok())
+                    .map(str::to_owned);
+                let stop = session.alive.then(|| targets(&list).into_iter().find(|t| t.hosted_id == session.id).and_then(|t| t.owner));
+                let first = if session.alive { format!("detener t-{} y todo lo que inició, y ", session.id) } else { format!("(t-{} ya terminó) ", session.id) };
+                let then = match &resume {
+                    Some(r) => format!(", reanudando su sesión {}", clean(r, 60)),
+                    None => ", con una sesión nueva (no tiene una sesión enlazada que se pueda reanudar)".to_owned(),
+                };
+                let sentence = format!("{first}volver a iniciar {}{} en {}{then}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200));
+                let title_kept = Some(clean(&session.title, 60)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Asistente".to_owned());
+                (Proposal { title, target_session: format!("t-{}", session.id), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
+                    Plan::Restart { hosted_id: session.id.clone(), stop, program: program.id.clone(), cwd, title: title_kept, launch: chosen, resume }, sentence)
+            }
+            ACTION_FORGET => {
+                if !auto.confirm_only { return Err(invalid("Una terminal solo se olvida desde un comando que escribiste, siempre con tu confirmación")); }
+                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+                let session = raw.target_session.strip_prefix("t-").filter(|id| safe_id(id)).and_then(|id| list.iter().find(|s| s.id == id))
+                    .ok_or_else(|| invalid("La terminal elegida no existe o no la aloja Radar"))?;
+                if session.alive { return Err(invalid(&forget_alive(&session.id))); }
+                // The card says it with the host's own facts: which terminal, that it ended, and what forgetting drops.
+                let sentence = format!("olvidar t-{} ({} · {}), que ya terminó: sale de la lista y se borra su salida guardada",
+                    session.id, clean(&session.program, 30), clean(base_name(&session.cwd), 60));
+                (Proposal { title: sentence.clone(), target_session: format!("t-{}", session.id), action: raw.action.clone(), payload: String::new(), explanation, launch: LaunchOptions::default() },
+                    Plan::Forget { hosted_id: session.id.clone() }, sentence)
+            }
             _ => return Err(invalid("Esa acción no está permitida")),
         };
         let audit_target = match &plan {
             Plan::Write { hosted_id, owner, .. } => format!("{} | {} | host={} owner={}", proposal.target_session, target_label, hosted_id, owner.session_id),
             Plan::Kill { hosted_id, owner } => format!("{} | {} | host={} owner={}", proposal.target_session, target_label, hosted_id, owner.as_ref().map_or("-", |o| o.session_id.as_str())),
             Plan::Spawn { cwd, .. } => cwd.clone(),
+            Plan::Key { hosted_id, owner, .. } => format!("{} | {} | host={} owner={}", proposal.target_session, target_label, hosted_id, owner.session_id),
+            Plan::Restart { hosted_id, stop, program, cwd, resume, .. } => format!(
+                "{} | {program} · {cwd} | host={hosted_id} owner={} | resume={}", proposal.target_session,
+                stop.as_ref().map_or("terminada", |o| o.as_ref().map_or("-", |o| o.session_id.as_str())), resume.as_deref().unwrap_or("-"),
+            ),
+            Plan::Forget { hosted_id } => format!("{} | {} | host={hosted_id}", proposal.target_session, target_label),
         };
         // Level 3: some kinds may run without a click, when the user switched them on, the audit log can
         // take the entry first, and the automatic actions of the last few minutes are not already many.
@@ -360,7 +489,7 @@ impl Registry {
             if !auto.confirm_only && self.auto_eligible(&plan, &danger, &auto.settings) && Self::within(&plan, auto.only_sessions, auto.waiting) && self.take_auto_slot(matches!(plan, Plan::Kill { .. }), now) {
                 let record = entry(&proposal, &audit_target, now, false, "pending");
                 if memory.audit_insert(&record).is_ok() {
-                    let result = run(&plan, term);
+                    let result = run(&plan, term, auto.waiting);
                     let ok = result.is_ok();
                     let _ = memory.audit_update_status(&record.id, if ok { "auto_ok" } else { "auto_failed" });
                     let (message, spawned) = match result { Ok(d) => (d.message, d.spawned), Err(m) => (m, None) };
@@ -378,7 +507,7 @@ impl Registry {
         pending.retain(|_, s| s.expires_at > now);
         if pending.len() >= MAX_PENDING { return Err(invalid("Hay demasiadas acciones sin resolver")); }
         pending.insert(token.clone(), Stored { proposal: proposal.clone(), plan, audit_target, expires_at, danger: danger.clone() });
-        Ok(Issued::Pending(IssuedProposal { token, proposal, target_label, expires_at, danger }))
+        Ok(Issued::Pending(IssuedProposal { token, proposal, target_label, expires_at, danger, screen }))
     }
 
     /// Validates a model proposal and issues the token for it (never runs anything by itself).
@@ -404,7 +533,7 @@ impl Registry {
         let Some(only) = only else { return true };
         match plan {
             Plan::Write { owner, .. } => only.contains(&owner.session_id),
-            Plan::Kill { .. } | Plan::Spawn { .. } => false,
+            Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -414,6 +543,9 @@ impl Registry {
             Plan::Write { text, .. } => s.auto_message && danger.is_empty() && super::policy::is_simple(text),
             Plan::Spawn { .. } => s.auto_spawn,
             Plan::Kill { .. } => s.auto_kill,
+            // A key answers for the user, a restart stops work and a forget drops what the host kept: never without the
+            // user's yes.
+            Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -434,14 +566,18 @@ impl Registry {
         }
     }
 
-    /// The user clicked "Autorizar". The token is consumed whatever happens next.
+    /// The user clicked "Autorizar". The token is consumed whatever happens next. No session counts as waiting at its
+    /// permission prompt, so an answer key (`approve`, `deny`) is not pressed this way.
     pub fn execute(&self, token: &str, proposal: &Proposal, term: &dyn Terminals, memory: Option<&Memory>, now: u64) -> Result<ActionOutcome, AssistantError> {
-        self.execute_confirmed(token, proposal, None, term, memory, now)
+        self.execute_confirmed(token, proposal, None, term, memory, &[], now)
     }
 
     /// Same, for a proposal that may need the maximum-permission phrase. A wrong or missing phrase does
     /// not burn the token (the phrase is not a secret, only a deliberate extra step) and runs nothing.
-    pub fn execute_confirmed(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, now: u64) -> Result<ActionOutcome, AssistantError> {
+    /// `waiting`: the sessions waiting at their own permission prompt now (`waiting_sessions`); an answer key runs only
+    /// while its agent is still one of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_confirmed(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>, term: &dyn Terminals, memory: Option<&Memory>, waiting: &[String], now: u64) -> Result<ActionOutcome, AssistantError> {
         {
             let pending = self.pending.lock().unwrap();
             if let Some(s) = pending.get(token) {
@@ -467,7 +603,7 @@ impl Registry {
         };
         let audit = entry(&stored.proposal, &stored.audit_target, now, true, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
-        let result = run(&stored.plan, term);
+        let result = run(&stored.plan, term, waiting);
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
         let _ = memory.audit_update_status(&audit.id, status);
         match result {
@@ -481,6 +617,7 @@ fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> 
     let payload = match p.action.as_str() {
         ACTION_SPAWN if p.launch.is_empty() => format!("{} @ {}", p.payload, p.target_session),
         ACTION_SPAWN => format!("{} @ {}{}", p.payload, p.target_session, launch::describe(&p.launch)),
+        ACTION_RESTART => format!("{}{}", p.payload, launch::describe(&p.launch)),
         _ => p.payload.clone(),
     };
     AuditEntry {
@@ -493,7 +630,7 @@ fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> 
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
 
-fn run(plan: &Plan, term: &dyn Terminals) -> Result<Done, String> {
+fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, String> {
     let said = |m: &str| Done { message: m.to_owned(), spawned: None };
     match plan {
         Plan::Write { hosted_id, owner, text } => {
@@ -521,6 +658,51 @@ fn run(plan: &Plan, term: &dyn Terminals) -> Result<Done, String> {
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible".into()); }
             let id = launch::start(term, program, cwd, "Asistente", launch)?;
             Ok(Done { message: "Agente iniciado.".into(), spawned: Some(id) })
+        }
+        Plan::Key { hosted_id, owner, bytes, expect } => {
+            let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar".to_owned())?;
+            let current = targets(&list).into_iter().find(|t| t.hosted_id == *hosted_id);
+            if current.as_ref().and_then(|t| t.owner.as_ref()) != Some(owner) {
+                return Err("La terminal ya no pertenece a ese agente o terminó; no se envió nada".into());
+            }
+            // An answer goes only to the question the user saw: an agent that no longer waits at its permission prompt
+            // (it was answered elsewhere, or moved on), or a changed screen, means it was answered or replaced.
+            if let Some(expect) = expect {
+                if !waiting.contains(&owner.session_id) {
+                    return Err("Radar ya no ve que ese agente esté esperando un permiso; no se envió nada".into());
+                }
+                let now = term.tail(hosted_id, KEY_SCREEN_READ).map(|raw| screen_of(&raw)).map_err(|_| "No se pudo leer la terminal del agente; no se envió nada".to_owned())?;
+                if now != *expect { return Err("La pregunta del agente cambió desde que te la mostré; no se envió nada".into()); }
+            }
+            term.write_guarded(hosted_id, bytes, owner).map_err(|_| "El agente ya no acepta la tecla; no se envió".to_owned())?;
+            Ok(said("Tecla enviada."))
+        }
+        Plan::Restart { hosted_id, stop, program, cwd, title, launch, resume } => {
+            // Everything the start needs is checked before anything is stopped.
+            let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles; no se reinició nada".to_owned())?;
+            if !programs.iter().any(|p| p.id == *program && spawnable(p)) { return Err("El programa ya no está disponible; no se reinició nada".into()); }
+            if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible; no se reinició nada".into()); }
+            if let Some(owner) = stop {
+                let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se reinició nada".to_owned())?;
+                match targets(&list).into_iter().find(|t| t.hosted_id == *hosted_id) {
+                    Some(t) if t.owner == *owner => {}
+                    _ => return Err("La terminal ya no es la misma o terminó; no se reinició nada".into()),
+                }
+                term.kill(hosted_id).map_err(|_| "No se pudo detener la terminal; no se reinició nada".to_owned())?;
+            }
+            let id = launch::start_resumed(term, program, cwd, title, launch, resume.as_deref())
+                .map_err(|why| if stop.is_some() { format!("La terminal se detuvo, pero no se pudo volver a iniciar: {why}") } else { why })?;
+            Ok(Done { message: "Agente reiniciado.".into(), spawned: Some(id) })
+        }
+        Plan::Forget { hosted_id } => {
+            let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se olvidó nada".to_owned())?;
+            match list.iter().find(|s| s.id == *hosted_id) {
+                None => return Err("La terminal ya no está en el host; no se olvidó nada".into()),
+                Some(s) if s.alive => return Err("La terminal volvió a estar viva; no se olvidó nada".into()),
+                Some(_) => {}
+            }
+            term.forget(hosted_id).map_err(|e| format!("{}; no se olvidó nada", clean(&e.message, 160).trim_end_matches('.')))?;
+            Ok(said("Terminal olvidada."))
         }
     }
 }

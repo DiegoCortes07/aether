@@ -3,8 +3,10 @@
 //! There is no alternative system prompt: every message enters through `Aether::say`, whatever the engine.
 //!
 //! What differs from the desktop is only where it lives and what it can reach:
-//! * **Conversation**: bound to `tui` (table `aether_conversation_turns`); the desktop keeps `aether_turns`.
-//!   `forget` here clears only this conversation.
+//! * **Conversation**: bound to the `tui` family (table `aether_conversation_turns`); the desktop keeps `aether_turns`.
+//!   `tui` is the conversation of earlier builds; `/reset` and `/compact` start `tui-<8 hex>` ones, `/resume` goes back
+//!   to any of them, and a start goes on with the one used last (`aether/conversation.rs`, metadata in
+//!   `aether_conversations`). `forget` here clears only the current conversation.
 //! * **Database**: the existing one, shared with the desktop (settings, autonomy, audit log, engine choice).
 //!   It must already exist: the terminal never creates it. Without it the chat is unavailable, with a fixed
 //!   reason (`UNAVAILABLE`), and no file or folder is created. Opening an existing database adds the
@@ -20,7 +22,8 @@
 //! * **Feed coverage** (S4): the last coverage the observer reported in its `Status` answer (`Inputs.feed`), so
 //!   `digestCoverage` and `agent_status` read what the desktop reads. The terminal starts no feed worker and writes no
 //!   cursor; an observer that sends none leaves it empty, which reads «sin datos», never zero.
-//! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero.
+//! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero. The chat
+//!   keeps a handle to the same log (and to the quota brief) for `/cost`.
 //! * **DeepSeek key**: read from the credential store on each request (never here, never copied or logged).
 //!
 //! Per-process (not shared with a desktop running at the same time): the stop flag and epoch, pending
@@ -47,6 +50,7 @@ use crate::terminal::{self, client::{ClientConfig, TerminalClient}};
 use crate::terminal::protocol::{self, ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError};
 use crate::usage::{ClaudeUsageStatus, PlanUsage};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -92,7 +96,16 @@ impl Providers {
 pub(super) struct Chat {
     pub backend: Backend,
     pub events: Receiver<AetherEvent>,
+    /// Where `/export` writes by default: `EXPORTS` in the data root, next to the database (never the working directory).
+    pub exports: PathBuf,
+    /// The very spend log the DeepSeek provider of this assembly writes to (`/cost`): shared, never a copy.
+    pub spend: Arc<SpendLog>,
+    /// The quota brief AETHER's world reads (`/cost`): the same closure, shared.
+    pub quota: Arc<dyn Fn() -> String + Send + Sync>,
 }
+
+/// The folder of the data root `/export` writes to.
+pub(super) const EXPORTS: &str = "exports";
 
 /// `open_with_feed` without a feed (the observer sends none): coverage reads «sin datos».
 pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> { open_with_feed(root, parts, None) }
@@ -126,20 +139,26 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     let tx = Mutex::new(tx);
     let usage = parts.usage.clone();
     let claude = parts.claude.clone();
+    let spend = Arc::new(SpendLog::new());
+    let quota: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || quota_text(&*usage, &*claude));
     let backend = Backend::new(Inputs {
         store: parts.store, primary, fallback, limits, memory: Some(memory),
         monitor: Arc::new(Monitor::new(Arc::new(|_| {}))),
-        key_reader, spend: Arc::new(SpendLog::new()),
+        key_reader, spend: spend.clone(),
         jarvis_slot: Arc::new(OnceLock::new()), feed,
     }, Callbacks {
         // Jarvis is not started in the terminal, so there is nothing to note.
         note: Arc::new(|_| {}),
         event: Arc::new(move |event| { let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(event.clone()); }),
-        quota: Arc::new(move || quota_text(&*usage, &*claude)),
+        quota: quota.clone(),
     });
     backend.wire_terminal(None, Some(terminals));
-    backend.aether.bind_conversation(CONVERSATION);
-    Ok(Chat { backend, events })
+    // The conversation of the `tui` family the user was in last (`tui` itself until a `/reset` or `/resume`).
+    backend.aether.bind_last_conversation(CONVERSATION);
+    // `db` is `<data root>/radar_memory.db` (`DataRoot::memory_path`); the folder is only created by an export.
+    let root = std::path::absolute(db).ok().and_then(|db| db.parent().map(Path::to_path_buf));
+    let exports = root.unwrap_or_default().join(EXPORTS);
+    Ok(Chat { backend, events, exports, spend, quota })
 }
 
 
@@ -154,6 +173,16 @@ pub(super) trait HostLink: Send + Sync {
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
     /// Starts the host when it is not running (the client does it on its first request).
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError>;
+    /// `spawn_launch` continuing the agent session `resume` (`/restart`). A link that cannot refuses.
+    fn spawn_resume(&self, _program: &str, _cwd: &str, _title: &str, _resume: &str, _options: &LaunchOptions) -> Result<String, TermError> {
+        Err(TermError::resume_unsupported())
+    }
+    /// Whether `spawn_resume` works over this link.
+    fn resumes(&self) -> bool { false }
+    /// Drops an ended terminal and its scrollback (`/forget`). A link that cannot refuses.
+    fn forget(&self, _id: &str) -> Result<(), TermError> {
+        Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))
+    }
 }
 
 /// The real link: the client of the shared host, which is this same executable started with `--terminal-host`
@@ -182,10 +211,15 @@ impl HostLink for ClientLink {
         self.client.write_guarded(id, &terminal::base64::encode(bytes), owner)
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.client.kill(id) }
+    fn forget(&self, id: &str) -> Result<(), TermError> { self.client.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.client.tail(id, lines) }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
     }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.client.spawn_launch(program, cwd, Some(title), Some(resume), options, 120, 30).map(|s| s.id)
+    }
+    fn resumes(&self) -> bool { true }
 }
 
 /// The terminals AETHER drives from the terminal client: the same shared host the desktop uses, as `HostedTerminals`
@@ -196,7 +230,13 @@ impl HostLink for ClientLink {
 pub(super) struct HostTerminals {
     link: Box<dyn HostLink>,
     env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// What the last `list` found: `HOST_UNKNOWN` before the first, then `HOST_UP` or `HOST_DOWN` (`connected`).
+    up: AtomicU8,
 }
+
+const HOST_UNKNOWN: u8 = 0;
+const HOST_UP: u8 = 1;
+const HOST_DOWN: u8 = 2;
 
 impl HostTerminals {
     pub(super) fn system() -> Self {
@@ -204,18 +244,29 @@ impl HostTerminals {
     }
 
     pub(super) fn with_link(link: Box<dyn HostLink>, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self { link, env: Box::new(env) }
+        Self { link, env: Box::new(env), up: AtomicU8::new(HOST_UNKNOWN) }
     }
 }
 
 impl Terminals for HostTerminals {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
-        if !self.link.running() { return Ok(vec![]); }
+        let running = self.link.running();
+        self.up.store(if running { HOST_UP } else { HOST_DOWN }, Ordering::SeqCst);
+        if !running { return Ok(vec![]); }
         self.link.list()
+    }
+    /// What the last `list` found; asks nothing.
+    fn connected(&self) -> Option<bool> {
+        match self.up.load(Ordering::SeqCst) {
+            HOST_UP => Some(true),
+            HOST_DOWN => Some(false),
+            _ => None,
+        }
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(protocol::programs(&*self.env)) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.link.write_guarded(id, bytes, owner) }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.link.kill(id) }
+    fn forget(&self, id: &str) -> Result<(), TermError> { self.link.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.link.tail(id, lines) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> {
         self.link.spawn_launch(program, cwd, title, &LaunchOptions::default())
@@ -223,6 +274,10 @@ impl Terminals for HostTerminals {
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.link.spawn_launch(program, cwd, title, options)
     }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.link.spawn_resume(program, cwd, title, resume, options)
+    }
+    fn resumes(&self) -> bool { self.link.resumes() }
 }
 
 /// Latest complete shared-host observation. Polling runs off the UI thread; dropping the
@@ -230,12 +285,30 @@ impl Terminals for HostTerminals {
 pub(super) struct HostObservation {
     rx: Receiver<(std::time::Instant, Result<Vec<SessionInfo>, ()>)>,
     stop: std::sync::mpsc::Sender<()>,
+    /// What the newest observation saw, kept for `/status` (the loop drains `rx`).
+    seen: Arc<Mutex<Option<HostSeen>>>,
+    /// The newest listing that answered, numbered (`/watch` compares watched terminals on each new one; the loop
+    /// keeps draining `rx` for the radar).
+    latest: Arc<Mutex<Option<(u64, Vec<SessionInfo>)>>>,
+}
+
+/// One observation in numbers (S12 `/status`): whether the host was up (`None`: this link cannot tell) and the
+/// terminals the radar shows, alive and ended. A failed listing reads as a host that did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostSeen {
+    pub(super) connected: Option<bool>,
+    pub(super) alive: usize,
+    pub(super) ended: usize,
 }
 
 impl HostObservation {
     pub(super) fn start(terminals: Arc<dyn Terminals>, hidden: crate::persistence::Hidden) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (stop, stopped) = channel();
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        let latest = Arc::new(Mutex::new(None));
+        let keep = latest.clone();
         std::thread::spawn(move || loop {
             let at = std::time::Instant::now();
             let snapshot = terminals.list().map(|mut list| {
@@ -246,6 +319,16 @@ impl HostObservation {
                         .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
                 list
             }).map_err(|_| ());
+            let counted = match &snapshot {
+                Ok(list) => HostSeen { connected: terminals.connected(), alive: list.iter().filter(|s| s.alive).count(), ended: list.iter().filter(|s| !s.alive).count() },
+                Err(()) => HostSeen { connected: Some(false), alive: 0, ended: 0 },
+            };
+            *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(counted);
+            if let Ok(list) = &snapshot {
+                let mut kept = keep.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = kept.as_ref().map_or(0, |(seq, _)| seq + 1);
+                *kept = Some((seq, list.clone()));
+            }
             match tx.try_send((at, snapshot)) {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                 _ => {}
@@ -255,10 +338,19 @@ impl HostObservation {
                 _ => break,
             }
         });
-        Self { rx, stop }
+        Self { rx, stop, seen, latest }
     }
 
     pub(super) fn take(&self) -> Option<(std::time::Instant, Result<Vec<SessionInfo>, ()>)> { self.rx.try_iter().last() }
+
+    /// What the newest observation saw (`None` before the first); asks nothing.
+    pub(super) fn seen(&self) -> Option<HostSeen> { *self.seen.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// The newest listing that answered, when it is newer than the one numbered `after` (`None`: none yet). Asks nothing.
+    pub(super) fn latest_after(&self, after: Option<u64>) -> Option<(u64, Vec<SessionInfo>)> {
+        let kept = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().filter(|(seq, _)| after.is_none_or(|a| *seq > a)).cloned()
+    }
 }
 
 impl Drop for HostObservation {

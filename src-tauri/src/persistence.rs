@@ -18,6 +18,10 @@ use std::sync::Mutex;
 pub mod agent_digest;
 #[cfg(test)]
 mod agent_digest_tests;
+pub(crate) mod conversations;
+#[cfg(test)]
+mod conversations_tests;
+pub use conversations::ConversationRow;
 pub(crate) mod agent_feed;
 #[cfg(test)]
 mod agent_feed_tests;
@@ -36,6 +40,8 @@ pub(crate) mod verify_receipts;
 mod verify_receipts_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
+/// Lines one named conversation keeps (`conversation_add_turn` drops the oldest beyond this).
+pub const CONVERSATION_TURNS_KEPT: usize = 500;
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
 const MAX_TRACKED: usize = 400;
 const MAX_FILES: usize = 50;
@@ -94,6 +100,14 @@ CREATE TABLE IF NOT EXISTS aether_conversation_turns (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
+-- What the terminal client knows of its conversations besides their turns: a title and two dates. Additive: a
+-- conversation with turns and no row here (the tui of earlier builds) is listed from its turns alone.
+CREATE TABLE IF NOT EXISTS aether_conversations (
+  conversation TEXT PRIMARY KEY,
+  title TEXT,
+  created_at INTEGER NOT NULL,
+  opened_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
@@ -782,7 +796,7 @@ impl Memory {
         let conn = self.conn.lock().unwrap();
         conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)", params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
         // Only the latest lines of this conversation are kept (ids are shared by all conversations, so count per key).
-        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id NOT IN (SELECT id FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT 500)", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id NOT IN (SELECT id FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2)", params![conversation, CONVERSATION_TURNS_KEPT as i64]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// The last `n` lines of a named conversation, oldest first.
@@ -824,7 +838,7 @@ impl Memory {
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

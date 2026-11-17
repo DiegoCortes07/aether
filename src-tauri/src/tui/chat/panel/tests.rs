@@ -27,9 +27,20 @@ struct Fake {
     release: Sender<Result<(), String>>,
     /// `cancel` ends the held turn with this error, like the real engine whose provider notices the stop flag.
     cancel_ends_turn: bool,
+    /// When the question the engine holds expires (ms), as the test sets it; `None`: it holds none.
+    question: Mutex<Option<u64>>,
+    /// Every plan mode the panel told it, in order.
+    plans: Mutex<Vec<bool>>,
 }
 
 impl Engine for Fake {
+    fn set_plan_mode(&self, on: bool) {
+        self.plans.lock().unwrap().push(on);
+        // As `Aether::set_plan_mode`: turning it on withdraws a question that still waits.
+        if on {
+            *self.question.lock().unwrap() = None;
+        }
+    }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
         self.said.lock().unwrap().push(text.to_owned());
@@ -41,6 +52,11 @@ impl Engine for Fake {
             let _ = self.release.send(Err("turno cancelado".into()));
         }
     }
+    /// Like `Aether::question_expires`: an expired question is no longer answerable.
+    fn question_expires(&self) -> Option<u64> {
+        let now = crate::collector::now_ms();
+        self.question.lock().unwrap().filter(|at| *at >= now)
+    }
 }
 
 fn turn(role: &str, text: &str) -> AetherTurn {
@@ -49,7 +65,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -67,6 +83,27 @@ fn wait_idle(panel: &mut Panel) {
 
 fn texts(panel: &Panel) -> Vec<String> {
     panel.log().entries().map(|e| format!("{e:?}")).collect()
+}
+
+/// Polls until `done` holds (the turn threads run on their own), at most five seconds.
+fn wait_until(panel: &mut Panel, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        panel.poll();
+        assert!(start.elapsed() < Duration::from_secs(5), "it never happened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panel.poll();
+}
+
+fn said(fake: &Fake) -> Vec<String> {
+    fake.said.lock().unwrap().clone()
+}
+
+/// A question the engine announced and holds until `at` (ms), as `Aether` does: the `Confirm` event, then its slot.
+fn ask(fake: &Fake, tx: &Sender<AetherEvent>, danger: &[&str], at: u64) {
+    tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: danger.iter().map(|d| d.to_string()).collect(), expires_at: at }).unwrap();
+    *fake.question.lock().unwrap() = Some(at);
 }
 
 #[test]
@@ -94,7 +131,7 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -122,22 +159,193 @@ fn enter_sends_on_a_background_thread_and_the_ui_never_waits_for_the_turn() {
     assert!(panel.note().is_none());
 }
 
+// ---------- terminal-manager S14: the message queue ----------
+
 #[test]
-fn a_second_enter_during_a_turn_is_refused_visibly_and_never_queued() {
+fn an_enter_during_a_turn_is_queued_shown_under_the_conversation_and_sent_in_order_as_each_turn_ends() {
+    // S14: «Cola de mensajes: escribir mientras AETHER responde y ver el mensaje en cola».
     let (fake, _, mut panel) = fixture(vec![], false);
     assert_eq!(panel.submit("uno"), Submit::Sent);
-    assert_eq!(panel.submit("dos"), Submit::Busy);
-    assert_eq!(panel.note(), Some("AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo"));
-    assert!(panel.note().is_some_and(|n| n.contains("Ctrl+X")), "{:?}", panel.note());
-    assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "the refused text is not in the conversation");
+    assert_eq!(panel.submit("dos\nsegunda línea"), Submit::Queued);
+    assert_eq!(panel.submit_scoped("tres", Some("s-3")), Submit::Queued);
+    assert_eq!(panel.submit("   "), Submit::Empty, "a blank line is still nothing");
+    assert!(panel.note().is_none(), "nothing is refused");
+    assert_eq!(panel.queued(), ["dos\nsegunda línea", "tres"]);
+    assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "a queued message is not in the conversation until it is sent");
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("en cola (2) · ↑ edita el último"), "{all}");
+    assert!(all.contains("› dos …") && all.contains("› tres") && !all.contains("segunda línea"), "the first line of each: {all}");
+    // The queue sits under the live row of the running turn.
+    let (rows, _) = screen(120, 40, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let live = text.iter().position(|r| r.contains("Escuchando…")).expect("the live row");
+    assert!(text[live + 1].contains("en cola (2)") && text[live + 2].contains("› dos") && text[live + 3].contains("› tres"), "{text:#?}");
+    // The first turn ends: the oldest queued message goes, through the very path of Enter.
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert!(panel.busy());
+    assert_eq!(panel.queued(), ["tres"]);
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "dos\nsegunda línea"), "{:?}", texts(&panel));
+    assert!(all_text(120, 40, &panel).contains("en cola (1)"));
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 3);
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(*fake.said.lock().unwrap(), ["uno"], "it was not queued behind the first one");
-    assert_eq!(panel.submit("tres"), Submit::Sent, "free again");
-    assert!(panel.note().is_none(), "the note goes away with the next accepted message");
+    assert_eq!(said(&fake), ["uno", "dos\nsegunda línea", "tres"]);
+    assert_eq!(*fake.scopes.lock().unwrap(), [None, None, Some("s-3".to_owned())], "each one keeps the radar row it was typed under");
+    assert!(panel.queued().is_empty() && !all_text(120, 40, &panel).contains("en cola"));
+}
+
+#[test]
+fn cancelling_the_turn_keeps_the_queue_and_its_next_message_goes_as_a_turn_that_can_be_cancelled_too() {
+    let (fake, _, mut panel) = fixture(vec![], true);
+    panel.submit("uno");
+    panel.submit("dos");
+    panel.submit("tres");
+    assert!(panel.escape(), "Ctrl+X cancels the running turn");
+    assert!(!panel.uncancelled(), "a cancelled turn: the next Ctrl+C arms the quit");
+    assert_eq!(panel.queued(), ["dos", "tres"], "the queue stays");
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert_eq!(said(&fake), ["uno", "dos"], "the next queued message went once the cancelled turn ended");
+    assert!(texts(&panel).iter().any(|t| t.contains("turno cancelado")), "the cancelled turn's error is shown: {:?}", texts(&panel));
+    assert!(panel.uncancelled(), "the new turn has not been cancelled: Ctrl+C cancels it");
+    assert!(panel.escape());
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    assert!(panel.queued().is_empty());
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(*fake.said.lock().unwrap(), ["uno", "tres"]);
+    assert_eq!(said(&fake), ["uno", "dos", "tres"]);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_newest_queued_message_is_taken_back_and_never_sent() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    panel.submit("dos");
+    panel.submit("tres");
+    assert_eq!(panel.queue_len(), 2);
+    assert_eq!(panel.unqueue_last().as_deref(), Some("tres"));
+    assert_eq!(panel.queued(), ["dos"]);
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["uno", "dos"], "what was taken back is not sent");
+    assert_eq!(panel.unqueue_last(), None);
+}
+
+#[test]
+fn a_question_pauses_the_queue_so_a_queued_line_never_answers_it_and_the_users_own_answer_goes_first() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("crea el repo");
+    // Typed before the question existed: it must never answer it.
+    assert_eq!(panel.submit("sí"), Submit::Queued);
+    panel.submit("y luego el README");
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    std::thread::sleep(Duration::from_millis(30));
+    panel.poll();
+    assert_eq!(said(&fake), ["crea el repo"], "the queue waits for the answer");
+    assert!(panel.queue_paused() && panel.asking() && !panel.busy());
+    assert!(all_text(120, 40, &panel).contains("en cola (2) · espera a que respondas la pregunta"), "{}", all_text(120, 40, &panel));
+    // The user's own answer goes at once; the queue goes on after it, its «sí» as a plain message.
+    assert_eq!(panel.submit("no"), Submit::Sent);
+    *fake.question.lock().unwrap() = None; // the engine took the answer
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    assert_eq!(said(&fake), ["crea el repo", "no", "sí"]);
+    assert!(!panel.asking());
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 4);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["crea el repo", "no", "sí", "y luego el README"]);
+}
+
+// ---------- terminal-manager S14: readable cards with their keys ----------
+
+#[test]
+fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_holds_it() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("crea el repo");
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.question_keys(), Question::None, "while the turn runs nothing is decided");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(panel.log().card(), Card::Keys);
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("y sí · n no"), "{all}");
+    // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
+    *fake.question.lock().unwrap() = None;
+    assert_eq!(panel.question_keys(), Question::None);
+    // Answered: the card keeps only what it asked.
+    *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
+    assert_eq!(panel.submit("sí"), Submit::Sent);
+    assert_eq!(panel.log().card(), Card::Closed);
+    *fake.question.lock().unwrap() = None;
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.log().card(), Card::Closed);
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("crear el repo demo") && !all.contains("y sí · n no") && !all.contains("responde «sí»"), "{all}");
+}
+
+#[test]
+fn a_dangerous_card_asks_for_its_phrase_and_its_keys_take_only_n() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &["borra archivos"], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.question_keys(), Question::Danger);
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO · n no") && !all.contains("y sí"), "{all}");
+    // A plain «sí» typed to it keeps it open in the engine: once that turn ends the card is open again.
+    assert_eq!(panel.submit("sí"), Submit::Sent);
+    assert_eq!(panel.log().card(), Card::Closed);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((panel.log().card(), panel.question_keys(), panel.asking()), (Card::Keys, Question::Danger, true));
+}
+
+#[test]
+fn an_expired_question_says_so_on_its_card_takes_no_key_and_lets_the_queue_go_on() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("crea el repo");
+    panel.submit("y después dime qué hace review");
+    let at = crate::collector::now_ms() + 300;
+    ask(&fake, &tx, &[], at);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(said(&fake), ["crea el repo"]);
+    while crate::collector::now_ms() <= at + 20 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(panel.question_keys(), Question::None, "an expired question takes no key, before any poll");
+    assert!(panel.poll(), "the card changes, so the frame is drawn again");
+    assert_eq!(panel.log().card(), Card::Expired);
+    assert!(!panel.asking(), "nothing waits for an answer any more");
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("la pregunta venció") && !all.contains("y sí · n no") && !all.contains("esperando tu respuesta"), "{all}");
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert_eq!(said(&fake), ["crea el repo", "y después dime qué hace review"], "the queue went on once the question expired");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn cancelling_an_open_question_closes_its_card() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.log().card(), Card::Keys);
+    assert!(panel.escape());
+    *fake.question.lock().unwrap() = None; // the engine dropped it
+    assert_eq!((panel.log().card(), panel.question_keys(), panel.asking()), (Card::Closed, Question::None, false));
+    assert!(!all_text(120, 40, &panel).contains("y sí · n no"));
 }
 
 #[test]
@@ -191,7 +399,8 @@ fn explicit_cancel_ends_the_running_turn_and_shows_its_error() {
 #[test]
 fn explicit_cancel_also_discards_an_unanswered_confirmation() {
     let (fake, tx, mut panel) = fixture(vec![], false);
-    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    // A question that has not expired (S14: an expired one no longer waits for its answer).
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
     panel.poll();
     assert!(panel.escape());
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
@@ -348,7 +557,7 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
 }
 
 #[test]
-fn a_busy_panel_shows_the_state_and_the_refusal_note() {
+fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("uno");
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
@@ -359,6 +568,7 @@ fn a_busy_panel_shows_the_state_and_the_refusal_note() {
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
     assert!(all.contains("pensando…"), "{all}");
     assert!(all.contains("Ctrl+X"), "{all}");
+    assert!(all.contains("en cola (1)") && all.contains("› dos"), "S14: the queued message is in view: {all}");
     let _ = fake.release.send(Ok(()));
 }
 
@@ -418,8 +628,8 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     }
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    // A question that waits for its answer.
-    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    // A question that waits for its answer (S14: unexpired; an expired one waits no more).
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
     panel.poll();
     assert!(panel.asking());
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
@@ -847,14 +1057,16 @@ fn the_selected_radar_session_travels_with_the_turn_and_a_plain_submit_carries_n
 }
 
 #[test]
-fn a_refused_scoped_submit_never_reaches_the_engine() {
+fn a_scoped_submit_during_a_turn_is_queued_with_its_row_and_a_blank_one_never_reaches_the_engine() {
     let (fake, _, mut panel) = fixture(vec![], false);
     assert_eq!(panel.submit_scoped("uno", Some("s-1")), Submit::Sent);
-    assert_eq!(panel.submit_scoped("dos", Some("s-2")), Submit::Busy);
+    assert_eq!(panel.submit_scoped("dos", Some("s-2")), Submit::Queued);
     assert_eq!(panel.submit_scoped("   ", Some("s-2")), Submit::Empty);
     fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned())]);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("s-1".to_owned()), Some("s-2".to_owned())]);
 }
 
 #[test]
@@ -873,6 +1085,44 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
         assert!(panel.note().unwrap().contains(command.usage), "the note lists {} from the table", command.usage);
     }
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
+}
+
+// ---------- /theme and /keys (terminal-manager S12) ----------
+
+#[test]
+fn theme_alone_lists_the_themes_marking_the_one_in_use_and_a_name_applies_it() {
+    use crate::tui::theme;
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(theme::active_theme(), "constelación");
+    panel.run_command("theme");
+    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro. Cambia con /theme <nombre>."));
+    // Written however: case, accents and blanks do not matter (`theme::set_theme`). The tests have no settings folder,
+    // so the choice applies to this session only, and the note says so.
+    panel.run_command("theme Alto Contraste");
+    assert_eq!(theme::active_theme(), "alto-contraste");
+    assert_eq!(panel.note(), Some(theme::Applied { name: "alto-contraste", saved: false }.sentence().as_str()));
+    panel.run_command("theme");
+    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro. Cambia con /theme <nombre>."));
+    assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
+}
+
+#[test]
+fn theme_with_a_name_no_theme_has_changes_nothing_and_lists_the_valid_ones() {
+    use crate::tui::theme;
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("theme claro");
+    panel.run_command("theme rosa");
+    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro."));
+    assert_eq!(theme::active_theme(), "claro", "the theme in use stays");
+}
+
+#[test]
+fn keys_with_an_argument_says_its_usage_the_bare_word_being_the_help_window_of_the_loop() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("keys todas");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("keys").as_str()));
+    assert!(panel.note().unwrap().starts_with("Uso: /keys"), "{:?}", panel.note());
+    assert!(fake.said.lock().unwrap().is_empty());
 }
 
 // ---------- /clear (tui-five-adjustments S3) ----------
@@ -1615,4 +1865,598 @@ fn a_press_that_opens_the_chat_layout_starts_no_selection() {
     let terminal = drag_run(vec![], Some((from, to)), seeded());
     assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"));
     assert_eq!(reversed(&terminal), 0);
+}
+
+// ---------- terminal-manager S14: the tool in use ----------
+
+#[test]
+fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its_finished_chip_stays_as_before() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué hace el agente?");
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: "t-gs1".into() }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.using(), Some(("terminal_agents", "t-gs1")));
+    let (rows, _) = screen(120, 40, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
+    assert!(text[live - 1].contains("◓ usando  terminal_agents  t-gs1 …"), "right above the live row: {text:#?}");
+    assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
+    // It turns with the tick of the live row.
+    panel.set_frame(1);
+    assert!(all_text(120, 40, &panel).contains("◑ usando  terminal_agents"));
+    // What it acts on is cleaned like every text of the log.
+    tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
+    panel.poll();
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("usando  read_file  notas.md …") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
+    tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None);
+    let all = all_text(120, 40, &panel);
+    assert!(!all.contains("usando") && all.contains(" read_file  falló") && !all.contains("sin acceso"), "{all}");
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
+    panel.poll();
+    assert!(all_text(120, 40, &panel).contains("usando  terminal_agents  …"), "nothing to name: just the tool");
+    // The turn's end takes it away too.
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.using(), None);
+    assert!(!all_text(120, 40, &panel).contains("usando"));
+}
+
+#[test]
+fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    panel.submit("dos");
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: "t-gs1".into() }).unwrap();
+    panel.poll();
+    let mut full = false;
+    for h in 4..40 {
+        let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
+        terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
+        let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains("usando"), all.contains("en cola (1)"));
+        assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
+        full |= live && tool && queue && all.contains("› dos");
+    }
+    assert!(full, "with room, all three are drawn");
+    let _ = fake.release.send(Ok(()));
+}
+
+// ---------- terminal-manager S14: plan mode ----------
+
+#[test]
+fn plan_switches_with_the_command_or_shift_tab_tells_the_engine_and_says_so_in_status_and_context() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert!(!panel.plan_mode(), "off at start: nothing is saved");
+    panel.run_command("plan");
+    assert!(panel.plan_mode());
+    assert_eq!(panel.note(), Some(PLAN_ON));
+    panel.run_command("plan off");
+    assert_eq!((panel.plan_mode(), panel.note()), (false, Some(PLAN_OFF)));
+    panel.run_command("plan on");
+    assert!(panel.plan_mode());
+    panel.toggle_plan();
+    assert!(!panel.plan_mode(), "Shift+Tab is a bare /plan");
+    panel.run_command("plan quizá");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("plan").as_str()));
+    assert!(!panel.plan_mode(), "a word it does not know changes nothing");
+    assert_eq!(*fake.plans.lock().unwrap(), [true, false, true, false], "the engine is told every change, at once");
+    panel.run_command("plan on");
+    panel.run_command("status");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
+    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
+    panel.run_command("context");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!("{:?}", texts(&panel)) };
+    assert!(body.lines().any(|l| l == PLAN_LINE_ON), "{body}");
+    panel.run_command("plan off");
+    panel.run_command("status");
+    let Some(Entry::Output { body, .. }) = panel.log().entries().last() else { panic!() };
+    assert!(body.lines().any(|l| l == "Modo plan: desactivado"), "{body}");
+    assert!(said(&fake).is_empty(), "nothing reaches the model");
+    // Without a chat there is nothing to limit.
+    let mut bare = Panel::no_session();
+    bare.run_command("plan");
+    assert_eq!((bare.plan_mode(), bare.note()), (false, Some(NO_PLAN_CHAT)));
+}
+
+#[test]
+fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_result() {
+    // Verifier T5a B1: `list_projects`, `memory_status`, … send no `Tool`; the row must not outlive them.
+    let (_fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué proyectos tengo?");
+    tx.send(AetherEvent::ToolStart { tool: "list_projects".into(), summary: String::new() }).unwrap();
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), Some(("list_projects", "")), "a tool's own «investigando» keeps its row");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None, "the next step: the tool is done");
+    assert!(!all_text(120, 40, &panel).contains("usando"));
+    tx.send(AetherEvent::ToolStart { tool: "memory_status".into(), summary: String::new() }).unwrap();
+    tx.send(AetherEvent::State { state: "hablando" }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None, "the answer: the tool is done");
+}
+
+#[test]
+fn turning_plan_mode_on_says_the_waiting_question_was_withdrawn() {
+    // Verifier T5a A1: the engine withdraws it (`Aether::set_plan_mode`); the note says nothing was done.
+    let (fake, _, mut panel) = fixture(vec![], false);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    panel.run_command("plan on");
+    assert_eq!(panel.note(), Some(format!("{PLAN_ON} {PLAN_WITHDREW}").as_str()));
+    assert!(fake.question.lock().unwrap().is_none());
+    // With nothing waiting, or switching it off, the notes are as before.
+    panel.run_command("plan off");
+    assert_eq!(panel.note(), Some(PLAN_OFF));
+    panel.run_command("plan on");
+    assert_eq!(panel.note(), Some(PLAN_ON));
+}
+
+// ---------- terminal-manager S14: the chat search (Ctrl+F) ----------
+
+use crate::tui::keys::Dir as Way;
+
+/// A conversation taller than any view: `clave` is said in turns 2, 15 and 28 (of 30).
+fn long_conversation() -> Panel {
+    let turns: Vec<AetherTurn> = (0..30)
+        .map(|n| {
+            let word = if [2, 15, 28].contains(&n) { " con la clave" } else { "" };
+            turn(if n % 2 == 0 { "user" } else { "aether" }, &format!("mensaje {n}{word}"))
+        })
+        .collect();
+    let (_, _, panel) = fixture(turns, false);
+    panel
+}
+
+/// Whether drawn row `row` is in the view the panel scrolled to.
+fn in_view(panel: &Panel, row: usize) -> bool {
+    let total = panel.rendered_rows().len();
+    let bottom = total - panel.scroll_offset();
+    let top = bottom.saturating_sub(panel.view.get().1);
+    (top..bottom).contains(&row)
+}
+
+fn current_row(panel: &Panel) -> usize {
+    let (hits, at) = panel.find_view().unwrap();
+    hits[at].row
+}
+
+#[test]
+fn the_chat_search_counts_its_matches_and_goes_older_and_newer_wrapping_with_the_view_on_each() {
+    let mut panel = long_conversation();
+    drop(drawn(80, 24, &panel));
+    assert!(panel.max_scroll() > 0, "the conversation is taller than the view");
+    assert!(panel.set_find(Some("CLAVE")), "a new query is drawn");
+    assert_eq!(panel.find_status(), Some((3, 3)), "it starts on the newest match");
+    assert!(in_view(&panel, current_row(&panel)));
+    assert!(!panel.set_find(Some("CLAVE")), "the same query changes nothing");
+    // Older, older, then round to the newest; newer from there is the oldest.
+    for (step, status) in [(Way::Up, (2, 3)), (Way::Up, (1, 3)), (Way::Up, (3, 3)), (Way::Down, (1, 3))] {
+        assert!(panel.find_step(step));
+        assert_eq!(panel.find_status(), Some(status), "{step:?}");
+        assert!(in_view(&panel, current_row(&panel)), "the view is on the match after {step:?}");
+    }
+    assert!(panel.scroll_offset() > 0, "the oldest match is above the newest rows");
+    // Closing it leaves the view where it is and nothing lit.
+    let scroll = panel.scroll_offset();
+    assert!(panel.set_find(None));
+    assert_eq!((panel.find_status(), panel.scroll_offset()), (None, scroll));
+    assert!(!panel.find_step(Way::Up), "no search, no step");
+}
+
+#[test]
+fn a_query_with_no_match_says_zero_and_steps_nowhere() {
+    let mut panel = long_conversation();
+    panel.set_find(Some("nada de esto"));
+    assert_eq!(panel.find_status(), Some((0, 0)));
+    assert!(!panel.find_step(Way::Up) && !panel.find_step(Way::Down));
+    assert_eq!(panel.scroll_offset(), 0, "the view did not move");
+    panel.set_find(Some(""));
+    assert_eq!(panel.find_status(), Some((0, 0)), "an empty query matches nothing");
+}
+
+#[test]
+fn the_chat_search_only_matches_what_the_log_draws() {
+    // An escape sequence is cleaned out of the log and the Markdown marks of an answer are drawn, not shown: neither can be
+    // found. The words they surrounded are.
+    let (_, _, mut panel) = fixture(vec![turn("user", "rojo\u{1b}[31mtexto"), turn("aether", "**negrita** y `codigo`")], false);
+    for hidden in ["[31m", "**", "`"] {
+        panel.set_find(Some(hidden));
+        assert_eq!(panel.find_status(), Some((0, 0)), "{hidden:?} is not on screen");
+    }
+    panel.set_find(Some("rojotexto"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+    panel.set_find(Some("NEGRITA"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+}
+
+#[test]
+fn the_matches_in_view_are_lit_and_the_current_one_apart() {
+    let (_, _, mut panel) = fixture(vec![turn("user", "hola uno"), turn("aether", "hola dos")], false);
+    drop(drawn(120, 40, &panel));
+    panel.set_find(Some("hola"));
+    let (terminal, area) = drawn(120, 40, &panel);
+    let buf = terminal.backend().buffer();
+    let lit = |bg: ratatui::style::Color| -> String {
+        let mut text = String::new();
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if buf[(x, y)].bg == bg {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+            }
+        }
+        text
+    };
+    assert_eq!(lit(theme::CYAN), "hola", "the current match (the newest)");
+    assert_eq!(lit(theme::AMBER), "hola", "the other one");
+}
+
+// ---------- terminal-manager S14: `/prompt` and the user's own commands ----------
+
+/// A fresh data root (removed when dropped) and a chat over the fake engine whose data root it is.
+fn rooted() -> (Dir, Arc<Fake>, Sender<AetherEvent>, Panel) {
+    let root = Dir(std::env::temp_dir().join(format!("aether-tui-prompts-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (fake, tx, panel) = fixture(vec![], false);
+    let panel = panel.with_data_root(&root.0);
+    (root, fake, tx, panel)
+}
+
+fn write(root: &Dir, path: &str, text: &str) {
+    let path = root.0.join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn last_output(panel: &Panel) -> (String, String) {
+    panel.log().entries().filter_map(|e| match e { Entry::Output { title, body } => Some((title.clone(), body.clone())), _ => None }).last().expect("an output")
+}
+
+#[test]
+fn slash_prompt_lists_the_saved_prompts_the_own_commands_their_folders_and_what_is_ignored() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "prompts/revisar.md", "Revisa esto");
+    write(&root, "prompts/Mal Nombre.md", "x");
+    write(&root, "commands/deploy.md", "Despliega $ARGUMENTS");
+    write(&root, "commands/help.md", "no soy /help");
+    panel.run_command("prompt");
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, "Prompts y comandos propios");
+    assert!(body.contains("Prompts guardados: revisar") && body.contains("Comandos propios: /deploy"), "{body}");
+    assert!(body.contains(&root.0.join("prompts").display().to_string()) && body.contains(&root.0.join("commands").display().to_string()), "{body}");
+    assert!(body.contains("Mal Nombre.md (nombre no válido)") && body.contains("help.md (se llama como un comando de Aether"), "{body}");
+    assert_eq!(panel.own_commands(), ["deploy"], "the preview gets the same names");
+    assert!(said(&fake).is_empty());
+}
+
+#[test]
+fn slash_prompt_name_hands_its_text_to_the_input_and_sends_nothing() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "prompts/revisar.md", "Revisa\nestos cambios");
+    panel.run_command("prompt revisar");
+    assert_eq!(panel.take_requests(), [Request::Fill("Revisa\nestos cambios".to_owned())]);
+    assert_eq!(panel.note(), Some("Prompt «revisar» en la entrada: edítalo y pulsa Enter para enviarlo."));
+    panel.run_command("prompt falta");
+    assert!(panel.take_requests().is_empty());
+    assert!(panel.note().is_some_and(|n| n.starts_with("No pude usar el prompt «falta»: no existe")), "{:?}", panel.note());
+    for bad in ["../fuera", "Mayus", "nul"] {
+        panel.run_command(&format!("prompt {bad}"));
+        assert!(panel.take_requests().is_empty(), "{bad}");
+        assert!(panel.note().is_some_and(|n| n.contains("Nombre no válido") || n.contains("reserva")), "{bad}: {:?}", panel.note());
+    }
+    panel.run_command("prompt dos palabras");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("prompt").as_str()));
+    assert!(said(&fake).is_empty() && !panel.busy(), "nothing reached AETHER");
+}
+
+#[test]
+fn slash_prompt_guardar_saves_the_last_sent_line_once_and_never_outside_its_folder() {
+    let (root, fake, _tx, mut panel) = rooted();
+    let file = root.0.join("prompts").join("saludo.md");
+    panel.prompt_command("guardar saludo", Some("hola\nmundo"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hola\nmundo", "exactly the line");
+    assert!(panel.note().is_some_and(|n| n.starts_with("Guardé tu último mensaje como el prompt «saludo»")), "{:?}", panel.note());
+    panel.prompt_command("guardar saludo", Some("otro"));
+    assert!(panel.note().is_some_and(|n| n.contains("no lo sobrescribo")), "{:?}", panel.note());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hola\nmundo", "kept");
+    panel.prompt_command("guardar nuevo", None);
+    assert_eq!(panel.note(), Some("No hay ningún mensaje tuyo en el historial que guardar: envía uno primero."));
+    panel.prompt_command("guardar ../fuera", Some("x"));
+    panel.prompt_command("guardar con", Some("x"));
+    panel.prompt_command("guardar grande", Some(&"x".repeat(crate::tui::prompts::MAX_BYTES + 1)));
+    let mut files: Vec<String> = std::fs::read_dir(root.0.join("prompts")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(files, ["saludo.md"], "no refused name, no oversized text was written");
+    assert!(!root.0.join("fuera.md").exists());
+    // Typed straight to the panel there is no input history to save from.
+    panel.run_command("prompt guardar otro");
+    assert!(!root.0.join("prompts").join("otro.md").exists());
+    assert!(said(&fake).is_empty());
+}
+
+#[test]
+fn slash_prompt_without_a_data_root_says_so() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("prompt");
+    assert_eq!(panel.note(), Some(prompt::NO_ROOT));
+}
+
+#[test]
+fn an_own_command_sends_its_text_with_the_arguments_through_the_send_path_with_its_radar_row() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/review.md", "Revisa $ARGUMENTS con cuidado");
+    fake.release.send(Ok(())).unwrap();
+    panel.run_command_scoped("review src/main.rs", Some("t-1"));
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["Revisa src/main.rs con cuidado"]);
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("t-1".to_owned())], "the radar row it was typed under");
+    assert!(texts(&panel).iter().any(|t| t.contains("Revisa src/main.rs con cuidado")), "shown as the user's message");
+    // While a turn runs it waits in the queue like any message.
+    panel.submit("primero");
+    panel.run_command("review otro");
+    assert_eq!(panel.queued(), ["Revisa otro con cuidado"]);
+    fake.release.send(Ok(())).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 3);
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["Revisa src/main.rs con cuidado", "primero", "Revisa otro con cuidado"]);
+}
+
+#[test]
+fn an_own_command_is_one_level_its_text_is_a_message_even_when_it_starts_with_a_slash_or_a_bang() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/parar.md", "/stop t-1");
+    write(&root, "commands/shell.md", "!echo hola > pwned.txt");
+    for (command, text) in [("parar", "/stop t-1"), ("shell", "!echo hola > pwned.txt")] {
+        fake.release.send(Ok(())).unwrap();
+        panel.run_command(command);
+        wait_idle(&mut panel);
+        assert_eq!(said(&fake).last().map(String::as_str), Some(text), "sent as the user's text");
+    }
+    assert!(panel.take_requests().is_empty(), "no command ran");
+    assert!(!root.0.join("pwned.txt").exists() && !std::path::Path::new("pwned.txt").exists(), "no shell ran");
+}
+
+#[test]
+fn a_built_in_always_wins_over_an_own_command_and_an_unknown_one_is_still_unknown() {
+    let (root, fake, _tx, mut panel) = rooted();
+    write(&root, "commands/help.md", "soy un impostor");
+    write(&root, "commands/Deploy.md", "nombre con mayúscula");
+    panel.run_command("help");
+    assert_eq!(last_output(&panel).0, "Comandos", "the built-in /help");
+    panel.run_command("deploy");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()), "Deploy.md is no valid name, so no /deploy");
+    panel.run_command("zzz");
+    assert_eq!(panel.note(), Some(crate::tui::commands::unknown_note().as_str()));
+    assert!(said(&fake).is_empty());
+}
+
+// ---------- terminal-manager S14: the `!` prefix ----------
+
+use crate::tui::shell::{self, Ended, Ran};
+
+/// A shell that records what it was asked to run and where, and answers at once with `ended` (or, `hold`, runs until
+/// it is stopped).
+struct FakeShell {
+    calls: Mutex<Vec<(String, std::path::PathBuf)>>,
+    hold: bool,
+    ended: Ended,
+    cut: bool,
+}
+impl shell::Runner for FakeShell {
+    fn run(&self, line: &str, folder: &std::path::Path, _timeout: Duration, stop: &AtomicBool) -> Ran {
+        self.calls.lock().unwrap().push((line.to_owned(), folder.to_path_buf()));
+        let start = Instant::now();
+        while self.hold && !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = if self.hold { Ended::Killed } else { self.ended.clone() };
+        Ran { ended, output: format!("salida de {line}"), cut: self.cut }
+    }
+}
+fn fake_shell(hold: bool, ended: Ended) -> Arc<FakeShell> {
+    Arc::new(FakeShell { calls: Mutex::default(), hold, ended, cut: false })
+}
+fn shelled(runner: &Arc<FakeShell>) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
+    let (fake, tx, panel) = fixture(vec![], false);
+    (fake, tx, panel.with_shell(runner.clone(), shell::TIMEOUT))
+}
+fn calls(runner: &FakeShell) -> Vec<(String, std::path::PathBuf)> {
+    runner.calls.lock().unwrap().clone()
+}
+fn here() -> std::path::PathBuf {
+    std::env::current_dir().unwrap()
+}
+
+#[test]
+fn a_bang_line_runs_in_its_folder_and_its_output_says_the_exit_code_and_the_folder_never_reaching_aether() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    assert!(panel.run_shell("git status", &here()));
+    assert!(panel.shell_running() && !panel.busy(), "a job of its own, not a turn");
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, format!("!git status · terminó con código 0 · en {}", here().display()));
+    assert_eq!(body, "salida de git status");
+    assert_eq!(calls(&runner), [("git status".to_owned(), here())]);
+    assert!(said(&fake).is_empty(), "AETHER heard nothing");
+    assert!(!panel.shell_running());
+}
+
+#[test]
+fn a_bang_line_runs_now_even_while_a_turn_runs_and_never_waits_in_the_queue() {
+    let runner = fake_shell(false, Ended::Exited(7));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    assert!(panel.run_shell("ls", &here()), "it runs beside the turn");
+    assert!(panel.queued().is_empty());
+    let start = Instant::now();
+    while !texts(&panel).iter().any(|t| t.contains("terminó con código 7")) && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(texts(&panel).iter().any(|t| t.contains("terminó con código 7")), "{:?}", texts(&panel));
+    assert!(panel.busy(), "the turn still runs");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["hola"]);
+}
+
+#[test]
+fn one_bang_line_at_a_time_a_missing_folder_runs_nothing_and_ctrl_c_stops_it() {
+    let runner = fake_shell(true, Ended::Exited(0));
+    let (_, _tx, mut panel) = shelled(&runner);
+    let missing = here().join("no-existe-esta-carpeta");
+    assert!(!panel.run_shell("ls", &missing));
+    assert!(panel.note().is_some_and(|n| n.contains("no existe")), "{:?}", panel.note());
+    assert!(panel.run_shell("sleep", &here()));
+    assert!(!panel.run_shell("otro", &here()));
+    assert_eq!(panel.note(), Some(bang::RUNNING));
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    assert!(panel.kill_shell());
+    assert_eq!(panel.note(), Some(bang::STOPPING));
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(last_output(&panel).0.starts_with("!sleep · detenido con Ctrl+C"), "{:?}", last_output(&panel));
+    assert_eq!(calls(&runner).len(), 1, "the refused ones never ran");
+    assert!(!panel.kill_shell(), "nothing left to stop");
+}
+
+/// Polls `panel` until no `!` line runs, at most five seconds.
+fn shell_done(panel: &mut Panel) {
+    let start = Instant::now();
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(5) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!panel.shell_running(), "the line never ended");
+}
+
+#[test]
+fn a_cut_or_empty_output_says_so() {
+    let runner = Arc::new(FakeShell { calls: Mutex::default(), hold: false, ended: Ended::TimedOut(Duration::from_secs(30)), cut: true });
+    let (_, _tx, mut panel) = shelled(&runner);
+    panel.run_shell("largo", &here());
+    shell_done(&mut panel);
+    let (title, body) = last_output(&panel);
+    assert!(title.contains("tiempo agotado a los 30 s: lo detuve con todo lo que había iniciado"), "{title}");
+    assert_eq!(body, format!("{}\nsalida de largo", bang::CUT));
+    struct Quiet;
+    impl shell::Runner for Quiet {
+        fn run(&self, _: &str, _: &std::path::Path, _: Duration, _: &AtomicBool) -> Ran {
+            Ran { ended: Ended::Exited(0), output: String::new(), cut: false }
+        }
+    }
+    let (_, _tx2, other) = fixture(vec![], false);
+    let mut other = other.with_shell(Arc::new(Quiet), shell::TIMEOUT);
+    other.run_shell("true", &here());
+    shell_done(&mut other);
+    assert_eq!(last_output(&other).1, bang::NOTHING);
+}
+
+#[test]
+fn retry_after_a_bang_line_resends_the_users_message_never_the_line() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, _tx, mut panel) = shelled(&runner);
+    fake.release.send(Ok(())).unwrap();
+    panel.submit("hola");
+    wait_idle(&mut panel);
+    panel.run_shell("echo x", &here());
+    shell_done(&mut panel);
+    fake.release.send(Ok(())).unwrap();
+    panel.run_command("retry");
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["hola", "hola"]);
+    assert_eq!(calls(&runner).len(), 1, "the line ran once");
+}
+
+#[test]
+fn nothing_aether_says_or_a_queued_message_ever_runs_a_bang_line() {
+    let runner = fake_shell(false, Ended::Exited(0));
+    let (fake, tx, mut panel) = shelled(&runner);
+    // The model's words, a draft, a card: text on screen.
+    tx.send(AetherEvent::SayDelta { text: "!echo borrador".into() }).unwrap();
+    tx.send(AetherEvent::Say { text: "!echo pwned > x.txt".into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "!rm -rf".into(), what: "!echo carta".into(), danger: vec![], expires_at: crate::collector::now_ms() + 60_000 }).unwrap();
+    panel.poll();
+    panel.escape();
+    // A queued message that starts with `!` is a message.
+    assert_eq!(panel.submit("primero"), Submit::Sent);
+    assert_eq!(panel.submit("!echo en cola"), Submit::Queued);
+    fake.release.send(Ok(())).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["primero", "!echo en cola"]);
+    std::thread::sleep(Duration::from_millis(50));
+    panel.poll();
+    assert!(calls(&runner).is_empty() && !panel.shell_running(), "no shell ran: {:?}", calls(&runner));
+}
+
+#[test]
+fn quitting_stops_a_running_bang_line_with_its_tree() {
+    let runner = fake_shell(true, Ended::Exited(0));
+    let (_, _tx, mut panel) = shelled(&runner);
+    panel.run_shell("sleep", &here());
+    wait_until(&mut panel, || calls(&runner).len() == 1);
+    assert!(panel.shutdown(QUIT_WAIT));
+    assert!(!panel.shell_running());
+    assert!(last_output(&panel).0.contains("detenido con Ctrl+C"), "stopped, and said so");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_real_bang_line_says_its_exit_code_and_one_past_its_time_is_killed_and_says_so() {
+    let (fake, _tx, panel) = fixture(vec![], false);
+    // A roomy limit for the command that must finish: PowerShell alone can take over a second to start on a busy machine.
+    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(20));
+    let start = Instant::now();
+    panel.run_shell("Write-Output hola; exit 3", &here());
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (title, body) = last_output(&panel);
+    assert!(title.starts_with("!Write-Output hola; exit 3 · terminó con código 3 · en "), "{title}");
+    assert_eq!(body, "hola");
+    // And a 1 s limit for the one that must be killed.
+    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(1));
+    let start = Instant::now();
+    panel.run_shell("Start-Sleep 30", &here());
+    while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
+        panel.poll();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    assert!(last_output(&panel).0.starts_with("!Start-Sleep 30 · tiempo agotado a los 1 s"), "{:?}", last_output(&panel));
+    assert!(said(&fake).is_empty());
+}
+
+#[test]
+fn the_chat_search_counts_again_when_new_content_arrives() {
+    // The matches are found again for the new rows, never taken from the rows the log drew before.
+    let (_, tx, mut panel) = fixture(vec![turn("user", "la clave es esta")], false);
+    drop(drawn(80, 24, &panel));
+    panel.set_find(Some("clave"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+    for (n, text) in ["otra clave", "y una clave más"].iter().enumerate() {
+        tx.send(AetherEvent::Say { text: (*text).into(), is_final: true }).unwrap();
+        assert!(panel.poll());
+        drop(drawn(80, 24, &panel));
+        assert_eq!(panel.find_status().map(|(_, total)| total), Some(n + 2), "after «{text}»");
+    }
 }

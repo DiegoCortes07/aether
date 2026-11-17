@@ -198,3 +198,207 @@ fn every_icon_and_state_glyph_is_one_cell_wide_and_has_no_emoji_form() {
     assert_eq!(["gentle-shell", "deepseek", "opencode", "something-new"].map(|key| identity(key).icon), ["❀", "◈", "ϟ", "◇"]);
     assert_eq!(super::super::quota::TITLE, "Cuotas", "the panel title carries no emoji either");
 }
+
+// ---------- terminal-manager S12: the theme engine ----------
+
+/// A fresh settings folder for this thread; removed by the caller.
+fn settings_root() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("aether-tui-theme-{}", uuid::Uuid::new_v4()));
+    super::super::settings::set_root(Some(dir.clone()));
+    dir
+}
+
+/// `colour` in the palette called `name`.
+fn under(name: &str, colour: Color) -> Color {
+    remap_in(find(name).unwrap(), colour, false)
+}
+
+#[test]
+fn there_are_three_themes_and_the_default_one_is_the_palette_as_it_was() {
+    assert_eq!(theme_names(), ["constelación", "alto-contraste", "claro"]);
+    assert_eq!(PALETTES[0].colours, SOURCE, "«constelación» changes nothing");
+    assert_eq!(active_theme(), "constelación");
+    // The table holds every colour once, the module's own, the chat's code background and the night sky's included.
+    for (i, colour) in SOURCE.iter().enumerate() {
+        assert!(!SOURCE[i + 1..].contains(colour), "{colour:?} twice");
+    }
+    for colour in [CANVAS, CALM, super::super::chat::CODE_BG, super::super::universe::NIGHT, super::super::universe::BODY, super::super::universe::RING, super::super::universe::BRIGHT_STAR] {
+        assert!(SOURCE.contains(&colour), "{colour:?}");
+    }
+    assert!(super::super::universe::STAR_COLORS.iter().all(|star| SOURCE.contains(star)));
+    // Every other palette gives every entry a colour of its own kind.
+    for palette in &PALETTES[1..] {
+        assert!(palette.colours.iter().all(|c| matches!(c, Color::Rgb(..))), "{}", palette.name);
+    }
+}
+
+/// The contrast rules of the default palette (the tests above), checked for `name` on the colours as they are drawn there.
+fn contrast_holds(name: &str) {
+    let p = |c: Color| under(name, c);
+    for text in [TEXT, NEUTRAL] {
+        for on in [CANVAS, SURFACE, SELECTED_BG, USER_BG, PILL_BG, NIGHT] {
+            assert!(contrast(p(text), p(on)) >= AAA, "{name}: {text:?} on {on:?}: {:.2}", contrast(p(text), p(on)));
+        }
+    }
+    for accent in [EMERALD, AMBER, CYAN, LAVENDER] {
+        for on in [CANVAS, SURFACE, SELECTED_BG, NIGHT] {
+            assert!(contrast(p(accent), p(on)) >= AAA, "{name}: {accent:?} on {on:?}: {:.2}", contrast(p(accent), p(on)));
+        }
+    }
+    assert!(contrast(p(FOCUS), p(CANVAS)) >= AAA && contrast(p(FOCUS), p(SURFACE)) >= AAA, "{name}: the halo");
+    assert!(contrast(p(RUBY), p(CANVAS)) >= AAA, "{name}: ruby on the canvas");
+    for on in [SURFACE, SELECTED_BG, NIGHT] {
+        assert!(contrast(p(RUBY), p(on)) >= AA, "{name}: ruby on {on:?}: {:.2}", contrast(p(RUBY), p(on)));
+    }
+    for on in [CANVAS, SURFACE, NIGHT] {
+        assert!(contrast(p(MUTED), p(on)) >= AA, "{name}: muted on {on:?}: {:.2}", contrast(p(MUTED), p(on)));
+    }
+    // A pill as drawn: its accent on its tint, the tint taken to the palette as the mix it is.
+    for accent in [EMERALD, AMBER, CYAN, RUBY, LAVENDER, NEUTRAL] {
+        let ratio = contrast(p(accent), p(tint(accent)));
+        assert!(ratio >= AA, "{name}: pill {accent:?}: {ratio:.2}");
+    }
+    for accent in [CYAN, LAVENDER, AMBER, FOCUS] {
+        assert!(contrast(p(CANVAS), p(accent)) >= AAA, "{name}: badge {accent:?}: {:.2}", contrast(p(CANVAS), p(accent)));
+    }
+    assert!(contrast(p(CYAN), p(PILL_BG)) >= AAA && contrast(p(NEUTRAL), p(PILL_BG)) >= AAA, "{name}: a key cap and a chip label");
+}
+
+#[test]
+fn every_theme_keeps_the_contrast_rules_of_the_default_one() {
+    for name in theme_names() {
+        contrast_holds(name);
+    }
+}
+
+#[test]
+fn the_light_theme_has_a_light_background_and_dark_text() {
+    assert!(luminance(under("claro", CANVAS)) > 0.9 && luminance(under("claro", SURFACE)) > 0.85 && luminance(under("claro", NIGHT)) > 0.85);
+    assert!(luminance(under("claro", TEXT)) < 0.05);
+    assert_eq!(under("alto-contraste", CANVAS), Color::Rgb(0, 0, 0));
+    assert_eq!(under("alto-contraste", TEXT), Color::Rgb(255, 255, 255));
+}
+
+#[test]
+fn a_mix_of_two_palette_colours_becomes_the_same_mix_of_theirs_and_any_other_colour_is_kept() {
+    // The pill under the light theme: a light tint of its accent, not the dark one of the default.
+    let pill = under("claro", tint(AMBER));
+    let want = mix(under("claro", CANVAS), under("claro", AMBER), 0.2);
+    let close = |a: Color, b: Color| matches!((a, b), (Color::Rgb(r, g, b1), Color::Rgb(x, y, z)) if r.abs_diff(x) <= 1 && g.abs_diff(y) <= 1 && b1.abs_diff(z) <= 1);
+    assert!(close(pill, want), "{pill:?} vs {want:?}");
+    assert!(luminance(pill) > 0.5, "light: {pill:?}");
+    // A quota bar's shade: a mix with an accent, found exactly.
+    assert!(close(under("claro", mix(EMERALD, CANVAS, 0.45)), mix(under("claro", EMERALD), under("claro", CANVAS), 0.45)));
+    // A code block's label: lavender over the code background, which sits next to the canvas, so the dark end may be
+    // either; the colour is that mix's within a few units.
+    let near = |a: Color, b: Color| matches!((a, b), (Color::Rgb(r, g, b1), Color::Rgb(x, y, z)) if r.abs_diff(x) <= 8 && g.abs_diff(y) <= 8 && b1.abs_diff(z) <= 8);
+    let label = under("claro", mix(super::super::chat::CODE_BG, LAVENDER, 0.75));
+    assert!(near(label, mix(under("claro", super::super::chat::CODE_BG), under("claro", LAVENDER), 0.75)), "a code block's label: {label:?}");
+    // The dark colours sit close together: a mix of two of them (the picker's shadow over a bar) may be found between
+    // other dark neighbours, but on the light theme it is always light, and on the dark ones always dark.
+    let dark: Vec<Color> = SOURCE.iter().copied().filter(|c| luminance(*c) < 0.025).collect();
+    for (i, a) in dark.iter().enumerate() {
+        for b in &dark[i + 1..] {
+            for t in [0.12, 0.3, 0.5, 0.7] {
+                let shade = mix(*a, *b, t);
+                assert!(luminance(under("claro", shade)) > 0.4, "{a:?} {b:?} {t}: {:?}", under("claro", shade));
+                assert!(luminance(under("alto-contraste", shade)) < 0.1, "{a:?} {b:?} {t}: {:?}", under("alto-contraste", shade));
+            }
+        }
+    }
+    // Brand colours, a named colour and the terminal's own default are not the palette's: kept.
+    for kept in [identity("claude").color, identity("deepseek").color, identity("gentle-shell").color, Color::Cyan, Color::Reset, Color::Indexed(17)] {
+        assert_eq!(under("claro", kept), kept, "{kept:?}");
+    }
+    // Exact only (inside an attached terminal's pane): the table's colours change, nothing else does.
+    let claro = find("claro").unwrap();
+    assert_eq!(remap_in(claro, CANVAS, true), under("claro", CANVAS));
+    assert_eq!(remap_in(claro, tint(AMBER), true), tint(AMBER));
+    // The default palette is the identity, for every colour.
+    for colour in [CANVAS, tint(AMBER), Color::Rgb(1, 2, 3)] {
+        assert_eq!(remap_in(0, colour, false), colour);
+    }
+}
+
+#[test]
+fn a_frame_is_repainted_in_the_active_theme_and_the_default_leaves_it_untouched() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    let mut buf = Buffer::empty(Rect::new(0, 0, 6, 2));
+    for (i, cell) in buf.content.iter_mut().enumerate() {
+        cell.fg = if i % 2 == 0 { TEXT } else { tint(CYAN) };
+        cell.bg = CANVAS;
+    }
+    let before = buf.clone();
+    activate(0);
+    repaint(&mut buf, Rect::default());
+    assert_eq!(buf, before, "«constelación» changes nothing");
+    activate(find("claro").unwrap());
+    let raw = Rect::new(4, 0, 2, 2);
+    repaint(&mut buf, raw);
+    for y in 0..2 {
+        for x in 0..6 {
+            let (cell, was) = (&buf[(x, y)], &before[(x, y)]);
+            assert_eq!(cell.bg, under("claro", CANVAS), "({x},{y})");
+            let inside = raw.contains(ratatui::layout::Position::new(x, y));
+            let want = if was.fg == TEXT || !inside { under("claro", was.fg) } else { was.fg };
+            assert_eq!(cell.fg, want, "({x},{y}) inside the pane: {inside}");
+        }
+    }
+    activate(0);
+}
+
+#[test]
+fn set_theme_takes_a_name_however_it_is_written_applies_it_and_saves_it() {
+    let dir = settings_root();
+    let applied = set_theme("Claro").unwrap();
+    assert_eq!(applied, Applied { name: "claro", saved: true });
+    assert_eq!(applied.sentence(), "Tema «claro» activado.");
+    assert_eq!(active_theme(), "claro");
+    assert_eq!(super::super::settings::saved_theme().as_deref(), Some("claro"));
+    for (typed, name) in [("alto contraste", "alto-contraste"), ("ALTO_CONTRASTE", "alto-contraste"), (" constelacion ", "constelación"), ("Constelación", "constelación")] {
+        assert_eq!(set_theme(typed).map(|a| a.name), Ok(name), "{typed:?}");
+        assert_eq!(active_theme(), name);
+    }
+    // An unknown name changes nothing, on screen or in the file, and says which there are.
+    set_theme("claro").unwrap();
+    assert_eq!(set_theme("rosa"), Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro.".to_owned()));
+    assert_eq!(active_theme(), "claro");
+    assert_eq!(super::super::settings::saved_theme().as_deref(), Some("claro"));
+    // The next start reads it back.
+    activate(0);
+    load_saved();
+    assert_eq!(active_theme(), "claro");
+    activate(0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn without_a_place_to_save_the_theme_applies_for_this_session_and_says_so() {
+    super::super::settings::set_root(None);
+    let applied = set_theme("alto-contraste").unwrap();
+    assert_eq!(applied, Applied { name: "alto-contraste", saved: false });
+    assert_eq!(applied.sentence(), "Tema «alto-contraste» activado solo en esta sesión: no se pudo guardar la elección.");
+    assert_eq!(active_theme(), "alto-contraste");
+    activate(0);
+}
+
+#[test]
+fn a_missing_corrupt_or_unknown_saved_theme_starts_with_the_default() {
+    let dir = settings_root();
+    activate(2);
+    load_saved();
+    assert_eq!(active_theme(), "constelación", "no file");
+    std::fs::create_dir_all(&dir).unwrap();
+    for text in ["{ roto", r#"{"theme": "rosa"}"#, r#"{"theme": 7}"#] {
+        activate(2);
+        std::fs::write(dir.join(super::super::settings::FILE), text).unwrap();
+        load_saved();
+        assert_eq!(active_theme(), "constelación", "{text:?}");
+    }
+    std::fs::write(dir.join(super::super::settings::FILE), r#"{"theme": "alto-contraste"}"#).unwrap();
+    load_saved();
+    assert_eq!(active_theme(), "alto-contraste");
+    activate(0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

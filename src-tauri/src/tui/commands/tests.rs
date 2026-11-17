@@ -13,7 +13,15 @@ fn the_table_is_well_formed() {
         assert!(!seen.contains(&c.name), "duplicate {}", c.name);
         seen.push(c.name);
     }
-    assert_eq!(seen, ["provider", "key", "login", "model", "effort", "clear"], "the commands that exist today");
+    assert_eq!(
+        seen,
+        [
+            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+            "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "theme", "keys", "clear",
+        ],
+        "the commands that exist today, `clear` last"
+    );
 }
 
 #[test]
@@ -21,7 +29,8 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt"], "every match, in table order");
+    assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
 }
 
@@ -70,7 +79,8 @@ fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
 
 #[test]
 fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_draws_one_row() {
-    let rows = drawn(60, 10, Rect::new(0, 1, 60, 8), &Preview::for_line("", 1).unwrap());
+    let tall = COMMANDS.len() as u16 + 2;
+    let rows = drawn(100, tall + 2, Rect::new(0, 1, 100, tall), &Preview::for_line("", 1).unwrap());
     assert!(rows[1].contains("Comandos"), "{rows:?}");
     for (i, c) in COMMANDS.iter().enumerate() {
         assert!(rows[2 + i].contains(&format!("/{}", c.name)) && rows[2 + i].contains(c.about), "{}", rows[2 + i]);
@@ -97,7 +107,7 @@ fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
         assert!(matches!(Preview::for_line(&format!("{} ", c.name), 0), Some(Preview::Usage(u)) if u == c), "{}", c.name);
     }
     for c in COMMANDS.iter().filter(|c| !c.takes_args) {
-        assert!(matches!(Preview::for_line(c.name, 0), Some(Preview::List { ref items, cursor: 0 }) if items == &[c]), "{}", c.name);
+        assert!(matches!(Preview::for_line(c.name, 0), Some(Preview::List { ref items, cursor: 0, .. }) if items == &[c]), "{}", c.name);
         assert!(Preview::for_line(&format!("{} ", c.name), 0).is_none(), "{} takes no arguments: nothing after the space", c.name);
     }
 }
@@ -105,11 +115,37 @@ fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
 #[test]
 fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
     // The key machine runs Enter on a word `find` knows and completes any other one `matching` lists.
+    // `mission` is both a command and a proper prefix of `missions`: that prefix finds its own command, never the longer one.
     for c in &COMMANDS {
         assert_eq!(find(c.name), Some(c));
-        assert!(find(&c.name[..c.name.len() - 1]).is_none(), "{}", c.name);
-        assert!(matching(&c.name[..c.name.len() - 1]).contains(&c), "{}", c.name);
+        let prefix = &c.name[..c.name.len() - 1];
+        assert!(find(prefix).is_none_or(|other| other.name == prefix), "{}", c.name);
+        assert!(matching(prefix).contains(&c), "{}", c.name);
     }
+    assert_eq!(find("mission").map(|c| c.name), Some("mission"));
+    assert_eq!(find("missions").map(|c| c.name), Some("missions"));
+}
+
+#[test]
+fn the_agent_commands_say_their_arguments_and_which_ones_ask_for_confirmation() {
+    // S11: the usage of every direct command, as the popup and the refusals show it.
+    let usage = |name: &str| find(name).map(|c| (c.usage, c.takes_args));
+    assert_eq!(usage("agents"), Some(("/agents", false)));
+    assert_eq!(usage("tail"), Some(("/tail <agente> [n]", true)));
+    assert_eq!(usage("send"), Some(("/send <agente> <texto>", true)));
+    assert_eq!(usage("stop"), Some(("/stop <agente>", true)));
+    assert_eq!(usage("new"), Some(("/new <programa> [carpeta] [tarea]", true)));
+    assert_eq!(usage("open"), Some(("/open <agente>", true)));
+    assert_eq!(usage("mission"), Some(("/mission <repo> <tarea>", true)));
+    assert_eq!(usage("missions"), Some(("/missions", false)));
+    assert_eq!(usage("diff"), Some(("/diff <misión>", true)));
+    assert_eq!(usage("recommend"), Some(("/recommend <tarea>", true)));
+    assert_eq!(usage("help"), Some(("/help", false)));
+    assert_eq!(usage("status"), Some(("/status", false)));
+    for write in ["send", "stop", "new", "mission"] {
+        assert!(find(write).unwrap().about.contains("pide confirmación"), "{write}");
+    }
+    assert_eq!(COMMANDS.last().map(|c| c.name), Some("clear"), "the key machine's tests expect `clear` last");
 }
 
 // ---- T3 (S10): /model <nombre> and the hint row with the valid models ---------------------------------------------
@@ -177,4 +213,64 @@ fn after_effort_and_a_space_the_hint_row_lists_the_levels_of_the_active_model() 
     let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with_hints("effort ", 0, &[], &levels).unwrap());
     assert!(rows[2].contains("/effort <nivel>") && rows[2].contains("low · medium · high · default"), "{rows:?}");
     assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
+}
+
+#[test]
+fn forget_follows_restart_alias_follows_alerts_and_clear_stays_last() {
+    // terminal-manager S8: `/forget` asks like every write; `/alias` only names a terminal on this computer.
+    let names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+    let at = names.iter().position(|n| *n == "restart").unwrap();
+    assert_eq!(names[at + 1], "forget");
+    let at = names.iter().position(|n| *n == "alerts").unwrap();
+    assert_eq!(names[at + 1], "alias");
+    // `/al` still completes to `/alerts`, as it did before `/alias` existed: the preview's first match wins.
+    assert_eq!(matching("al").iter().map(|c| c.name).collect::<Vec<_>>(), ["alerts", "alias"]);
+    assert_eq!(names.last(), Some(&"clear"));
+    let forget = find("forget").unwrap();
+    assert!(forget.takes_args && forget.usage == "/forget <agente>" && forget.about.contains("pide confirmación"), "{forget:?}");
+    let alias = find("alias").unwrap();
+    assert!(alias.takes_args && alias.usage == "/alias <agente> [nombre]" && !alias.about.contains("pide confirmación"), "{alias:?}");
+}
+
+/// The names of the table before terminal-manager T5b, in their order.
+const BEFORE_T5B: [&str; 46] = [
+    "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+    "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
+    "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "cost", "usage", "theme", "keys", "clear",
+];
+
+#[test]
+fn no_new_row_and_no_own_command_changes_the_first_match_of_any_short_prefix_of_the_old_names() {
+    // terminal-manager S14: `prompt` came in after `plan`, and the user's own commands follow every built-in. Every 1–3
+    // letter prefix of a name that existed completes to the same command it did.
+    let own: Vec<String> = ["p", "pr", "pro", "pla", "a", "al", "co", "res", "zz", "help"].iter().map(|s| s.to_string()).collect();
+    for name in BEFORE_T5B {
+        for len in 1..=3.min(name.len()) {
+            let prefix = &name[..len];
+            let before = BEFORE_T5B.iter().find(|n| n.starts_with(prefix)).copied();
+            assert_eq!(matching(prefix).first().map(|c| c.name), before, "/{prefix}");
+            for line in [prefix.to_owned(), prefix.to_uppercase()] {
+                match Preview::for_line_full(&line, 0, &[], &[], &own) {
+                    Some(Preview::List { items, own: listed, cursor: 0 }) => {
+                        assert_eq!(items.first().map(|c| c.name), before, "/{line} with own commands");
+                        assert!(!listed.iter().any(|n| find(n).is_some()), "a built-in's name is never an own command: {listed:?}");
+                    }
+                    other => panic!("/{line}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn own_commands_follow_the_built_ins_and_say_so() {
+    let own = vec!["deploy".to_owned(), "plantilla".to_owned(), "help".to_owned()];
+    let Some(Preview::List { items, own: listed, .. }) = Preview::for_line_full("pl", 0, &[], &[], &own) else { panic!() };
+    assert_eq!((items.iter().map(|c| c.name).collect::<Vec<_>>(), listed.clone()), (vec!["plan"], vec!["plantilla".to_owned()]));
+    let preview = Preview::for_line_full("pl", 1, &[], &[], &own).unwrap();
+    assert!(matches!(preview, Preview::List { cursor: 1, .. }) && preview.rows() == 2, "the cursor reaches the own command");
+    let rows = drawn(80, 6, Rect::new(0, 1, 80, 4), &preview);
+    assert!(rows.iter().any(|row| row.contains("/plantilla") && row.contains(OWN_ABOUT)), "{rows:#?}");
+    assert!(matches!(Preview::for_line_full("dep", 0, &[], &[], &own), Some(Preview::List { ref items, ref own, .. }) if items.is_empty() && own == &["deploy".to_owned()]));
+    assert!(Preview::for_line_full("zzz", 0, &[], &[], &own).is_none());
 }

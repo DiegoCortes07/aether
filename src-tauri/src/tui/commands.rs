@@ -2,10 +2,22 @@
 //! (the popup that appears when the line starts with `/`), the «Comando desconocido» note of the chat panel and the
 //! `key` special case of the key machine all take their words from `COMMANDS`, so a command is added in one place.
 //!
-//! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
-//! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
-//! and fails when a listed command is answered by none of them.
+//! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`, and
+//! `keys` alone, which opens the help window as `?` and F1 do), the loop (`provider`, `model` and `effort` alone open
+//! their modals) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
+//! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
+//! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
+//! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
+//! `/memory`, `/profile`, and `/forget` of terminal-manager S8). `/prompt` (S14) is answered by the panel too
+//! (`prompts` holds its files); the user's own commands, files of the data root's `commands` folder, follow every
+//! built-in of this table in the preview («comando propio») and never take a built-in's name or place
+//! (`Preview::for_line_full`).
+//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). `/alias` (S8) is
+//! parsed there too (`direct::AliasCommand`) and answered by the loop, which keeps the names (`settings`). The
+//! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
+//! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
+use super::mention;
 use super::theme;
 use super::tree::CURSOR;
 use ratatui::layout::Rect;
@@ -14,6 +26,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
+pub(crate) mod conversation;
+pub(crate) mod direct;
 #[cfg(test)]
 mod tests;
 
@@ -32,13 +46,59 @@ pub(crate) struct Command {
 
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
+/// The word that, alone, opens the help window in the key machine (`keys::State::command`), as `?` and F1 do.
+pub(crate) const KEYS: &str = "keys";
 
-pub(crate) const COMMANDS: [Command; 6] = [
+/// `clear` stays the last row: the key machine's tests walk the table up to it.
+pub(crate) const COMMANDS: [Command; 47] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
+    Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
+    Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
+    Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
+    Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
+    Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },
+    Command { name: "stop", usage: "/stop <agente>", about: "detiene un agente (pide confirmación)", takes_args: true },
+    Command { name: "new", usage: "/new <programa> [carpeta] [tarea]", about: "inicia un agente, con su tarea o sin ella (pide confirmación)", takes_args: true },
+    Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
+    Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
+    Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
+    Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
+    Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
+    Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente y modelo para una tarea", takes_args: true },
+    Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
+    Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
+    Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },
+    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
+    // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.
+    Command { name: "alias", usage: "/alias <agente> [nombre]", about: "pone nombre a una terminal en este equipo; sin nombre, se lo quita", takes_args: true },
+    Command { name: "worktrees", usage: "/worktrees [repo]", about: "worktrees de las misiones y del repositorio", takes_args: true },
+    Command { name: "project", usage: "/project [carpeta]", about: "ficha del proyecto: stack, ramas, commits y cambios", takes_args: true },
+    Command { name: "memory", usage: "/memory [consulta]", about: "estado de Engram y recuerdos del proyecto seleccionado", takes_args: true },
+    Command { name: "profile", usage: "/profile [perfil]", about: "perfiles de Gentle Shell y el de /new gentle-shell en esta sesión", takes_args: true },
+    Command { name: "reset", usage: "/reset", about: "empieza una conversación nueva; la anterior queda guardada (/resume)", takes_args: false },
+    Command { name: "resume", usage: "/resume [n|id]", about: "lista las conversaciones guardadas o vuelve a una", takes_args: true },
+    Command { name: "rename", usage: "/rename <título>", about: "cambia el título de la conversación actual", takes_args: true },
+    Command { name: "undo", usage: "/undo", about: "borra tu último mensaje y la respuesta de AETHER de la conversación guardada", takes_args: false },
+    Command { name: "compact", usage: "/compact", about: "resume la conversación con el modelo y sigue en una nueva con ese resumen", takes_args: false },
+    Command { name: "export", usage: "/export [archivo]", about: "guarda la conversación en un archivo Markdown nuevo (carpeta exports)", takes_args: true },
+    Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
+    Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
+    Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
+    Command { name: "plan", usage: "/plan [on|off]", about: "modo plan: AETHER solo lee y propone un plan (alterna; también Shift+Tab)", takes_args: true },
+    // After `plan`: `/p`, `/pr` and `/pro` still complete to `/provider`, `/pl` to `/plan` (pinned in the tests).
+    Command { name: "prompt", usage: "/prompt [nombre | guardar <nombre>]", about: "tus prompts y comandos propios; pone uno en la entrada o guarda tu último mensaje", takes_args: true },
+    Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
+    Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
+    Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
+    Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 
@@ -62,13 +122,17 @@ pub(crate) fn unknown_note() -> String {
 /// What the popup shows for the line typed after the command prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Preview {
-    /// The first word is still being typed: the commands that match it, and the chosen one.
-    List { items: Vec<&'static Command>, cursor: usize },
+    /// The first word is still being typed: the commands that match it, then the user's own commands that match it
+    /// (terminal-manager S14, «comando propio»), and the chosen one (counted over both).
+    List { items: Vec<&'static Command>, own: Vec<String>, cursor: usize },
     /// The first word is a complete command that takes arguments: its usage, as one row.
     Usage(&'static Command),
     /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
     /// the active model accepts (one row).
     Models(&'static Command, Vec<&'static str>),
+    /// An `@` word of a message (terminal-manager S14): the mentions that match it, and the chosen one. The same popup,
+    /// keys and clicks as the command list (`keys::State::preview`, `complete`).
+    Mentions { items: Vec<mention::Candidate>, cursor: usize },
 }
 
 impl Preview {
@@ -86,11 +150,20 @@ impl Preview {
 
     /// `for_line_with` that also knows the levels of the active model (`efforts`, empty when it has none): after `effort ` the hint row lists them.
     pub(crate) fn for_line_with_hints(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str]) -> Option<Preview> {
+        Self::for_line_full(line, choice, models, efforts, &[])
+    }
+
+    /// `for_line_with_hints` that also knows the user's own commands (`own`, terminal-manager S14): while the first word
+    /// is typed they follow every built-in that matches it, so no own command ever takes the place of a built-in. One
+    /// named like a built-in is never listed.
+    pub(crate) fn for_line_full(line: &str, choice: usize, models: &[&'static str], efforts: &[&'static str], own: &[String]) -> Option<Preview> {
         match line.find(char::is_whitespace) {
             None => {
                 let items = matching(line);
-                let cursor = choice.min(items.len().checked_sub(1)?);
-                Some(Preview::List { items, cursor })
+                let prefix = line.to_lowercase();
+                let own: Vec<String> = own.iter().filter(|name| name.starts_with(&prefix) && find(name).is_none()).cloned().collect();
+                let cursor = choice.min((items.len() + own.len()).checked_sub(1)?);
+                Some(Preview::List { items, own, cursor })
             }
             Some(end) => {
                 let command = find(&line[..end]).filter(|c| c.takes_args)?;
@@ -106,20 +179,35 @@ impl Preview {
 
     pub(crate) fn rows(&self) -> usize {
         match self {
-            Preview::List { items, .. } => items.len(),
+            Preview::List { items, own, .. } => items.len() + own.len(),
+            Preview::Mentions { items, .. } => items.len(),
             Preview::Usage(_) | Preview::Models(..) => 1,
         }
     }
 
     fn cursor(&self) -> Option<usize> {
         match self {
-            Preview::List { cursor, .. } => Some(*cursor),
+            Preview::List { cursor, .. } | Preview::Mentions { cursor, .. } => Some(*cursor),
             Preview::Usage(_) | Preview::Models(..) => None,
         }
+    }
+
+    /// A list to choose from (commands or mentions), not a usage row.
+    pub(crate) fn is_list(&self) -> bool {
+        self.cursor().is_some()
+    }
+
+    /// The chosen suggestion of a list.
+    pub(crate) fn chosen(&self) -> Option<usize> {
+        self.cursor()
     }
 }
 
 const TITLE: &str = "Comandos";
+/// What the command preview says of a command the user keeps in a file (S14).
+pub(crate) const OWN_ABOUT: &str = "comando propio";
+/// The title of the `@` popup (S14).
+const MENTIONS_TITLE: &str = "Menciones";
 const KEYS_HINT: &str = " ↑↓ elige · Tab completa · Esc oculta ";
 
 /// The rows inside the popup's border.
@@ -173,22 +261,34 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     let inside = inner(area);
     let width = usize::from(inside.width);
     let lines: Vec<Line> = match preview {
-        Preview::List { items, cursor } => {
-            let label = items.iter().map(|c| c.name.chars().count()).max().unwrap_or(0) + 1;
+        Preview::List { items, own, cursor } => {
+            // The built-ins, then the user's own commands (terminal-manager S14), in one column.
+            let rows: Vec<(&str, &str)> = items.iter().map(|c| (c.name, c.about)).chain(own.iter().map(|name| (name.as_str(), OWN_ABOUT))).collect();
+            let label = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) + 1;
+            let start = window_start(*cursor, usize::from(inside.height));
+            rows.iter()
+                .enumerate()
+                .skip(start)
+                .take(usize::from(inside.height))
+                .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = label - 1), &format!("  {about}"), i == *cursor, width))
+                .collect()
+        }
+        Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
+        Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
+        Preview::Mentions { items, cursor } => {
             let start = window_start(*cursor, usize::from(inside.height));
             items
                 .iter()
                 .enumerate()
                 .skip(start)
                 .take(usize::from(inside.height))
-                .map(|(i, c)| row_line(&format!("/{:<w$}", c.name, w = label - 1), &format!("  {}", c.about), i == *cursor, width))
+                .map(|(i, m)| row_line(&format!("@{}", m.insert), &format!("  {}", m.about), i == *cursor, width))
                 .collect()
         }
-        Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
-        Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
     };
-    let mut block = theme::panel(TITLE, theme::Halo::Lavender);
-    if matches!(preview, Preview::List { .. }) {
+    let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE } else { TITLE };
+    let mut block = theme::panel(title, theme::Halo::Lavender);
+    if preview.is_list() {
         block = block.title_bottom(Span::styled(KEYS_HINT, Style::new().fg(theme::MUTED)));
     }
     frame.render_widget(Clear, area);

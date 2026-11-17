@@ -147,7 +147,9 @@ fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
     assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10, 29), "the cursor is where the text will start");
     state.paste("x");
     let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
-    assert_eq!(row.trim_end(), " INPUT  ❯ x");
+    // The placeholder is gone; the keys of the input stay at the right end of the row (terminal-manager S10).
+    assert!(row.starts_with(" INPUT  ❯ x ") && !row.contains("escribe a AETHER"), "{row:?}");
+    assert_eq!(words(&row), "INPUT ❯ x Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
 }
 
 #[test]
@@ -191,13 +193,26 @@ fn loop_redraws_on_resize_ignores_noise_and_quits_on_q() {
 }
 
 #[test]
-fn typing_q_in_the_input_does_not_quit_but_ctrl_c_does() {
-    let mut events = vec![press(KeyCode::Char('i'))];
-    events.extend(chars("qqj:m"));
-    events.push(ctrl_c());
-    let (reads, draws) = run(events);
-    assert_eq!(reads, 7);
-    assert_eq!(draws, 1 + 6, "initial + focus + five typed characters");
+fn typing_q_in_the_input_does_not_quit_and_ctrl_c_clears_then_arms_then_quits() {
+    // terminal-manager S7 (Ctrl+C used to quit at once): with text it clears the input, with nothing typed it arms the quit
+    // and says so, and the next press quits. `scripted` panics if the loop reads on after the last press.
+    let mut typing = vec![Some(press(KeyCode::Char('i'))), None];
+    for c in "qqj:m".chars() {
+        typing.extend([Some(press(KeyCode::Char(c))), None]);
+    }
+    let last_row = |script: Vec<Option<Event>>| {
+        let frame = live_run(script);
+        frame.lines().last().unwrap().to_owned()
+    };
+    assert!(last_row([typing.clone(), vec![Some(scripted_quit())]].concat()).contains("❯ qqj:m"));
+    let once = [typing.clone(), vec![Some(ctrl_c()), None]].concat();
+    let row = last_row([once.clone(), vec![Some(scripted_quit())]].concat());
+    assert!(row.contains("❯ escribe a AETHER"), "the first press cleared the input: {row:?}");
+    let twice = [once, vec![Some(ctrl_c()), None]].concat();
+    let row = last_row([twice.clone(), vec![Some(scripted_quit())]].concat());
+    assert_eq!(words(&row), "INPUT Pulsa Ctrl+C otra vez para salir", "the second armed the quit");
+    let row = last_row([twice, vec![Some(ctrl_c())]].concat());
+    assert_eq!(words(&row), "INPUT Pulsa Ctrl+C otra vez para salir", "the third quit, drawing nothing more");
 }
 
 #[test]
@@ -1065,7 +1080,8 @@ mod board_tests {
         script.push(Some(ctrl_c()));
         let (draws, text) = run_with(script, alert_board(), &mut seen);
         assert_eq!(draws, 4, "the first frame, the focus and one per character");
-        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ !?"), "{text}");
+        // terminal-manager S14 (T5b): a `!` typed first makes a shell line, which the badge says; the keys are still text.
+        assert!(text.lines().last().unwrap().starts_with(" SHELL  ❯ !?"), "{text}");
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso") && text.contains("trabajando"), "no legend, and the selection stayed on alpha\n{text}");
         let mut script = vec![Some(press(KeyCode::Char('/')))];
         script.extend(chars("?!").into_iter().map(Some));
@@ -1075,49 +1091,83 @@ mod board_tests {
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso"), "{text}");
     }
 
-    // ---------- tui-constelacion S8: `?` opens the legend of the sky ----------
+    // ---------- tui-constelacion S8, terminal-manager S10: `?` opens the help window ----------
 
     #[test]
-    fn question_mark_opens_the_legend_and_any_key_or_click_closes_it_and_does_nothing_else() {
+    fn question_mark_opens_the_help_esc_q_or_question_mark_close_it_and_no_other_key_or_click_on_it_does_anything() {
         use crossterm::event::MouseEventKind;
         let open = || Some(press(KeyCode::Char('?')));
         let mut seen = Vec::new();
         let (_, base) = run_with(vec![Some(ctrl_c())], alert_board(), &mut seen);
         let (draws, text) = run_with(vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
-        assert!(text.contains("╭ Leyenda ─") && text.contains("╰ cualquier tecla cierra ─") && text.contains("una sesión que trabaja"), "{text}");
-        assert_eq!(words(text.lines().last().unwrap()), "LEYENDA", "the badge says what the keys do now, and the row offers no shortcut\n{text}");
-        // Any key closes it and that is all it does: the screen is the one before `?`. `q` did not quit, `j` did not
-        // move, `i` and `/` did not focus the input, `m` opened no picker, Space folded nothing, `1` opened no window,
-        // `!` selected nothing and `?` did not open it again.
-        let keys = [
-            KeyCode::Char('q'), KeyCode::Char('j'), KeyCode::Down, KeyCode::Char('i'), KeyCode::Char('m'), KeyCode::Char('/'), KeyCode::Char(' '),
-            KeyCode::Tab, KeyCode::Enter, KeyCode::Char('1'), KeyCode::Esc, KeyCode::Char('!'), KeyCode::Char('?'), KeyCode::Char('x'),
-        ];
-        for code in keys {
+        assert!(text.contains("╭ Ayuda ─") && text.contains("Leyenda del cielo") && text.contains("una sesión que trabaja") && text.contains("Esc, q o ? cierra"), "{text}");
+        assert!(text.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{text}");
+        assert_eq!(words(text.lines().last().unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
+        // Esc, `q` and `?` close it and that is all they do: the screen is the one before `?` (`q` did not quit).
+        for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
             let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
             assert_eq!(draws, 3, "{code:?}: one frame to open, one to close");
             assert_eq!(text, base, "{code:?}");
         }
+        // Any other key does nothing under it: no frame, and once Esc closes it the screen is the one before `?`. `j`
+        // did not move the radar, `i` and `/` did not focus the input, `m` opened no picker, Space folded nothing, `1`
+        // opened no window and `!` selected nothing.
+        let keys = [
+            KeyCode::Char('i'), KeyCode::Char('m'), KeyCode::Char('/'), KeyCode::Char(' '), KeyCode::Tab, KeyCode::Enter, KeyCode::Char('1'),
+            KeyCode::Char('!'), KeyCode::Char('x'), KeyCode::Char('o'), KeyCode::Up,
+        ];
+        for code in keys {
+            let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 2, "{code:?}: nothing to redraw");
+            assert!(text.contains("╭ Ayuda ─"), "{code:?}: still open");
+            let (_, text) = run_with(vec![open(), Some(press(code)), Some(press(KeyCode::Esc)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(text, base, "{code:?}");
+        }
+        // `j` and Down scroll it, nothing else.
+        for code in [KeyCode::Char('j'), KeyCode::Down, KeyCode::PageDown] {
+            let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(draws, 3, "{code:?}: the scrolled window");
+            assert!(text.contains("╭ Ayuda ─") && !text.contains("Leyenda del cielo"), "{code:?}: its first row scrolled out\n{text}");
+            let (_, text) = run_with(vec![open(), Some(press(code)), Some(press(KeyCode::Esc)), Some(ctrl_c())], alert_board(), &mut seen);
+            assert_eq!(text, base, "{code:?}");
+        }
         // The key after the one that closed it is an ordinary key again.
-        let (_, text) = run_with(vec![open(), Some(press(KeyCode::Char('x'))), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
-        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Leyenda"), "{text}");
-        // A click anywhere closes it too and reaches nothing under it: no star picked, no project folded, no input focused.
+        let (_, text) = run_with(vec![open(), Some(press(KeyCode::Esc)), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Ayuda"), "{text}");
+        // A click outside it closes it and reaches nothing under it: no star picked, no input focused. The window is
+        // 104 cells wide in the middle of the 260 columns, rows 2 to 27.
         let on = |needle: &str, nth: usize| {
             let (y, row) = base.lines().enumerate().filter(|(_, r)| r.contains(needle)).nth(nth).unwrap_or_else(|| panic!("{needle}\n{base}"));
             (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
         };
-        // The second star, a project name, the AETHER panel, the input row, the telemetry bar and the legend itself.
-        for at in [on("✻ claude", 1), on("  two", 0), (200, 20), (5, 29), (0, 0), (130, 15)] {
+        for at in [on("✻ claude", 0), (5, 29), (0, 0), (250, 15)] {
+            assert!(at.0 < 78 || at.0 >= 182 || at.1 < 2 || at.1 > 27, "{at:?} is outside the window");
             let (draws, text) = run_with(vec![open(), left_click(at), Some(ctrl_c())], alert_board(), &mut seen);
             assert_eq!(draws, 3, "{at:?}");
             assert_eq!(text, base, "{at:?}");
         }
-        // The wheel and a mouse move are neither a key nor a click: the legend stays and nothing is redrawn.
-        let script = vec![open(), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::Moved, (200, 20)), Some(ctrl_c())];
-        let (draws, text) = run_with(script, alert_board(), &mut seen);
+        // A click on it does nothing; the wheel scrolls it; a mouse move is nothing.
+        let (draws, text) = run_with(vec![open(), left_click((130, 15)), mouse_event(MouseEventKind::Moved, (200, 20)), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
-        assert!(text.contains("╭ Leyenda ─") && text.contains("trabajando · hace <1 min"), "still open, the selection where it was\n{text}");
+        assert!(text.contains("Leyenda del cielo") && text.contains("trabajando · hace <1 min"), "still open, the selection where it was\n{text}");
+        let (draws, text) = run_with(vec![open(), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 3);
+        assert!(text.contains("╭ Ayuda ─") && !text.contains("Leyenda del cielo"), "scrolled by the wheel\n{text}");
+    }
+
+    #[test]
+    fn f1_opens_the_help_while_typing_and_the_draft_is_where_it_was_once_it_closes() {
+        let mut seen = Vec::new();
+        let mut script = vec![Some(press(KeyCode::Char('i')))];
+        script.extend(chars("hola").into_iter().map(Some));
+        let (_, typed) = run_with(script.iter().cloned().chain([Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        let f1 = || Some(press(KeyCode::F(1)));
+        let (draws, text) = run_with(script.iter().cloned().chain([f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        assert_eq!(draws, 7, "the first frame, the focus, four characters and the help");
+        assert!(text.contains("╭ Ayuda ─") && text.lines().last().unwrap().starts_with(" AYUDA "), "{text}");
+        let (_, text) = run_with(script.iter().cloned().chain([f1(), Some(press(KeyCode::Char('x'))), f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
+        assert_eq!(text, typed, "F1 typed nothing, `x` under the help typed nothing, and F1 closed it");
     }
 }
 
@@ -1191,13 +1241,16 @@ fn enter_shows_the_fixed_footer_and_keeps_the_modal_open() {
 }
 
 #[test]
-fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it() {
+fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it_with_a_second_press() {
     for close in [KeyCode::Esc, KeyCode::Char('q')] {
         let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(close), ctrl_c()]);
         assert!(!text.contains("Selección actual") && text.contains("Radar"), "{text}");
     }
-    let (reads, _) = run(vec![press(KeyCode::Char('m')), ctrl_c()]);
-    assert_eq!(reads, 2);
+    // terminal-manager S7: under the modal the first Ctrl+C only arms the quit, the modal stays; the second quits.
+    let armed = live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(scripted_quit())]);
+    assert!(armed.contains("Selección actual"), "{armed}");
+    assert_eq!(words(armed.lines().last().unwrap()), "PROVEEDOR Pulsa Ctrl+C otra vez para salir");
+    live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(ctrl_c())]);
 }
 
 #[test]
@@ -1361,8 +1414,8 @@ mod visual {
         assert_eq!(buf[(p.radar.x + 1, p.radar.y + 2)].bg, universe::NIGHT, "the radar is the night sky, with or without sessions");
         assert_eq!(buf[(p.radar.x + 2, p.radar.y + 1)].fg, theme::MUTED, "«sin lectura» is quiet");
         for bar in [p.hud, p.input] {
-            // Past the last pill of the bar there is only the surface.
-            assert_eq!(buf[(bar.x + bar.width - 20, bar.y)].bg, theme::SURFACE);
+            // Past the last pill of the bar there is only the surface (the key bar of the input row keeps whole keys only).
+            assert_eq!(buf[(bar.x + bar.width - 2, bar.y)].bg, theme::SURFACE);
         }
     }
 
@@ -1483,16 +1536,16 @@ mod visual {
 
     #[test]
     fn the_shortcut_bar_has_a_mode_badge_and_its_keys_in_caps() {
-        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas».
+        // S26: «badge visual `[NORMAL]`» and «teclas resaltadas en mini-cajas»; terminal-manager S10: the keys are the
+        // radar's bar of the shortcut table, the most useful first.
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        // tui-constelacion S8: the row names `!` and `?` too, between the fold key and the way out.
-        assert_eq!(words(&row), "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver");
+        assert_eq!(words(&row), "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos Alt+1–9 saltar < > terminal m proveedor Tab plegar j k mover");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("/", "comando"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "leyenda"), ("q", "salir"), ("o", "terminal")] {
+        for (key, word) in [("/", "comandos"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "ayuda"), ("q", "salir"), ("o", "abrir")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1508,47 +1561,105 @@ mod visual {
     }
 
     #[test]
-    fn a_terminal_too_narrow_for_the_whole_shortcut_row_cuts_it_at_the_right() {
-        // S8: «In a terminal too narrow for all of it the legend is cut at the right, as today»: the keys keep their
-        // order, the row never wraps onto the panels and what does not fit is simply not drawn.
-        let whole = "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leyenda q salir o terminal · Ctrl+] volver";
-        for (w, kept) in [(100, "NORMAL / comando i escribir m proveedor j k mover Tab plegar ! avisos ? leye"), (80, "NORMAL / comando i escribir m proveedor j k mover Tab plegar !"), (40, "NORMAL / comando i escribir m")] {
+    fn a_terminal_too_narrow_for_the_whole_shortcut_row_keeps_the_first_keys_whole() {
+        // terminal-manager S10: «Clip gracefully on narrow screens». The keys keep their order, the row never wraps onto
+        // the panels, and a key that does not fit is not drawn at all rather than cut in the middle of its word.
+        for (w, kept) in [
+            (100, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos"),
+            (80, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda"),
+            (40, "NORMAL o abrir i escribir"),
+            (20, "NORMAL o abrir"),
+        ] {
             let p = panels(w, 30);
             let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
             let row: String = (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect();
-            assert!(whole.starts_with(&words(&row)), "{w}: {row:?}");
-            assert!(words(&row).starts_with(kept), "{w}: {row:?}");
+            assert_eq!(words(&row), kept, "{w}: {row:?}");
             assert_eq!(p.input.height, 1, "{w}: the row stays one row");
         }
     }
 
-    // ---- tui-constelacion S8: the legend of the sky ----
+    #[test]
+    fn the_key_bar_follows_the_context_of_the_input_row() {
+        // terminal-manager S10: «showing the most useful keys for the CURRENT context».
+        let row = |state: &State, w: u16| {
+            let p = panels(w, 30);
+            let buf = buffer(w, 30, state, &board_of(vec![]), &Picker::default());
+            (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect::<String>()
+        };
+        // Typing: the draft at the left, the keys of the input at the right end of the row.
+        let mut typing = State::default();
+        typing.handle(KeyEvent::from(KeyCode::Char('i')));
+        typing.paste("hola");
+        let text = row(&typing, 140);
+        assert!(text.starts_with(" INPUT  ❯ hola "), "{text:?}");
+        assert!(words(&text).ends_with("hola Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda"), "{text:?}");
+        assert!(text.ends_with("F1  ayuda"), "flush with the right edge: {text:?}");
+        // The empty input: the placeholder, then the keys.
+        let mut empty = State::default();
+        empty.handle(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(words(&row(&empty, 140)), "INPUT ❯ escribe a AETHER Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
+        // A draft long enough to need the room takes it: the keys give way first, the end of the list first.
+        let mut long = State::default();
+        long.handle(KeyEvent::from(KeyCode::Char('i')));
+        long.paste(&"x".repeat(80));
+        let text = row(&long, 140);
+        assert!(words(&text).ends_with("Enter envía Shift+Enter línea"), "{text:?}");
+        long.paste(&"x".repeat(45));
+        assert!(!row(&long, 140).contains("Enter"), "no room left");
+        // A command with its suggestions, the history search, the help window and the picker have keys of their own.
+        let mut command = State::default();
+        command.handle(KeyEvent::from(KeyCode::Char('i')));
+        command.paste("/pro");
+        assert!(words(&row(&command, 140)).ends_with("↑ ↓ elegir Tab completar Enter ejecutar Esc ocultar F1 ayuda"), "{}", row(&command, 140));
+        let mut search = State::default();
+        search.handle(KeyEvent::from(KeyCode::Char('i')));
+        search.handle(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(words(&row(&search, 140)).ends_with("Ctrl+R anterior Enter usar Esc salir"), "{}", row(&search, 140));
+        let mut help = State::default();
+        help.handle(KeyEvent::from(KeyCode::F(1)));
+        assert_eq!(words(&row(&help, 140)), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
+        // The secret entry offers nothing: every key there is the key's own.
+        let mut secret = State::default();
+        secret.handle(KeyEvent::from(KeyCode::Char('i')));
+        secret.paste("/key deepseek");
+        secret.handle(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(words(&row(&secret, 140)), "CLAVE clave de DeepSeek (oculta) ❯");
+    }
 
-    fn legend_open() -> State {
+    // ---- tui-constelacion S8, terminal-manager S10: the help window ----
+
+    fn help_open() -> State {
         let mut state = State::default();
-        assert_eq!(state.handle(KeyEvent::from(KeyCode::Char('?'))), Action::OpenLegend);
+        assert_eq!(state.handle(KeyEvent::from(KeyCode::Char('?'))), Action::OpenHelp);
         state
     }
 
     #[test]
-    fn the_legend_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_leyenda() {
+    fn the_help_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_ayuda() {
         let p = panels(140, 44);
         let body = modal_body(&p);
-        let area = legend::area(body);
-        assert_eq!(area, Rect::new(body.x + (body.width - 62) / 2, body.y + (body.height - 9) / 2, 62, 9), "centred in the body, like the provider modal");
+        let area = help::area(body);
+        assert_eq!(area, Rect::new(body.x + (body.width - 104) / 2, body.y + 1, 104, body.height - 2), "centred in the body, one row free above and below");
         let board = board_of(fleet());
-        let buf = buffer(140, 44, &legend_open(), &board, &Picker::default());
+        let buf = buffer(140, 44, &help_open(), &board, &Picker::default());
         // The window: rounded, the lavender halo, a bold title, and how to close it on its bottom border, quietly.
         let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
         for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
             assert_eq!((buf[(x, y)].symbol(), buf[(x, y)].fg), (symbol, theme::FOCUS), "corner at ({x},{y})");
         }
-        let title = cells(&buf, Rect::new(area.x, area.y, area.width, 1), "Leyenda");
+        let title = cells(&buf, Rect::new(area.x, area.y, area.width, 1), "Ayuda");
         assert_fg(&title, theme::FOCUS, "title");
         assert_bold(&title, "title");
-        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "cualquier tecla cierra"), theme::MUTED, "the hint");
+        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "Esc, q o ? cierra · ↑ ↓ desplaza"), theme::MUTED, "the hint");
+        assert_fg(&cells(&buf, Rect::new(area.x, b, area.width, 1), "↓ más"), theme::MUTED, "there is more below");
         assert!((area.y..=b).all(|y| (area.x..=r).all(|x| buf[(x, y)].bg == theme::SURFACE)), "the window sits on the lifted surface, over whatever was there");
-        // The samples wear the sky's own styles: bright in the brand colour, dim, amber, ruby.
+        // The headings in AETHER's hue, bold.
+        for heading in ["Leyenda del cielo", "En cualquier sitio", "Radar"] {
+            let cells = cells(&buf, area, heading);
+            assert_fg(&cells, theme::LAVENDER, heading);
+            assert_bold(&cells, heading);
+        }
+        // The samples of the legend wear the sky's own styles: bright in the brand colour, dim, amber, ruby.
         let working = cells(&buf, area, "✻ claude");
         assert_fg(&working, TERRACOTTA, "the working star");
         assert_bold(&working, "the working star");
@@ -1557,17 +1668,18 @@ mod visual {
         assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting star is not bold");
         assert_fg(&cells(&buf, area, "espera permiso · 3 min"), theme::AMBER, "the permission wait");
         assert_fg(&cells(&buf, area, "error · 4 min"), theme::RUBY, "the error");
-        assert_fg(&cells(&buf, area, "∗"), theme::MUTED, "a satellite");
-        let name = cells(&buf, Rect::new(area.x, area.y + 7, area.width, 1), "proyecto");
+        let name = cells(&buf, Rect::new(area.x, area.y + 8, area.width, 1), "proyecto");
         assert_fg(&name, theme::NEUTRAL, "the folded project");
         assert_bold(&name, "the folded project");
-        assert_fg(&cells(&buf, area, "· 2 sesiones"), theme::MUTED, "what it hides");
-        // The explanations are quiet text.
-        for what in ["una sesión que trabaja", "una en reposo, y hace cuánto", "necesita tu respuesta", "terminó con un error", "un subagente (rubí: falló)", "une las sesiones de un proyecto", "un proyecto plegado"] {
-            let cells = cells(&buf, area, what);
-            assert_fg(&cells, theme::MUTED, what);
-            assert!(cells.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "{what} is not bold");
+        for what in ["una sesión que trabaja", "un proyecto plegado"] {
+            assert_fg(&cells(&buf, area, what), theme::MUTED, what);
         }
+        // A shortcut: its key bright and bold, what it does in readable quiet text.
+        assert_fg(&cells(&buf, area, "abrir la terminal seleccionada en un panel"), theme::NEUTRAL, "what it does");
+        let row = (area.y..area.y + area.height).find(|&y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("abrir la terminal seleccionada en un panel")).unwrap();
+        let cap = cells(&buf, Rect::new(area.x, row, area.width, 1), "o");
+        assert_fg(&cap, theme::CYAN, "its key");
+        assert_bold(&cap, "its key");
         // Every panel rests: no halo on a border nor on a title, the radar included (a corner the window does not cover).
         for (title, (x, y)) in [
             ("Radar", (p.radar.x, p.radar.y)),
@@ -1575,41 +1687,72 @@ mod visual {
             ("Detalle", (p.detail.x, p.detail.y + p.detail.height - 1)),
             ("✦ AETHER", (p.aether.x + p.aether.width - 1, p.aether.y + p.aether.height - 1)),
         ] {
+            assert!(!area.contains(Position::new(x, y)), "{title}");
             assert_eq!(buf[(x, y)].fg, theme::BORDER, "{title} border");
         }
-        // The radar is the panel the keys moved in a moment ago: its title is quiet too, not cyan.
         assert_fg(&cells(&buf, Rect::new(p.radar.x, p.radar.y, p.radar.width, 1), "Radar"), theme::NEUTRAL, "Radar");
-        // The sky it explains stays readable beside it: the stars keep their colours.
-        assert_fg(&cells(&buf, p.radar, "❀ gentle-shell"), ROSE, "the rose star");
-        // The input row: the mode badge, solid lavender like the window's halo, and no shortcut that would not work.
+        // The input row: the mode badge, solid lavender like the window's halo, and the keys of the window.
         let row: String = (0..140).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "LEYENDA");
-        let badge = cells(&buf, p.input, "LEYENDA");
+        assert_eq!(words(&row), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
+        let badge = cells(&buf, p.input, "AYUDA");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::FOCUS), "a solid badge");
         assert_bold(&badge, "badge");
     }
 
     #[test]
-    fn the_legend_stays_inside_the_body_of_every_terminal_the_panels_fit_and_is_not_drawn_in_a_smaller_one() {
+    fn the_help_lists_every_shortcut_under_its_context_and_scrolls_to_the_last_one() {
+        let p = panels(120, 40);
+        let body = modal_body(&p);
+        let area = help::area(body);
+        let (max, page) = help::bounds(body);
+        assert_eq!(page, usize::from(area.height) - 2);
+        let mut state = help_open();
+        state.help_bounds = (max, page);
+        let mut seen = String::new();
+        loop {
+            let buf = buffer(120, 40, &state, &board_of(vec![]), &Picker::default());
+            for y in area.y + 1..area.y + area.height - 1 {
+                seen.push_str(&(area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>());
+                seen.push('\n');
+            }
+            if state.handle(KeyEvent::from(KeyCode::PageDown)) == Action::None {
+                let bottom: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + area.height - 1)].symbol()).collect();
+                assert!(bottom.contains("↑ más") && !bottom.contains("↓ más"), "at the end: {bottom}");
+                break;
+            }
+        }
+        let flat = words(&seen);
+        for shortcut in shortcuts::SHORTCUTS {
+            assert!(flat.contains(&words(shortcut.keys)), "{shortcut:?}");
+            // An explanation wraps in the window, so it is found word by word.
+            assert!(words(shortcut.about).split(' ').all(|word| flat.contains(word)), "{shortcut:?}");
+        }
+        for context in help::contexts() {
+            let mut chars = context.chars();
+            let heading: String = chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect();
+            assert!(seen.contains(&heading), "{heading}");
+        }
+    }
+
+    #[test]
+    fn the_help_stays_inside_the_body_of_every_terminal_the_panels_fit_and_is_not_drawn_in_a_smaller_one() {
         for (w, h) in [(140, 44), (100, 32), (80, 24), (62, 11), (40, 12), (20, 6)] {
             let p = panels(w, h);
             let body = modal_body(&p);
-            let area = legend::area(body);
+            let area = help::area(body);
             assert_eq!(area.intersection(body), area, "{w}×{h}: {area:?} in {body:?}");
-            let buf = buffer(w, h, &legend_open(), &board_of(fleet()), &Picker::default());
+            let buf = buffer(w, h, &help_open(), &board_of(fleet()), &Picker::default());
             assert_eq!(buf[(area.x, area.y)].symbol(), "╭", "{w}×{h}");
-            // Cut, never wrapped: the first row is the working star's, and its explanation starts on that same row or nowhere.
+            // Its first row is the heading of the legend (cut at the edge of a narrow window, never wrapped).
             let first: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 1)].symbol()).collect();
-            assert!(first.contains("✻ claude") || area.width < 12, "{w}×{h}: {first:?}");
-            let second: String = (area.x..area.x + area.width).map(|x| buf[(x, area.y + 2)].symbol()).collect();
-            assert!(!second.contains("trabaja"), "{w}×{h}: {second:?}");
+            assert!(first.contains("Leyenda"), "{w}×{h}: {first:?}");
             let hud: String = (0..w).map(|x| buf[(x, p.hud.y)].symbol()).collect();
             assert!(hud.contains("AETHER"), "{w}×{h}: the telemetry bar is not covered");
         }
         // Too small for panels: the notice, and no window.
         for (w, h) in [(19, 6), (20, 5), (3, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            terminal.draw(|f| render(f, &legend_open(), None)).unwrap();
+            terminal.draw(|f| render(f, &help_open(), None)).unwrap();
             assert!(!screen(&terminal).contains('╭'), "{w}×{h}");
         }
     }
@@ -1755,8 +1898,11 @@ mod visual {
         assert_fg(&cells(&buf, area, "error · <1 min"), theme::RUBY, "the error");
         let i = inner(area);
         let accents = |colour: Color| (i.y..i.y + i.height).flat_map(|y| (i.x..i.x + i.width).map(move |x| (x, y))).filter(|&(x, y)| buf[(x, y)].fg == colour && buf[(x, y)].symbol() != " ").count();
-        assert_eq!(accents(theme::AMBER), "esperapermiso·<1min".chars().count());
-        assert_eq!(accents(theme::RUBY), "error·<1min".chars().count());
+        // ...and the badge on each of the two stars (terminal-manager S8): ◆ amber, ✕ ruby.
+        assert_fg(&cells(&buf, area, "◆"), theme::AMBER, "the badge of the wait");
+        assert_fg(&cells(&buf, area, "✕"), theme::RUBY, "the badge of the error");
+        assert_eq!(accents(theme::AMBER), "esperapermiso·<1min◆".chars().count());
+        assert_eq!(accents(theme::RUBY), "error·<1min✕".chars().count());
         assert_eq!(accents(theme::EMERALD), 0, "nothing in the sky says «trabajando» in emerald");
         // The star that rests is dim and says for how long.
         assert_fg(&cells(&buf, area, "◈ deepseek <1 min"), theme::MUTED, "the resting star");
@@ -1852,7 +1998,7 @@ mod visual {
             folded.collapsed.insert(id.clone());
         }
         folded.rebuild(NOW);
-        assert_eq!(folded.content().unwrap().stats, hud::Stats { sessions: 6, working: 3, alerts: 2 });
+        assert_eq!(folded.content().unwrap().stats, hud::Stats { sessions: 6, working: 3, alerts: 2, unread: 0 });
     }
 
     #[test]
@@ -2155,19 +2301,22 @@ impl crate::assistant::Provider for Held {
 }
 
 #[test]
-fn accepted_history_excludes_busy_rejection_and_restores_utf8_draft_cursor() {
-    for restore in [false, true] {
+fn a_busy_enter_queues_the_message_into_the_history_and_up_takes_it_back_with_its_utf8_cursor() {
+    // terminal-manager S14 (a busy Enter used to be refused and kept in the input): the line waits in the chat's queue,
+    // is in the history like any accepted message, and Up on the empty input takes it back to be edited.
+    for take_back in [false, true] {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (_d, _db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Held(release.clone())));
         let mut events = vec![press(KeyCode::Char('i'))];
         events.extend(chars("enviado ñ"));
         events.push(press(KeyCode::Enter));
         events.extend(chars("borrador é!"));
-        events.push(press(KeyCode::Enter)); // busy: not accepted, not history
-        events.push(press(KeyCode::Left));
-        events.extend([press(KeyCode::Up), press(KeyCode::Up)]);
-        if restore {
-            events.extend([press(KeyCode::Down), press(KeyCode::Down), press(KeyCode::Char('X'))]);
+        events.push(press(KeyCode::Enter)); // a turn runs: queued, and in the history
+        if take_back {
+            events.extend([press(KeyCode::Up), press(KeyCode::Left), press(KeyCode::Char('X'))]);
+        } else {
+            events.extend(chars("otra"));
+            events.extend([press(KeyCode::Up), press(KeyCode::Up)]);
         }
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         let mut queue: std::collections::VecDeque<_> = events.into();
@@ -2178,9 +2327,134 @@ fn accepted_history_excludes_busy_rejection_and_restores_utf8_draft_cursor() {
             })))
         }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         let frame = screen(&terminal);
-        let expected = if restore { "borrador éX!" } else { "enviado ñ" };
-        assert!(frame.lines().last().unwrap().contains(expected), "exact accepted history or draft/cursor: {frame}");
+        let input = frame.lines().last().unwrap();
+        if take_back {
+            assert!(input.contains("borrador éX!"), "taken back, cursor kept before the multi-byte end: {frame}");
+            assert!(!frame.contains("en cola"), "it left the queue: {frame}");
+        } else {
+            assert!(input.contains("enviado ñ"), "the history holds the queued message too, then the sent one: {frame}");
+            assert!(frame.contains("en cola (1)") && frame.contains("› borrador é!"), "{frame}");
+        }
     }
+}
+
+/// An engine that keeps what it is sent and answers at once; it holds a question until `question` (ms), and an
+/// answer takes it, as `Aether::answer_pending` does.
+struct Asker {
+    said: std::sync::Mutex<Vec<String>>,
+    question: std::sync::Mutex<Option<u64>>,
+}
+impl chat::Engine for Asker {
+    fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+        self.said.lock().unwrap().push(text.to_owned());
+        *self.question.lock().unwrap() = None;
+        Ok(())
+    }
+    fn cancel(&self) {}
+    fn question_expires(&self) -> Option<u64> {
+        let now = crate::collector::now_ms();
+        self.question.lock().unwrap().filter(|at| *at >= now)
+    }
+}
+
+/// The loop over `script` with a chat whose engine announced a question expiring at `at` (and holds it when `held`):
+/// the last frame and what the engine was sent.
+fn asked_run(at: u64, held: bool, danger: bool, script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: std::sync::Mutex::new(held.then_some(at)) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let danger = if danger { vec!["borra archivos".to_owned()] } else { vec![] };
+    tx.send(crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger, expires_at: at }).unwrap();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+#[test]
+fn y_on_the_empty_input_answers_an_open_question_through_the_loop_and_an_expired_one_takes_it_as_text() {
+    // terminal-manager S14: «Tarjetas de confirmación legibles … atajos y/n».
+    let later = crate::collector::now_ms() + 60_000;
+    let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('y')))]);
+    assert_eq!(said, ["sí"], "exactly as typing «sí» and Enter: {frame}");
+    let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('n')))]);
+    assert_eq!(said, ["no"]);
+    // Expired: the card says so, and `y` is a letter in the input; nothing is sent.
+    let (frame, said) = asked_run(crate::collector::now_ms().saturating_sub(1), false, false, vec![Some(press(KeyCode::Char('y')))]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(frame.lines().last().unwrap().contains("❯ y") && frame.contains("la pregunta venció"), "{frame}");
+    // Dangerous: `y` is typed (the phrase authorizes it), `n` still answers «no».
+    let (frame, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('y')))]);
+    assert!(said.is_empty() && frame.lines().last().unwrap().contains("❯ y"), "{said:?}\n{frame}");
+    let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('n')))]);
+    assert_eq!(said, ["no"]);
+    // An engine that holds no question (answered elsewhere): the letter is text.
+    let (_, said) = asked_run(later, false, false, vec![Some(press(KeyCode::Char('y'))), None, Some(press(KeyCode::Enter))]);
+    assert_eq!(said, ["y"], "typed, then sent as a message");
+}
+
+#[test]
+fn ctrl_c_cancels_the_turn_of_a_queued_message_that_started_after_a_cancelled_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Turn n runs until the n-th cancel.
+    struct Turns {
+        said: std::sync::Mutex<Vec<String>>,
+        cancels: AtomicUsize,
+        done: AtomicUsize,
+    }
+    impl chat::Engine for Turns {
+        fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+            let n = {
+                let mut said = self.said.lock().unwrap();
+                said.push(text.to_owned());
+                said.len()
+            };
+            let start = std::time::Instant::now();
+            while self.cancels.load(Ordering::SeqCst) < n && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.done.fetch_add(1, Ordering::SeqCst);
+            Err("turno cancelado".into())
+        }
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let engine = Arc::new(Turns { said: Default::default(), cancels: AtomicUsize::new(0), done: AtomicUsize::new(0) });
+    let (_events, rx) = std::sync::mpsc::channel();
+    let ctrl = |c: char| Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press));
+    let mut first: std::collections::VecDeque<Event> = [vec![press(KeyCode::Char('i'))], chars("uno"), vec![press(KeyCode::Enter)], chars("dos"), vec![press(KeyCode::Enter), ctrl('x')]].concat().into();
+    let (seen, mut phase, mut ticks, mut cancels_when_second_ended) = (engine.clone(), 0, 0, None);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, |wait: Duration| {
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        if let Some(event) = first.pop_front() {
+            return Ok(Some(event));
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        ticks += 1;
+        assert!(ticks < 3_000, "the queued turn never ended");
+        Ok(match phase {
+            // The queued «dos» started once the cancelled «uno» ended: Ctrl+C on the empty input cancels it.
+            0 if seen.said.lock().unwrap().len() == 2 => {
+                phase = 1;
+                Some(ctrl_c())
+            }
+            1 if seen.done.load(Ordering::SeqCst) == 2 => {
+                cancels_when_second_ended = Some(seen.cancels.load(Ordering::SeqCst));
+                phase = 2;
+                None
+            }
+            2 => Some(scripted_quit()),
+            _ => None,
+        })
+    }, || None, |_| None, Some(Panel::new(engine.clone(), rx)), || {}, || {}).unwrap();
+    assert_eq!(*engine.said.lock().unwrap(), ["uno", "dos"]);
+    assert_eq!(cancels_when_second_ended, Some(2), "Ctrl+X cancelled the first turn and Ctrl+C the queued one, not a quit");
+    assert!(!screen(&terminal).contains("Pulsa Ctrl+C otra vez"), "{}", screen(&terminal));
 }
 
 #[test]
@@ -2377,19 +2651,46 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
 
 const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
 
-#[test]
-fn a_bare_slash_draws_every_command_just_above_the_input_bar_at_80x24() {
-    let text = typed_screen(80, 24, "/");
+/// The rows inside the command popup of `text` (a 24-row screen), between its top border and the one right above the
+/// input row.
+fn popup_rows(text: &str) -> Vec<&str> {
     let rows: Vec<&str> = text.lines().collect();
     assert_eq!(rows.len(), 24);
-    for about in ABOUTS {
-        assert!(text.contains(about), "{about}\n{text}");
-    }
-    let top = rows.iter().position(|r| r.contains("Comandos")).expect(&text);
+    let top = rows.iter().position(|r| r.contains("Comandos")).expect(text);
     assert!(rows[top].contains('╭') && rows[23 - 1].contains('╰'), "framed, bottom border right above the input row:\n{text}");
-    assert!(rows[top + 1..23 - 1].iter().all(|r| r.contains('│')) && 23 - 1 - top - 1 == ABOUTS.len(), "one row per command:\n{text}");
-    assert!(rows[top + 1].contains('❯') && rows[top + 1].contains("/provider"), "the first one is chosen:\n{text}");
-    assert!(rows[23].starts_with(" CMD ") && !rows[23].contains("Comandos"), "{}", rows[23]);
+    let inside = rows[top + 1..23 - 1].to_vec();
+    assert!(inside.iter().all(|r| r.contains('│')), "{text}");
+    inside
+}
+
+#[test]
+fn a_bare_slash_draws_the_first_commands_just_above_the_input_bar_at_80x24_and_the_window_follows_the_choice() {
+    let names: Vec<&str> = crate::tui::commands::COMMANDS.iter().map(|c| c.name).collect();
+    let text = typed_screen(80, 24, "/");
+    let inside = popup_rows(&text);
+    assert!(inside.len() >= 3 && inside.len() < names.len(), "as many rows as fit, not the whole table:\n{text}");
+    for (row, name) in inside.iter().zip(&names) {
+        assert!(row.contains(&format!("/{name} ")), "the table from its first row, in order: /{name}\n{text}");
+    }
+    assert!(inside[0].contains('❯') && inside[0].contains("/provider"), "the first one is chosen:\n{text}");
+    assert!(text.contains(ABOUTS[0]), "with what it does:\n{text}");
+    let input = text.lines().last().unwrap();
+    assert!(input.starts_with(" CMD ") && !input.contains("Comandos"), "{input}");
+    // Down to the last entry: the window follows the cursor, so `/clear` is in view on the bottom row, chosen, under the
+    // rows that come right before it in the table.
+    let mut events = vec![press(KeyCode::Char('i'))];
+    events.extend(chars("/"));
+    events.extend(std::iter::repeat_with(|| press(KeyCode::Down)).take(names.len()));
+    events.push(ctrl_c());
+    let text = last_screen(80, 24, events);
+    let scrolled = popup_rows(&text);
+    assert_eq!(scrolled.len(), inside.len(), "the popup keeps its height:\n{text}");
+    let last = scrolled.last().unwrap();
+    assert!(last.contains('❯') && last.contains("/clear") && last.contains(ABOUTS[5]), "the last one is in view and chosen:\n{text}");
+    for (row, name) in scrolled.iter().zip(&names[names.len() - scrolled.len()..]) {
+        assert!(row.contains(&format!("/{name} ")), "the table's last rows, in order: /{name}\n{text}");
+    }
+    assert!(!text.contains("/provider "), "the first rows scrolled out:\n{text}");
 }
 
 #[test]
@@ -2400,7 +2701,7 @@ fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
     let text = last_screen(80, 24, events);
     assert!(text.contains("/provider") && text.contains(ABOUTS[0]), "{text}");
     for about in &ABOUTS[1..] {
-        assert!(!text.contains(about), "only provider matches /pr: {about}\n{text}");
+        assert!(!text.contains(about), "not a match of /pr: {about}\n{text}");
     }
     assert!(text.lines().last().unwrap().contains("/pr"), "{text}");
 }
@@ -2511,6 +2812,30 @@ fn every_command_of_the_table_is_answered_by_something_other_than_the_unknown_no
         let text = bare_chat_screen(command(&format!("{} deepseek", c.name)));
         assert!(!text.contains("Comando desconocido"), "/{} with an argument:\n{text}", c.name);
     }
+}
+
+/// terminal-manager S10, S12: `/keys` typed in the input opens the help window, as `?` and F1 do.
+#[test]
+fn slash_keys_in_the_loop_opens_the_help_window() {
+    let title = format!(" {} ", help::TITLE);
+    assert!(!bare_chat_screen(vec![]).contains(&title), "no help window before");
+    let text = bare_chat_screen(command("keys"));
+    assert!(text.contains(&title), "{text}");
+    assert!(!text.contains("Comando desconocido") && !text.contains("Uso: /keys"), "{text}");
+}
+
+/// terminal-manager S12: `/theme <nombre>` typed in the input paints the next frame in that palette and says so.
+#[test]
+fn slash_theme_in_the_loop_repaints_the_next_frame_in_that_palette() {
+    let mut events = command("theme claro");
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    let cells = &terminal.backend().buffer().content;
+    assert!(!cells.iter().any(|cell| cell.bg == theme::CANVAS), "nothing is left on the dark canvas");
+    assert!(cells.iter().any(|cell| cell.bg == ratatui::style::Color::Rgb(250, 250, 252)), "the light canvas of «claro»");
+    assert!(aether_note(&screen(&terminal)).contains("Tema «claro» activado"), "{}", screen(&terminal));
 }
 
 #[test]
@@ -3358,21 +3683,21 @@ fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
     assert!(run.efforts.is_empty());
 }
 
-// ---- tui-constelacion S8: closing the legend does nothing else, with a chat behind it ----
+// ---- tui-constelacion S8, terminal-manager S10: closing the help does nothing else, with a chat behind it ----
 
 #[test]
-fn esc_on_the_legend_closes_it_and_never_cancels_the_running_turn() {
+fn esc_on_the_help_closes_it_and_never_cancels_the_running_turn() {
     let open = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?')]);
-    assert!(open.contains("╭ Leyenda ─") && !open.contains("cancelando"), "the legend is open and the turn runs:\n{open}");
+    assert!(open.contains("╭ Ayuda ─") && !open.contains("cancelando"), "the help is open and the turn runs:\n{open}");
     let closed = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc]);
-    assert!(!closed.contains("Leyenda") && !closed.contains("cancelando"), "Esc closed the legend and that is all it did:\n{closed}");
-    // With the legend gone Esc still leaves the running response alone.
+    assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("cancelando"), "Esc closed the help and that is all it did:\n{closed}");
+    // With the help gone Esc still leaves the running response alone.
     let cancelled = frame_with_a_running_turn_and_the_fleet_after(&[KeyCode::Char('?'), KeyCode::Esc, KeyCode::Esc]);
     assert!(!cancelled.contains("cancelando"), "{cancelled}");
 }
 
 #[test]
-fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_step() {
+fn closing_the_help_never_reopens_the_picker_a_saved_model_left_in_its_second_step() {
     // `m`, AGY, its first model: saved, and the picker closes while it still remembers the model step it was in.
     let chosen = || {
         let mut events = vec![press(KeyCode::Char('m'))];
@@ -3384,13 +3709,13 @@ fn closing_the_legend_never_reopens_the_picker_a_saved_model_left_in_its_second_
     let mut events = chosen();
     events.push(press(KeyCode::Char('?')));
     let open = run_chat(panel, events);
-    assert!(open.contains("╭ Leyenda ─") && !open.contains("Enter guarda"), "the legend opens from navigation, alone\n{open}");
+    assert!(open.contains("╭ Ayuda ─") && !open.contains("Enter guarda"), "the help opens from navigation, alone\n{open}");
     for close in [KeyCode::Char('q'), KeyCode::Esc] {
         let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let mut events = chosen();
         events.extend([press(KeyCode::Char('?')), press(close)]);
         let closed = run_chat(panel, events);
-        assert!(!closed.contains("Leyenda") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
+        assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
         assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
     }
@@ -3421,15 +3746,32 @@ fn release(code: KeyCode) -> Event {
     Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Release))
 }
 
-/// Runs the loop over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a burst
-/// of queued events) and returns the last frame and how many frames were drawn.
+/// An event source over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a
+/// burst of queued events). The queue stays empty for every zero-wait read after it, as a real one does until the loop
+/// waits again: a look ahead (`keystroke_paste`) that finds it empty leaves the loop the same empty queue to draw on.
+/// Keys are handed over as they are (a Ctrl+C is the real key, terminal-manager S7); a loop that waits for more after the
+/// script ends panics instead of hanging.
+fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
+    let mut queue: VecDeque<Option<Event>> = script.into();
+    let mut empty = false;
+    move |wait: Duration| {
+        if empty && wait.is_zero() {
+            return Ok(None);
+        }
+        assert!(!queue.is_empty() || wait.is_zero(), "the loop waited past the end of the script without quitting");
+        let event = queue.pop_front().flatten();
+        empty = event.is_none();
+        Ok(event)
+    }
+}
+
+/// Runs the loop over a `scripted` script and returns the last frame and how many frames were drawn.
 fn burst_run(script: Vec<Option<Event>>) -> (String, usize) {
-    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
-    // A last quiet moment, so the last burst is drawn before Ctrl+C (which draws nothing).
-    queue.extend([None, Some(ctrl_c())]);
+    // A last quiet moment, so the last burst is drawn before the quit (which draws nothing).
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut draws = 0;
-    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, None, || {}, || draws += 1).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, None, || {}, || draws += 1).unwrap();
     (screen(&terminal), draws)
 }
 
@@ -3448,11 +3790,13 @@ fn keys_that_queue_up_while_a_frame_is_drawn_are_all_typed_and_drawn_once() {
 }
 
 #[test]
-fn an_enter_inside_a_pasted_burst_is_a_space_and_sends_nothing() {
+fn an_enter_inside_a_pasted_burst_is_a_line_break_and_sends_nothing() {
     // Windows Terminal pastes as keystrokes: a line break arrives as Enter with the rest of the text already queued.
+    // terminal-manager S2: the break is kept (it was a space, tui-five-adjustments S4), and the bar grows a row for it.
     let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("linea uno"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))], typed("linea dos"), vec![None]].concat();
     let (frame, _) = burst_run(script);
-    assert!(frame.lines().last().unwrap().contains("❯ linea uno linea dos"), "{frame}");
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[28].contains("❯ linea uno") && rows[29].contains("  linea dos") && !rows[29].contains('❯'), "{frame}");
 }
 
 #[test]
@@ -3472,10 +3816,9 @@ fn mouse_at(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> Op
 
 /// `burst_run` with a chat panel that has no chat (its notes are drawn), keeping the terminal for the cells' styles.
 fn clip_run(script: Vec<Option<Event>>) -> Terminal<TestBackend> {
-    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
-    queue.extend([None, Some(ctrl_c())]);
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
     terminal
 }
 
@@ -3512,12 +3855,17 @@ fn a_click_copies_nothing_and_a_key_clears_the_highlight() {
 fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     use crossterm::event::{MouseButton, MouseEventKind};
     clipboard::set("hola\r\nmundo\r\n").unwrap();
-    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text.
+    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text, its line break
+    // kept and the one at its end dropped (terminal-manager S2).
+    let two_rows = |frame: &str| {
+        let rows: Vec<&str> = frame.lines().collect();
+        rows[28].contains("❯ hola") && rows[29].trim_end().ends_with("  mundo")
+    };
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
-    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    assert!(two_rows(&frame), "{frame}");
     let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
-    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    assert!(two_rows(&frame), "{frame}");
     // A right click ends a selection on screen, the highlight included.
     let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]);
     let buf = terminal.backend().buffer();
@@ -3526,4 +3874,1824 @@ fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     clipboard::set("").unwrap();
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
     assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
+}
+
+// ---------- terminal-manager S3: an image on the clipboard becomes an [Image #N] chip ----------
+
+/// A 2×2 24-bit bottom-up DIB, as Windows hands a copied picture over.
+fn tiny_dib() -> Vec<u8> {
+    let mut dib = vec![0u8; 40];
+    dib[0] = 40;
+    dib[4] = 2;
+    dib[8] = 2;
+    dib[12] = 1;
+    dib[14] = 24;
+    dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0]);
+    dib
+}
+
+/// A data root of its own under the test temp for `save_image`, removed with the value.
+struct PasteRoot(std::path::PathBuf);
+impl PasteRoot {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("aether-tui-pastes-{}", uuid::Uuid::new_v4()));
+        clipboard::set_pastes_root(Some(root.clone()));
+        PasteRoot(root)
+    }
+    /// The images saved so far, by name.
+    fn saved(&self) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(self.0.join(clipboard::PASTES)).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+        files.sort();
+        files
+    }
+}
+impl Drop for PasteRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn alt_v() -> Option<Event> {
+    Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::ALT, KeyEventKind::Press)))
+}
+
+#[test]
+fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() {
+    let root = PasteRoot::new();
+    clipboard::set("").unwrap();
+    clipboard::set_image(tiny_dib());
+    let script = vec![Some(press(KeyCode::Char('i'))), None, alt_v()];
+    let (frame, said) = said_run(script.clone());
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]") && said.is_empty(), "{frame}");
+    let saved = root.saved();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(saved[0].starts_with(root.0.join(clipboard::PASTES)) && saved[0].is_absolute());
+    assert_eq!(&std::fs::read(&saved[0]).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    let (_, said) = said_run([script, vec![None, Some(press(KeyCode::Enter))]].concat());
+    let second = root.saved().into_iter().find(|p| *p != saved[0]).expect("a second paste is a second file");
+    // A temp folder with a blank in its path is sent quoted (keys rule 14).
+    let path = second.to_string_lossy().into_owned();
+    let sent = if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path };
+    assert_eq!(said, [sent], "the chip goes out as the saved file's path");
+}
+
+#[test]
+fn ctrl_v_and_a_right_click_paste_an_image_when_the_clipboard_has_no_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let root = PasteRoot::new();
+    clipboard::set_image(tiny_dib());
+    // From navigation focus a right click focuses the input, as it does for text.
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    clipboard::set_image(tiny_dib());
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    assert_eq!(root.saved().len(), 2);
+}
+
+#[test]
+fn a_right_click_pastes_text_before_an_image_and_alt_v_the_image_before_text() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let root = PasteRoot::new();
+    // Excel and Word copy a picture of their text with it: the right click keeps pasting the text, as it did.
+    clipboard::set("hola").unwrap();
+    clipboard::set_image(tiny_dib());
+    let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
+    assert!(frame.lines().last().unwrap().contains("❯ hola"), "{frame}");
+    assert!(root.saved().is_empty(), "nothing is saved for a text paste");
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+}
+
+#[test]
+fn alt_v_pastes_text_as_ctrl_v_does_and_says_so_when_there_is_nothing() {
+    clipboard::set("hola\r\nmundo").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[28].contains("❯ hola") && rows[29].trim_end().ends_with("  mundo"), "{frame}");
+    clipboard::set("").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("El portapapeles no tiene ninguna imagen ni texto"), "{frame}");
+}
+
+#[test]
+fn an_image_that_cannot_be_pasted_inserts_nothing_and_the_note_says_why() {
+    let root = PasteRoot::new();
+    // An 8-bit paletted picture: a layout the paste does not read.
+    let mut paletted = tiny_dib();
+    paletted[14] = 8;
+    clipboard::set_image(paletted);
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("formato que no se puede pegar"), "{frame}");
+    assert!(!frame.contains("[Image"), "{frame}");
+    assert!(root.saved().is_empty());
+    // With no data root to write to, the image is not pasted either.
+    clipboard::set_pastes_root(None);
+    clipboard::set_image(tiny_dib());
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
+    assert!(aether_note(&frame).contains("No se pudo guardar la imagen pegada"), "{frame}");
+    assert!(!frame.contains("[Image"), "{frame}");
+}
+
+// ---------- terminal-manager S1, S2, S6: keystroke pastes, chips, the multiline bar and readline in the loop ----------
+
+/// An engine that keeps every line it is sent and answers at once.
+struct Said(std::sync::Mutex<Vec<String>>);
+impl chat::Engine for Said {
+    fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+        self.0.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+    fn cancel(&self) {}
+}
+
+/// `burst_run` with a chat that keeps what it is sent: the last frame and the lines AETHER got.
+fn said_run(script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Said(Default::default()));
+    let (_events, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.0.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+/// The keys of a paste as Windows Terminal types it: every character pressed and released, a line break as Enter.
+fn typed_paste(text: &str) -> Vec<Option<Event>> {
+    text.split('\n').enumerate().flat_map(|(i, line)| {
+        let enter = if i == 0 { vec![] } else { vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))] };
+        [enter, typed(line)].concat()
+    }).collect()
+}
+
+#[test]
+fn a_keystroke_paste_of_three_lines_is_one_chip_and_enter_sends_it_expanded() {
+    let pasted = "primera linea\nsegunda linea\ntercera linea";
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed_paste(pasted), vec![None]].concat();
+    let (frame, said) = said_run(script.clone());
+    let last = frame.lines().last().unwrap();
+    assert!(last.contains("❯ [Pasted text #1 +2 lines]") && !frame.contains("segunda"), "one chip, never the text:\n{frame}");
+    assert!(said.is_empty(), "no Enter of the paste sent anything: {said:?}");
+    let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, [pasted], "the chip went out as the exact pasted text");
+    assert!(!frame.lines().last().unwrap().contains("Pasted"), "{frame}");
+}
+
+#[test]
+fn a_trailing_enter_of_a_typed_burst_sends_it_and_a_lone_enter_still_sends() {
+    // The user typed «hola» and Enter faster than a frame: the Enter has no text behind it, so it is the user's.
+    let (_, said) = said_run([vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))]].concat());
+    assert_eq!(said, ["hola"]);
+    let (_, said) = said_run([vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, ["hola"]);
+}
+
+#[test]
+fn a_bracketed_paste_and_the_clipboard_follow_the_same_chip_rule() {
+    let pasted = "uno\ndos\ntres\ncuatro";
+    let (frame, said) = said_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(pasted.into())), None, Some(press(KeyCode::Enter))]);
+    assert_eq!(said, [pasted], "{frame}");
+    clipboard::set(pasted).unwrap();
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +3 lines]"), "{frame}");
+}
+
+#[test]
+fn a_refused_message_comes_back_to_the_input_with_its_chip() {
+    // No chat: the panel refuses the line, which comes back as it was typed.
+    let script = [vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste("a\nb\nc".into())), None], typed("!"), vec![None, Some(press(KeyCode::Enter))]].concat();
+    let frame = screen(&clip_run(script));
+    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +2 lines]!"), "{frame}");
+}
+
+#[test]
+fn the_input_bar_grows_with_the_lines_up_to_six_rows_and_shrinks_after_sending() {
+    let shift_enter = || Some(Event::Key(key(KeyCode::Enter, KeyModifiers::SHIFT, KeyEventKind::Press)));
+    let mut script = vec![Some(press(KeyCode::Char('i'))), None];
+    for n in 1..=8 {
+        if n > 1 {
+            script.extend([shift_enter(), None]);
+        }
+        script.extend([Some(press(KeyCode::Char('L'))), None, Some(press(KeyCode::Char(char::from(b'0' + n)))), None]);
+    }
+    let (frame, said) = said_run(script.clone());
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(said.is_empty());
+    for (row, line) in (24..30).zip(3..=8) {
+        assert!(rows[row].trim_end().ends_with(&format!("L{line}")), "row {row} shows line {line}:\n{frame}");
+    }
+    assert!(rows[24].starts_with(" INPUT ") && !rows[23].contains("L2") && !frame.contains("L1"), "six rows, the cursor's line in view:\n{frame}");
+    assert!(!rows[29].contains('❯'), "a later line is indented under the prompt: {:?}", rows[29]);
+    let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, [(1..=8).map(|n| format!("L{n}")).collect::<Vec<_>>().join("\n")]);
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[29].starts_with(" INPUT ") && rows[29].contains("escribe a AETHER"), "back to one row:\n{frame}");
+}
+
+#[test]
+fn the_chip_is_drawn_highlighted_and_the_cursor_sits_after_its_label() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste("a");
+    state.paste("x\ny\nz");
+    state.paste("b");
+    let mut terminal = drawn(120, 30, &state);
+    let row = screen(&terminal).lines().last().unwrap().to_owned();
+    assert!(row.starts_with(" INPUT  ❯ a[Pasted text #1 +2 lines]b"), "{row:?}");
+    let label_at = row.chars().position(|c| c == '[').unwrap() as u16;
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(label_at, 29)].bg, theme::PILL_BG, "the chip has its own background");
+    assert_ne!(buf[(label_at - 1, 29)].bg, theme::PILL_BG, "the text before it does not");
+    let end = label_at + "[Pasted text #1 +2 lines]b".chars().count() as u16;
+    assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(end, 29));
+}
+
+#[test]
+fn the_history_search_shows_its_query_and_the_match_in_the_input_bar() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.accepted_message("git log --oneline");
+    state.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL, KeyEventKind::Press));
+    for c in "log".chars() {
+        state.handle(KeyEvent::from(KeyCode::Char(c)));
+    }
+    // The keys of the search at the right end of the row (terminal-manager S10).
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior Enter usar Esc salir");
+    state.handle(KeyEvent::from(KeyCode::Char('z')));
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias Ctrl+R anterior Enter usar Esc salir");
+}
+
+#[test]
+fn ctrl_l_clears_the_conversation_like_the_clear_command() {
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    let by_key = run_chat(panel, vec![press(KeyCode::Char('i')), Event::Key(key(KeyCode::Char('l'), KeyModifiers::CONTROL, KeyEventKind::Press))]);
+    let (_d, _db, panel) = key_chat(&store);
+    let typed = run_chat(panel, command("clear"));
+    assert!(!aether_note(&typed).is_empty(), "{typed}");
+    assert_eq!(aether_note(&by_key), aether_note(&typed), "{by_key}");
+}
+
+// ---------- terminal-manager S7: Ctrl+C clears, cancels, then quits on a second press; Ctrl+D quits on an empty input ----------
+
+/// Runs the loop with no chat over a `scripted` script as it is, with no quit added (the script ends the loop itself),
+/// and returns the last frame.
+fn live_run(script: Vec<Option<Event>>) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, None, || {}, || {}).unwrap();
+    screen(&terminal)
+}
+
+#[test]
+fn ctrl_d_on_an_empty_input_arms_the_quit_and_a_second_ctrl_d_or_ctrl_c_quits() {
+    let ctrl_d = || Some(Event::Key(key(KeyCode::Char('d'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let start = vec![Some(press(KeyCode::Char('i'))), None, ctrl_d(), None];
+    let armed = live_run([start.clone(), vec![Some(scripted_quit())]].concat());
+    assert_eq!(words(armed.lines().last().unwrap()), "INPUT Pulsa Ctrl+D otra vez para salir");
+    live_run([start.clone(), vec![ctrl_d()]].concat());
+    live_run([start, vec![Some(ctrl_c())]].concat());
+    // With text, Ctrl+D does nothing, and the text stays.
+    let kept = live_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('a'))), None, ctrl_d(), None, Some(scripted_quit())]);
+    assert!(kept.lines().last().unwrap().contains("❯ a"), "{kept}");
+}
+
+#[test]
+fn another_key_between_the_two_presses_disarms_the_quit() {
+    let script = vec![Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(scripted_quit())];
+    let frame = live_run(script);
+    assert_eq!(words(frame.lines().last().unwrap()), "NORMAL Pulsa Ctrl+C otra vez para salir", "armed again, not quit: {frame}");
+    // A release of the key between them disarms nothing.
+    live_run(vec![Some(ctrl_c()), Some(Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Release))), None, Some(ctrl_c())]);
+}
+
+#[test]
+fn ctrl_c_cancels_a_running_turn_and_the_next_presses_arm_and_quit_even_when_the_turn_ignores_the_stop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    /// A turn that ignores the first stop: only a second cancel (the quit's) ends it.
+    struct Stubborn {
+        release: AtomicBool,
+        cancels: AtomicUsize,
+    }
+    impl chat::Engine for Stubborn {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            let start = std::time::Instant::now();
+            while !self.release.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }
+        fn cancel(&self) {
+            if self.cancels.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.release.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let send = [vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter)), None]].concat();
+    let run = |script: Vec<Option<Event>>| {
+        let engine = Arc::new(Stubborn { release: AtomicBool::new(false), cancels: AtomicUsize::new(0) });
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::new(engine.clone(), rx)), || {}, || {}).unwrap();
+        (screen(&terminal), engine.cancels.load(Ordering::SeqCst))
+    };
+    // The first press cancels (the panel says so), the second arms the quit although the turn still runs.
+    let (frame, cancels) = run([send.clone(), vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(scripted_quit())]].concat());
+    assert!(frame.contains("cancelando") && words(frame.lines().last().unwrap()) == "INPUT Pulsa Ctrl+C otra vez para salir", "{frame}");
+    assert_eq!(cancels, 2, "one from Ctrl+C, one from quitting");
+    // The third press quits: exactly three presses, and the turn was cancelled once by the key and once by the quit.
+    let (_, cancels) = run([send, vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(ctrl_c())]].concat());
+    assert_eq!(cancels, 2);
+}
+
+/// A hosted terminal the loop tests attach (terminal-manager S9).
+fn hosted(id: &str) -> crate::terminal::protocol::SessionInfo {
+    crate::terminal::protocol::SessionInfo {
+        id: id.into(), program: "test-shell".into(), title: "fixture".into(), cwd: r"C:\fixture".into(), linked_session_id: None,
+        started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    }
+}
+
+/// An engine that answers nothing: the chat's events come from the test.
+struct Quiet;
+impl chat::Engine for Quiet {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+    fn cancel(&self) {}
+}
+
+/// terminal-manager S9 (agent-lifecycle S7: "no puedo hacer scroll, no puedo hacer nada mas que escribir"): `o` attaches
+/// the selected hosted terminal inside the screen and the loop keeps running. The host's snapshot and live output are
+/// drawn in the pane while AETHER's chat still takes its events, a real Ctrl+C goes to the child as a byte, and quitting
+/// detaches without stopping the terminal.
+#[test]
+fn an_attached_terminal_draws_its_output_inside_the_screen_while_the_chat_still_answers() {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    assert!(board.selected_terminal().is_some(), "the hosted row is selected");
+    let (events, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let (mut step, mut idle, mut said) = (0, 0, None::<std::time::Instant>);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(10)));
+        let event = match step {
+            0 => Some(press(KeyCode::Char('o'))),
+            // Idle while the pane attaches and draws its snapshot: the loop is not blocked by it.
+            1 if host.count("attach") == 1 && { idle += 1; idle > 10 } => Some(ctrl_c()),
+            2 if host.writes() == vec![vec![3]] && host.ops().iter().filter(|op| *op == "write").count() == 1 => {
+                events.send(crate::aether::AetherEvent::Say { text: "respuesta con la terminal abierta".into(), is_final: true }).unwrap();
+                said = Some(std::time::Instant::now());
+                None
+            }
+            // The chat polls its events on the loop's tick, as it always did.
+            3 if said.is_some_and(|at| at.elapsed() > Duration::from_millis(600)) => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        Ok(event)
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("snapshot-line"), "the snapshot is drawn in the pane\n{frame}");
+    assert!(frame.contains("^C"), "the child got Ctrl+C and its echo is drawn\n{frame}");
+    assert!(frame.contains("respuesta con la terminal abierta"), "the chat took its event while attached\n{frame}");
+    assert!(frame.contains("foco: terminal") && frame.contains("TERMINAL"), "{frame}");
+    assert_eq!(host.writes(), vec![vec![3]], "Ctrl+C is the child's byte, never Aether's quit");
+    assert_eq!((host.count("attach"), host.count("detach")), (1, 1), "quitting detaches: {:?}", host.ops());
+    assert!(host.only_views(), "the view never kills, forgets or spawns: {:?}", host.ops());
+}
+
+/// Runs the loop over `keys` after `o` attached `exact-host-id` (once its snapshot is drawn), each key followed by a quiet
+/// moment, and quits; returns the last frame, drawn while attached, and the host.
+fn attached_run(keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
+    attached_run_with(b"snapshot-line\r\n", keys)
+}
+
+/// `attached_run` with `snapshot` as what the terminal shows when it is attached.
+fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", snapshot)]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let mut keys: VecDeque<Event> = [vec![press(KeyCode::Char('o'))], keys, vec![scripted_quit()]].concat().into();
+    let mut quiet = 0;
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        // The first key is `o`; the others wait until the snapshot is on the pane's screen, and each for a few quiet
+        // moments after the one before. The client hands the snapshot to the pane before the attach's reply, and the
+        // worker lists again (its alive check) only after that reply: a second `list` proves the snapshot is there.
+        let first = keys.front() == Some(&press(KeyCode::Char('o')));
+        quiet += 1;
+        if (first || host.count("list") >= 2) && quiet > 4 {
+            quiet = 0;
+            return Ok(keys.pop_front());
+        }
+        Ok(None)
+    };
+    let (_events, rx) = std::sync::mpsc::channel();
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+    (screen(&terminal), host)
+}
+
+fn pointer_at(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+}
+
+/// terminal-manager S9: a left drag over the attached pane selects the cells drawn there, never past the pane, and
+/// copies them as the chat's drag does (same note); a click on AETHER then gives the chat the keys. A child that asked
+/// for no mouse gets none.
+#[test]
+fn a_drag_over_the_attached_pane_copies_only_its_cells_and_a_click_on_aether_gives_the_chat_the_keys() {
+    // At 140×30 the pane is columns 0–95 (its cells: columns 1–94 from row 3); AETHER is the 44 columns on the right.
+    let keys = vec![
+        pointer_at(MouseEventKind::Down(MouseButton::Left), 1, 3),
+        pointer_at(MouseEventKind::Drag(MouseButton::Left), 120, 4),
+        pointer_at(MouseEventKind::Up(MouseButton::Left), 120, 4),
+        pointer_at(MouseEventKind::Down(MouseButton::Left), 120, 10),
+    ];
+    let (frame, host) = attached_run(keys);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("snapshot-line\n"), "the pane's two rows, nothing of AETHER\n{frame}");
+    assert!(frame.contains("Copiado al portapapeles:"), "the chat says so, as for its own drag\n{frame}");
+    assert!(frame.contains("foco: chat"), "{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
+/// terminal-manager S9 (agent-lifecycle S7: "no puedo hacer scroll"): the wheel over the attached pane of a child that
+/// asked for no mouse reads the pane's own history and says how far back; a key goes back to the live screen and is sent.
+#[test]
+fn the_wheel_over_the_attached_pane_reads_its_history_and_a_key_returns_to_the_live_screen() {
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    let (frame, host) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel()]);
+    assert!(frame.contains("historial −6") && frame.contains("linea 30"), "two notches back\n{frame}");
+    assert!(!frame.contains("linea 59"), "the live rows are below the view\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+    let (frame, host) = attached_run_with(lines.as_bytes(), vec![wheel(), press(KeyCode::Char('x'))]);
+    assert!(!frame.contains("historial −") && frame.contains("linea 59"), "back on the live screen\n{frame}");
+    assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "{:?}", host.writes());
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+// ---------- terminal-manager S5: Ctrl+B y copies what the attached pane shows ----------
+
+#[test]
+fn ctrl_b_y_copies_the_text_the_attached_pane_shows_and_never_sends_it_to_the_child() {
+    clipboard::set("antes").unwrap();
+    let (frame, host) = attached_run_with(b"linea A\r\n  linea B  \r\n", vec![ctrl('b'), press(KeyCode::Char('y'))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("linea A\n  linea B"), "the rows on screen, blank ends and rows dropped\n{frame}");
+    let status = frame.lines().last().unwrap();
+    assert!(status.contains("Copiado al portapapeles: 17"), "the status bar says it, in view even when the pane is zoomed\n{frame}");
+    assert!(frame.lines().filter(|row| row.contains("Copiado al portapapeles: 17")).count() == 2, "so does the chat's note, as for a drag\n{frame}");
+    assert!(host.writes().is_empty(), "the prefix and its y never reach the child: {:?}", host.writes());
+    // A pane with nothing on it copies nothing and says so.
+    clipboard::set("antes").unwrap();
+    let (frame, _) = attached_run_with(b"", vec![ctrl('b'), press(KeyCode::Char('y'))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+    assert!(frame.contains("La terminal no muestra texto"), "{frame}");
+}
+
+#[test]
+fn ctrl_b_y_in_the_history_copies_the_rows_in_view_not_the_live_screen() {
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    let (frame, _) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel(), ctrl('b'), press(KeyCode::Char('y'))]);
+    let copied = clipboard::get().unwrap().unwrap_or_default();
+    let shown: Vec<&str> = frame.lines().filter_map(|row| row.split('│').nth(1)).map(str::trim).filter(|cell| cell.starts_with("linea ")).collect();
+    assert_eq!(copied.lines().collect::<Vec<_>>(), shown, "exactly the rows the pane shows\n{frame}");
+    assert!(copied.contains("linea 30") && !copied.contains("linea 59"), "{copied}");
+    // The history mode (Ctrl+B [) copies what it shows the same way.
+    let up = || press(KeyCode::Up);
+    attached_run_with(lines.as_bytes(), vec![ctrl('b'), press(KeyCode::Char('[')), up(), up(), ctrl('b'), press(KeyCode::Char('y'))]);
+    let copied = clipboard::get().unwrap().unwrap_or_default();
+    assert_eq!(copied.lines().last(), Some("linea 58"), "two rows back: the blank live row and «linea 59» are below the view\n{copied}");
+}
+
+// ---------- terminal-manager S5: y and Y copy AETHER's last reply or its last code block ----------
+
+/// A chat whose engine answers nothing, with `reply` already sent as AETHER's last answer (the loop's first poll
+/// draws it). The sender is returned so the chat's channel stays open.
+fn chat_with_reply(reply: Option<&str>) -> (std::sync::mpsc::Sender<crate::aether::AetherEvent>, Panel) {
+    let (events, rx) = std::sync::mpsc::channel();
+    if let Some(reply) = reply {
+        events.send(crate::aether::AetherEvent::Say { text: reply.into(), is_final: true }).unwrap();
+    }
+    (events, Panel::new(std::sync::Arc::new(Quiet), rx))
+}
+
+/// The loop over `script` (`scripted`: a quiet moment first, so the chat takes what it was sent, and a quiet moment and
+/// the quit last) with `panel` over `board`, at 120×30; the last frame.
+fn panel_run(panel: Panel, board: Board, script: Vec<Option<Event>>) -> String {
+    let script = [vec![None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_hosted(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}, board, crate::terminal::client::ClientConfig::for_app()).unwrap();
+    screen(&terminal)
+}
+
+/// terminal-manager S5 at the merge: `y` and `Y` are the chat's own `/copy` and `/copy código` (one extraction of the
+/// reply and its code block), and the clipboard and the note are the loop's, as for a drag.
+#[test]
+fn y_and_shift_y_copy_the_last_reply_or_its_last_code_block_through_the_chats_copy() {
+    let reply = "Prueba esto:\n```sh\ncargo test --lib\n```\ny esto:\n```rust\nfn main() {}\n```";
+    clipboard::set("antes").unwrap();
+    let (_events, panel) = chat_with_reply(Some(reply));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('y')))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some(reply), "y: the whole reply, fences included");
+    assert!(aether_note(&frame).contains(&format!("Copiado al portapapeles: {} caracteres.", reply.chars().count())), "{frame}");
+    let (_events, panel) = chat_with_reply(Some(reply));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('Y')))]);
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("fn main() {}"), "Y: the last block's content only");
+    assert!(aether_note(&frame).contains("Copiado al portapapeles: 12 caracteres."), "{frame}");
+    // A reply without a code block: `Y` copies nothing and the chat says why.
+    clipboard::set("antes").unwrap();
+    let (_events, panel) = chat_with_reply(Some("sin bloques de código"));
+    let frame = panel_run(panel, Board::default(), vec![Some(press(KeyCode::Char('Y')))]);
+    assert!(aether_note(&frame).contains("no tiene ningún bloque de código"), "{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+}
+
+/// The panel's `Request::Copy` that the clipboard refuses: the note says why, as a drag's copy does (`copy_failed`), and
+/// the clipboard keeps what it had.
+#[test]
+fn a_copy_request_the_clipboard_refuses_says_why_in_the_note() {
+    clipboard::set("antes").unwrap();
+    for (kind, reason, note) in [(io::ErrorKind::InvalidInput, clipboard::OSC52_TOO_LONG, clipboard::OSC52_TOO_LONG), (io::ErrorKind::Other, "acceso denegado", COPY_FAILED)] {
+        let (_events, mut panel) = chat_with_reply(None);
+        panel.push_request(chat::Request::Copy("texto".into()));
+        clipboard::refuse_next_set(kind, reason);
+        let frame = panel_run(panel, Board::default(), vec![]);
+        assert!(aether_note(&frame).contains(note), "{reason}: {frame}");
+        assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+    }
+}
+
+/// S13 `/watch` at the merge: each `Request::Bell` rings the terminal's bell once, through the backend, between frames.
+#[test]
+fn a_bell_request_rings_the_terminal_once_per_request() {
+    let before = rings();
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::Bell);
+    panel.push_request(chat::Request::Bell);
+    let frame = panel_run(panel, Board::default(), vec![]);
+    assert_eq!(rings() - before, 2, "{frame}");
+    assert!(frame.contains("✦ AETHER"), "the frame is drawn as ever:\n{frame}");
+}
+
+/// The bell of the real backend: one BEL byte through its own writer, flushed.
+#[test]
+fn the_crossterm_backend_rings_with_one_bel_byte_through_its_writer() {
+    #[derive(Clone, Default)]
+    struct Shared(std::rc::Rc<std::cell::RefCell<(Vec<u8>, usize)>>);
+    impl io::Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().1 += 1;
+            Ok(())
+        }
+    }
+    let out = Shared::default();
+    let mut backend = CrosstermBackend::new(out.clone());
+    backend.ring().unwrap();
+    assert_eq!(*out.0.borrow(), (b"\x07".to_vec(), 1));
+}
+
+/// S11 `/open` at the merge: the panel's `Request::OpenTerminal` attaches that exact host terminal in a pane, the way
+/// `o` does, whatever the radar has selected, and gives it the keys even when the command was typed in the input.
+#[test]
+fn an_open_request_attaches_that_exact_terminal_and_gives_it_the_keys() {
+    let host = terminal_view::FakeHost::start(vec![hosted("first-id"), hosted("second-id")], &[("first-id", b"primera-pantalla\r\n"), ("second-id", b"segunda-pantalla\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("first-id"), hosted("second-id")], crate::collector::now_ms());
+    assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("first-id"));
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::OpenTerminal("second-id".into()));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let (mut step, mut quiet) = (0, 0);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        quiet += 1;
+        let ready = quiet > 6;
+        let event = match step {
+            // AETHER's input has the keys, as a typed `/open` leaves it; the request is answered on the next poll.
+            0 => Some(press(KeyCode::Char('i'))),
+            1 if ready && host.count("attach") == 1 && host.count("list") >= 2 => Some(press(KeyCode::Char('x'))),
+            2 if ready => Some(press(KeyCode::Char('z'))),
+            3 if ready && host.writes().len() == 2 => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        quiet = 0;
+        Ok(event)
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("segunda-pantalla") && !frame.contains("primera-pantalla"), "the requested terminal, not the selected one\n{frame}");
+    assert!(frame.contains("foco: terminal"), "{frame}");
+    assert_eq!(host.writes(), vec![b"x".to_vec(), b"z".to_vec()], "every key after it went to the child");
+    assert_eq!(host.count("attach"), 1, "{:?}", host.ops());
+    assert!(host.only_views(), "the view never kills, forgets or spawns: {:?}", host.ops());
+}
+
+/// A `Request::OpenTerminal` for a terminal the radar does not host (it ended and was forgotten since): the note says so
+/// and nothing is attached.
+#[test]
+fn an_open_request_for_a_terminal_the_radar_does_not_host_says_so_and_attaches_nothing() {
+    let (_events, mut panel) = chat_with_reply(None);
+    panel.push_request(chat::Request::OpenTerminal("gone-id".into()));
+    let frame = panel_run(panel, Board::default(), vec![]);
+    assert!(aether_note(&frame).contains("t-gone-id"), "{frame}");
+    assert!(!frame.contains("foco: terminal"), "{frame}");
+}
+
+/// terminal-manager A1: `/open` right after `/new` names a terminal the host already lists but the radar has not taken
+/// yet. The request reads the host's newest snapshot before calling it gone, so the pane opens.
+#[test]
+fn an_open_request_for_a_terminal_only_the_newest_snapshot_has_reads_it_and_attaches_it() {
+    struct Late(std::sync::atomic::AtomicUsize);
+    impl crate::assistant::actions::Terminals for Late {
+        fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![hosted("late-id")])
+        }
+        fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+        fn write_guarded(&self, _: &str, _: &[u8], _: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+        fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { Ok(String::new()) }
+    }
+    let host = terminal_view::FakeHost::start(vec![hosted("late-id")], &[("late-id", b"recien-iniciada\r\n")]);
+    let late = std::sync::Arc::new(Late(std::sync::atomic::AtomicUsize::new(0)));
+    let (_events, panel) = chat_with_reply(None);
+    let mut panel = panel.observe_host_with(late.clone(), crate::persistence::Hidden::default());
+    // The observation listed the terminal (a second listing means the first one was handed over), the radar did not.
+    let started = std::time::Instant::now();
+    while late.0.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the observation never listed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut board = Board::default();
+    assert!(board.hosted.is_empty());
+    panel.push_request(chat::Request::OpenTerminal("late-id".into()));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let (mut state, mut attached, mut leaving, mut selection) = (State::default(), None, Vec::new(), None);
+    let changed = answer_requests(&mut terminal, &mut panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host.config()).unwrap();
+    assert!(changed);
+    assert_eq!(attached.as_ref().map(|view| view.current().id.clone()), Some("late-id".to_owned()), "the pane opened on it");
+    assert!(panel.note().is_none_or(|note| !note.contains("ya no está en el radar")), "{:?}", panel.note());
+    leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
+    for worker in leaving {
+        let _ = worker.join();
+    }
+}
+
+/// S11–S13 at the merge: a typed command sees the session selected in the radar (`/context` names it), the same row
+/// `/new` without a folder, `/project`, `/worktrees` and `/memory` start from.
+#[test]
+fn a_typed_command_sees_the_session_selected_in_the_radar() {
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("ctx-host-id")], crate::collector::now_ms());
+    let typed = |line: &str| command(line).into_iter().map(Some).collect::<Vec<_>>();
+    let (_events, panel) = chat_with_reply(None);
+    let frame = panel_run(panel, board, typed("context"));
+    assert!(frame.contains("Sesión seleccionada en el radar: t-ctx-host-id"), "{frame}");
+    let (_events, panel) = chat_with_reply(None);
+    let frame = panel_run(panel, Board::default(), typed("context"));
+    assert!(frame.contains("Sesión seleccionada en el radar: ninguna"), "{frame}");
+}
+
+#[test]
+fn a_copy_the_clipboard_refuses_says_why_and_a_system_failure_stays_generic() {
+    let too_long = io::Error::new(io::ErrorKind::InvalidInput, clipboard::OSC52_TOO_LONG);
+    assert_eq!(copy_failed(&too_long), clipboard::OSC52_TOO_LONG, "S4: the OSC 52 bound is said word for word");
+    assert_eq!(copy_failed(&io::Error::from(io::ErrorKind::InvalidInput)), COPY_FAILED, "a system error is never shown raw");
+    assert_eq!(copy_failed(&io::Error::other("acceso denegado")), COPY_FAILED);
+}
+
+#[test]
+fn y_in_navigation_says_in_the_note_what_it_copied_and_types_in_the_input() {
+    // A chat with nothing said yet: `y` copies nothing and says so (the chat's own `/copy` refusal); in the input it is
+    // a letter.
+    clipboard::set("antes").unwrap();
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('y')))]));
+    assert!(aether_note(&frame).contains("No hay ninguna respuesta de AETHER en pantalla que copiar"), "{frame}");
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('y')))]));
+    assert!(frame.lines().last().unwrap().contains("❯ y"), "{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
+}
+
+/// terminal-manager S9: `Ctrl+B c` gives AETHER's input the keys while the terminal stays on screen, typing there is
+/// the chat's (nothing reaches the child), `Ctrl+B` in the chat gives the keys back, the draft is kept, and `Tab` after
+/// the prefix is `c` too.
+#[test]
+fn ctrl_b_c_gives_the_chat_the_keys_and_ctrl_b_gives_them_back_to_the_terminal_keeping_the_draft() {
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![ctrl('b'), press(KeyCode::Char('x'))]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "only `x` reached the child: {:?}", host.writes());
+    assert!(frame.contains("foco: terminal") && frame.contains("TERMINAL"), "{frame}");
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![press(KeyCode::Esc), ctrl('b'), press(KeyCode::Tab)]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(frame.contains("foco: chat") && frame.contains("hola"), "Esc gave the keys back, Ctrl+B Tab took them again with the draft\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
+/// terminal-manager S9 (T3f A2): Ctrl+] detaches from the chat too, as the status bar offers it there; nothing typed
+/// in the chat reached the child.
+#[test]
+fn ctrl_close_bracket_in_the_chat_detaches_the_attached_terminal_too() {
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![ctrl(']')]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(!frame.contains("foco:"), "the view is gone: back on the radar\n{frame}");
+    assert!(frame.contains("Terminal separada"), "the chat says so\n{frame}");
+    assert_eq!(host.count("detach"), 1, "{:?}", host.ops());
+    assert!(host.writes().is_empty() && host.only_views(), "{:?} {:?}", host.writes(), host.ops());
+    // AltGr (reported as Ctrl+Alt) types `]` on many layouts: in the chat that is a character, never the way out.
+    let altgr = Event::Key(key(KeyCode::Char(']'), KeyModifiers::CONTROL | KeyModifiers::ALT, KeyEventKind::Press));
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("lista[0"), vec![altgr]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(frame.contains("foco: chat") && frame.contains("lista[0]"), "still attached, `]` typed in the draft\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
+/// `o` and `O` without a hosted terminal selected say so in the chat and open nothing.
+#[test]
+fn open_and_raw_open_without_a_hosted_terminal_say_so() {
+    for key in ['o', 'O'] {
+        let script = vec![Some(press(KeyCode::Char(key))), None, Some(scripted_quit())];
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains("Selecciona una terminal alojada"), "{key}\n{frame}");
+    }
+}
+
+// ---------- terminal-manager S8: the radar filter, the quick jumps, the badges and the unread dots ----------
+
+mod radar_management {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind};
+
+    const NOW: u64 = 10_000_000_000;
+
+    fn at(agent: Agent, session: &str, kind: Kind, ts: u64, project: &str) -> AgentEvent {
+        let mut e = AgentEvent::new(agent, session, ts, kind);
+        e.project = Some(format!("C:\\work\\{project}"));
+        e
+    }
+
+    /// A claude at work in «one»; a codex that waits for a permission and an opencode at rest in «two».
+    fn fleet(now: u64) -> Vec<AgentEvent> {
+        vec![
+            at(Agent::Claude, "alpha", Kind::Prompt, now - 10_000, "one"),
+            at(Agent::Codex, "beta", Kind::PermissionRequest, now - 20_000, "two"),
+            at(Agent::Opencode, "gamma", Kind::Prompt, now - 40_000, "two"),
+            at(Agent::Opencode, "gamma", Kind::TurnEnd, now - 30_000, "two"),
+        ]
+    }
+
+    fn mirror(events: Vec<AgentEvent>, counter: u64) -> Mirror {
+        Mirror { key: [counter, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }
+    }
+
+    fn board_with(events: Vec<AgentEvent>) -> Board {
+        let mut board = Board::default();
+        board.sync(Some(mirror(events, 1)), NOW);
+        board
+    }
+
+    fn ids(board: &Board) -> Vec<String> {
+        board.content().unwrap().tree.iter().map(|line| if line.is_header() { line.line() } else { line.id().to_owned() }).collect()
+    }
+
+    fn drawn(board: &Board, state: &State, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board(f, state, None, board.content())).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn the_filter_keeps_what_matches_with_its_project_and_the_radar_says_how_much_it_left() {
+        let mut board = board_with(fleet(NOW));
+        assert_eq!(ids(&board), ["▼ one (1 activo)", "alpha", "▼ two (1 activo · 1 en reposo)", "beta", "gamma"]);
+        // By agent: the project header stays with the session it keeps.
+        assert!(board.set_filter(Some("codex"), NOW));
+        assert_eq!(ids(&board), ["▼ two (1 activo)", "beta"]);
+        assert_eq!(board.content().unwrap().filter, Some(FilterView { query: "codex".into(), shown: 1, total: 3 }));
+        // By project, case-insensitive; by state word, accents folded.
+        board.set_filter(Some("TWO"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 activo · 1 en reposo)", "beta", "gamma"]);
+        board.set_filter(Some("reposo"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 en reposo)", "gamma"]);
+        board.set_filter(Some("ESPERANDO permiso"), NOW);
+        assert_eq!(ids(&board), ["▼ two (1 activo)", "beta"]);
+        // The telemetry bar still counts the whole radar: the filter hides, it does not forget.
+        assert_eq!(board.content().unwrap().stats, hud::Stats { sessions: 3, working: 1, alerts: 1, unread: 0 });
+        // The same query is no change; no filter brings everything back.
+        assert!(!board.set_filter(Some("ESPERANDO permiso"), NOW));
+        assert!(board.set_filter(None, NOW));
+        assert_eq!(ids(&board).len(), 5);
+        assert_eq!(board.content().unwrap().filter, None);
+    }
+
+    #[test]
+    fn the_selection_stays_on_a_row_the_filter_shows() {
+        let mut board = board_with(fleet(NOW));
+        assert_eq!(board.selected_session(), Some("alpha"));
+        board.set_filter(Some("opencode"), NOW);
+        let selected = board.selection.selected().unwrap().to_owned();
+        assert!(board.ids.contains(&selected), "{selected:?} is on the radar: {:?}", board.ids);
+        board.act(&Action::Move(keys::Dir::Down), NOW);
+        assert_eq!(board.selected_session(), Some("gamma"));
+        // Nothing matches: no row, nothing selected, and the radar says so.
+        board.set_filter(Some("nadie"), NOW);
+        assert!(board.ids.is_empty() && board.selected_session().is_none());
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("sin coincidencias") && text.contains("filtro «nadie» · 0 de 3"), "{text}");
+    }
+
+    #[test]
+    fn a_hosted_terminal_is_found_by_its_title_and_its_program() {
+        let mut board = board_with(fleet(NOW));
+        let mut server = hosted("srv-id");
+        server.title = "Mi servidor".into();
+        server.program = "pwsh".into();
+        board.sync_hosted(vec![server], NOW);
+        board.set_filter(Some("servidor"), NOW);
+        assert_eq!(ids(&board).len(), 2, "its project and its row: {:?}", ids(&board));
+        assert_eq!(board.content().unwrap().filter.as_ref().map(|f| (f.shown, f.total)), Some((1, 4)));
+        board.set_filter(Some("pwsh"), NOW);
+        assert_eq!(ids(&board).len(), 2);
+    }
+
+    #[test]
+    fn the_radar_border_names_the_filter_and_its_count_in_the_colour_of_the_keys() {
+        let mut board = board_with(fleet(NOW));
+        board.set_filter(Some("codex"), NOW);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+        let text = screen(&terminal);
+        let top = text.lines().nth(1).unwrap();
+        assert!(top.starts_with("╭ Radar ") && top.contains(" filtro «codex» · 1 de 3 "), "{top}");
+        let x = top[..top.find("filtro").unwrap()].chars().count() as u16;
+        assert_eq!(terminal.backend().buffer()[(x, 1)].fg, theme::CYAN);
+        // Its bottom border counts what the filter left.
+        assert!(text.contains("1 proyecto · 1 sesión"), "{text}");
+    }
+
+    /// Runs the loop with the fleet over `script` (keys, each drawn on its own frame) and returns the last frame.
+    fn run(script: Vec<Event>) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut queue: VecDeque<Event> = [script, vec![ctrl_c()]].concat().into();
+        let mut offered = Some(mirror(fleet(crate::collector::now_ms()), 1));
+        run_loop_with(&mut terminal, || Ok(queue.pop_front()), || None, |_| offered.take(), || {}).unwrap();
+        screen(&terminal)
+    }
+
+    #[test]
+    fn typed_in_the_loop_the_filter_narrows_the_radar_q_is_a_letter_and_esc_brings_everything_back() {
+        let typed = run([vec![press(KeyCode::Char('f'))], chars("codex")].concat());
+        assert!(typed.contains("filtro «codex» · 1 de 3") && !typed.contains("✻ claude"), "{typed}");
+        let row = typed.lines().last().unwrap();
+        assert!(row.starts_with(" FILTRO  filtro ❯ codex") && words(row).ends_with("Enter mantener Esc borrar ↑ ↓ mover"), "{row:?}");
+        // `q` is a letter of the query: the loop did not quit, the query has it (and nothing matches).
+        let q = run([vec![press(KeyCode::Char('f'))], chars("qx")].concat());
+        assert!(q.contains("filtro «qx» · 0 de 3") && q.contains("sin coincidencias"), "{q}");
+        // Enter keeps it and gives the keys back to the radar: the bar offers to take it away.
+        let kept = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter)]].concat());
+        assert!(kept.contains("filtro «codex» · 1 de 3"), "{kept}");
+        assert!(words(kept.lines().last().unwrap()).starts_with("NORMAL Esc quitar f filtro o abrir"), "{kept}");
+        // Esc clears it: the whole radar again.
+        let cleared = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter), press(KeyCode::Esc)]].concat());
+        assert!(!cleared.contains("filtro «") && cleared.contains("✻ claude") && cleared.contains("⬡ codex"), "{cleared}");
+    }
+
+    #[test]
+    fn alt_and_a_number_selects_that_hosted_terminal_and_the_angle_brackets_step_through_them() {
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1"), hosted("t2"), hosted("t3")], NOW);
+        let order = board.hosted_order();
+        assert_eq!(order, ["t-t1", "t-t2", "t-t3"], "the radar's order");
+        assert!(board.act(&Action::Jump(2), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t2"));
+        assert!(!board.act(&Action::Jump(2), NOW), "already there: nothing changes");
+        assert!(!board.act(&Action::Jump(4), NOW), "there is no fourth terminal");
+        assert!(!board.act(&Action::Jump(0), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t2"));
+        // `>` and `<`: the next and the previous one, wrapping.
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"));
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Up), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        // From a session that is not a terminal, `>` goes to the first one.
+        let ids = board.ids.clone();
+        board.selection.select_id("alpha", &ids);
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"));
+        // A terminal in a folded project is found too: its project unfolds.
+        let header = board.content().unwrap().tree.iter().find(|l| l.is_header() && l.line().contains("fixture")).unwrap().id().to_owned();
+        board.collapsed.insert(header.clone());
+        let ids = board.ids.clone();
+        board.selection.select_id(&header, &ids);
+        board.rebuild(NOW);
+        assert!(board.act(&Action::Jump(3), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        assert!(!board.collapsed.contains(&header));
+        // The filter decides what the radar lists, the jumps included.
+        board.set_filter(Some("codex"), NOW);
+        assert!(board.hosted_order().is_empty() && !board.act(&Action::Jump(1), NOW));
+    }
+
+    #[test]
+    fn a_session_whose_activity_moved_unseen_is_unread_until_it_is_selected() {
+        let mut board = board_with(fleet(NOW));
+        assert!(board.unread.is_empty(), "what is on the radar when the TUI starts is read");
+        assert_eq!(board.selected_session(), Some("alpha"));
+        // gamma (at rest) starts a new turn and beta gets its answer: both moved while alpha was selected.
+        let mut events = fleet(NOW);
+        events.push(at(Agent::Opencode, "gamma", Kind::Prompt, NOW + 1_000, "two"));
+        events.push(at(Agent::Codex, "beta", Kind::Prompt, NOW + 1_000, "two"));
+        events.push(at(Agent::Claude, "alpha", Kind::Message, NOW + 1_000, "one"));
+        assert!(board.sync(Some(mirror(events.clone(), 2)), NOW + 2_000), "the dots are worth a frame");
+        let unread: Vec<String> = board.content().unwrap().tree.iter().filter_map(|l| match l { tree::TreeLine::Session { row, .. } if row.unread => Some(row.id.clone()), _ => None }).collect();
+        assert_eq!(unread, ["beta", "gamma"], "the selected one is the one being looked at");
+        assert_eq!(board.content().unwrap().stats.unread, 2);
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("• 2 sin leer") && text.contains("ϟ opencode •"), "{text}");
+        // Selecting one reads it; the other stays unread.
+        board.act(&Action::Move(keys::Dir::Down), NOW + 2_000);
+        board.act(&Action::Move(keys::Dir::Down), NOW + 2_000);
+        assert_eq!(board.selected_session(), Some("beta"));
+        assert_eq!(board.unread.iter().cloned().collect::<Vec<_>>(), ["gamma"]);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
+        // Nothing new: the age ticking alone is no activity.
+        board.sync(Some(mirror(events, 3)), NOW + 50_000);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
+    }
+
+    #[test]
+    fn the_attached_terminal_is_never_unread_and_a_host_that_stalls_marks_nothing() {
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1"), hosted("t2")], NOW);
+        board.watch(Some("t2"));
+        let mut dead = hosted("t2");
+        dead.alive = false;
+        let mut also = hosted("t1");
+        also.alive = false;
+        board.sync_hosted(vec![also, dead], NOW + 1_000);
+        assert!(board.unread.contains("t-t1") && !board.unread.contains("t-t2"), "t2 is attached, so its exit was seen: {:?}", board.unread);
+        // A host that stops answering turns every terminal «host sin observación actual»: that is no activity of theirs.
+        let mut board = board_with(fleet(NOW));
+        board.sync_hosted(vec![hosted("t1")], NOW);
+        board.host_seen = Some(std::time::Instant::now() - Duration::from_secs(5));
+        board.sync_missions(None, NOW + 1_000);
+        assert!(!board.host_current && board.unread.is_empty(), "{:?}", board.unread);
+    }
+
+    #[test]
+    fn the_sky_wears_the_badges_of_what_needs_the_user_and_the_avisos_pill_counts_them() {
+        let board = board_with(fleet(NOW));
+        let text = drawn(&board, &State::default(), 120, 30);
+        assert!(text.contains("⬡ codex ◆"), "{text}");
+        assert!(text.lines().next().unwrap().contains("1 aviso"), "{text}");
+    }
+}
+
+/// terminal-manager S8 and S10 with a terminal attached: F1 opens the help over the pane and its keys stay out of the
+/// child; Alt+2 switches the pane to the second hosted terminal, whose snapshot it then shows; the next key goes there.
+#[test]
+fn alt_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_child() {
+    let host = terminal_view::FakeHost::start(vec![hosted("first-id"), hosted("second-id")], &[("first-id", b"primera-pantalla\r\n"), ("second-id", b"segunda-pantalla\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("first-id"), hosted("second-id")], crate::collector::now_ms());
+    assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("first-id"));
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let alt2 = Event::Key(key(KeyCode::Char('2'), KeyModifiers::ALT, KeyEventKind::Press));
+    let (mut step, mut quiet) = (0, 0);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        quiet += 1;
+        let ready = quiet > 6;
+        let event = match step {
+            0 => Some(press(KeyCode::Char('o'))),
+            1 if ready && host.count("list") >= 2 => Some(press(KeyCode::F(1))),
+            2 if ready => Some(press(KeyCode::Char('x'))),
+            3 if ready => Some(press(KeyCode::Esc)),
+            4 if ready => Some(alt2.clone()),
+            5 if ready && host.count("attach") == 2 && host.count("list") >= 4 => Some(press(KeyCode::Char('y'))),
+            6 if ready && host.writes() == vec![b"y".to_vec()] => Some(scripted_quit()),
+            _ => return Ok(None),
+        };
+        step += 1;
+        quiet = 0;
+        Ok(event)
+    };
+    let (_events, rx) = std::sync::mpsc::channel();
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("segunda-pantalla") && !frame.contains("primera-pantalla"), "the pane shows the second terminal\n{frame}");
+    assert_eq!(host.writes(), vec![b"y".to_vec()], "F1, the `x` under the help and its Esc never reached a child: {:?}", host.writes());
+    assert_eq!(host.count("attach"), 2, "{:?}", host.ops());
+    assert!(host.count("detach") >= 1 && host.only_views(), "the first one was detached, never stopped: {:?}", host.ops());
+}
+
+/// An engine that counts the cancels it is asked for (a pending confirmation dismissed by Esc is one).
+struct Cancels(Arc<std::sync::atomic::AtomicUsize>);
+impl chat::Engine for Cancels {
+    fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+    fn cancel(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// terminal-manager S8: Esc on the radar filter clears the filter and never dismisses AETHER's pending confirmation; with
+/// no filter Esc dismisses it as before.
+#[test]
+fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation() {
+    let run = |keys: Vec<Event>| {
+        let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::aether::AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+        let panel = Panel::new(Arc::new(Cancels(cancels.clone())), rx);
+        let mut script = vec![None];
+        script.extend(keys.into_iter().flat_map(|key| [Some(key), None]));
+        script.push(Some(scripted_quit()));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        (cancels.load(std::sync::atomic::Ordering::SeqCst), screen(&terminal))
+    };
+    let (cancels, frame) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Esc)]);
+    assert_eq!(cancels, 0, "the typed filter took the Esc\n{frame}");
+    assert!(!frame.contains("filtro «") && frame.lines().last().unwrap().starts_with(" NORMAL "), "{frame}");
+    let (cancels, _) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Enter), press(KeyCode::Esc)]);
+    assert_eq!(cancels, 0, "a kept filter took it too");
+    let (cancels, _) = run(vec![press(KeyCode::Esc)]);
+    assert_eq!(cancels, 1, "with no filter Esc dismisses the confirmation, as it always did");
+}
+
+/// terminal-manager S12: the loop sends every frame in the active theme; the default one is the frame as drawn.
+#[test]
+fn the_loop_draws_every_frame_in_the_active_theme() {
+    let frame = |theme: &str| {
+        settings::set_root(None);
+        theme::set_theme(theme).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut events: VecDeque<Event> = vec![press(KeyCode::Char('?')), ctrl_c()].into();
+        run_loop(&mut terminal, || Ok(events.pop_front()), || None, || {}).unwrap();
+        theme::set_theme("constelación").unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let default = frame("constelación");
+    let light = frame("claro");
+    assert_eq!(default.area, light.area);
+    // Same symbols, other colours: the canvas, the bars, the help window and its halo.
+    assert_eq!(default.content.iter().map(|c| c.symbol()).collect::<String>(), light.content.iter().map(|c| c.symbol()).collect::<String>());
+    let corner = |buf: &ratatui::buffer::Buffer| (buf[(0, 0)].bg, buf[(99, 23)].bg);
+    assert_eq!(corner(&default), (theme::SURFACE, theme::SURFACE), "the HUD and the input bar");
+    assert_eq!(corner(&light), (ratatui::style::Color::Rgb(242, 243, 248), ratatui::style::Color::Rgb(242, 243, 248)));
+    let changed = default.content.iter().zip(&light.content).filter(|(a, b)| a.bg != b.bg).count();
+    assert!(changed > default.content.len() * 9 / 10, "{changed} of {} cells", default.content.len());
+    assert!(light.content.iter().all(|cell| cell.bg != theme::CANVAS && cell.bg != theme::SURFACE), "no dark canvas is left");
+}
+
+/// terminal-manager S14: the status bar the loop draws says the chat's provider · model · effort and the hosted agents
+/// that are alive.
+#[test]
+fn the_drawn_status_bar_names_the_chats_engine_and_counts_the_alive_hosted_agents() {
+    let mut board = Board::default();
+    let mut dead = hosted("dead-one");
+    (dead.alive, dead.exit_code) = (false, Some(0));
+    board.sync_hosted(vec![hosted("alive-one"), hosted("alive-two"), dead], crate::collector::now_ms());
+    assert_eq!(board.content().map(|c| c.agents), Some(2));
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let label = panel.engine_label().expect("a chat has a label");
+    let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+    terminal.draw(|f| render_board_chat(f, &State::default(), None, board.content(), &Picker::default(), Some(&panel))).unwrap();
+    let hud = screen(&terminal).lines().next().unwrap().to_owned();
+    assert!(hud.contains(&label) && hud.contains("2 agentes alojados"), "{hud:?}");
+    assert!(!hud.contains("PLAN"), "plan mode is off");
+}
+
+/// terminal-manager S14: Shift+Tab in the input switches plan mode; the status bar says «PLAN» and the chat says so.
+#[test]
+fn shift_tab_in_the_input_switches_plan_mode_and_the_status_bar_says_plan() {
+    let run = |script: Vec<Option<Event>>| {
+        let (_events, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        run_loop_chat(&mut terminal, scripted([script, vec![None, Some(scripted_quit())]].concat()), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        screen(&terminal)
+    };
+    let back_tab = || Some(Event::Key(key(KeyCode::BackTab, KeyModifiers::SHIFT, KeyEventKind::Press)));
+    let on = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab()]);
+    assert!(on.lines().next().unwrap().contains(" PLAN "), "{on}");
+    assert!(aether_note(&on).contains("Modo plan activado"), "{on}");
+    let off = run(vec![Some(press(KeyCode::Char('i'))), None, back_tab(), None, back_tab()]);
+    assert!(!off.lines().next().unwrap().contains("PLAN") && aether_note(&off).contains("Modo plan desactivado"), "{off}");
+    let navigation = run(vec![back_tab()]);
+    assert!(!navigation.lines().next().unwrap().contains("PLAN"), "{navigation}");
+}
+
+/// terminal-manager S8: the radar's keys manage its hosted terminals through the typed commands (`/new`, `/stop`,
+/// `/restart`), over the real engine: a fake host, a temporary database and a model that counts its calls, so a test
+/// proves AETHER asks before anything runs and the model is never reached.
+mod terminal_management {
+    use super::*;
+    use crate::assistant::actions::Terminals;
+    use crate::assistant::{AssistantError, Provider, ProviderReply};
+    use crate::terminal::protocol::{native_launch_run, ExpectedOwner, ProgramInfo, SessionInfo, TermError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct Counting(Arc<AtomicUsize>);
+    impl Provider for Counting {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "counting".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+        }
+    }
+
+    /// The host: what the test says it holds; writes, kills and starts are logged, never run. `lists` counts every
+    /// listing, `asked` the ones a command made on the chat's turn thread (`aether-turn`), which its question follows.
+    pub(super) struct Host { pub(super) sessions: Mutex<Vec<SessionInfo>>, pub(super) log: Mutex<Vec<String>>, lists: AtomicUsize, asked: AtomicUsize }
+    impl Terminals for Host {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            if std::thread::current().name() == Some("aether-turn") {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(self.sessions.lock().unwrap().clone())
+        }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
+            Ok(vec![ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true }])
+        }
+        fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+            self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+            Ok(())
+        }
+        fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
+        fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec!["listo".into()]) }
+        fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
+            self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
+            Ok("n1".into())
+        }
+        fn forget(&self, id: &str) -> Result<(), TermError> {
+            self.log.lock().unwrap().push(format!("forget {id}"));
+            self.sessions.lock().unwrap().retain(|s| s.id != id);
+            Ok(())
+        }
+    }
+    impl Host {
+        pub(super) fn log(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
+    }
+
+    pub(super) fn agent(id: &str, title: &str, cwd: &str, alive: bool) -> SessionInfo {
+        SessionInfo {
+            id: id.into(), program: "codex".into(), title: title.into(), cwd: cwd.into(), linked_session_id: None, started_ms: 1,
+            alive, exit_code: (!alive).then_some(0), idle_ms: Some(5_000), agents: native_launch_run(id, "codex", cwd, 1).into_iter().collect(),
+        }
+    }
+
+    /// A temporary data folder with a working root (`proj` inside it), removed when the test ends.
+    pub(super) struct Rig { pub(super) dir: std::path::PathBuf, pub(super) host: Arc<Host>, pub(super) model: Arc<AtomicUsize> }
+    impl Drop for Rig {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+    impl Rig {
+        pub(super) fn new(sessions: impl FnOnce(&str) -> Vec<SessionInfo>) -> (Rig, Panel) {
+            let dir = std::env::temp_dir().join(format!("aether-tui-manage-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("proj")).unwrap();
+            let folder = dir.join("proj").to_string_lossy().into_owned();
+            let db = dir.join(crate::persistence::DB_FILE);
+            crate::persistence::Memory::open(&db).unwrap().aether_add_root(&dir.to_string_lossy(), 1).unwrap();
+            let host = Arc::new(Host { sessions: Mutex::new(sessions(&folder)), log: Mutex::new(vec![]), lists: AtomicUsize::new(0), asked: AtomicUsize::new(0) });
+            let model = Arc::new(AtomicUsize::new(0));
+            let counting = model.clone();
+            let parts = assistant::Parts { store: Arc::new(crate::store::EventStore::new(32)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+            let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
+                primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+            }, host.clone()).ok().expect("assembles over an existing database");
+            let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
+            (Rig { dir, host, model }, panel)
+        }
+        pub(super) fn folder(&self) -> String { self.dir.join("proj").to_string_lossy().into_owned() }
+        pub(super) fn listed(&self) -> usize { self.host.lists.load(Ordering::SeqCst) }
+        /// Listings a command made: once its tool checked the host, its question is out.
+        pub(super) fn asked(&self) -> usize { self.host.asked.load(Ordering::SeqCst) }
+    }
+
+    /// One step of a run: the event, sent once `ready` holds and the loop has been quiet for a few polls.
+    pub(super) type Step<'a> = (Box<dyn Fn() -> bool + 'a>, Event);
+
+    /// Runs the loop over `steps` with `panel` and `board` at 140×60 (room for AETHER's question and its answer), then
+    /// quits; the last frame.
+    pub(super) fn drive(panel: Panel, board: Board, steps: Vec<Step<'_>>) -> String {
+        let mut steps: VecDeque<Step> = steps.into();
+        steps.push_back((Box::new(|| true), scripted_quit()));
+        let mut terminal = Terminal::new(TestBackend::new(140, 60)).unwrap();
+        let started = std::time::Instant::now();
+        let mut quiet = 0;
+        let source = |wait: Duration| -> io::Result<Option<Event>> {
+            assert!(started.elapsed() < Duration::from_secs(20), "stuck with {} steps left", steps.len());
+            if wait.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(10)));
+            quiet += 1;
+            if quiet > 12 && steps.front().is_some_and(|(ready, _)| ready()) {
+                quiet = 0;
+                return Ok(steps.pop_front().map(|(_, event)| event));
+            }
+            Ok(None)
+        };
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, crate::terminal::client::ClientConfig::for_app()).unwrap();
+        screen(&terminal)
+    }
+
+    pub(super) fn now() -> Box<dyn Fn() -> bool> { Box::new(|| true) }
+
+    /// The board the runs start from: the host's programs as the loop would read them.
+    pub(super) fn board() -> Board {
+        Board { programs: Some(vec![ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true }]), ..Board::default() }
+    }
+
+    pub(super) fn says(frame: &str, text: &str) -> bool {
+        frame.split_whitespace().collect::<Vec<_>>().join(" ").contains(text)
+    }
+
+    #[test]
+    fn n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let folder = rig.folder();
+        let before_yes = Mutex::new(None);
+        let steps: Vec<Step> = vec![
+            // The radar has the host's terminal (its row is selected) once the observation listed it.
+            (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))),
+            (now(), press(KeyCode::Enter)),
+            (now(), press(KeyCode::Enter)),
+            // AETHER checked the host (the start's own gate) and asked: nothing was started.
+            (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('i'))),
+            (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
+            (now(), press(KeyCode::Char('í'))),
+            (now(), press(KeyCode::Enter)),
+            (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
+        ];
+        let frame = drive(panel, board(), steps);
+        assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing ran before the yes\n{frame}");
+        assert_eq!(rig.host.log(), [format!("spawn codex {folder}")], "the program, in the selected session's folder\n{frame}");
+        assert!(says(&frame, "voy a iniciar codex"), "AETHER asked, as for a typed /new\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0, "neither the command nor its yes reached the model");
+    }
+
+    #[test]
+    fn the_picker_is_drawn_over_the_radar_and_esc_closes_it_without_running_anything() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n')))]);
+        assert!(frame.contains("Nueva terminal · programa") && frame.contains("❯ codex") && frame.contains(picker::ASKS), "{frame}");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Enter))];
+        let frame = drive(panel, board(), steps);
+        // A long folder keeps its end in view, and why it is offered beside it.
+        assert!(frame.contains("Nueva terminal · carpeta para codex") && frame.contains(&format!(r"\proj  {}", picker::SESSION_PROJECT)) && frame.contains("❯ …"), "{frame}");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Esc)), (now(), press(KeyCode::Char('j')))];
+        let frame = drive(panel, board(), steps);
+        assert!(!frame.contains("Nueva terminal"), "Esc closed it, and the next key is the radar's again\n{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "nothing ran, nothing was asked");
+    }
+
+    #[test]
+    fn x_and_shift_r_stop_and_restart_the_selected_hosted_terminal_only_after_aethers_question() {
+        for (key, question) in [('x', "voy a detener"), ('R', "volver a iniciar Codex")] {
+            let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+            let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char(key))), (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('j')))];
+            let frame = drive(panel, board(), steps);
+            assert!(says(&frame, question), "{key}: AETHER asks first\n{frame}");
+            assert!(rig.host.log().is_empty(), "{key}: nothing stopped or started before the yes");
+            assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        }
+        // An ended terminal has nothing to close: the chat says so and nothing is asked.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('x')))]);
+        assert!(says(&aether_note(&frame), "t-a1 ya terminó"), "{frame}");
+        assert!(!says(&frame, "voy a detener") && rig.host.log().is_empty(), "{frame}");
+    }
+
+    /// A radar whose one session no terminal of the host runs: an agent Radar only observes.
+    fn foreign_board() -> Board {
+        let now = crate::collector::now_ms();
+        let mut board = board();
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "s-ajena", now - 1_000, crate::model::Kind::Prompt);
+        event.project = Some(r"C:\ajeno\proyecto".into());
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(vec![event]) }), now);
+        assert_eq!(board.selected_session(), Some("s-ajena"));
+        board
+    }
+
+    #[test]
+    fn on_a_row_radar_does_not_host_x_and_shift_r_say_they_cannot_and_n_still_offers_its_project() {
+        for (key, note) in [('x', NOT_HOSTED_CLOSE), ('R', NOT_HOSTED_RESTART)] {
+            let (_events, panel) = chat_with_reply(None);
+            let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char(key)))]);
+            assert!(says(&aether_note(&frame), note), "{key}\n{frame}");
+        }
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('n'))), Some(press(KeyCode::Enter))]);
+        assert!(frame.contains(r"❯ C:\ajeno\proyecto") && frame.contains(picker::SESSION_PROJECT), "{frame}");
+    }
+
+    #[test]
+    fn d_forgets_an_ended_hosted_terminal_only_after_aethers_question_and_says_an_alive_one_must_be_closed_first() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let before_yes = Mutex::new(None);
+        let steps: Vec<Step> = vec![
+            (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d'))),
+            (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('i'))),
+            (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
+            (now(), press(KeyCode::Char('í'))),
+            (now(), press(KeyCode::Enter)),
+            (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
+        ];
+        let frame = drive(panel, board(), steps);
+        assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing was forgotten before the yes\n{frame}");
+        assert_eq!(rig.host.log(), ["forget a1"]);
+        assert!(says(&frame, "voy a olvidar t-a1 (codex · proj)") && says(&frame, "Terminal olvidada."), "{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        // Alive: the chat says how to close it, and nothing is asked.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d')))]);
+        assert!(says(&aether_note(&frame), "La terminal t-a1 está viva; ciérrala con x o /stop."), "{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0);
+        // A row the host does not run.
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('d')))]);
+        assert!(says(&aether_note(&frame), NOT_HOSTED_FORGET), "{frame}");
+    }
+
+    /// Each character of `text` as a step of its own.
+    fn typing(text: &str) -> Vec<Step<'static>> {
+        chars(text).into_iter().map(|event| (now(), event)).collect()
+    }
+
+    #[test]
+    fn r_names_the_selected_hosted_terminal_on_this_computer_and_the_detail_and_the_settings_keep_it() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend(typing("mi revisor"));
+        let frame = drive(panel, board(), steps);
+        assert!(frame.contains("Nombre de t-a1") && frame.contains("nombre ❯ mi revisor"), "the prompt, while it is typed\n{frame}");
+        assert!(settings::saved_aliases().is_empty(), "nothing is saved before Enter");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend(typing("mi revisor"));
+        steps.push((now(), press(KeyCode::Enter)));
+        let frame = drive(panel, board(), steps);
+        assert_eq!(settings::saved_aliases(), settings::Aliases::from([("a1".to_owned(), "mi revisor".to_owned())]));
+        assert!(frame.contains("terminal: t-a1 «mi revisor» · codex"), "the radar's detail names it\n{frame}");
+        assert!(says(&aether_note(&frame), "t-a1 se llama ahora «mi revisor» en este equipo."), "{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "a name is this computer's: the host and AETHER are not asked");
+        // The prompt starts from the name it has; an empty one takes it away, Esc keeps it.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        settings::save_alias("a1", Some("viejo")).unwrap();
+        let named = || Board { aliases: settings::saved_aliases(), ..board() };
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r'))), (now(), press(KeyCode::Char('x'))), (now(), press(KeyCode::Esc))];
+        let frame = drive(panel, named(), steps);
+        assert_eq!(settings::saved_aliases().get("a1").map(String::as_str), Some("viejo"), "Esc changed nothing\n{frame}");
+        let (rig2, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig2.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend((0..5).map(|_| (now(), press(KeyCode::Backspace))));
+        steps.push((now(), press(KeyCode::Enter)));
+        let frame = drive(panel, named(), steps);
+        assert!(settings::saved_aliases().is_empty(), "{frame}");
+        assert!(frame.contains("terminal: t-a1 · codex") && says(&aether_note(&frame), "t-a1 ya no tiene nombre propio."), "{frame}");
+        settings::set_root(None);
+        drop(rig);
+        // A row the host does not run gets no name.
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('r')))]);
+        assert!(says(&aether_note(&frame), NOT_HOSTED_RENAME) && !frame.contains("Nombre de"), "{frame}");
+    }
+
+    #[test]
+    fn slash_alias_names_a_terminal_by_its_ref_prefix_or_name_and_without_a_name_takes_it_away() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let typed = |line: &str| -> Vec<Step<'static>> { command(line).into_iter().map(|event| (now(), event)).collect() };
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+        steps.extend(typed("alias docs escritor"));
+        let frame = drive(panel, board(), steps);
+        assert_eq!(settings::saved_aliases(), settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), "{frame}");
+        assert!(says(&aether_note(&frame), "t-a2 se llama ahora «escritor» en este equipo."), "{frame}");
+        // An ambiguous word names no one; the usage; and its own name finds it, to take the name away.
+        for (line, note) in [("alias codex x", "puede ser varios agentes"), ("alias", "Uso: /alias <agente> [nombre]"), ("alias nadie x", "No encuentro ningún agente «nadie»")] {
+            let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+            let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+            steps.extend(typed(line));
+            let frame = drive(panel, board(), steps);
+            assert!(says(&aether_note(&frame), note), "{line}\n{frame}");
+        }
+        assert_eq!(settings::saved_aliases().len(), 1, "a refused /alias changes nothing");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+        steps.extend(typed("alias escritor"));
+        let frame = drive(panel, Board { aliases: settings::saved_aliases(), ..board() }, steps);
+        assert!(settings::saved_aliases().is_empty() && says(&aether_note(&frame), "t-a2 ya no tiene nombre propio."), "{frame}");
+        settings::set_root(None);
+    }
+
+    #[test]
+    fn alias_targets_an_exact_ref_before_any_name_and_lists_the_terminals_that_share_a_name() {
+        // T6b verifier A-1, A-2: a name never hides another terminal's ref, and a shared name is never a guess.
+        let now = crate::collector::now_ms();
+        let names = settings::Aliases::from([("a1".to_owned(), "t-a2".to_owned()), ("a2".to_owned(), "rev".to_owned()), ("a3".to_owned(), "REV".to_owned())]);
+        let mut board = Board { aliases: names, ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true), agent("a3", "api", r"C:\p", true)], now);
+        assert_eq!(board.alias_target("t-a2"), Ok("a2".to_owned()), "the exact ref wins over a1's name «t-a2»");
+        assert_eq!(board.alias_target("a3"), Ok("a3".to_owned()));
+        let why = board.alias_target(" rev ").unwrap_err();
+        assert!(why.contains("«rev» es el nombre de varias terminales: t-a2, t-a3"), "{why}");
+        // A name one terminal has still names it; the program prefix rules come after.
+        let mut board = Board { aliases: settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true)], now);
+        assert_eq!(board.alias_target("Escritor"), Ok("a2".to_owned()));
+        assert_eq!(board.alias_target("bu"), Ok("a1".to_owned()), "the start of its title, as every typed command");
+    }
+
+    #[test]
+    fn the_radar_filter_finds_a_terminal_by_its_name() {
+        let now = crate::collector::now_ms();
+        let mut board = Board { aliases: settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true)], now);
+        assert!(board.set_filter(Some("escrit"), now));
+        let filter = board.content().unwrap().filter.clone().unwrap();
+        assert_eq!((filter.shown, filter.total), (1, 2));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("a2"));
+        assert!(board.content().unwrap().radar.iter().any(|line| line.contains("«escritor»")), "the radar's text names it too");
+        // The sky draws the star from the tree's row: the named terminal carries its name there, the other none.
+        assert!(board.set_filter(None, now));
+        let names: Vec<(String, Option<String>)> = board.content().unwrap().tree.iter()
+            .filter_map(|line| match line { tree::TreeLine::Session { row, .. } => Some((row.id.clone(), row.alias.clone())), _ => None })
+            .collect();
+        assert!(names.contains(&("t-a2".to_owned(), Some("escritor".to_owned()))) && names.contains(&("t-a1".to_owned(), None)), "{names:?}");
+    }
+
+    #[test]
+    fn an_attached_terminal_wears_its_name_in_the_status_bar_and_the_tab_strip() {
+        let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+        let mut board = Board { aliases: settings::Aliases::from([("exact-host-id".to_owned(), "revisor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let mut keys: VecDeque<Event> = vec![press(KeyCode::Char('o')), scripted_quit()].into();
+        let mut quiet = 0;
+        let source = |wait: Duration| -> io::Result<Option<Event>> {
+            if wait.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(5)));
+            quiet += 1;
+            let first = keys.front() == Some(&press(KeyCode::Char('o')));
+            if (first || host.count("list") >= 2) && quiet > 4 {
+                quiet = 0;
+                return Ok(keys.pop_front());
+            }
+            Ok(None)
+        };
+        let (_events, rx) = std::sync::mpsc::channel();
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains(" revisor · test-shell · fixture ") && frame.contains(" 1:revisor "), "{frame}");
+    }
+}
+
+// ---- terminal-manager S14: the chat search (Ctrl+F) in the loop ------------------------------------------------------
+
+fn ctrl_key(c: char) -> Event {
+    Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+/// The loop over a chat that says «hola» twice: `i`, the draft «borrador», Ctrl+F and «hola», then `after`. The last
+/// frame and what the engine was sent.
+fn find_run(after: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let turn = |role: &str, text: &str| crate::persistence::AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() };
+    let panel = Panel::new(engine.clone(), rx).seeded(&[turn("user", "hola uno"), turn("aether", "dos"), turn("user", "Hola tres")]);
+    let mut script = vec![Some(press(KeyCode::Char('i'))), None];
+    script.extend(chars("borrador").into_iter().map(Some));
+    script.extend([None, Some(ctrl_key('f'))]);
+    script.extend(chars("hola").into_iter().map(Some));
+    script.push(None);
+    script.extend(after);
+    script.extend([None, Some(scripted_quit())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+#[test]
+fn ctrl_f_in_the_loop_counts_the_matches_moves_between_them_and_esc_gives_the_draft_back() {
+    let (frame, said) = find_run(vec![]);
+    let input = frame.lines().last().unwrap().to_owned();
+    assert!(input.contains("BUSCAR") && input.contains("buscar en el chat ❯ hola  2 de 2"), "the newest of two: {frame}");
+    assert!(said.is_empty(), "{said:?}");
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Enter))]);
+    assert!(frame.lines().last().unwrap().contains("hola  1 de 2"), "Enter: the older one, and nothing sent: {frame}");
+    let shift_enter = Event::Key(key(KeyCode::Enter, KeyModifiers::SHIFT, KeyEventKind::Press));
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Enter)), None, Some(shift_enter)]);
+    assert!(frame.lines().last().unwrap().contains("hola  2 de 2"), "Shift+Enter: the newer one again: {frame}");
+    let (frame, said) = find_run(vec![Some(press(KeyCode::Down)), None, Some(press(KeyCode::Esc))]);
+    let input = frame.lines().last().unwrap();
+    assert!(input.contains("❯ borrador") && !input.contains("buscar en el chat"), "Esc: the draft as it was: {frame}");
+    assert!(said.is_empty(), "the search never sends: {said:?}");
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Enter))]);
+    assert!(frame.contains("borrador") && !frame.lines().last().unwrap().contains("borrador"), "the kept draft is what Enter sends next: {frame}");
+}
+
+#[test]
+fn esc_closing_the_chat_search_never_cancels_the_open_question() {
+    let later = crate::collector::now_ms() + 60_000;
+    let (frame, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Char('x'))), None, Some(press(KeyCode::Esc)), None]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(!frame.contains("confirmación cancelada") && frame.contains("y sí · n no"), "the card still takes its keys: {frame}");
+    let (_, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('y')))]);
+    assert_eq!(said, ["sí"], "and `y` still answers it");
+}
+
+// ---- terminal-manager S14: `@` mentions in the loop ----------------------------------------------------------------
+
+/// A board with one hosted terminal named «revisor» (selected), whose files are listed by a fake that records the
+/// folder it was asked for.
+fn mention_board(asked: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>, warm: bool) -> Board {
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("1a2b")], crate::collector::now_ms());
+    board.aliases.insert("1a2b".into(), "revisor".into());
+    board.mention_files = mention::Files::with_lister(Arc::new(move |folder: &std::path::Path| {
+        asked.lock().unwrap().push(folder.to_path_buf());
+        vec!["src/main.rs".to_owned()]
+    }));
+    // `warm`: the listing already came in, as it has once the user has typed for a moment.
+    let started = std::time::Instant::now();
+    while warm && !board.mention_files.get(std::path::Path::new(r"C:\fixture")).1 {
+        assert!(started.elapsed() < Duration::from_secs(5), "the fake listing never came in");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    board
+}
+
+/// The loop with a recording chat over `mention_board`: `i`, then `script`; the last frame, what the engine was sent and
+/// the folders the files were listed for.
+fn mention_run(script: Vec<Option<Event>>, warm: bool) -> (String, Vec<String>, Vec<std::path::PathBuf>) {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_hosted(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}, mention_board(asked.clone(), warm), crate::terminal::client::ClientConfig::for_app()).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    // The listing runs on its own thread: wait for it to have been asked.
+    let started = std::time::Instant::now();
+    while asked.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let folders = asked.lock().unwrap().clone();
+    (screen(&terminal), said, folders)
+}
+
+#[test]
+fn an_at_word_in_the_loop_offers_the_terminals_and_the_selected_folders_files_and_the_mention_goes_as_text() {
+    let typed = |text: &str| chars(text).into_iter().map(Some).collect::<Vec<_>>();
+    let (frame, said, folders) = mention_run(typed("mira @rev"), false);
+    assert!(frame.contains("Menciones") && frame.contains("@t-1a2b") && frame.contains("terminal «revisor» · test-shell"), "{frame}");
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(folders, [std::path::PathBuf::from(r"C:\fixture")], "the files of the selected terminal's folder, listed once");
+    // The files arrive on a later frame and match by their name.
+    let (frame, _, _) = mention_run([typed("mira @"), vec![None], typed("ma")].concat(), true);
+    assert!(frame.contains("@src/main.rs") && frame.contains("archivo"), "{frame}");
+    // Tab completes, Enter sends the line as the user's own words, nothing else is added.
+    let (_, said, _) = mention_run([typed("mira @rev"), vec![Some(press(KeyCode::Tab)), None], typed("y @t-1"), vec![Some(press(KeyCode::Enter)), None, Some(press(KeyCode::Enter))]].concat(), false);
+    assert_eq!(said, ["mira @t-1a2b y @t-1a2b"]);
+}
+
+// ---- terminal-manager S14: `/prompt` and own commands in the loop ---------------------------------------------------
+
+/// The loop over `script` (after `i`) with a recording chat whose data root is `root`; the last frame and what the
+/// engine was sent.
+fn rooted_run(root: &std::path::Path, script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx).with_data_root(root);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+fn typed_line(text: &str) -> Vec<Option<Event>> {
+    let mut events: Vec<Option<Event>> = chars(text).into_iter().map(Some).collect();
+    events.extend([Some(press(KeyCode::Enter)), None]);
+    events
+}
+
+#[test]
+fn prompt_guardar_saves_the_last_line_of_the_input_history_and_prompt_name_puts_it_back_in_the_input() {
+    let root = KeyDir(std::env::temp_dir().join(format!("aether-tui-prompt-loop-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (frame, said) = rooted_run(&root.0, [typed_line("hola mundo"), typed_line("/prompt guardar saludo")].concat());
+    assert_eq!(said, ["hola mundo"], "only the message went to AETHER");
+    assert_eq!(std::fs::read_to_string(root.0.join("prompts").join("saludo.md")).unwrap(), "hola mundo");
+    // (The note itself is pinned by the panel tests: here the turn of «hola mundo» may end after it and clear it.)
+    drop(frame);
+    let (frame, said) = rooted_run(&root.0, typed_line("/prompt saludo"));
+    assert!(said.is_empty(), "nothing is sent: {said:?}");
+    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "the prompt is in the input: {frame}");
+}
+
+#[test]
+fn own_commands_show_in_the_slash_preview_after_the_built_ins_and_run_as_the_users_message() {
+    let root = KeyDir(std::env::temp_dir().join(format!("aether-tui-own-loop-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(root.0.join("commands")).unwrap();
+    std::fs::write(root.0.join("commands").join("deploy.md"), "Despliega $ARGUMENTS ahora").unwrap();
+    let (frame, said) = rooted_run(&root.0, chars("/de").into_iter().map(Some).collect());
+    assert!(said.is_empty());
+    let row = frame.lines().find(|row| row.contains("/deploy")).unwrap_or_default();
+    assert!(row.contains("comando propio"), "{frame}");
+    assert!(frame.find("/deny").is_some_and(|deny| frame.find("/deploy").is_some_and(|own| deny < own)), "the built-in /deny comes first: {frame}");
+    let (_, said) = rooted_run(&root.0, typed_line("/deploy prod"));
+    assert_eq!(said, ["Despliega prod ahora"]);
+}
+
+// ---- terminal-manager S14: the `!` prefix in the loop -----------------------------------------------------------------
+
+/// A shell for the loop's tests: it records each line and folder, and answers `ended` at once (or, `hold`, runs until
+/// it is stopped).
+struct LoopShell {
+    calls: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+    hold: bool,
+}
+impl shell::Runner for LoopShell {
+    fn run(&self, line: &str, folder: &std::path::Path, _: Duration, stop: &std::sync::atomic::AtomicBool) -> shell::Ran {
+        self.calls.lock().unwrap().push((line.to_owned(), folder.to_path_buf()));
+        let start = std::time::Instant::now();
+        while self.hold && !stop.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = if self.hold { shell::Ended::Killed } else { shell::Ended::Exited(0) };
+        shell::Ran { ended, output: format!("salida de {line}"), cut: false }
+    }
+}
+
+/// The turns stored in `db`: the desktop's and the TUI's conversation.
+fn stored_turns(db: &std::path::Path) -> (usize, usize) {
+    let memory = crate::persistence::Memory::open(db).unwrap();
+    (memory.aether_turns(1000).len(), memory.conversation_turns("tui", 1000).len())
+}
+
+/// The loop over `script` (after `i`) with a real chat over a fresh database whose `!` lines `runner` runs; the last
+/// frame, and the stored turns before and after.
+fn bang_run(runner: Arc<LoopShell>, script: Vec<Option<Event>>) -> (String, (usize, usize), (usize, usize)) {
+    let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let panel = panel.with_shell(runner, shell::TIMEOUT);
+    let before = stored_turns(&db);
+    let script = [vec![None, Some(press(KeyCode::Char('i'))), None], script, vec![None, None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, slow_scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    (screen(&terminal), before, stored_turns(&db))
+}
+
+/// `!` typed as a key of its own, then `rest` (which the loop may read as a paste) and, after a quiet moment, the user's
+/// own Enter: an Enter in the same burst as `rest` would be the paste's, which never runs the line.
+fn typed_bang(rest: &str) -> Vec<Option<Event>> {
+    let mut events = vec![Some(press(KeyCode::Char('!'))), None];
+    events.extend(chars(rest).into_iter().map(Some));
+    events.extend([None, Some(press(KeyCode::Enter)), None]);
+    events
+}
+
+#[test]
+fn the_enter_a_keystroke_paste_ends_with_never_runs_a_typed_bang_line_and_the_users_own_enter_does() {
+    // Final verifier B1: `!` typed alone, then a Ctrl+V the terminal types as keys, ending in a line break.
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    let mut burst = vec![Some(press(KeyCode::Char('!'))), None];
+    burst.extend(chars("echo burst").into_iter().map(Some));
+    burst.extend([Some(press(KeyCode::Enter)), None, None]);
+    let (frame, before, after) = bang_run(runner.clone(), burst.clone());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(runner.calls.lock().unwrap().is_empty(), "the paste's Enter ran nothing: {frame}");
+    assert!(frame.lines().last().unwrap().contains("!echo burst"), "the line waits in the input: {frame}");
+    assert_eq!(after, before);
+    // The user's own Enter, read on its own, runs it.
+    burst.extend([Some(press(KeyCode::Enter)), None, None]);
+    let (_frame, _, _) = bang_run(runner.clone(), burst);
+    assert_eq!(ran_times(&runner, 1).len(), 1);
+    assert_eq!(runner.calls.lock().unwrap()[0].0, "echo burst");
+}
+
+/// Polls nothing: waits until the runner was called `n` times (the line runs on its own thread), at most five seconds.
+fn ran_times(runner: &LoopShell, n: usize) -> Vec<(String, std::path::PathBuf)> {
+    let start = std::time::Instant::now();
+    while runner.calls.lock().unwrap().len() < n && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runner.calls.lock().unwrap().clone()
+}
+
+#[test]
+fn a_typed_bang_line_runs_in_aethers_folder_shows_its_output_and_stores_no_turn() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    // A quiet moment after Enter lets the line end and its output be drawn.
+    let (frame, before, after) = bang_run(runner.clone(), [typed_bang("echo hola"), vec![None, None]].concat());
+    assert_eq!(ran_times(&runner, 1), [("echo hola".to_owned(), std::env::current_dir().unwrap())], "nothing selected: Aether's folder");
+    assert!(frame.contains("!echo hola · terminó con código 0") && frame.contains("salida de echo hola"), "{frame}");
+    assert_eq!(after, before, "no turn was recorded, in either conversation");
+    assert!(frame.lines().last().unwrap().contains("escribe a AETHER"), "the input is empty again: {frame}");
+}
+
+#[test]
+fn a_pasted_or_empty_bang_line_runs_nothing_and_stays_in_the_input() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    // The keys of a paste the terminal types arrive together: one paste, so its `!` is no typed one.
+    let mut pasted: Vec<Option<Event>> = chars("!echo pegado").into_iter().map(Some).collect();
+    pasted.extend([Some(press(KeyCode::Enter)), None]);
+    let (frame, before, after) = bang_run(runner.clone(), pasted);
+    assert!(frame.contains("Ese «!» no lo escribiste tú"), "{frame}");
+    assert!(frame.lines().last().unwrap().contains("!echo pegado"), "still in the input: {frame}");
+    let (frame, _, _) = bang_run(runner.clone(), [vec![Some(press(KeyCode::Char('!'))), None], vec![Some(press(KeyCode::Enter)), None]].concat());
+    assert!(frame.contains("Escribe el comando después de «!»"), "{frame}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(runner.calls.lock().unwrap().is_empty(), "nothing ran");
+    assert_eq!(after, before);
+}
+
+#[test]
+fn ctrl_c_in_the_loop_stops_a_running_bang_line_and_says_so() {
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: true });
+    let script = [typed_bang("sleep"), vec![None, Some(ctrl_c()), None, None]].concat();
+    let (frame, _, _) = bang_run(runner.clone(), script);
+    assert_eq!(ran_times(&runner, 1).len(), 1);
+    assert!(frame.contains("!sleep · detenido con Ctrl+C") || frame.contains("deteniendo el comando"), "{frame}");
+}
+
+/// `scripted`, where each quiet moment lasts 30 ms of real time, so what runs on a thread of its own (a `!` line) can end
+/// between two frames.
+fn slow_scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
+    let mut inner = scripted(script);
+    move |wait: Duration| {
+        let event = inner(wait)?;
+        if event.is_none() && !wait.is_zero() {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(event)
+    }
+}
+
+#[test]
+fn the_stored_turn_count_of_the_bang_test_does_move_for_a_plain_message() {
+    // The control of `a_typed_bang_line_runs_in_aethers_folder_shows_its_output_and_stores_no_turn`: in the same harness a
+    // plain message IS stored, so «no turn was recorded» there is measured, not assumed.
+    let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+    let mut script: Vec<Option<Event>> = chars("hola").into_iter().map(Some).collect();
+    script.extend([Some(press(KeyCode::Enter))]);
+    script.extend(std::iter::repeat_n(None, 40));
+    let (_, before, after) = bang_run(runner.clone(), script);
+    assert!(after.0 + after.1 > before.0 + before.1, "a message is stored: {before:?} -> {after:?}");
+    assert!(runner.calls.lock().unwrap().is_empty());
 }

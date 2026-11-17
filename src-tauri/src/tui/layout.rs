@@ -1,4 +1,5 @@
-//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), one input row at the bottom, and between
+//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), the input bar at the
+//! bottom (one row, up to `INPUT_MAX_ROWS` for a multiline draft: `layout_with`), and between
 //! them four panels: from 100 columns the radar and the quota panel share a full-width top band (radar left, quota right) with
 //! the detail and AETHER side by side below it (T15b, S21, S22), stacked vertically below that. While the input writes to
 //! AETHER the chat layout takes over (`layout_for`): the conversation gets a column of the whole body.
@@ -68,14 +69,26 @@ pub(crate) fn layout(area: Rect) -> Screen {
 /// S2); the radar and the detail share the rest, the remainder row to the detail. Stacked: the quota band is the
 /// everyday one, AETHER takes half of what it leaves and the radar and the detail share the rest. The same guarantees
 /// hold (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
+#[cfg(test)] // the loop and the mouse go through `layout_with`, with the rows the input bar has
 pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
+    layout_with(area, chat, 1)
+}
+
+/// Most rows the input bar grows to with a multiline draft (terminal-manager S2); past it the bar scrolls.
+pub(crate) const INPUT_MAX_ROWS: u16 = 6;
+
+/// `layout_for` with an input bar of `input_rows` rows (S2): one per line of the draft, between 1 and `INPUT_MAX_ROWS`,
+/// and never so many that the body loses the 4 rows `MIN_HEIGHT` guarantees it. The rows come from the body, which
+/// shrinks by them; every guarantee of `layout_for` holds.
+pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Screen::TooSmall(area);
     }
     let Rect { x, y, width, height } = area;
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - (MIN_HEIGHT - 1));
     let hud = Rect::new(x, y, width, HUD_ROWS);
-    let input = Rect::new(x, y + height - 1, width, 1);
-    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
+    let input = Rect::new(x, y + height - rows, width, rows);
+    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - rows);
     let (radar, quota, detail, aether) = if width >= WIDE_FROM && chat {
         let (side, top) = (quota_width(width), bh * 9 / 20);
         let rest = bh - top;
@@ -121,6 +134,64 @@ pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
         )
     };
     Screen::Panels(Panels { hud, radar, quota, detail, aether, input })
+}
+
+/// The screen while a hosted terminal is attached (terminal-manager S9): the HUD on top, the pane where the radar, the
+/// quota panel and the detail were, and AETHER beside it with the input bar under it. Its size does not depend on where
+/// the keys go, so moving the focus between the terminal and the chat never resizes the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Attached {
+    pub(crate) hud: Rect,
+    /// The tab strip, the panes and their status bar.
+    pub(crate) pane: Rect,
+    /// AETHER's panel; empty while zoomed.
+    pub(crate) aether: Rect,
+    pub(crate) input: Rect,
+}
+
+impl Attached {
+    /// The same screen as `Panels`, for the code that draws and hit-tests the chat, the input, the modals and the
+    /// command preview: the radar, the quota panel and the detail are not on screen (empty rects contain no cell).
+    pub(crate) fn panels(&self) -> Panels {
+        Panels { hud: self.hud, radar: Rect::default(), quota: Rect::default(), detail: Rect::default(), aether: self.aether, input: self.input }
+    }
+}
+
+/// The attached screen of `area`, `None` when it is too small for one. Wide (from `WIDE_FROM` columns): AETHER keeps a
+/// right column as wide as the chat layout gives the radar's side (`quota_width`), the input bar of `input_rows` rows
+/// (bounded as in `layout_with`) under it, and the pane takes the rest of the body's height and width. Stacked: the
+/// pane takes the top three fifths of the body, AETHER the rest above the full-width input bar. `zoom` gives the pane
+/// the whole body with a one-row input bar under it and no AETHER. Every rect lies inside `area` and none overlap.
+pub(crate) fn attached(area: Rect, input_rows: u16, zoom: bool) -> Option<Attached> {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        return None;
+    }
+    let Rect { x, y, width, height } = area;
+    let hud = Rect::new(x, y, width, HUD_ROWS);
+    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS);
+    if zoom {
+        return Some(Attached { hud, pane: Rect::new(x, by, width, bh - 1), aether: Rect::default(), input: Rect::new(x, by + bh - 1, width, 1) });
+    }
+    if width >= WIDE_FROM {
+        let side = quota_width(width);
+        // AETHER keeps its border and one row of conversation.
+        let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(bh - 3);
+        return Some(Attached {
+            hud,
+            pane: Rect::new(x, by, width - side, bh),
+            aether: Rect::new(x + width - side, by, side, bh - rows),
+            input: Rect::new(x + width - side, by + bh - rows, side, rows),
+        });
+    }
+    let top = bh * 3 / 5;
+    let rest = bh - top;
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(rest - 1);
+    Some(Attached {
+        hud,
+        pane: Rect::new(x, by, width, top),
+        aether: Rect::new(x, by + top, width, rest - rows),
+        input: Rect::new(x, by + bh - rows, width, rows),
+    })
 }
 
 /// Most suggestions the command preview draws.

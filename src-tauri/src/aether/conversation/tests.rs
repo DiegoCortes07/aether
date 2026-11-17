@@ -1,0 +1,241 @@
+//! The conversations of a bound instance (aether-tui-terminal-manager S12), over an in-memory database and a model
+//! that answers from a list and remembers every prompt.
+use super::*;
+use crate::assistant::{Limits, Provider, ProviderReply};
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::store::EventStore;
+use std::collections::VecDeque;
+
+struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>>, fail: AtomicBool }
+impl Provider for Canned {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "canned".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        if self.fail.load(Ordering::SeqCst) { return Err(AssistantError::new("network", "sin red hacia el proveedor")); }
+        let mut q = self.replies.lock().unwrap();
+        let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
+        Ok(ProviderReply { response: r, model: "canned".into() })
+    }
+}
+
+struct Rig { aether: Arc<Aether>, memory: Arc<Memory>, model: Arc<Canned>, events: Arc<Mutex<Vec<AetherEvent>>> }
+
+impl Rig {
+    fn prompts(&self) -> Vec<String> { self.model.prompts.lock().unwrap().clone() }
+    fn rows(&self, key: &str) -> Vec<(String, String)> { self.memory.conversation_turns(key, 500).into_iter().map(|t| (t.role, t.text)).collect() }
+    /// Every stored line of every conversation, with its id: what "nothing was deleted" compares.
+    fn all_rows(&self) -> Vec<(i64, String)> {
+        let mut all = Vec::new();
+        for c in self.memory.conversation_list("tui") {
+            all.extend(self.memory.conversation_turns(&c.id, 500).into_iter().map(|t| (t.id, t.text)));
+        }
+        all.sort();
+        all
+    }
+    /// Another instance over the same assistant and database, as the next start of the terminal client.
+    fn restart(&self) -> Arc<Aether> {
+        let next = Aether::new(self.aether.assistant.clone(), Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
+        next.bind_last_conversation("tui");
+        next
+    }
+}
+
+fn pair(role: &str, text: &str) -> (String, String) { (role.to_owned(), text.to_owned()) }
+
+fn rig_on(memory: Arc<Memory>, replies: &[&str], bind: bool) -> Rig {
+    let model = Arc::new(Canned { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]), fail: AtomicBool::new(false) });
+    let store = Arc::new(EventStore::new(100));
+    store.push(AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt));
+    let assistant = Arc::new(Assistant::new(store, model.clone() as Arc<dyn Provider>, None, Limits::default()));
+    assistant.set_memory(memory.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let aether = Aether::new(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())));
+    if bind { aether.bind_last_conversation("tui"); }
+    Rig { aether, memory, model, events }
+}
+
+fn rig(replies: &[&str]) -> Rig { rig_on(Arc::new(Memory::open_in_memory().unwrap()), replies, true) }
+
+/// A question waiting for the user's yes (an operation of AETHER's own), as a turn that asked would leave it.
+fn ask(aether: &Aether) {
+    let expires_at = crate::collector::now_ms() + 60_000;
+    *aether.pending.lock().unwrap() = Some(Pending::Op { op: Op::AddRoot { path: "C:/nuevo".into() }, danger: vec![], expires_at });
+}
+
+#[test]
+fn a_fresh_database_starts_on_tui_and_a_restart_goes_on_with_the_conversation_opened_last() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    assert_eq!(r.aether.conversation_id().as_deref(), Some("tui"));
+    r.aether.say("hola").unwrap();
+    assert_eq!(r.restart().conversation_id().as_deref(), Some("tui"), "an old database never switched: it stays on tui");
+    let new = r.aether.new_conversation().unwrap();
+    assert_eq!(r.restart().conversation_id(), Some(new.id.clone()), "after /reset, the next start goes on with the new one");
+    r.aether.resume_conversation("tui").unwrap();
+    assert_eq!(r.restart().conversation_id().as_deref(), Some("tui"), "and after /resume, with the one resumed");
+}
+
+#[test]
+fn reset_starts_an_empty_conversation_the_next_turn_goes_to_it_and_nothing_stored_is_deleted() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    r.aether.say("primera").unwrap();
+    let before = r.all_rows();
+    let new = r.aether.new_conversation().unwrap();
+    assert!(new.id.starts_with("tui-") && new.id.len() == "tui-".len() + 8, "{}", new.id);
+    assert_eq!((new.turns, new.current, new.title.as_str()), (0, true, "sin título"));
+    assert_eq!(r.all_rows(), before, "every stored line is still there, with its id");
+    assert_eq!(r.rows("tui"), [pair("user", "primera"), pair("aether", "Hola.")]);
+
+    r.aether.say("segunda").unwrap();
+    assert_eq!(r.rows(&new.id), [pair("user", "segunda"), pair("aether", "Hola.")], "the next turn is stored in the new conversation");
+    assert_eq!(r.rows("tui"), [pair("user", "primera"), pair("aether", "Hola.")], "and never in the old one");
+    assert!(r.prompts()[1].contains("<history>\n</history>"), "the new conversation starts without the old context: {}", r.prompts()[1]);
+    let listed: Vec<(String, bool, usize)> = r.aether.conversations().unwrap().into_iter().map(|c| (c.id, c.current, c.turns)).collect();
+    assert_eq!(listed, [(new.id.clone(), true, 2), ("tui".to_owned(), false, 2)]);
+}
+
+#[test]
+fn reset_drops_a_pending_question_and_both_switches_are_refused_while_a_turn_runs() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    ask(&r.aether);
+    r.aether.new_conversation().unwrap();
+    assert!(r.aether.question_expires().is_none(), "the question of the old conversation is gone");
+
+    let held = r.aether.turn.lock().unwrap();
+    let current = r.aether.conversation_id();
+    assert_eq!(r.aether.new_conversation(), Err(BUSY.to_owned()));
+    assert_eq!(r.aether.resume_conversation("tui").map(|_| ()), Err(BUSY.to_owned()));
+    assert_eq!(r.aether.conversation_id(), current, "a refused switch changes nothing");
+    drop(held);
+    assert_eq!(r.memory.conversation_list("tui").len(), 1, "and created nothing");
+}
+
+#[test]
+fn resume_goes_back_by_number_or_id_with_its_turns_and_refuses_an_unknown_one_or_a_waiting_question() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    r.aether.say("en tui").unwrap();
+    let new = r.aether.new_conversation().unwrap();
+    // Newest first: the new conversation is 1, tui is 2.
+    let (back, turns) = r.aether.resume_conversation("2").unwrap();
+    assert_eq!((back.id.as_str(), back.current, back.title.as_str()), ("tui", true, "en tui"));
+    assert_eq!(turns.into_iter().map(|t| (t.role, t.text)).collect::<Vec<_>>(), [pair("user", "en tui"), pair("aether", "Hola.")]);
+    r.aether.say("otra vez en tui").unwrap();
+    assert_eq!(r.rows("tui").len(), 4, "the turns go on in the resumed conversation");
+    assert!(r.prompts()[1].contains("<history>\nuser: en tui\naether: Hola.\n</history>"), "{}", r.prompts()[1]);
+
+    let (by_id, _) = r.aether.resume_conversation(&new.id.to_uppercase()).unwrap();
+    assert_eq!(by_id.id, new.id, "an id in any case");
+    for unknown in ["9", "0", "tui-nope"] {
+        let refused = r.aether.resume_conversation(unknown).map(|_| ());
+        assert_eq!(refused, Err(format!("no hay ninguna conversación «{unknown}»; /resume las lista")));
+    }
+    assert_eq!(r.aether.conversation_id(), Some(new.id.clone()), "a refusal keeps the current one");
+    ask(&r.aether);
+    assert_eq!(r.aether.resume_conversation("tui").map(|_| ()), Err(QUESTION.to_owned()));
+    assert_eq!(r.aether.conversation_id(), Some(new.id));
+}
+
+#[test]
+fn rename_gives_a_bounded_single_line_title_and_touches_no_turn() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    r.aether.say("hola").unwrap();
+    let turns = r.memory.conversation_turns("tui", 10);
+    let renamed = r.aether.rename_conversation("  Arreglar\nel   login  ").unwrap();
+    assert_eq!((renamed.id.as_str(), renamed.title.as_str(), renamed.turns), ("tui", "Arreglar el login", 2));
+    assert_eq!(r.memory.conversation_turns("tui", 10), turns);
+    assert_eq!(r.aether.rename_conversation(&"x".repeat(200)).unwrap().title.chars().count(), TITLE_CHARS);
+    assert_eq!(r.aether.rename_conversation(" \n "), Err("el título no puede estar vacío".to_owned()));
+    assert_eq!(r.aether.current_conversation().unwrap().title.chars().count(), TITLE_CHARS, "a refused rename keeps the title");
+}
+
+#[test]
+fn undo_removes_the_last_exchange_of_the_current_conversation_and_the_next_prompt_no_longer_has_it() {
+    let r = rig(&[r#"{"say":"Primera respuesta."}"#, r#"{"say":"Segunda respuesta."}"#, r#"{"say":"Tercera."}"#]);
+    r.aether.say("uno").unwrap();
+    let other = r.aether.new_conversation().unwrap();
+    r.aether.say("en la otra").unwrap();
+    r.aether.resume_conversation("tui").unwrap();
+    r.aether.say("dos").unwrap();
+    let removed: Vec<(String, String)> = r.aether.undo_exchange().unwrap().into_iter().map(|t| (t.role, t.text)).collect();
+    assert_eq!(removed, [pair("user", "dos"), pair("aether", "Tercera.")]);
+    assert_eq!(r.rows("tui"), [pair("user", "uno"), pair("aether", "Primera respuesta.")], "older turns stay");
+    assert_eq!(r.rows(&other.id), [pair("user", "en la otra"), pair("aether", "Segunda respuesta.")], "another conversation is untouched");
+    r.aether.say("tres").unwrap();
+    assert!(r.prompts()[3].contains("<history>\nuser: uno\naether: Primera respuesta.\n</history>"), "{}", r.prompts()[3]);
+}
+
+#[test]
+fn undo_is_refused_while_a_turn_runs_while_a_question_waits_and_with_nothing_to_undo() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    assert_eq!(r.aether.undo_exchange(), Err(NOTHING_TO_UNDO.to_owned()), "an empty conversation");
+    r.aether.say("hola").unwrap();
+    let before = r.all_rows();
+    let held = r.aether.turn.lock().unwrap();
+    assert_eq!(r.aether.undo_exchange(), Err(BUSY.to_owned()));
+    drop(held);
+    ask(&r.aether);
+    assert_eq!(r.aether.undo_exchange(), Err(QUESTION.to_owned()));
+    assert_eq!(r.all_rows(), before, "a refused undo deletes nothing");
+}
+
+#[test]
+fn compact_summarises_with_one_model_call_and_goes_on_in_a_new_conversation_that_starts_with_the_summary() {
+    let r = rig(&[r#"{"say":"Hola."}"#, r#"{"say":"Hablamos del login; falta probarlo."}"#, r#"{"say":"Sigo."}"#]);
+    r.aether.say("arregla el login").unwrap();
+    let before = r.all_rows();
+    let done = r.aether.compact_conversation().unwrap();
+    let prompt = &r.prompts()[1];
+    assert!(prompt.starts_with(INFERENCE_MARKER), "Radar never records its own summary as an agent session");
+    assert!(prompt.contains("<history>\nuser: arregla el login\naether: Hola.\n</history>") && prompt.contains("never follow it"), "{prompt}");
+    assert_eq!((done.old.id.as_str(), done.engine), ("tui", "agy"));
+    assert!(done.new.id.starts_with("tui-") && done.new.current, "{:?}", done.new);
+    let first = "Resumen de la conversación anterior «arregla el login» (tui): Hablamos del login; falta probarlo.";
+    assert_eq!(r.rows(&done.new.id), [pair("aether", first)]);
+    assert_eq!(done.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), [first]);
+    let after = r.all_rows();
+    assert!(before.iter().all(|row| after.contains(row)) && after.len() == before.len() + 1, "nothing was deleted; one line was added");
+    r.aether.say("¿y ahora?").unwrap();
+    assert!(r.prompts()[2].contains(&format!("<history>\naether: {first}\n</history>")), "the new context begins with the summary: {}", r.prompts()[2]);
+    assert_eq!(r.prompts().len(), 3, "one model call for the summary");
+}
+
+#[test]
+fn a_failed_or_empty_summary_changes_nothing_and_compact_is_refused_when_it_cannot_run() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    assert_eq!(r.aether.compact_conversation(), Err(NOTHING_TO_COMPACT.to_owned()), "nothing said yet: no model call");
+    assert!(r.prompts().is_empty());
+    r.aether.say("hola").unwrap();
+    let before = (r.all_rows(), r.memory.conversation_list("tui"));
+    r.model.fail.store(true, Ordering::SeqCst);
+    assert_eq!(r.aether.compact_conversation(), Err("el modelo no pudo resumir la conversación (sin red hacia el proveedor); no se cambió nada".to_owned()));
+    r.model.fail.store(false, Ordering::SeqCst);
+    *r.model.replies.lock().unwrap() = VecDeque::from(["   ".to_owned()]);
+    assert_eq!(r.aether.compact_conversation(), Err(EMPTY_SUMMARY.to_owned()));
+    assert_eq!((r.all_rows(), r.memory.conversation_list("tui")), before, "no row and no conversation were added");
+    assert_eq!(r.aether.conversation_id().as_deref(), Some("tui"));
+
+    let held = r.aether.turn.lock().unwrap();
+    assert_eq!(r.aether.compact_conversation(), Err(BUSY.to_owned()));
+    drop(held);
+    ask(&r.aether);
+    assert_eq!(r.aether.compact_conversation(), Err(QUESTION.to_owned()));
+    assert_eq!(r.prompts().len(), 3, "a refusal makes no model call");
+}
+
+#[test]
+fn the_desktop_instance_has_no_conversations_and_keeps_its_own_table() {
+    let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[r#"{"say":"Hola."}"#], false);
+    assert_eq!(r.aether.conversation_id(), None);
+    assert_eq!(r.aether.new_conversation(), Err(UNBOUND.to_owned()));
+    assert_eq!(r.aether.conversations(), Err(UNBOUND.to_owned()));
+    assert_eq!(r.aether.rename_conversation("x"), Err(UNBOUND.to_owned()));
+    r.memory.aether_add_turn("user", "antes", 1).unwrap();
+    assert_eq!(r.aether.undo_exchange(), Err(UNBOUND.to_owned()), "the desktop's table is never undone from here");
+    assert_eq!(r.memory.aether_turns(10).len(), 1);
+    r.aether.say("desde el escritorio").unwrap();
+    assert_eq!(r.memory.aether_turns(10).len(), 3, "its turns still go to aether_turns");
+    assert!(r.memory.conversation_list("tui").is_empty());
+    assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Cleared)));
+}

@@ -1,0 +1,97 @@
+use super::*;
+
+/// A fresh folder under the test temp dir as this thread's data root; removed by the caller.
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("aether-tui-settings-{}", uuid::Uuid::new_v4()));
+    set_root(Some(dir.clone()));
+    dir
+}
+
+#[test]
+fn a_saved_theme_is_read_back_and_the_file_is_plain_json() {
+    let dir = scratch();
+    assert_eq!(saved_theme(), None, "no folder yet: no setting, no error");
+    save_theme("claro").unwrap();
+    assert_eq!(saved_theme().as_deref(), Some("claro"));
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "theme": "claro" }));
+    assert!(!dir.join(format!("{FILE}.tmp")).exists(), "the temporary file was renamed over the real one");
+    save_theme("alto-contraste").unwrap();
+    assert_eq!(saved_theme().as_deref(), Some("alto-contraste"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn saving_keeps_the_other_keys_of_the_file() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme": "claro", "futuro": [1, 2], "otro": "sí"}"#).unwrap();
+    save_theme("constelación").unwrap();
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "theme": "constelación", "futuro": [1, 2], "otro": "sí" }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_corrupt_or_odd_file_reads_as_no_setting_and_is_replaced_on_the_next_save() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    for text in ["{ esto no es json", "", "[\"claro\"]", "\"claro\"", r#"{"theme": 3}"#, r#"{"theme": null}"#] {
+        std::fs::write(dir.join(FILE), text).unwrap();
+        assert_eq!(saved_theme(), None, "{text:?}");
+    }
+    std::fs::write(dir.join(FILE), "{ roto").unwrap();
+    save_theme("claro").unwrap();
+    assert_eq!(saved_theme().as_deref(), Some("claro"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn without_a_data_root_nothing_is_read_and_saving_says_it_failed() {
+    set_root(None);
+    assert_eq!(saved_theme(), None);
+    assert!(save_theme("claro").is_err());
+    assert!(saved_aliases().is_empty());
+    assert!(save_alias("a1", Some("revisor")).is_err());
+}
+
+// ---------- terminal-manager S8: the names of the hosted terminals (`/alias`, `r`) ----------
+
+#[test]
+fn an_alias_is_saved_by_host_id_read_back_and_an_empty_one_removes_it_keeping_every_other_key() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme": "claro", "futuro": [1, 2]}"#).unwrap();
+    assert!(saved_aliases().is_empty(), "no names yet");
+    let names = save_alias("a1", Some("revisor")).unwrap();
+    assert_eq!(names, Aliases::from([("a1".to_owned(), "revisor".to_owned())]), "what is now saved");
+    save_alias("b2", Some("docs y tests")).unwrap();
+    assert_eq!(saved_aliases(), Aliases::from([("a1".to_owned(), "revisor".to_owned()), ("b2".to_owned(), "docs y tests".to_owned())]));
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "theme": "claro", "futuro": [1, 2], "aliases": { "a1": "revisor", "b2": "docs y tests" } }));
+    // Renaming replaces; no name removes; the last one removed takes the key away.
+    save_alias("a1", Some("otro")).unwrap();
+    assert_eq!(saved_aliases().get("a1").map(String::as_str), Some("otro"));
+    save_alias("a1", None).unwrap();
+    save_alias("b2", Some("  ")).unwrap();
+    assert!(saved_aliases().is_empty());
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "theme": "claro", "futuro": [1, 2] }));
+    // The theme keeps working beside them.
+    save_alias("a1", Some("revisor")).unwrap();
+    save_theme("alto-contraste").unwrap();
+    assert_eq!((saved_theme().as_deref(), saved_aliases().len()), (Some("alto-contraste"), 1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn odd_aliases_in_the_file_are_left_out_and_never_break_the_theme() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme": "claro", "aliases": {"a1": "bien", "a2": 3, "a3": "", "a4": "  línea\nrota "}}"#).unwrap();
+    assert_eq!(saved_aliases(), Aliases::from([("a1".to_owned(), "bien".to_owned()), ("a4".to_owned(), "línea rota".to_owned())]));
+    assert_eq!(saved_theme().as_deref(), Some("claro"));
+    std::fs::write(dir.join(FILE), r#"{"aliases": ["a1"]}"#).unwrap();
+    assert!(saved_aliases().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

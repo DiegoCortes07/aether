@@ -4,7 +4,13 @@
 //! 1. Only `Press` counts. `Release` is always ignored. `Repeat` is honored only where holding a
 //!    key is natural: Up/Down in navigation and in the modal, and Char/Backspace/Delete/Left/Right
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
-//! 2. Ctrl+C is `Quit` in every focus and mode.
+//! 2. Ctrl+C (terminal-manager S7), before every other rule: a second press within `QUIT_WINDOW_MS` of an armed one is
+//!    `Quit`. Otherwise, under a modal or in the secret entry it arms the quit (`QuitArmed`: the bar reads «Pulsa Ctrl+C
+//!    otra vez para salir»); in the history search it leaves the search; in input focus with text it clears the input
+//!    (Ctrl+Z brings it back); with a running turn (`State::busy`, set by the loop) it cancels it (`CancelTurn`, as Ctrl+X);
+//!    else it arms the quit. Ctrl+D with an empty input arms or confirms the quit the same way. Any other key press disarms;
+//!    releases and held repeats do not. The loop tells the time (`State::now_ms`) and clears an expired arm
+//!    (`expire_quit`). `q` in navigation still quits at once.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
 //!    The legend of the sky is a modal too, with its own one-line form of this rule (rule 10).
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
@@ -34,27 +40,129 @@
 //!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
 //!    is text, or nothing.
 //!
-//! 10. Alerts and legend (tui-constelacion S8), in navigation focus with no detail window on screen: `!` asks the board for
-//!    the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the legend of the sky
-//!    (`Modal::Legend`, `Action::OpenLegend`). The legend is a modal with nothing to choose, so rule 3 is one line for it:
-//!    any press closes it (`Action::CloseLegend`) and does nothing else, the keys that mean something elsewhere (`q`, Esc,
-//!    Enter, `j`…) included; a held key never closes it (no repeat counts there), and Ctrl+C still quits (rule 2). In
-//!    input focus, command mode and the secret entry both characters are text (rule 5), and under the picker modal or
-//!    with a detail window on screen they do nothing.
+//! 10. Alerts and help (tui-constelacion S8, terminal-manager S10), in navigation focus with no detail window on screen:
+//!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
+//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the sky and every shortcut (`tui::help`). F1 opens it
+//!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
+//!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
+//!    help window is a modal with nothing to choose: Up/Down, `j`/`k`,
+//!    PageUp/PageDown and Home/End scroll it (a held one keeps scrolling, bounded by `State::help_bounds`, which the loop
+//!    sets from the window it draws), Esc, `q`, `?` and F1 close it (`Action::CloseHelp`) on a press only, so a held key
+//!    never closes it, and every other key does nothing at all: no shortcut under it can fire by accident. Ctrl+C keeps
+//!    rule 2 (it arms the quit and leaves the window open). In input focus, command mode and the secret entry `!` and `?`
+//!    are text (rule 5), and under the picker modal or with a detail window on screen they do nothing.
 //!
 //! Plain Up/Down in ordinary message input browse accepted run-local messages and restore the parked draft/cursor.
 //! Command preview arrows, Radar navigation and Ctrl+Up/Down scrolling retain priority. Ctrl+X explicitly cancels
 //! AETHER work outside a modal or secret entry; Esc leaves chat focus without cancelling an active response.
 //!
+//! 11. Paste chips (terminal-manager S1): a paste of `CHIP_LINES` lines or more, or of more than `CHIP_CHARS` characters,
+//!    is one chip in the input, `[Pasted text #N +L lines]` (L: the lines after the first) or `[Pasted text #N · C chars]`
+//!    for one long line. A chip is one character of `input` (a private-use sentinel, `chip_index`), so the cursor jumps
+//!    over it and one Backspace or Delete removes it; its text lives in `State::chips`, and Enter sends every chip
+//!    expanded to the pasted text (line breaks as `\n`, control characters other than `\n` and Tab removed). A shorter
+//!    paste is typed inline and keeps its line breaks. N counts from 1 again after a message is sent. The secret entry
+//!    takes a paste as before: no chip, no line break.
+//!
+//! 12. Multiline input (S2): Shift+Enter, Alt+Enter, Ctrl+J, and Enter right after a `\` (which it replaces) insert a line
+//!    break instead of sending. Up/Down move between the lines first and browse the history only from the first (Up) or
+//!    the last (Down) line; the command preview keeps them while it is shown. Home/End move within the current line.
+//!
+//! 13. Readline editing (S6), in input focus: Ctrl+A/Ctrl+E start/end of the line, Ctrl+W and Alt+Backspace delete the
+//!    previous word, Ctrl+U/Ctrl+K delete to the start/end of the line (at its edge, the line break), Ctrl+Left/Right,
+//!    Alt+Left/Right and Alt+B/Alt+F jump words (a word is a run of non-blank characters; a chip is a word of its own),
+//!    Ctrl+Z undoes the last edit (bounded, `UNDO_LIMIT`; a run of typed characters is one step), Ctrl+L clears the
+//!    conversation on screen (`Action::Command("clear")`, exactly `/clear`) and Ctrl+R searches the message history
+//!    backwards: typed characters extend the query, Ctrl+R again goes to the next older match, Enter or Right puts the
+//!    match in the input (nothing is sent), Esc leaves it with the draft untouched.
+//!
+//! 14. Image paste (terminal-manager S3), in input focus: Alt+V (`PasteImage`, the chord Claude Code uses on Windows,
+//!    where the terminal keeps Ctrl+V to itself) asks the loop for the clipboard's image. The loop saves it as a PNG and
+//!    hands its path to `State::paste_image`: one `[Image #N]` chip, numbered apart from the text chips (both count from
+//!    1 again after a message is sent), atomic like them, that Enter sends as the file's absolute path (quoted when it
+//!    holds a blank, a space between it and a word that touches it). No modal, secret entry or history search takes one
+//!    (`takes_image`).
+//!
+//! 15. Copy without the mouse (terminal-manager S5), in navigation focus: `y` is `CopyReply` (AETHER's last reply) and
+//!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop runs the chat's own
+//!    `/copy` and `/copy código` for them, copies what it hands back and says what in the chat's note. In the input both
+//!    are text (rule 5); Ctrl+Shift+C stays Windows Terminal's own copy.
+//!
+//! 16. Radar filter (terminal-manager S8), in navigation focus with no detail window on screen: `f` opens the filter
+//!    (`State::filter_view`), keeping the query a kept filter had. While it is typed every character (AltGr included) and
+//!    Backspace edit the query, Up/Down move the selection among what is left (`Action::Move`), Enter keeps the filter and
+//!    gives the keys back to the radar (an empty query is no filter), and Esc or Ctrl+C clear it. A kept filter stays on
+//!    the radar until Esc in navigation clears it or `f` opens it again. The board filters its rows by the query the loop
+//!    hands it after every key (`State::filter_query`); the key machine only edits the text. In the input, command mode
+//!    and the secret entry `f` is text (rule 5).
+//!
+//! 17. Quick jumps (terminal-manager S8): Alt+1 … Alt+9 (Alt alone: Ctrl+Alt is AltGr typing) are `Action::Jump(n)` in
+//!    navigation and input focus alike, never under a modal or in the secret entry: the board selects the n-th hosted
+//!    terminal of the radar and the loop switches an attached pane to it. In navigation `>` and `<` (plain keys on the
+//!    Spanish layout, where `[` and `]` need AltGr) are `Action::CycleTerminal`: the next or the previous hosted terminal,
+//!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
+//!
+//! 18. The keys of AETHER's question (terminal-manager S14), in input focus with an EMPTY input only, and only while
+//!    the loop says a question waits whose keys apply (`State::question`, read from the chat before every key: the
+//!    engine still holds it, unexpired, and no turn runs): `y` is `Submit("sí")` and `n` is `Submit("no")`,
+//!    exactly as typing the word and Enter would. `s` is always typed: «sí», «sigue…» or «solo…» start with it. A
+//!    dangerous question takes only `n`: `y` is typed, since its exact phrase is what authorizes it. Any other key, and
+//!    every key once a character is typed or in command mode, keeps rule 5.
+//!
+//! 19. The message queue (S14): with an EMPTY input and messages waiting in the chat's queue (`State::queued`, set by
+//!    the loop), Up is `Unqueue`: the loop takes the newest queued message back into the input (`State::take_back`),
+//!    where it is edited and sent again. With text in the input, or nothing queued, Up keeps rule 12.
+//!
+//! 20. Plan mode (S14): Shift+Tab in input focus (reported as BackTab, or as Tab with Shift) is `TogglePlan`, before the
+//!    command preview could take it as Tab; the loop switches the chat's plan mode, exactly as a bare `/plan`. In
+//!    navigation it does nothing, as before.
+//!
+//! 21. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` forgets it once it
+//!    ended and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
+//!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
+//!    mode and the secret entry they are text (rule 5).
+//!
+//! 22. Chat search (terminal-manager S14): Ctrl+F in input focus (not in command mode) and in navigation focus opens a
+//!    one-line search over the conversation (`State::find_query`, the panel finds the matches in what the log draws and
+//!    says «N de M»). While it is open every character (AltGr included) and Backspace edit the query, never the input;
+//!    Enter and Up go to the previous (older) match and Shift+Enter and Down to the next (newer) one
+//!    (`Action::FindStep`); Esc or Ctrl+C close it and the input is exactly as it was (text, chips, cursor, undo). A paste
+//!    goes to the query (its first line). The chat scroll keys (rule 6) and Ctrl+X keep working; nothing else does. No
+//!    command preview, image paste or keystroke paste happens while it is open. In the secret entry, under a modal and
+//!    in the history search Ctrl+F does nothing.
+//!
+//! 23. Mentions (terminal-manager S14): in a message (not a command line, not command mode), a word that starts with `@`
+//!    and ends at the cursor shows the mentions that match it (`Preview::Mentions`, from `State::set_mentions`, which
+//!    the loop fills while `wants_mentions`: hosted terminals, missions, files; `mention`). Up/Down choose, Tab or Enter
+//!    complete the chosen one (only that word, with a space after it, one undo step) and Enter sends nothing then; Esc
+//!    hides them for that word. An `@` inside a word (an e-mail) is text, and with nothing to mention there is no popup.
+//!
+//! 24. The `!` prefix (terminal-manager S14): a `!` the user TYPES with a key as the first character of a message line
+//!    (not in command mode) is kept in `input` as the private sentinel `SHELL_BANG`, drawn as `!` (the badge reads
+//!    SHELL); every other `!` is the plain character. Enter on a line that starts with the sentinel is `Action::Shell`
+//!    with the rest of the line: the loop runs it as a shell command (`chat::Panel::run_shell`) and keeps the line in
+//!    the history (raw, so Up and Ctrl+R bring back its typed `!`). It is refused, the line left in the input as it
+//!    was, with `Action::ShellRefused` and its note when nothing follows the `!`, when it holds a line break or a chip.
+//!    A line whose first character is a `!` that was NOT typed (a paste, keystrokes of a paste, `/prompt`, the history
+//!    of a message whose chip began with `!`, a queued message taken back) is refused the same way: nothing but the
+//!    user's own key makes a shell line, and nothing but Enter runs it. A paste never carries the sentinel. On a
+//!    `!` line, Enter right after a `\` sends (a path may end in one) instead of breaking the line (rule 12). Ctrl+C
+//!    with an empty input while a `!` line runs (`State::shell`, set by the loop) is `KillShell`, before it would
+//!    cancel AETHER's turn or arm the quit (rule 2).
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
 //! (tui-five-adjustments S5): the loop pastes the system clipboard there. Windows Terminal pastes on
-//! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing.
+//! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing; the loop then
+//! reads the keys of that paste as one paste (`paste_key`), so the chip rule holds for it too.
 
 use super::commands::{self, Preview};
+use super::mention;
 use super::secret::Secret;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -70,6 +178,18 @@ pub(crate) enum Focus {
     #[default]
     Navigation,
     Input,
+}
+
+/// What the keys of AETHER's question may answer (rule 18), as the loop read it from the chat before the key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Question {
+    /// No question whose keys apply (none waits, a turn runs, or it expired): every key is what it always was.
+    #[default]
+    None,
+    /// An ordinary question: `y` answers «sí», `n` answers «no».
+    Plain,
+    /// A dangerous one: only its exact phrase authorizes it, so `y` is typed; `n` still answers «no».
+    Danger,
 }
 
 /// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
@@ -121,8 +241,25 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
-    /// The legend of the sky (`?`, rule 10): drawn by `tui::legend`. It has nothing to choose: any key closes it.
+    /// The help window (`?` or F1, rule 10): the legend of the sky and the shortcuts, drawn by `tui::help`. It has nothing
+    /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
+}
+
+/// What a radar key asks the loop to do with the selected terminal (rule 21). The loop runs the typed command for it, so
+/// every write still asks AETHER's «sí».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Manage {
+    /// `n`: the new-terminal picker (program, then folder), which runs `/new`.
+    New,
+    /// `x`: `/stop` on the selected hosted terminal.
+    Close,
+    /// `R`: `/restart` on the selected hosted terminal.
+    Restart,
+    /// `d`: `/forget` on the selected hosted terminal once it ended.
+    Forget,
+    /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
+    Rename,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -143,8 +280,13 @@ pub(crate) enum Scroll {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Quit,
-    /// Open the selected host-owned terminal; Ctrl+] returns without stopping it.
+    /// The first Ctrl+C (or Ctrl+D) of rule 2: the quit waits for a second press; the input bar says so (`quit_hint`).
+    QuitArmed,
+    /// Open the selected host-owned terminal in a pane of the screen (terminal-manager S9); Ctrl+] returns without
+    /// stopping it.
     OpenTerminal,
+    /// `O`: the same terminal in the raw full-screen passthrough, the fallback of S9.
+    OpenRawTerminal,
     Move(Dir),
     Select,
     FocusInput,
@@ -182,12 +324,40 @@ pub(crate) enum Action {
     Window(Win),
     /// `!` in navigation (rule 10): select the next line of the radar that needs the user. The board finds it.
     NextAlert,
-    /// `?` in navigation (rule 10): the legend of the sky is now open (`Modal::Legend`).
-    OpenLegend,
-    /// Any key, or a click, with the legend open: it closed, and nothing else happened.
-    CloseLegend,
+    /// `?` in navigation or F1 anywhere (rule 10): the help window is now open (`Modal::Legend`), at its top.
+    OpenHelp,
+    /// Esc, `q`, `?` or F1 with the help window open, or a click outside it: it closed, and nothing else happened.
+    CloseHelp,
+    /// Mouse: a wheel notch over the help window scrolls it (the loop applies it with `State::scroll_help`).
+    HelpWheel(Dir),
+    /// Alt+1 … Alt+9 (rule 17): select the n-th hosted terminal of the radar (from 1); an attached pane switches to it.
+    Jump(usize),
+    /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
+    CycleTerminal(Dir),
+    /// `n`, `x`, `R`, `d`, `r` in navigation (rule 21): the loop manages the radar's selected terminal with the typed
+    /// commands.
+    Manage(Manage),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
+    /// Alt+V in the input (rule 14): the loop pastes the clipboard's image as an `[Image #N]` chip, else its text.
+    PasteImage,
+    /// `y` in navigation (rule 15): AETHER's last reply onto the clipboard.
+    CopyReply,
+    /// `Y` in navigation (rule 15): the last fenced code block of AETHER's last reply onto the clipboard.
+    CopyCode,
+    /// Up on an empty input with messages in the chat's queue (rule 19): the loop takes the newest back into the input.
+    Unqueue,
+    /// Shift+Tab in the input (rule 20): the loop switches the chat's plan mode.
+    TogglePlan,
+    /// Enter or Up (`Up`: the older match) and Shift+Enter or Down (`Down`: the newer one) in the chat search (rule 22).
+    FindStep(Dir),
+    /// Enter on a line that starts with a typed `!` (rule 24): the shell line after it. The input was cleared; the loop
+    /// keeps it in the history once the panel runs it (`accepted_shell`), or brings it back (`restore_submitted`).
+    Shell(String),
+    /// Enter on a `!` line that cannot run (rule 24): why, for the chat's note. The input is untouched.
+    ShellRefused(&'static str),
+    /// Ctrl+C with an empty input while a `!` line runs (rule 24): the loop stops its process tree.
+    KillShell,
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -223,6 +393,173 @@ pub(crate) struct State {
     /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
     /// machine cannot know by itself whether a session is selected or a project header suspended the window.
     pub(crate) window: bool,
+    /// Every chip of the draft (rule 11): chip `i` is the sentinel `chip_char(i)` in `input`. Only grows until a message is
+    /// sent, so an undo or a parked draft always finds its chips.
+    chips: Vec<Chip>,
+    /// Earlier states of the line (text, cursor), newest last, at most `UNDO_LIMIT` (rule 13).
+    undo: Vec<(String, usize)>,
+    /// The last edit typed a character: the next typed one joins its undo step.
+    typing_run: bool,
+    /// The clock in milliseconds (rule 2): the loop sets it before every key, so the machine reads no clock itself.
+    pub(crate) now_ms: u64,
+    /// AETHER is running a turn that no Ctrl+C or Ctrl+X has cancelled yet (rule 2); the loop sets it before every key.
+    pub(crate) busy: bool,
+    /// Ctrl+C or Ctrl+D armed the quit at this time (rule 2); the key names the hint.
+    quit_armed: Option<(u64, char)>,
+    /// Ctrl+R (rule 13): the history search, while it is open.
+    search: Option<Search>,
+    /// The line as it was before the last plain message was sent, for `restore_submitted`.
+    submitted: Option<Draft>,
+    /// The first row of the help window in view (rule 10).
+    help_scroll: usize,
+    /// How far the help window scrolls and how many rows a page is, as the loop measured the window it draws (rule 10);
+    /// before the first measure nothing scrolls.
+    pub(crate) help_bounds: (usize, usize),
+    /// The radar filter (rule 16), while there is one.
+    filter: Option<Filter>,
+    /// What the keys of AETHER's question may answer (rule 18); the loop sets it before every key.
+    pub(crate) question: Question,
+    /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
+    /// before every key): it never runs a `!` line (rule 24).
+    pub(crate) burst_break: bool,
+    /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
+    pub(crate) queued: usize,
+    /// The chat search (rule 22): its query, while it is open.
+    find: Option<String>,
+    /// Everything an `@` word may complete to (rule 23); the loop refreshes it while one is typed.
+    mentions: Arc<Vec<mention::Candidate>>,
+    /// Esc hid the mentions of the `@` word that starts at this byte (rule 23).
+    mention_off: Option<usize>,
+    /// The user's own commands (rule 8, terminal-manager S14), as the loop last read their folder.
+    own_commands: Vec<String>,
+    /// A `!` line runs (rule 24); the loop sets it before every key.
+    pub(crate) shell: bool,
+}
+
+/// The radar filter of rule 16: its query and whether it is being typed.
+#[derive(Debug, Default)]
+struct Filter {
+    query: String,
+    typing: bool,
+}
+
+/// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
+const CHIP_BASE: u32 = 0xF0000;
+const CHIP_LAST: u32 = 0xFFFFD;
+/// The `!` the user typed with a key at the start of a message line (rule 24), in Supplementary Private Use Area-B: no
+/// key types it and every paste has it removed, so only `input_key` puts it there. Drawn and sent as `!`.
+pub(crate) const SHELL_BANG: char = '\u{10FFFD}';
+/// Why a `!` line is not run (rule 24), for the chat's note.
+pub(crate) const SHELL_EMPTY: &str = "Escribe el comando después de «!» (por ejemplo !git status); no ejecuté nada.";
+pub(crate) const SHELL_LINES: &str = "Un comando «!» va en una sola línea; no ejecuté nada.";
+pub(crate) const SHELL_CHIP: &str = "Un comando «!» no lleva texto pegado como bloque ([Pasted text …], [Image …]); escríbelo o pégalo corto. No ejecuté nada.";
+pub(crate) const SHELL_NOT_TYPED: &str = "Ese «!» no lo escribiste tú (vino pegado, de /prompt o del historial de un mensaje): no ejecuto nada. Bórralo y escríbelo para ejecutar el comando, o empieza la línea con un espacio para enviarla a AETHER.";
+
+/// `text` as it is shown and sent: the sentinel of a typed `!` (rule 24) is a `!`.
+pub(crate) fn shown(text: &str) -> String {
+    text.replace(SHELL_BANG, "!")
+}
+/// A paste becomes a chip from this many lines (rule 11)...
+pub(crate) const CHIP_LINES: usize = 3;
+/// ...or with more characters than this.
+pub(crate) const CHIP_CHARS: usize = 200;
+/// Most undo steps kept (rule 13).
+pub(crate) const UNDO_LIMIT: usize = 100;
+/// How long an armed quit waits for its second Ctrl+C (rule 2).
+pub(crate) const QUIT_WINDOW_MS: u64 = 2_000;
+/// What the input bar says while the quit is armed (rule 2).
+pub(crate) const QUIT_HINT: &str = "Pulsa Ctrl+C otra vez para salir";
+pub(crate) const QUIT_HINT_D: &str = "Pulsa Ctrl+D otra vez para salir";
+
+/// F1, the help key of rule 10, pressed (never held) with no modifier but Shift.
+pub(crate) fn is_help_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(1) && key.kind == KeyEventKind::Press && plain(key.modifiers)
+}
+
+/// Alt+1 … Alt+9 (rule 17), pressed: the terminal it jumps to, from 1. Alt alone: Ctrl+Alt is AltGr, which types.
+pub(crate) fn jump_key(key: KeyEvent) -> Option<usize> {
+    match key.code {
+        KeyCode::Char(digit @ '1'..='9') if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::ALT => Some(digit as usize - '0' as usize),
+        _ => None,
+    }
+}
+
+/// Ctrl+C, any case (Ctrl+Shift+C included).
+fn is_ctrl(key: KeyEvent, letter: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter))
+}
+
+/// The chip a character of `input` stands for, when it is a chip's sentinel.
+pub(crate) fn chip_index(c: char) -> Option<usize> {
+    let code = u32::from(c);
+    (CHIP_BASE..=CHIP_LAST).contains(&code).then(|| (code - CHIP_BASE) as usize)
+}
+
+fn chip_char(i: usize) -> Option<char> {
+    u32::try_from(i).ok().and_then(|i| CHIP_BASE.checked_add(i)).filter(|code| *code <= CHIP_LAST).and_then(char::from_u32)
+}
+
+/// What text chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
+fn chip_label(n: usize, text: &str) -> String {
+    let body = text.trim_matches('\n');
+    match body.split('\n').count() {
+        1 => format!("[Pasted text #{n} · {} chars]", body.chars().count()),
+        lines => format!("[Pasted text #{n} +{} lines]", lines - 1),
+    }
+}
+
+/// A key of a paste that Windows Terminal types as keystrokes (rule 11): the loop reads a run of them already queued as
+/// one paste. `Text` is a typed character; `Break` (Enter as `\n`, Tab as `\t`) belongs to the paste only when more text
+/// follows it, so a lone Enter still sends and a lone Tab still completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasteKey {
+    Text(char),
+    Break(char),
+}
+
+/// Whether `key` can be part of a keystroke paste, and as what.
+pub(crate) fn paste_key(key: KeyEvent) -> Option<PasteKey> {
+    match key.code {
+        KeyCode::Char(c) if key.kind != KeyEventKind::Release && types_text(key.modifiers) && chip_index(c).is_none() => Some(PasteKey::Text(c)),
+        KeyCode::Enter if key.kind == KeyEventKind::Press && plain(key.modifiers) => Some(PasteKey::Break('\n')),
+        KeyCode::Tab if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => Some(PasteKey::Break('\t')),
+        _ => None,
+    }
+}
+
+/// The Ctrl+R history search (rule 13): the query typed so far and the history entry it matched.
+#[derive(Debug, Default)]
+struct Search {
+    query: String,
+    at: Option<usize>,
+}
+
+/// A line with its chips, as it was before it was sent.
+#[derive(Debug)]
+struct Draft {
+    input: String,
+    cursor: usize,
+    chips: Vec<Chip>,
+}
+
+/// What a chip stands for (rule 11): pasted text, or the path of a pasted image (rule 14). `number` is what its label
+/// reads, counted per kind from 1 in the draft, so text chips and image chips number apart.
+#[derive(Clone, Debug)]
+struct Chip {
+    text: String,
+    image: bool,
+    number: usize,
+}
+
+/// What a paste becomes: `\r\n` and a lone `\r` are `\n`, and every control character but `\n` and Tab goes, as do
+/// chip sentinels (nothing but a paste makes a chip).
+fn clean_paste(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || chip_index(*c).is_some() || *c == SHELL_BANG)).collect()
+}
+
+/// The word classes of rule 13: blanks, a chip (a word by itself), and every other character.
+fn is_word_char(c: char) -> bool {
+    !c.is_whitespace() && chip_index(c).is_none()
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -233,6 +570,11 @@ fn plain(mods: KeyModifiers) -> bool {
 /// Ctrl+V (any case, Shift allowed), the paste key.
 fn is_ctrl_v(key: KeyEvent) -> bool {
     key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
+}
+
+/// Alt+V (any case, Shift allowed, never Ctrl: Ctrl+Alt is AltGr), the image paste of rule 14.
+fn is_alt_v(key: KeyEvent) -> bool {
+    key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
 }
 
 /// Whether a `Char` with these modifiers is typed text (AltGr is reported as Ctrl+Alt).
@@ -250,6 +592,208 @@ impl State {
         if self.history.len() > HISTORY_LIMIT {
             self.history.pop_front();
         }
+        self.submitted = None;
+    }
+
+    /// The panel refused the message just sent (a turn running, no chat): the line comes back as it was, chips and
+    /// cursor included (rule 11).
+    pub(crate) fn restore_submitted(&mut self, text: &str) {
+        match self.submitted.take() {
+            Some(draft) => {
+                self.input = draft.input;
+                self.cursor = draft.cursor;
+                self.chips = draft.chips;
+            }
+            None => {
+                self.input = text.to_owned();
+                self.cursor = self.input.len();
+            }
+        }
+        self.edited();
+    }
+
+    /// The loop took a queued message back (rule 19): it is the line now, as it would have been sent (chips expanded),
+    /// the cursor at its end, one undo step.
+    pub(crate) fn take_back(&mut self, text: &str) {
+        self.checkpoint(false);
+        self.input = text.to_owned();
+        self.cursor = self.input.len();
+        self.history_at = None;
+        self.history_draft = None;
+        self.typing_run = false;
+        self.edited();
+    }
+
+    /// Rule 18: `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing the
+    /// word and Enter would; a dangerous question takes only `n`. `None`: the character is typed.
+    fn answer_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
+        if !self.input.is_empty() || self.command_mode || !plain(mods) {
+            return None;
+        }
+        let answer = match (self.question, c.to_ascii_lowercase()) {
+            (Question::Plain, 'y') => "sí",
+            (Question::Plain | Question::Danger, 'n') => "no",
+            _ => return None,
+        };
+        self.history_at = None;
+        self.history_draft = None;
+        self.typing_run = false;
+        Some(Action::Submit(answer.to_owned()))
+    }
+
+    /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.
+    fn ctrl_c(&mut self) -> Action {
+        if self.armed() {
+            return Action::Quit;
+        }
+        if self.modal.is_some() || self.secret.is_some() {
+            return self.arm_quit('C');
+        }
+        if self.search.take().is_some() {
+            return Action::Redraw;
+        }
+        // The chat search closes and leaves the input as it was (rule 22).
+        if self.find.take().is_some() {
+            return Action::Redraw;
+        }
+        // The radar filter being typed is cleared, as a typed line is (rule 16).
+        if self.filter_typing() {
+            self.filter = None;
+            return Action::Redraw;
+        }
+        if self.focus == Focus::Input && !self.input.is_empty() {
+            self.checkpoint(false);
+            self.input.clear();
+            self.cursor = 0;
+            self.edited();
+            return Action::Redraw;
+        }
+        // A running `!` line (rule 24) is the user's own foreground job: it stops first.
+        if self.shell {
+            return Action::KillShell;
+        }
+        if self.busy {
+            return Action::CancelTurn;
+        }
+        self.arm_quit('C')
+    }
+
+    fn armed(&self) -> bool {
+        self.quit_armed.is_some_and(|(at, _)| self.now_ms.saturating_sub(at) <= QUIT_WINDOW_MS)
+    }
+
+    /// The first press arms the quit (now); a second one, Ctrl+C or Ctrl+D, within `QUIT_WINDOW_MS` quits.
+    fn arm_quit(&mut self, key: char) -> Action {
+        if self.armed() {
+            return Action::Quit;
+        }
+        self.quit_armed = Some((self.now_ms, key));
+        Action::QuitArmed
+    }
+
+    /// What the input bar says while the quit is armed (rule 2).
+    pub(crate) fn quit_hint(&self) -> Option<&'static str> {
+        self.quit_armed.map(|(_, key)| if key == 'D' { QUIT_HINT_D } else { QUIT_HINT })
+    }
+
+    /// The loop's tick: an armed quit older than `QUIT_WINDOW_MS` at `now` is dropped; true when the hint must go.
+    pub(crate) fn expire_quit(&mut self, now: u64) -> bool {
+        let expired = self.quit_armed.is_some_and(|(at, _)| now.saturating_sub(at) > QUIT_WINDOW_MS);
+        if expired {
+            self.quit_armed = None;
+        }
+        expired
+    }
+
+    /// The line with every chip expanded to the text it stands for: what Enter sends (rule 11).
+    pub(crate) fn text(&self) -> String {
+        self.expand(&self.input)
+    }
+
+    /// An image chip is its path (rule 14), quoted when it holds a blank and set apart by a space from a word that
+    /// touches it, so whoever reads the message finds where the path ends.
+    fn expand(&self, line: &str) -> String {
+        let mut out = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            let Some(i) = chip_index(c) else {
+                // The typed `!` of a shell line (rule 24) is a `!`.
+                out.push(if c == SHELL_BANG { '!' } else { c });
+                continue;
+            };
+            match self.chips.get(i) {
+                Some(chip) if chip.image => {
+                    if out.chars().next_back().is_some_and(|before| !before.is_whitespace()) {
+                        out.push(' ');
+                    }
+                    if chip.text.contains(char::is_whitespace) {
+                        out.push_str(&format!("\"{}\"", chip.text));
+                    } else {
+                        out.push_str(&chip.text);
+                    }
+                    if chars.peek().is_some_and(|after| !after.is_whitespace()) {
+                        out.push(' ');
+                    }
+                }
+                Some(chip) => out.push_str(&chip.text),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// What a chip's sentinel reads in the input bar (rules 11, 14); `None` for any other character.
+    pub(crate) fn chip_label(&self, c: char) -> Option<String> {
+        let chip = self.chips.get(chip_index(c)?)?;
+        Some(if chip.image { format!("[Image #{}]", chip.number) } else { chip_label(chip.number, &chip.text) })
+    }
+
+    /// Puts a new chip of `text` at the cursor; false when no sentinel is left for it.
+    fn insert_chip(&mut self, text: String, image: bool) -> bool {
+        let Some(sentinel) = chip_char(self.chips.len()) else { return false };
+        let number = self.chips.iter().filter(|chip| chip.image == image).count() + 1;
+        self.chips.push(Chip { text, image, number });
+        self.insert(sentinel);
+        true
+    }
+
+    /// Whether a pasted image can become a chip now (rule 14): no modal, secret entry or history search is open. The
+    /// loop asks before it saves the image, so nothing is written for a paste that would be dropped.
+    pub(crate) fn takes_image(&self) -> bool {
+        self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none()
+    }
+
+    /// A pasted image saved at `path` (rule 14): an `[Image #N]` chip at the cursor, which Enter sends as the path. One
+    /// undo step. Ignored outside input focus and wherever `takes_image` is false.
+    pub(crate) fn paste_image(&mut self, path: &str) -> Action {
+        if !self.takes_image() || self.focus != Focus::Input {
+            return Action::None;
+        }
+        self.quit_armed = None;
+        self.checkpoint(false);
+        if self.insert_chip(path.to_owned(), true) { Action::Redraw } else { Action::None }
+    }
+
+    /// The lines of the input (rule 12): what the input bar grows with.
+    pub(crate) fn input_lines(&self) -> usize {
+        self.input.split('\n').count()
+    }
+
+    /// Whether the loop may read a run of queued text keys as one paste (rule 11): plain typing into the input, with no
+    /// modal, secret entry or history search, which take their keys one by one.
+    pub(crate) fn takes_paste_keys(&self) -> bool {
+        self.focus == Focus::Input && self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none()
+    }
+
+    /// The chat search (rule 22), while it is open: its query (empty until a character is typed).
+    pub(crate) fn find_query(&self) -> Option<&str> {
+        self.find.as_deref()
+    }
+
+    /// The Ctrl+R search (rule 13), while it is open: the query and the history entry it matched.
+    pub(crate) fn search_view(&self) -> Option<(&str, Option<&str>)> {
+        let search = self.search.as_ref()?;
+        Some((&search.query, search.at.and_then(|at| self.history.get(at)).map(String::as_str)))
     }
 
     fn history_step(&mut self, dir: Dir) -> Action {
@@ -274,6 +818,7 @@ impl State {
             self.input = draft;
             self.cursor = cursor;
         }
+        self.typing_run = false;
         self.edited();
         Action::Redraw
     }
@@ -281,11 +826,65 @@ impl State {
     /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
     /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
     pub(crate) fn preview(&self) -> Option<Preview> {
-        if self.modal.is_some() || self.secret.is_some() || self.focus != Focus::Input || self.preview_off {
+        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.find.is_some() || self.focus != Focus::Input {
+            return None;
+        }
+        // An `@` word of a message (rule 23): its own Esc, so a later word of the line still shows its mentions.
+        if !self.command_mode && !self.input.starts_with('/') {
+            let (start, typed) = mention::word_at(&self.input, self.cursor)?;
+            if self.mention_off == Some(start) {
+                return None;
+            }
+            let items = mention::matching(&self.mentions, typed);
+            let cursor = self.choice.min(items.len().checked_sub(1)?);
+            return Some(Preview::Mentions { items, cursor });
+        }
+        if self.preview_off {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
-        Preview::for_line_with_hints(line, self.choice, &self.model_names, &self.effort_names)
+        Preview::for_line_full(line, self.choice, &self.model_names, &self.effort_names, &self.own_commands)
+    }
+
+    /// The user's own commands (terminal-manager S14), listed after the built-ins while a command word is typed.
+    pub(crate) fn set_own_commands(&mut self, names: Vec<String>) {
+        self.own_commands = names;
+    }
+
+    /// Whether a command line is being typed, so the loop reads the user's own commands for its preview then.
+    pub(crate) fn wants_own_commands(&self) -> bool {
+        self.focus == Focus::Input && (self.command_mode || self.input.starts_with('/'))
+    }
+
+    /// The newest line of the run-local history (`/prompt guardar`, terminal-manager S14): the last message the user
+    /// sent, as it was sent (the typed `!` of a shell line as a plain `!`, rule 24).
+    pub(crate) fn last_sent(&self) -> Option<String> {
+        self.history.back().map(|line| shown(line))
+    }
+
+    /// `/prompt <nombre>` (terminal-manager S14): a saved prompt's text into the input at the cursor, to be edited and
+    /// sent with Enter; nothing is sent. Cleaned like a paste (`\r\n` is `\n`, control characters and chip sentinels go),
+    /// never a chip, one undo step, and the input takes the focus.
+    pub(crate) fn fill(&mut self, text: &str) {
+        let text = clean_paste(text);
+        let text = text.trim_matches('\n');
+        self.checkpoint(false);
+        for c in text.chars() {
+            self.insert(c);
+        }
+        self.typing_run = false;
+        self.focus = Focus::Input;
+        self.edited();
+    }
+
+    /// Everything an `@` word may complete to (rule 23), from the loop.
+    pub(crate) fn set_mentions(&mut self, all: Arc<Vec<mention::Candidate>>) {
+        self.mentions = all;
+    }
+
+    /// Whether the cursor ends an `@` word of a message, so the loop gathers the mentions only then (rule 23).
+    pub(crate) fn wants_mentions(&self) -> bool {
+        self.focus == Focus::Input && !self.command_mode && !self.input.starts_with('/') && mention::word_at(&self.input, self.cursor).is_some()
     }
 
     /// The valid models of the active provider, listed by the hint row after `/model `.
@@ -307,9 +906,30 @@ impl State {
     /// Puts suggestion `i` of the preview into the input (Tab, or a click): its name, a space after it when it takes
     /// arguments, and the cursor at the end. A slash already typed stays. False when there is no such suggestion.
     pub(crate) fn complete(&mut self, i: usize) -> bool {
-        let Some(Preview::List { items, .. }) = self.preview() else { return false };
-        let Some(command) = items.get(i) else { return false };
+        let preview = self.preview();
+        // A mention (rule 23) replaces only its `@` word, with a space after it; one undo step.
+        if let Some(Preview::Mentions { items, .. }) = &preview {
+            let (Some(mention), Some((start, _))) = (items.get(i), mention::word_at(&self.input, self.cursor)) else { return false };
+            self.checkpoint(false);
+            // A blank already after the word is the space: the cursor goes past it.
+            let blank = self.input[self.cursor..].chars().next().filter(|c| c.is_whitespace()).map_or(0, char::len_utf8);
+            let text = format!("@{}{}", mention.insert, if blank == 0 { " " } else { "" });
+            self.input.replace_range(start..self.cursor, &text);
+            self.cursor = start + text.len() + blank;
+            self.choice = 0;
+            self.typing_run = false;
+            return true;
+        }
+        let Some(Preview::List { items, own, .. }) = preview else { return false };
         let slash = if self.input.starts_with('/') { "/" } else { "" };
+        // After the built-ins, the user's own commands (S14): they take what is typed after them, so a space follows.
+        let Some(command) = items.get(i) else {
+            let Some(name) = i.checked_sub(items.len()).and_then(|at| own.get(at)) else { return false };
+            self.input = format!("{slash}{name} ");
+            self.cursor = self.input.len();
+            self.choice = 0;
+            return true;
+        };
         self.input = format!("{slash}{}{}", command.name, if command.takes_args { " " } else { "" });
         self.cursor = self.input.len();
         self.choice = 0;
@@ -318,23 +938,26 @@ impl State {
 
     /// Whether the word being typed (after the optional slash) already names a command, so Enter runs it.
     fn word_is_command(&self) -> bool {
-        commands::find(self.input.strip_prefix('/').unwrap_or(&self.input)).is_some()
+        let word = self.input.strip_prefix('/').unwrap_or(&self.input);
+        commands::find(word).is_some() || self.own_commands.iter().any(|name| name.eq_ignore_ascii_case(word))
     }
 
     /// Up/Down over the suggestions; true when the choice moved (it clamps at both ends, like the provider picker).
     fn choose(&mut self, dir: Dir) -> bool {
-        let Some(Preview::List { items, cursor }) = self.preview() else { return false };
+        let Some((rows, cursor)) = self.preview().and_then(|p| p.is_list().then(|| p.rows()).zip(p.chosen())) else { return false };
         let next = match dir {
             Dir::Up => cursor.saturating_sub(1),
-            Dir::Down => (cursor + 1).min(items.len() - 1),
+            Dir::Down => (cursor + 1).min(rows - 1),
         };
         self.choice = next;
         next != cursor
     }
 
-    /// The line changed: the choice starts over, and an emptied line is a new one for the popup Esc hid.
+    /// The line changed: the choice starts over, an emptied line is a new one for the popup Esc hid, and an `@` word
+    /// Esc hid shows its mentions again once it is edited (rule 23).
     fn edited(&mut self) {
         self.choice = 0;
+        self.mention_off = None;
         if self.input.is_empty() {
             self.preview_off = false;
         }
@@ -344,23 +967,38 @@ impl State {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        if key.kind == KeyEventKind::Press
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c'))
-        {
-            return Action::Quit;
+        // Rule 2: a held Ctrl+C or Ctrl+D repeats nothing, and neither disarms the quit it may have armed.
+        if is_ctrl(key, 'c') {
+            return if key.kind == KeyEventKind::Press { self.ctrl_c() } else { Action::None };
         }
+        if is_ctrl(key, 'd') && self.input.is_empty() && self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none() {
+            return if key.kind == KeyEventKind::Press { self.arm_quit('D') } else { Action::None };
+        }
+        self.quit_armed = None;
         if key.kind == KeyEventKind::Repeat && !self.repeatable(key.code) {
             return Action::None;
         }
         match self.modal {
-            // The legend has nothing to move in or to choose: whatever was pressed closes it, and that is all (rule 10).
-            Some(Modal::Legend) => {
-                self.modal = None;
-                return Action::CloseLegend;
-            }
+            // The help window scrolls and closes, and nothing else happens under it (rule 10).
+            Some(Modal::Legend) => return self.help_key(key),
             Some(Modal::Provider | Modal::Effort) => return self.modal_key(key),
             None => {}
+        }
+        // F1 opens the help from any focus, before anything could take the key as typing (rule 10).
+        if is_help_key(key) {
+            return self.open_help();
+        }
+        // Alt+1 … Alt+9 jump to a hosted terminal from navigation and the input alike (rule 17).
+        if let Some(n) = jump_key(key).filter(|_| self.secret.is_none()) {
+            return Action::Jump(n);
+        }
+        // The radar filter being typed takes every key, before a detail window or the chat scroll (rule 16).
+        if self.filter_typing() {
+            return self.filter_key(key);
+        }
+        // The chat search takes every key while it is open, from either focus (rule 22).
+        if self.find.is_some() && self.secret.is_none() {
+            return self.find_key(key);
         }
         // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
         if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
@@ -386,36 +1024,41 @@ impl State {
         }
     }
 
-    /// A paste (bracketed, or the clipboard on Ctrl+V or a right click): typed into the input as one line. The line breaks
-    /// and tabs at its ends go, each run of them inside it is one space (tui-five-adjustments S5), and every other control
-    /// character is removed; ignored outside input focus and while a modal is open.
+    /// A paste (bracketed, the clipboard on Ctrl+V or a right click, or the keys of a keystroke paste the loop read as one):
+    /// a chip when it is long, else typed inline at the cursor with its line breaks (rule 11; the breaks at its ends go).
+    /// One undo step. Ignored outside input focus, while a modal or the history search is open, and when nothing but
+    /// line breaks and control characters is left. The secret entry takes it as before (`Secret::push_str`). The open
+    /// chat search takes its first line into the query, from either focus (rule 22).
     pub(crate) fn paste(&mut self, text: &str) -> Action {
-        if self.modal.is_some() || self.focus != Focus::Input {
+        if let Some(query) = self.find.as_mut().filter(|_| self.modal.is_none() && self.secret.is_none()) {
+            self.quit_armed = None;
+            let line: String = clean_paste(text).trim_matches('\n').split('\n').next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+            query.push_str(&line);
+            return if line.is_empty() { Action::None } else { Action::Redraw };
+        }
+        if self.modal.is_some() || self.focus != Focus::Input || self.search.is_some() {
             return Action::None;
         }
+        // Typed text, as a key press would be (rule 2).
+        self.quit_armed = None;
         if let Some(secret) = self.secret.as_mut() {
             let before = secret.bullets().len();
             secret.push_str(text);
             return if secret.bullets().len() != before { Action::Redraw } else { Action::None };
         }
-        let breaks: &[char] = &['\r', '\n', '\t'];
-        let mut any = false;
-        let mut gap = false;
-        for c in text.trim_matches(breaks).chars() {
-            if breaks.contains(&c) {
-                gap = true;
-                continue;
-            }
-            if c.is_control() {
-                continue;
-            }
-            if std::mem::take(&mut gap) {
-                self.insert(' ');
-            }
-            self.insert(c);
-            any = true;
+        let text = clean_paste(text);
+        let body = text.trim_matches('\n');
+        if body.chars().all(|c| c == '\t' || c == '\n') {
+            return Action::None;
         }
-        if any { Action::Redraw } else { Action::None }
+        self.checkpoint(false);
+        if (body.split('\n').count() >= CHIP_LINES || body.chars().count() > CHIP_CHARS) && self.insert_chip(text.clone(), false) {
+            return Action::Redraw;
+        }
+        for c in body.chars() {
+            self.insert(c);
+        }
+        Action::Redraw
     }
 
     /// Closes the modal; the owner of the modal calls this once its choice is handled (T10).
@@ -457,18 +1100,114 @@ impl State {
     }
 
     fn repeatable(&self, code: KeyCode) -> bool {
-        // A key held a moment too long must not close the legend it just opened, nor open it again (rule 10).
+        // A held key scrolls the help window, but never closes it nor opens it again (rule 10).
         if self.modal == Some(Modal::Legend) {
-            return false;
+            return matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('j' | 'k'));
         }
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
+        }
+        // The radar filter and the chat search are typed like the input (rules 16, 22).
+        if self.filter_typing() || self.find.is_some() {
+            return matches!(code, KeyCode::Char(_) | KeyCode::Backspace);
         }
         if self.modal.is_some() || self.focus == Focus::Navigation {
             matches!(code, KeyCode::Up | KeyCode::Down)
         } else {
             matches!(code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right)
         }
+    }
+
+    /// Whether the radar filter is being typed (rule 16): it takes the keys of navigation focus.
+    pub(crate) fn filter_typing(&self) -> bool {
+        self.focus == Focus::Navigation && self.filter.as_ref().is_some_and(|filter| filter.typing)
+    }
+
+    /// The query the radar is filtered by (rule 16), while there is a filter (being typed or kept; empty while the first
+    /// letter is awaited).
+    pub(crate) fn filter_query(&self) -> Option<&str> {
+        self.filter.as_ref().map(|filter| filter.query.as_str())
+    }
+
+    /// A key while the radar filter is typed (rule 16).
+    fn filter_key(&mut self, key: KeyEvent) -> Action {
+        let Some(filter) = self.filter.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) || chip_index(c).is_some() || c.is_control() {
+                return Action::None;
+            }
+            filter.query.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                if filter.query.pop().is_some() { Action::Redraw } else { Action::None }
+            }
+            KeyCode::Enter => {
+                if filter.query.trim().is_empty() {
+                    self.filter = None;
+                } else {
+                    filter.typing = false;
+                }
+                Action::Redraw
+            }
+            KeyCode::Esc => {
+                self.filter = None;
+                Action::Redraw
+            }
+            KeyCode::Down => Action::Move(Dir::Down),
+            KeyCode::Up => Action::Move(Dir::Up),
+            _ => Action::None,
+        }
+    }
+
+    /// The help window at its top (rule 10).
+    fn open_help(&mut self) -> Action {
+        self.modal = Some(Modal::Legend);
+        self.help_scroll = 0;
+        Action::OpenHelp
+    }
+
+    /// The first row of the help window in view, never past `help_bounds` (a smaller screen since the last key).
+    pub(crate) fn help_scroll(&self) -> usize {
+        self.help_scroll.min(self.help_bounds.0)
+    }
+
+    /// Scrolls the help window by `rows` (positive: down), within `help_bounds`; true when the view moved.
+    pub(crate) fn scroll_help(&mut self, rows: isize) -> bool {
+        let at = self.help_scroll();
+        self.help_scroll = at.saturating_add_signed(rows).min(self.help_bounds.0);
+        self.help_scroll != at
+    }
+
+    /// A key with the help window open (rule 10): the scroll keys move it, Esc, `q`, `?` and F1 close it, anything else
+    /// does nothing. Repeats only reach here for the scroll keys (`repeatable`).
+    fn help_key(&mut self, key: KeyEvent) -> Action {
+        if is_help_key(key) {
+            self.modal = None;
+            return Action::CloseHelp;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        let page = isize::try_from(self.help_bounds.1.max(1)).unwrap_or(isize::MAX);
+        let rows = match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | '?') => {
+                self.modal = None;
+                return Action::CloseHelp;
+            }
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::PageDown => page,
+            KeyCode::PageUp => -page,
+            KeyCode::End => isize::MAX,
+            KeyCode::Home => isize::MIN,
+            _ => return Action::None,
+        };
+        if self.scroll_help(rows) { Action::Redraw } else { Action::None }
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Action {
@@ -527,12 +1266,17 @@ impl State {
     }
 
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
+        // Ctrl+F searches the conversation from the radar too (rule 22).
+        if is_ctrl(key, 'f') && !key.modifiers.contains(KeyModifiers::ALT) {
+            return self.open_find();
+        }
         if !plain(key.modifiers) {
             return Action::None;
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('o') => Action::OpenTerminal,
+            KeyCode::Char('O') => Action::OpenRawTerminal,
             KeyCode::Char('j') | KeyCode::Down => Action::Move(Dir::Down),
             KeyCode::Char('k') | KeyCode::Up => Action::Move(Dir::Up),
             KeyCode::Enter => Action::Select,
@@ -547,15 +1291,38 @@ impl State {
                 self.modal = Some(Modal::Provider);
                 Action::OpenProviderModal
             }
+            // Copy without the mouse (rule 15); some hosts report Shift+y as a lowercase `y` with Shift.
+            KeyCode::Char('Y') => Action::CopyCode,
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => Action::CopyCode,
+            KeyCode::Char('y') => Action::CopyReply,
             // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
             KeyCode::Char('!') if !self.window => Action::NextAlert,
-            KeyCode::Char('?') if !self.window => {
-                self.modal = Some(Modal::Legend);
-                Action::OpenLegend
+            KeyCode::Char('?') if !self.window => self.open_help(),
+            // The radar filter (rule 16): `f` types it, Esc clears a kept one.
+            KeyCode::Char('f') if !self.window => {
+                let query = self.filter.take().map(|filter| filter.query).unwrap_or_default();
+                self.filter = Some(Filter { query, typing: true });
+                Action::Redraw
             }
+            KeyCode::Esc if self.filter.is_some() => {
+                self.filter = None;
+                Action::Redraw
+            }
+            // Managing the selected terminal (rule 21): radar keys, like `f`; some hosts report Shift+r as `r` with Shift.
+            KeyCode::Char('n') if !self.window => Action::Manage(Manage::New),
+            KeyCode::Char('x') if !self.window => Action::Manage(Manage::Close),
+            KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
+            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Forget),
+            // The next or previous hosted terminal (rule 17).
+            KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
+            KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
+                self.undo.clear();
+                self.typing_run = false;
                 self.edited();
                 self.command_mode = true;
                 self.command_prefix = prefix;
@@ -567,19 +1334,48 @@ impl State {
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Action {
+        if self.search.is_some() {
+            return self.search_key(key);
+        }
+        if self.is_line_break(key) {
+            return self.line_break();
+        }
+        if let Some(action) = self.edit_key(key) {
+            return action;
+        }
         if let KeyCode::Char(c) = key.code {
             if !types_text(key.modifiers) {
-                return if is_ctrl_v(key) { Action::PasteClipboard } else { Action::None };
+                return if is_ctrl_v(key) {
+                    Action::PasteClipboard
+                } else if is_alt_v(key) {
+                    Action::PasteImage
+                } else {
+                    Action::None
+                };
             }
-            self.insert(c);
+            if chip_index(c).is_some() || c == SHELL_BANG {
+                return Action::None;
+            }
+            if let Some(answer) = self.answer_key(c, key.modifiers) {
+                return answer;
+            }
+            self.checkpoint(true);
+            // A `!` typed first on a message line is the typed `!` of a shell line (rule 24).
+            let typed_bang = c == '!' && self.cursor == 0 && !self.command_mode;
+            self.insert(if typed_bang { SHELL_BANG } else { c });
             return Action::Redraw;
         }
         if !plain(key.modifiers) {
             return Action::None;
         }
+        // Shift+Tab switches plan mode (rule 20), before the command preview could take it as a Tab.
+        if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)) {
+            return Action::TogglePlan;
+        }
         // The command preview (T21b) takes Up/Down/Tab/Esc while it is shown; every other key keeps its meaning.
         if let Some(preview) = self.preview() {
-            let list = matches!(preview, Preview::List { .. });
+            let list = preview.is_list();
+            let mentions = matches!(preview, Preview::Mentions { .. });
             match key.code {
                 KeyCode::Up | KeyCode::Down if list => {
                     let moved = self.choose(if key.code == KeyCode::Up { Dir::Up } else { Dir::Down });
@@ -590,10 +1386,15 @@ impl State {
                     return if self.complete(at) { Action::Redraw } else { Action::None };
                 }
                 // Enter on a word that is not a command yet completes the chosen suggestion, like Tab; on a complete word
-                // (or with no list) it falls through and runs the line.
-                KeyCode::Enter if list && !self.word_is_command() => {
+                // (or with no list) it falls through and runs the line. On an `@` word it always completes (rule 23): the
+                // next Enter sends.
+                KeyCode::Enter if list && (mentions || !self.word_is_command()) => {
                     let at = self.choice;
                     return if self.complete(at) { Action::Redraw } else { Action::None };
+                }
+                KeyCode::Esc if mentions => {
+                    self.mention_off = mention::word_at(&self.input, self.cursor).map(|(start, _)| start);
+                    return Action::Redraw;
                 }
                 KeyCode::Esc => {
                     self.preview_off = true;
@@ -611,48 +1412,319 @@ impl State {
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
-            KeyCode::Up => self.history_step(Dir::Up),
-            KeyCode::Down => self.history_step(Dir::Down),
+            // The newest queued message back into an empty input (rule 19).
+            KeyCode::Up if self.input.is_empty() && self.queued > 0 && !self.command_mode => Action::Unqueue,
+            // Between the lines first; the history only from the first or the last line (rule 12).
+            KeyCode::Up => self.line_step(Dir::Up).unwrap_or_else(|| self.history_step(Dir::Up)),
+            KeyCode::Down => self.line_step(Dir::Down).unwrap_or_else(|| self.history_step(Dir::Down)),
+            // `\` then Enter: the backslash becomes the line break (rule 12).
+            // Not on a `!` line, where a path may end in `\` (rule 24).
+            KeyCode::Enter if self.input[..self.cursor].ends_with('\\') && !self.input.starts_with(SHELL_BANG) => {
+                self.checkpoint(false);
+                self.cursor -= 1;
+                self.input.remove(self.cursor);
+                self.insert('\n');
+                Action::Redraw
+            }
             KeyCode::Enter => self.submit(),
-            KeyCode::Backspace => match self.prev_boundary() {
-                Some(at) => {
-                    self.input.drain(at..self.cursor);
-                    self.cursor = at;
-                    self.edited();
-                    Action::Redraw
-                }
-                None => Action::None,
-            },
-            KeyCode::Delete => match self.next_boundary() {
-                Some(to) => {
-                    self.input.drain(self.cursor..to);
-                    self.edited();
-                    Action::Redraw
-                }
-                None => Action::None,
-            },
+            KeyCode::Backspace => self.prev_boundary().map_or(Action::None, |at| self.delete(at, self.cursor)),
+            KeyCode::Delete => self.next_boundary().map_or(Action::None, |to| self.delete(self.cursor, to)),
             KeyCode::Left => self.move_to(self.prev_boundary()),
             KeyCode::Right => self.move_to(self.next_boundary()),
-            KeyCode::Home => self.move_to(Some(0)),
-            KeyCode::End => self.move_to(Some(self.input.len())),
+            KeyCode::Home => self.move_to(Some(self.line_start())),
+            KeyCode::End => self.move_to(Some(self.line_end())),
             _ => Action::None,
         }
+    }
+
+    /// Shift+Enter, Alt+Enter and Ctrl+J (rule 12). Ctrl+Alt+J is AltGr typing a `j`, never a line break.
+    fn is_line_break(&self, key: KeyEvent) -> bool {
+        let (ctrl, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
+        match key.code {
+            KeyCode::Enter => !ctrl && (alt || key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::Char(c) => ctrl && !alt && c.eq_ignore_ascii_case(&'j'),
+            _ => false,
+        }
+    }
+
+    fn line_break(&mut self) -> Action {
+        self.checkpoint(false);
+        self.insert('\n');
+        Action::Redraw
+    }
+
+    /// The readline keys of rule 13: Ctrl or Alt (never both: that is AltGr) with a letter, an arrow or Backspace.
+    fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let (ctrl, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
+        if ctrl == alt {
+            return None;
+        }
+        let letter = match key.code {
+            KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+        Some(match (key.code, letter) {
+            (_, Some('a')) if ctrl => self.move_to(Some(self.line_start())),
+            (_, Some('e')) if ctrl => self.move_to(Some(self.line_end())),
+            (_, Some('w')) if ctrl => self.delete(self.word_left(), self.cursor),
+            (KeyCode::Backspace, _) if alt => self.delete(self.word_left(), self.cursor),
+            (_, Some('u')) if ctrl => self.kill_to_line_start(),
+            (_, Some('k')) if ctrl => self.kill_to_line_end(),
+            (KeyCode::Left, _) => self.move_to(Some(self.word_left())),
+            (KeyCode::Right, _) => self.move_to(Some(self.word_right())),
+            (_, Some('b')) if alt => self.move_to(Some(self.word_left())),
+            (_, Some('f')) if alt => self.move_to(Some(self.word_right())),
+            (_, Some('z')) if ctrl => self.undo_step(),
+            (_, Some('r')) if ctrl && !self.command_mode => {
+                self.search = Some(Search::default());
+                self.typing_run = false;
+                Action::Redraw
+            }
+            // The chat search (rule 22): the line stays exactly as it is.
+            (_, Some('f')) if ctrl && !self.command_mode => self.open_find(),
+            // Exactly `/clear`: the loop hands it to the panel like the typed command.
+            (_, Some('l')) if ctrl => Action::Command("clear".to_owned()),
+            _ => return None,
+        })
+    }
+
+    /// The keys of the open history search (rule 13). Everything else does nothing while it is open.
+    fn search_key(&mut self, key: KeyEvent) -> Action {
+        let Some(search) = self.search.as_mut() else { return Action::None };
+        let ctrl_r = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'r'));
+        if ctrl_r {
+            let before = search.at;
+            if let Some(at) = before {
+                search.at = Self::find(&self.history, &search.query, at).or(before);
+            }
+            return if search.at != before { Action::Redraw } else { Action::None };
+        }
+        match key.code {
+            KeyCode::Char(c) if types_text(key.modifiers) && chip_index(c).is_none() => {
+                search.query.push(c);
+                search.at = Self::find(&self.history, &search.query, self.history.len());
+                Action::Redraw
+            }
+            KeyCode::Backspace if plain(key.modifiers) && search.query.pop().is_some() => {
+                search.at = Self::find(&self.history, &search.query, self.history.len());
+                Action::Redraw
+            }
+            KeyCode::Enter | KeyCode::Right if plain(key.modifiers) => {
+                let found = search.at.and_then(|at| self.history.get(at)).cloned();
+                self.search = None;
+                if let Some(text) = found {
+                    self.checkpoint(false);
+                    self.input = text;
+                    self.cursor = self.input.len();
+                    self.edited();
+                }
+                Action::Redraw
+            }
+            KeyCode::Esc if plain(key.modifiers) => {
+                self.search = None;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Ctrl+F (rule 22): the chat search opens with an empty query; nothing else changes.
+    fn open_find(&mut self) -> Action {
+        self.find = Some(String::new());
+        self.typing_run = false;
+        Action::Redraw
+    }
+
+    /// A key while the chat search is open (rule 22). The input is never touched.
+    fn find_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(scroll) = self.scroll_key(key) {
+            return Action::ChatScroll(scroll);
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('x' | 'X')) {
+            return Action::CancelTurn;
+        }
+        let Some(query) = self.find.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) || chip_index(c).is_some() || c.is_control() {
+                return Action::None;
+            }
+            query.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                if query.pop().is_some() { Action::Redraw } else { Action::None }
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => Action::FindStep(Dir::Down),
+            KeyCode::Enter | KeyCode::Up => Action::FindStep(Dir::Up),
+            KeyCode::Down => Action::FindStep(Dir::Down),
+            KeyCode::Esc => {
+                self.find = None;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// The newest history entry before `before` that contains `query`, ignoring case. An empty query matches nothing.
+    fn find(history: &std::collections::VecDeque<String>, query: &str, before: usize) -> Option<usize> {
+        if query.is_empty() {
+            return None;
+        }
+        let query = query.to_lowercase();
+        (0..before.min(history.len())).rev().find(|&i| shown(&history[i]).to_lowercase().contains(&query))
+    }
+
+    /// Takes a snapshot of the line before an edit (rule 13). A typed character after another typed one is part of the
+    /// same step.
+    fn checkpoint(&mut self, typing: bool) {
+        if !(typing && self.typing_run) {
+            self.undo.push((self.input.clone(), self.cursor));
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.typing_run = typing;
+    }
+
+    /// Ctrl+Z: the line as it was before the last edit.
+    fn undo_step(&mut self) -> Action {
+        let Some((input, cursor)) = self.undo.pop() else { return Action::None };
+        self.input = input;
+        self.cursor = cursor;
+        self.typing_run = false;
+        self.edited();
+        Action::Redraw
+    }
+
+    /// Removes `from..to` (byte offsets on char boundaries) as one undo step and leaves the cursor at `from`.
+    fn delete(&mut self, from: usize, to: usize) -> Action {
+        if from >= to {
+            return Action::None;
+        }
+        self.checkpoint(false);
+        self.input.drain(from..to);
+        self.cursor = from;
+        self.edited();
+        Action::Redraw
+    }
+
+    /// Ctrl+U: up to the start of the line, or the line break before it when the cursor is already there.
+    fn kill_to_line_start(&mut self) -> Action {
+        let start = self.line_start();
+        self.delete(if start == self.cursor { start.saturating_sub(1) } else { start }, self.cursor)
+    }
+
+    /// Ctrl+K: up to the end of the line, or the line break after it when the cursor is already there.
+    fn kill_to_line_end(&mut self) -> Action {
+        let end = self.line_end();
+        self.delete(self.cursor, if end == self.cursor && end < self.input.len() { end + 1 } else { end })
+    }
+
+    fn line_start(&self) -> usize {
+        self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.cursor..].find('\n').map_or(self.input.len(), |i| self.cursor + i)
+    }
+
+    /// The start of the word before the cursor (rule 13): blanks are skipped, then one chip or one run of other characters.
+    fn word_left(&self) -> usize {
+        let mut chars = self.input[..self.cursor].char_indices().rev().skip_while(|(_, c)| c.is_whitespace()).peekable();
+        match chars.next() {
+            Some((at, c)) if !is_word_char(c) => at,
+            Some((mut at, _)) => {
+                while let Some((i, _)) = chars.next_if(|(_, c)| is_word_char(*c)) {
+                    at = i;
+                }
+                at
+            }
+            None => 0,
+        }
+    }
+
+    /// The end of the word after the cursor: blanks are skipped, then one chip or one run of other characters.
+    fn word_right(&self) -> usize {
+        let rest = &self.input[self.cursor..];
+        let mut chars = rest.char_indices().skip_while(|(_, c)| c.is_whitespace()).peekable();
+        let end = match chars.next() {
+            Some((at, c)) if !is_word_char(c) => at + c.len_utf8(),
+            Some((at, c)) => {
+                let mut end = at + c.len_utf8();
+                while let Some((i, c)) = chars.next_if(|(_, c)| is_word_char(*c)) {
+                    end = i + c.len_utf8();
+                }
+                end
+            }
+            None => rest.len(),
+        };
+        self.cursor + end
+    }
+
+    /// Up/Down inside a multiline input (rule 12): the same column of the line above or below, or `None` on the first
+    /// (Up) or the last (Down) line, where the history takes the key.
+    fn line_step(&mut self, dir: Dir) -> Option<Action> {
+        let start = self.line_start();
+        let column = self.input[start..self.cursor].chars().count();
+        let (from, to) = match dir {
+            Dir::Up => {
+                let end = start.checked_sub(1)?;
+                (self.input[..end].rfind('\n').map_or(0, |i| i + 1), end)
+            }
+            Dir::Down => {
+                let end = self.line_end();
+                if end == self.input.len() {
+                    return None;
+                }
+                let next = end + 1;
+                (next, self.input[next..].find('\n').map_or(self.input.len(), |i| next + i))
+            }
+        };
+        let at = self.input[from..to].char_indices().nth(column).map_or(to, |(i, _)| from + i);
+        Some(self.move_to(Some(at)))
     }
 
     /// Enter: blank text sends nothing. Otherwise the input is cleared and focus stays in the input;
     /// a command ends command mode (the next Enter is a plain submit) and brings the draft back.
     /// A plain line that starts with `/` is a command too (`/provider`), without the slash; a bare `/` sends nothing.
+    /// Chips go out expanded (rule 11); a sent plain message also starts the next draft's chips and undo over. A line
+    /// that starts with a typed `!` is a shell line (rule 24), and a `!` line that cannot run is refused before anything
+    /// of the input changes.
     fn submit(&mut self) -> Action {
-        let text = std::mem::take(&mut self.input);
-        self.cursor = 0;
+        // A paste the terminal typed as keys ends with its own Enter: a `!` line waits for the user's (final verifier B1).
+        if self.burst_break && !self.command_mode && self.input.starts_with(SHELL_BANG) {
+            return Action::None;
+        }
+        if let Some(why) = self.shell_refusal() {
+            return Action::ShellRefused(why);
+        }
+        let text = self.text();
+        let line = std::mem::take(&mut self.input);
+        let cursor = std::mem::take(&mut self.cursor);
+        self.typing_run = false;
         self.edited();
+        if !self.command_mode && line.starts_with(SHELL_BANG) {
+            self.history_at = None;
+            self.history_draft = None;
+            let command = text.strip_prefix('!').unwrap_or(&text).trim().to_owned();
+            self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
+            self.undo.clear();
+            return Action::Shell(command);
+        }
         if self.command_mode {
             self.end_command_mode();
             // `/` then `/provider` is still `provider`.
             let command = text.strip_prefix('/').unwrap_or(&text);
             return if command.trim().is_empty() { Action::None } else { self.command(command) };
         }
-        match text.strip_prefix('/') {
+        // The line as typed decides (rule 5): a chip whose text starts with `/` is still a message.
+        match text.strip_prefix('/').filter(|_| line.starts_with('/')) {
             Some(command) if command.trim().is_empty() => Action::None,
             Some(command) => self.command(command),
             None => {
@@ -660,16 +1732,57 @@ impl State {
                 // Commands must preserve the history position and parked draft/cursor.
                 self.history_at = None;
                 self.history_draft = None;
-                if text.trim().is_empty() { Action::None } else { Action::Submit(text) }
+                if text.trim().is_empty() {
+                    return Action::None;
+                }
+                self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
+                self.undo.clear();
+                Action::Submit(text)
             },
         }
     }
 
+    /// Why Enter may not run this `!` line (rule 24): nothing after the typed `!`, a line break or a chip in it, or a
+    /// first `!` that was not typed. `None` for any other line, a command line included.
+    fn shell_refusal(&self) -> Option<&'static str> {
+        if self.command_mode {
+            return None;
+        }
+        if self.input.starts_with('!') {
+            return Some(SHELL_NOT_TYPED);
+        }
+        let rest = self.input.strip_prefix(SHELL_BANG)?;
+        if rest.chars().any(|c| chip_index(c).is_some()) {
+            Some(SHELL_CHIP)
+        } else if rest.contains('\n') {
+            Some(SHELL_LINES)
+        } else if rest.trim().is_empty() {
+            Some(SHELL_EMPTY)
+        } else {
+            None
+        }
+    }
+
+    /// The panel runs the `!` line just sent (rule 24): it goes into the history like any line, raw, so Up and Ctrl+R
+    /// bring back its typed `!`.
+    pub(crate) fn accepted_shell(&mut self) {
+        const HISTORY_LIMIT: usize = 100;
+        if let Some(draft) = self.submitted.take() {
+            self.history.push_back(draft.input);
+            if self.history.len() > HISTORY_LIMIT {
+                self.history.pop_front();
+            }
+        }
+        self.chips.clear();
+    }
+
     /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any
-    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling.
+    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling. A bare
+    /// `keys` opens the help window here too.
     fn command(&mut self, command: &str) -> Action {
         let mut words = command.split_whitespace();
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
+        let word = words.next();
+        if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
             let name = words.next();
             return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
                 self.secret = Some(Secret::default());
@@ -678,14 +1791,22 @@ impl State {
                 Action::KeyRefused
             };
         }
+        // `/keys` alone (terminal-manager S10, S12) is `?` and F1: the help window (rule 10). With anything after it, it
+        // goes on as a command and the chat answers with its usage.
+        if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEYS)) && words.next().is_none() {
+            return self.open_help();
+        }
         Action::Command(command.to_owned())
     }
 
+    /// The undo steps of a command line never reach the draft it parked, nor the other way round.
     fn end_command_mode(&mut self) {
         if self.command_mode {
             self.command_mode = false;
             self.input = std::mem::take(&mut self.stash);
             self.cursor = self.input.len();
+            self.undo.clear();
+            self.typing_run = false;
         }
     }
 
@@ -703,10 +1824,12 @@ impl State {
         self.input[self.cursor..].chars().next().map(|c| self.cursor + c.len_utf8())
     }
 
+    /// A cursor move; typing after it starts a new undo step.
     fn move_to(&mut self, to: Option<usize>) -> Action {
         match to {
             Some(at) if at != self.cursor => {
                 self.cursor = at;
+                self.typing_run = false;
                 Action::Redraw
             }
             _ => Action::None,

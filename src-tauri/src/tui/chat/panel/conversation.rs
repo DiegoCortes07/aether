@@ -1,0 +1,256 @@
+//! The conversation commands on the chat panel (aether-tui-terminal-manager S12). `/reset`, `/resume`, `/rename`,
+//! `/undo`, `/compact` (one model call) and `/export` (a new file) read and write the database, so they run on the
+//! panel's one turn thread like the agent commands (refused while a turn runs, never queued) and their result lands when
+//! `poll` sees the job end: a note, a listing as an `Entry::Output`, for a switch the screen showing the new current
+//! conversation (`Effect::Switched`), and for `/undo` the deleted exchange leaving the screen too (`Effect::Undone`).
+//! `/undo` is the only one that deletes stored turns. `/copy` (the screen, handed to the loop as `Request::Copy`),
+//! `/retry` (the panel's own last message, through `submit`), `/context` (reads like `/status`) and `/cost` / `/usage`
+//! (the shared spend log and quota brief, memory only) answer at once.
+//!
+//! The chat still opens empty (S27 of the earlier feature: «cada vez que abra la sesión de aether, el chat se encuentre
+//! vacio»): a conversation's turns are drawn when the user goes back to it with `/resume`, or when the loop calls
+//! `show_current`.
+use super::{export, AetherTurn, Effect, Engine, Finished, Panel, Request, Submit, BUSY_NOTE};
+use crate::aether::{HISTORY_TURNS, TURN_CHARS, USER_CHARS};
+use crate::assistant::clean;
+use crate::tui::commands::conversation::{cost_text, label, last_code_block, list_text, undone_note, Conv, CopyWhat};
+use crate::tui::commands::direct::refusal;
+use std::path::PathBuf;
+
+/// An engine without conversations (a fake) answering a conversation command.
+pub(super) const NO_CONVERSATIONS: &str = "este chat no guarda conversaciones";
+const NO_CHAT: &str = "Sin chat no hay conversaciones.";
+const NO_EXPORTS: &str = "Sin la carpeta de datos de Aether no hay dónde exportar.";
+const NO_REPLY: &str = "no hay ninguna respuesta de AETHER en pantalla que copiar";
+const NO_CODE: &str = "la última respuesta de AETHER no tiene ningún bloque de código";
+const NOTHING_SENT: &str = "todavía no enviaste ningún mensaje en esta conversación";
+const RETRY_QUESTION: &str = "hay una pregunta esperando tu respuesta: respóndela o pulsa Ctrl+X antes de reenviar nada";
+const NOTHING_TO_EXPORT: &str = "esta conversación no tiene turnos guardados: no hay nada que exportar";
+/// The state a conversation command's job starts in; `/compact`'s is a model call.
+const STATE_CONVERSATION: &str = "actuando";
+const STATE_SUMMARY: &str = "pensando";
+
+/// What `/export` takes from the UI thread to its job: the default folder and the provider line of its header.
+struct ExportJob {
+    dir: PathBuf,
+    engine: String,
+}
+
+impl Panel {
+    /// A conversation command. `/copy`, `/retry` and `/context` answer at once on the UI thread (they read the screen,
+    /// resend through `submit`, or read like `/status`); the rest are refused at once without a chat or while a turn
+    /// runs, and otherwise run as a job on the turn thread.
+    pub(super) fn conversation_command(&mut self, command: Conv, session: Option<&str>) {
+        match command {
+            Conv::Copy(what) => return self.copy_command(what),
+            Conv::Retry => return self.retry_command(session),
+            Conv::Context => return self.context_command(session),
+            Conv::Cost => return self.cost_command(),
+            _ => {}
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.note = Some(NO_CHAT.to_owned());
+            return;
+        };
+        if self.turn.is_some() {
+            self.note = Some(BUSY_NOTE.to_owned());
+            return;
+        }
+        let export = match (&command, &self.exports) {
+            (Conv::Export(_), None) => {
+                self.note = Some(NO_EXPORTS.to_owned());
+                return;
+            }
+            (Conv::Export(_), Some(dir)) => Some(ExportJob { dir: dir.clone(), engine: self.engine_line() }),
+            _ => None,
+        };
+        let state = if command == Conv::Compact { STATE_SUMMARY } else { STATE_CONVERSATION };
+        self.start(engine, state, move |engine| run(engine, command, export));
+    }
+
+    /// `/cost` and `/usage`: what this process spent (the spend log the DeepSeek provider of this chat writes to, read
+    /// whole, per model) and the quota brief AETHER's world reads. Memory only: no request is made.
+    fn cost_command(&mut self) {
+        let (Some(spend), Some(quota)) = (self.spend.clone(), self.quota.clone()) else {
+            self.note = Some("Sin chat no hay consumo que mostrar.".to_owned());
+            return;
+        };
+        let text = cost_text(&spend.by_model(0), &self.engine_line(), Some(&quota()));
+        self.note = None;
+        self.print(text);
+    }
+
+    /// `/copy [n|código]`: one of AETHER's answers on screen (or the last code block of the last one) goes to the loop
+    /// as `Request::Copy`. Works without a chat too: it only reads the screen.
+    fn copy_command(&mut self, what: CopyWhat) {
+        let replies = self.log.replies();
+        let taken = match what {
+            CopyWhat::Reply(n) => match replies.get(n - 1) {
+                Some(text) => {
+                    let chars = text.chars().count();
+                    let which = if n == 1 { "la última respuesta de AETHER".to_owned() } else { format!("la respuesta {n} contando desde la última") };
+                    Ok((text.to_string(), format!("Copiando {which} ({chars} caracteres).")))
+                }
+                None if replies.is_empty() => Err(NO_REPLY.to_owned()),
+                None => Err(format!("solo hay {} respuestas de AETHER en pantalla", replies.len())),
+            },
+            CopyWhat::Code => match replies.first() {
+                None => Err(NO_REPLY.to_owned()),
+                Some(reply) => match last_code_block(reply) {
+                    Some(code) => {
+                        let lines = code.lines().count();
+                        let unit = if lines == 1 { "línea" } else { "líneas" };
+                        Ok((code, format!("Copiando el último bloque de código de la última respuesta ({lines} {unit}).")))
+                    }
+                    None => Err(NO_CODE.to_owned()),
+                },
+            },
+        };
+        self.note = Some(match taken {
+            Ok((text, note)) => {
+                self.requests.push(Request::Copy(text));
+                note
+            }
+            Err(why) => refusal(&why, "copy"),
+        });
+    }
+
+    /// `/retry`: sends the panel's own last message of this conversation again, as a new turn (nothing is deleted;
+    /// `/undo` first to replace the last exchange). Refused while a turn runs or a question waits, whose answer the
+    /// resent words would otherwise be. An answer to a question is never that message (`submit_scoped`).
+    fn retry_command(&mut self, session: Option<&str>) {
+        if self.engine.is_none() {
+            self.note = Some("Sin chat no hay mensaje que reenviar.".to_owned());
+            return;
+        }
+        if self.turn.is_some() {
+            self.note = Some(BUSY_NOTE.to_owned());
+            return;
+        }
+        if self.question_waits() {
+            self.note = Some(refusal(RETRY_QUESTION, "retry"));
+            return;
+        }
+        let Some(text) = self.last_submitted.clone() else {
+            self.note = Some(refusal(NOTHING_SENT, "retry"));
+            return;
+        };
+        if self.submit_scoped(&text, session) == Submit::Sent {
+            self.note = Some(format!("Reenviado: «{}».", clean(&text, 60)));
+        }
+    }
+
+    /// `/context`: what the model sees on the next turn: the provider and model, the current conversation and how much
+    /// of it a prompt carries, the radar's selected session and a waiting question. Reads like `/status`.
+    fn context_command(&mut self, session: Option<&str>) {
+        let Some(engine) = self.engine.clone() else {
+            self.note = Some("Sin chat no hay contexto que mostrar.".to_owned());
+            return;
+        };
+        let mut lines = vec![self.engine_line()];
+        match engine.conversation() {
+            Ok(c) => {
+                lines.push(format!("Conversación: {} · {} turnos guardados", label(&c), c.turns));
+                lines.push(format!(
+                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (como máximo {HISTORY_TURNS}, cada uno recortado a {TURN_CHARS} caracteres), tu mensaje (hasta {USER_CHARS} caracteres) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+                    c.turns.min(HISTORY_TURNS),
+                ));
+            }
+            Err(why) => lines.push(format!("Conversación: {why}")),
+        }
+        lines.push(match session {
+            Some(row) => format!("Sesión seleccionada en el radar: {} (va como contexto, nunca como orden)", clean(row, 80)),
+            None => "Sesión seleccionada en el radar: ninguna".to_owned(),
+        });
+        lines.push(self.question_line());
+        lines.push(self.plan_line());
+        self.note = None;
+        self.print(("Contexto".to_owned(), lines.join("\n")));
+    }
+
+    /// Shows `turns` instead of what is on screen (the conversation changed): the view at the bottom, no question
+    /// waiting (a switch drops it, or refuses while one waits) and nothing for `/retry` (that message was another
+    /// conversation's).
+    pub(super) fn show_turns(&mut self, turns: &[AetherTurn]) {
+        self.log.show_history(turns);
+        self.last_submitted = None;
+        self.asking = false;
+        self.question = None;
+        self.rendered.take();
+        self.scroll.set(0);
+        self.mark = self.log.pushed();
+    }
+
+    /// `/undo` on screen: the deleted exchange leaves the log too, and the note says what was deleted.
+    pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn]) {
+        let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
+        let on_screen = self.log.drop_exchange(user);
+        self.rendered.take();
+        self.scroll.set(0);
+        self.note = Some(undone_note(removed, on_screen));
+    }
+
+    /// Draws the last turns of the current conversation, so the chat shows where the user left off. Reads the database
+    /// on the calling thread. Nothing calls it at start: the chat opens empty (S27) unless the loop chooses otherwise.
+    pub(in crate::tui) fn show_current(&mut self) {
+        let Some(engine) = self.engine.clone() else { return };
+        if self.turn.is_some() {
+            return;
+        }
+        let turns = engine.current_turns();
+        self.show_turns(&turns);
+    }
+}
+
+/// Runs `command` on the turn thread (`export` is `Some` for `/export`). `Err` is one refusal sentence with the usage.
+fn run(engine: &dyn Engine, command: Conv, export: Option<ExportJob>) -> Result<Finished, String> {
+    let name = command.name();
+    let refused = |why: String| refusal(&why, name);
+    match command {
+        Conv::Reset => {
+            let new = engine.reset_conversation().map_err(refused)?;
+            let note = format!("Conversación nueva ({}): la anterior sigue guardada; /resume la lista.", new.id);
+            Ok(Finished { note: Some(note), effect: Some(Effect::Switched(Vec::new())), ..Finished::default() })
+        }
+        Conv::Resume(None) => {
+            let list = engine.conversations().map_err(refused)?;
+            Ok(Finished { output: Some(list_text(&list)), ..Finished::default() })
+        }
+        Conv::Resume(Some(reference)) => {
+            let (back, turns) = engine.resume_conversation(&reference).map_err(refused)?;
+            let shown = if turns.len() < back.turns { format!("; se muestran los últimos {}", turns.len()) } else { String::new() };
+            let note = format!("De vuelta en {} · {} turnos guardados{shown}.", label(&back), back.turns);
+            Ok(Finished { note: Some(note), effect: Some(Effect::Switched(turns)), ..Finished::default() })
+        }
+        Conv::Rename(title) => {
+            let renamed = engine.rename_conversation(&title).map_err(refused)?;
+            Ok(Finished { note: Some(format!("Conversación renombrada: {}.", label(&renamed))), ..Finished::default() })
+        }
+        Conv::Undo => {
+            let removed = engine.undo_exchange().map_err(refused)?;
+            Ok(Finished { effect: Some(Effect::Undone(removed)), ..Finished::default() })
+        }
+        Conv::Compact => {
+            let done = engine.compact_conversation().map_err(refused)?;
+            let note = format!(
+                "Resumida con el modelo ({}): sigues en {}, que empieza con ese resumen; {} sigue guardada (/resume).",
+                done.engine, label(&done.new), label(&done.old),
+            );
+            Ok(Finished { note: Some(note), effect: Some(Effect::Switched(done.turns)), ..Finished::default() })
+        }
+        Conv::Export(typed) => {
+            let job = export.ok_or_else(|| refusal(NO_EXPORTS, name))?;
+            let (conversation, turns) = engine.export_conversation().map_err(refused)?;
+            if turns.is_empty() { return Err(refusal(NOTHING_TO_EXPORT, name)); }
+            let now = crate::collector::now_ms();
+            let text = export::markdown(&conversation, &turns, &job.engine, now);
+            let path = export::write(&job.dir, typed.as_deref(), &conversation, &text, now).map_err(|why| refusal(&why, name))?;
+            let note = format!("Exportada {} ({} turnos) a {}", label(&conversation), turns.len(), path.display());
+            Ok(Finished { note: Some(note), ..Finished::default() })
+        }
+        Conv::Copy(_) | Conv::Retry | Conv::Context | Conv::Cost => unreachable!("answered on the UI thread"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

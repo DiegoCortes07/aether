@@ -22,13 +22,24 @@ Escribe `claude`, `codex`, `agy` u `opencode` para ejecutar el agente en esa mis
 
 Selecciona la fila alojada en Radar y pulsa **o** en modo navegación. Se usa el
 ID exacto del host con `list`/`resize`/`attach`; no se vuelve a ejecutar `spawn`.
-La salida ANSI y el historial retenido se reproducen en la terminal nativa a
-pantalla completa. **Ctrl+]** separa la vista y vuelve a Radar; **Ctrl+C** se envía
-al proceso hijo. Al abrir de nuevo se recibe otra instantánea del mismo ID.
-Separar, cerrar la vista o cerrar Aether no mata el proceso. El chat sigue usando
-su ruta de mensajes confirmados y protegidos cuando estás fuera de la vista.
+La terminal se abre en un panel dentro de la pantalla de Aether: la instantánea
+y la salida en vivo pasan por un modelo de pantalla (`vt100`) y el chat de AETHER
+sigue a su lado, recibiendo eventos. El tamaño del host se ajusta al del panel al
+abrir y cada vez que el panel cambia. **Ctrl+]** separa la vista y vuelve a Radar;
+**Ctrl+C** se envía al proceso hijo. Con el prefijo **Ctrl+B**, `n`/`p` cambian
+la pestaña a otra terminal alojada y `%` muestra una segunda al lado: cada cambio
+separa (`detach`) la que se deja y adjunta (`attach`) la otra, sin detener
+ninguna. El historial propio del panel (5000 filas, rueda o `Ctrl+B [`) y la
+selección para copiar son locales: no piden nada al host. Al abrir de nuevo se
+recibe otra instantánea del mismo ID. Mientras la vista está abierta, la consulta de posición del cursor
+del hijo (`ESC [ 6 n`) la responde el panel. Separar, cerrar la vista o cerrar
+Aether no mata el proceso. El chat sigue usando su ruta de mensajes confirmados y
+protegidos para escribir a agentes; la vista solo envía lo que tecleas tú.
 
-La vista sale de la pantalla alternativa de Aether sin borrar la pantalla principal
+**O** (Shift+o) abre la misma terminal en el modo directo de antes, a pantalla
+completa, descrito a continuación.
+
+La vista directa sale de la pantalla alternativa de Aether sin borrar la pantalla principal
 ni su historial. Si el hijo no usa pantalla alternativa ni captura de ratón, el
 scroll y la selección son los nativos del emulador, según su configuración. Si
 usa pantalla alternativa, el historial y su navegación dependen del programa hijo.
