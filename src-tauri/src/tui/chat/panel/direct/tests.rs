@@ -54,6 +54,8 @@ struct Rig { panel: Panel, host: Arc<Host>, model: Arc<AtomicUsize>, db: std::pa
 impl Drop for Rig {
     fn drop(&mut self) {
         self.panel.shutdown(Duration::from_secs(2));
+        // The panel holds the database open; Windows removes no open file, so it goes first.
+        drop(std::mem::replace(&mut self.panel, Panel::no_session()));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
