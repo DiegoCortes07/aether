@@ -62,6 +62,9 @@ pub(crate) struct Merged {
     pub commit: String,
     /// The merge commit's parents are exactly the source commit and the mission commit the card showed.
     pub exact: bool,
+    /// Commits of the mission branch that the merge did not bring (they arrived after the card's commit): `Some(0)` when
+    /// there are none, `None` when git could not count them.
+    pub later: Option<usize>,
 }
 
 /// What git printed, without its warnings and hints (the runner mixes stderr in).
@@ -105,12 +108,18 @@ fn ignored(runner: &dyn Runner, dir: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-/// Whether an ignored path lies in a folder a build or an install makes again (`target/`, `web/node_modules/x.js`): one
-/// of its folders is in `REGENERABLE`. A file that only has such a name (`dist`) is not a folder and does not count.
-pub(crate) fn regenerable(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').collect();
-    let folders = if path.ends_with('/') { &parts[..] } else { &parts[..parts.len().saturating_sub(1)] };
-    folders.iter().any(|f| REGENERABLE.contains(f))
+/// Whether git reported `entry` as a wholly ignored folder named in `REGENERABLE` (`target/`, `web/node_modules/`).
+fn regenerable_folder(entry: &str) -> bool {
+    entry.strip_suffix('/').and_then(|p| p.rsplit('/').next()).is_some_and(|name| REGENERABLE.contains(&name))
+}
+
+/// Whether the ignored entry `entry` of `all` (the worktree's `ignored` list) is something a build or an install makes
+/// again: git reported it as a wholly ignored folder whose own name is in `REGENERABLE`, or it lies inside such a folder
+/// entry of `all`. A file git lists by itself is never regenerable, whatever its folders are called: `build/prod.env`
+/// listed one by one means its `build/` is tracked (only the file is ignored), so it is the user's and would be lost.
+/// A file that only has such a name (`dist`) is not a folder and does not count either.
+pub(crate) fn regenerable(entry: &str, all: &[String]) -> bool {
+    regenerable_folder(entry) || all.iter().any(|folder| folder != entry && regenerable_folder(folder) && entry.starts_with(folder.as_str()))
 }
 
 /// The first line git printed, up to `DETAIL` characters.
@@ -225,7 +234,9 @@ pub(crate) fn merge(runner: &dyn Runner, plan: &Plan, shown: &MergeFacts) -> Res
     }
     let merged = commit(runner, &plan.repo, "HEAD")?;
     let exact = commit(runner, &plan.repo, "HEAD^1").is_ok_and(|p| p == shown.source_head) && commit(runner, &plan.repo, "HEAD^2").is_ok_and(|p| p == shown.tip);
-    Ok(Merged { commit: merged, exact })
+    // What the mission branch has now that the merge commit does not: commits that landed after the card's commit.
+    let later = count(runner, &plan.repo, &["rev-list", "--count", &format!("{merged}..refs/heads/{}", plan.branch)]).ok();
+    Ok(Merged { commit: merged, exact, later })
 }
 
 /// A merge that did not finish: its conflicts named, `git merge --abort` when git left one half done, and the

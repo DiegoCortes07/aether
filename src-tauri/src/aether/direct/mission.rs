@@ -118,9 +118,10 @@ impl DiscardOp {
         format!("{} | {} | {}", self.plan.repo.to_string_lossy(), self.plan.path.to_string_lossy(), self.plan.branch)
     }
 
-    /// The ignored paths a build or an install makes again, and the rest.
+    /// The ignored paths a build or an install makes again (wholly ignored build folders, `regenerable`), and the rest.
     fn ignored(&self) -> (Vec<String>, Vec<String>) {
-        self.facts.ignored.iter().cloned().partition(|p| regenerable(p))
+        let all = &self.facts.ignored;
+        all.iter().cloned().partition(|p| regenerable(p, all))
     }
 
     /// What would be lost, in words; `None` when nothing would (ignored build output aside, see `regenerated`).
@@ -266,8 +267,16 @@ impl Aether {
             x.merged = Some(merged.commit.clone());
         }
         let moved = if merged.exact { String::new() } else { " Ojo: el commit de merge no tiene exactamente los padres de la pregunta (alguna rama se movió mientras); revísalo con git log.".to_owned() };
+        // The merge took the card's exact commit: what the mission branch got after it stays out, and the user is told.
+        let (branch, tip, slug) = (&op.plan.branch, short(&op.facts.tip), &op.slug);
+        let later = match merged.later {
+            Some(0) => String::new(),
+            Some(1) => format!(" Ojo: después de la pregunta llegó 1 commit nuevo a la rama {branch} y NO se integró: integré solo hasta el commit {tip} de la pregunta; /merge {slug} lo integra."),
+            Some(n) => format!(" Ojo: después de la pregunta llegaron {n} commits nuevos a la rama {branch} y NO se integraron: integré solo hasta el commit {tip} de la pregunta; /merge {slug} los integra."),
+            None => format!(" Ojo: no pude contar si la rama {branch} recibió commits después de la pregunta; integré solo hasta el commit {tip} de la pregunta: revísalo con git log {tip}..{branch}."),
+        };
         Ok(format!(
-            "Integré la rama {} ({}) en tu rama {} de {} con el commit de merge {} (git merge --no-ff). No subí nada (sin push), no toqué otras ramas y la rama y el worktree de la misión siguen ahí; /discard {} los borra cuando quieras.{moved}",
+            "Integré la rama {} ({}) en tu rama {} de {} con el commit de merge {} (git merge --no-ff). No subí nada (sin push), no toqué otras ramas y la rama y el worktree de la misión siguen ahí; /discard {} los borra cuando quieras.{later}{moved}",
             op.plan.branch, commits_word(op.facts.commits), op.facts.source_branch, op.plan.repo.to_string_lossy(), short(&merged.commit), op.slug,
         ))
     }
