@@ -248,6 +248,33 @@ fn listing_with_a_host_running_asks_it() {
 }
 
 #[test]
+fn connected_says_what_the_last_listing_found_and_asks_nothing() {
+    // S12 `/status`: an empty list cannot tell «no host» from «no terminals»; the listing remembers which it was.
+    let (down, calls) = with_link(FakeLink::default());
+    assert_eq!(down.connected(), None, "before any listing nobody knows");
+    down.list().unwrap();
+    assert_eq!(down.connected(), Some(false));
+    let (up, up_calls) = with_link(FakeLink { running: true, ..Default::default() });
+    up.list().unwrap();
+    assert_eq!(up.connected(), Some(true));
+    assert!(calls.lock().unwrap().is_empty() && *up_calls.lock().unwrap() == ["list"], "connected itself asks the host nothing");
+}
+
+#[test]
+fn the_observation_keeps_what_it_last_saw_for_status() {
+    let session = |id: &str, alive: bool| SessionInfo {
+        id: id.into(), program: "codex".into(), title: id.into(), cwd: "C:/work/repo".into(), linked_session_id: None,
+        started_ms: 1, alive, exit_code: (!alive).then_some(1), idle_ms: None, agents: vec![],
+    };
+    let fake = FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![session("a", true), session("b", true), session("c", false)])), ..Default::default() };
+    let (terminals, _) = with_link(fake);
+    let observation = HostObservation::start(Arc::new(terminals), crate::persistence::Hidden::default());
+    let _ = observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(observation.seen(), Some(HostSeen { connected: Some(true), alive: 2, ended: 1 }));
+    assert!(observation.take().is_none() || observation.seen().is_some(), "taking the snapshot does not forget what was seen");
+}
+
+#[test]
 fn spawn_goes_to_the_host_and_returns_the_new_terminal_id() {
     let (terminals, calls) = with_link(FakeLink::default());
     assert_eq!(terminals.spawn("claude", "/w", "x").unwrap(), "t-new");
@@ -260,6 +287,36 @@ fn spawn_launch_forwards_the_model_and_effort_to_the_host() {
     let options = LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()), ..Default::default() };
     assert_eq!(terminals.spawn_launch("claude", "/w", "x", &options).unwrap(), "t-new");
     assert_eq!(*calls.lock().unwrap(), vec![format!("spawn claude /w x {options:?}")]);
+}
+
+/// A link that can also continue a session (`/restart`).
+struct ResumingLink(FakeLink);
+impl HostLink for ResumingLink {
+    fn running(&self) -> bool { self.0.running() }
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.0.write_guarded(id, bytes, owner) }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.0.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.0.tail(id, lines) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> { self.0.spawn_launch(program, cwd, title, options) }
+    fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
+        self.0.note(format!("resume {program} {cwd} {title} {resume} {options:?}"));
+        Ok("t-resumed".into())
+    }
+    fn resumes(&self) -> bool { true }
+}
+
+#[test]
+fn a_resume_reaches_the_host_only_over_a_link_that_can_continue_sessions() {
+    let (plain, calls) = with_link(FakeLink::default());
+    assert!(!plain.resumes(), "a link that cannot resume says so before a restart is offered");
+    assert_eq!(plain.spawn_resume("claude", "/w", "x", "0123456789abcdef", &LaunchOptions::default()).unwrap_err().code, "resume_unsupported");
+    assert!(calls.lock().unwrap().is_empty(), "and never starts a new session in its place");
+    let link = FakeLink::default();
+    let calls = link.calls.clone();
+    let resuming = HostTerminals::with_link(Box::new(ResumingLink(link)), |_| None);
+    assert!(resuming.resumes());
+    assert_eq!(resuming.spawn_resume("claude", "/w", "x", "0123456789abcdef", &LaunchOptions::default()).unwrap(), "t-resumed");
+    assert_eq!(*calls.lock().unwrap(), vec![format!("resume claude /w x 0123456789abcdef {:?}", LaunchOptions::default())]);
 }
 
 #[test]

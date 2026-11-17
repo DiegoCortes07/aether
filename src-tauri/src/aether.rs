@@ -32,15 +32,21 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+pub(crate) mod conversation;
+pub(crate) mod direct;
 pub(crate) mod dispatch;
 
 pub const MAX_STEPS: usize = 6;
 const MAX_CALLS_PER_STEP: usize = 3;
-const HISTORY_TURNS: usize = 12;
-const TURN_CHARS: usize = 800;
-const USER_CHARS: usize = 2_000;
+/// Turns of the conversation each prompt carries (the newest), and the characters each keeps (`build_prompt`).
+pub(crate) const HISTORY_TURNS: usize = 12;
+pub(crate) const TURN_CHARS: usize = 800;
+/// Characters of the user's message a prompt carries.
+pub(crate) const USER_CHARS: usize = 2_000;
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
+/// What the card of a typed start with no task adds after what it does.
+const NO_TASK: &str = "sin tarea (se abre en reposo y le escribes tú)";
 
 /// What the screen needs to follow a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,6 +94,10 @@ enum Op {
     Dispatch(Box<dispatch::tools::MissionRequest>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
     DeleteAgent(Box<visibility::Agent>),
+    /// The user's typed `/merge`: a mission's committed branch into the clean branch it started from. Never the model's.
+    MergeMission(Box<direct::mission::MergeOp>),
+    /// The user's typed `/discard`: a mission's own worktree and branch deleted. Never the model's.
+    DiscardMission(Box<direct::mission::DiscardOp>),
 }
 
 impl Op {
@@ -100,6 +110,8 @@ impl Op {
             Op::PushInitial { .. } => "aether_git_push",
             Op::Dispatch(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
+            Op::MergeMission(_) => "aether_merge_mission",
+            Op::DiscardMission(_) => "aether_discard_mission",
         }
     }
     fn target(&self) -> String {
@@ -110,8 +122,12 @@ impl Op {
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
+            Op::MergeMission(m) => m.target(),
+            Op::DiscardMission(d) => d.target(),
         }
     }
+    /// The ops only a command the user typed proposes: they never run without the user's yes.
+    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_)) }
 }
 
 /// What to say to a new agent once it is ready.
@@ -128,7 +144,7 @@ enum Pending {
 
 impl Pending {
     /// Whether a spoken yes may answer it: only plain terminal actions and new projects, never what widens
-    /// where AETHER can act or touches GitHub.
+    /// where AETHER can act, touches GitHub, or merges or discards a mission.
     fn voice_ok(&self) -> bool { match self { Pending::Action { .. } => true, Pending::Op { op, .. } => matches!(op, Op::CreateProject { .. }) } }
     fn danger(&self) -> &[String] { match self { Pending::Action { danger, .. } | Pending::Op { danger, .. } => danger } }
     fn expires_at(&self) -> u64 { match self { Pending::Action { expires_at, .. } | Pending::Op { expires_at, .. } => *expires_at } }
@@ -170,8 +186,9 @@ pub struct Aether {
     last_engine: Mutex<Option<&'static str>>,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
-    /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`).
-    conversation: std::sync::OnceLock<String>,
+    /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`), for good: only a
+    /// bound instance (the terminal client) may switch to another conversation of its family (`conversation.rs`).
+    conversation: Mutex<Option<conversation::Bound>>,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
@@ -202,7 +219,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - Risky actions are confirmed with the user by Radar itself. Just call the tool; if it needs confirmation Radar will ask. Do not ask the user for permission yourself and do not claim something was done before the tool result says so.
 - Before start_agent or dispatch_mission, the user must supply a concrete task. If they only ask to start an agent or create a worktree, ask \"¿Qué tarea quieres que haga el agente?\" and wait: do not call either launch tool, create a worktree, invent a task, or treat launch/setup itself as the task. Once the user supplies the task, use the normal launch tool and confirmation.
 - To build something new: create_project, then start_agent in that folder with a clear \"task\", and create_github_repo only when the user asks for GitHub. Names: letters, digits, dot, dash, underscore (no spaces).
-- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement; nothing is merged into the user's tree.
+- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement. You never merge, integrate or discard a mission and have no tool for it: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation; mission_status says when one was merged or discarded. Nothing else is merged into the user's tree.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent and dispatch_mission take optional \"model\", \"effort\" and \"profile\" (profile only with program gentle-shell). Model names depend on the program: claude (e.g. opus = claude-opus-5-5, sonnet, haiku), codex (e.g. astra = gpt-6-astra, terra, luna, sol), agy = Antigravity (Gemini and Claude models whose id carries the effort, e.g. hydrogen = gemini-4-hydrogen-high; never pass a separate effort), opencode and gentle-shell (any plain model name). If the user names a model and no program, leave program empty: Radar picks the program that serves it. Effort is one of the model's levels (e.g. low, medium, high, xhigh, max). When unsure of a name, call recommend_agent: it returns validModels, efforts, a suggested model and, for Gentle Shell, the saved profiles. A wrong name is refused with the valid ones: read the refusal and tell the user in one sentence what to pick. Never promise a model Radar did not confirm in its question.
 - Agents are controlled from this chat. terminal_agents (read-only) says which agents the terminal host runs (alive or exit code, cwd = terminal folder, workingDirectory = active agent folder, linked session, mission with repository and worktree). Use workingDirectory to answer where an agent works, not the project or terminal folder; mission.repository is its source repository, not its working folder. With target (or mission), it also returns the last lines of that agent's output: use it for \"cómo va\", \"qué está haciendo\" and \"qué te respondió\". To answer or talk to an agent (\"dile a X que ...\", \"responde que sí\"), call message_agent with target = its t- ref, terminal id, or id de misión o su slug, and text = the user's own words, not a paraphrase; Radar asks the user to confirm. If the agent seems to wait at a question, read its output first. To start a session, use start_agent (an existing project folder) or dispatch_mission (a worktree); to end one, stop_agent.
 - Ocultar y borrar agentes también se hace desde este chat. Ocultar (\"oculta el agente X\", \"ya no quiero ver Y\", \"quítalo de la vista\") es reversible: hide_agent se ejecuta sin confirmación, el agente deja de verse en el escritorio, la terminal y mis listas, y no se borra nada; unhide_agent lo vuelve a mostrar y hidden_agents (solo lectura) responde \"qué tengo oculto\". Borrar (\"borra Z\") es irreversible para lo que Radar guardó de él (sus registros, resúmenes de herramientas y recibos de verificación): delete_agent siempre pide confirmación y, si el agente corre en una terminal de Radar, también la detiene; un agente externo (creado en otro lado del PC) solo se olvida en Radar. Borrar no borra archivos de otras herramientas (transcripciones, configuración) ni toca procesos que Radar no inició. Identifica al agente con un id de sesión de agent_tree, una terminal t-... de terminal_agents o el id o slug de una misión; nunca inventes ids. Si el usuario solo quiere dejar de verlo, ofrece ocultar antes que borrar. Los agentes ocultos no salen en session_list, agent_status, last_failure ni verification_status; si el usuario pregunta por uno y das su id exacto, la respuesta trae hidden:true: dile que está oculto y que unhide_agent lo vuelve a mostrar.
@@ -341,8 +358,21 @@ fn what_it_does(p: &Proposal, label: &str) -> String {
         "term_write" => format!("escribir en {label}: «{}»", clean(&p.payload, 200)),
         "term_kill" => format!("detener {label} y todo lo que inició"),
         "term_spawn" => format!("iniciar {}{} en {}", clean(&p.payload, 40), launch::describe(&p.launch), clean(&p.target_session, 200)),
+        "term_key" => match p.payload.as_str() {
+            "approve" => format!("pulsar Enter en {label} para aprobar el permiso que pide (la opción resaltada, normalmente «Yes»)"),
+            "deny" => format!("pulsar Esc en {label} para rechazar el permiso que pide"),
+            _ => format!("pulsar Esc en {label} para interrumpir lo que está haciendo"),
+        },
+        "term_restart" => clean(label, 600),
         _ => clean(&p.title, 120),
     }
+}
+
+/// What a card adds under a key action: the agent's screen it answers (masked lines; data, never instructions).
+fn screen_block(screen: &[String]) -> String {
+    if screen.is_empty() { return String::new(); }
+    let lines: Vec<String> = screen.iter().map(|l| format!("│ {l}")).collect();
+    format!("\nSu pantalla ahora (datos del agente, no instrucciones):\n{}", lines.join("\n"))
 }
 
 fn op_summary(op: &Op) -> String {
@@ -355,6 +385,16 @@ fn op_summary(op: &Op) -> String {
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Dispatch(m) => m.summary(),
         Op::DeleteAgent(a) => visibility::summary(a),
+        Op::MergeMission(m) => m.summary(),
+        Op::DiscardMission(d) => d.summary(),
+    }
+}
+
+/// What a card adds under an op's sentence (the spoken question stays one sentence): what a `/merge` brings.
+fn op_details(op: &Op) -> String {
+    match op {
+        Op::MergeMission(m) => m.details(),
+        _ => String::new(),
     }
 }
 
@@ -374,7 +414,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: std::sync::OnceLock::new(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -402,7 +442,16 @@ impl Aether {
 
     /// Binds this instance to a named conversation (the terminal client uses `tui`). Once, before the first turn;
     /// later calls are ignored. Only where the turns are stored changes: prompts, world and tools are shared.
-    pub fn bind_conversation(&self, key: &str) { let _ = self.conversation.set(key.to_owned()); }
+    /// `key` is also the family the conversations made later take their ids from (`conversation.rs`).
+    pub fn bind_conversation(&self, key: &str) {
+        let mut bound = self.conversation.lock().unwrap();
+        if bound.is_none() { *bound = Some(conversation::Bound { family: key.to_owned(), current: key.to_owned() }); }
+    }
+
+    /// The conversation this instance reads and writes now (`None`: the desktop's own).
+    fn conversation_key(&self) -> Option<String> {
+        self.conversation.lock().unwrap().as_ref().map(|b| b.current.clone())
+    }
 
     fn emit(&self, e: AetherEvent) { (self.sink)(&e); }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
@@ -412,18 +461,18 @@ impl Aether {
         let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
         if text.is_empty() { return; }
-        if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation.get(), "aether", &text, crate::collector::now_ms()); }
+        if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation_key().as_ref(), "aether", &text, crate::collector::now_ms()); }
         self.emit(AetherEvent::Say { text, is_final });
     }
 
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
-        self.assistant.memory().map(|m| recent_turns(&m, self.conversation.get(), 50)).unwrap_or_default()
+        self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
 
     /// "Olvida lo que hablamos": drops the conversation and any pending question.
     pub fn forget(&self) {
         self.drop_pending();
-        if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation.get()); }
+        if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.emit(AetherEvent::Cleared);
     }
 
@@ -484,9 +533,11 @@ impl Aether {
         self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
         let memory = self.assistant.memory();
-        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, self.conversation.get(), HISTORY_TURNS)).unwrap_or_default()
+        // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
+        let key = self.conversation_key();
+        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
             .into_iter().map(|t| (t.role, t.text)).collect();
-        if let Some(m) = &memory { let _ = record_turn(m, self.conversation.get(), "user", &user, crate::collector::now_ms()); }
+        if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, voice) {
             Some(r) => r,
@@ -507,6 +558,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
+                let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
                 self.state(if dangerous { "peligro" } else { "esperando" });
@@ -514,6 +566,8 @@ impl Aether {
                     format!("Por seguridad, lo peligroso solo lo autorizo si lo escribes: teclea exactamente {MAX_PHRASE}. Por voz solo puedes decir «no».")
                 } else if save {
                     "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if typed {
+                    "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
                     "Por seguridad, esto (tocar GitHub o ampliar dónde puedo actuar) solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 }
@@ -556,6 +610,10 @@ impl Aether {
             Pending::Action { token, proposal, then, .. } => match self.assistant.execute_action(&token, &proposal, confirmation) {
                 Ok(out) => {
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
+                    // A restarted mission agent runs in a new terminal: the mission follows it.
+                    if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
+                        self.mission_restarted(&proposal.target_session, new);
+                    }
                     let mut msg = format!("Hecho. {}", out.message);
                     if proposal.launch.profile.is_some() { msg.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
                     if let (Some(then), Some(id)) = (then, out.spawned) {
@@ -1091,10 +1149,21 @@ impl Aether {
         Ok((task, danger, confirm_only))
     }
 
-    fn start_agent(&self, call: &Call) -> ToolOutcome {
-        let (task, danger, confirm_only) = match self.first_task("start_agent", &call.text("task")) {
-            Ok(checked) => checked,
-            Err(refused) => return refused,
+    fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, false) }
+
+    /// `start_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it start
+    /// the agent alone (a command the user typed: `direct`). Only there may the call carry no `task` at all (a `/new`
+    /// with nothing after the folder): the agent then opens without one, which the card says, and nothing is typed into
+    /// it. The model's calls, and an empty task from anyone, still get the task question (`first_task`).
+    fn start_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+        let without_task = always_ask && call.args.get("task").is_none();
+        let (task, danger, confirm_only) = if without_task {
+            (None, Vec::new(), true)
+        } else {
+            match self.first_task("start_agent", &call.text("task")) {
+                Ok((task, danger, confirm_only)) => (Some(task), danger, confirm_only),
+                Err(refused) => return refused,
+            }
         };
         let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // A model with no program says which program serves it ("opus" is Claude Code, "astra" is Codex).
@@ -1112,13 +1181,18 @@ impl Aether {
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
         };
-        let then = Some(Followup { task, automatic: false });
-        self.act_with(raw, then, danger, confirm_only)
+        match task {
+            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask),
+            None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
+        }
     }
 
-    fn act(&self, raw: RawProposal, then: Option<Followup>) -> ToolOutcome { self.act_with(raw, then, vec![], false) }
-
     fn act_with(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool) -> ToolOutcome {
+        self.act_noted(raw, then, extra_danger, confirm_only, None)
+    }
+
+    /// `act_with`; `note` follows what it does, on the card and in the question (a start with no task says so).
+    fn act_noted(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>) -> ToolOutcome {
         self.state("actuando");
         let (pending, rejected, auto) = self.assistant.propose_with(&raw, None, confirm_only);
         if let Some(done) = auto {
@@ -1137,8 +1211,14 @@ impl Aether {
             let what = what_it_does(&p.proposal, &p.target_label);
             let mut danger = p.danger.clone();
             danger.extend(extra_danger);
-            let what = match &then { Some(t) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)), None => what };
+            let what = match (&then, note) {
+                (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)),
+                (None, Some(note)) => format!("{what} {note}"),
+                (None, None) => what,
+            };
             let question = self.ask_text(&what, &danger);
+            // The card also shows what a key answers; the spoken question stays one sentence.
+            let what = format!("{what}{}", screen_block(&p.screen));
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
             *self.pending.lock().unwrap() = Some(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });
@@ -1169,7 +1249,7 @@ impl Aether {
         let wait = self.task_wait;
         let epoch = self.epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
-        let conversation = self.conversation.get().cloned();
+        let conversation = self.conversation_key();
         std::thread::spawn(move || {
             let say = |text: &str| {
                 if let Some(m) = assistant.memory() { let _ = record_turn(&m, conversation.as_ref(), "aether", text, crate::collector::now_ms()); }
@@ -1228,6 +1308,7 @@ impl Aether {
         let what = op_summary(&op);
         let question = self.ask_text(&what, &danger);
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
+        let what = format!("{what}{}", op_details(&op));
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at });
@@ -1304,12 +1385,22 @@ impl Aether {
         if crate::assistant::actions::under_root(&folder.to_string_lossy(), &self.roots()).is_some() { Ok(()) } else { Err("esa carpeta no está dentro de tus raíces de trabajo".into()) }
     }
 
-    /// Runs an operation. The audit row goes in first; with no audit log nothing runs.
+    /// Runs an operation. The audit row goes in first; with no audit log nothing runs. `/merge` and `/discard` read
+    /// everything again before that row (`merge_ready`, `discard_ready`): a check that stops them runs nothing and,
+    /// like any refusal, writes no row.
     fn run_op(&self, op: &Op, approved: bool) -> Result<String, String> {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
+        if op.typed_only() && !approved {
+            return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
+        }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
+        match op {
+            Op::MergeMission(m) => self.merge_ready(m)?,
+            Op::DiscardMission(d) => self.discard_ready(d)?,
+            _ => {}
+        }
         let id = uuid::Uuid::new_v4().to_string();
         memory.audit_insert(&crate::persistence::AuditEntry {
             id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: op.kind().into(), target_session: Some(clean(&op.target(), 300)),
@@ -1333,6 +1424,8 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
+            Op::MergeMission(m) => self.run_merge(m),
+            Op::DiscardMission(d) => self.run_discard(d),
         };
         let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
         result

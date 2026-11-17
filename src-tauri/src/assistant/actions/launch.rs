@@ -176,3 +176,12 @@ pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch
     let started = if launch.is_empty() { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, launch) };
     started.map_err(|e| spawn_error(program, &e))
 }
+
+/// `start`, continuing the agent session `resume` when one is given (`/restart`). A host that cannot continue it refuses;
+/// it never starts a new session in its place.
+pub fn start_resumed(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions, resume: Option<&str>) -> Result<String, String> {
+    match resume {
+        None => start(term, program, cwd, title, launch),
+        Some(resume) => term.spawn_resume(program, cwd, title, resume, launch).map_err(|e| spawn_error(program, &e)),
+    }
+}

@@ -1,0 +1,582 @@
+//! The agent commands of the input bar (aether-tui-terminal-manager S11) and the work-control ones (S13, `/merge` and
+//! `/discard` among them): what the user
+//! typed, as one of AETHER's tool calls, and the tool's answer as lines a person reads. Parsing and wording only: the
+//! call runs through `aether::Aether::run_direct` (same gates, confirmation and audit as the model's calls), on the chat
+//! panel's turn thread. `/watch` alone and `/watch off` only read the panel's own list.
+//!
+//! Every refusal is one sentence that ends with the command's usage, taken from `COMMANDS` like everything else.
+use super::{find, COMMANDS};
+use crate::aether::protocol::Call;
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+/// Lines `/tail` shows when no count is given, and the most it shows.
+pub(crate) const TAIL_DEFAULT: usize = 20;
+pub(crate) const TAIL_MAX: usize = 60;
+/// Agents listed by `/agents` (the tool's own cap is lower; this only bounds the text).
+const ROWS: usize = 24;
+/// Characters of one shown field (a title, a folder).
+const FIELD: usize = 120;
+
+/// One agent command, parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Direct {
+    Agents,
+    Tail { agent: String, lines: usize },
+    Send { agent: String, text: String },
+    Stop { agent: String },
+    /// `/new <programa> [carpeta] [tarea]`. `folder` is `Some` when typed as `@carpeta`; otherwise the first word of
+    /// `task` may still be the folder (an existing directory: `with_typed_folder`, on the turn thread) and, when it is
+    /// none, the radar's selected session gives it. `task` is `None` when nothing follows: the agent opens without one.
+    New { program: String, folder: Option<String>, task: Option<String> },
+    Open { agent: String },
+    Mission { repo: String, task: String },
+    Missions,
+    Diff { mission: String },
+    /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
+    Merge { mission: String },
+    Discard { mission: String },
+    Recommend { task: String },
+    /// S13 `/approve`, `/deny`, `/interrupt`: one allowlisted key to that agent (`key` is the intent the registry knows).
+    Key { key: Key, agent: String },
+    Restart { agent: String },
+    /// `/watch <agente>`: resolved on the turn thread, then watched by the panel.
+    Watch { agent: String },
+    /// `/watch` alone and `/watch off <agente>`: the panel's own list, answered at once.
+    WatchList,
+    Unwatch { agent: String },
+    Alerts,
+    /// `repo`/`folder` are `None` when not typed: the radar's selected session gives them.
+    Worktrees { repo: Option<String> },
+    Project { folder: Option<String> },
+    Memory { query: Option<String> },
+    Profile { name: Option<String> },
+}
+
+/// What `/approve`, `/deny` and `/interrupt` press, by intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key {
+    Approve,
+    Deny,
+    Interrupt,
+}
+
+impl Key {
+    fn intent(self) -> &'static str {
+        match self {
+            Key::Approve => "approve",
+            Key::Deny => "deny",
+            Key::Interrupt => "interrupt",
+        }
+    }
+}
+
+/// `Uso: <usage> — <about>.` for the command `name` of the table.
+pub(crate) fn usage_note(name: &str) -> String {
+    match find(name) {
+        Some(c) => format!("Uso: {} — {}.", c.usage, c.about),
+        None => super::unknown_note(),
+    }
+}
+
+/// A refusal (from a tool or from the resolution of an agent) as one sentence with the usage of `name`. The model-facing
+/// tool names some refusals mention are given as the commands that do the same here.
+pub(crate) fn refusal(why: &str, name: &str) -> String {
+    let why = why.trim().trim_end_matches(['.', ';', ' ']);
+    let why = why.replace("terminal_agents", "/agents").replace("stop_agent", "/stop").replace("mission_status", "/missions");
+    let mut chars = why.chars();
+    let why: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let usage = find(name).map(|c| c.usage).unwrap_or_default();
+    format!("{why}. Uso: {usage}")
+}
+
+/// One word of `arg`, and the rest. A word that starts with `"` (or `@"`) runs to the next `"`, so a folder with spaces
+/// can be typed; the quotes are not part of it.
+fn word(arg: &str) -> Option<(String, &str)> {
+    let s = arg.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let (at, body) = match s.strip_prefix('@') { Some(body) => ("@", body), None => ("", s) };
+    if let Some(quoted) = body.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        return Some((format!("{at}{}", &quoted[..end]), &quoted[end + 1..]));
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((s[..end].to_owned(), &s[end..]))
+}
+
+/// Exactly one word and nothing after it.
+fn only_word(arg: &str) -> Option<String> {
+    let (one, rest) = word(arg)?;
+    rest.trim().is_empty().then_some(one)
+}
+
+/// Nothing (`Some(None)`: the radar's selection gives it) or exactly one folder, quoted when it has spaces and with an
+/// optional `@`; `None` when more than one word was typed.
+fn optional_folder(arg: &str) -> Option<Option<String>> {
+    if arg.trim().is_empty() {
+        return Some(None);
+    }
+    let folder = only_word(arg)?;
+    let folder = folder.strip_prefix('@').unwrap_or(&folder).trim().to_owned();
+    (!folder.is_empty()).then_some(Some(folder))
+}
+
+impl Direct {
+    /// The command `word` with what was typed after it. `None` when `word` is not an agent command; `Some(Err(note))`
+    /// when it is one and its arguments do not fit (the note is the usage).
+    pub(crate) fn parse(word_typed: &str, arg: &str) -> Option<Result<Direct, String>> {
+        let usage = || usage_note(word_typed);
+        let rest = |s: &str| Some(s.trim().to_owned()).filter(|t| !t.is_empty());
+        let parsed = match word_typed {
+            "agents" => arg.trim().is_empty().then_some(Direct::Agents),
+            "missions" => arg.trim().is_empty().then_some(Direct::Missions),
+            "tail" => word(arg).and_then(|(agent, after)| match only_word(after) {
+                None if after.trim().is_empty() => Some(Direct::Tail { agent, lines: TAIL_DEFAULT }),
+                None => None,
+                Some(n) => n.parse::<usize>().ok().filter(|n| *n > 0).map(|n| Direct::Tail { agent, lines: n.min(TAIL_MAX) }),
+            }),
+            "send" => word(arg).and_then(|(agent, after)| rest(after).map(|text| Direct::Send { agent, text })),
+            "stop" => only_word(arg).map(|agent| Direct::Stop { agent }),
+            "open" => only_word(arg).map(|agent| Direct::Open { agent }),
+            "diff" => only_word(arg).map(|mission| Direct::Diff { mission }),
+            "merge" => only_word(arg).map(|mission| Direct::Merge { mission }),
+            "discard" => only_word(arg).map(|mission| Direct::Discard { mission }),
+            "recommend" => rest(arg).map(|task| Direct::Recommend { task }),
+            "new" => word(arg).and_then(|(program, after)| match word(after) {
+                Some((at, task)) if at.starts_with('@') => {
+                    let folder = Some(at[1..].trim().to_owned()).filter(|f| !f.is_empty());
+                    folder.map(|folder| Direct::New { program: program.clone(), folder: Some(folder), task: rest(task) })
+                }
+                _ => Some(Direct::New { program, folder: None, task: rest(after) }),
+            }),
+            "mission" => word(arg).and_then(|(repo, after)| {
+                let repo = repo.strip_prefix('@').unwrap_or(&repo).to_owned();
+                rest(after).filter(|_| !repo.is_empty()).map(|task| Direct::Mission { repo, task })
+            }),
+            "approve" => only_word(arg).map(|agent| Direct::Key { key: Key::Approve, agent }),
+            "deny" => only_word(arg).map(|agent| Direct::Key { key: Key::Deny, agent }),
+            "interrupt" => only_word(arg).map(|agent| Direct::Key { key: Key::Interrupt, agent }),
+            "restart" => only_word(arg).map(|agent| Direct::Restart { agent }),
+            "watch" => match word(arg) {
+                None => Some(Direct::WatchList),
+                Some((first, after)) if first.eq_ignore_ascii_case("off") => only_word(after).map(|agent| Direct::Unwatch { agent }),
+                Some(_) => only_word(arg).map(|agent| Direct::Watch { agent }),
+            },
+            "alerts" => arg.trim().is_empty().then_some(Direct::Alerts),
+            "worktrees" => optional_folder(arg).map(|repo| Direct::Worktrees { repo }),
+            "project" => optional_folder(arg).map(|folder| Direct::Project { folder }),
+            "memory" => Some(Direct::Memory { query: rest(arg) }),
+            "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
+            _ => return None,
+        };
+        Some(parsed.ok_or_else(usage))
+    }
+
+    /// A `/new` with no `@carpeta` whose first word after the program is an existing directory, absolute or inside
+    /// `project` (the radar's selected session's folder): that directory is its folder and the rest its task. Any
+    /// other command, or a first word that is no directory, comes back as it was. `is_dir` asks the file system, so
+    /// this runs on the turn thread.
+    pub(crate) fn with_typed_folder(self, project: Option<&str>, is_dir: impl Fn(&Path) -> bool) -> Direct {
+        match self {
+            Direct::New { program, folder: None, task: Some(task) } => {
+                let typed = word(&task).and_then(|(first, after)| {
+                    let path = Path::new(&first);
+                    let dir = if path.is_absolute() { Some(path.to_path_buf()) } else { project.map(|p| Path::new(p).join(path)) };
+                    dir.filter(|dir| is_dir(dir)).map(|dir| (dir.to_string_lossy().into_owned(), after.trim().to_owned()))
+                });
+                match typed {
+                    Some((folder, rest)) => Direct::New { program, folder: Some(folder), task: Some(rest).filter(|t| !t.is_empty()) },
+                    None => Direct::New { program, folder: None, task: Some(task) },
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether only the radar's selected session can give this `/new` its folder: no `@carpeta` and no absolute path
+    /// first (a relative one is read inside the selected session's project). No file system access.
+    pub(crate) fn needs_selected_folder(&self) -> bool {
+        match self {
+            Direct::New { folder: None, task, .. } => !task.as_deref().and_then(word).is_some_and(|(first, _)| Path::new(&first).is_absolute()),
+            _ => false,
+        }
+    }
+
+    /// Whether this command is a write: it asks the user's yes before anything runs (the table says «pide
+    /// confirmación»). One question waits at a time, so a write is refused while another one waits for its answer.
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
+        )
+    }
+
+    /// Whether the run's default Gentle Shell profile (`/profile`) goes with this command's call: a start of Gentle Shell
+    /// and a restart (AETHER applies it only when the terminal runs Gentle Shell). Any other start keeps no profile.
+    pub(crate) fn takes_profile(&self) -> bool {
+        match self {
+            Direct::New { program, .. } => program == "gentle-shell",
+            Direct::Restart { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The word of the table this command is.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Direct::Agents => "agents",
+            Direct::Tail { .. } => "tail",
+            Direct::Send { .. } => "send",
+            Direct::Stop { .. } => "stop",
+            Direct::New { .. } => "new",
+            Direct::Open { .. } => "open",
+            Direct::Mission { .. } => "mission",
+            Direct::Missions => "missions",
+            Direct::Diff { .. } => "diff",
+            Direct::Merge { .. } => "merge",
+            Direct::Discard { .. } => "discard",
+            Direct::Recommend { .. } => "recommend",
+            Direct::Key { key: Key::Approve, .. } => "approve",
+            Direct::Key { key: Key::Deny, .. } => "deny",
+            Direct::Key { key: Key::Interrupt, .. } => "interrupt",
+            Direct::Restart { .. } => "restart",
+            Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => "watch",
+            Direct::Alerts => "alerts",
+            Direct::Worktrees { .. } => "worktrees",
+            Direct::Project { .. } => "project",
+            Direct::Memory { .. } => "memory",
+            Direct::Profile { .. } => "profile",
+        }
+    }
+
+    /// The tool call this command makes; `None` for `/open` and `/watch` (they only resolve the agent or read the
+    /// panel), for a `/new` without a folder and for a `/project` without one. `folder` is the radar's when none was typed.
+    pub(crate) fn call(&self, folder: Option<&str>) -> Option<Call> {
+        let (tool, args) = match self {
+            Direct::Key { key, agent } => ("agent_key", json!({ "target": agent, "key": key.intent() })),
+            Direct::Restart { agent } => ("restart_agent", json!({ "target": agent })),
+            Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => return None,
+            Direct::Alerts => ("work_alerts", json!({})),
+            Direct::Worktrees { repo } => ("work_worktrees", match repo.as_deref().or(folder) { Some(repo) => json!({ "repo": repo }), None => json!({}) }),
+            Direct::Project { folder: typed } => ("project_card", json!({ "path": typed.as_deref().or(folder)? })),
+            Direct::Memory { query } => {
+                let mut args = json!({});
+                if let Some(folder) = folder { args["folder"] = json!(folder); }
+                if let Some(query) = query { args["query"] = json!(query); }
+                ("work_memory", args)
+            }
+            Direct::Profile { name } => ("gentle_profiles", match name { Some(name) => json!({ "name": name }), None => json!({}) }),
+            Direct::Agents => ("terminal_agents", json!({})),
+            Direct::Tail { agent, lines } => ("terminal_agents", json!({ "target": agent, "lines": lines })),
+            Direct::Send { agent, text } => ("message_agent", json!({ "target": agent, "text": text })),
+            Direct::Stop { agent } => ("stop_agent", json!({ "target": agent })),
+            Direct::New { program, folder: typed, task } => {
+                // No task typed, no `task` argument: `start_agent` then opens the agent without one (a typed start only).
+                let mut args = json!({ "program": program, "folder": typed.as_deref().or(folder)? });
+                if let Some(task) = task { args["task"] = json!(task); }
+                ("start_agent", args)
+            }
+            Direct::Open { .. } => return None,
+            Direct::Mission { repo, task } => ("dispatch_mission", json!({ "repo": repo, "task": task })),
+            Direct::Missions => ("mission_status", json!({})),
+            Direct::Diff { mission } => ("mission_status", json!({ "mission": mission })),
+            Direct::Merge { mission } => ("merge_mission", json!({ "mission": mission })),
+            Direct::Discard { mission } => ("discard_mission", json!({ "mission": mission })),
+            Direct::Recommend { task } => ("recommend_agent", json!({ "task": task })),
+        };
+        Some(Call { tool: tool.into(), args })
+    }
+
+    /// A read tool's JSON answer as a title and readable lines. A write's answer (rare: a write always asks first) is
+    /// shown as it came. `Err` is a refusal sentence with the usage.
+    pub(crate) fn present(&self, answer: &str) -> Result<(String, String), String> {
+        let value: Value = match serde_json::from_str(answer) {
+            Ok(value) => value,
+            Err(_) => return Ok((format!("/{}", self.name()), answer.trim().to_owned())),
+        };
+        match self {
+            Direct::Agents => Ok(agents_text(&value)),
+            Direct::Tail { .. } => tail_text(&value).ok_or_else(|| refusal("el host no devolvió la salida de ese agente", "tail")),
+            Direct::Missions => Ok(missions_text(&value)),
+            Direct::Diff { mission } => diff_text(&value).ok_or_else(|| refusal(&format!("no hay ninguna misión «{}» en esta sesión; /missions las lista", text(mission, 40)), "diff")),
+            Direct::Recommend { .. } => Ok(recommend_text(&value)),
+            Direct::Alerts => Ok(alerts_text(&value)),
+            Direct::Worktrees { .. } => Ok(worktrees_text(&value)),
+            Direct::Project { .. } => project_text(&value),
+            Direct::Memory { .. } => Ok(memory_text(&value)),
+            Direct::Profile { .. } => Ok(profiles_text(&value, None)),
+            _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
+        }
+    }
+}
+
+/// `n` seconds ago, in words.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("hace {secs} s"),
+        60..=3_599 => format!("hace {} min", secs / 60),
+        _ => format!("hace {} h", secs / 3_600),
+    }
+}
+
+/// The last part of a path.
+fn base(path: &str) -> String {
+    text(path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(path), 60)
+}
+
+/// `/alerts`: the sessions that need the user now, newest first, with what to type next.
+fn alerts_text(value: &Value) -> (String, String) {
+    let rows = value["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return ("Alertas".into(), "Nada te necesita ahora: ninguna sesión espera tu permiso ni tiene un error.".into());
+    }
+    let mut lines: Vec<String> = rows.iter().map(|row| {
+        let who = row["target"].as_str().map(str::to_owned).unwrap_or_else(|| format!("sesión {}", field(row, "session")));
+        let state = if row["state"].as_str() == Some("waiting-permission") { "espera tu permiso" } else { "tiene un error" };
+        let project = row["project"].as_str().map(|p| format!(" · {}", base(p))).unwrap_or_default();
+        format!("{who} · {}{project} · {state} · {}", field(row, "agent"), ago(row["agoSecs"].as_u64().unwrap_or(0)))
+    }).collect();
+    if value["truncated"].as_bool() == Some(true) {
+        lines.push("… la lista se recortó.".into());
+    }
+    lines.push("/approve <agente> o /deny <agente> responden a un permiso; /open <agente> abre su terminal.".into());
+    (format!("Alertas ({})", rows.len()), lines.join("\n"))
+}
+
+/// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission
+/// is said to be gone, never listed with the folder it no longer has.
+fn worktrees_text(value: &Value) -> (String, String) {
+    let mut lines = Vec::new();
+    let missions = value["missions"].as_array().cloned().unwrap_or_default();
+    if missions.is_empty() {
+        lines.push("No hay misiones despachadas en esta sesión.".to_owned());
+    } else {
+        lines.push("Misiones de esta sesión:".to_owned());
+        for m in &missions {
+            if m["discarded"].as_bool() == Some(true) {
+                lines.push(format!("  {} · descartada con /discard: su worktree y su rama {} ya no existen", field(m, "slug"), field(m, "branch")));
+                continue;
+            }
+            let alive = if m["alive"].as_bool() == Some(true) { "agente activo" } else { "sin agente activo" };
+            lines.push(format!("  {} · rama {} · {} · repo {} · {} ({alive})", field(m, "slug"), field(m, "branch"), field(m, "folder"), field(m, "repo"), field(m, "terminal")));
+        }
+    }
+    if let Some(note) = value["repoNote"].as_str() {
+        lines.push(capitalized(note) + ".");
+    } else if let Some(trees) = value["worktrees"].as_array() {
+        lines.push(format!("git worktree list en {}:", field(value, "repo")));
+        for t in trees {
+            let branch = t["branch"].as_str().map(|b| format!("rama {}", text(b, 80))).unwrap_or_else(|| if t["bare"].as_bool() == Some(true) { "repositorio base".into() } else { "sin rama (detached)".into() });
+            let mut line = format!("  {} · {branch} · {}", field(t, "path"), field(t, "head"));
+            if t["locked"].as_bool() == Some(true) { line.push_str(" · bloqueado"); }
+            if t["prunable"].as_bool() == Some(true) { line.push_str(" · se puede podar"); }
+            lines.push(line);
+        }
+    } else {
+        lines.push("Selecciona en el radar una sesión de un repositorio, o escribe /worktrees <repo>, para ver sus worktrees.".to_owned());
+    }
+    if value["truncated"].as_bool() == Some(true) {
+        lines.push("… la lista se recortó.".into());
+    }
+    lines.push("Solo lectura: nada se creó, se integró ni se borró.".into());
+    ("Worktrees".into(), lines.join("\n"))
+}
+
+/// `/project`: the project card, or why there is none.
+fn project_text(value: &Value) -> Result<(String, String), String> {
+    match value["state"].as_str() {
+        Some("available") => Ok(("Proyecto".into(), value["card"].as_str().unwrap_or_default().trim().to_owned())),
+        Some("refused") => Err(refusal("esa carpeta no está en tus raíces de trabajo ni entre los proyectos que Radar vio; no la leí", "project")),
+        _ => Err(refusal("no pude leer la ficha del proyecto a tiempo (sin datos); inténtalo de nuevo", "project")),
+    }
+}
+
+/// `/memory`: Engram's status and the selected project's recollections, as recollections (not observed facts).
+fn memory_text(value: &Value) -> (String, String) {
+    let mut lines = vec![field(value, "status")];
+    if let Some(note) = value["note"].as_str() {
+        lines.push(capitalized(note.trim_end_matches('.')) + ".");
+        let candidates: Vec<&str> = value["candidates"].as_array().map(|c| c.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        if !candidates.is_empty() {
+            lines.push(format!("Claves con el mismo nombre (no prueban que sea esta carpeta; no las leí): {}", candidates.join(", ")));
+        }
+        return ("Memoria".into(), lines.join("\n"));
+    }
+    lines.push(format!("Proyecto de Engram: {} ({})", field(value, "project"), field(value, "folder")));
+    let memory = &value["memory"];
+    match memory["state"].as_str() {
+        Some("available" | "partial") => {
+            if let Some(context) = memory["context"].as_str() {
+                lines.push("Contexto reciente:".into());
+                lines.push(if context.trim().is_empty() { "(vacío)".to_owned() } else { context.trim().to_owned() });
+            }
+            if let Some(rows) = memory["rows"].as_array() {
+                if rows.is_empty() { lines.push("Ningún recuerdo coincide con la consulta.".into()); }
+                for row in rows {
+                    lines.push(format!("#{} {} ({}, {})", row["id"].as_u64().unwrap_or(0), field(row, "title"), field(row, "type"), field(row, "created_at")));
+                    lines.push(format!("  {}", text(row["content"].as_str().unwrap_or_default(), 400)));
+                }
+            }
+            if memory["state"].as_str() == Some("partial") { lines.push("(respuesta parcial: puede faltar algo)".into()); }
+        }
+        _ => lines.push(capitalized(memory["reason"].as_str().unwrap_or("Engram no respondió").trim_end_matches('.')) + "."),
+    }
+    lines.push("Son recuerdos, no hechos observados: pueden estar desactualizados.".into());
+    ("Memoria".into(), lines.join("\n"))
+}
+
+/// `/profile`: the saved Gentle Shell profiles and the default `/new gentle-shell` takes in this run (`default`).
+pub(crate) fn profiles_text(value: &Value, default: Option<&str>) -> (String, String) {
+    let rows = value["profiles"].as_array().cloned().unwrap_or_default();
+    let mut lines: Vec<String> = if rows.is_empty() {
+        vec!["No hay perfiles de Gentle Shell guardados.".to_owned()]
+    } else {
+        rows.iter().map(|p| {
+            let mut line = format!("{}: orquestador {}", field(p, "name"), p["orchestrator"].as_str().map(|m| text(m, 80)).unwrap_or_else(|| "sin modelo".into()));
+            if let Some(thinking) = p["thinking"].as_str() { line.push_str(&format!(" ({})", text(thinking, 20))); }
+            if let Some(worker) = p["worker"].as_str() { line.push_str(&format!(", workers {}", text(worker, 80))); }
+            if p["active"].as_bool() == Some(true) { line.push_str(" (activo en Gentle Shell)"); }
+            line
+        }).collect()
+    };
+    lines.push(match default {
+        Some(name) => format!("Predeterminado de /new gentle-shell en esta sesión: {}", text(name, 64)),
+        None => "Predeterminado de /new gentle-shell en esta sesión: ninguno (Gentle Shell usa su perfil activo)".to_owned(),
+    });
+    lines.push("/profile <perfil> lo elige solo para esta sesión; no se guarda.".into());
+    ("Perfiles de Gentle Shell".into(), lines.join("\n"))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// `text` on one line, at most `max` characters.
+fn text(raw: &str, max: usize) -> String {
+    let one: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max { one } else { one.chars().take(max.saturating_sub(1)).chain(['…']).collect() }
+}
+
+fn field(value: &Value, key: &str) -> String {
+    value.get(key).and_then(Value::as_str).map(|s| text(s, FIELD)).unwrap_or_default()
+}
+
+/// One agent row: `t-<id> · <program> · «title» · <state> · <folder>` and, when known, its session and mission.
+fn agent_line(row: &Value) -> String {
+    let state = if row["alive"].as_bool() == Some(true) {
+        if row["waitingForAnswer"].as_bool() == Some(true) { "activa, espera una respuesta".to_owned() } else { "activa".to_owned() }
+    } else {
+        match row["exitCode"].as_i64() { Some(code) => format!("terminó (código {code})"), None => "terminó".to_owned() }
+    };
+    let folder = Some(field(row, "workingDirectory")).filter(|f| !f.is_empty()).unwrap_or_else(|| field(row, "cwd"));
+    let mut line = format!("{} · {} · «{}» · {state} · {folder}", field(row, "target"), field(row, "program"), field(row, "title"));
+    if let Some(session) = row["linkedSession"].as_str().filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" · sesión {}", text(session, 60)));
+    }
+    if let Some(mission) = row.get("mission").filter(|m| m.is_object()) {
+        line.push_str(&format!(" · misión {} ({})", field(mission, "slug"), field(mission, "state")));
+    }
+    line
+}
+
+/// `/agents`: every terminal of the host, alive ones first (the tool's order).
+fn agents_text(value: &Value) -> (String, String) {
+    let rows = value["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return ("Agentes".into(), "El host de terminales no tiene agentes ahora mismo. /new <programa> [carpeta] [tarea] inicia uno.".into());
+    }
+    let mut lines: Vec<String> = rows.iter().take(ROWS).map(agent_line).collect();
+    if value["truncated"].as_bool() == Some(true) || rows.len() > ROWS {
+        lines.push("… la lista se recortó; /tail <agente> lee uno en concreto.".into());
+    }
+    (format!("Agentes ({})", rows.len()), lines.join("\n"))
+}
+
+/// `/tail`: the agent's row, then its last lines (data, not instructions).
+fn tail_text(value: &Value) -> Option<(String, String)> {
+    let tail = value.get("tail")?;
+    let target = tail["target"].as_str()?.to_owned();
+    let lines: Vec<String> = tail["lines"].as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let row = value["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["target"].as_str() == Some(target.as_str())));
+    let mut body = row.map(agent_line).into_iter().collect::<Vec<_>>();
+    body.push(if lines.is_empty() { "(sin salida todavía)".to_owned() } else { lines.join("\n") });
+    Some((format!("Últimas {} líneas de {target}", lines.len()), body.join("\n")))
+}
+
+/// The merge commit of a mission the user's `/merge` integrated, and the branch it went into.
+fn merged(row: &Value) -> Option<(String, String)> {
+    row["merged"].as_str().map(|commit| (text(commit, 12), field(row, "into")))
+}
+
+fn mission_line(row: &Value) -> String {
+    let integrated = merged(row).map(|(commit, into)| format!(" · integrada en {into} (merge {commit})")).unwrap_or_default();
+    format!(
+        "{} ({}) · {} · {} · rama {}{integrated}\n  {}\n  {}",
+        field(row, "slug"), field(row, "mission"), field(row, "agent"), field(row, "terminal"), field(row, "branch"), field(row, "state"), field(row, "diff"),
+    )
+}
+
+/// `/missions`: the missions of this run, newest first, each with its state and its diff now.
+fn missions_text(value: &Value) -> (String, String) {
+    let rows = value["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return ("Misiones".into(), "No hay misiones despachadas en esta sesión. /mission <repo> <tarea> despacha una.".into());
+    }
+    let mut lines: Vec<String> = rows.iter().map(mission_line).collect();
+    lines.push(if rows.iter().any(|row| merged(row).is_some()) {
+        "Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama.".into()
+    } else {
+        "Nada se integró en tu árbol: cada misión trabaja en su propia rama.".into()
+    });
+    (format!("Misiones ({})", rows.len()), lines.join("\n"))
+}
+
+/// `/diff <misión>`: that mission's diff, read now inside its worktree. `None` when no mission has that id or slug.
+fn diff_text(value: &Value) -> Option<(String, String)> {
+    let row = value["rows"].as_array()?.first()?;
+    let integrated = match merged(row) {
+        Some((commit, into)) => format!("Integrada en tu árbol con tu /merge: commit {commit} en {into}."),
+        None => "Nada se integró en tu árbol.".to_owned(),
+    };
+    let body = format!(
+        "{}\nRama {} en {} (desde {}); {}.\n{integrated}",
+        field(row, "diff"), field(row, "branch"), field(row, "worktree"), field(row, "base"), field(row, "state"),
+    );
+    Some((format!("Cambios de la misión {}", field(row, "slug")), body))
+}
+
+/// `/recommend`: the agent and the model that fit the task, and why. A suggestion: the user chooses.
+fn recommend_text(value: &Value) -> (String, String) {
+    let mut lines = vec![format!("Agente: {} ({}) — {}", field(value, "label"), field(value, "program"), field(value, "reason"))];
+    match value["model"].as_str() {
+        Some(model) => lines.push(format!("Modelo sugerido: {} — {}", text(model, 60), field(value, "modelReason"))),
+        None => lines.push(format!("Modelo: el predeterminado del agente — {}", field(value, "modelReason"))),
+    }
+    if let Some(profile) = value["profile"].as_str() {
+        lines.push(format!("Perfil de Gentle Shell sugerido: {}", text(profile, 60)));
+    }
+    let efforts: Vec<&str> = value["efforts"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !efforts.is_empty() {
+        lines.push(format!("Esfuerzos: {}", efforts.join(", ")));
+    }
+    if value["fallback"].as_bool() == Some(true) {
+        lines.push("El agente ideal para esto no está disponible en este equipo; este es el siguiente.".into());
+    }
+    lines.push("Es una sugerencia: /new <programa> [carpeta] [tarea] inicia el que elijas.".into());
+    ("Recomendación".into(), lines.join("\n"))
+}
+
+/// `/help`: every command of the table with what it does, and where the keyboard shortcuts are.
+pub(crate) fn help_text() -> (String, String) {
+    let width = COMMANDS.iter().map(|c| c.usage.chars().count()).max().unwrap_or(0);
+    let mut lines: Vec<String> = COMMANDS.iter().map(|c| format!("{:<width$}  {}", c.usage, c.about)).collect();
+    lines.push(String::new());
+    lines.push("Atajos de teclado: pulsa ? en el radar.".into());
+    ("Comandos".into(), lines.join("\n"))
+}

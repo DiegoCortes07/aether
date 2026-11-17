@@ -1228,12 +1228,14 @@ impl Assistant {
         self.execute_action(&p.token, &p.proposal, None)
     }
 
-    /// The user clicked "Autorizar".
+    /// The user clicked "Autorizar". Who waits at a permission prompt is read again now, from the same events
+    /// `propose_with` read, so an answer key is pressed only while its agent still waits.
     pub fn execute_action(&self, token: &str, proposal: &actions::Proposal, confirmation: Option<&str>) -> Result<actions::ActionOutcome, AssistantError> {
         let term = self.terminals.lock().unwrap().clone()
             .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
         let memory = self.memory.lock().unwrap().clone();
-        self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), crate::collector::now_ms())
+        let waiting = waiting_sessions(&self.store.snapshot());
+        self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 
     /// The user clicked "Rechazar".

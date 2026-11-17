@@ -13,7 +13,15 @@ fn the_table_is_well_formed() {
         assert!(!seen.contains(&c.name), "duplicate {}", c.name);
         seen.push(c.name);
     }
-    assert_eq!(seen, ["provider", "key", "login", "model", "effort", "clear"], "the commands that exist today");
+    assert_eq!(
+        seen,
+        [
+            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+            "approve", "deny", "interrupt", "restart", "watch", "alerts", "worktrees", "project", "memory", "profile",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "cost", "usage", "clear",
+        ],
+        "the commands that exist today, `clear` last"
+    );
 }
 
 #[test]
@@ -21,7 +29,8 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile"], "every match, in table order");
+    assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
 }
 
@@ -70,7 +79,8 @@ fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
 
 #[test]
 fn the_list_draws_every_command_with_the_cursor_on_the_chosen_one_and_the_usage_draws_one_row() {
-    let rows = drawn(60, 10, Rect::new(0, 1, 60, 8), &Preview::for_line("", 1).unwrap());
+    let tall = COMMANDS.len() as u16 + 2;
+    let rows = drawn(100, tall + 2, Rect::new(0, 1, 100, tall), &Preview::for_line("", 1).unwrap());
     assert!(rows[1].contains("Comandos"), "{rows:?}");
     for (i, c) in COMMANDS.iter().enumerate() {
         assert!(rows[2 + i].contains(&format!("/{}", c.name)) && rows[2 + i].contains(c.about), "{}", rows[2 + i]);
@@ -105,11 +115,37 @@ fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
 #[test]
 fn every_name_in_the_table_is_found_and_a_proper_prefix_is_not() {
     // The key machine runs Enter on a word `find` knows and completes any other one `matching` lists.
+    // `mission` is both a command and a proper prefix of `missions`: that prefix finds its own command, never the longer one.
     for c in &COMMANDS {
         assert_eq!(find(c.name), Some(c));
-        assert!(find(&c.name[..c.name.len() - 1]).is_none(), "{}", c.name);
-        assert!(matching(&c.name[..c.name.len() - 1]).contains(&c), "{}", c.name);
+        let prefix = &c.name[..c.name.len() - 1];
+        assert!(find(prefix).is_none_or(|other| other.name == prefix), "{}", c.name);
+        assert!(matching(prefix).contains(&c), "{}", c.name);
     }
+    assert_eq!(find("mission").map(|c| c.name), Some("mission"));
+    assert_eq!(find("missions").map(|c| c.name), Some("missions"));
+}
+
+#[test]
+fn the_agent_commands_say_their_arguments_and_which_ones_ask_for_confirmation() {
+    // S11: the usage of every direct command, as the popup and the refusals show it.
+    let usage = |name: &str| find(name).map(|c| (c.usage, c.takes_args));
+    assert_eq!(usage("agents"), Some(("/agents", false)));
+    assert_eq!(usage("tail"), Some(("/tail <agente> [n]", true)));
+    assert_eq!(usage("send"), Some(("/send <agente> <texto>", true)));
+    assert_eq!(usage("stop"), Some(("/stop <agente>", true)));
+    assert_eq!(usage("new"), Some(("/new <programa> [carpeta] [tarea]", true)));
+    assert_eq!(usage("open"), Some(("/open <agente>", true)));
+    assert_eq!(usage("mission"), Some(("/mission <repo> <tarea>", true)));
+    assert_eq!(usage("missions"), Some(("/missions", false)));
+    assert_eq!(usage("diff"), Some(("/diff <misión>", true)));
+    assert_eq!(usage("recommend"), Some(("/recommend <tarea>", true)));
+    assert_eq!(usage("help"), Some(("/help", false)));
+    assert_eq!(usage("status"), Some(("/status", false)));
+    for write in ["send", "stop", "new", "mission"] {
+        assert!(find(write).unwrap().about.contains("pide confirmación"), "{write}");
+    }
+    assert_eq!(COMMANDS.last().map(|c| c.name), Some("clear"), "the key machine's tests expect `clear` last");
 }
 
 // ---- T3 (S10): /model <nombre> and the hint row with the valid models ---------------------------------------------

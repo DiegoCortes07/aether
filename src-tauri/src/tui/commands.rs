@@ -4,7 +4,13 @@
 //!
 //! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
 //! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
-//! and fails when a listed command is answered by none of them.
+//! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
+//! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
+//! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
+//! `/memory`, `/profile`)
+//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). The
+//! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
+//! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
 use super::theme;
 use super::tree::CURSOR;
@@ -14,6 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
+pub(crate) mod conversation;
+pub(crate) mod direct;
 #[cfg(test)]
 mod tests;
 
@@ -33,12 +41,48 @@ pub(crate) struct Command {
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
 
-pub(crate) const COMMANDS: [Command; 6] = [
+/// `clear` stays the last row: the key machine's tests walk the table up to it.
+pub(crate) const COMMANDS: [Command; 41] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
+    Command { name: "help", usage: "/help", about: "lista los comandos y dónde ver los atajos", takes_args: false },
+    Command { name: "status", usage: "/status", about: "proveedor, modelo, terminales, misiones y preguntas pendientes", takes_args: false },
+    Command { name: "agents", usage: "/agents", about: "lista los agentes del host de terminales", takes_args: false },
+    Command { name: "tail", usage: "/tail <agente> [n]", about: "últimas líneas de un agente (20; máximo 60)", takes_args: true },
+    Command { name: "send", usage: "/send <agente> <texto>", about: "escribe a un agente (pide confirmación)", takes_args: true },
+    Command { name: "stop", usage: "/stop <agente>", about: "detiene un agente (pide confirmación)", takes_args: true },
+    Command { name: "new", usage: "/new <programa> [carpeta] [tarea]", about: "inicia un agente, con su tarea o sin ella (pide confirmación)", takes_args: true },
+    Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
+    Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
+    Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
+    Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
+    Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
+    Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
+    Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente y modelo para una tarea", takes_args: true },
+    Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
+    Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
+    Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
+    Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
+    Command { name: "worktrees", usage: "/worktrees [repo]", about: "worktrees de las misiones y del repositorio", takes_args: true },
+    Command { name: "project", usage: "/project [carpeta]", about: "ficha del proyecto: stack, ramas, commits y cambios", takes_args: true },
+    Command { name: "memory", usage: "/memory [consulta]", about: "estado de Engram y recuerdos del proyecto seleccionado", takes_args: true },
+    Command { name: "profile", usage: "/profile [perfil]", about: "perfiles de Gentle Shell y el de /new gentle-shell en esta sesión", takes_args: true },
+    Command { name: "reset", usage: "/reset", about: "empieza una conversación nueva; la anterior queda guardada (/resume)", takes_args: false },
+    Command { name: "resume", usage: "/resume [n|id]", about: "lista las conversaciones guardadas o vuelve a una", takes_args: true },
+    Command { name: "rename", usage: "/rename <título>", about: "cambia el título de la conversación actual", takes_args: true },
+    Command { name: "undo", usage: "/undo", about: "borra tu último mensaje y la respuesta de AETHER de la conversación guardada", takes_args: false },
+    Command { name: "compact", usage: "/compact", about: "resume la conversación con el modelo y sigue en una nueva con ese resumen", takes_args: false },
+    Command { name: "export", usage: "/export [archivo]", about: "guarda la conversación en un archivo Markdown nuevo (carpeta exports)", takes_args: true },
+    Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
+    Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
+    Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
+    Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
+    Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

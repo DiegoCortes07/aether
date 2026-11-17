@@ -19,6 +19,9 @@ pub struct Plan {
     pub branch: String,
     pub slug: String,
     pub commit_base: String,
+    /// The branch the repository had checked out when the mission was planned (`commit_base` is its tip then); `None`
+    /// on a detached `HEAD`. `/merge` integrates only into this branch.
+    pub source_branch: Option<String>,
 }
 
 /// A slug from free text: lowercase ASCII words joined by dashes, whole words up to `SLUG_MAX`; "mision" when
@@ -48,13 +51,13 @@ pub fn valid_slug(slug: &str) -> Result<(), String> {
 
 fn valid_shortid(id: &str) -> bool { id.len() == 6 && id.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) }
 
-fn is_commit_id(id: &str) -> bool { matches!(id.len(), 40 | 64) && id.chars().all(|c| c.is_ascii_hexdigit()) }
+pub(super) fn is_commit_id(id: &str) -> bool { matches!(id.len(), 40 | 64) && id.chars().all(|c| c.is_ascii_hexdigit()) }
 
-fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+pub(super) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), dir)
 }
 
-fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect() }
+pub(super) fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect() }
 
 fn exists_at_all(path: &Path) -> bool { std::fs::symlink_metadata(path).is_ok() }
 
@@ -93,7 +96,11 @@ pub fn plan(runner: &dyn Runner, repo: &Path, slug: &str, shortid: &str) -> Resu
     if exists_at_all(&path) { return Err(format!("ya existe la carpeta de la misión «{slug}»; no la toco")); }
     let branch = format!("aether/{slug}-{shortid}");
     if branch_tip(runner, &repo, &branch).is_some() { return Err(format!("ya existe la rama {branch}")); }
-    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base })
+    let source_branch = match git(runner, &repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Ok((0, out)) => out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned),
+        _ => None,
+    };
+    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch })
 }
 
 /// `git worktree add -b <branch> <path> <commit_base>`, after checking again that nothing appeared in between.
@@ -126,6 +133,17 @@ pub fn create(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
 /// Revalidate the exact created destination before granting its one-shot spawn scope.
 /// A nearby directory or a forged .git pointer is not a registered mission worktree.
 pub(crate) fn spawn_scope(runner: &dyn Runner, plan: &Plan) -> Result<String, String> {
+    let container = registered(runner, plan)?;
+    let denied = || "el worktree de la misión ya no coincide con el destino aprobado".to_owned();
+    let (code, head) = git(runner, &plan.path, &["rev-parse", "HEAD"])?;
+    if code != 0 || head.trim() != plan.commit_base { return Err(denied()); }
+    Ok(container.to_string_lossy().into_owned())
+}
+
+/// The mission's worktree is still exactly what this module created: `<repo-parent>/<repo-name>-worktrees/<slug>`, a
+/// real folder (no link), registered in the repository's `git worktree list`, sharing its git directory and on the
+/// mission's own branch. Returns the container folder. Whatever the worktree's commit is now (`spawn_scope` adds that).
+pub(crate) fn registered(runner: &dyn Runner, plan: &Plan) -> Result<PathBuf, String> {
     let denied = || "el worktree de la misión ya no coincide con el destino aprobado".to_owned();
     valid_slug(&plan.slug)?;
     let repo = real_path(&plan.repo)?;
@@ -149,9 +167,7 @@ pub(crate) fn spawn_scope(runner: &dyn Runner, plan: &Plan) -> Result<String, St
     if common(&repo)? != common(&plan.path)? { return Err(denied()); }
     let (code, branch) = git(runner, &plan.path, &["symbolic-ref", "--short", "HEAD"])?;
     if code != 0 || branch.trim() != plan.branch { return Err(denied()); }
-    let (code, head) = git(runner, &plan.path, &["rev-parse", "HEAD"])?;
-    if code != 0 || head.trim() != plan.commit_base { return Err(denied()); }
-    Ok(container.to_string_lossy().into_owned())
+    Ok(container)
 }
 
 /// Undoes a mission that has no work in it: clean worktree and a branch still at `commit_base`. Anything else is

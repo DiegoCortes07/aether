@@ -1,0 +1,76 @@
+//! One agent command on the panel's turn thread (aether-tui-terminal-manager S11, S13): the tool call, made through
+//! `Engine::direct` (AETHER's own tools, no model call), and its answer as what the log shows.
+use super::{Effect, Engine, Finished, Request};
+use crate::aether::direct::Direct as Ran;
+use crate::tui::commands::direct::{profiles_text, refusal, Direct};
+
+#[cfg(test)]
+mod tests;
+
+/// `/new` with no folder typed (`@carpeta`, or a directory that exists) and no radar row whose folder is known.
+pub(super) const NO_FOLDER: &str = "no sé en qué carpeta iniciarlo: escribe una carpeta que exista (o @carpeta) o selecciona en el radar una sesión de ese proyecto";
+/// `/project` with no folder typed and no radar row whose folder is known.
+pub(super) const NO_PROJECT: &str = "no sé de qué proyecto: escribe su carpeta o selecciona en el radar una sesión de ese proyecto";
+
+/// Runs `command`; `session` is the radar row selected when it was typed and `profile` the run's default Gentle Shell
+/// profile (`/profile`). `Err` is one refusal sentence with the usage. A write that now waits for the user's yes returns
+/// nothing more: its card and its question already went out as events.
+pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>, profile: Option<String>) -> Result<Finished, String> {
+    let name = command.name();
+    match &command {
+        Direct::Open { agent } => {
+            let id = engine.resolve_terminal(agent).map_err(|why| refusal(&why, name))?;
+            return Ok(Finished { note: Some(format!("Abriendo la terminal t-{id}.")), request: Some(Request::OpenTerminal(id)), ..Finished::default() });
+        }
+        Direct::Watch { agent } => {
+            let id = engine.resolve_terminal(agent).map_err(|why| refusal(&why, name))?;
+            let note = format!("Vigilo t-{id}: te aviso cuando termine, pida permiso o quede en reposo tras trabajar. /watch off t-{id} deja de vigilarlo.");
+            return Ok(Finished { note: Some(note), effect: Some(Effect::Watch(id)), ..Finished::default() });
+        }
+        _ => {}
+    }
+    let row_folder = || session.as_deref().and_then(|row| engine.session_folder(row));
+    let (command, folder) = match command {
+        Direct::New { folder: None, .. } => {
+            // The first word may name the folder (an existing directory, absolute or inside the row's project).
+            let project = row_folder();
+            let command = command.with_typed_folder(project.as_deref(), |dir| dir.is_dir());
+            let folder = match command {
+                Direct::New { folder: Some(_), .. } => None,
+                _ => Some(project.ok_or_else(|| refusal(NO_FOLDER, name))?),
+            };
+            (command, folder)
+        }
+        Direct::Project { folder: None } => {
+            let folder = row_folder().ok_or_else(|| refusal(NO_PROJECT, name))?;
+            (command, Some(folder))
+        }
+        Direct::Worktrees { repo: None } | Direct::Memory { .. } => {
+            let folder = row_folder();
+            (command, folder)
+        }
+        command => (command, None),
+    };
+    let mut call = command.call(folder.as_deref()).ok_or_else(|| refusal(NO_FOLDER, name))?;
+    // The run's default profile goes with a start of Gentle Shell (or a restart) that names none; never with another program.
+    if let Some(profile) = profile.as_deref().filter(|_| command.takes_profile()) {
+        if call.args.get("profile").is_none() {
+            call.args["profile"] = serde_json::json!(profile);
+        }
+    }
+    match engine.direct(&call).map_err(|why| refusal(&why, name))? {
+        Ran::Answer(answer) => match &command {
+            Direct::Profile { name: Some(chosen) } => {
+                let note = format!("Perfil de /new gentle-shell en esta sesión: {chosen} (no se guarda).");
+                Ok(Finished { note: Some(note), effect: Some(Effect::Profile(chosen.clone())), ..Finished::default() })
+            }
+            Direct::Profile { name: None } => {
+                let value = serde_json::from_str(&answer).unwrap_or_default();
+                Ok(Finished { output: Some(profiles_text(&value, profile.as_deref())), ..Finished::default() })
+            }
+            _ => command.present(&answer).map(|output| Finished { output: Some(output), ..Finished::default() }),
+        },
+        Ran::Asked(_) => Ok(Finished::default()),
+        Ran::Refused(why) => Err(refusal(&why, name)),
+    }
+}

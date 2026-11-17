@@ -238,10 +238,10 @@ fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused
     r.host.sessions.lock().unwrap().push(terminal("h9", Some("s-mis"), true));
     r.aether.missions.lock().unwrap().push(Mission {
         request: MissionRequest {
-            id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into() },
+            id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
             program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), launch: Default::default(),
         },
-        hosted: "h9".into(), started_ms: 1, settled: None,
+        hosted: "h9".into(), started_ms: 1, settled: None, merged: None, discarded: false,
     });
     assert!(r.text("hide_agent", serde_json::json!({"mission": "arreglo"})).starts_with("Oculté "));
     assert!(r.memory.is_agent_hidden("s-mis"));

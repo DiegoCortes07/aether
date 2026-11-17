@@ -1,6 +1,7 @@
 //! The conversation AETHER panel shows (T16c; S22): an ordered log of what the user said and what AETHER did, fed by the
 //! `AetherEvent`s of the running engine. It opens empty on every start (T20b, S27): the turns of earlier sessions stay in
-//! the `tui` conversation, where the engine reads them as context, and are not drawn again.
+//! the current conversation of the `tui` family, where the engine reads them as context, and are not drawn again until
+//! the user asks (`/resume`; aether-tui-terminal-manager S12).
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
@@ -46,7 +47,6 @@ use super::universe::{self, NIGHT};
 use ratatui::buffer::Buffer;
 use crate::aether::AetherEvent;
 use crate::assistant::policy::MAX_PHRASE;
-#[cfg(test)]
 use crate::persistence::AetherTurn;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -60,7 +60,7 @@ mod memory_confirmation;
 #[cfg(test)]
 mod tests;
 
-pub(super) use panel::{Panel, Submit, QUIT_WAIT};
+pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -128,7 +128,13 @@ pub(super) enum Entry {
     Confirm { title: String, what: String, danger: Vec<String> },
     Notice(String),
     Error(String),
+    /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
+    /// never stored with the conversation and never sent to the model.
+    Output { title: String, body: String },
 }
+
+/// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
+pub(crate) const OUTPUT_CHARS: usize = 16_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Log {
@@ -140,14 +146,20 @@ pub(super) struct Log {
 }
 
 impl Log {
-    /// Stored turns as a log, oldest first (the chat itself opens empty; the tests and the preview seed one with this).
-    #[cfg(test)]
+    /// Stored turns as a log, oldest first (the chat itself opens empty; `/resume` and `Panel::show_current` show a
+    /// conversation's turns with this, and the tests and the preview seed one).
     pub(super) fn from_history(turns: &[AetherTurn]) -> Self {
         let mut log = Log::default();
-        for t in turns {
-            log.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
-        }
+        log.show_history(turns);
         log
+    }
+
+    /// Empties what is on screen and shows `turns` instead (oldest first). `pushed` keeps counting, like `clear`.
+    pub(super) fn show_history(&mut self, turns: &[AetherTurn]) {
+        self.clear();
+        for t in turns {
+            self.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
+        }
     }
 
     #[cfg(test)]
@@ -158,6 +170,23 @@ impl Log {
     /// How many entries were ever pushed.
     pub(super) fn pushed(&self) -> usize {
         self.pushed
+    }
+
+    /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
+    pub(super) fn replies(&self) -> Vec<&str> {
+        self.entries.iter().rev().filter_map(|e| match e { Entry::Aether { text, is_final: true } => Some(text.as_str()), _ => None }).collect()
+    }
+
+    /// `/undo` on screen: drops the last `User` entry whose text is `user` (as the log keeps it) and the conversation
+    /// that followed it (answers, tools, cards, notices), keeping what commands printed. False when that message is not
+    /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
+    pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
+        let user = last::sanitize_bounded(user, last::MAX_CHARS);
+        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
+        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. })).collect();
+        self.entries.extend(tail);
+        self.draft = false;
+        true
     }
 
     /// Empties what is on screen (`/clear`). Only the view: the stored turns are not this log's, and `pushed` keeps
@@ -181,6 +210,7 @@ impl Log {
             Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Error(t) => Entry::Error(clean(t)),
+            Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
         self.entries.push_back(entry);
         self.pushed += 1;
@@ -725,6 +755,14 @@ fn entry_lines(entry: &Entry, width: usize) -> Vec<Line<'static>> {
         Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
+        Entry::Output { title, body } => {
+            // A head in AETHER's colour, then the lines as they came, indented under it.
+            let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(l, aether.add_modifier(Modifier::BOLD))])).collect();
+            lines.extend(last::wrap(body, inner.saturating_sub(INDENT).max(1)).into_iter()
+                .map(|l| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(l, base().fg(TEXT))])));
+            lines
+        }
     }
 }
 
