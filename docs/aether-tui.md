@@ -61,11 +61,28 @@ While the terminal has the focus every key goes to the child with the same byte
 mapping as the full-screen view: typing, arrows with their modifiers, paste
 (bracketed when the child asks for it) and **Ctrl+C**, which is the child's byte,
 never Aether's quit. **Ctrl+]** detaches and returns to Radar without stopping the
-process. A click on AETHER (or its input bar) gives the keys to the chat; **Esc**
-gives them back to the terminal, keeping the draft.
+process.
+
+**Ctrl+B** is a tmux-style prefix; the key after it is a command of the view:
+
+| After Ctrl+B | Does |
+|---|---|
+| `c` or Tab | the chat's input takes the keys (every input-editor key works there); **Ctrl+B** or **Esc** gives them back to the terminal, keeping the draft |
+| `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists them |
+| `%` | split: the next hosted terminal side by side; `o` or an arrow moves the focus between the two panes |
+| `x` | close the focused pane (it detaches); with one pane, the same as `d` |
+| `z` | zoom: the pane takes the whole body and the chat is hidden; again to bring it back |
+| `d` | detach, like Ctrl+] |
+| `?` | a one-line hint of these keys in the status bar |
+| Ctrl+B | send a literal Ctrl+B to the child |
+
+Any other key after the prefix is dropped with a short hint, never sent. The
+character after the prefix counts whatever Shift or AltGr it took to type it. A
+click on AETHER (or its input bar) also gives the keys to the chat.
 
 The status bar under the pane shows the program and its title, `t-<id>`, the
-state (`vivo`, or `finalizado (código N)`), where the keys go and the way out.
+state (`vivo`, or `finalizado (código N)`), where the keys go, and «Ctrl+B
+prefijo · Ctrl+] volver» (or the hint of the last key).
 When the child exits the pane keeps its last screen and says so until you
 detach; keys are refused with a note. Input the view cannot queue (more than
 64 KiB, or a full queue) is refused with a note in the status bar, never dropped

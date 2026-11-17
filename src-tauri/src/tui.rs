@@ -1191,13 +1191,22 @@ where
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
-                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.key(key));
+                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.key(key, &board.hosted));
                 let action = attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut());
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
             Some(Event::Paste(text)) if terminal_keys => {
                 let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.paste(&text));
                 attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut())
+            }
+            // Ctrl+B in the chat gives the keys back to the attached terminal, the draft kept (S9); Esc does too, through
+            // the input's own way out below. A modal or the secret entry keeps its keys.
+            Some(Event::Key(key)) if attached.is_some() && terminal_view::is_prefix(key) && state.modal.is_none() && state.secret.is_none() => {
+                if let Some(view) = attached.as_mut() {
+                    view.focus_terminal();
+                }
+                state.focus = Focus::Navigation;
+                Action::Redraw
             }
             Some(Event::Key(key)) => {
                 // Any key ends a selection on screen (tui-five-adjustments S5); it then needs a frame without it.
@@ -1698,12 +1707,16 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     }
 }
 
-/// Applies what a key or a paste did in the attached view (S9) to the loop: a redraw, or the detach of every pane (their
-/// workers finish on their own; the note goes to the chat).
+/// Applies what a key or a paste did in the attached view (S9) to the loop: a redraw, the chat's input taking the keys
+/// (`Ctrl+B c`), or the detach of every pane (their workers finish on their own; the note goes to the chat).
 fn attached_outcome(outcome: terminal_view::Outcome, attached: &mut Option<terminal_view::Attached>, leaving: &mut Vec<std::thread::JoinHandle<()>>, state: &mut State, panel: Option<&mut Panel>) -> Action {
     match outcome {
         terminal_view::Outcome::None => Action::None,
         terminal_view::Outcome::Redraw => Action::Redraw,
+        terminal_view::Outcome::FocusChat => {
+            state.focus = Focus::Input;
+            Action::FocusInput
+        }
         terminal_view::Outcome::Detach(note) => {
             leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
             // Back on the radar, where the terminal still is.
@@ -1890,7 +1903,7 @@ fn legend(items: &[(&'static str, &'static str)]) -> Line<'static> {
 /// the whole row cuts it at the right.
 const NORMAL_KEYS: [(&str, &str); 9] = [("/", " comando  "), ("i", " escribir  "), ("m", " proveedor  "), ("j k", " mover  "), ("Tab", " plegar  "), ("!", " avisos  "), ("?", " leyenda  "), ("q", " salir  "), ("o", " terminal · Ctrl+] volver")];
 /// The legend of the input bar while an attached terminal takes the keys (terminal-manager S9).
-const TERMINAL_KEYS: [(&str, &str); 2] = [("clic en AETHER", " chat  "), ("Ctrl+]", " volver")];
+const TERMINAL_KEYS: [(&str, &str); 3] = [("Ctrl+B c", " chat  "), ("Ctrl+B ?", " teclas  "), ("Ctrl+]", " volver")];
 /// The legend of the model step: Esc goes back to the providers there (T9).
 const MODAL_MODEL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " volver")];
 const MODAL_KEYS: [(&str, &str); 3] = [("j k", " mover  "), ("Enter", " elegir  "), ("Esc", " cerrar")];

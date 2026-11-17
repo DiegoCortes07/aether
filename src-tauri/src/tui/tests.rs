@@ -3843,6 +3843,54 @@ fn an_attached_terminal_draws_its_output_inside_the_screen_while_the_chat_still_
     assert!(host.only_views(), "the view never kills, forgets or spawns: {:?}", host.ops());
 }
 
+/// Runs the loop over `keys` after `o` attached `exact-host-id` (once its snapshot is drawn), each key followed by a quiet
+/// moment, and quits; returns the last frame, drawn while attached, and the host.
+fn attached_run(keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let mut keys: VecDeque<Event> = [vec![press(KeyCode::Char('o'))], keys, vec![scripted_quit()]].concat().into();
+    let mut quiet = 0;
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        // The first key is `o`; the others wait for the attach, and each for a few quiet moments after the one before.
+        let first = keys.front() == Some(&press(KeyCode::Char('o')));
+        quiet += 1;
+        if (first || host.count("attach") == 1) && quiet > 4 {
+            quiet = 0;
+            return Ok(keys.pop_front());
+        }
+        Ok(None)
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::no_session()), || {}, || {}, board, host.config()).unwrap();
+    (screen(&terminal), host)
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+/// terminal-manager S9: `Ctrl+B c` gives AETHER's input the keys while the terminal stays on screen, typing there is
+/// the chat's (nothing reaches the child), `Ctrl+B` in the chat gives the keys back, the draft is kept, and `Tab` after
+/// the prefix is `c` too.
+#[test]
+fn ctrl_b_c_gives_the_chat_the_keys_and_ctrl_b_gives_them_back_to_the_terminal_keeping_the_draft() {
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![ctrl('b'), press(KeyCode::Char('x'))]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "only `x` reached the child: {:?}", host.writes());
+    assert!(frame.contains("foco: terminal") && frame.contains("TERMINAL"), "{frame}");
+    let keys = [vec![ctrl('b'), press(KeyCode::Char('c'))], chars("hola"), vec![press(KeyCode::Esc), ctrl('b'), press(KeyCode::Tab)]].concat();
+    let (frame, host) = attached_run(keys);
+    assert!(frame.contains("foco: chat") && frame.contains("hola"), "Esc gave the keys back, Ctrl+B Tab took them again with the draft\n{frame}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
+}
+
 /// `o` and `O` without a hosted terminal selected say so in the chat and open nothing.
 #[test]
 fn open_and_raw_open_without_a_hosted_terminal_say_so() {

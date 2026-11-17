@@ -259,3 +259,45 @@ fn the_quota_panel_keeps_its_size_when_the_chat_layout_takes_over() {
         }
     }
 }
+
+// ---------- an attached terminal (terminal-manager S9) ----------
+
+#[test]
+fn an_attached_terminal_takes_the_radar_side_and_aether_keeps_a_column_with_the_input_under_it() {
+    let l = attached(area(120, 40), 1, false).unwrap();
+    assert_eq!(l.hud, Rect::new(0, 0, 120, 1));
+    assert_eq!(l.pane, Rect::new(0, 1, 78, 39));
+    assert_eq!(l.aether, Rect::new(78, 1, 42, 38));
+    assert_eq!(l.input, Rect::new(78, 39, 42, 1));
+    // A multiline draft grows the input into AETHER's column, never into the pane: the child is not resized.
+    let grown = attached(area(120, 40), 4, false).unwrap();
+    assert_eq!((grown.pane, grown.aether.height, grown.input), (l.pane, 35, Rect::new(78, 36, 42, 4)));
+    let stacked = attached(area(80, 40), 1, false).unwrap();
+    assert_eq!((stacked.pane, stacked.aether, stacked.input), (Rect::new(0, 1, 80, 23), Rect::new(0, 24, 80, 15), Rect::new(0, 39, 80, 1)));
+    let zoomed = attached(area(120, 40), 3, true).unwrap();
+    assert_eq!((zoomed.pane, zoomed.aether, zoomed.input), (Rect::new(0, 1, 120, 38), Rect::default(), Rect::new(0, 39, 120, 1)));
+    let p = l.panels();
+    assert_eq!((p.radar, p.quota, p.detail), (Rect::default(), Rect::default(), Rect::default()), "nothing of the board is on screen");
+    assert!(attached(area(MIN_WIDTH - 1, 40), 1, false).is_none() && attached(area(80, MIN_HEIGHT - 1), 1, false).is_none());
+}
+
+#[test]
+fn every_attached_size_up_to_300x100_stays_inside_without_overlap_or_gaps() {
+    for w in MIN_WIDTH..=300u16 {
+        for h in MIN_HEIGHT..=100u16 {
+            for (rows, zoom) in [(1, false), (INPUT_MAX_ROWS, false), (1, true)] {
+                let l = attached(area(w, h), rows, zoom).unwrap_or_else(|| panic!("{w}x{h}"));
+                let all: Vec<Rect> = [l.hud, l.pane, l.aether, l.input].into_iter().filter(|r| !r.is_empty()).collect();
+                assert_eq!(all.len(), if zoom { 3 } else { 4 }, "{w}x{h} {zoom}: {l:?}");
+                for (i, r) in all.iter().enumerate() {
+                    assert!(r.x + r.width <= w && r.y + r.height <= h, "{w}x{h} outside {r:?}");
+                    for o in &all[i + 1..] {
+                        assert!(!overlap(*r, *o), "{w}x{h}: {r:?} overlaps {o:?}");
+                    }
+                }
+                let cells: u32 = all.iter().map(|r| u32::from(r.width) * u32::from(r.height)).sum();
+                assert_eq!(cells, u32::from(w) * u32::from(h), "{w}x{h} {zoom} leaves gaps");
+            }
+        }
+    }
+}

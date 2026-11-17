@@ -10,7 +10,7 @@ use std::{io::{self, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{
 
 mod attached;
 mod pane;
-pub(super) use attached::{Attached, Focus, Outcome};
+pub(super) use attached::{is_prefix, Attached, Focus, Outcome};
 #[cfg(test)]
 pub(super) use pane::tests::FakeHost;
 
