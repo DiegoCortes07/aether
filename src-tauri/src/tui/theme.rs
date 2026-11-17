@@ -225,17 +225,19 @@ pub(super) fn divider() -> Span<'static> {
 // colours (there only the table's exact colours change, which are the pane's defaults). The default palette changes
 // nothing and costs nothing.
 
-/// Every colour the screen is drawn with on purpose, once each: the constants of this module, the chat's own (`chat.rs`:
-/// its code background, then, private there, code text, chips, strong text, inline code, code strings and numbers and
-/// the three prose accents, their values copied here), and the night sky's (`universe.rs`; its first star colour is
-/// `CALM` and the figure's body is `FOCUS`, already in the table).
-const SOURCE: [Color; 34] = [
-    CANVAS, SURFACE, BORDER, FOCUS, CYAN, EMERALD, AMBER, RUBY, LAVENDER, TEXT, MUTED, FAINT, SELECTED_BG, USER_BG, PILL_BG, TRACK, SHADOW, NEUTRAL, CALM,
-    super::chat::CODE_BG, Color::Rgb(186, 222, 255), Color::Rgb(28, 33, 62), Color::Rgb(255, 214, 140), Color::Rgb(137, 221, 255), Color::Rgb(158, 230, 180),
-    Color::Rgb(255, 196, 128), Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163),
-    // The figure's ring (`universe::figure::RING`, private there; its value is pinned by the tests).
-    super::universe::NIGHT, super::universe::STAR_COLORS[1], super::universe::STAR_COLORS[2], super::universe::BRIGHT_STAR, Color::Rgb(255, 150, 210),
-];
+/// Every colour the screen is drawn with on purpose, once each, named where it is drawn: the constants of this module,
+/// the chat's own (`chat.rs`: its code background, code text, chips, strong text, inline code, code strings and numbers
+/// and the three prose accents), and the night sky's (`universe.rs`: the night, two star colours, the bright star and
+/// the figure's ring; its first star colour is `CALM` and the figure's body is `FOCUS`, already in the table).
+const SOURCE: [Color; 34] = {
+    use super::{chat, universe};
+    [
+        CANVAS, SURFACE, BORDER, FOCUS, CYAN, EMERALD, AMBER, RUBY, LAVENDER, TEXT, MUTED, FAINT, SELECTED_BG, USER_BG, PILL_BG, TRACK, SHADOW, NEUTRAL, CALM,
+        chat::CODE_BG, chat::CODE, chat::CHIP_BG, chat::STRONG, chat::INLINE_CODE, chat::CODE_STRING, chat::CODE_NUMBER,
+        chat::PROSE_ACCENTS[0], chat::PROSE_ACCENTS[1], chat::PROSE_ACCENTS[2],
+        universe::NIGHT, universe::STAR_COLORS[1], universe::STAR_COLORS[2], universe::BRIGHT_STAR, universe::RING,
+    ]
+};
 
 /// One theme: its name, as `/theme` takes it, and the colour of each entry of `SOURCE`.
 struct Palette {
@@ -277,12 +279,11 @@ const PALETTES: [Palette; 3] = [
 ];
 
 /// The names `/theme` takes, the default first.
-#[cfg_attr(not(test), allow(dead_code))] // the `/theme` command (the chat lane) lists them at the merge
 pub(crate) fn theme_names() -> [&'static str; 3] {
     PALETTES.map(|palette| palette.name)
 }
 
-/// The palette in use: per test thread under `cfg(test)` (tests run in parallel), for the process otherwise.
+// The palette in use: per test thread under `cfg(test)` (tests run in parallel), for the process otherwise.
 #[cfg(test)]
 thread_local! {
     static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -305,7 +306,6 @@ fn activate(index: usize) {
 }
 
 /// The name of the theme in use.
-#[cfg_attr(not(test), allow(dead_code))] // read by `/theme` without an argument at the merge
 pub(crate) fn active_theme() -> &'static str {
     PALETTES[active()].name
 }
@@ -326,7 +326,6 @@ pub(crate) struct Applied {
 
 impl Applied {
     /// What the chat says about it.
-    #[cfg_attr(not(test), allow(dead_code))] // said by `/theme` at the merge
     pub(crate) fn sentence(&self) -> String {
         if self.saved {
             format!("Tema «{}» activado.", self.name)
@@ -339,7 +338,6 @@ impl Applied {
 /// `/theme <name>` (terminal-manager S12): the palette of `name` from the next frame on, saved in the settings file for
 /// the next start. An unknown name changes nothing and says which names there are; a choice that cannot be saved still
 /// applies to this session (`Applied::saved` is false).
-#[cfg_attr(not(test), allow(dead_code))] // the `/theme` command (the chat lane) calls it at the merge
 pub(crate) fn set_theme(name: &str) -> Result<Applied, String> {
     let Some(index) = find(name) else {
         return Err(format!("No hay ningún tema «{}». Temas: {}.", name.trim(), theme_names().join(", ")));

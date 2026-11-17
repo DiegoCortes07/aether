@@ -875,6 +875,44 @@ fn login_and_model_commands_are_answered_with_fixed_notes_and_start_nothing() {
     assert!(fake.said.lock().unwrap().is_empty(), "no command is ever sent to the model");
 }
 
+// ---------- /theme and /keys (terminal-manager S12) ----------
+
+#[test]
+fn theme_alone_lists_the_themes_marking_the_one_in_use_and_a_name_applies_it() {
+    use crate::tui::theme;
+    let (fake, _, mut panel) = fixture(vec![], false);
+    assert_eq!(theme::active_theme(), "constelación");
+    panel.run_command("theme");
+    assert_eq!(panel.note(), Some("Temas: constelación (actual), alto-contraste, claro. Cambia con /theme <nombre>."));
+    // Written however: case, accents and blanks do not matter (`theme::set_theme`). The tests have no settings folder,
+    // so the choice applies to this session only, and the note says so.
+    panel.run_command("theme Alto Contraste");
+    assert_eq!(theme::active_theme(), "alto-contraste");
+    assert_eq!(panel.note(), Some(theme::Applied { name: "alto-contraste", saved: false }.sentence().as_str()));
+    panel.run_command("theme");
+    assert_eq!(panel.note(), Some("Temas: constelación, alto-contraste (actual), claro. Cambia con /theme <nombre>."));
+    assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
+}
+
+#[test]
+fn theme_with_a_name_no_theme_has_changes_nothing_and_lists_the_valid_ones() {
+    use crate::tui::theme;
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("theme claro");
+    panel.run_command("theme rosa");
+    assert_eq!(panel.note(), Some("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro."));
+    assert_eq!(theme::active_theme(), "claro", "the theme in use stays");
+}
+
+#[test]
+fn keys_with_an_argument_says_its_usage_the_bare_word_being_the_help_window_of_the_loop() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("keys todas");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("keys").as_str()));
+    assert!(panel.note().unwrap().starts_with("Uso: /keys"), "{:?}", panel.note());
+    assert!(fake.said.lock().unwrap().is_empty());
+}
+
 // ---------- /clear (tui-five-adjustments S3) ----------
 
 fn panel_text(panel: &Panel) -> String {

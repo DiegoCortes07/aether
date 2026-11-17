@@ -44,7 +44,8 @@
 //!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
 //!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the sky and every shortcut (`tui::help`). F1 opens it
 //!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
-//!    under the picker modal it does nothing. The help window is a modal with nothing to choose: Up/Down, `j`/`k`,
+//!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
+//!    help window is a modal with nothing to choose: Up/Down, `j`/`k`,
 //!    PageUp/PageDown and Home/End scroll it (a held one keeps scrolling, bounded by `State::help_bounds`, which the loop
 //!    sets from the window it draws), Esc, `q`, `?` and F1 close it (`Action::CloseHelp`) on a press only, so a held key
 //!    never closes it, and every other key does nothing at all: no shortcut under it can fire by accident. Ctrl+C keeps
@@ -1396,10 +1397,12 @@ impl State {
     }
 
     /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any
-    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling.
+    /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling. A bare
+    /// `keys` opens the help window here too.
     fn command(&mut self, command: &str) -> Action {
         let mut words = command.split_whitespace();
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
+        let word = words.next();
+        if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
             let name = words.next();
             return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
                 self.secret = Some(Secret::default());
@@ -1407,6 +1410,11 @@ impl State {
             } else {
                 Action::KeyRefused
             };
+        }
+        // `/keys` alone (terminal-manager S10, S12) is `?` and F1: the help window (rule 10). With anything after it, it
+        // goes on as a command and the chat answers with its usage.
+        if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEYS)) && words.next().is_none() {
+            return self.open_help();
         }
         Action::Command(command.to_owned())
     }

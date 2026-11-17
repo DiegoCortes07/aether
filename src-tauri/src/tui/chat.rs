@@ -76,16 +76,16 @@ pub(super) const USER_BG: Color = theme::USER_BG;
 /// A fenced code block: darker than the night, like a slot cut into it.
 pub(super) const CODE_BG: Color = Color::Rgb(5, 6, 15);
 /// Code, fenced or inline: a cool white, apart from the prose.
-const CODE: Color = Color::Rgb(186, 222, 255);
+pub(super) const CODE: Color = Color::Rgb(186, 222, 255);
 /// The background of inline code.
-const CHIP_BG: Color = Color::Rgb(28, 33, 62);
+pub(super) const CHIP_BG: Color = Color::Rgb(28, 33, 62);
 /// `**bold**` in an answer: a warm gold, so what the model stresses stands out from the prose (paler than the amber of a warning).
-const STRONG: Color = Color::Rgb(255, 214, 140);
+pub(super) const STRONG: Color = Color::Rgb(255, 214, 140);
 /// Inline code: a brighter cyan than a fenced block's text, on its chip.
-const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
+pub(super) const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
 /// A string and a number inside a fenced block.
-const CODE_STRING: Color = Color::Rgb(158, 230, 180);
-const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
+pub(super) const CODE_STRING: Color = Color::Rgb(158, 230, 180);
+pub(super) const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
 /// The colour of a heading, a bullet or any other mark at nesting `level` (0 is the outermost): lavender, cyan, then emerald.
 fn level_colour(level: usize) -> Color {
     [LAVENDER, theme::CYAN, theme::EMERALD][level.min(2)]
@@ -564,7 +564,7 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
 /// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
 /// stored text and copy stay unchanged. Only wholly ASCII prose tokens are split: combining marks,
 /// emoji and wide graphemes remain in their original spans and are measured by ratatui as before.
-const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
+pub(super) const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163)];
 fn accent_prose(lines: &mut [Line<'static>]) {
     let (mut words, mut painted) = (0, 0);
     for line in lines {

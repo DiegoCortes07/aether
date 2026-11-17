@@ -2871,7 +2871,8 @@ the real key over.
 ## Help window and key bar (terminal-manager T6a; S10)
 
 **Help window (`tui/help.rs`).** `?` in navigation, or F1 from any focus (the input, command mode, a detail window, the
-secret entry, an attached terminal), opens one floating window titled «Ayuda» over the panels: first the legend of the
+secret entry, an attached terminal), or the command `/keys` with nothing after it (the key machine opens it, as for
+`?`; `/keys` with an argument is answered with its usage), opens one floating window titled «Ayuda» over the panels: first the legend of the
 sky (`legend::lines`, its samples still drawn by the sky's own functions), then every row of `tui/shortcuts.rs` under
 the heading of its context («En cualquier sitio», «Radar», «Ventana», «Radar y entrada», «Entrada», «Sugerencias de
 comandos», «Búsqueda en el historial», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
@@ -2957,15 +2958,19 @@ activity, and a host that stops answering (its rows read «host sin observación
 bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
 sky names both marks.
 
-## Themes: the engine (terminal-manager T6a; S12 `/theme`)
+## Themes: the engine and `/theme` (terminal-manager T6a, TM-a; S12 `/theme`)
 
-The `/theme` command itself comes with the chat lane's commands at the merge; this is what it calls.
+**Command.** `/theme` alone lists the themes, the one in use marked: «Temas: constelación (actual), alto-contraste,
+claro. Cambia con /theme <nombre>.». `/theme <nombre>` calls `theme::set_theme` and says its `Applied::sentence()`; an
+unknown name changes nothing and says which names there are. The chat panel answers it (`theme_note` in
+`tui/chat/panel.rs`), with or without a chat; the next frame is drawn in the new palette. What follows is what it calls.
 
 **Engine (`tui/theme.rs`).** The ~230 uses of the `theme::` constants are not rewritten. Every frame is drawn with the
 default palette and, once drawn and before the terminal gets it, the loop's `draw` passes it through `theme::repaint`:
 every cell's foreground and background is taken to the active palette. `theme::SOURCE` lists every colour drawn on
-purpose, once each (the 19 constants of `theme.rs`, the chat's code background and its private code, chip, strong-text
-and prose colours, whose values are copied there, and the night sky's of `universe.rs`); a palette gives each of them its
+purpose, once each (the 19 constants of `theme.rs`, the chat's code background, code, chip, strong-text and prose
+colours, and the night sky's and the figure's ring of `universe.rs`, all referenced by their names there, never copied
+as values); a palette gives each of them its
 colour. A colour that is a mix of two of them, which is how `tint` makes every pill's background, the chat its code
 labels, the picker its shadow and the quota panel its bar shades, becomes the same mix of their colours in the palette
 (the nearest pair within 1.25 per channel), so a pill is a light tint on the light theme. Dark mixes of the canvas

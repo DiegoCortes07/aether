@@ -47,6 +47,8 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/retry` | Sends your last message of this conversation again, as a new turn; never an answer you gave to a question («sí», «no», the dangerous-action phrase) | No |
 | `/context` | What the model sees now: provider, model and effort, the conversation and how many of its turns a prompt carries, the radar's selected session and a waiting question | No |
 | `/cost`, `/usage` | One command, two names: what this TUI process spent per provider (DeepSeek's tokens and estimated money; the others report none) and the quota the providers report, as AETHER's world reads it | No |
+| `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
+| `/keys` | Opens the help window with the legend of the sky and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
 
 ## The agent commands

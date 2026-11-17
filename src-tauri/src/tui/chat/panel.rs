@@ -38,6 +38,7 @@ use super::{Entry, Log};
 use crate::tui::keys::Scroll;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
+use crate::tui::theme;
 use crate::deepseek_balance::{self, KeyStore};
 use crate::persistence::AuditEntry;
 use std::cell::{Cell, RefCell};
@@ -430,6 +431,10 @@ impl Panel {
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             "help" => self.help_command(arg),
             "status" => self.status_command(arg),
+            "theme" => self.note = Some(theme_note(arg)),
+            // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
+            // chat had something after the word.
+            "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
             _ => match Conv::parse(word, arg) {
                 Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
@@ -1236,6 +1241,18 @@ impl Panel {
             }
         }
     }
+}
+
+/// `/theme [nombre]` (terminal-manager S12): alone, the themes there are, the one in use marked; with a name, that theme
+/// from the next frame on, saved for the next start (`theme::set_theme`), said as `Applied::sentence`. A name no theme
+/// has changes nothing and its refusal lists the valid ones. Works with or without a chat: the theme is the screen's.
+fn theme_note(arg: &str) -> String {
+    if arg.trim().is_empty() {
+        let active = theme::active_theme();
+        let names: Vec<String> = theme::theme_names().iter().map(|name| if *name == active { format!("{name} (actual)") } else { (*name).to_owned() }).collect();
+        return format!("Temas: {}. Cambia con /theme <nombre>.", names.join(", "));
+    }
+    theme::set_theme(arg).map_or_else(|refusal| refusal, |applied| applied.sentence())
 }
 
 /// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.

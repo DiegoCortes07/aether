@@ -2,9 +2,10 @@
 //! (the popup that appears when the line starts with `/`), the «Comando desconocido» note of the chat panel and the
 //! `key` special case of the key machine all take their words from `COMMANDS`, so a command is added in one place.
 //!
-//! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`),
-//! the loop (`provider` alone opens the modal) and `chat::Panel::run_command` (the rest); a test walks the table
-//! and fails when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
+//! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`, and
+//! `keys` alone, which opens the help window as `?` and F1 do), the loop (`provider`, `model` and `effort` alone open
+//! their modals) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
+//! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
 //! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
 //! `/memory`, `/profile`)
@@ -40,9 +41,11 @@ pub(crate) struct Command {
 
 /// The word of the one command that never travels as an `Action::Command` (`keys::State::command`).
 pub(crate) const KEY: &str = "key";
+/// The word that, alone, opens the help window in the key machine (`keys::State::command`), as `?` and F1 do.
+pub(crate) const KEYS: &str = "keys";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 41] = [
+pub(crate) const COMMANDS: [Command; 43] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -83,6 +86,8 @@ pub(crate) const COMMANDS: [Command; 41] = [
     Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
     Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
     Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
+    Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
+    Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

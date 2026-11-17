@@ -2685,6 +2685,30 @@ fn every_command_of_the_table_is_answered_by_something_other_than_the_unknown_no
     }
 }
 
+/// terminal-manager S10, S12: `/keys` typed in the input opens the help window, as `?` and F1 do.
+#[test]
+fn slash_keys_in_the_loop_opens_the_help_window() {
+    let title = format!(" {} ", help::TITLE);
+    assert!(!bare_chat_screen(vec![]).contains(&title), "no help window before");
+    let text = bare_chat_screen(command("keys"));
+    assert!(text.contains(&title), "{text}");
+    assert!(!text.contains("Comando desconocido") && !text.contains("Uso: /keys"), "{text}");
+}
+
+/// terminal-manager S12: `/theme <nombre>` typed in the input paints the next frame in that palette and says so.
+#[test]
+fn slash_theme_in_the_loop_repaints_the_next_frame_in_that_palette() {
+    let mut events = command("theme claro");
+    events.push(ctrl_c());
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut queue: VecDeque<_> = events.into();
+    run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    let cells = &terminal.backend().buffer().content;
+    assert!(!cells.iter().any(|cell| cell.bg == theme::CANVAS), "nothing is left on the dark canvas");
+    assert!(cells.iter().any(|cell| cell.bg == ratatui::style::Color::Rgb(250, 250, 252)), "the light canvas of «claro»");
+    assert!(aether_note(&screen(&terminal)).contains("Tema «claro» activado"), "{}", screen(&terminal));
+}
+
 #[test]
 fn tab_then_enter_runs_the_completed_command() {
     let mut events = vec![press(KeyCode::Char('i'))];

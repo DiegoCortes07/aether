@@ -1009,6 +1009,22 @@ fn a_click_fills_the_input_like_tab_and_refuses_an_index_that_is_not_listed() {
 }
 
 #[test]
+fn slash_keys_opens_the_help_window_as_question_mark_does_and_with_an_argument_stays_a_command() {
+    for line in ["/keys", "/KEYS "] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::OpenHelp, "{line:?}");
+        assert_eq!((s.modal, s.help_scroll(), s.input.as_str()), (Some(Modal::Legend), 0, ""), "{line:?}");
+    }
+    let mut s = commanding();
+    assert_eq!(enter_key(&mut s, "keys"), Action::OpenHelp, "`:keys` too");
+    assert_eq!(s.modal, Some(Modal::Legend));
+    // Anything after the word is not the help window: the line goes on as a command, and the chat says its usage.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/keys todas"), Action::Command("keys todas".into()));
+    assert!(s.modal.is_none());
+}
+
+#[test]
 fn a_completed_line_still_runs_as_the_command_it_names() {
     let mut s = slashing("/pr");
     s.handle(key(K::Tab));
