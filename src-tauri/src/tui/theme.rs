@@ -213,3 +213,229 @@ pub(super) fn hint(text: &'static str) -> Span<'static> {
 pub(super) fn divider() -> Span<'static> {
     Span::styled(" │ ", Style::new().fg(FAINT))
 }
+
+// ---------- Themes (terminal-manager S12, `/theme`): the palette is switched at run time ----------
+//
+// The ~230 uses of the constants above are not rewritten: every frame is drawn with the default palette («constelación»)
+// and, once drawn and before the terminal gets it, every cell's colours are taken to the active palette (`repaint`, called
+// by the loop's `draw`). A colour of `SOURCE` becomes the palette's colour at the same index. A colour drawn as a mix of
+// two of them (`tint` under every pill, `mix` in the chat, the picker's shadow, the quota bars) becomes the same mix of
+// their colours in the palette (`derived`), so a pill on the light theme is a light tint, not a dark one. Any other colour
+// is kept: the agents' brand colours, the figure's sprites, and, inside an attached terminal's pane, the program's own
+// colours (there only the table's exact colours change, which are the pane's defaults). The default palette changes
+// nothing and costs nothing.
+
+/// Every colour the screen is drawn with on purpose, once each: the constants of this module, the chat's own (`chat.rs`:
+/// its code background, then, private there, code text, chips, strong text, inline code, code strings and numbers and
+/// the three prose accents, their values copied here), and the night sky's (`universe.rs`; its first star colour is
+/// `CALM` and the figure's body is `FOCUS`, already in the table).
+const SOURCE: [Color; 34] = [
+    CANVAS, SURFACE, BORDER, FOCUS, CYAN, EMERALD, AMBER, RUBY, LAVENDER, TEXT, MUTED, FAINT, SELECTED_BG, USER_BG, PILL_BG, TRACK, SHADOW, NEUTRAL, CALM,
+    super::chat::CODE_BG, Color::Rgb(186, 222, 255), Color::Rgb(28, 33, 62), Color::Rgb(255, 214, 140), Color::Rgb(137, 221, 255), Color::Rgb(158, 230, 180),
+    Color::Rgb(255, 196, 128), Color::Rgb(194, 177, 236), Color::Rgb(153, 203, 219), Color::Rgb(225, 189, 163),
+    // The figure's ring (`universe::figure::RING`, private there; its value is pinned by the tests).
+    super::universe::NIGHT, super::universe::STAR_COLORS[1], super::universe::STAR_COLORS[2], super::universe::BRIGHT_STAR, Color::Rgb(255, 150, 210),
+];
+
+/// One theme: its name, as `/theme` takes it, and the colour of each entry of `SOURCE`.
+struct Palette {
+    name: &'static str,
+    colours: [Color; 34],
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb(r, g, b)
+}
+
+/// The palettes, the default first. Contrast is pinned for each by `theme/tests.rs` with the thresholds of the default.
+const PALETTES: [Palette; 3] = [
+    Palette { name: "constelación", colours: SOURCE },
+    // Black backgrounds, white text, brighter accents and borders.
+    Palette {
+        name: "alto-contraste",
+        colours: [
+            rgb(0, 0, 0), rgb(14, 14, 18), rgb(150, 150, 170), rgb(215, 185, 255), rgb(0, 230, 255), rgb(0, 240, 160), rgb(255, 214, 0), rgb(255, 110, 110),
+            rgb(220, 195, 255), rgb(255, 255, 255), rgb(190, 190, 200), rgb(110, 110, 125), rgb(30, 40, 90), rgb(22, 28, 64), rgb(40, 40, 52), rgb(45, 45, 55),
+            rgb(0, 0, 0), rgb(225, 225, 235), rgb(160, 140, 220),
+            rgb(10, 10, 12), rgb(205, 232, 255), rgb(36, 36, 72), rgb(255, 228, 160), rgb(150, 232, 255), rgb(175, 245, 195), rgb(255, 210, 150), rgb(215, 200, 250),
+            rgb(175, 220, 235), rgb(240, 210, 185),
+            rgb(0, 0, 0), rgb(95, 155, 195), rgb(205, 125, 175), rgb(255, 255, 255), rgb(255, 175, 225),
+        ],
+    },
+    // A light background: near-white canvas and bars, dark text, deep accents.
+    Palette {
+        name: "claro",
+        colours: [
+            rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
+            rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(230, 234, 248), rgb(232, 235, 244), rgb(225, 228, 236),
+            rgb(196, 200, 210), rgb(48, 52, 72), rgb(150, 135, 200),
+            rgb(238, 240, 246), rgb(25, 60, 120), rgb(225, 229, 245), rgb(120, 70, 0), rgb(0, 85, 130), rgb(20, 105, 50), rgb(150, 70, 0), rgb(90, 70, 150),
+            rgb(30, 95, 120), rgb(130, 80, 40),
+            rgb(247, 248, 252), rgb(100, 150, 180), rgb(190, 120, 160), rgb(90, 80, 160), rgb(200, 60, 140),
+        ],
+    },
+];
+
+/// The names `/theme` takes, the default first.
+#[cfg_attr(not(test), allow(dead_code))] // the `/theme` command (the chat lane) lists them at the merge
+pub(crate) fn theme_names() -> [&'static str; 3] {
+    PALETTES.map(|palette| palette.name)
+}
+
+/// The palette in use: per test thread under `cfg(test)` (tests run in parallel), for the process otherwise.
+#[cfg(test)]
+thread_local! {
+    static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(not(test))]
+static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn active() -> usize {
+    #[cfg(test)]
+    return ACTIVE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    return ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+}
+
+fn activate(index: usize) {
+    #[cfg(test)]
+    ACTIVE.with(|active| active.set(index));
+    #[cfg(not(test))]
+    ACTIVE.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The name of the theme in use.
+#[cfg_attr(not(test), allow(dead_code))] // read by `/theme` without an argument at the merge
+pub(crate) fn active_theme() -> &'static str {
+    PALETTES[active()].name
+}
+
+/// The palette a name stands for: case, accents, blanks and underscores do not matter («Alto contraste», «constelacion»).
+fn find(name: &str) -> Option<usize> {
+    let key = |text: &str| super::radar::fold(text.trim()).replace([' ', '_'], "-");
+    let wanted = key(name);
+    PALETTES.iter().position(|palette| key(palette.name) == wanted)
+}
+
+/// What `set_theme` did: the theme now in use, and whether the choice was saved for the next start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Applied {
+    pub(crate) name: &'static str,
+    pub(crate) saved: bool,
+}
+
+impl Applied {
+    /// What the chat says about it.
+    #[cfg_attr(not(test), allow(dead_code))] // said by `/theme` at the merge
+    pub(crate) fn sentence(&self) -> String {
+        if self.saved {
+            format!("Tema «{}» activado.", self.name)
+        } else {
+            format!("Tema «{}» activado solo en esta sesión: no se pudo guardar la elección.", self.name)
+        }
+    }
+}
+
+/// `/theme <name>` (terminal-manager S12): the palette of `name` from the next frame on, saved in the settings file for
+/// the next start. An unknown name changes nothing and says which names there are; a choice that cannot be saved still
+/// applies to this session (`Applied::saved` is false).
+#[cfg_attr(not(test), allow(dead_code))] // the `/theme` command (the chat lane) calls it at the merge
+pub(crate) fn set_theme(name: &str) -> Result<Applied, String> {
+    let Some(index) = find(name) else {
+        return Err(format!("No hay ningún tema «{}». Temas: {}.", name.trim(), theme_names().join(", ")));
+    };
+    activate(index);
+    let saved = super::settings::save_theme(PALETTES[index].name).is_ok();
+    Ok(Applied { name: PALETTES[index].name, saved })
+}
+
+/// At start: the theme the settings file names, or the default when there is none or it names no palette.
+pub(super) fn load_saved() {
+    activate(super::settings::saved_theme().as_deref().and_then(find).unwrap_or(0));
+}
+
+/// Most a channel may be off a mix of two table colours for `derived` to take it as that mix (rounding, a mix of a mix).
+const TOLERANCE: f32 = 1.25;
+
+fn channels(colour: Color) -> Option<[f32; 3]> {
+    let Color::Rgb(r, g, b) = colour else { return None };
+    Some([f32::from(r), f32::from(g), f32::from(b)])
+}
+
+/// A colour that is a mix of two colours of `SOURCE`, as the same mix of their colours in `palette`: the pair it lies
+/// nearest to, within `TOLERANCE`. A mix with an accent (a pill's tint, a bar) is found exactly. The dark colours of the
+/// canvas sit so close together that a dark mix may be found between another dark pair than the one it was made from;
+/// those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on «claro»).
+fn derived(palette: &Palette, colour: Color) -> Option<Color> {
+    let c = channels(colour)?;
+    let mut best: Option<(f32, usize, usize, f32)> = None;
+    for i in 0..SOURCE.len() {
+        for j in i + 1..SOURCE.len() {
+            let (Some(a), Some(b)) = (channels(SOURCE[i]), channels(SOURCE[j])) else { continue };
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let length = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if length == 0.0 {
+                continue;
+            }
+            let t = ((c[0] - a[0]) * d[0] + (c[1] - a[1]) * d[1] + (c[2] - a[2]) * d[2]) / length;
+            if t <= 0.0 || t >= 1.0 {
+                continue;
+            }
+            let error = (0..3).map(|k| (c[k] - (a[k] + t * d[k])).abs()).fold(0.0, f32::max);
+            if error <= TOLERANCE && best.is_none_or(|(least, ..)| error < least) {
+                best = Some((error, i, j, t));
+            }
+        }
+    }
+    best.map(|(_, i, j, t)| mix(palette.colours[i], palette.colours[j], t))
+}
+
+/// Colours already worked out by `derived`, per palette: a frame repeats the same few.
+fn derived_cached(index: usize, colour: Color) -> Color {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(usize, Color), Color>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(found) = cache.get(&(index, colour)) {
+        return *found;
+    }
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    let found = derived(&PALETTES[index], colour).unwrap_or(colour);
+    cache.insert((index, colour), found);
+    found
+}
+
+/// `colour` in palette `index`: the table's colour at its place, a mix of two of them as that mix, anything else as it
+/// is. `exact_only` keeps every colour that is not in the table (inside an attached terminal's pane).
+fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
+    if index == 0 {
+        return colour;
+    }
+    if let Some(at) = SOURCE.iter().position(|source| *source == colour) {
+        return PALETTES[index].colours[at];
+    }
+    if exact_only {
+        return colour;
+    }
+    derived_cached(index, colour)
+}
+
+/// Every cell of a drawn frame in the active palette (see above); inside `raw` (an attached terminal's pane, or nothing)
+/// only the table's own colours change. The default palette leaves the frame as it is.
+pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::Rect) {
+    let index = active();
+    if index == 0 {
+        return;
+    }
+    let area = buf.area;
+    let width = usize::from(area.width.max(1));
+    for (i, cell) in buf.content.iter_mut().enumerate() {
+        let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
+        let exact_only = raw.contains(at);
+        cell.fg = remap_in(index, cell.fg, exact_only);
+        cell.bg = remap_in(index, cell.bg, exact_only);
+    }
+}

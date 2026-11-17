@@ -4595,3 +4595,28 @@ fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation(
     let (cancels, _) = run(vec![press(KeyCode::Esc)]);
     assert_eq!(cancels, 1, "with no filter Esc dismisses the confirmation, as it always did");
 }
+
+/// terminal-manager S12: the loop sends every frame in the active theme; the default one is the frame as drawn.
+#[test]
+fn the_loop_draws_every_frame_in_the_active_theme() {
+    let frame = |theme: &str| {
+        settings::set_root(None);
+        theme::set_theme(theme).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut events: VecDeque<Event> = vec![press(KeyCode::Char('?')), ctrl_c()].into();
+        run_loop(&mut terminal, || Ok(events.pop_front()), || None, || {}).unwrap();
+        theme::set_theme("constelación").unwrap();
+        terminal.backend().buffer().clone()
+    };
+    let default = frame("constelación");
+    let light = frame("claro");
+    assert_eq!(default.area, light.area);
+    // Same symbols, other colours: the canvas, the bars, the help window and its halo.
+    assert_eq!(default.content.iter().map(|c| c.symbol()).collect::<String>(), light.content.iter().map(|c| c.symbol()).collect::<String>());
+    let corner = |buf: &ratatui::buffer::Buffer| (buf[(0, 0)].bg, buf[(99, 23)].bg);
+    assert_eq!(corner(&default), (theme::SURFACE, theme::SURFACE), "the HUD and the input bar");
+    assert_eq!(corner(&light), (ratatui::style::Color::Rgb(242, 243, 248), ratatui::style::Color::Rgb(242, 243, 248)));
+    let changed = default.content.iter().zip(&light.content).filter(|(a, b)| a.bg != b.bg).count();
+    assert!(changed > default.content.len() * 9 / 10, "{changed} of {} cells", default.content.len());
+    assert!(light.content.iter().all(|cell| cell.bg != theme::CANVAS && cell.bg != theme::SURFACE), "no dark canvas is left");
+}

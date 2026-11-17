@@ -33,6 +33,7 @@ mod mouse;
 mod provider;
 mod secret;
 mod selection;
+mod settings;
 mod shortcuts;
 mod quota;
 mod radar;
@@ -117,6 +118,8 @@ pub(crate) fn run() -> i32 {
     };
     #[cfg(not(windows))]
     let session = Detached;
+    // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
+    theme::load_saved();
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {
@@ -1312,6 +1315,10 @@ where
                     text = selection.text(frame.buffer_mut());
                     selection.paint(frame.buffer_mut());
                 }
+                // The frame in the active theme (terminal-manager S12), after everything is drawn and before it is sent;
+                // an attached terminal's pane keeps the program's own colours.
+                let raw = body.and_then(|zoom| layout::attached(frame.area(), input_rows(state), zoom)).map_or(Rect::default(), |l| l.pane);
+                theme::repaint(frame.buffer_mut(), raw);
             })
             .map_err(io::Error::other)?;
         Ok::<_, io::Error>(text)

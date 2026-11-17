@@ -2956,3 +2956,44 @@ on the radar when the TUI starts is read, a session seen for the first time is r
 activity, and a host that stops answering (its rows read «host sin observación actual») marks nothing. The telemetry
 bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
 sky names both marks.
+
+## Themes: the engine (terminal-manager T6a; S12 `/theme`)
+
+The `/theme` command itself comes with the chat lane's commands at the merge; this is what it calls.
+
+**Engine (`tui/theme.rs`).** The ~230 uses of the `theme::` constants are not rewritten. Every frame is drawn with the
+default palette and, once drawn and before the terminal gets it, the loop's `draw` passes it through `theme::repaint`:
+every cell's foreground and background is taken to the active palette. `theme::SOURCE` lists every colour drawn on
+purpose, once each (the 19 constants of `theme.rs`, the chat's code background and its private code, chip, strong-text
+and prose colours, whose values are copied there, and the night sky's of `universe.rs`); a palette gives each of them its
+colour. A colour that is a mix of two of them, which is how `tint` makes every pill's background, the chat its code
+labels, the picker its shadow and the quota panel its bar shades, becomes the same mix of their colours in the palette
+(the nearest pair within 1.25 per channel), so a pill is a light tint on the light theme. Dark mixes of the canvas
+colours may be found between other dark neighbours; they still come out of the right kind (light on «claro»). Anything
+else is kept: the agents' brand colours, the figure's sprites, named colours. Inside an attached terminal's pane only the
+table's exact colours change (the pane's default text and background), never the program's own colours. The default
+palette returns at once and changes nothing.
+
+**Palettes.** «constelación» (the default, the table itself), «alto-contraste» (black backgrounds, white text, brighter
+accents and borders) and «claro» (near-white canvas and bars, dark text, deep accents). `theme/tests.rs` checks every
+palette against the contrast rules of the default one, on the colours as they are drawn there (a pill's accent on its
+remapped tint): text and the neutral grey AAA on every row background, the accents AAA on the canvas, the bars, the
+night sky and the selected row, ruby AAA on the canvas and AA elsewhere, the muted grey AA on the plain backgrounds,
+pills AA, badges and key caps AAA.
+
+**API for `/theme`.** `theme::theme_names()` is `["constelación", "alto-contraste", "claro"]`; `theme::active_theme()`
+names the one in use; `theme::set_theme(name) -> Result<Applied, String>` takes a name however it is written (case,
+accents, blanks and underscores do not matter: «Alto contraste», «constelacion»), applies it from the next frame and
+saves it. `Applied { name, saved }` says which theme is now in use and whether the choice was saved;
+`Applied::sentence()` is what the chat says: «Tema «claro» activado.», or «Tema «claro» activado solo en esta sesión: no
+se pudo guardar la elección.» when it could not be saved. An unknown name changes nothing and is
+`Err("No hay ningún tema «rosa». Temas: constelación, alto-contraste, claro.")`. The active theme is one per process (one
+per test thread under `cfg(test)`, since tests run in parallel).
+
+**Settings file (`tui/settings.rs`).** `tui-settings.json` in the data root the TUI already joins (the desktop's folder,
+`root::data_root`, where the image pastes live too): `{"theme": "claro"}`. `run()` reads it once before the first frame
+(`theme::load_saved`). A missing, unreadable or corrupt file, a value that is not text or a name no palette has, starts
+with the default: never an error, never a crash. Saving keeps every other key of the file, creates the folder when it is
+missing and writes a temporary file that is renamed over the real one. Without a data root (off Windows) nothing is
+read or saved and the theme applies to the session only. The tests never touch the real folder: under `cfg(test)` the
+root is only the one a test thread set (`settings::set_root`).
