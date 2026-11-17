@@ -2422,7 +2422,8 @@ fn quitting_stops_a_running_bang_line_with_its_tree() {
 #[test]
 fn a_real_bang_line_says_its_exit_code_and_one_past_its_time_is_killed_and_says_so() {
     let (fake, _tx, panel) = fixture(vec![], false);
-    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(1));
+    // A roomy limit for the command that must finish: PowerShell alone can take over a second to start on a busy machine.
+    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(20));
     let start = Instant::now();
     panel.run_shell("Write-Output hola; exit 3", &here());
     while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
@@ -2432,6 +2433,8 @@ fn a_real_bang_line_says_its_exit_code_and_one_past_its_time_is_killed_and_says_
     let (title, body) = last_output(&panel);
     assert!(title.starts_with("!Write-Output hola; exit 3 · terminó con código 3 · en "), "{title}");
     assert_eq!(body, "hola");
+    // And a 1 s limit for the one that must be killed.
+    let mut panel = panel.with_shell(Arc::new(shell::System), Duration::from_secs(1));
     let start = Instant::now();
     panel.run_shell("Start-Sleep 30", &here());
     while panel.shell_running() && start.elapsed() < Duration::from_secs(20) {
