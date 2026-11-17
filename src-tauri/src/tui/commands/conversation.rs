@@ -25,6 +25,8 @@ pub(crate) enum Conv {
     Retry,
     /// `/context`: what the model sees now.
     Context,
+    /// `/cost` and `/usage` (one command, two names): this process's spend and the quota known.
+    Cost,
 }
 
 /// What `/copy` takes from AETHER's answers on screen.
@@ -55,6 +57,7 @@ impl Conv {
             "copy" => arg.parse::<usize>().ok().filter(|n| *n > 0).map(|n| Conv::Copy(CopyWhat::Reply(n))),
             "retry" => arg.is_empty().then_some(Conv::Retry),
             "context" => arg.is_empty().then_some(Conv::Context),
+            "cost" | "usage" => arg.is_empty().then_some(Conv::Cost),
             _ => return None,
         };
         Some(parsed.ok_or_else(|| usage_note(word)))
@@ -72,8 +75,36 @@ impl Conv {
             Conv::Copy(_) => "copy",
             Conv::Retry => "retry",
             Conv::Context => "context",
+            Conv::Cost => "cost",
         }
     }
+}
+
+/// `/cost`: what this process spent, per provider, and the quota the providers report. `deepseek` is the spend log's
+/// total since this TUI started (`None`: no log, no chat); `engine` the line of the provider that answers now; `quota`
+/// the brief AETHER's world reads (its first line is the model's header and is not shown). Nothing is invented: a
+/// provider that reports nothing is said to, and DeepSeek without calls says it has none.
+pub(crate) fn cost_text(deepseek: &crate::assistant_deepseek::AetherSpend, engine: &str, quota: Option<&str>) -> (String, String) {
+    let mut lines = vec!["Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).".to_owned()];
+    lines.push(if deepseek.calls == 0 {
+        "DeepSeek: ninguna llamada en este proceso todavía.".to_owned()
+    } else {
+        let calls = if deepseek.calls == 1 { "1 llamada".to_owned() } else { format!("{} llamadas", deepseek.calls) };
+        format!(
+            "DeepSeek (todos sus modelos juntos): {calls} · {} tokens de entrada ({} en caché) · {} de salida · ≈ {:.4} US$ como máximo (a precios de hora punta)",
+            deepseek.input, deepseek.cache_hit, deepseek.output, deepseek.est_usd,
+        )
+    });
+    lines.push("AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).".to_owned());
+    lines.push(format!("Responde ahora: {}", engine.strip_prefix("Proveedor: ").unwrap_or(engine)));
+    match quota.map(|q| q.lines().skip(1).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>()).filter(|l| !l.is_empty()) {
+        Some(rows) => {
+            lines.push("Cuota (lo que informan los proveedores; sin datos no es cero):".to_owned());
+            lines.extend(rows.into_iter().map(|row| format!("  {}", row.trim())));
+        }
+        None => lines.push("Cuota: sin datos en este proceso.".to_owned()),
+    }
+    ("Consumo de este proceso".to_owned(), lines.join("\n"))
 }
 
 /// The last fenced code block of `text` (```` ``` ```` fences, with or without a language), without its fences. A fence

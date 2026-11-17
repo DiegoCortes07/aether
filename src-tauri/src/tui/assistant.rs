@@ -22,7 +22,8 @@
 //! * **Feed coverage** (S4): the last coverage the observer reported in its `Status` answer (`Inputs.feed`), so
 //!   `digestCoverage` and `agent_status` read what the desktop reads. The terminal starts no feed worker and writes no
 //!   cursor; an observer that sends none leaves it empty, which reads «sin datos», never zero.
-//! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero.
+//! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero. The chat
+//!   keeps a handle to the same log (and to the quota brief) for `/cost`.
 //! * **DeepSeek key**: read from the credential store on each request (never here, never copied or logged).
 //!
 //! Per-process (not shared with a desktop running at the same time): the stop flag and epoch, pending
@@ -97,6 +98,10 @@ pub(super) struct Chat {
     pub events: Receiver<AetherEvent>,
     /// Where `/export` writes by default: `EXPORTS` in the data root, next to the database (never the working directory).
     pub exports: PathBuf,
+    /// The very spend log the DeepSeek provider of this assembly writes to (`/cost`): shared, never a copy.
+    pub spend: Arc<SpendLog>,
+    /// The quota brief AETHER's world reads (`/cost`): the same closure, shared.
+    pub quota: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
 /// The folder of the data root `/export` writes to.
@@ -134,16 +139,18 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     let tx = Mutex::new(tx);
     let usage = parts.usage.clone();
     let claude = parts.claude.clone();
+    let spend = Arc::new(SpendLog::new());
+    let quota: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || quota_text(&*usage, &*claude));
     let backend = Backend::new(Inputs {
         store: parts.store, primary, fallback, limits, memory: Some(memory),
         monitor: Arc::new(Monitor::new(Arc::new(|_| {}))),
-        key_reader, spend: Arc::new(SpendLog::new()),
+        key_reader, spend: spend.clone(),
         jarvis_slot: Arc::new(OnceLock::new()), feed,
     }, Callbacks {
         // Jarvis is not started in the terminal, so there is nothing to note.
         note: Arc::new(|_| {}),
         event: Arc::new(move |event| { let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(event.clone()); }),
-        quota: Arc::new(move || quota_text(&*usage, &*claude)),
+        quota: quota.clone(),
     });
     backend.wire_terminal(None, Some(terminals));
     // The conversation of the `tui` family the user was in last (`tui` itself until a `/reset` or `/resume`).
@@ -151,7 +158,7 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     // `db` is `<data root>/radar_memory.db` (`DataRoot::memory_path`); the folder is only created by an export.
     let root = std::path::absolute(db).ok().and_then(|db| db.parent().map(Path::to_path_buf));
     let exports = root.unwrap_or_default().join(EXPORTS);
-    Ok(Chat { backend, events, exports })
+    Ok(Chat { backend, events, exports, spend, quota })
 }
 
 

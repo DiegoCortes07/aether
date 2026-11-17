@@ -41,7 +41,7 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 37] = [
+pub(crate) const COMMANDS: [Command; 39] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -78,6 +78,8 @@ pub(crate) const COMMANDS: [Command; 37] = [
     Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
     Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
     Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
+    Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
+    Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

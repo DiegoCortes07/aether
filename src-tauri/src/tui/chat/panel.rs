@@ -320,6 +320,10 @@ pub(in crate::tui) struct Panel {
     last_submitted: Option<String>,
     /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
     exports: Option<std::path::PathBuf>,
+    /// The spend log the DeepSeek provider of this chat writes to (`/cost`); `None` without a chat.
+    spend: Option<Arc<crate::assistant_deepseek::SpendLog>>,
+    /// The quota brief AETHER's world reads (`/cost`); `None` without a chat.
+    quota: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
 impl EngineView {
@@ -350,7 +354,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -839,9 +843,9 @@ impl Panel {
 
     /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
-        let assistant::Chat { backend, events, exports } = chat;
+        let assistant::Chat { backend, events, exports, spend, quota } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
-        panel.exports = Some(exports);
+        (panel.exports, panel.spend, panel.quota) = (Some(exports), Some(spend), Some(quota));
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
         panel.memory_state = backend.aether.memory_status();
         panel._backend = Some(backend);
@@ -907,7 +911,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None }
     }
 
     /// For a session that has nothing to build the chat from.

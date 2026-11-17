@@ -54,6 +54,17 @@ fn the_last_code_block_is_taken_with_or_without_a_language_and_an_open_fence_run
 }
 
 #[test]
+fn the_cost_text_says_one_call_and_a_missing_quota_as_missing() {
+    let spend = crate::assistant_deepseek::AetherSpend { calls: 1, input: 10, output: 2, cache_hit: 0, est_usd: 0.000_005 };
+    let (_, body) = cost_text(&spend, "Proveedor: deepseek · modelo: deepseek-flash", None);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[1], "DeepSeek (todos sus modelos juntos): 1 llamada · 10 tokens de entrada (0 en caché) · 2 de salida · ≈ 0.0000 US$ como máximo (a precios de hora punta)");
+    assert_eq!(lines[3..], ["Responde ahora: deepseek · modelo: deepseek-flash", "Cuota: sin datos en este proceso."]);
+    let (_, empty) = cost_text(&spend, "x", Some("## Quota (header only)\n"));
+    assert!(empty.ends_with("Cuota: sin datos en este proceso."), "a brief with no rows is no data: {empty}");
+}
+
+#[test]
 fn the_list_numbers_the_conversations_newest_first_and_marks_the_current_one() {
     let c = |id: &str, title: &str, turns, current| Conversation { id: id.into(), title: title.into(), created_at: 1, updated_at: 1_763_374_800_000, turns, current };
     let (title, body) = list_text(&[c("tui-1a2b3c4d", "Arreglar el login", 1, true), c("tui", "¿cómo va el build?", 40, false)]);

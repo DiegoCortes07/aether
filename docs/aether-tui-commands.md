@@ -44,6 +44,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13). How the age
 | `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
 | `/retry` | Sends your last message of this conversation again, as a new turn | No |
 | `/context` | What the model sees now: provider, model and effort, the conversation and how many of its turns a prompt carries, the radar's selected session and a waiting question | No |
+| `/cost`, `/usage` | One command, two names: what this TUI process spent per provider (DeepSeek's tokens and estimated money; the others report none) and the quota the providers report, as AETHER's world reads it | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
 
 ## The agent commands
@@ -91,7 +92,8 @@ The chat keeps several conversations, each with its own context. `tui` is the co
 - **`/export [archivo]`** writes a new file and never overwrites one: the default name gets `-2`, `-3`… when it is taken; a typed name that exists is refused. A relative name is placed inside the `exports` folder (subfolders are created) and cannot leave it (`..` is refused); an absolute path is used as typed, in a folder that must exist. A name without an extension gets `.md`. Dates are UTC. The working directory is never used.
 - **`/copy`** reads only what is on screen (after `/clear` there is nothing to copy until AETHER answers again) and hands the text to the loop (`Request::Copy`); nothing reaches the model.
 - **`/retry`** resends the message the chat itself last sent in this conversation (not the input history); nothing is deleted, so the conversation then holds both exchanges (`/undo` first to replace the last one). It is refused while a turn runs or a question waits (the words would answer it), and after a switch of conversation.
-- **`/copy`, `/retry` and `/context`** answer at once; the other conversation commands run on the turn thread.
+- **`/cost` and `/usage`** read the very spend log the chat's DeepSeek provider writes to (in memory, per process: it starts at zero on every start of the TUI) and the quota brief AETHER's world reads. DeepSeek is the only provider that reports tokens: its calls, input tokens (and how many came from the cache), output tokens and an upper-bound cost at peak-hour prices, all its models together (the log keeps no split per model that the chat can read). AGY, Claude and OpenAI say "sin datos": nothing is shown as zero that was not measured, and DeepSeek without calls says it has none. Memory only: no request is made.
+- **`/copy`, `/retry`, `/context`, `/cost` and `/usage`** answer at once; the other conversation commands run on the turn thread.
 - The desktop app keeps its own conversation (`aether_turns`) and never switches. Its "clear memory" wipe also removes the conversations' metadata.
 
 ## For the run loop

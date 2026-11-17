@@ -39,7 +39,14 @@ impl Terminals for NoHost {
     fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { Ok("n".into()) }
 }
 
-pub(super) struct Rig { pub(super) panel: Panel, pub(super) model: Arc<Script>, pub(super) db: PathBuf, pub(super) dir: PathBuf }
+pub(super) struct Rig {
+    pub(super) panel: Panel,
+    pub(super) model: Arc<Script>,
+    pub(super) db: PathBuf,
+    pub(super) dir: PathBuf,
+    /// The spend log of the assembly, as the DeepSeek provider holds it.
+    pub(super) spend: Arc<crate::assistant_deepseek::SpendLog>,
+}
 impl Drop for Rig {
     fn drop(&mut self) {
         self.model.hold.store(false, Ordering::SeqCst);
@@ -102,7 +109,8 @@ pub(super) fn rig_in(dir: PathBuf, replies: &[&str]) -> Rig {
     let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
         primary: provider, fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
     }, Arc::new(NoHost)).ok().expect("assembles over an existing database");
-    Rig { panel: Panel::open(chat), model, db, dir }
+    let spend = chat.spend.clone();
+    Rig { panel: Panel::open(chat), model, db, dir, spend }
 }
 
 pub(super) fn rig(replies: &[&str]) -> Rig { rig_in(scratch(), replies) }
@@ -403,6 +411,36 @@ fn context_says_what_the_model_sees_now() {
 }
 
 #[test]
+fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inventing_zeros() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.run("cost");
+    let (title, body) = r.last_output();
+    assert_eq!(title, "Consumo de este proceso");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines[..3], [
+        "Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).",
+        "DeepSeek: ninguna llamada en este proceso todavía.",
+        "AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).",
+    ], "no spend is shown as none, not as zeros");
+    assert!(lines[3].starts_with("Responde ahora: auto (responde agy) · modelo: "), "{body}");
+    assert_eq!(lines[4], "Cuota (lo que informan los proveedores; sin datos no es cero):");
+    assert!(lines.contains(&"  Antigravity: sin datos (sin informe del proveedor todavía)"), "the quota brief the world reads: {body}");
+    assert!(!body.contains("## Quota"), "the model's header is not shown");
+
+    // What the DeepSeek provider of this chat writes, through the same handle.
+    let now = crate::collector::now_ms();
+    r.spend.add_for("deepseek-flash", now, crate::assistant_deepseek::Usage { cache_hit: 1_000, cache_miss: 2_000, output: 500 });
+    r.spend.add_for("deepseek-flash", now, crate::assistant_deepseek::Usage { cache_hit: 0, cache_miss: 1_000, output: 100 });
+    r.run("usage");
+    let (title, usage) = r.last_output();
+    assert_eq!(title, "Consumo de este proceso", "/usage is the same command");
+    assert_eq!(usage.lines().nth(1), Some("DeepSeek (todos sus modelos juntos): 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo (a precios de hora punta)"));
+    r.run("cost");
+    assert_eq!(r.last_output().1, usage);
+    assert_eq!(r.prompts().len(), 0, "no model call, no request");
+}
+
+#[test]
 fn without_a_chat_the_conversation_commands_say_so_and_wrong_arguments_get_the_usage() {
     let mut panel = Panel::no_session();
     for line in ["reset", "resume", "resume 1", "rename Algo", "undo", "compact", "export", "export x.md"] {
@@ -415,8 +453,12 @@ fn without_a_chat_the_conversation_commands_say_so_and_wrong_arguments_get_the_u
     assert_eq!(panel.note(), Some("Sin chat no hay contexto que mostrar."));
     panel.run_command("copy");
     assert_eq!(panel.note(), Some("No hay ninguna respuesta de AETHER en pantalla que copiar. Uso: /copy [n|código]"));
+    for line in ["cost", "usage"] {
+        panel.run_command(line);
+        assert_eq!(panel.note(), Some("Sin chat no hay consumo que mostrar."), "{line}");
+    }
     for (line, name) in [("reset ya", "reset"), ("resume uno dos", "resume"), ("rename", "rename"), ("undo 2", "undo"), ("compact ya", "compact"),
-        ("copy 0", "copy"), ("retry ya", "retry"), ("context x", "context")] {
+        ("copy 0", "copy"), ("retry ya", "retry"), ("context x", "context"), ("cost hoy", "cost"), ("usage hoy", "usage")] {
         panel.run_command(line);
         assert_eq!(panel.note().map(str::to_owned), Some(usage_note(name)), "{line}");
     }

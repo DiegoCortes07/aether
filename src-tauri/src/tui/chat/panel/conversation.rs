@@ -4,7 +4,8 @@
 //! `poll` sees the job end: a note, a listing as an `Entry::Output`, for a switch the screen showing the new current
 //! conversation (`Effect::Switched`), and for `/undo` the deleted exchange leaving the screen too (`Effect::Undone`).
 //! `/undo` is the only one that deletes stored turns. `/copy` (the screen, handed to the loop as `Request::Copy`),
-//! `/retry` (the panel's own last message, through `submit`) and `/context` (reads like `/status`) answer at once.
+//! `/retry` (the panel's own last message, through `submit`), `/context` (reads like `/status`) and `/cost` / `/usage`
+//! (the shared spend log and quota brief, memory only) answer at once.
 //!
 //! The chat still opens empty (S27 of the earlier feature: «cada vez que abra la sesión de aether, el chat se encuentre
 //! vacio»): a conversation's turns are drawn when the user goes back to it with `/resume`, or when the loop calls
@@ -12,7 +13,7 @@
 use super::{export, AetherTurn, Effect, Engine, Finished, Panel, Request, Submit, BUSY_NOTE};
 use crate::aether::{HISTORY_TURNS, TURN_CHARS, USER_CHARS};
 use crate::assistant::clean;
-use crate::tui::commands::conversation::{label, last_code_block, list_text, undone_note, Conv, CopyWhat};
+use crate::tui::commands::conversation::{cost_text, label, last_code_block, list_text, undone_note, Conv, CopyWhat};
 use crate::tui::commands::direct::refusal;
 use std::path::PathBuf;
 
@@ -44,6 +45,7 @@ impl Panel {
             Conv::Copy(what) => return self.copy_command(what),
             Conv::Retry => return self.retry_command(session),
             Conv::Context => return self.context_command(session),
+            Conv::Cost => return self.cost_command(),
             _ => {}
         }
         let Some(engine) = self.engine.clone() else {
@@ -64,6 +66,18 @@ impl Panel {
         };
         let state = if command == Conv::Compact { STATE_SUMMARY } else { STATE_CONVERSATION };
         self.start(engine, state, move |engine| run(engine, command, export));
+    }
+
+    /// `/cost` and `/usage`: what this process spent (the spend log the DeepSeek provider of this chat writes to, read
+    /// whole) and the quota brief AETHER's world reads. Memory only: no request is made.
+    fn cost_command(&mut self) {
+        let (Some(spend), Some(quota)) = (self.spend.clone(), self.quota.clone()) else {
+            self.note = Some("Sin chat no hay consumo que mostrar.".to_owned());
+            return;
+        };
+        let text = cost_text(&spend.since(0), &self.engine_line(), Some(&quota()));
+        self.note = None;
+        self.print(text);
     }
 
     /// `/copy [n|código]`: one of AETHER's answers on screen (or the last code block of the last one) goes to the loop
@@ -232,7 +246,7 @@ fn run(engine: &dyn Engine, command: Conv, export: Option<ExportJob>) -> Result<
             let note = format!("Exportada {} ({} turnos) a {}", label(&conversation), turns.len(), path.display());
             Ok(Finished { note: Some(note), ..Finished::default() })
         }
-        Conv::Copy(_) | Conv::Retry | Conv::Context => unreachable!("answered on the UI thread"),
+        Conv::Copy(_) | Conv::Retry | Conv::Context | Conv::Cost => unreachable!("answered on the UI thread"),
     }
 }
 
