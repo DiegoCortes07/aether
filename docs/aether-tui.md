@@ -3038,11 +3038,12 @@ one removed takes the key away. `/alias <agente> [nombre]` is the terminal clien
 radar has now; an ambiguous word lists the candidates and changes nothing. It says «t-<id> se llama ahora «<nombre>» en
 este equipo.» or «t-<id> ya no tiene nombre propio.»; a name that cannot be saved applies to this session and says so.
 `r` opens a one-line prompt over the radar, «nombre ❯ », starting from the name the terminal has, typed like the filter
-(AltGr too; a paste is one line); Enter saves, Esc or Ctrl+C change nothing. The name is shown in the radar's detail line
-(`terminal: t-<id> «<nombre>» · <programa>`), in the radar's text and its filter (`f` finds a terminal by its name), on
-the attached pane's tab (` 1:<nombre> `) and status bar (`<nombre> · <programa> · <título>`), and in `/agents` and
-`/tail` (`t-<id> «<nombre>» · …`). The stars of the sky (`sky.rs`) still read the program: that drawing is outside this
-unit. The loop reads the names once at start.
+(AltGr too; a paste is one line); Enter saves, Esc or Ctrl+C change nothing. The name is shown in the radar's filter
+(`f` finds a terminal by its name) and its text model, on the attached pane's tab (` 1:<nombre> `) and status bar
+(`<nombre> · <programa> · <título>`), in `/agents` and `/tail` (`t-<id> «<nombre>» · …`), and in the radar's detail line
+(`terminal: t-<id> «<nombre>» · <programa>`) for a hosted terminal without session telemetry. Not yet drawn: the stars
+of the sky (`sky.rs`, which still reads the program) and the «Sesión» sheet a terminal with a linked session shows in
+the detail instead of that line. The loop reads the names once at start.
 
 **The new-terminal picker (`tui/picker.rs`).** A floating window over the radar, styled like the provider picker, in
 three steps. *Programa*: the programs the host can start (`protocol::programs`, the list the host reads, without the bare
