@@ -68,6 +68,12 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
                 let value = serde_json::from_str(&answer).unwrap_or_default();
                 Ok(Finished { output: Some(profiles_text(&value, profile.as_deref())), ..Finished::default() })
             }
+            // `/agents` and `/tail` name the terminals this computer named (`/alias`, terminal-manager S8): the names are
+            // read here, on the turn thread, from the settings file.
+            Direct::Agents | Direct::Tail { .. } => {
+                let aliases = crate::tui::settings::saved_aliases();
+                command.present_with(&answer, &aliases).map(|output| Finished { output: Some(output), ..Finished::default() })
+            }
             _ => command.present(&answer).map(|output| Finished { output: Some(output), ..Finished::default() }),
         },
         Ran::Asked(_) => Ok(Finished::default()),

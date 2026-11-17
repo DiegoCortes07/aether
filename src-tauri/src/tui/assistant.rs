@@ -179,6 +179,10 @@ pub(super) trait HostLink: Send + Sync {
     }
     /// Whether `spawn_resume` works over this link.
     fn resumes(&self) -> bool { false }
+    /// Drops an ended terminal and its scrollback (`/forget`). A link that cannot refuses.
+    fn forget(&self, _id: &str) -> Result<(), TermError> {
+        Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))
+    }
 }
 
 /// The real link: the client of the shared host, which is this same executable started with `--terminal-host`
@@ -207,6 +211,7 @@ impl HostLink for ClientLink {
         self.client.write_guarded(id, &terminal::base64::encode(bytes), owner)
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.client.kill(id) }
+    fn forget(&self, id: &str) -> Result<(), TermError> { self.client.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.client.tail(id, lines) }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
@@ -261,6 +266,7 @@ impl Terminals for HostTerminals {
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(protocol::programs(&*self.env)) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> { self.link.write_guarded(id, bytes, owner) }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.link.kill(id) }
+    fn forget(&self, id: &str) -> Result<(), TermError> { self.link.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.link.tail(id, lines) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> {
         self.link.spawn_launch(program, cwd, title, &LaunchOptions::default())

@@ -103,9 +103,10 @@
 //!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
 //!
 //! 18. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
-//!    opens the new-terminal picker, `x` closes the selected hosted terminal and `R` restarts it (`Action::Manage`). The
-//!    loop does each through the typed command (`/new`, `/stop`, `/restart`), so AETHER asks «sí» before anything runs.
-//!    In the input, command mode and the secret entry they are text (rule 5).
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` forgets it once it
+//!    ended and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
+//!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
+//!    mode and the secret entry they are text (rule 5).
 //!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -198,6 +199,10 @@ pub(crate) enum Manage {
     Close,
     /// `R`: `/restart` on the selected hosted terminal.
     Restart,
+    /// `d`: `/forget` on the selected hosted terminal once it ended.
+    Forget,
+    /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
+    Rename,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -272,7 +277,8 @@ pub(crate) enum Action {
     Jump(usize),
     /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
     CycleTerminal(Dir),
-    /// `n`, `x`, `R` in navigation (rule 18): the loop manages the radar's selected terminal with the typed commands.
+    /// `n`, `x`, `R`, `d`, `r` in navigation (rule 18): the loop manages the radar's selected terminal with the typed
+    /// commands.
     Manage(Manage),
     /// Ctrl+V in the input or the secret entry (tui-five-adjustments S5): the loop reads the system clipboard and pastes it.
     PasteClipboard,
@@ -1071,6 +1077,8 @@ impl State {
             KeyCode::Char('x') if !self.window => Action::Manage(Manage::Close),
             KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
+            KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
+            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Forget),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

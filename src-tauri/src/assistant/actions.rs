@@ -38,6 +38,14 @@ pub const ACTION_KEY: &str = "term_key";
 /// Stop a terminal (when it still runs) and start its program again in the same folder, resuming its linked session
 /// when it has one (`/restart`). Typed commands only, like `ACTION_KEY`, and never run alone.
 pub const ACTION_RESTART: &str = "term_restart";
+/// Drop an ended terminal from the host's list, with the output it kept (`/forget`, `d` on the radar). Typed commands
+/// only, like `ACTION_KEY`, never run alone, and refused while the terminal is alive.
+pub const ACTION_FORGET: &str = "term_forget";
+
+/// Why a terminal that still runs is not forgotten: close it first.
+pub fn forget_alive(id: &str) -> String {
+    format!("La terminal t-{id} está viva; ciérrala con x o /stop")
+}
 
 /// What a `term_key` may press: one fixed key per intent, never bytes from anyone. Enter picks the highlighted default
 /// answer of a permission prompt in Claude Code and Codex («Yes»); Esc declines it, and is also their interrupt key.
@@ -91,6 +99,10 @@ pub trait Terminals: Send + Sync {
     /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
     /// starting one). `None` when it cannot tell, the default.
     fn connected(&self) -> Option<bool> { None }
+    /// Drops an ended terminal and the output it kept (`ACTION_FORGET`). The default host cannot, and says so.
+    fn forget(&self, _id: &str) -> Result<(), TermError> {
+        Err(TermError::new("forget_unsupported", "Este host no puede olvidar terminales"))
+    }
 }
 
 /// What the model may ask for. Unknown fields are refused.
@@ -268,6 +280,8 @@ enum Plan {
     Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<Vec<String>> },
     /// `stop`: the owner the terminal had when it was proposed, when it still ran (it is stopped first).
     Restart { hosted_id: String, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
+    /// An ended terminal, which must still be listed and ended when the user says yes.
+    Forget { hosted_id: String },
 }
 
 #[derive(Default)]
@@ -444,6 +458,18 @@ impl Registry {
                 (Proposal { title, target_session: format!("t-{}", session.id), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
                     Plan::Restart { hosted_id: session.id.clone(), stop, program: program.id.clone(), cwd, title: title_kept, launch: chosen, resume }, sentence)
             }
+            ACTION_FORGET => {
+                if !auto.confirm_only { return Err(invalid("Una terminal solo se olvida desde un comando que escribiste, siempre con tu confirmación")); }
+                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+                let session = raw.target_session.strip_prefix("t-").filter(|id| safe_id(id)).and_then(|id| list.iter().find(|s| s.id == id))
+                    .ok_or_else(|| invalid("La terminal elegida no existe o no la aloja Radar"))?;
+                if session.alive { return Err(invalid(&forget_alive(&session.id))); }
+                // The card says it with the host's own facts: which terminal, that it ended, and what forgetting drops.
+                let sentence = format!("olvidar t-{} ({} · {}), que ya terminó: sale de la lista y se borra su salida guardada",
+                    session.id, clean(&session.program, 30), clean(base_name(&session.cwd), 60));
+                (Proposal { title: sentence.clone(), target_session: format!("t-{}", session.id), action: raw.action.clone(), payload: String::new(), explanation, launch: LaunchOptions::default() },
+                    Plan::Forget { hosted_id: session.id.clone() }, sentence)
+            }
             _ => return Err(invalid("Esa acción no está permitida")),
         };
         let audit_target = match &plan {
@@ -455,6 +481,7 @@ impl Registry {
                 "{} | {program} · {cwd} | host={hosted_id} owner={} | resume={}", proposal.target_session,
                 stop.as_ref().map_or("terminada", |o| o.as_ref().map_or("-", |o| o.session_id.as_str())), resume.as_deref().unwrap_or("-"),
             ),
+            Plan::Forget { hosted_id } => format!("{} | {} | host={hosted_id}", proposal.target_session, target_label),
         };
         // Level 3: some kinds may run without a click, when the user switched them on, the audit log can
         // take the entry first, and the automatic actions of the last few minutes are not already many.
@@ -506,7 +533,7 @@ impl Registry {
         let Some(only) = only else { return true };
         match plan {
             Plan::Write { owner, .. } => only.contains(&owner.session_id),
-            Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } => false,
+            Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -516,8 +543,9 @@ impl Registry {
             Plan::Write { text, .. } => s.auto_message && danger.is_empty() && super::policy::is_simple(text),
             Plan::Spawn { .. } => s.auto_spawn,
             Plan::Kill { .. } => s.auto_kill,
-            // A key answers for the user and a restart stops work: never without the user's yes.
-            Plan::Key { .. } | Plan::Restart { .. } => false,
+            // A key answers for the user, a restart stops work and a forget drops what the host kept: never without the
+            // user's yes.
+            Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -665,6 +693,16 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, St
             let id = launch::start_resumed(term, program, cwd, title, launch, resume.as_deref())
                 .map_err(|why| if stop.is_some() { format!("La terminal se detuvo, pero no se pudo volver a iniciar: {why}") } else { why })?;
             Ok(Done { message: "Agente reiniciado.".into(), spawned: Some(id) })
+        }
+        Plan::Forget { hosted_id } => {
+            let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se olvidó nada".to_owned())?;
+            match list.iter().find(|s| s.id == *hosted_id) {
+                None => return Err("La terminal ya no está en el host; no se olvidó nada".into()),
+                Some(s) if s.alive => return Err("La terminal volvió a estar viva; no se olvidó nada".into()),
+                Some(_) => {}
+            }
+            term.forget(hosted_id).map_err(|e| format!("{}; no se olvidó nada", clean(&e.message, 160).trim_end_matches('.')))?;
+            Ok(said("Terminal olvidada."))
         }
     }
 }

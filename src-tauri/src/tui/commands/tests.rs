@@ -17,7 +17,7 @@ fn the_table_is_well_formed() {
         seen,
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
-            "approve", "deny", "interrupt", "restart", "watch", "alerts", "worktrees", "project", "memory", "profile",
+            "approve", "deny", "interrupt", "restart", "forget", "alias", "watch", "alerts", "worktrees", "project", "memory", "profile",
             "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "cost", "usage", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
@@ -213,4 +213,17 @@ fn after_effort_and_a_space_the_hint_row_lists_the_levels_of_the_active_model() 
     let rows = drawn(80, 5, Rect::new(0, 1, 80, 3), &Preview::for_line_with_hints("effort ", 0, &[], &levels).unwrap());
     assert!(rows[2].contains("/effort <nivel>") && rows[2].contains("low · medium · high · default"), "{rows:?}");
     assert!(!rows[2].contains('❯'), "a hint, not a suggestion");
+}
+
+#[test]
+fn forget_and_alias_follow_restart_in_the_table_and_clear_stays_last() {
+    // terminal-manager S8: `/forget` asks like every write; `/alias` only names a terminal on this computer.
+    let names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+    let at = names.iter().position(|n| *n == "restart").unwrap();
+    assert_eq!(names[at + 1..at + 3], ["forget", "alias"]);
+    assert_eq!(names.last(), Some(&"clear"));
+    let forget = find("forget").unwrap();
+    assert!(forget.takes_args && forget.usage == "/forget <agente>" && forget.about.contains("pide confirmación"), "{forget:?}");
+    let alias = find("alias").unwrap();
+    assert!(alias.takes_args && alias.usage == "/alias <agente> [nombre]" && !alias.about.contains("pide confirmación"), "{alias:?}");
 }

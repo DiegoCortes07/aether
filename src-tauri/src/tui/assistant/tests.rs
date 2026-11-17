@@ -175,6 +175,7 @@ impl HostLink for FakeLink {
         self.note(format!("write {id} {} {}", String::from_utf8_lossy(bytes), owner.session_id)); Ok(())
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.note(format!("kill {id}")); Ok(()) }
+    fn forget(&self, id: &str) -> Result<(), TermError> { self.note(format!("forget {id}")); Ok(()) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.note(format!("tail {id} {lines}")); Ok(vec!["ok".into()]) }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.note(format!("spawn {program} {cwd} {title} {options:?}"));
@@ -761,4 +762,14 @@ fn hiding_an_agent_from_the_chat_leaves_the_observer_mirror_store_at_once() {
     assert_eq!(chat.backend.aether.say("oculta el agente Alpha").unwrap().reply, "Oculto.");
     assert!(!store.snapshot().iter().any(|e| e.session_id == "s1"), "the mirror's own store drops it with no wait for the database re-read");
     assert!(chat.backend.assistant.memory().unwrap().is_agent_hidden("s1"));
+}
+
+/// terminal-manager S8 `/forget`: the host's own `forget`, through the link; a link without it refuses, never pretends.
+#[test]
+fn forget_goes_to_the_host_and_a_link_that_cannot_forget_refuses() {
+    let (terminals, calls) = with_link(FakeLink::default());
+    terminals.forget("t9").unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["forget t9"]);
+    let resuming = HostTerminals::with_link(Box::new(ResumingLink(FakeLink::default())), |_| None);
+    assert_eq!(resuming.forget("t9").unwrap_err().code, "forget_unsupported");
 }

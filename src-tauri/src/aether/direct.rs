@@ -30,9 +30,9 @@ mod work;
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations of S13 (`work`, and `mission` for `/merge` and `/discard`). Those last ones exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 17] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
-    "project_card", work::KEY, work::RESTART, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
+    "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;
@@ -66,7 +66,8 @@ impl Aether {
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();
         if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
-            match self.resolve_reference(&raw, call.tool != "terminal_agents") {
+            // A write prefers the alive terminals a word could name; reading, or forgetting an ended one, does not.
+            match self.resolve_reference(&raw, call.tool != "terminal_agents" && call.tool != work::FORGET) {
                 Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
                 Err(why) => {
                     let _ = self.refuse(&call.tool, &why);
@@ -81,6 +82,7 @@ impl Aether {
             "start_agent" => self.start_agent_with(&call, true),
             work::KEY => self.agent_key(&call),
             work::RESTART => self.restart_agent(&call),
+            work::FORGET => self.forget_terminal(&call),
             work::ALERTS => self.work_alerts(BUDGET),
             work::WORKTREES => self.work_worktrees(&call, BUDGET),
             work::MEMORY => self.work_memory(&call, BUDGET),
@@ -115,32 +117,18 @@ impl Aether {
     fn resolve_reference(&self, raw: &str, alive_first: bool) -> Result<String, String> {
         let raw = raw.trim();
         if raw.is_empty() {
-            return Err("falta decir qué agente: su ref t-…, el id de su terminal, su misión o el principio de su programa o título".into());
+            return Err(NO_AGENT.into());
         }
         let Some(term) = self.assistant.terminals() else { return Err(NO_HOST.into()) };
         let list = term.list().map_err(|e| format!("no pude consultar las terminales: {}", clean(&e.message, 120)))?;
-        let id = raw.strip_prefix("t-").unwrap_or(raw);
-        if list.iter().any(|s| s.id == id) {
-            return Ok(id.to_owned());
+        if let Some(id) = exact_terminal(&list, raw) {
+            return Ok(id);
         }
         let mission = self.missions.lock().unwrap().iter().rev().find(|m| m.request.id == raw || m.request.plan.slug == raw).cloned();
         if let Some(m) = mission {
             return if list.iter().any(|s| s.id == m.hosted) { Ok(m.hosted) } else { Err(format!("la terminal de la misión «{}» ya no está en el host", clean(&m.request.plan.slug, 40))) };
         }
-        let word = raw.to_lowercase();
-        let mut found: Vec<&SessionInfo> = list.iter().filter(|s| s.program.to_lowercase().starts_with(&word) || s.title.to_lowercase().starts_with(&word)).collect();
-        if alive_first && found.len() > 1 && found.iter().any(|s| s.alive) {
-            found.retain(|s| s.alive);
-        }
-        match found.as_slice() {
-            [one] => Ok(one.id.clone()),
-            [] => Err(format!("no encuentro ningún agente «{}»; /agents los lista", clean(raw, 40))),
-            many => {
-                let named: Vec<String> = many.iter().take(CANDIDATES).map(|s| format!("t-{} ({} · {})", s.id, clean(&s.program, 20), clean(&s.title, 30))).collect();
-                let more = if many.len() > CANDIDATES { format!(" y {} más", many.len() - CANDIDATES) } else { String::new() };
-                Err(format!("«{}» puede ser varios agentes: {}{more}; escribe su ref t-…", clean(raw, 40), named.join(", ")))
-            }
-        }
+        terminal_by_prefix(&list, raw, alive_first)
     }
 
     /// The folder of a radar row (`tui::radar::host_row_id`: a linked session id, or `t-<id>` for a terminal with
@@ -179,4 +167,43 @@ impl Aether {
         let rows = crate::assistant::session_rows(&self.assistant.events());
         sessions.iter().map(|id| rows.iter().find(|r| r.id == *id).map(|r| r.state)).collect()
     }
+}
+
+const NO_AGENT: &str = "falta decir qué agente: su ref t-…, el id de su terminal, su misión o el principio de su programa o título";
+
+/// The terminal of `list` that `raw` names exactly: its `t-` ref or its id.
+fn exact_terminal(list: &[SessionInfo], raw: &str) -> Option<String> {
+    let id = raw.strip_prefix("t-").unwrap_or(raw);
+    list.iter().any(|s| s.id == id).then(|| id.to_owned())
+}
+
+/// The one terminal of `list` whose program or title starts with `raw` (case-insensitive). With `alive_first`, a prefix
+/// shared by several is narrowed to the alive ones before it is called ambiguous. Several candidates are listed, never
+/// chosen.
+fn terminal_by_prefix(list: &[SessionInfo], raw: &str, alive_first: bool) -> Result<String, String> {
+    let word = raw.to_lowercase();
+    let mut found: Vec<&SessionInfo> = list.iter().filter(|s| s.program.to_lowercase().starts_with(&word) || s.title.to_lowercase().starts_with(&word)).collect();
+    if alive_first && found.len() > 1 && found.iter().any(|s| s.alive) {
+        found.retain(|s| s.alive);
+    }
+    match found.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => Err(format!("no encuentro ningún agente «{}»; /agents los lista", clean(raw, 40))),
+        many => {
+            let named: Vec<String> = many.iter().take(CANDIDATES).map(|s| format!("t-{} ({} · {})", s.id, clean(&s.program, 20), clean(&s.title, 30))).collect();
+            let more = if many.len() > CANDIDATES { format!(" y {} más", many.len() - CANDIDATES) } else { String::new() };
+            Err(format!("«{}» puede ser varios agentes: {}{more}; escribe su ref t-…", clean(raw, 40), named.join(", ")))
+        }
+    }
+}
+
+/// What the user calls a terminal of an already listed `list` (the radar's own snapshot, for a command the terminal
+/// client answers itself, `/alias`): the rules of `resolve_reference` without the missions, which only AETHER knows,
+/// and without asking the host. The exact host id, or one sentence of why not.
+pub(crate) fn pick_terminal(list: &[SessionInfo], raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(NO_AGENT.into());
+    }
+    exact_terminal(list, raw).map_or_else(|| terminal_by_prefix(list, raw, false), Ok)
 }

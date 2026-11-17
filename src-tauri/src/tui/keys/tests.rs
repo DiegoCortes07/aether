@@ -2280,24 +2280,28 @@ fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() 
 
 #[test]
 fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
-    for (k, manage) in [(ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart)] {
+    for (k, manage) in [
+        (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
+        (ch('d'), Manage::Forget), (ch('r'), Manage::Rename),
+    ] {
         assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
     }
     // In the input they are text (rule 5), and a held key fires once.
     let mut s = typing();
-    for c in ['n', 'x', 'R'] {
+    for c in ['n', 'x', 'R', 'd', 'r'] {
         assert_eq!(s.handle(ch(c)), Action::Redraw);
     }
-    assert_eq!(s.input, "nxR");
+    assert_eq!(s.input, "nxRdr");
     assert_eq!(State::default().handle(ev(K::Char('x'), M::NONE, Kind::Repeat)), Action::None, "a held x closes nothing");
     // Like `f`, `!` and `?` they belong to the radar: with a detail window on screen, under a modal or in command mode
-    // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut.
+    // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut (Ctrl+Alt+D keeps being rule 2's Ctrl+D).
     let mut window = State::default();
     window.window = true;
-    for c in ['n', 'x', 'R'] {
+    for c in ['n', 'x', 'R', 'd', 'r'] {
         assert_eq!(window.handle(ch(c)), Action::None, "{c} with a window open");
         assert_eq!(with_modal().handle(ch(c)), Action::None, "{c} under the picker");
-        assert_eq!(State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press)), Action::None, "{c} with AltGr");
+        let altgr = State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press));
+        assert!(!matches!(altgr, Action::Manage(_)), "{c} with AltGr: {altgr:?}");
     }
 }
 

@@ -115,3 +115,27 @@ fn the_window_names_the_step_its_rows_and_that_aether_will_ask_before_starting()
     let text = drawn(&manage);
     assert!(text.contains("carpeta ❯ D"), "{text}");
 }
+
+#[test]
+fn the_name_prompt_starts_from_the_name_it_has_and_enter_runs_alias_with_what_was_typed() {
+    let mut r = Rename::new("a1", "codex · build", Some("viejo"));
+    for _ in 0.."viejo".len() {
+        r.key(key(K::Backspace));
+    }
+    assert_eq!(r.key(key(K::Backspace)), Outcome::None, "nothing left to delete");
+    // Every character is text, `q`, `j` and AltGr included; a paste is one line.
+    for c in "mi q".chars() {
+        assert_eq!(r.key(ch(c)), Outcome::Redraw);
+    }
+    r.key(KeyEvent::new_with_kind(K::Char('@'), M::CONTROL | M::ALT, Kind::Press));
+    assert_eq!(r.paste("j\nk"), Outcome::Redraw);
+    assert_eq!(r.key(key(K::Enter)), Outcome::Run("alias t-a1 mi q@j k".into()));
+    // An empty name takes it away; Esc and Ctrl+C change nothing.
+    let mut r = Rename::new("a1", "codex · build", None);
+    assert_eq!(r.key(key(K::Enter)), Outcome::Run("alias t-a1".into()));
+    assert_eq!(Rename::new("a1", "x", Some("y")).key(key(K::Esc)), Outcome::Close);
+    assert_eq!(Rename::new("a1", "x", Some("y")).key(KeyEvent::new_with_kind(K::Char('c'), M::CONTROL, Kind::Press)), Outcome::Close);
+    assert_eq!(Rename::new("a1", "x", None).key(KeyEvent::new_with_kind(K::Enter, M::NONE, Kind::Repeat)), Outcome::None, "a held Enter saves nothing");
+    let text = drawn(&Manage::Rename(Rename::new("a1", "codex · build", Some("viejo"))));
+    assert!(text.contains("Nombre de t-a1 (codex · build)") && text.contains("nombre ❯ viejo") && text.contains(RENAME_NOTE) && text.contains("Enter guarda"), "{text}");
+}

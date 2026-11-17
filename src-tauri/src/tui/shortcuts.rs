@@ -66,6 +66,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("n", RADAR, "nueva terminal: programa, carpeta (o escribe una) y Enter corre /new; AETHER pide «sí» antes de iniciarla"),
     row("x", RADAR, "cerrar la terminal alojada seleccionada con /stop (AETHER pide «sí»)"),
     row("R", RADAR, "reiniciar la terminal alojada seleccionada en su carpeta, reanudando su sesión si puede (/restart; AETHER pide «sí»)"),
+    row("d", RADAR, "olvidar la terminal alojada seleccionada cuando ya terminó, con su salida guardada (/forget; AETHER pide «sí»)"),
+    row("r", RADAR, "poner nombre a la terminal alojada seleccionada en este equipo; vacío, se lo quita (/alias)"),
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),
     row("1 – 4", RADAR, "abrir Subagentes, Actividad, Archivos o Mensaje"),

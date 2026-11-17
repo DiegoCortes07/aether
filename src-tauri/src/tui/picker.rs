@@ -1,4 +1,5 @@
-//! The small windows the radar opens to manage its terminals (terminal-manager S8): the new-terminal picker of `n`.
+//! The small windows the radar opens to manage its terminals (terminal-manager S8): the new-terminal picker of `n` and
+//! the name prompt of `r` (`Rename`).
 //! Pure state and drawing: while one is open the loop hands it every key (`Board::manage`), and what it hands back as
 //! `Outcome::Run` is a line of the input bar the loop runs as if it had been typed (`Panel::run_command_scoped`), so
 //! AETHER's confirmation card still asks «sí» before anything starts.
@@ -57,6 +58,56 @@ pub(crate) struct Folder {
 /// What is open over the radar.
 pub(crate) enum Manage {
     New(Launcher),
+    Rename(Rename),
+}
+
+/// The name prompt of `r` (terminal-manager S8): the name this computer gives one hosted terminal, typed like the radar
+/// filter. It starts from the name the terminal has; Enter runs `/alias t-<id> <nombre>` (an empty name takes it away),
+/// Esc or Ctrl+C close it and nothing changes.
+pub(crate) struct Rename {
+    id: String,
+    /// What the window's title says of the terminal (its program and title).
+    what: String,
+    text: String,
+}
+
+const RENAME_PROMPT: &str = "nombre ❯ ";
+const KEYS_RENAME: &str = " Enter guarda · Esc cancela ";
+/// What the name prompt says under its line.
+pub(crate) const RENAME_NOTE: &str = "Solo en este equipo (tui-settings.json); vacío, le quita el nombre.";
+
+impl Rename {
+    /// The prompt for terminal `id` (`what`: its program and title), starting from `current`, its name now.
+    pub(crate) fn new(id: &str, what: &str, current: Option<&str>) -> Self {
+        Self { id: id.to_owned(), what: what.to_owned(), text: current.unwrap_or_default().to_owned() }
+    }
+
+    pub(crate) fn key(&mut self, key: KeyEvent) -> Outcome {
+        if key.kind == KeyEventKind::Release {
+            return Outcome::None;
+        }
+        if is_ctrl_c(key) {
+            return if key.kind == KeyEventKind::Press { Outcome::Close } else { Outcome::None };
+        }
+        let held = key.kind == KeyEventKind::Repeat;
+        match key.code {
+            KeyCode::Char(c) if types_text(key.modifiers) && !c.is_control() => {
+                self.text.push(c);
+                Outcome::Redraw
+            }
+            KeyCode::Backspace => if self.text.pop().is_some() { Outcome::Redraw } else { Outcome::None },
+            KeyCode::Enter if !held => Outcome::Run(format!("alias t-{} {}", self.id, self.text.trim()).trim_end().to_owned()),
+            KeyCode::Esc if !held => Outcome::Close,
+            _ => Outcome::None,
+        }
+    }
+
+    pub(crate) fn paste(&mut self, text: &str) -> Outcome {
+        let line = one_line(text);
+        if line.is_empty() { return Outcome::None; }
+        self.text.push_str(&line);
+        Outcome::Redraw
+    }
 }
 
 /// What the loop does after a key or a paste.
@@ -237,6 +288,7 @@ impl Manage {
     pub(crate) fn key(&mut self, key: KeyEvent) -> Outcome {
         match self {
             Manage::New(launcher) => launcher.key(key),
+            Manage::Rename(rename) => rename.key(key),
         }
     }
 
@@ -244,6 +296,7 @@ impl Manage {
     pub(crate) fn paste(&mut self, text: &str) -> Outcome {
         match self {
             Manage::New(launcher) => launcher.paste(text),
+            Manage::Rename(rename) => rename.paste(text),
         }
     }
 }
@@ -297,30 +350,38 @@ fn window_start(chosen: usize, visible: usize) -> usize {
 /// Draws the open window centred in `body` (the area between the telemetry bar and the input row): a floating window
 /// with the lavender halo on the lifted surface, its keys on the bottom border.
 pub(crate) fn render(frame: &mut Frame, body: Rect, manage: &Manage) {
-    let Manage::New(launcher) = manage;
     let width = body.width.min(WIDTH);
     if width < 12 || body.height < 5 {
         return;
     }
     let inner = usize::from(width - 2);
-    let rows = launcher.rows();
-    let (mut lines, keys): (Vec<Line>, &str) = match launcher.step {
-        Step::Path => (vec![field_line(PATH_PROMPT, &launcher.typed, inner)], KEYS_PATH),
-        step => {
-            let room = usize::from(body.height.saturating_sub(4)).max(1);
-            let chosen = rows.iter().position(|(_, _, chosen)| *chosen).unwrap_or(0);
-            let start = window_start(chosen, room);
-            let lines = rows.iter().skip(start).take(room).map(|(label, rest, chosen)| row_line(label, rest, *chosen, inner)).collect();
-            (lines, if step == Step::Program { KEYS_PROGRAMS } else { KEYS_FOLDERS })
+    let (title, mut lines, keys, note): (String, Vec<Line>, &str, &str) = match manage {
+        Manage::New(launcher) => {
+            let (lines, keys) = match launcher.step {
+                Step::Path => (vec![field_line(PATH_PROMPT, &launcher.typed, inner)], KEYS_PATH),
+                step => {
+                    let rows = launcher.rows();
+                    let room = usize::from(body.height.saturating_sub(4)).max(1);
+                    let chosen = rows.iter().position(|(_, _, chosen)| *chosen).unwrap_or(0);
+                    let start = window_start(chosen, room);
+                    let lines = rows.iter().skip(start).take(room).map(|(label, rest, chosen)| row_line(label, rest, *chosen, inner)).collect();
+                    (lines, if step == Step::Program { KEYS_PROGRAMS } else { KEYS_FOLDERS })
+                }
+            };
+            (launcher.title(), lines, keys, ASKS)
+        }
+        Manage::Rename(rename) => {
+            let title = format!("Nombre de t-{} ({})", rename.id, rename.what);
+            (title, vec![field_line(RENAME_PROMPT, &rename.text, inner)], KEYS_RENAME, RENAME_NOTE)
         }
     };
     if usize::from(body.height) >= lines.len() + 4 {
         lines.push(Line::raw(""));
-        lines.push(Line::styled(clip(ASKS, inner), Style::new().fg(theme::MUTED)));
+        lines.push(Line::styled(clip(note, inner), Style::new().fg(theme::MUTED)));
     }
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX).min(body.height);
     let area = Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height);
-    let block = theme::panel(&launcher.title(), theme::Halo::Lavender).title_bottom(Span::styled(keys, Style::new().fg(theme::MUTED)));
+    let block = theme::panel(&clip(&title, inner.saturating_sub(2)), theme::Halo::Lavender).title_bottom(Span::styled(keys, Style::new().fg(theme::MUTED)));
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }

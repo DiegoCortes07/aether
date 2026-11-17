@@ -121,9 +121,11 @@ fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
 
 #[test]
 fn the_keys_that_manage_terminals_are_in_the_radar_group_and_say_aether_asks_first() {
-    // terminal-manager S8: `n`, `x`, `R`, each with the command it runs.
-    for (keys, command) in [("n", "/new"), ("x", "/stop"), ("R", "/restart")] {
+    // terminal-manager S8: `n`, `x`, `R`, `d`, each with the command it runs; `r` names a terminal and asks nothing.
+    for (keys, command) in [("n", "/new"), ("x", "/stop"), ("R", "/restart"), ("d", "/forget")] {
         let row = SHORTCUTS.iter().find(|s| s.keys == keys && s.context == RADAR).unwrap_or_else(|| panic!("{keys} is missing from «{RADAR}»"));
         assert!(row.about.contains(command) && row.about.contains("«sí»"), "{row:?}");
     }
+    let rename = SHORTCUTS.iter().find(|s| s.keys == "r" && s.context == RADAR).expect("r is missing from «radar»");
+    assert!(rename.about.contains("/alias") && !rename.about.contains("«sí»"), "{rename:?}");
 }

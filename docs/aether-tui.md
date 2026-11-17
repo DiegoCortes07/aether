@@ -3006,16 +3006,43 @@ root is only the one a test thread set (`settings::set_root`).
 ## Managing terminals from the radar («Gestionar terminales desde el radar», terminal-manager T6b; S8)
 
 The radar manages the terminals the host runs with the typed commands of S11 and S13, never with a path of its own: a
-key runs the same line `/new`, `/stop` or `/restart` would (`Panel::run_command_scoped`, with the radar's selection), so
-AETHER's confirmation card asks «sí» before anything starts or stops, the action is audited, a question that already
-waits refuses it, and the model is never reached. The keys work in navigation focus with no detail window on screen,
-like `f` (`keys.rs` rule 18); in the input they are text.
+key runs the same line `/new`, `/stop`, `/restart` or `/forget` would (`Panel::run_command_scoped`, with the radar's
+selection), so AETHER's confirmation card asks «sí» before anything starts, stops or is forgotten, the action is
+audited, a question that already waits refuses it, and the model is never reached. `r` and `/alias` only name a terminal
+on this computer, so they ask nothing. The keys work in navigation focus with no detail window on screen, like `f`
+(`keys.rs` rule 18); in the input they are text.
 
 | Key | On a hosted row | Elsewhere |
 |-----|-----------------|-----------|
 | `n` | Opens the new-terminal picker | The same (the folder list starts from that row's project) |
-| `x` | `/stop t-<id>`; an ended terminal says «t-<id> ya terminó: no hay nada que cerrar. R la reinicia.» | «Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.» |
+| `x` | `/stop t-<id>`; an ended terminal says «t-<id> ya terminó: no hay nada que cerrar. d la olvida; R la reinicia.» | «Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.» |
 | `R` | `/restart t-<id>`: in its folder, resuming its linked session when it can | «Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).» |
+| `d` | `/forget t-<id>` once it ended; an alive one says «La terminal t-<id> está viva; ciérrala con x o /stop.» | «Esa fila no es una terminal que aloje Radar: solo olvido las que alojo, cuando ya terminaron.» |
+| `r` | Opens the name prompt; Enter runs `/alias t-<id> <nombre>` | «Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.» |
+
+**Forgetting (`/forget`, `term_forget`).** An ended terminal leaves the host's list with the output it kept
+(`TerminalClient::forget`, through `Terminals::forget`, which `HostTerminals` implements and whose default refuses). It is
+a typed-only action of the supervised registry, like `term_key` and `term_restart`: the model's tool table does not know
+`forget_terminal`, and a proposal of the action is refused unless it comes from a typed command (`confirm_only`). It
+always asks, whatever the autonomy switches say; the card reads «olvidar t-<id> (<programa> · <carpeta>), que ya
+terminó: sale de la lista y se borra su salida guardada»; an alive terminal is refused before any card; and on «sí» the
+registry checks again that the terminal is still listed and still ended («La terminal volvió a estar viva; no se olvidó
+nada», «La terminal ya no está en el host; no se olvidó nada»). Every answer is audited.
+
+**Names (`/alias`, `r`).** A hosted terminal can wear a name of its own on this computer, kept by host id in
+`tui-settings.json` under `aliases` (`{"aliases": {"<id>": "<nombre>"}}`, every other key of the file kept;
+`settings::save_alias`): one line, its blanks collapsed, at most 40 characters; an empty name removes it, and the last
+one removed takes the key away. `/alias <agente> [nombre]` is the terminal client's own command, answered by the loop
+(`alias_command`), not by AETHER: the agent is the name a terminal already has, or the rules of every typed command
+(`aether::direct::pick_terminal`: its `t-` ref, its id, or a unique start of its program or title) over the terminals the
+radar has now; an ambiguous word lists the candidates and changes nothing. It says «t-<id> se llama ahora «<nombre>» en
+este equipo.» or «t-<id> ya no tiene nombre propio.»; a name that cannot be saved applies to this session and says so.
+`r` opens a one-line prompt over the radar, «nombre ❯ », starting from the name the terminal has, typed like the filter
+(AltGr too; a paste is one line); Enter saves, Esc or Ctrl+C change nothing. The name is shown in the radar's detail line
+(`terminal: t-<id> «<nombre>» · <programa>`), in the radar's text and its filter (`f` finds a terminal by its name), on
+the attached pane's tab (` 1:<nombre> `) and status bar (`<nombre> · <programa> · <título>`), and in `/agents` and
+`/tail` (`t-<id> «<nombre>» · …`). The stars of the sky (`sky.rs`) still read the program: that drawing is outside this
+unit. The loop reads the names once at start.
 
 **The new-terminal picker (`tui/picker.rs`).** A floating window over the radar, styled like the provider picker, in
 three steps. *Programa*: the programs the host can start (`protocol::programs`, the list the host reads, without the bare

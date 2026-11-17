@@ -299,3 +299,42 @@ fn the_state_of_a_watched_session_is_what_its_events_last_said() {
     assert_eq!(r.aether.session_states(&ids), [Some("waiting-permission"), Some("idle"), None]);
     assert!(r.aether.session_states(&[]).is_empty());
 }
+
+#[test]
+fn forget_asks_even_with_every_switch_on_then_forgets_the_ended_terminal_once_audited() {
+    let r = rig();
+    r.autonomy(true);
+    let Direct::Asked(question) = r.direct("forget_terminal", serde_json::json!({ "target": "old" })) else { panic!("asks") };
+    let base = r.t.repo.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(question.starts_with(&format!("Para esto necesito tu OK: voy a olvidar t-a4 (claude · {base}), que ya terminó")), "{question}");
+    assert_eq!(r.confirms(), 1, "the card went out");
+    assert!(r.writes().is_empty() && r.audit("term_forget").is_empty(), "nothing is forgotten or recorded before the yes");
+    assert_eq!(r.aether.say("sí").unwrap().reply, "Hecho. Terminal olvidada.");
+    assert_eq!(r.writes(), ["forget a4"]);
+    assert_eq!(r.audit("term_forget"), [(true, "ok".to_owned())]);
+    assert!(!r.host.sessions.lock().unwrap().iter().any(|s| s.id == "a4"), "the host no longer lists it");
+    // «no» cancels, and the rejection is audited.
+    r.host.sessions.lock().unwrap().push(agent("a5", "codex", "viejo", &r.repo(), false));
+    assert!(matches!(r.direct("forget_terminal", serde_json::json!({ "target": "t-a5" })), Direct::Asked(_)));
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(r.writes(), ["forget a4"]);
+    assert_eq!(r.audit("term_forget").len(), 2);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn forget_refuses_an_alive_terminal_and_the_model_can_never_reach_it() {
+    let r = rig();
+    assert_eq!(r.direct("forget_terminal", serde_json::json!({ "target": "t-a1" })), Direct::Refused("La terminal t-a1 está viva; ciérrala con x o /stop".into()));
+    assert_eq!(r.confirms(), 0, "nothing is asked");
+    // A prefix names the ended terminal too: an alive one is not preferred over it.
+    assert!(matches!(r.direct("forget_terminal", serde_json::json!({ "target": "old" })), Direct::Asked(_)));
+    // The model's tool table does not know it, and a proposal of the action is refused whatever the switches say.
+    r.autonomy(true);
+    let model = r.aether.run_tool(&Call { tool: "forget_terminal".into(), args: serde_json::json!({ "target": "t-a4" }) }, 4_000);
+    assert!(matches!(&model, ToolOutcome::Result(text) if text.starts_with("refused: unknown tool")));
+    let raw = RawProposal { title: "x".into(), target_session: "t-a4".into(), action: "term_forget".into(), payload: String::new(), explanation: String::new(), launch: LaunchOptions::default() };
+    assert!(r.aether.assistant.propose(&raw, None).1.is_some_and(|why| why.contains("comando que escribiste")));
+    assert!(r.writes().is_empty() && r.audit("term_forget").is_empty());
+    assert_eq!(r.model_calls(), 0);
+}

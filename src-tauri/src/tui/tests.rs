@@ -4860,6 +4860,11 @@ mod terminal_management {
             self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
             Ok("n1".into())
         }
+        fn forget(&self, id: &str) -> Result<(), TermError> {
+            self.log.lock().unwrap().push(format!("forget {id}"));
+            self.sessions.lock().unwrap().retain(|s| s.id != id);
+            Ok(())
+        }
     }
     impl Host {
         pub(super) fn log(&self) -> Vec<String> { self.log.lock().unwrap().clone() }
@@ -5018,5 +5023,146 @@ mod terminal_management {
         let (_events, panel) = chat_with_reply(None);
         let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('n'))), Some(press(KeyCode::Enter))]);
         assert!(frame.contains(r"❯ C:\ajeno\proyecto") && frame.contains(picker::SESSION_PROJECT), "{frame}");
+    }
+
+    #[test]
+    fn d_forgets_an_ended_hosted_terminal_only_after_aethers_question_and_says_an_alive_one_must_be_closed_first() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let before_yes = Mutex::new(None);
+        let steps: Vec<Step> = vec![
+            (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d'))),
+            (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('i'))),
+            (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
+            (now(), press(KeyCode::Char('í'))),
+            (now(), press(KeyCode::Enter)),
+            (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
+        ];
+        let frame = drive(panel, board(), steps);
+        assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing was forgotten before the yes\n{frame}");
+        assert_eq!(rig.host.log(), ["forget a1"]);
+        assert!(says(&frame, "voy a olvidar t-a1 (codex · proj)") && says(&frame, "Terminal olvidada."), "{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        // Alive: the chat says how to close it, and nothing is asked.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d')))]);
+        assert!(says(&aether_note(&frame), "La terminal t-a1 está viva; ciérrala con x o /stop."), "{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0);
+        // A row the host does not run.
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('d')))]);
+        assert!(says(&aether_note(&frame), NOT_HOSTED_FORGET), "{frame}");
+    }
+
+    /// Each character of `text` as a step of its own.
+    fn typing(text: &str) -> Vec<Step<'static>> {
+        chars(text).into_iter().map(|event| (now(), event)).collect()
+    }
+
+    #[test]
+    fn r_names_the_selected_hosted_terminal_on_this_computer_and_the_detail_and_the_settings_keep_it() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend(typing("mi revisor"));
+        let frame = drive(panel, board(), steps);
+        assert!(frame.contains("Nombre de t-a1") && frame.contains("nombre ❯ mi revisor"), "the prompt, while it is typed\n{frame}");
+        assert!(settings::saved_aliases().is_empty(), "nothing is saved before Enter");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend(typing("mi revisor"));
+        steps.push((now(), press(KeyCode::Enter)));
+        let frame = drive(panel, board(), steps);
+        assert_eq!(settings::saved_aliases(), settings::Aliases::from([("a1".to_owned(), "mi revisor".to_owned())]));
+        assert!(frame.contains("terminal: t-a1 «mi revisor» · codex"), "the radar's detail names it\n{frame}");
+        assert!(says(&aether_note(&frame), "t-a1 se llama ahora «mi revisor» en este equipo."), "{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "a name is this computer's: the host and AETHER are not asked");
+        // The prompt starts from the name it has; an empty one takes it away, Esc keeps it.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        settings::save_alias("a1", Some("viejo")).unwrap();
+        let named = || Board { aliases: settings::saved_aliases(), ..board() };
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('r'))), (now(), press(KeyCode::Char('x'))), (now(), press(KeyCode::Esc))];
+        let frame = drive(panel, named(), steps);
+        assert_eq!(settings::saved_aliases().get("a1").map(String::as_str), Some("viejo"), "Esc changed nothing\n{frame}");
+        let (rig2, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig2.listed() >= 2), press(KeyCode::Char('r')))];
+        steps.extend((0..5).map(|_| (now(), press(KeyCode::Backspace))));
+        steps.push((now(), press(KeyCode::Enter)));
+        let frame = drive(panel, named(), steps);
+        assert!(settings::saved_aliases().is_empty(), "{frame}");
+        assert!(frame.contains("terminal: t-a1 · codex") && says(&aether_note(&frame), "t-a1 ya no tiene nombre propio."), "{frame}");
+        settings::set_root(None);
+        drop(rig);
+        // A row the host does not run gets no name.
+        let (_events, panel) = chat_with_reply(None);
+        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('r')))]);
+        assert!(says(&aether_note(&frame), NOT_HOSTED_RENAME) && !frame.contains("Nombre de"), "{frame}");
+    }
+
+    #[test]
+    fn slash_alias_names_a_terminal_by_its_ref_prefix_or_name_and_without_a_name_takes_it_away() {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+        settings::set_root(Some(rig.dir.clone()));
+        let typed = |line: &str| -> Vec<Step<'static>> { command(line).into_iter().map(|event| (now(), event)).collect() };
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+        steps.extend(typed("alias docs escritor"));
+        let frame = drive(panel, board(), steps);
+        assert_eq!(settings::saved_aliases(), settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), "{frame}");
+        assert!(says(&aether_note(&frame), "t-a2 se llama ahora «escritor» en este equipo."), "{frame}");
+        // An ambiguous word names no one; the usage; and its own name finds it, to take the name away.
+        for (line, note) in [("alias codex x", "puede ser varios agentes"), ("alias", "Uso: /alias <agente> [nombre]"), ("alias nadie x", "No encuentro ningún agente «nadie»")] {
+            let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+            let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+            steps.extend(typed(line));
+            let frame = drive(panel, board(), steps);
+            assert!(says(&aether_note(&frame), note), "{line}\n{frame}");
+        }
+        assert_eq!(settings::saved_aliases().len(), 1, "a refused /alias changes nothing");
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+        steps.extend(typed("alias escritor"));
+        let frame = drive(panel, Board { aliases: settings::saved_aliases(), ..board() }, steps);
+        assert!(settings::saved_aliases().is_empty() && says(&aether_note(&frame), "t-a2 ya no tiene nombre propio."), "{frame}");
+        settings::set_root(None);
+    }
+
+    #[test]
+    fn the_radar_filter_finds_a_terminal_by_its_name() {
+        let now = crate::collector::now_ms();
+        let mut board = Board { aliases: settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![agent("a1", "build", r"C:\p", true), agent("a2", "docs", r"C:\p", true)], now);
+        assert!(board.set_filter(Some("escrit"), now));
+        let filter = board.content().unwrap().filter.clone().unwrap();
+        assert_eq!((filter.shown, filter.total), (1, 2));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("a2"));
+        assert!(board.content().unwrap().radar.iter().any(|line| line.contains("«escritor»")), "the radar's text names it too");
+    }
+
+    #[test]
+    fn an_attached_terminal_wears_its_name_in_the_status_bar_and_the_tab_strip() {
+        let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+        let mut board = Board { aliases: settings::Aliases::from([("exact-host-id".to_owned(), "revisor".to_owned())]), ..Board::default() };
+        board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let mut keys: VecDeque<Event> = vec![press(KeyCode::Char('o')), scripted_quit()].into();
+        let mut quiet = 0;
+        let source = |wait: Duration| -> io::Result<Option<Event>> {
+            if wait.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(5)));
+            quiet += 1;
+            let first = keys.front() == Some(&press(KeyCode::Char('o')));
+            if (first || host.count("list") >= 2) && quiet > 4 {
+                quiet = 0;
+                return Ok(keys.pop_front());
+            }
+            Ok(None)
+        };
+        let (_events, rx) = std::sync::mpsc::channel();
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains(" revisor · test-shell · fixture ") && frame.contains(" 1:revisor "), "{frame}");
     }
 }

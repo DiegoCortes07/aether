@@ -65,6 +65,11 @@ impl Terminals for Host {
         Ok(id)
     }
     fn resumes(&self) -> bool { true }
+    fn forget(&self, id: &str) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("forget {id}"));
+        self.sessions.lock().unwrap().retain(|s| s.id != id);
+        Ok(())
+    }
 }
 
 /// A hosted agent that owns its terminal (a native launch record), quiet for a while.
