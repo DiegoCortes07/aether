@@ -69,7 +69,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, legend: false, chat: false, picker: &picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, legend: false, chat: false, picker: &picker, preview: None, input_rows: 1 }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -366,7 +366,7 @@ fn a_terminal_too_small_for_panels_ignores_the_mouse() {
 /// `act` with the legend of the sky open over `board` (tui-constelacion S8), as the loop builds the view.
 fn act_under_the_legend(board: &Board, w: u16, h: u16, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal: true, legend: true, chat: false, picker: &picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal: true, legend: true, chat: false, picker: &picker, preview: None, input_rows: 1 }, ev)
 }
 
 #[test]
@@ -462,7 +462,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, legend: false, chat, picker: &picker, preview: None };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, legend: false, chat, picker: &picker, preview: None, input_rows: 1 };
     assert_eq!(act(&view(false), click(100, 5)), Action::None);
     assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
     assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
@@ -491,7 +491,7 @@ fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
 /// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
 fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
     let (picker, preview) = (Picker::default(), state.preview());
-    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), legend: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref() }, ev)
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), legend: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref(), input_rows: 1 }, ev)
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_
     let rows = preview_frame(&state, 80, 24);
     let (x, y) = find(&rows, "guarda la clave");
     // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
-    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, legend: false, chat: true, picker: &Picker::default(), preview: None }, ev);
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, legend: false, chat: true, picker: &Picker::default(), preview: None, input_rows: 1 }, ev);
     assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
     assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
@@ -560,7 +560,7 @@ fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
 }
 
 fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
-    act(&View { area: area(w, h), content: None, modal: true, legend: false, chat: true, picker, preview: None }, ev)
+    act(&View { area: area(w, h), content: None, modal: true, legend: false, chat: true, picker, preview: None, input_rows: 1 }, ev)
 }
 
 #[test]
@@ -589,4 +589,16 @@ fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
     let (x, y) = find(&rows, "claude-sonnet-5-5-high");
     assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(16));
     assert!(picker.pick(16) && picker.cursor_model().unwrap().1 == "claude-sonnet-5-5-high");
+}
+
+// ---------- terminal-manager S2: the input bar grows with a multiline draft ----------
+
+#[test]
+fn a_click_on_a_grown_input_bar_focuses_the_input_where_the_one_row_bar_left_a_panel() {
+    // The bar is hit-tested with the rows the last frame drew it with (`View::input_rows`).
+    let picker = Picker::default();
+    let view = |input_rows| View { area: area(120, 40), content: None, modal: false, legend: false, chat: false, picker: &picker, preview: None, input_rows };
+    assert_eq!(act(&view(1), click(5, 37)), Action::None, "the detail panel of the one-row layout");
+    assert_eq!(act(&view(3), click(5, 37)), Action::FocusInput, "the first row of a three-row bar");
+    assert_eq!(act(&view(3), click(5, 36)), Action::None, "the row above it is the panel again");
 }

@@ -31,6 +31,7 @@ mod mouse;
 mod provider;
 mod secret;
 mod selection;
+mod shortcuts;
 mod quota;
 mod radar;
 mod sky;
@@ -69,8 +70,8 @@ use provider::Picker;
 use hud::HudModel;
 use quota::Quota;
 #[cfg(test)]
-use layout::layout;
-use layout::{layout_for, Screen};
+use layout::{layout, layout_for};
+use layout::Screen;
 use radar::{Coverage, Selection};
 
 const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
@@ -934,29 +935,61 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
     Action::Redraw
 }
 
-/// Whether more typed text is already queued behind an Enter (tui-five-adjustments S4). Windows Terminal pastes as
-/// keystrokes, so a line break of a paste is an Enter with the rest of the text right behind it, while an Enter the user
-/// types has nothing waiting behind it. Releases are looked past; what is read is kept in `ahead`, in order, for the loop.
-fn text_follows(next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<bool> {
-    let mut seen = 0;
-    loop {
-        let event = match ahead.get(seen) {
-            Some(event) => event.clone(),
+/// A paste that arrives as keystrokes (terminal-manager S1, S2). Windows Terminal types a paste as keys (and keeps
+/// Ctrl+V to itself), so the keys of a paste are already queued behind `first`, while a key the user types has nothing
+/// waiting behind it. Every text key queued right behind `first` (a zero-wait read) joins it into one paste; an Enter or
+/// a Tab is a line break or a tab of that paste only when more text follows it, so a trailing Enter still sends and a
+/// trailing Tab still completes. Releases are looked past. Returns the paste, or `None` when `first` stood alone; every
+/// event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
+fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
+    let mut text = String::new();
+    // Keys taken into `text`, and the line breaks (with their events, read from the queue) not yet followed by text.
+    let mut taken = 0;
+    let mut pending = String::new();
+    let mut held: Vec<Event> = Vec::new();
+    match keys::paste_key(first) {
+        Some(keys::PasteKey::Text(c)) => {
+            text.push(c);
+            taken = 1;
+        }
+        Some(keys::PasteKey::Break(c)) => pending.push(c),
+        None => return Ok(None),
+    }
+    // The caller's own key is in `pending` (a break), but never in `held`: it is not put back.
+    let mut first_pending = !pending.is_empty();
+    let stop = loop {
+        let event = match ahead.pop_front() {
+            Some(event) => event,
             None => match next_event(Duration::ZERO)? {
-                Some(event) => {
-                    ahead.push_back(event.clone());
-                    event
-                }
-                None => return Ok(false),
+                Some(event) => event,
+                None => break None,
             },
         };
-        seen += 1;
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Release => {}
-            Event::Key(key) => return Ok(matches!(key.code, KeyCode::Char(_) | KeyCode::Enter)),
-            _ => return Ok(false),
+        let Event::Key(key) = event else { break Some(event) };
+        if key.kind == KeyEventKind::Release {
+            continue;
         }
+        match keys::paste_key(key) {
+            Some(keys::PasteKey::Text(c)) => {
+                taken += held.len() + usize::from(std::mem::take(&mut first_pending)) + 1;
+                held.clear();
+                text.push_str(&std::mem::take(&mut pending));
+                text.push(c);
+            }
+            Some(keys::PasteKey::Break(c)) => {
+                pending.push(c);
+                held.push(event);
+            }
+            None => break Some(event),
+        }
+    };
+    if let Some(event) = stop {
+        ahead.push_front(event);
     }
+    for event in held.into_iter().rev() {
+        ahead.push_front(event);
+    }
+    Ok((taken > 1).then_some(text))
 }
 
 /// `run_loop` plus the panels' data: `mirror` is asked on every tick and after every action, with the change key the
@@ -999,7 +1032,7 @@ where
             .draw(|frame| {
                 render_board_chat(frame, state, hud, board.content(), picker, panel);
                 if let Some(selection) = selection {
-                    if let (Screen::Panels(p), Some(panel)) = (layout_for(frame.area(), chatting(state)), panel) {
+                    if let (Screen::Panels(p), Some(panel)) = (screen_for(frame.area(), state), panel) {
                         if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
                             if selection.logical_bound() {
                                 selection.refresh(panel.rendered_rows());
@@ -1028,6 +1061,14 @@ where
             Some(event) => Some(event),
             None => next_event(if dirty { Duration::ZERO } else { TICK })?,
         };
+        // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
+        let event = match event {
+            Some(Event::Key(key)) if state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                Some(text) => Some(Event::Paste(text)),
+                None => Some(Event::Key(key)),
+            },
+            other => other,
+        };
         let action = match event {
             None if dirty => {
                 dirty = false;
@@ -1053,17 +1094,6 @@ where
                     }
                 }
                 continue;
-            }
-            // A line break inside a paste that arrives as keystrokes: a space, never a send.
-            Some(Event::Key(key))
-                if key.code == KeyCode::Enter
-                    && key.kind == KeyEventKind::Press
-                    && state.focus == Focus::Input
-                    && state.modal.is_none()
-                    && state.secret.is_none()
-                    && text_follows(&mut next_event, &mut ahead)? =>
-            {
-                state.paste(" ")
             }
             None => {
                 let now = hud();
@@ -1092,7 +1122,7 @@ where
                 // still owns modal/secret/preview/window dismissal and focus restoration.
                 let mut cancelled = false;
                 let closes_window = state.window && state.focus == Focus::Navigation;
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && !closes_window {
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && !closes_window {
                     if let Some(panel) = panel.as_mut() {
                         if panel.asking() && !panel.busy() {
                             cancelled = panel.escape();
@@ -1108,7 +1138,7 @@ where
                 let action = match action {
                     Action::Window(win) => {
                         let size = terminal.size().map_err(io::Error::other)?;
-                        if board.window(win, detail_size(Rect::new(0, 0, size.width, size.height), chatting(&state))) { action } else { Action::None }
+                        if board.window(win, detail_size_with(Rect::new(0, 0, size.width, size.height), chatting(&state), input_rows(&state))) { action } else { Action::None }
                     }
                     other => other,
                 };
@@ -1153,7 +1183,7 @@ where
                 // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
                 let transcript = if state.modal.is_none() {
-                    match (layout_for(Rect::new(0, 0, size.width, size.height), chatting(&state)), panel.as_ref()) {
+                    match (screen_for(Rect::new(0, 0, size.width, size.height), &state), panel.as_ref()) {
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
                         _ => None,
                     }
@@ -1166,7 +1196,7 @@ where
                     }
                 }
                 let preview = state.preview();
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref() };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), legend: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state) };
                 let now = crate::collector::now_ms();
                 let action = match mouse::act(&view, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -1178,7 +1208,7 @@ where
                     // Redraw only when the radar changed.
                     action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
                     // A click or a wheel notch on the detail panel: redraw only when its windows changed.
-                    Action::Window(win) => if board.window(win, detail_size(view.area, view.chat)) { Action::Window(win) } else { Action::None },
+                    Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
                         Some(panel) => {
                             let before = panel.scroll_offset();
@@ -1300,10 +1330,8 @@ where
             match panel.as_mut().map(|p| p.submit_scoped(text, board.selected_session())) {
                 Some(Submit::Sent) => state.accepted_message(text),
                 Some(Submit::Empty) | None => {},
-                Some(Submit::Busy | Submit::Unavailable) => {
-                    state.input = text.clone();
-                    state.cursor = state.input.len();
-                }
+                // The line comes back as it was typed, chips included.
+                Some(Submit::Busy | Submit::Unavailable) => state.restore_submitted(text),
             }
         }
         match action {
@@ -1413,7 +1441,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
     // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
-    match layout_for(area, chatting(state)) {
+    match screen_for(area, state) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         }
@@ -1490,9 +1518,23 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// Whether the chat layout is on screen (T20c, S27): the input has the focus and what is typed goes to AETHER. Command
 /// mode keeps the everyday layout, so typing `/provider` does not move the panels. Drawn and hit-tested through this one
-/// function (`layout_for`), so a click lands on what the frame showed.
+/// function (`screen_for`), so a click lands on what the frame showed.
 fn chatting(state: &State) -> bool {
     state.focus == Focus::Input && !state.command_mode
+}
+
+/// The rows of the input bar (terminal-manager S2): one per line of the draft while it is typed into, bounded by the
+/// layout (`layout::INPUT_MAX_ROWS`). Navigation, a modal, the secret entry and the history search keep one row.
+fn input_rows(state: &State) -> u16 {
+    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() {
+        return 1;
+    }
+    u16::try_from(state.input_lines()).unwrap_or(u16::MAX)
+}
+
+/// The screen of `area` for what `state` shows: the layout the frame is drawn with and every click is tested against.
+fn screen_for(area: Rect, state: &State) -> Screen {
+    layout::layout_with(area, chatting(state), input_rows(state))
 }
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
@@ -1510,8 +1552,14 @@ fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
 
 /// The inside of the detail panel (columns, rows) in a terminal of `area`, by the layout the frame is drawn with: what
 /// the scroll of an open window is clamped against. Nothing when the terminal is too small for panels.
+#[cfg(test)] // the loop asks `detail_size_with`, with the rows its input bar has
 fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
-    match layout_for(area, chat) {
+    detail_size_with(area, chat, 1)
+}
+
+/// `detail_size` with the input bar `input_rows` tall (terminal-manager S2), as `screen_for` draws it.
+fn detail_size_with(area: Rect, chat: bool, input_rows: u16) -> (usize, usize) {
+    match layout::layout_with(area, chat, input_rows) {
         Screen::Panels(p) => {
             let inner = detail::inner(p.detail);
             (usize::from(inner.width), usize::from(inner.height))
@@ -1639,6 +1687,11 @@ const PLACEHOLDER: &str = "escribe a AETHER · Enter envía · / comando · Esc 
 const PROMPT: &str = "❯ ";
 /// What the bar says while it takes the DeepSeek key (T10b): the characters are drawn as bullets.
 const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
+/// The Ctrl+R history search (terminal-manager S6): its prompt, and what it says when nothing matches the query.
+const SEARCH_PROMPT: &str = "historial ❯ ";
+const SEARCH_NONE: &str = "sin coincidencias";
+/// Cells a tab of the draft is drawn with.
+const TAB_CELLS: usize = 4;
 
 /// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
 fn mode(state: &State) -> Span<'static> {
@@ -1650,6 +1703,9 @@ fn mode(state: &State) -> Span<'static> {
     }
     if state.secret.is_some() {
         return theme::badge("CLAVE", theme::AMBER);
+    }
+    if state.search_view().is_some() {
+        return theme::badge("BUSCAR", theme::AMBER);
     }
     match state.focus {
         Focus::Navigation => theme::badge("NORMAL", theme::CYAN),
@@ -1694,23 +1750,87 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, models_step: bool)
         }
         return;
     }
+    if let Some((query, found)) = state.search_view() {
+        // Ctrl+R (keys rule 13): the query, then the first line of the entry it matched.
+        let before = spans_width(&[Span::raw(SEARCH_PROMPT), Span::raw(query)]);
+        let scroll = (before + 1).saturating_sub(area.width);
+        let (shown, style) = match found {
+            Some(text) => (format!("  {}", text.lines().next().unwrap_or_default()), Style::new().fg(theme::MUTED)),
+            None if !query.is_empty() => (format!("  {SEARCH_NONE}"), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)),
+            None => (String::new(), Style::new()),
+        };
+        let line = Line::from(vec![Span::styled(SEARCH_PROMPT, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(query.to_owned(), Style::new().fg(theme::TEXT)), Span::styled(shown, style)]);
+        frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+        if area.width > 0 {
+            frame.set_cursor_position((area.x + before - scroll, area.y));
+        }
+        return;
+    }
     let typing = state.focus == Focus::Input;
     let command = typing && state.command_mode;
     let prefix = if command { state.command_prefix.to_string() } else { PROMPT.to_owned() };
     let accent = if command { theme::AMBER } else if typing { theme::LAVENDER } else { theme::MUTED };
-    let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
-    let before = width(&prefix).saturating_add(width(&state.input[..state.cursor]));
-    let scroll = (before + 1).saturating_sub(area.width);
-    let text = if typing && state.input.is_empty() && !command {
-        Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))
-    } else {
-        Span::styled(state.input.clone(), Style::new().fg(if typing { theme::TEXT } else { theme::MUTED }))
-    };
-    let line = Line::from(vec![Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD)), text]);
-    frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
-    if typing && area.width > 0 {
-        frame.set_cursor_position((area.x + before - scroll, area.y));
+    let prompt = Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD));
+    if typing && state.input.is_empty() && !command {
+        let before = spans_width(std::slice::from_ref(&prompt));
+        frame.render_widget(Paragraph::new(Line::from(vec![prompt, Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))])), area);
+        if area.width > 0 && area.height > 0 {
+            frame.set_cursor_position((area.x + before.min(area.width - 1), area.y));
+        }
+        return;
     }
+    // One row per line of the draft (terminal-manager S2), the later ones indented under the prompt; the rows scroll so
+    // the cursor's line is on screen and the columns so its cell is.
+    let text_style = Style::new().fg(if typing { theme::TEXT } else { theme::MUTED });
+    let indent = Span::raw(" ".repeat(usize::from(spans_width(std::slice::from_ref(&prompt)))));
+    let row = state.input[..state.cursor].matches('\n').count();
+    let line_start = state.input[..state.cursor].rfind('\n').map_or(0, |i| i + 1);
+    let before = spans_width(std::slice::from_ref(&prompt)).saturating_add(spans_width(&input_spans(state, &state.input[line_start..state.cursor], text_style)));
+    let scroll_x = (before + 1).saturating_sub(area.width);
+    let scroll_y = u16::try_from((row + 1).saturating_sub(usize::from(area.height.max(1)))).unwrap_or(u16::MAX);
+    let lines: Vec<Line> = state
+        .input
+        .split('\n')
+        .enumerate()
+        .map(|(i, text)| {
+            let mut spans = vec![if i == 0 { prompt.clone() } else { indent.clone() }];
+            spans.extend(input_spans(state, text, text_style));
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).scroll((scroll_y, scroll_x)), area);
+    if typing && area.width > 0 {
+        let y = u16::try_from(row).unwrap_or(u16::MAX).saturating_sub(scroll_y);
+        frame.set_cursor_position((area.x + before - scroll_x, area.y + y.min(area.height.saturating_sub(1))));
+    }
+}
+
+/// Cells a run of spans takes.
+fn spans_width(spans: &[Span]) -> u16 {
+    u16::try_from(spans.iter().map(Span::width).sum::<usize>()).unwrap_or(u16::MAX)
+}
+
+/// One line of the draft as it is drawn (terminal-manager S1): its text, every chip as its highlighted label, every tab
+/// as `TAB_CELLS` spaces.
+fn input_spans(state: &State, line: &str, style: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    for c in line.chars() {
+        if let Some(label) = state.chip_label(c) {
+            if !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut run), style));
+            }
+            spans.push(Span::styled(label, Style::new().fg(theme::LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)));
+        } else if c == '\t' {
+            run.push_str(&" ".repeat(TAB_CELLS));
+        } else if keys::chip_index(c).is_none() {
+            run.push(c);
+        }
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, style));
+    }
+    spans
 }
 
 /// A key was saved by `/key deepseek` (T10b, S11): the quota panel's balance is read again at once, cache bypassed.

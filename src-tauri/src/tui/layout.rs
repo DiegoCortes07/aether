@@ -1,4 +1,5 @@
-//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), one input row at the bottom, and between
+//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), the input bar at the
+//! bottom (one row, up to `INPUT_MAX_ROWS` for a multiline draft: `layout_with`), and between
 //! them four panels: from 100 columns the radar and the quota panel share a full-width top band (radar left, quota right) with
 //! the detail and AETHER side by side below it (T15b, S21, S22), stacked vertically below that. While the input writes to
 //! AETHER the chat layout takes over (`layout_for`): the conversation gets a column of the whole body.
@@ -68,14 +69,26 @@ pub(crate) fn layout(area: Rect) -> Screen {
 /// S2); the radar and the detail share the rest, the remainder row to the detail. Stacked: the quota band is the
 /// everyday one, AETHER takes half of what it leaves and the radar and the detail share the rest. The same guarantees
 /// hold (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
+#[cfg(test)] // the loop and the mouse go through `layout_with`, with the rows the input bar has
 pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
+    layout_with(area, chat, 1)
+}
+
+/// Most rows the input bar grows to with a multiline draft (terminal-manager S2); past it the bar scrolls.
+pub(crate) const INPUT_MAX_ROWS: u16 = 6;
+
+/// `layout_for` with an input bar of `input_rows` rows (S2): one per line of the draft, between 1 and `INPUT_MAX_ROWS`,
+/// and never so many that the body loses the 4 rows `MIN_HEIGHT` guarantees it. The rows come from the body, which
+/// shrinks by them; every guarantee of `layout_for` holds.
+pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Screen::TooSmall(area);
     }
     let Rect { x, y, width, height } = area;
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - (MIN_HEIGHT - 1));
     let hud = Rect::new(x, y, width, HUD_ROWS);
-    let input = Rect::new(x, y + height - 1, width, 1);
-    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - 1);
+    let input = Rect::new(x, y + height - rows, width, rows);
+    let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - rows);
     let (radar, quota, detail, aether) = if width >= WIDE_FROM && chat {
         let (side, top) = (quota_width(width), bh * 9 / 20);
         let rest = bh - top;

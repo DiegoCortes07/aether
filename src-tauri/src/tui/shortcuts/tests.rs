@@ -1,0 +1,35 @@
+use super::*;
+
+fn listed(keys: &str, context: &str) -> bool {
+    SHORTCUTS.iter().any(|s| s.keys == keys && s.context == context)
+}
+
+#[test]
+fn every_key_of_the_input_editor_is_in_the_table_under_entrada() {
+    // terminal-manager S2 (line breaks) and S6 (readline editing, undo, history search, clear).
+    for keys in [
+        "Shift+Enter", "Alt+Enter", "Ctrl+J", "\\ + Enter", "↑ / ↓", "Home / End", "Ctrl+A / Ctrl+E", "Ctrl+W", "Alt+Backspace", "Ctrl+U",
+        "Ctrl+K", "Ctrl+← / Ctrl+→", "Alt+← / Alt+→", "Alt+B / Alt+F", "Ctrl+Z", "Ctrl+R", "Ctrl+L", "Ctrl+V", "Enter", "Esc", "Tab",
+    ] {
+        assert!(listed(keys, ENTRADA), "{keys} is missing from «{ENTRADA}»");
+    }
+}
+
+#[test]
+fn the_keys_that_already_existed_are_in_the_table_too() {
+    for keys in ["q", "o", "i", "/", ":", "!", "?", "m", "0", "1 – 4", "Espacio / Tab", "j / k", "Enter"] {
+        assert!(listed(keys, RADAR), "{keys} is missing from «{RADAR}»");
+    }
+    for keys in ["PageUp / PageDown", "Ctrl+↑ / Ctrl+↓", "Ctrl+Home / Ctrl+End", "Ctrl+X"] {
+        assert!(listed(keys, RADAR_Y_ENTRADA), "{keys} is missing from «{RADAR_Y_ENTRADA}»");
+    }
+    assert!(listed("Esc", VENTANA) && listed("Esc / q", SELECTOR) && listed("Ctrl+]", TERMINAL));
+}
+
+#[test]
+fn no_row_is_repeated_and_every_row_says_something() {
+    for (i, a) in SHORTCUTS.iter().enumerate() {
+        assert!(!a.keys.is_empty() && !a.about.is_empty(), "{a:?}");
+        assert!(SHORTCUTS[i + 1..].iter().all(|b| (b.keys, b.context) != (a.keys, a.context)), "{a:?} is listed twice");
+    }
+}

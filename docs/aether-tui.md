@@ -2664,3 +2664,50 @@ that any key or click closes. In the input both are text. The input row's legend
 
 **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` (from `src-tauri`) still writes
 every scene of the screen as an HTML page; `?s=<n>` shows one.
+
+## Input editor (terminal-manager T1; S1, S2, S6)
+
+The input bar now edits like the input of other agent terminals (Claude Code, Codex). The rules live in the key machine
+(`tui/keys.rs`, rules 11–13); the loop (`tui.rs`) only reads pastes and draws the bar. Every shortcut is also listed in
+one table, `tui/shortcuts.rs` (key, context «radar» / «entrada» / «ventana» / «selector» / «terminal», what it does),
+which the help screen will draw.
+
+**Paste chips (S1).** A paste of 3 lines or more, or of more than 200 characters, becomes one chip in the input:
+`[Pasted text #1 +4 lines]` (the lines after the first) or, for one long line, `[Pasted text #2 · 512 chars]`. A chip is
+one character of the input (a private-use sentinel), so the cursor jumps over it, one Backspace or Delete removes it,
+and the word motions and deletions treat it as one word. Enter sends the line with every chip expanded to the pasted
+text: `\r\n` and a lone `\r` arrive as `\n`, and control characters other than `\n` and Tab are removed (as before).
+The numbers count from 1 again once a message is sent. A message the panel refuses (a turn running, no chat) comes back
+to the input as it was typed, chips included. A shorter paste is typed inline and keeps its line breaks; only the
+breaks at its ends are dropped. The secret entry (`/key deepseek`) takes a paste exactly as before: no chip, no break.
+
+**Keystroke pastes.** Windows Terminal types a paste as keys and keeps Ctrl+V to itself, so `Event::Paste` rarely
+arrives there. When a text key arrives with more text keys already queued behind it (a zero-wait read), the loop
+(`keystroke_paste`) joins the whole run into one paste and hands it to the same chip rule; an Enter or a Tab inside the
+run is a line break or a tab of the paste, while one at its end, with nothing typed behind it, keeps its meaning (an
+Enter the user types still sends, a Tab still completes). Bracketed paste, Ctrl+V and the right click go through the
+same rule. (This replaces `text_follows`, which typed such an Enter as a space.) A paste that the terminal delivers in
+pieces with a pause between them can still arrive as two pastes.
+
+**Multiline input (S2).** Shift+Enter, Alt+Enter, Ctrl+J, and Enter right after a `\` (the backslash becomes the break)
+insert a line break; a plain Enter sends. The bar grows one row per line while it is typed into, up to 6 rows
+(`layout::INPUT_MAX_ROWS`, never taking the rows the four panels need), scrolls to keep the cursor's line in view and
+is one row again after the message is sent. Later lines are indented under the prompt. The layout of the panels, the
+hit-testing of the mouse and the clamping of the detail windows all use the same rows (`screen_for`,
+`layout::layout_with`). Up/Down move between the lines first and browse the history only from the first (Up) or the
+last (Down) line; the command preview keeps them while it is shown. Home/End move within the current line.
+
+**Readline editing (S6), in the input.**
+
+| Key | Effect |
+|---|---|
+| Ctrl+A / Ctrl+E | start / end of the current line (like Home / End) |
+| Ctrl+W, Alt+Backspace | delete the previous word (blanks, then a run of non-blank characters, or one chip) |
+| Ctrl+U / Ctrl+K | delete to the start / end of the line; at that edge, the line break |
+| Ctrl+← / Ctrl+→, Alt+← / Alt+→, Alt+B / Alt+F | jump a word back / forward |
+| Ctrl+Z | undo the last edit (up to 100 steps; a run of typed characters is one step) |
+| Ctrl+R | search the message history backwards: typed characters extend the query (case is ignored), Ctrl+R again goes to the next older match, Enter or → puts the match in the input without sending it (Ctrl+Z brings the draft back), Esc leaves with the draft untouched. The bar reads `BUSCAR historial ❯ <query>  <match>` or «sin coincidencias» |
+| Ctrl+L | clear the conversation on screen, exactly as `/clear` |
+
+Ctrl+↑/↓ and Ctrl+Home/End still scroll the chat, Ctrl+X still cancels the turn, Ctrl+V still pastes and Ctrl+Alt on a
+character (AltGr) still types it.

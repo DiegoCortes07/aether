@@ -23,7 +23,7 @@
 //! 7. Cuotas, the HUD and the empty cells do nothing.
 
 use super::keys::{Action, Dir, Win};
-use super::layout::{self, layout_for, Screen};
+use super::layout::{self, Screen};
 use super::commands;
 use super::provider::{self, Picker};
 use super::{detail, modal_body, radar_view, theme, Content};
@@ -49,6 +49,8 @@ pub(super) struct View<'a> {
     pub(super) picker: &'a Picker,
     /// The command preview the last frame showed (T21b).
     pub(super) preview: Option<&'a super::commands::Preview>,
+    /// The rows of the input bar the last frame drew (terminal-manager S2: it grows with a multiline draft).
+    pub(super) input_rows: u16,
 }
 
 pub(super) fn act(view: &View, event: MouseEvent) -> Action {
@@ -58,7 +60,7 @@ pub(super) fn act(view: &View, event: MouseEvent) -> Action {
         MouseEventKind::ScrollDown => Some(Dir::Down),
         _ => return Action::None,
     };
-    let Screen::Panels(p) = layout_for(view.area, view.chat) else { return Action::None };
+    let Screen::Panels(p) = layout::layout_with(view.area, view.chat, view.input_rows) else { return Action::None };
     let at = Position::new(event.column, event.row);
     if view.legend {
         // Nothing in the legend is picked and nothing under it is reached: a click closes it, the wheel is not a click.

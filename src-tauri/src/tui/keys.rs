@@ -46,11 +46,32 @@
 //! Command preview arrows, Radar navigation and Ctrl+Up/Down scrolling retain priority. Ctrl+X explicitly cancels
 //! AETHER work outside a modal or secret entry; Esc leaves chat focus without cancelling an active response.
 //!
+//! 11. Paste chips (terminal-manager S1): a paste of `CHIP_LINES` lines or more, or of more than `CHIP_CHARS` characters,
+//!    is one chip in the input, `[Pasted text #N +L lines]` (L: the lines after the first) or `[Pasted text #N · C chars]`
+//!    for one long line. A chip is one character of `input` (a private-use sentinel, `chip_index`), so the cursor jumps
+//!    over it and one Backspace or Delete removes it; its text lives in `State::chips`, and Enter sends every chip
+//!    expanded to the pasted text (line breaks as `\n`, control characters other than `\n` and Tab removed). A shorter
+//!    paste is typed inline and keeps its line breaks. N counts from 1 again after a message is sent. The secret entry
+//!    takes a paste as before: no chip, no line break.
+//!
+//! 12. Multiline input (S2): Shift+Enter, Alt+Enter, Ctrl+J, and Enter right after a `\` (which it replaces) insert a line
+//!    break instead of sending. Up/Down move between the lines first and browse the history only from the first (Up) or
+//!    the last (Down) line; the command preview keeps them while it is shown. Home/End move within the current line.
+//!
+//! 13. Readline editing (S6), in input focus: Ctrl+A/Ctrl+E start/end of the line, Ctrl+W and Alt+Backspace delete the
+//!    previous word, Ctrl+U/Ctrl+K delete to the start/end of the line (at its edge, the line break), Ctrl+Left/Right,
+//!    Alt+Left/Right and Alt+B/Alt+F jump words (a word is a run of non-blank characters; a chip is a word of its own),
+//!    Ctrl+Z undoes the last edit (bounded, `UNDO_LIMIT`; a run of typed characters is one step), Ctrl+L clears the
+//!    conversation on screen (`Action::Command("clear")`, exactly `/clear`) and Ctrl+R searches the message history
+//!    backwards: typed characters extend the query, Ctrl+R again goes to the next older match, Enter or Right puts the
+//!    match in the input (nothing is sent), Esc leaves it with the draft untouched.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
 //! (tui-five-adjustments S5): the loop pastes the system clipboard there. Windows Terminal pastes on
-//! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing.
+//! Ctrl+V by itself (as keystrokes) and lets only the key's release through, which counts for nothing; the loop then
+//! reads the keys of that paste as one paste (`paste_key`), so the chip rule holds for it too.
 
 use super::commands::{self, Preview};
 use super::secret::Secret;
@@ -223,6 +244,91 @@ pub(crate) struct State {
     /// A window of the detail panel is on screen (rule 9). The loop sets it from the board before every key: the key
     /// machine cannot know by itself whether a session is selected or a project header suspended the window.
     pub(crate) window: bool,
+    /// The text of every chip of the draft (rule 11): chip `i` is the sentinel `chip_char(i)` in `input`. Only grows until
+    /// a message is sent, so an undo or a parked draft always finds its chips.
+    chips: Vec<String>,
+    /// Earlier states of the line (text, cursor), newest last, at most `UNDO_LIMIT` (rule 13).
+    undo: Vec<(String, usize)>,
+    /// The last edit typed a character: the next typed one joins its undo step.
+    typing_run: bool,
+    /// Ctrl+R (rule 13): the history search, while it is open.
+    search: Option<Search>,
+    /// The line as it was before the last plain message was sent, for `restore_submitted`.
+    submitted: Option<Draft>,
+}
+
+/// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
+const CHIP_BASE: u32 = 0xF0000;
+const CHIP_LAST: u32 = 0xFFFFD;
+/// A paste becomes a chip from this many lines (rule 11)...
+pub(crate) const CHIP_LINES: usize = 3;
+/// ...or with more characters than this.
+pub(crate) const CHIP_CHARS: usize = 200;
+/// Most undo steps kept (rule 13).
+pub(crate) const UNDO_LIMIT: usize = 100;
+
+/// The chip a character of `input` stands for, when it is a chip's sentinel.
+pub(crate) fn chip_index(c: char) -> Option<usize> {
+    let code = u32::from(c);
+    (CHIP_BASE..=CHIP_LAST).contains(&code).then(|| (code - CHIP_BASE) as usize)
+}
+
+fn chip_char(i: usize) -> Option<char> {
+    u32::try_from(i).ok().and_then(|i| CHIP_BASE.checked_add(i)).filter(|code| *code <= CHIP_LAST).and_then(char::from_u32)
+}
+
+/// What chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
+fn chip_label(n: usize, text: &str) -> String {
+    let body = text.trim_matches('\n');
+    match body.split('\n').count() {
+        1 => format!("[Pasted text #{n} · {} chars]", body.chars().count()),
+        lines => format!("[Pasted text #{n} +{} lines]", lines - 1),
+    }
+}
+
+/// A key of a paste that Windows Terminal types as keystrokes (rule 11): the loop reads a run of them already queued as
+/// one paste. `Text` is a typed character; `Break` (Enter as `\n`, Tab as `\t`) belongs to the paste only when more text
+/// follows it, so a lone Enter still sends and a lone Tab still completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasteKey {
+    Text(char),
+    Break(char),
+}
+
+/// Whether `key` can be part of a keystroke paste, and as what.
+pub(crate) fn paste_key(key: KeyEvent) -> Option<PasteKey> {
+    match key.code {
+        KeyCode::Char(c) if key.kind != KeyEventKind::Release && types_text(key.modifiers) && chip_index(c).is_none() => Some(PasteKey::Text(c)),
+        KeyCode::Enter if key.kind == KeyEventKind::Press && plain(key.modifiers) => Some(PasteKey::Break('\n')),
+        KeyCode::Tab if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => Some(PasteKey::Break('\t')),
+        _ => None,
+    }
+}
+
+/// The Ctrl+R history search (rule 13): the query typed so far and the history entry it matched.
+#[derive(Debug, Default)]
+struct Search {
+    query: String,
+    at: Option<usize>,
+}
+
+/// A line with its chips, as it was before it was sent.
+#[derive(Debug)]
+struct Draft {
+    input: String,
+    cursor: usize,
+    chips: Vec<String>,
+}
+
+/// What a paste becomes: `\r\n` and a lone `\r` are `\n`, and every control character but `\n` and Tab goes, as do
+/// chip sentinels (nothing but a paste makes a chip).
+fn clean_paste(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || chip_index(*c).is_some())).collect()
+}
+
+/// The word classes of rule 13: blanks, a chip (a word by itself), and every other character.
+fn is_word_char(c: char) -> bool {
+    !c.is_whitespace() && chip_index(c).is_none()
 }
 
 /// Modifiers that leave the key meaning "the plain key": Shift only changes the character.
@@ -250,6 +356,62 @@ impl State {
         if self.history.len() > HISTORY_LIMIT {
             self.history.pop_front();
         }
+        self.submitted = None;
+    }
+
+    /// The panel refused the message just sent (a turn running, no chat): the line comes back as it was, chips and
+    /// cursor included (rule 11).
+    pub(crate) fn restore_submitted(&mut self, text: &str) {
+        match self.submitted.take() {
+            Some(draft) => {
+                self.input = draft.input;
+                self.cursor = draft.cursor;
+                self.chips = draft.chips;
+            }
+            None => {
+                self.input = text.to_owned();
+                self.cursor = self.input.len();
+            }
+        }
+        self.edited();
+    }
+
+    /// The line with every chip expanded to the text it stands for: what Enter sends (rule 11).
+    pub(crate) fn text(&self) -> String {
+        self.expand(&self.input)
+    }
+
+    fn expand(&self, line: &str) -> String {
+        line.chars().fold(String::new(), |mut out, c| {
+            match chip_index(c) {
+                Some(i) => out.push_str(self.chips.get(i).map_or("", String::as_str)),
+                None => out.push(c),
+            }
+            out
+        })
+    }
+
+    /// What a chip's sentinel reads in the input bar (rule 11); `None` for any other character.
+    pub(crate) fn chip_label(&self, c: char) -> Option<String> {
+        let i = chip_index(c)?;
+        Some(chip_label(i + 1, self.chips.get(i)?))
+    }
+
+    /// The lines of the input (rule 12): what the input bar grows with.
+    pub(crate) fn input_lines(&self) -> usize {
+        self.input.split('\n').count()
+    }
+
+    /// Whether the loop may read a run of queued text keys as one paste (rule 11): plain typing into the input, with no
+    /// modal, secret entry or history search, which take their keys one by one.
+    pub(crate) fn takes_paste_keys(&self) -> bool {
+        self.focus == Focus::Input && self.modal.is_none() && self.secret.is_none() && self.search.is_none()
+    }
+
+    /// The Ctrl+R search (rule 13), while it is open: the query and the history entry it matched.
+    pub(crate) fn search_view(&self) -> Option<(&str, Option<&str>)> {
+        let search = self.search.as_ref()?;
+        Some((&search.query, search.at.and_then(|at| self.history.get(at)).map(String::as_str)))
     }
 
     fn history_step(&mut self, dir: Dir) -> Action {
@@ -274,6 +436,7 @@ impl State {
             self.input = draft;
             self.cursor = cursor;
         }
+        self.typing_run = false;
         self.edited();
         Action::Redraw
     }
@@ -281,7 +444,7 @@ impl State {
     /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
     /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
     pub(crate) fn preview(&self) -> Option<Preview> {
-        if self.modal.is_some() || self.secret.is_some() || self.focus != Focus::Input || self.preview_off {
+        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.focus != Focus::Input || self.preview_off {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
@@ -386,11 +549,12 @@ impl State {
         }
     }
 
-    /// A paste (bracketed, or the clipboard on Ctrl+V or a right click): typed into the input as one line. The line breaks
-    /// and tabs at its ends go, each run of them inside it is one space (tui-five-adjustments S5), and every other control
-    /// character is removed; ignored outside input focus and while a modal is open.
+    /// A paste (bracketed, the clipboard on Ctrl+V or a right click, or the keys of a keystroke paste the loop read as one):
+    /// a chip when it is long, else typed inline at the cursor with its line breaks (rule 11; the breaks at its ends go).
+    /// One undo step. Ignored outside input focus, while a modal or the history search is open, and when nothing but
+    /// line breaks and control characters is left. The secret entry takes it as before (`Secret::push_str`).
     pub(crate) fn paste(&mut self, text: &str) -> Action {
-        if self.modal.is_some() || self.focus != Focus::Input {
+        if self.modal.is_some() || self.focus != Focus::Input || self.search.is_some() {
             return Action::None;
         }
         if let Some(secret) = self.secret.as_mut() {
@@ -398,24 +562,23 @@ impl State {
             secret.push_str(text);
             return if secret.bullets().len() != before { Action::Redraw } else { Action::None };
         }
-        let breaks: &[char] = &['\r', '\n', '\t'];
-        let mut any = false;
-        let mut gap = false;
-        for c in text.trim_matches(breaks).chars() {
-            if breaks.contains(&c) {
-                gap = true;
-                continue;
-            }
-            if c.is_control() {
-                continue;
-            }
-            if std::mem::take(&mut gap) {
-                self.insert(' ');
-            }
-            self.insert(c);
-            any = true;
+        let text = clean_paste(text);
+        let body = text.trim_matches('\n');
+        if body.chars().all(|c| c == '\t' || c == '\n') {
+            return Action::None;
         }
-        if any { Action::Redraw } else { Action::None }
+        self.checkpoint(false);
+        if body.split('\n').count() >= CHIP_LINES || body.chars().count() > CHIP_CHARS {
+            if let Some(sentinel) = chip_char(self.chips.len()) {
+                self.chips.push(text);
+                self.insert(sentinel);
+                return Action::Redraw;
+            }
+        }
+        for c in body.chars() {
+            self.insert(c);
+        }
+        Action::Redraw
     }
 
     /// Closes the modal; the owner of the modal calls this once its choice is handled (T10).
@@ -556,6 +719,8 @@ impl State {
             KeyCode::Char(prefix @ ('/' | ':')) => {
                 self.stash = std::mem::take(&mut self.input);
                 self.cursor = 0;
+                self.undo.clear();
+                self.typing_run = false;
                 self.edited();
                 self.command_mode = true;
                 self.command_prefix = prefix;
@@ -567,10 +732,23 @@ impl State {
     }
 
     fn input_key(&mut self, key: KeyEvent) -> Action {
+        if self.search.is_some() {
+            return self.search_key(key);
+        }
+        if self.is_line_break(key) {
+            return self.line_break();
+        }
+        if let Some(action) = self.edit_key(key) {
+            return action;
+        }
         if let KeyCode::Char(c) = key.code {
             if !types_text(key.modifiers) {
                 return if is_ctrl_v(key) { Action::PasteClipboard } else { Action::None };
             }
+            if chip_index(c).is_some() {
+                return Action::None;
+            }
+            self.checkpoint(true);
             self.insert(c);
             return Action::Redraw;
         }
@@ -611,40 +789,247 @@ impl State {
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
-            KeyCode::Up => self.history_step(Dir::Up),
-            KeyCode::Down => self.history_step(Dir::Down),
+            // Between the lines first; the history only from the first or the last line (rule 12).
+            KeyCode::Up => self.line_step(Dir::Up).unwrap_or_else(|| self.history_step(Dir::Up)),
+            KeyCode::Down => self.line_step(Dir::Down).unwrap_or_else(|| self.history_step(Dir::Down)),
+            // `\` then Enter: the backslash becomes the line break (rule 12).
+            KeyCode::Enter if self.input[..self.cursor].ends_with('\\') => {
+                self.checkpoint(false);
+                self.cursor -= 1;
+                self.input.remove(self.cursor);
+                self.insert('\n');
+                Action::Redraw
+            }
             KeyCode::Enter => self.submit(),
-            KeyCode::Backspace => match self.prev_boundary() {
-                Some(at) => {
-                    self.input.drain(at..self.cursor);
-                    self.cursor = at;
-                    self.edited();
-                    Action::Redraw
-                }
-                None => Action::None,
-            },
-            KeyCode::Delete => match self.next_boundary() {
-                Some(to) => {
-                    self.input.drain(self.cursor..to);
-                    self.edited();
-                    Action::Redraw
-                }
-                None => Action::None,
-            },
+            KeyCode::Backspace => self.prev_boundary().map_or(Action::None, |at| self.delete(at, self.cursor)),
+            KeyCode::Delete => self.next_boundary().map_or(Action::None, |to| self.delete(self.cursor, to)),
             KeyCode::Left => self.move_to(self.prev_boundary()),
             KeyCode::Right => self.move_to(self.next_boundary()),
-            KeyCode::Home => self.move_to(Some(0)),
-            KeyCode::End => self.move_to(Some(self.input.len())),
+            KeyCode::Home => self.move_to(Some(self.line_start())),
+            KeyCode::End => self.move_to(Some(self.line_end())),
             _ => Action::None,
         }
+    }
+
+    /// Shift+Enter, Alt+Enter and Ctrl+J (rule 12). Ctrl+Alt+J is AltGr typing a `j`, never a line break.
+    fn is_line_break(&self, key: KeyEvent) -> bool {
+        let (ctrl, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
+        match key.code {
+            KeyCode::Enter => !ctrl && (alt || key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::Char(c) => ctrl && !alt && c.eq_ignore_ascii_case(&'j'),
+            _ => false,
+        }
+    }
+
+    fn line_break(&mut self) -> Action {
+        self.checkpoint(false);
+        self.insert('\n');
+        Action::Redraw
+    }
+
+    /// The readline keys of rule 13: Ctrl or Alt (never both: that is AltGr) with a letter, an arrow or Backspace.
+    fn edit_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let (ctrl, alt) = (key.modifiers.contains(KeyModifiers::CONTROL), key.modifiers.contains(KeyModifiers::ALT));
+        if ctrl == alt {
+            return None;
+        }
+        let letter = match key.code {
+            KeyCode::Char(c) => Some(c.to_ascii_lowercase()),
+            _ => None,
+        };
+        Some(match (key.code, letter) {
+            (_, Some('a')) if ctrl => self.move_to(Some(self.line_start())),
+            (_, Some('e')) if ctrl => self.move_to(Some(self.line_end())),
+            (_, Some('w')) if ctrl => self.delete(self.word_left(), self.cursor),
+            (KeyCode::Backspace, _) if alt => self.delete(self.word_left(), self.cursor),
+            (_, Some('u')) if ctrl => self.kill_to_line_start(),
+            (_, Some('k')) if ctrl => self.kill_to_line_end(),
+            (KeyCode::Left, _) => self.move_to(Some(self.word_left())),
+            (KeyCode::Right, _) => self.move_to(Some(self.word_right())),
+            (_, Some('b')) if alt => self.move_to(Some(self.word_left())),
+            (_, Some('f')) if alt => self.move_to(Some(self.word_right())),
+            (_, Some('z')) if ctrl => self.undo_step(),
+            (_, Some('r')) if ctrl && !self.command_mode => {
+                self.search = Some(Search::default());
+                self.typing_run = false;
+                Action::Redraw
+            }
+            // Exactly `/clear`: the loop hands it to the panel like the typed command.
+            (_, Some('l')) if ctrl => Action::Command("clear".to_owned()),
+            _ => return None,
+        })
+    }
+
+    /// The keys of the open history search (rule 13). Everything else does nothing while it is open.
+    fn search_key(&mut self, key: KeyEvent) -> Action {
+        let Some(search) = self.search.as_mut() else { return Action::None };
+        let ctrl_r = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'r'));
+        if ctrl_r {
+            let before = search.at;
+            if let Some(at) = before {
+                search.at = Self::find(&self.history, &search.query, at).or(before);
+            }
+            return if search.at != before { Action::Redraw } else { Action::None };
+        }
+        match key.code {
+            KeyCode::Char(c) if types_text(key.modifiers) && chip_index(c).is_none() => {
+                search.query.push(c);
+                search.at = Self::find(&self.history, &search.query, self.history.len());
+                Action::Redraw
+            }
+            KeyCode::Backspace if plain(key.modifiers) && search.query.pop().is_some() => {
+                search.at = Self::find(&self.history, &search.query, self.history.len());
+                Action::Redraw
+            }
+            KeyCode::Enter | KeyCode::Right if plain(key.modifiers) => {
+                let found = search.at.and_then(|at| self.history.get(at)).cloned();
+                self.search = None;
+                if let Some(text) = found {
+                    self.checkpoint(false);
+                    self.input = text;
+                    self.cursor = self.input.len();
+                    self.edited();
+                }
+                Action::Redraw
+            }
+            KeyCode::Esc if plain(key.modifiers) => {
+                self.search = None;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// The newest history entry before `before` that contains `query`, ignoring case. An empty query matches nothing.
+    fn find(history: &std::collections::VecDeque<String>, query: &str, before: usize) -> Option<usize> {
+        if query.is_empty() {
+            return None;
+        }
+        let query = query.to_lowercase();
+        (0..before.min(history.len())).rev().find(|&i| history[i].to_lowercase().contains(&query))
+    }
+
+    /// Takes a snapshot of the line before an edit (rule 13). A typed character after another typed one is part of the
+    /// same step.
+    fn checkpoint(&mut self, typing: bool) {
+        if !(typing && self.typing_run) {
+            self.undo.push((self.input.clone(), self.cursor));
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+        }
+        self.typing_run = typing;
+    }
+
+    /// Ctrl+Z: the line as it was before the last edit.
+    fn undo_step(&mut self) -> Action {
+        let Some((input, cursor)) = self.undo.pop() else { return Action::None };
+        self.input = input;
+        self.cursor = cursor;
+        self.typing_run = false;
+        self.edited();
+        Action::Redraw
+    }
+
+    /// Removes `from..to` (byte offsets on char boundaries) as one undo step and leaves the cursor at `from`.
+    fn delete(&mut self, from: usize, to: usize) -> Action {
+        if from >= to {
+            return Action::None;
+        }
+        self.checkpoint(false);
+        self.input.drain(from..to);
+        self.cursor = from;
+        self.edited();
+        Action::Redraw
+    }
+
+    /// Ctrl+U: up to the start of the line, or the line break before it when the cursor is already there.
+    fn kill_to_line_start(&mut self) -> Action {
+        let start = self.line_start();
+        self.delete(if start == self.cursor { start.saturating_sub(1) } else { start }, self.cursor)
+    }
+
+    /// Ctrl+K: up to the end of the line, or the line break after it when the cursor is already there.
+    fn kill_to_line_end(&mut self) -> Action {
+        let end = self.line_end();
+        self.delete(self.cursor, if end == self.cursor && end < self.input.len() { end + 1 } else { end })
+    }
+
+    fn line_start(&self) -> usize {
+        self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.cursor..].find('\n').map_or(self.input.len(), |i| self.cursor + i)
+    }
+
+    /// The start of the word before the cursor (rule 13): blanks are skipped, then one chip or one run of other characters.
+    fn word_left(&self) -> usize {
+        let mut chars = self.input[..self.cursor].char_indices().rev().skip_while(|(_, c)| c.is_whitespace()).peekable();
+        match chars.next() {
+            Some((at, c)) if !is_word_char(c) => at,
+            Some((mut at, _)) => {
+                while let Some((i, _)) = chars.next_if(|(_, c)| is_word_char(*c)) {
+                    at = i;
+                }
+                at
+            }
+            None => 0,
+        }
+    }
+
+    /// The end of the word after the cursor: blanks are skipped, then one chip or one run of other characters.
+    fn word_right(&self) -> usize {
+        let rest = &self.input[self.cursor..];
+        let mut chars = rest.char_indices().skip_while(|(_, c)| c.is_whitespace()).peekable();
+        let end = match chars.next() {
+            Some((at, c)) if !is_word_char(c) => at + c.len_utf8(),
+            Some((at, c)) => {
+                let mut end = at + c.len_utf8();
+                while let Some((i, c)) = chars.next_if(|(_, c)| is_word_char(*c)) {
+                    end = i + c.len_utf8();
+                }
+                end
+            }
+            None => rest.len(),
+        };
+        self.cursor + end
+    }
+
+    /// Up/Down inside a multiline input (rule 12): the same column of the line above or below, or `None` on the first
+    /// (Up) or the last (Down) line, where the history takes the key.
+    fn line_step(&mut self, dir: Dir) -> Option<Action> {
+        let start = self.line_start();
+        let column = self.input[start..self.cursor].chars().count();
+        let (from, to) = match dir {
+            Dir::Up => {
+                let end = start.checked_sub(1)?;
+                (self.input[..end].rfind('\n').map_or(0, |i| i + 1), end)
+            }
+            Dir::Down => {
+                let end = self.line_end();
+                if end == self.input.len() {
+                    return None;
+                }
+                let next = end + 1;
+                (next, self.input[next..].find('\n').map_or(self.input.len(), |i| next + i))
+            }
+        };
+        let at = self.input[from..to].char_indices().nth(column).map_or(to, |(i, _)| from + i);
+        Some(self.move_to(Some(at)))
     }
 
     /// Enter: blank text sends nothing. Otherwise the input is cleared and focus stays in the input;
     /// a command ends command mode (the next Enter is a plain submit) and brings the draft back.
     /// A plain line that starts with `/` is a command too (`/provider`), without the slash; a bare `/` sends nothing.
+    /// Chips go out expanded (rule 11); a sent plain message also starts the next draft's chips and undo over.
     fn submit(&mut self) -> Action {
-        let text = std::mem::take(&mut self.input);
-        self.cursor = 0;
+        let line = std::mem::take(&mut self.input);
+        let text = self.expand(&line);
+        let cursor = std::mem::take(&mut self.cursor);
+        self.typing_run = false;
         self.edited();
         if self.command_mode {
             self.end_command_mode();
@@ -652,7 +1037,8 @@ impl State {
             let command = text.strip_prefix('/').unwrap_or(&text);
             return if command.trim().is_empty() { Action::None } else { self.command(command) };
         }
-        match text.strip_prefix('/') {
+        // The line as typed decides (rule 5): a chip whose text starts with `/` is still a message.
+        match text.strip_prefix('/').filter(|_| line.starts_with('/')) {
             Some(command) if command.trim().is_empty() => Action::None,
             Some(command) => self.command(command),
             None => {
@@ -660,7 +1046,12 @@ impl State {
                 // Commands must preserve the history position and parked draft/cursor.
                 self.history_at = None;
                 self.history_draft = None;
-                if text.trim().is_empty() { Action::None } else { Action::Submit(text) }
+                if text.trim().is_empty() {
+                    return Action::None;
+                }
+                self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
+                self.undo.clear();
+                Action::Submit(text)
             },
         }
     }
@@ -681,11 +1072,14 @@ impl State {
         Action::Command(command.to_owned())
     }
 
+    /// The undo steps of a command line never reach the draft it parked, nor the other way round.
     fn end_command_mode(&mut self) {
         if self.command_mode {
             self.command_mode = false;
             self.input = std::mem::take(&mut self.stash);
             self.cursor = self.input.len();
+            self.undo.clear();
+            self.typing_run = false;
         }
     }
 
@@ -703,10 +1097,12 @@ impl State {
         self.input[self.cursor..].chars().next().map(|c| self.cursor + c.len_utf8())
     }
 
+    /// A cursor move; typing after it starts a new undo step.
     fn move_to(&mut self, to: Option<usize>) -> Action {
         match to {
             Some(at) if at != self.cursor => {
                 self.cursor = at;
+                self.typing_run = false;
                 Action::Redraw
             }
             _ => Action::None,

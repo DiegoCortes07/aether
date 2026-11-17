@@ -293,9 +293,11 @@ fn alt_and_ctrl_combos_insert_nothing_in_input() {
         assert_eq!(s.handle(ev(K::Char('q'), mods, Kind::Press)), Action::None, "{mods:?}");
         assert_eq!(s.input, "");
     }
+    // A word jump with no word to jump over moves nothing; Alt+Enter is a line break now (terminal-manager S2, tested there).
     let mut s = typing();
     assert_eq!(s.handle(ev(K::Left, M::CONTROL, Kind::Press)), Action::None);
-    assert_eq!(s.handle(ev(K::Enter, M::ALT, Kind::Press)), Action::None);
+    assert_eq!(s.handle(ev(K::Char('q'), M::CONTROL | M::SHIFT, Kind::Press)), Action::None);
+    assert_eq!(s.input, "");
 }
 
 #[test]
@@ -438,12 +440,13 @@ fn alt_keys_do_nothing_in_the_modal() {
 
 #[test]
 fn paste_strips_control_characters_in_input_focus() {
-    // tui-five-adjustments S5: a line break or a tab inside the text is one space (the input is one line); the breaks at
-    // its ends go, and every other control character is dropped.
+    // terminal-manager S1 (supersedes the one-line flattening of tui-five-adjustments S5): three lines are a chip, whose
+    // text keeps its line breaks (as `\n`) and tabs and loses every other control character.
     let mut s = typing();
     s.handle(ch('>'));
     assert_eq!(s.paste("\r\na\tb\r\n\r\nc\u{1b}[31m\u{7f}ñ\r\n"), Action::Redraw);
-    assert_eq!(s.input, ">a b c[31mñ");
+    assert_eq!(s.input.chars().count(), 2, "«>» and the chip");
+    assert_eq!(s.text(), ">\na\tb\n\nc[31mñ\n");
     assert_eq!(s.cursor, s.input.len());
 }
 
@@ -1398,4 +1401,386 @@ fn ctrl_v_asks_for_the_clipboard_in_the_input_and_the_secret_entry_only() {
     let mut modal = typing();
     modal.modal = Some(Modal::Provider);
     assert_eq!(modal.handle(ctrl_v(Kind::Press)), Action::None);
+}
+
+// ---------- terminal-manager S1: paste chips ----------
+
+/// A paste of `lines` lines of 10 characters each, joined by `sep`.
+fn block(lines: usize, sep: &str) -> String {
+    (1..=lines).map(|n| format!("linea {n:04}")).collect::<Vec<_>>().join(sep)
+}
+
+#[test]
+fn a_paste_of_three_lines_is_one_chip_that_is_sent_expanded_exactly() {
+    let mut s = typing();
+    type_str(&mut s, "mira: ");
+    let pasted = block(3, "\n");
+    assert_eq!(s.paste(&pasted), Action::Redraw);
+    assert_eq!(s.input.chars().count(), "mira: ".chars().count() + 1, "the chip is one character of the input: {:?}", s.input);
+    let chip = s.input.chars().last().unwrap();
+    assert_eq!(s.chip_label(chip).as_deref(), Some("[Pasted text #1 +2 lines]"));
+    assert_eq!(s.cursor, s.input.len(), "the cursor is after the chip");
+    assert_eq!(s.text(), format!("mira: {pasted}"));
+    type_str(&mut s, " fin");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(format!("mira: {pasted} fin")), "Enter sends the chip expanded");
+    assert_eq!((s.input.as_str(), s.cursor), ("", 0));
+}
+
+#[test]
+fn a_long_single_line_is_a_chip_counted_in_characters_and_200_characters_stay_inline() {
+    let mut s = typing();
+    s.paste(&"x".repeat(201));
+    let chip = s.input.chars().next().unwrap();
+    assert_eq!((s.input.chars().count(), s.chip_label(chip).as_deref()), (1, Some("[Pasted text #1 · 201 chars]")));
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("x".repeat(201)));
+    let mut s = typing();
+    s.paste(&"x".repeat(200));
+    assert_eq!(s.input, "x".repeat(200), "200 characters are typed inline");
+    // Two long lines: a chip, counted in lines.
+    let mut s = typing();
+    s.paste(&format!("{}\n{}", "a".repeat(150), "b".repeat(150)));
+    assert_eq!(s.chip_label(s.input.chars().next().unwrap()).as_deref(), Some("[Pasted text #1 +1 lines]"));
+}
+
+#[test]
+fn chips_count_from_one_per_draft_and_line_breaks_are_normalised() {
+    let mut s = typing();
+    s.paste(&block(4, "\r\n"));
+    s.paste(&block(3, "\r"));
+    let labels: Vec<_> = s.input.chars().filter_map(|c| s.chip_label(c)).collect();
+    assert_eq!(labels, ["[Pasted text #1 +3 lines]", "[Pasted text #2 +2 lines]"]);
+    assert_eq!(s.text(), format!("{}{}", block(4, "\n"), block(3, "\n")), "CRLF and a lone CR arrive as \\n");
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.paste(&block(3, "\n"));
+    assert_eq!(s.chip_label(s.input.chars().next().unwrap()).as_deref(), Some("[Pasted text #1 +2 lines]"), "a new message counts from 1 again");
+}
+
+#[test]
+fn one_backspace_or_delete_removes_a_whole_chip_and_the_cursor_jumps_over_it() {
+    let mut s = typing();
+    type_str(&mut s, "a");
+    s.paste(&block(5, "\n"));
+    type_str(&mut s, "b");
+    let chip_end = s.input.len() - 1;
+    assert_eq!(s.handle(key(K::Left)), Action::Redraw);
+    assert_eq!(s.cursor, chip_end);
+    assert_eq!(s.handle(key(K::Left)), Action::Redraw);
+    assert_eq!(s.cursor, 1, "one Left crosses the whole chip");
+    assert_eq!(s.handle(key(K::Delete)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("ab", "ab"), "one Delete removes the chip");
+    s.paste(&block(5, "\n"));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("ab", 1), "one Backspace removes the chip");
+}
+
+#[test]
+fn a_short_paste_is_inline_and_keeps_its_line_breaks_and_tabs() {
+    // Supersedes the flattening of tui-five-adjustments S5: the breaks at the ends go, the ones inside stay.
+    let mut s = typing();
+    s.handle(ch('>'));
+    assert_eq!(s.paste("\r\na\tb\r\nc\u{1b}[31m\u{7f}ñ\r\n"), Action::Redraw);
+    assert_eq!(s.input, ">a\tb\nc[31mñ");
+    assert_eq!(s.cursor, s.input.len());
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit(">a\tb\nc[31mñ".into()));
+}
+
+#[test]
+fn nothing_types_a_chip_sentinel_and_a_pasted_one_is_dropped() {
+    let mut s = typing();
+    let sentinel = char::from_u32(0xF0000).unwrap();
+    assert_eq!(s.handle(ch(sentinel)), Action::None);
+    assert_eq!(s.paste(&format!("a{sentinel}b")), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.text().as_str()), ("ab", "ab"));
+}
+
+#[test]
+fn the_secret_entry_takes_a_long_multiline_paste_as_before_without_chips() {
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/key deepseek"), Action::SecretStart);
+    // Long enough for a chip anywhere else (more than 200 characters, three lines), short enough for the buffer.
+    assert_eq!(s.paste(&format!("sk-{}\nmás\r\notra", "x".repeat(220))), Action::Redraw);
+    assert_eq!(s.input, "", "nothing reaches the input");
+    assert_eq!(s.secret.as_ref().map(|secret| secret.bullets().chars().count()), Some(3 + 220 + 3 + 4), "the line breaks are dropped, no chip");
+}
+
+#[test]
+fn a_refused_message_comes_back_with_its_chips_and_cursor() {
+    let mut s = typing();
+    type_str(&mut s, "ver ");
+    s.paste(&block(3, "\n"));
+    let (input, cursor) = (s.input.clone(), s.cursor);
+    let Action::Submit(text) = s.handle(key(K::Enter)) else { panic!("sent") };
+    s.restore_submitted(&text);
+    assert_eq!((&s.input, s.cursor, s.text()), (&input, cursor, text.clone()));
+    // Accepted, the next refusal of another line has nothing of it left to restore.
+    assert!(matches!(s.handle(key(K::Enter)), Action::Submit(_)));
+    s.accepted_message(&text);
+    s.restore_submitted("otra");
+    assert_eq!(s.input, "otra");
+}
+
+// ---------- terminal-manager S2: multiline input ----------
+
+#[test]
+fn shift_enter_alt_enter_ctrl_j_and_backslash_enter_break_the_line_and_send_nothing() {
+    for (name, keys) in [
+        ("Shift+Enter", vec![kev(K::Enter, M::SHIFT)]),
+        ("Alt+Enter", vec![kev(K::Enter, M::ALT)]),
+        ("Ctrl+J", vec![kev(K::Char('j'), M::CONTROL)]),
+        ("\\ + Enter", vec![ch('\\'), key(K::Enter)]),
+    ] {
+        let mut s = typing();
+        type_str(&mut s, "uno");
+        for k in keys {
+            assert_eq!(s.handle(k), Action::Redraw, "{name}");
+        }
+        type_str(&mut s, "dos");
+        assert_eq!((s.input.as_str(), s.input_lines()), ("uno\ndos", 2), "{name}");
+        assert_eq!(s.handle(key(K::Enter)), Action::Submit("uno\ndos".into()), "{name}: a plain Enter still sends");
+    }
+    // AltGr+J (Ctrl+Alt) types the letter, a backslash elsewhere is text.
+    let mut s = typing();
+    s.handle(ev(K::Char('j'), M::CONTROL | M::ALT, Kind::Press));
+    type_str(&mut s, "\\x");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("j\\x".into()));
+}
+
+#[test]
+fn up_and_down_move_between_lines_first_and_recall_history_only_from_the_edges() {
+    let mut s = typing();
+    s.accepted_message("anterior");
+    type_str(&mut s, "primera");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "2ª");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "tercera");
+    s.handle(key(K::Left));
+    s.handle(key(K::Left));
+    let column = |s: &State| s.input[s.input[..s.cursor].rfind('\n').map_or(0, |i| i + 1)..s.cursor].chars().count();
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!((s.input[..s.cursor].matches('\n').count(), column(&s)), (1, 2), "the same column, clamped to the shorter line");
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!((s.input[..s.cursor].matches('\n').count(), column(&s)), (0, 2));
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw);
+    assert_eq!(s.handle(key(K::Up)), Action::Redraw, "from the first line Up recalls the history");
+    assert_eq!(s.input, "anterior");
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw, "and Down on its only line brings the draft back");
+    assert_eq!(s.input, "primera\n2ª\ntercera");
+}
+
+#[test]
+fn home_and_end_stay_on_the_current_line() {
+    let mut s = typing();
+    type_str(&mut s, "ab");
+    s.handle(kev(K::Enter, M::SHIFT));
+    type_str(&mut s, "cd");
+    s.handle(key(K::Left));
+    assert_eq!(s.handle(key(K::Home)), Action::Redraw);
+    assert_eq!(s.cursor, 3);
+    assert_eq!(s.handle(key(K::End)), Action::Redraw);
+    assert_eq!(s.cursor, 5);
+}
+
+#[test]
+fn the_command_preview_keeps_up_and_down_over_the_lines_and_the_history() {
+    let mut s = slashing("/");
+    s.accepted_message("anterior");
+    assert_eq!(chosen(&s), Some(0));
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!((chosen(&s), s.input.as_str()), (Some(1), "/"), "the popup chose, the input and the history are untouched");
+}
+
+// ---------- terminal-manager S6: readline editing ----------
+
+/// A typing state with `text` typed (a `\n` through Shift+Enter) and the cursor `back` characters before its end.
+fn edited(text: &str, back: usize) -> State {
+    let mut s = typing();
+    for c in text.chars() {
+        if c == '\n' { s.handle(kev(K::Enter, M::SHIFT)); } else { s.handle(ch(c)); }
+    }
+    for _ in 0..back {
+        s.handle(key(K::Left));
+    }
+    s
+}
+
+#[test]
+fn ctrl_a_and_ctrl_e_go_to_the_start_and_end_of_the_line() {
+    let mut s = edited("uno\ndos tres", 4);
+    assert_eq!(s.handle(kev(K::Char('a'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.cursor, 4);
+    assert_eq!(s.handle(kev(K::Char('a'), M::CONTROL)), Action::None);
+    assert_eq!(s.handle(kev(K::Char('e'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.cursor, s.input.len());
+    assert_eq!(s.input, "uno\ndos tres", "nothing is typed");
+}
+
+#[test]
+fn ctrl_w_and_alt_backspace_delete_the_previous_word_and_a_chip_is_one_word() {
+    for delete in [kev(K::Char('w'), M::CONTROL), kev(K::Backspace, M::ALT)] {
+        let mut s = edited("hola mundo  ", 0);
+        assert_eq!(s.handle(delete), Action::Redraw, "{delete:?}");
+        assert_eq!((s.input.as_str(), s.cursor), ("hola ", 5), "{delete:?}: the blanks and the word");
+        s.paste(&block(3, "\n"));
+        type_str(&mut s, "x");
+        s.handle(key(K::Left));
+        assert_eq!(s.handle(delete), Action::Redraw);
+        assert_eq!((s.input.as_str(), s.cursor), ("hola x", 5), "{delete:?}: the chip alone, not the word before it");
+        s.handle(delete);
+        assert_eq!(s.input, "x");
+        assert_eq!(s.handle(delete), Action::None);
+    }
+}
+
+#[test]
+fn ctrl_u_and_ctrl_k_delete_to_the_edges_of_the_line_then_its_line_break() {
+    let mut s = edited("uno\ndos tres\ncuatro", "res\ncuatro".chars().count());
+    assert_eq!(s.handle(kev(K::Char('k'), M::CONTROL)), Action::Redraw);
+    assert_eq!(s.input, "uno\ndos t\ncuatro");
+    assert_eq!(s.handle(kev(K::Char('k'), M::CONTROL)), Action::Redraw, "at the end of the line: its line break");
+    assert_eq!(s.input, "uno\ndos tcuatro");
+    assert_eq!(s.handle(kev(K::Char('u'), M::CONTROL)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("uno\ncuatro", 4));
+    assert_eq!(s.handle(kev(K::Char('u'), M::CONTROL)), Action::Redraw, "at the start of the line: the line break before it");
+    assert_eq!((s.input.as_str(), s.cursor), ("unocuatro", 3));
+}
+
+#[test]
+fn ctrl_and_alt_arrows_and_alt_b_f_jump_words_and_over_a_chip() {
+    let left = [kev(K::Left, M::CONTROL), kev(K::Left, M::ALT), kev(K::Char('b'), M::ALT)];
+    let right = [kev(K::Right, M::CONTROL), kev(K::Right, M::ALT), kev(K::Char('f'), M::ALT)];
+    for (l, r) in left.into_iter().zip(right) {
+        let mut s = edited("uno  dós", 0);
+        s.paste(&block(3, "\n"));
+        type_str(&mut s, " tres");
+        let after_chip = s.input.len() - " tres".len();
+        assert_eq!(s.handle(l), Action::Redraw);
+        assert_eq!(s.cursor, after_chip + 1, "{l:?}: the start of «tres»");
+        s.handle(l);
+        assert_eq!(s.cursor, "uno  dós".len(), "{l:?}: the chip is one word");
+        s.handle(l);
+        assert_eq!(s.cursor, "uno  ".len(), "{l:?}: «dós», multi-byte");
+        s.handle(l);
+        assert_eq!(s.cursor, 0);
+        assert_eq!(s.handle(l), Action::None);
+        s.handle(r);
+        assert_eq!(s.cursor, "uno".len(), "{r:?}: the end of the word");
+        s.handle(r);
+        assert_eq!(s.cursor, "uno  dós".len());
+        s.handle(r);
+        assert_eq!(s.cursor, after_chip, "{r:?}: past the chip");
+        s.handle(r);
+        assert_eq!(s.cursor, s.input.len());
+        assert_eq!(s.handle(r), Action::None);
+        assert_eq!(s.text(), format!("uno  dós{} tres", block(3, "\n")), "nothing changed");
+    }
+}
+
+#[test]
+fn ctrl_z_undoes_edits_and_a_run_of_typed_characters_is_one_step() {
+    let mut s = typing();
+    type_str(&mut s, "hola");
+    s.handle(key(K::Left));
+    type_str(&mut s, "XY");
+    s.handle(key(K::Backspace));
+    s.paste(&block(3, "\n"));
+    let undo = kev(K::Char('z'), M::CONTROL);
+    assert_eq!(s.handle(undo), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor), ("holXa", 4), "the paste");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("holXYa", 5), "the Backspace");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("hola", 3), "«XY», typed after a move, is one step");
+    s.handle(undo);
+    assert_eq!((s.input.as_str(), s.cursor), ("", 0), "«hola» is one step");
+    assert_eq!(s.handle(undo), Action::None);
+}
+
+#[test]
+fn the_undo_stack_is_bounded() {
+    let mut s = typing();
+    for _ in 0..UNDO_LIMIT + 20 {
+        s.handle(ch('a'));
+        s.handle(key(K::Left));
+    }
+    let undo = kev(K::Char('z'), M::CONTROL);
+    let steps = std::iter::from_fn(|| (s.handle(undo) == Action::Redraw).then_some(())).count();
+    assert_eq!(steps, UNDO_LIMIT);
+}
+
+#[test]
+fn ctrl_r_searches_the_history_backwards_and_enter_or_right_puts_the_match_in_the_input_without_sending() {
+    for accept in [K::Enter, K::Right] {
+        let mut s = typing();
+        for text in ["git status", "hola", "git log", "adiós"] {
+            s.accepted_message(text);
+        }
+        type_str(&mut s, "borrador");
+        let ctrl_r = kev(K::Char('r'), M::CONTROL);
+        assert_eq!(s.handle(ctrl_r), Action::Redraw);
+        assert_eq!(s.search_view(), Some(("", None)));
+        type_str(&mut s, "GIT");
+        assert_eq!(s.search_view(), Some(("GIT", Some("git log"))), "the newest match, ignoring case");
+        assert_eq!(s.handle(ctrl_r), Action::Redraw);
+        assert_eq!(s.search_view(), Some(("GIT", Some("git status"))), "Ctrl+R again: the next older one");
+        assert_eq!(s.handle(ctrl_r), Action::None, "no older match: it stays");
+        assert_eq!(s.input, "borrador", "the draft is untouched while searching");
+        assert_eq!(s.handle(key(accept)), Action::Redraw, "{accept:?}");
+        assert_eq!((s.input.as_str(), s.cursor, s.search_view()), ("git status", "git status".len(), None), "{accept:?}: in the input, not sent");
+        assert_eq!(s.handle(kev(K::Char('z'), M::CONTROL)), Action::Redraw);
+        assert_eq!(s.input, "borrador", "Ctrl+Z brings the draft back");
+    }
+}
+
+#[test]
+fn esc_leaves_the_search_with_the_draft_untouched_and_backspace_shortens_the_query() {
+    let mut s = typing();
+    s.accepted_message("primero");
+    s.accepted_message("segundo");
+    type_str(&mut s, "mi borrador");
+    s.handle(kev(K::Char('r'), M::CONTROL));
+    type_str(&mut s, "primx");
+    assert_eq!(s.search_view(), Some(("primx", None)));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.search_view(), Some(("prim", Some("primero"))));
+    assert_eq!(s.preview(), None);
+    assert_eq!(s.handle(key(K::Up)), Action::None, "other keys do nothing while it is open");
+    assert_eq!(s.paste("pegado"), Action::None, "nor does a paste");
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.search_view(), s.focus), ("mi borrador", None, Focus::Input));
+    // Command mode has no history to search.
+    let mut c = commanding();
+    assert_eq!(c.handle(kev(K::Char('r'), M::CONTROL)), Action::None);
+}
+
+#[test]
+fn ctrl_l_clears_the_conversation_as_the_clear_command_and_leaves_the_input() {
+    let mut s = edited("borrador", 0);
+    assert_eq!(s.handle(kev(K::Char('l'), M::CONTROL)), Action::Command("clear".into()));
+    assert_eq!(s.input, "borrador");
+    assert_eq!(State::default().handle(kev(K::Char('l'), M::CONTROL)), Action::None, "navigation: nothing");
+}
+
+#[test]
+fn the_keys_that_already_had_a_meaning_keep_it_in_input_focus() {
+    let mut s = edited("abc", 0);
+    assert_eq!(s.handle(kev(K::Up, M::CONTROL)), Action::ChatScroll(Scroll::LineUp));
+    assert_eq!(s.handle(kev(K::Home, M::CONTROL)), Action::ChatScroll(Scroll::Top));
+    assert_eq!(s.handle(kev(K::Char('x'), M::CONTROL)), Action::CancelTurn);
+    assert_eq!(s.handle(kev(K::Char('v'), M::CONTROL)), Action::PasteClipboard);
+    assert_eq!(s.handle(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr still types");
+    assert_eq!(s.input, "abc@");
+}
+
+#[test]
+fn paste_key_tells_text_from_line_breaks_and_from_keys_that_are_no_paste() {
+    assert_eq!(paste_key(ch('a')), Some(PasteKey::Text('a')));
+    assert_eq!(paste_key(ev(K::Char('a'), M::NONE, Kind::Repeat)), Some(PasteKey::Text('a')));
+    assert_eq!(paste_key(ev(K::Char('@'), M::CONTROL | M::ALT, Kind::Press)), Some(PasteKey::Text('@')), "AltGr");
+    assert_eq!(paste_key(key(K::Enter)), Some(PasteKey::Break('\n')));
+    assert_eq!(paste_key(key(K::Tab)), Some(PasteKey::Break('\t')));
+    for k in [ev(K::Char('a'), M::NONE, Kind::Release), kev(K::Char('v'), M::CONTROL), kev(K::Char('b'), M::ALT), kev(K::Enter, M::ALT), ev(K::Enter, M::NONE, Kind::Repeat), key(K::Left), key(K::Esc), key(K::Backspace)] {
+        assert_eq!(paste_key(k), None, "{k:?}");
+    }
 }

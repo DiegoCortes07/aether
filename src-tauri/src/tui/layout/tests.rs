@@ -209,6 +209,44 @@ fn a_short_or_narrow_body_gets_fewer_rows_or_none_and_never_leaves_the_body() {
     }
 }
 
+// ---------- terminal-manager S2: the input bar grows with a multiline draft ----------
+
+#[test]
+fn the_input_bar_grows_one_row_per_line_up_to_six_taken_from_the_body() {
+    for chat in [false, true] {
+        let one = match layout_for(area(120, 40), chat) { Screen::Panels(p) => p, other => panic!("{other:?}") };
+        for rows in 0..=9u16 {
+            let Screen::Panels(p) = layout_with(area(120, 40), chat, rows) else { panic!("{rows}") };
+            let grown = rows.clamp(1, INPUT_MAX_ROWS);
+            assert_eq!(p.input, Rect::new(0, 40 - grown, 120, grown), "chat {chat}, {rows} rows: the bar ends at the bottom");
+            assert_eq!(p.hud, one.hud, "the HUD does not move");
+            let bottom = [p.radar, p.quota, p.detail, p.aether].iter().map(|r| r.y + r.height).max().unwrap();
+            assert_eq!(bottom, p.input.y, "chat {chat}, {rows} rows: the body ends right above the bar");
+        }
+        assert_eq!(layout_with(area(120, 40), chat, 1), layout_for(area(120, 40), chat), "one row is the layout as it was");
+    }
+}
+
+#[test]
+fn a_grown_input_bar_never_takes_the_rows_the_four_panels_need() {
+    for w in [20u16, 60, 99, 100, 160, 300] {
+        for h in [6u16, 7, 8, 9, 10, 12, 24, 60] {
+            for chat in [false, true] {
+                let Screen::Panels(p) = layout_with(area(w, h), chat, INPUT_MAX_ROWS) else { panic!("{w}x{h}") };
+                assert_eq!(p.input.height, INPUT_MAX_ROWS.min(h - (MIN_HEIGHT - 1)), "{w}x{h}");
+                let all = [p.hud, p.radar, p.quota, p.detail, p.aether, p.input];
+                for (i, r) in all.iter().enumerate() {
+                    assert!(r.width > 0 && r.height > 0, "{w}x{h} chat {chat}: empty {r:?}");
+                    assert!(r.x + r.width <= w && r.y + r.height <= h, "{w}x{h} outside {r:?}");
+                    assert!(all[i + 1..].iter().all(|o| !overlap(*r, *o)), "{w}x{h}: {r:?} overlaps");
+                }
+                let cells: u32 = all.iter().map(|r| u32::from(r.width) * u32::from(r.height)).sum();
+                assert_eq!(cells, u32::from(w) * u32::from(h), "{w}x{h} leaves gaps");
+            }
+        }
+    }
+}
+
 // ---------- tui-five-adjustments S2: the quota panel does not move its size when the chat opens ----------
 
 #[test]

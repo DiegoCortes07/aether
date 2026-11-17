@@ -3421,15 +3421,29 @@ fn release(code: KeyCode) -> Event {
     Event::Key(key(code, KeyModifiers::NONE, KeyEventKind::Release))
 }
 
-/// Runs the loop over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a burst
-/// of queued events) and returns the last frame and how many frames were drawn.
+/// An event source over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a
+/// burst of queued events). The queue stays empty for every zero-wait read after it, as a real one does until the loop
+/// waits again: a look ahead (`keystroke_paste`) that finds it empty leaves the loop the same empty queue to draw on.
+fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
+    let mut queue: VecDeque<Option<Event>> = script.into();
+    let mut empty = false;
+    move |wait: Duration| {
+        if empty && wait.is_zero() {
+            return Ok(None);
+        }
+        let event = queue.pop_front().flatten();
+        empty = event.is_none();
+        Ok(event)
+    }
+}
+
+/// Runs the loop over a `scripted` script and returns the last frame and how many frames were drawn.
 fn burst_run(script: Vec<Option<Event>>) -> (String, usize) {
-    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
     // A last quiet moment, so the last burst is drawn before Ctrl+C (which draws nothing).
-    queue.extend([None, Some(ctrl_c())]);
+    let script = [script, vec![None, Some(ctrl_c())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut draws = 0;
-    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, None, || {}, || draws += 1).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, None, || {}, || draws += 1).unwrap();
     (screen(&terminal), draws)
 }
 
@@ -3448,11 +3462,13 @@ fn keys_that_queue_up_while_a_frame_is_drawn_are_all_typed_and_drawn_once() {
 }
 
 #[test]
-fn an_enter_inside_a_pasted_burst_is_a_space_and_sends_nothing() {
+fn an_enter_inside_a_pasted_burst_is_a_line_break_and_sends_nothing() {
     // Windows Terminal pastes as keystrokes: a line break arrives as Enter with the rest of the text already queued.
+    // terminal-manager S2: the break is kept (it was a space, tui-five-adjustments S4), and the bar grows a row for it.
     let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("linea uno"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))], typed("linea dos"), vec![None]].concat();
     let (frame, _) = burst_run(script);
-    assert!(frame.lines().last().unwrap().contains("❯ linea uno linea dos"), "{frame}");
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[28].contains("❯ linea uno") && rows[29].contains("  linea dos") && !rows[29].contains('❯'), "{frame}");
 }
 
 #[test]
@@ -3472,10 +3488,9 @@ fn mouse_at(kind: crossterm::event::MouseEventKind, column: u16, row: u16) -> Op
 
 /// `burst_run` with a chat panel that has no chat (its notes are drawn), keeping the terminal for the cells' styles.
 fn clip_run(script: Vec<Option<Event>>) -> Terminal<TestBackend> {
-    let mut queue: std::collections::VecDeque<Option<Event>> = script.into();
-    queue.extend([None, Some(ctrl_c())]);
+    let script = [script, vec![None, Some(ctrl_c())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    run_loop_chat(&mut terminal, |_wait| Ok(queue.pop_front().flatten()), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {}).unwrap();
     terminal
 }
 
@@ -3512,12 +3527,17 @@ fn a_click_copies_nothing_and_a_key_clears_the_highlight() {
 fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     use crossterm::event::{MouseButton, MouseEventKind};
     clipboard::set("hola\r\nmundo\r\n").unwrap();
-    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text.
+    // From navigation focus: the right click focuses the input, like a click on AETHER, and types the text, its line break
+    // kept and the one at its end dropped (terminal-manager S2).
+    let two_rows = |frame: &str| {
+        let rows: Vec<&str> = frame.lines().collect();
+        rows[28].contains("❯ hola") && rows[29].trim_end().ends_with("  mundo")
+    };
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
-    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    assert!(two_rows(&frame), "{frame}");
     let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
-    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "{frame}");
+    assert!(two_rows(&frame), "{frame}");
     // A right click ends a selection on screen, the highlight included.
     let terminal = clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Left), 3, 0), mouse_at(MouseEventKind::Up(MouseButton::Left), 8, 0), None, mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]);
     let buf = terminal.backend().buffer();
@@ -3526,4 +3546,146 @@ fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     clipboard::set("").unwrap();
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
     assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
+}
+
+// ---------- terminal-manager S1, S2, S6: keystroke pastes, chips, the multiline bar and readline in the loop ----------
+
+/// An engine that keeps every line it is sent and answers at once.
+struct Said(std::sync::Mutex<Vec<String>>);
+impl chat::Engine for Said {
+    fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
+        self.0.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+    fn cancel(&self) {}
+}
+
+/// `burst_run` with a chat that keeps what it is sent: the last frame and the lines AETHER got.
+fn said_run(script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Said(Default::default()));
+    let (_events, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [script, vec![None, Some(ctrl_c())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.0.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+/// The keys of a paste as Windows Terminal types it: every character pressed and released, a line break as Enter.
+fn typed_paste(text: &str) -> Vec<Option<Event>> {
+    text.split('\n').enumerate().flat_map(|(i, line)| {
+        let enter = if i == 0 { vec![] } else { vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))] };
+        [enter, typed(line)].concat()
+    }).collect()
+}
+
+#[test]
+fn a_keystroke_paste_of_three_lines_is_one_chip_and_enter_sends_it_expanded() {
+    let pasted = "primera linea\nsegunda linea\ntercera linea";
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], typed_paste(pasted), vec![None]].concat();
+    let (frame, said) = said_run(script.clone());
+    let last = frame.lines().last().unwrap();
+    assert!(last.contains("❯ [Pasted text #1 +2 lines]") && !frame.contains("segunda"), "one chip, never the text:\n{frame}");
+    assert!(said.is_empty(), "no Enter of the paste sent anything: {said:?}");
+    let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, [pasted], "the chip went out as the exact pasted text");
+    assert!(!frame.lines().last().unwrap().contains("Pasted"), "{frame}");
+}
+
+#[test]
+fn a_trailing_enter_of_a_typed_burst_sends_it_and_a_lone_enter_still_sends() {
+    // The user typed «hola» and Enter faster than a frame: the Enter has no text behind it, so it is the user's.
+    let (_, said) = said_run([vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))]].concat());
+    assert_eq!(said, ["hola"]);
+    let (_, said) = said_run([vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, ["hola"]);
+}
+
+#[test]
+fn a_bracketed_paste_and_the_clipboard_follow_the_same_chip_rule() {
+    let pasted = "uno\ndos\ntres\ncuatro";
+    let (frame, said) = said_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(pasted.into())), None, Some(press(KeyCode::Enter))]);
+    assert_eq!(said, [pasted], "{frame}");
+    clipboard::set(pasted).unwrap();
+    let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+    let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
+    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +3 lines]"), "{frame}");
+}
+
+#[test]
+fn a_refused_message_comes_back_to_the_input_with_its_chip() {
+    // No chat: the panel refuses the line, which comes back as it was typed.
+    let script = [vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste("a\nb\nc".into())), None], typed("!"), vec![None, Some(press(KeyCode::Enter))]].concat();
+    let frame = screen(&clip_run(script));
+    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +2 lines]!"), "{frame}");
+}
+
+#[test]
+fn the_input_bar_grows_with_the_lines_up_to_six_rows_and_shrinks_after_sending() {
+    let shift_enter = || Some(Event::Key(key(KeyCode::Enter, KeyModifiers::SHIFT, KeyEventKind::Press)));
+    let mut script = vec![Some(press(KeyCode::Char('i'))), None];
+    for n in 1..=8 {
+        if n > 1 {
+            script.extend([shift_enter(), None]);
+        }
+        script.extend([Some(press(KeyCode::Char('L'))), None, Some(press(KeyCode::Char(char::from(b'0' + n)))), None]);
+    }
+    let (frame, said) = said_run(script.clone());
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(said.is_empty());
+    for (row, line) in (24..30).zip(3..=8) {
+        assert!(rows[row].trim_end().ends_with(&format!("L{line}")), "row {row} shows line {line}:\n{frame}");
+    }
+    assert!(rows[24].starts_with(" INPUT ") && !rows[23].contains("L2") && !frame.contains("L1"), "six rows, the cursor's line in view:\n{frame}");
+    assert!(!rows[29].contains('❯'), "a later line is indented under the prompt: {:?}", rows[29]);
+    let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, [(1..=8).map(|n| format!("L{n}")).collect::<Vec<_>>().join("\n")]);
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[29].starts_with(" INPUT ") && rows[29].contains("escribe a AETHER"), "back to one row:\n{frame}");
+}
+
+#[test]
+fn the_chip_is_drawn_highlighted_and_the_cursor_sits_after_its_label() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste("a");
+    state.paste("x\ny\nz");
+    state.paste("b");
+    let mut terminal = drawn(120, 30, &state);
+    let row = screen(&terminal).lines().last().unwrap().to_owned();
+    assert!(row.starts_with(" INPUT  ❯ a[Pasted text #1 +2 lines]b"), "{row:?}");
+    let label_at = row.chars().position(|c| c == '[').unwrap() as u16;
+    let buf = terminal.backend().buffer();
+    assert_eq!(buf[(label_at, 29)].bg, theme::PILL_BG, "the chip has its own background");
+    assert_ne!(buf[(label_at - 1, 29)].bg, theme::PILL_BG, "the text before it does not");
+    let end = label_at + "[Pasted text #1 +2 lines]b".chars().count() as u16;
+    assert_eq!(terminal.get_cursor_position().unwrap(), Position::new(end, 29));
+}
+
+#[test]
+fn the_history_search_shows_its_query_and_the_match_in_the_input_bar() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.accepted_message("git log --oneline");
+    state.handle(key(KeyCode::Char('r'), KeyModifiers::CONTROL, KeyEventKind::Press));
+    for c in "log".chars() {
+        state.handle(KeyEvent::from(KeyCode::Char(c)));
+    }
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline");
+    state.handle(KeyEvent::from(KeyCode::Char('z')));
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias");
+}
+
+#[test]
+fn ctrl_l_clears_the_conversation_like_the_clear_command() {
+    let store = Arc::new(FakeStore::default());
+    let (_d, _db, panel) = key_chat(&store);
+    let by_key = run_chat(panel, vec![press(KeyCode::Char('i')), Event::Key(key(KeyCode::Char('l'), KeyModifiers::CONTROL, KeyEventKind::Press))]);
+    let (_d, _db, panel) = key_chat(&store);
+    let typed = run_chat(panel, command("clear"));
+    assert!(!aether_note(&typed).is_empty(), "{typed}");
+    assert_eq!(aether_note(&by_key), aether_note(&typed), "{by_key}");
 }
