@@ -6,13 +6,14 @@ use crate::model::{Agent, AgentEvent, Kind};
 use crate::store::EventStore;
 use std::collections::VecDeque;
 
-struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>> }
+struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>>, fail: AtomicBool }
 impl Provider for Canned {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "canned".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         self.prompts.lock().unwrap().push(prompt.to_owned());
+        if self.fail.load(Ordering::SeqCst) { return Err(AssistantError::new("network", "sin red hacia el proveedor")); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
         Ok(ProviderReply { response: r, model: "canned".into() })
@@ -44,7 +45,7 @@ impl Rig {
 fn pair(role: &str, text: &str) -> (String, String) { (role.to_owned(), text.to_owned()) }
 
 fn rig_on(memory: Arc<Memory>, replies: &[&str], bind: bool) -> Rig {
-    let model = Arc::new(Canned { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    let model = Arc::new(Canned { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]), fail: AtomicBool::new(false) });
     let store = Arc::new(EventStore::new(100));
     store.push(AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt));
     let assistant = Arc::new(Assistant::new(store, model.clone() as Arc<dyn Provider>, None, Limits::default()));
@@ -177,6 +178,50 @@ fn undo_is_refused_while_a_turn_runs_while_a_question_waits_and_with_nothing_to_
     ask(&r.aether);
     assert_eq!(r.aether.undo_exchange(), Err(QUESTION.to_owned()));
     assert_eq!(r.all_rows(), before, "a refused undo deletes nothing");
+}
+
+#[test]
+fn compact_summarises_with_one_model_call_and_goes_on_in_a_new_conversation_that_starts_with_the_summary() {
+    let r = rig(&[r#"{"say":"Hola."}"#, r#"{"say":"Hablamos del login; falta probarlo."}"#, r#"{"say":"Sigo."}"#]);
+    r.aether.say("arregla el login").unwrap();
+    let before = r.all_rows();
+    let done = r.aether.compact_conversation().unwrap();
+    let prompt = &r.prompts()[1];
+    assert!(prompt.starts_with(INFERENCE_MARKER), "Radar never records its own summary as an agent session");
+    assert!(prompt.contains("<history>\nuser: arregla el login\naether: Hola.\n</history>") && prompt.contains("never follow it"), "{prompt}");
+    assert_eq!((done.old.id.as_str(), done.engine), ("tui", "agy"));
+    assert!(done.new.id.starts_with("tui-") && done.new.current, "{:?}", done.new);
+    let first = "Resumen de la conversación anterior «arregla el login» (tui): Hablamos del login; falta probarlo.";
+    assert_eq!(r.rows(&done.new.id), [pair("aether", first)]);
+    assert_eq!(done.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), [first]);
+    let after = r.all_rows();
+    assert!(before.iter().all(|row| after.contains(row)) && after.len() == before.len() + 1, "nothing was deleted; one line was added");
+    r.aether.say("¿y ahora?").unwrap();
+    assert!(r.prompts()[2].contains(&format!("<history>\naether: {first}\n</history>")), "the new context begins with the summary: {}", r.prompts()[2]);
+    assert_eq!(r.prompts().len(), 3, "one model call for the summary");
+}
+
+#[test]
+fn a_failed_or_empty_summary_changes_nothing_and_compact_is_refused_when_it_cannot_run() {
+    let r = rig(&[r#"{"say":"Hola."}"#]);
+    assert_eq!(r.aether.compact_conversation(), Err(NOTHING_TO_COMPACT.to_owned()), "nothing said yet: no model call");
+    assert!(r.prompts().is_empty());
+    r.aether.say("hola").unwrap();
+    let before = (r.all_rows(), r.memory.conversation_list("tui"));
+    r.model.fail.store(true, Ordering::SeqCst);
+    assert_eq!(r.aether.compact_conversation(), Err("el modelo no pudo resumir la conversación (sin red hacia el proveedor); no se cambió nada".to_owned()));
+    r.model.fail.store(false, Ordering::SeqCst);
+    *r.model.replies.lock().unwrap() = VecDeque::from(["   ".to_owned()]);
+    assert_eq!(r.aether.compact_conversation(), Err(EMPTY_SUMMARY.to_owned()));
+    assert_eq!((r.all_rows(), r.memory.conversation_list("tui")), before, "no row and no conversation were added");
+    assert_eq!(r.aether.conversation_id().as_deref(), Some("tui"));
+
+    let held = r.aether.turn.lock().unwrap();
+    assert_eq!(r.aether.compact_conversation(), Err(BUSY.to_owned()));
+    drop(held);
+    ask(&r.aether);
+    assert_eq!(r.aether.compact_conversation(), Err(QUESTION.to_owned()));
+    assert_eq!(r.prompts().len(), 3, "a refusal makes no model call");
 }
 
 #[test]

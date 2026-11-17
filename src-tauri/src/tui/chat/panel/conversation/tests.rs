@@ -52,6 +52,16 @@ impl Rig {
         self.panel.run_command(line);
         settle(&mut self.panel);
     }
+    pub(super) fn run_scoped(&mut self, line: &str, session: &str) {
+        self.panel.run_command_scoped(line, Some(session));
+        settle(&mut self.panel);
+    }
+    pub(super) fn last_error(&self) -> String {
+        match self.entries().last() { Some(Entry::Error(e)) => e.clone(), other => panic!("not an error: {other:?}") }
+    }
+    pub(super) fn last_output(&self) -> (String, String) {
+        match self.entries().last() { Some(Entry::Output { title, body }) => (title.clone(), body.clone()), other => panic!("not an output: {other:?}") }
+    }
     pub(super) fn say(&mut self, text: &str) {
         assert_eq!(self.panel.submit(text), Submit::Sent);
         settle(&mut self.panel);
@@ -269,13 +279,144 @@ fn undo_is_refused_while_a_turn_runs_and_deletes_nothing() {
 }
 
 #[test]
+fn compact_summarises_with_the_model_and_the_screen_shows_the_new_conversation_starting_with_the_summary() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#, r#"{"say":"Hablamos del login; falta probarlo."}"#, r#"{"say":"Sigo."}"#]);
+    r.say("arregla el login");
+    let before = dump(&r.db);
+    r.run("compact");
+    let summary = "Resumen de la conversación anterior «arregla el login» (tui): Hablamos del login; falta probarlo.";
+    assert_eq!(r.entries(), [aether(summary)], "the screen shows the new conversation: its summary");
+    let new = r.current();
+    assert_eq!(r.panel.note().map(str::to_owned), Some(format!(
+        "Resumida con el modelo (agy): sigues en «sin título» ({new}), que empieza con ese resumen; «arregla el login» (tui) sigue guardada (/resume).")));
+    assert!(r.prompts()[1].starts_with(crate::assistant::INFERENCE_MARKER), "one explicit model call, never recorded as an agent session");
+    let after = dump(&r.db);
+    assert!(before.0.iter().all(|row| after.0.contains(row)), "nothing stored was deleted");
+    assert_eq!(after.0.len(), before.0.len() + 1, "one line was added: the summary");
+    r.say("¿y ahora?");
+    assert!(r.prompts()[2].contains(&format!("<history>\naether: {summary}\n</history>")), "{}", r.prompts()[2]);
+}
+
+#[test]
+fn a_compact_whose_summary_fails_changes_nothing_on_screen_or_in_storage() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#, "   "]);
+    r.say("hola");
+    let before = dump(&r.db);
+    r.run("compact");
+    assert_eq!(r.last_error(), "El modelo no devolvió ningún resumen; no se cambió nada. Uso: /compact");
+    assert_eq!(r.entries()[..2], [user("hola"), aether("Hola.")], "the conversation stays on screen");
+    assert_eq!(dump(&r.db), before);
+    assert_eq!(r.current(), "tui");
+}
+
+#[test]
+fn export_writes_new_markdown_files_in_the_exports_folder_never_overwriting_and_reports_the_absolute_path() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.say("hola");
+    let exports = r.dir.join("exports");
+    let day = &crate::assistant::fmt_utc(crate::collector::now_ms())[..10];
+    r.run("export");
+    let first = exports.join(format!("aether-hola-{day}.md"));
+    let shown = |p: &Path| std::path::absolute(p).unwrap().display().to_string();
+    assert_eq!(r.panel.note().map(str::to_owned), Some(format!("Exportada «hola» (tui) (2 turnos) a {}", shown(&first))));
+    let text = std::fs::read_to_string(&first).unwrap();
+    assert!(text.starts_with("# hola\n\n- Conversación: `tui`\n- Exportada: ") && text.contains("\n- Proveedor: ") && text.contains("- Turnos: 2\n"), "{text}");
+    assert!(text.contains("\n### Tú · ") && text.contains("\n\nhola\n") && text.contains("\n### AETHER · ") && text.ends_with("\n\nHola.\n"), "{text}");
+    r.run("export");
+    assert!(exports.join(format!("aether-hola-{day}-2.md")).is_file(), "a second export is a new file");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), text, "and the first is untouched");
+    r.run("export notas");
+    assert!(exports.join("notas.md").is_file());
+    r.run("export notas.md");
+    assert_eq!(r.last_error(), format!("Ya existe {}: no lo sobrescribo; elige otro nombre. Uso: /export [archivo]", shown(&exports.join("notas.md"))));
+    r.run("reset");
+    r.run("export");
+    assert_eq!(r.last_error(), "Esta conversación no tiene turnos guardados: no hay nada que exportar. Uso: /export [archivo]");
+}
+
+#[test]
+fn copy_hands_the_loop_the_last_answer_the_nth_one_or_the_last_code_block() {
+    let mut r = rig(&[r#"{"say":"Primera."}"#, r#"{"say":"Mira:\n```rust\nfn main() {}\n```\nListo."}"#]);
+    r.run("copy");
+    assert_eq!(r.panel.note(), Some("No hay ninguna respuesta de AETHER en pantalla que copiar. Uso: /copy [n|código]"));
+    r.say("uno");
+    r.say("dos");
+    r.run("copy");
+    assert_eq!(r.panel.take_requests(), [Request::Copy("Mira:\n```rust\nfn main() {}\n```\nListo.".into())]);
+    assert_eq!(r.panel.note(), Some("Copiando la última respuesta de AETHER (37 caracteres)."));
+    r.run("copy 2");
+    assert_eq!(r.panel.take_requests(), [Request::Copy("Primera.".into())]);
+    assert_eq!(r.panel.note(), Some("Copiando la respuesta 2 contando desde la última (8 caracteres)."));
+    r.run("copy código");
+    assert_eq!(r.panel.take_requests(), [Request::Copy("fn main() {}".into())]);
+    assert_eq!(r.panel.note(), Some("Copiando el último bloque de código de la última respuesta (1 línea)."));
+    r.run("copy 3");
+    assert_eq!(r.panel.note(), Some("Solo hay 2 respuestas de AETHER en pantalla. Uso: /copy [n|código]"));
+    r.run("copy todo");
+    assert_eq!(r.panel.note().map(str::to_owned), Some(usage_note("copy")));
+    assert!(r.panel.take_requests().is_empty(), "a refusal asks the loop for nothing");
+    assert_eq!(r.prompts().len(), 2, "copying never reaches the model");
+}
+
+#[test]
+fn retry_resends_the_last_message_as_a_new_turn_and_is_refused_without_one_or_while_busy() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.run("retry");
+    assert_eq!(r.panel.note(), Some("Todavía no enviaste ningún mensaje en esta conversación. Uso: /retry"));
+    r.say("¿cómo va el build?");
+    r.panel.run_command("retry");
+    assert_eq!(r.panel.note(), Some("Reenviado: «¿cómo va el build?»."), "said while the turn runs");
+    settle(&mut r.panel);
+    assert_eq!(r.entries()[2..], [user("¿cómo va el build?"), aether("Hola.")], "the message is on screen again, with its answer");
+    assert_eq!(r.prompts().len(), 2);
+    assert!(r.prompts()[1].contains("User: ¿cómo va el build?"), "{}", r.prompts()[1]);
+    let texts: Vec<String> = r.memory().conversation_turns("tui", 10).into_iter().map(|t| t.text).collect();
+    assert_eq!(texts, ["¿cómo va el build?", "Hola.", "¿cómo va el build?", "Hola."], "a new turn; nothing deleted");
+    r.model.hold.store(true, Ordering::SeqCst);
+    assert_eq!(r.panel.submit("otra"), Submit::Sent);
+    r.panel.run_command("retry");
+    assert_eq!(r.panel.note(), Some(BUSY_NOTE));
+    r.model.hold.store(false, Ordering::SeqCst);
+    settle(&mut r.panel);
+    r.run("reset");
+    r.run("retry");
+    assert_eq!(r.panel.note(), Some("Todavía no enviaste ningún mensaje en esta conversación. Uso: /retry"), "the message was the other conversation's");
+}
+
+#[test]
+fn context_says_what_the_model_sees_now() {
+    let mut r = rig(&[r#"{"say":"Hola."}"#]);
+    r.say("hola");
+    r.run_scoped("context", "sess-1");
+    let (title, body) = r.last_output();
+    assert_eq!(title, "Contexto");
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(lines[0].starts_with("Proveedor: auto (responde agy) · modelo: "), "{body}");
+    assert_eq!(lines[1..], [
+        "Conversación: «hola» (tui) · 2 turnos guardados",
+        "Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo 12, cada uno recortado a 800 caracteres), tu mensaje (hasta 2000 caracteres) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+        "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
+        "Pregunta pendiente: no",
+    ]);
+    r.run("context");
+    assert!(r.last_output().1.contains("Sesión seleccionada en el radar: ninguna"));
+}
+
+#[test]
 fn without_a_chat_the_conversation_commands_say_so_and_wrong_arguments_get_the_usage() {
     let mut panel = Panel::no_session();
-    for line in ["reset", "resume", "resume 1", "rename Algo", "undo"] {
+    for line in ["reset", "resume", "resume 1", "rename Algo", "undo", "compact", "export", "export x.md"] {
         panel.run_command(line);
         assert_eq!(panel.note(), Some("Sin chat no hay conversaciones."), "{line}");
     }
-    for (line, name) in [("reset ya", "reset"), ("resume uno dos", "resume"), ("rename", "rename"), ("undo 2", "undo")] {
+    panel.run_command("retry");
+    assert_eq!(panel.note(), Some("Sin chat no hay mensaje que reenviar."));
+    panel.run_command("context");
+    assert_eq!(panel.note(), Some("Sin chat no hay contexto que mostrar."));
+    panel.run_command("copy");
+    assert_eq!(panel.note(), Some("No hay ninguna respuesta de AETHER en pantalla que copiar. Uso: /copy [n|código]"));
+    for (line, name) in [("reset ya", "reset"), ("resume uno dos", "resume"), ("rename", "rename"), ("undo 2", "undo"), ("compact ya", "compact"),
+        ("copy 0", "copy"), ("retry ya", "retry"), ("context x", "context")] {
         panel.run_command(line);
         assert_eq!(panel.note().map(str::to_owned), Some(usage_note(name)), "{line}");
     }

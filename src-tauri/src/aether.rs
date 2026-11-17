@@ -41,7 +41,8 @@ const MAX_CALLS_PER_STEP: usize = 3;
 /// Turns of the conversation each prompt carries (the newest), and the characters each keeps (`build_prompt`).
 pub(crate) const HISTORY_TURNS: usize = 12;
 pub(crate) const TURN_CHARS: usize = 800;
-const USER_CHARS: usize = 2_000;
+/// Characters of the user's message a prompt carries.
+pub(crate) const USER_CHARS: usize = 2_000;
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
 

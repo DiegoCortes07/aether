@@ -41,7 +41,7 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 32] = [
+pub(crate) const COMMANDS: [Command; 37] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -73,6 +73,11 @@ pub(crate) const COMMANDS: [Command; 32] = [
     Command { name: "resume", usage: "/resume [n|id]", about: "lista las conversaciones guardadas o vuelve a una", takes_args: true },
     Command { name: "rename", usage: "/rename <título>", about: "cambia el título de la conversación actual", takes_args: true },
     Command { name: "undo", usage: "/undo", about: "borra tu último mensaje y la respuesta de AETHER de la conversación guardada", takes_args: false },
+    Command { name: "compact", usage: "/compact", about: "resume la conversación con el modelo y sigue en una nueva con ese resumen", takes_args: false },
+    Command { name: "export", usage: "/export [archivo]", about: "guarda la conversación en un archivo Markdown nuevo (carpeta exports)", takes_args: true },
+    Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
+    Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },
+    Command { name: "context", usage: "/context", about: "lo que ve el modelo: proveedor, conversación, turnos, sesión y pregunta", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
 ];
 

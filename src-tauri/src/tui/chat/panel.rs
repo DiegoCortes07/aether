@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 mod conversation;
 mod direct;
+mod export;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -146,6 +147,12 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
     /// `/undo`: deletes the last exchange of the current conversation and returns its lines. Blocking.
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// The current conversation (`/context`). One database read: called on the UI thread, like `/status`'s reads.
+    fn conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/compact`: one model call, then a new conversation that starts with the summary. Blocking (the model).
+    fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/export`: the current conversation and every turn it keeps. Blocking.
+    fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
 }
 
 impl Engine for aether::Aether {
@@ -191,6 +198,15 @@ impl Engine for aether::Aether {
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
         aether::Aether::undo_exchange(self)
     }
+    fn conversation(&self) -> Result<Conversation, String> {
+        self.current_conversation()
+    }
+    fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> {
+        aether::Aether::compact_conversation(self)
+    }
+    fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        self.conversation_export()
+    }
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
@@ -201,6 +217,9 @@ pub(in crate::tui) enum Request {
     /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
     /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
     Bell,
+    /// `/copy` (S12): put this text on the clipboard (native, or OSC 52 where there is none). The note already says what
+    /// is being copied; the loop may report the outcome with `Panel::tell`. Nothing else was done.
+    Copy(String),
 }
 
 /// What a finished job changes in the panel itself (S13).
@@ -297,6 +316,10 @@ pub(in crate::tui) struct Panel {
     watch: watch::Watch,
     /// The Gentle Shell profile `/profile` chose for this run (never saved).
     profile: Option<String>,
+    /// The last message the user sent in the current conversation (`/retry`); forgotten when the conversation changes.
+    last_submitted: Option<String>,
+    /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
+    exports: Option<std::path::PathBuf>,
 }
 
 impl EngineView {
@@ -327,7 +350,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -401,7 +424,7 @@ impl Panel {
             "help" => self.help_command(arg),
             "status" => self.status_command(arg),
             _ => match Conv::parse(word, arg) {
-                Some(Ok(command)) => self.conversation_command(command),
+                Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
                 None => match Direct::parse(word, arg) {
                     Some(Ok(command)) => self.direct_command(command, session),
@@ -454,8 +477,33 @@ impl Panel {
     }
 
     fn status_text(&self) -> String {
-        let mut lines = Vec::new();
-        lines.push(match self._backend.as_ref() {
+        let mut lines = vec![self.engine_line()];
+        lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
+            None => "Host de terminales: sin observar todavía".to_owned(),
+            Some(seen) if seen.connected == Some(false) => "Host de terminales: no está activo (ábrelo desde Radar)".to_owned(),
+            Some(seen) => {
+                let up = if seen.connected == Some(true) { "conectado · " } else { "" };
+                format!("Host de terminales: {up}{} terminales ({} activas, {} terminadas)", seen.alive + seen.ended, seen.alive, seen.ended)
+            }
+        });
+        lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
+        lines.push(self.question_line());
+        lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
+        lines.join("\n")
+    }
+
+    /// `Pregunta pendiente: …` of `/status` and `/context`.
+    fn question_line(&self) -> String {
+        let now = crate::collector::now_ms();
+        match self.engine.as_ref().and_then(|e| e.question_expires()) {
+            Some(at) => format!("Pregunta pendiente: sí, responde «sí» o «no» (caduca en {} s)", at.saturating_sub(now).div_ceil(1000)),
+            None => "Pregunta pendiente: no".to_owned(),
+        }
+    }
+
+    /// `Proveedor: … · modelo: … · esfuerzo: …` of `/status`, `/context` and the header of `/export`.
+    fn engine_line(&self) -> String {
+        match self._backend.as_ref() {
             Some(backend) => {
                 let assistant = &backend.assistant;
                 let info = assistant.engine_info();
@@ -477,23 +525,7 @@ impl Panel {
                 format!("Proveedor: {provider} · modelo: {name} · esfuerzo: {effort}")
             }
             None => "Proveedor: sin chat (no hay base de datos de Aether con la que armarlo)".to_owned(),
-        });
-        lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
-            None => "Host de terminales: sin observar todavía".to_owned(),
-            Some(seen) if seen.connected == Some(false) => "Host de terminales: no está activo (ábrelo desde Radar)".to_owned(),
-            Some(seen) => {
-                let up = if seen.connected == Some(true) { "conectado · " } else { "" };
-                format!("Host de terminales: {up}{} terminales ({} activas, {} terminadas)", seen.alive + seen.ended, seen.alive, seen.ended)
-            }
-        });
-        lines.push(format!("Misiones de esta sesión: {}", self.mission_project_groups().len()));
-        let now = crate::collector::now_ms();
-        lines.push(match self.engine.as_ref().and_then(|e| e.question_expires()) {
-            Some(at) => format!("Pregunta pendiente: sí, responde «sí» o «no» (caduca en {} s)", at.saturating_sub(now).div_ceil(1000)),
-            None => "Pregunta pendiente: no".to_owned(),
-        });
-        lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
-        lines.join("\n")
+        }
     }
 
     /// An agent command (S11, S13): refused at once when there is no chat, a turn runs, or `/new` or `/project` has no
@@ -807,8 +839,9 @@ impl Panel {
 
     /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
-        let assistant::Chat { backend, events } = chat;
+        let assistant::Chat { backend, events, exports } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        panel.exports = Some(exports);
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
         panel.memory_state = backend.aether.memory_status();
         panel._backend = Some(backend);
@@ -874,7 +907,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1042,6 +1075,7 @@ impl Panel {
             return Submit::Unavailable;
         }
         self.asking = false;
+        self.last_submitted = Some(text.to_owned());
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
         Submit::Sent

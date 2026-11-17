@@ -15,6 +15,25 @@ pub(crate) enum Conv {
     Rename(String),
     /// `/undo`: the last exchange goes, from storage and from the screen.
     Undo,
+    /// `/compact`: one model call summarises the conversation; a new one starts with that summary.
+    Compact,
+    /// `/export [archivo]`: `None` writes a new file in the exports folder.
+    Export(Option<String>),
+    /// `/copy [n|código]`.
+    Copy(CopyWhat),
+    /// `/retry`: the panel's own last message, again.
+    Retry,
+    /// `/context`: what the model sees now.
+    Context,
+}
+
+/// What `/copy` takes from AETHER's answers on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyWhat {
+    /// The `n`-th answer counting from the last (1 is the last).
+    Reply(usize),
+    /// The last fenced code block of the last answer.
+    Code,
 }
 
 impl Conv {
@@ -28,6 +47,14 @@ impl Conv {
             "resume" => (!arg.contains(char::is_whitespace)).then(|| Conv::Resume(Some(arg.to_owned()))),
             "rename" => (!arg.is_empty()).then(|| Conv::Rename(arg.to_owned())),
             "undo" => arg.is_empty().then_some(Conv::Undo),
+            "compact" => arg.is_empty().then_some(Conv::Compact),
+            "export" if arg.is_empty() => Some(Conv::Export(None)),
+            "export" => Some(Conv::Export(Some(arg.trim_matches('"').to_owned()))).filter(|_| !arg.trim_matches('"').trim().is_empty()),
+            "copy" if arg.is_empty() => Some(Conv::Copy(CopyWhat::Reply(1))),
+            "copy" if ["código", "codigo"].iter().any(|w| arg.to_lowercase() == *w) => Some(Conv::Copy(CopyWhat::Code)),
+            "copy" => arg.parse::<usize>().ok().filter(|n| *n > 0).map(|n| Conv::Copy(CopyWhat::Reply(n))),
+            "retry" => arg.is_empty().then_some(Conv::Retry),
+            "context" => arg.is_empty().then_some(Conv::Context),
             _ => return None,
         };
         Some(parsed.ok_or_else(|| usage_note(word)))
@@ -40,8 +67,31 @@ impl Conv {
             Conv::Resume(_) => "resume",
             Conv::Rename(_) => "rename",
             Conv::Undo => "undo",
+            Conv::Compact => "compact",
+            Conv::Export(_) => "export",
+            Conv::Copy(_) => "copy",
+            Conv::Retry => "retry",
+            Conv::Context => "context",
         }
     }
+}
+
+/// The last fenced code block of `text` (```` ``` ```` fences, with or without a language), without its fences. A fence
+/// left open runs to the end. `None` when the text has no block, or only empty ones.
+pub(crate) fn last_code_block(text: &str) -> Option<String> {
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut open = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if !open { blocks.push(Vec::new()); }
+            open = !open;
+            continue;
+        }
+        if open {
+            if let Some(block) = blocks.last_mut() { block.push(line); }
+        }
+    }
+    blocks.into_iter().rev().map(|b| b.join("\n")).find(|b| !b.trim().is_empty())
 }
 
 /// `/undo`'s answer: what went, in one sentence (the user's line, shortened, and how many lines of AETHER's).

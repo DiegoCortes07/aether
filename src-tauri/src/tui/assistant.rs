@@ -95,7 +95,12 @@ impl Providers {
 pub(super) struct Chat {
     pub backend: Backend,
     pub events: Receiver<AetherEvent>,
+    /// Where `/export` writes by default: `EXPORTS` in the data root, next to the database (never the working directory).
+    pub exports: PathBuf,
 }
+
+/// The folder of the data root `/export` writes to.
+pub(super) const EXPORTS: &str = "exports";
 
 /// `open_with_feed` without a feed (the observer sends none): coverage reads «sin datos».
 pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> { open_with_feed(root, parts, None) }
@@ -143,7 +148,10 @@ pub(super) fn assemble_feed(db: &Path, parts: Parts, providers: impl FnOnce() ->
     backend.wire_terminal(None, Some(terminals));
     // The conversation of the `tui` family the user was in last (`tui` itself until a `/reset` or `/resume`).
     backend.aether.bind_last_conversation(CONVERSATION);
-    Ok(Chat { backend, events })
+    // `db` is `<data root>/radar_memory.db` (`DataRoot::memory_path`); the folder is only created by an export.
+    let root = std::path::absolute(db).ok().and_then(|db| db.parent().map(Path::to_path_buf));
+    let exports = root.unwrap_or_default().join(EXPORTS);
+    Ok(Chat { backend, events, exports })
 }
 
 

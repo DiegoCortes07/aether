@@ -172,6 +172,11 @@ impl Log {
         self.pushed
     }
 
+    /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
+    pub(super) fn replies(&self) -> Vec<&str> {
+        self.entries.iter().rev().filter_map(|e| match e { Entry::Aether { text, is_final: true } => Some(text.as_str()), _ => None }).collect()
+    }
+
     /// `/undo` on screen: drops the last `User` entry whose text is `user` (as the log keeps it) and the conversation
     /// that followed it (answers, tools, cards, notices), keeping what commands printed. False when that message is not
     /// on screen (cleared, or older than what the log keeps): nothing is dropped then.

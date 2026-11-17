@@ -26,6 +26,34 @@ fn the_undo_note_says_which_message_went_and_how_much_of_the_answer() {
 }
 
 #[test]
+fn copy_export_and_the_bare_commands_parse_their_arguments() {
+    assert_eq!(Conv::parse("copy", ""), Some(Ok(Conv::Copy(CopyWhat::Reply(1)))));
+    assert_eq!(Conv::parse("copy", "3"), Some(Ok(Conv::Copy(CopyWhat::Reply(3)))));
+    for code in ["código", "codigo", "CÓDIGO"] {
+        assert_eq!(Conv::parse("copy", code), Some(Ok(Conv::Copy(CopyWhat::Code))), "{code}");
+    }
+    for wrong in ["0", "-1", "todo"] {
+        assert_eq!(Conv::parse("copy", wrong), Some(Err(usage_note("copy"))), "{wrong}");
+    }
+    assert_eq!(Conv::parse("export", ""), Some(Ok(Conv::Export(None))));
+    assert_eq!(Conv::parse("export", "\"mis notas.md\""), Some(Ok(Conv::Export(Some("mis notas.md".into())))), "quotes allow spaces");
+    assert_eq!(Conv::parse("export", "C:\\tmp\\x.md"), Some(Ok(Conv::Export(Some("C:\\tmp\\x.md".into())))));
+    assert_eq!(Conv::parse("export", "\"\""), Some(Err(usage_note("export"))));
+    for (word, command) in [("compact", Conv::Compact), ("retry", Conv::Retry), ("context", Conv::Context)] {
+        assert_eq!(Conv::parse(word, ""), Some(Ok(command)));
+        assert_eq!(Conv::parse(word, "algo"), Some(Err(usage_note(word))));
+    }
+}
+
+#[test]
+fn the_last_code_block_is_taken_with_or_without_a_language_and_an_open_fence_runs_to_the_end() {
+    assert_eq!(last_code_block("a\n```rust\nlet x = 1;\n```\nb\n```\nuno\ndos\n```\nfin"), Some("uno\ndos".into()));
+    assert_eq!(last_code_block("mira:\n  ```sh\ncargo test\n"), Some("cargo test".into()), "an open fence runs to the end");
+    assert_eq!(last_code_block("```\nbueno\n```\n```\n\n```"), Some("bueno".into()), "an empty block is skipped");
+    assert_eq!(last_code_block("sin código `inline`"), None);
+}
+
+#[test]
 fn the_list_numbers_the_conversations_newest_first_and_marks_the_current_one() {
     let c = |id: &str, title: &str, turns, current| Conversation { id: id.into(), title: title.into(), created_at: 1, updated_at: 1_763_374_800_000, turns, current };
     let (title, body) = list_text(&[c("tui-1a2b3c4d", "Arreglar el login", 1, true), c("tui", "¿cómo va el build?", 40, false)]);
