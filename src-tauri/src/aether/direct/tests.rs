@@ -231,7 +231,11 @@ fn a_mission_command_asks_once_creates_nothing_before_the_yes_and_audits_only_wh
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(worktrees.join("cmd").is_dir(), "the worktree exists after the yes");
     assert_eq!(r.audit("aether_dispatch_mission"), [(true, "ok".to_owned())]);
-    assert!(wait_for(|| r.writes().iter().any(|w| w.starts_with("spawn codex") || w.starts_with("spawn claude") || w.starts_with("spawn "))));
+    assert!(wait_for(|| r.writes().iter().any(|w| w.starts_with("spawn "))));
+    // The mission now names its agent too: by slug or by id, the terminal it runs in.
+    let (hosted, id) = { let missions = r.aether.missions.lock().unwrap(); (missions[0].hosted.clone(), missions[0].request.id.clone()) };
+    assert_eq!(r.aether.resolve_terminal("cmd"), Ok(hosted.clone()));
+    assert_eq!(r.aether.resolve_terminal(&id), Ok(hosted));
     assert_eq!(r.model_calls(), 0);
 }
 
