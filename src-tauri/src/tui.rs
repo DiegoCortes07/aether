@@ -273,6 +273,8 @@ struct Content {
     stats: hud::Stats,
     /// The radar filter on screen (terminal-manager S8), while there is one.
     filter: Option<FilterView>,
+    /// The hosted terminals that are alive, for the status bar (terminal-manager S14).
+    agents: usize,
 }
 
 /// What the radar says about its filter (terminal-manager S8): the query, and how many root sessions of the radar's
@@ -302,6 +304,7 @@ impl Content {
             && self.session == other.session
             && self.nav == other.nav
             && self.stats == other.stats
+            && self.agents == other.agents
             && identity(self) == identity(other)
     }
 }
@@ -726,7 +729,8 @@ impl Board {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
-        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter };
+        let agents = self.hosted.iter().filter(|s| s.alive).count();
+        let content = Content { header, radar: tree.iter().map(tree::TreeLine::line).collect(), selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -2073,9 +2077,11 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
-/// the chat's cached reading: no chat, no chip.
+/// the chat's cached reading: no chat, no chip. The chat's provider · model · effort (its cached label) and plan mode,
+/// and the hosted agents alive, make it the fixed status bar of terminal-manager S14.
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let bar = hud::bar(hud, content.stats, panel.map(Panel::memory_state), usize::from(area.width));
+    let chat = hud::Chat { engine: panel.and_then(Panel::engine_label), agents: content.agents, plan: false };
+    let bar = hud::status_bar(hud, content.stats, panel.map(Panel::memory_state), &chat, usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }
 

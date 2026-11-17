@@ -379,3 +379,35 @@ fn the_existing_commands_answer_as_before() {
     assert!(r.panel.note().unwrap().contains("limpiada"));
     assert!(!r.panel.busy() && r.calls() == 0);
 }
+
+// ---------- terminal-manager S14: the card of a real question ----------
+
+#[test]
+fn the_card_of_a_real_question_offers_its_keys_and_y_answers_it_exactly_as_typing_si() {
+    use crate::tui::chat::Card;
+    use crate::tui::keys::{Question, State};
+    let key = |c: KeyCode| KeyEvent::new_with_kind(c, KeyModifiers::NONE, KeyEventKind::Press);
+    let mut r = rig();
+    r.run("send build corre los tests");
+    assert_eq!(r.panel.question_keys(), Question::Plain, "the engine holds the question and no turn runs");
+    assert_eq!(r.panel.log().card(), Card::Keys);
+    // The key machine, told what the loop tells it, turns `y` on the empty input into the typed answer.
+    let mut s = State::default();
+    s.handle(key(KeyCode::Char('i')));
+    s.question = r.panel.question_keys();
+    let Action::Submit(answer) = s.handle(key(KeyCode::Char('y'))) else { panic!("an answer") };
+    assert_eq!(answer, "sí");
+    r.say(&answer);
+    assert!(matches!(r.last(), Entry::Aether { text, .. } if text.starts_with("Hecho.")), "{:?}", r.last());
+    assert_eq!(r.writes(), ["a1:corre los tests", "a1:\r"]);
+    assert_eq!(r.audit("term_write"), ["ok"]);
+    assert_eq!((r.panel.question_keys(), r.panel.log().card(), r.panel.asking()), (Question::None, Card::Closed, false));
+    assert_eq!(r.calls(), 0, "neither the command nor its key reached the model");
+    // `n` answers «no» the same way.
+    r.run("stop review");
+    s.question = r.panel.question_keys();
+    let Action::Submit(answer) = s.handle(key(KeyCode::Char('n'))) else { panic!("an answer") };
+    r.say(&answer);
+    assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Cancelado. No hice nada."));
+    assert_eq!(r.audit("term_kill"), ["rejected"]);
+}

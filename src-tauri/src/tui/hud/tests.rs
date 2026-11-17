@@ -336,3 +336,74 @@ fn what_changed_unseen_is_a_cyan_pill_after_the_avisos_and_it_stays_at_every_wid
         assert!(line.contains("2 avisos") && line.contains("• 3 sin leer"), "{width}: {line:?}");
     }
 }
+
+// ---------- terminal-manager S14: the fixed status bar ----------
+
+fn with_quota() -> HudModel {
+    use crate::deepseek_balance::Report;
+    let usage = [
+        plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 75.4, None)]),
+        plan(Agent::Codex, vec![window("5 hours", Some(300), 95.0, None)]),
+    ];
+    hud_model(WORD, &usage, None, NOW).with_balance(Some(&Report::Ok { available: true, currency: "USD".into(), total: 5.0, granted: 0.0, topped_up: 5.0, updated_ms: 1 }))
+}
+
+fn chat(plan: bool) -> Chat {
+    Chat { engine: Some("deepseek · deepseek-chat · high".into()), agents: 2, plan }
+}
+
+#[test]
+fn the_status_bar_shows_provider_model_effort_the_quota_left_the_hosted_agents_and_the_alerts() {
+    // S14: «Barra de estado fija: proveedor · modelo · esfuerzo · tokens/cuota · agentes · alertas».
+    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), 220);
+    assert_eq!(
+        words(&line),
+        format!("✦ AETHER │ deepseek · deepseek-chat · high │ 6 sesiones · 3 trabajando · 2 agentes alojados 2 avisos │ Claude 25% · Codex 5% · DeepSeek $5.00 ● en línea {VERSION}")
+    );
+    // The lowest share left of each provider, in its level's colour once it runs low; the label in AETHER's colour.
+    let fg = |part: &str| line.spans.iter().find(|s| s.content == part).unwrap_or_else(|| panic!("{part}")).style.fg;
+    assert_eq!([fg("25%"), fg("5%")], [Some(theme::AMBER), Some(theme::RUBY)]);
+    assert_eq!(fg("deepseek · deepseek-chat · high"), Some(theme::LAVENDER));
+    // One agent, and agents with no session on the radar.
+    let one = Chat { agents: 1, ..chat(false) };
+    assert!(words(&status_bar(Some(&well()), Stats::default(), None, &one, 200)).contains("│ 1 agente alojado"), "{:?}", text(&status_bar(Some(&well()), Stats::default(), None, &one, 200)));
+    // A share well above the low mark is quiet, and a provider with no reading is absent, never 0 %.
+    let quiet = status_bar(Some(&hud_model(WORD, &[plan(Agent::Codex, vec![window("5 hours", Some(300), 10.0, None)])], None, NOW)), Stats::default(), None, &Chat::default(), 200);
+    assert!(text(&quiet).contains("│ Codex 90%") && !text(&quiet).contains("Claude") && !text(&quiet).contains(" 0%"), "{:?}", text(&quiet));
+    assert_eq!(quiet.spans.iter().find(|s| s.content == "90%").unwrap().style.fg, Some(theme::MUTED));
+}
+
+#[test]
+fn plan_mode_is_a_pill_after_the_brand_that_never_gives_way() {
+    let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), 240);
+    assert!(words(&line).starts_with("✦ AETHER PLAN │ deepseek · deepseek-chat · high │"), "{:?}", words(&line));
+    let pill = line.spans.iter().find(|s| s.content.contains(PLAN)).unwrap();
+    assert_eq!((pill.content.as_ref(), pill.style), (" PLAN ", theme::pill("x", theme::LAVENDER).style));
+    for width in 0..240 {
+        let line = text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(true), width));
+        assert!(line.contains(" PLAN ") && line.contains("2 avisos"), "{width}: {line:?}");
+        assert!(!text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width)).contains("PLAN"));
+    }
+}
+
+#[test]
+fn the_status_bar_gives_way_quota_first_then_the_sentence_then_the_label_and_never_overflows() {
+    let at = |width: usize| text(&status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width));
+    let mut seen = [false; 3];
+    for width in 0..240 {
+        let line = at(width);
+        let (quota, sentence, label) = (line.contains("DeepSeek $5.00"), line.contains("6 sesiones"), line.contains("deepseek-chat"));
+        assert!((!quota || sentence) && (!sentence || label), "{width}: the quota goes first, then the sentence, then the label: {line:?}");
+        seen = [seen[0] || quota, seen[1] || sentence, seen[2] || label];
+        assert!(width < 30 || status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), width).width() <= width, "{width}: {line:?}");
+    }
+    assert_eq!(seen, [true; 3], "each part is shown when it fits");
+    assert!(!at(30).contains("deepseek-chat") && at(30).contains("2 avisos"), "{:?}", at(30));
+}
+
+#[test]
+fn without_anything_from_the_chat_or_a_quota_reading_the_status_bar_is_the_bar_it_always_was() {
+    assert_eq!(words(&status_bar(Some(&well()), fleet(), None, &Chat::default(), 200)), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {VERSION}"));
+    let failing = text(&status_bar(Some(&well()), Stats::default(), Some("offline"), &Chat::default(), 200));
+    assert!(failing.starts_with(" ✦ AETHER │  Engram  ✕ sin conexión  127.0.0.1:7437") && !failing.contains("PLAN") && !failing.contains('%'), "{failing:?}");
+}

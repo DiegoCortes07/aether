@@ -4941,3 +4941,21 @@ fn the_loop_draws_every_frame_in_the_active_theme() {
     assert!(changed > default.content.len() * 9 / 10, "{changed} of {} cells", default.content.len());
     assert!(light.content.iter().all(|cell| cell.bg != theme::CANVAS && cell.bg != theme::SURFACE), "no dark canvas is left");
 }
+
+/// terminal-manager S14: the status bar the loop draws says the chat's provider · model · effort and the hosted agents
+/// that are alive.
+#[test]
+fn the_drawn_status_bar_names_the_chats_engine_and_counts_the_alive_hosted_agents() {
+    let mut board = Board::default();
+    let mut dead = hosted("dead-one");
+    (dead.alive, dead.exit_code) = (false, Some(0));
+    board.sync_hosted(vec![hosted("alive-one"), hosted("alive-two"), dead], crate::collector::now_ms());
+    assert_eq!(board.content().map(|c| c.agents), Some(2));
+    let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let label = panel.engine_label().expect("a chat has a label");
+    let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+    terminal.draw(|f| render_board_chat(f, &State::default(), None, board.content(), &Picker::default(), Some(&panel))).unwrap();
+    let hud = screen(&terminal).lines().next().unwrap().to_owned();
+    assert!(hud.contains(&label) && hud.contains("2 agentes alojados"), "{hud:?}");
+    assert!(!hud.contains("PLAN"), "plan mode is off");
+}

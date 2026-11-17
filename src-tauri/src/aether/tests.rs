@@ -4320,3 +4320,41 @@ fn verification_status_skips_a_hidden_agent_unless_it_is_named_exactly() {
     assert_eq!(named["hidden"], true, "{named}");
     assert_eq!(named["rows"].as_array().unwrap().len(), 1, "{named}");
 }
+
+// ---------- aether-tui-terminal-manager S14: the tool in use ----------
+
+/// Where an event of `r` sits in the order the screen got them.
+fn event_at(r: &Rig, wanted: impl Fn(&AetherEvent) -> bool) -> Option<usize> {
+    r.events.lock().unwrap().iter().position(wanted)
+}
+
+#[test]
+fn every_model_tool_call_is_announced_before_it_runs_with_its_target_and_never_its_text() {
+    let read = r#"{"say":"","calls":[{"tool":"terminal_agents","args":{"target":"t-gs1","lines":5}}]}"#;
+    let r = rig(&[read, r#"{"say":"Listo."}"#], none());
+    r.aether.say("¿qué hace el agente?").unwrap();
+    let start = event_at(&r, |e| matches!(e, AetherEvent::ToolStart { tool, summary } if tool == "terminal_agents" && summary == "t-gs1")).expect("announced");
+    let done = event_at(&r, |e| matches!(e, AetherEvent::Tool { tool, .. } if tool == "terminal_agents")).expect("its result");
+    assert!(start < done, "the start comes before the end");
+    // A write: its target, never the words it would type, even before the question that holds it.
+    let r = rig(&[msg_call("corre los tests").as_str()], none());
+    r.aether.say("dile que corra los tests").unwrap();
+    let starts: Vec<(String, String)> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some((tool.clone(), summary.clone())) } else { None }).collect();
+    assert_eq!(starts, [("message_agent".to_owned(), "t-gs1".to_owned())]);
+    assert!(event_at(&r, |e| matches!(e, AetherEvent::Confirm { .. })).is_some_and(|confirm| confirm > event_at(&r, |e| matches!(e, AetherEvent::ToolStart { .. })).unwrap()));
+    // A call with nothing to name says nothing, and a long one is cut and masked.
+    let call = |args: serde_json::Value| Call { tool: "x".into(), args };
+    assert_eq!(call_hint(&call(serde_json::json!({"text": "secreto", "task": "algo"}))), "");
+    let long = call_hint(&call(serde_json::json!({"path": format!("C:/{}/token=sk-ABCDEFGHIJKLMNOPQRSTUV", "a".repeat(80))})));
+    assert!(long.chars().count() <= 60 && long.ends_with('…'), "{long}");
+    assert!(!call_hint(&call(serde_json::json!({"query": "api_key=sk-live-1234567890abcdef1234567890"}))).contains("sk-live"), "masked");
+}
+
+#[test]
+fn the_tool_start_is_an_additive_event_the_desktop_reads_as_one_more_type() {
+    let event = AetherEvent::ToolStart { tool: "read_file".into(), summary: "notes.md".into() };
+    assert_eq!(serde_json::to_value(&event).unwrap(), serde_json::json!({"type": "toolStart", "tool": "read_file", "summary": "notes.md"}));
+    // The ones it already knew are unchanged.
+    let done = AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "leído".into() };
+    assert_eq!(serde_json::to_value(&done).unwrap(), serde_json::json!({"type": "tool", "tool": "read_file", "ok": true, "summary": "leído"}));
+}

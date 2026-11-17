@@ -2405,12 +2405,12 @@ arrows still select suggestions, and Radar arrows still navigate the tree.
 **Confirmations.** AETHER asks and the turn ends; the answer is the user's next message, read by Rust before anything else
 (`parse_answer`): «sí» (dale, ok, vale, hazlo, confirmo, adelante...) or «no» (cancela, olvídalo...); for something dangerous
 the exact phrase `AUTORIZO PELIGRO`; anything else cancels the question and is a new message. The question lasts 60 s in
-AETHER's memory. Since terminal-manager S14 an open card also takes `y`/`s`/`n` on an empty input (see «Chat behaviour:
-queue, cards»).
+AETHER's memory. Since terminal-manager S14 an open card also takes `y`/`s`/`n` on an empty input (see «Chat
+behaviour»).
 
 **Concurrency (risk items 2 and 4).**
 - One turn at a time. Enter starts one `std::thread` (`aether-turn`) that runs `Aether::say`; the UI thread never waits.
-  While it runs, another Enter queues the message in the panel (terminal-manager S14: «Chat behaviour: queue, cards»),
+  While it runs, another Enter queues the message in the panel (terminal-manager S14: «Chat behaviour»),
   sent when the turn ends; it is no longer refused. (`Aether::say` has its own per-process turn lock as well.)
 - The turn reports through a channel; the result is looked at only when the event queue is empty, so an answer never shows
   after its own error. An error (including a cancelled turn's) is shown as `✕ …`.
@@ -2869,7 +2869,7 @@ is running (`State::busy`) before every key. Tests that script the loop through 
 which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
 the real key over.
 
-## Chat behaviour: queue, cards (terminal-manager T5a; S14)
+## Chat behaviour (terminal-manager T5a; S14)
 
 **Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
 queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
@@ -2905,6 +2905,26 @@ question before it stores it, so nothing is decided while a turn runs):
 - Answered, cancelled (Esc, Ctrl+X) or replaced: the card keeps only what it asked. Older cards are always drawn so.
 - An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
   «no»»), and its keys stay text.
+
+**The tool in use.** Before each of the model's tool calls runs, `Aether::think` emits `AetherEvent::ToolStart { tool,
+summary }` (additive: the desktop's `ui/aether.js` ignores a type it does not know). `summary` is one fixed argument that
+names what the call acts on (`target`, `mission`, `session`, `sessionId`, `path`, `folder`, `repo`, `base`, `project`,
+`pattern`, `query`, `program`, the first one present), passed through `clean` (one line, credentials redacted, 60
+characters): never a message's text, a task or contents. While the turn runs, the chat draws it on a live row right above
+the turn's own live row: «◓ usando ` terminal_agents ` t-gs1 …», its spinner turning with that row's frame (the existing
+250 ms tick) and its text cleaned like every text of the log. The row goes when the tool's `Tool` event arrives (its
+finished chip is drawn as before: the name, and «falló» only when it failed), when a question or the final answer
+arrives, and when the turn ends. A short chat keeps the live row first, then the tool row, then the queue.
+
+**Status bar.** The HUD row is the fixed status bar of S14 («proveedor · modelo · esfuerzo · tokens/cuota · agentes ·
+alertas»; `hud::status_bar`, `hud::Chat`): after the brand, «PLAN» while plan mode is on (a lavender pill that never
+gives way), the services that are not well (as before), AETHER's provider · model · effort (the chat's cached header
+label, so drawing reads no credential), the radar's sentence with the hosted agents whose terminal is alive («2 agentes
+alojados»), the alert and unread pills (as before), then what is left of the quotas the HUD model already carries: the
+lowest share left of each provider's windows as the quota panel reads it («Claude 25% · Codex 5%», amber from 30 % down,
+ruby under 10 %; a provider without a reading is absent, never 0 %) and DeepSeek's balance. What does not fit gives way
+in this order: the version, Engram's address, the quotas, the sentence, the provider · model · effort, «en línea»; PLAN,
+a named service and the pills always stay. Without a chat and without a quota reading the row is the one it was.
 
 ## Help window and key bar (terminal-manager T6a; S10)
 

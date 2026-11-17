@@ -58,6 +58,10 @@ pub enum AetherEvent {
     /// Live incremental text chunk from a streaming provider while AETHER is generating `Say`.
     SayDelta { text: String },
     Tool { tool: String, ok: bool, summary: String },
+    /// One of the model's tool calls is about to run (aether-tui-terminal-manager S14): its name and what it acts on,
+    /// one fixed argument masked and short (`call_hint`: never a message, a task or contents). Its `Tool` follows when
+    /// it ends; a screen may show it as the tool in use until then. The desktop ignores it.
+    ToolStart { tool: String, summary: String },
     /// Files actually read outside known projects during this lookup (delta, not a tool count).
     OutsideRead { count: u64 },
     /// A question that only the user's own words can answer.
@@ -398,6 +402,16 @@ fn op_details(op: &Op) -> String {
     }
 }
 
+/// The arguments a running tool's live row may name (`AetherEvent::ToolStart`), in order: what the call acts on, never
+/// what it says (a message's text, a task, a summary to save) or reads.
+const HINT_ARGS: [&str; 12] = ["target", "mission", "session", "sessionId", "path", "folder", "repo", "base", "project", "pattern", "query", "program"];
+
+/// What a running tool acts on, for the live row of the screen (S14): the first of `HINT_ARGS` the call carries, masked
+/// (`clean` redacts credentials) and short; empty when it has none.
+fn call_hint(call: &Call) -> String {
+    HINT_ARGS.iter().map(|key| call.text(key)).find(|value| !value.is_empty()).map(|value| clean(&value, 60)).unwrap_or_default()
+}
+
 /// True when the end of a terminal looks like the agent is asking the user something (a trust or
 /// permission question): typing a task there would answer it instead.
 fn looks_like_question(lines: &[String]) -> bool {
@@ -712,6 +726,7 @@ impl Aether {
             if !reply.say.trim().is_empty() { last_say = reply.say.clone(); self.speak(&reply.say, false); }
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
+                self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(call) });
                 match self.run_tool_recorded(call, per_result.saturating_sub(128), Some(&mut sources)) {
                     ToolOutcome::Result(text) => {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);

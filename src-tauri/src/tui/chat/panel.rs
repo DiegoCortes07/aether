@@ -359,6 +359,8 @@ pub(in crate::tui) struct Panel {
     queue: VecDeque<Queued>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
+    using: Option<(String, String)>,
 }
 
 impl EngineView {
@@ -389,7 +391,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -672,7 +674,7 @@ impl Panel {
         };
         self.note = None;
         self.state = state;
-        (self.frame, self.cancelling) = (0, false);
+        (self.frame, self.cancelling, self.using) = (0, false, None);
         self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
@@ -965,7 +967,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None }
+        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1007,6 +1009,13 @@ impl Panel {
         self.turn.as_ref()?;
         let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
         Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
+    }
+
+    /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
+    /// between tools.
+    pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
+        self.turn.as_ref()?;
+        self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
     }
 
     /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
@@ -1308,7 +1317,16 @@ impl Panel {
                         changed |= self.state != state;
                         self.state = state;
                     }
+                    // The tool in use (S14): a live row while the turn runs, not an entry of the log.
+                    Ok(AetherEvent::ToolStart { tool, summary }) => {
+                        self.using = Some((tool, summary));
+                        changed = true;
+                    }
                     Ok(event) => {
+                        // A tool's result, the question it asked or the final answer: no tool is in use any more.
+                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                            changed |= self.using.take().is_some();
+                        }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.asking = true;
                             self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
@@ -1336,6 +1354,7 @@ impl Panel {
         }
         self.note = None;
         self.cancelling = false;
+        self.using = None;
         self.refresh_engine_view();
         match result {
             Some(Ok(Finished { output, request, note, effect })) => {

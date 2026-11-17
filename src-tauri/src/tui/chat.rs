@@ -25,7 +25,9 @@
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
 //! clock (`Panel::animate`, four frames a second), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
-//! says the same phase. Nothing here is asked of the model: no state, no row.
+//! says the same phase. Nothing here is asked of the model: no state, no row. While one of the model's tools runs
+//! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
+//! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -322,7 +324,8 @@ impl Log {
                 self.push(Entry::Notice(format!("respondió {engine}; {from} falló{why}")));
             }
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
-            AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } => return false,
+            // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
+            AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
         true
     }
@@ -952,6 +955,30 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The row of the tool the running turn uses now (S14), right above its live row: a spinner that turns with that row's
+/// frame (a quarter turn behind it), «usando», the tool's name as the chip its finished row will be, and what it acts
+/// on, cleaned like every text of the log and cut to the width with «…».
+fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(2 * MARGIN + INDENT);
+    let quiet = Style::new().fg(MUTED).bg(NIGHT);
+    let name = super::commands::clip(&last::sanitize(tool).replace('\n', " "), room.saturating_sub(12).max(1));
+    let mut spans = vec![
+        margin(),
+        Span::styled(" ".repeat(INDENT), base()),
+        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)),
+        Span::styled("usando ", quiet),
+        Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)),
+    ];
+    let used: usize = spans.iter().map(Span::width).sum::<usize>() - MARGIN;
+    let summary = last::sanitize(summary).replace('\n', " ");
+    let tail = if summary.trim().is_empty() { " …".to_owned() } else { format!(" {} …", summary.trim()) };
+    let left = width.saturating_sub(MARGIN + used + MARGIN);
+    if left > 1 {
+        spans.push(Span::styled(super::commands::clip(&tail, left), quiet));
+    }
+    Line::from(spans)
+}
+
 /// The queue under the conversation (S14): `en cola (N)` and how to take one back, then the first line of each queued
 /// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. `paused`: a question waits for its
 /// answer, which no queued line gives, so the queue says it waits too. Nothing while the queue is empty.
@@ -1058,10 +1085,17 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let (width, height) = (usize::from(body.width), usize::from(body.height));
-    let live = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|activity| activity_line(&activity, width));
+    let activity = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN);
+    // The tool in use, right above the live row (S14).
+    let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
+    let live = activity.map(|activity| activity_line(&activity, width));
     let queued = panel.queued();
-    let mut tail: Vec<Line<'static>> = live.into_iter().chain(queue_lines(&queued, panel.queue_paused(), width)).collect();
-    tail.truncate(height);
+    let mut queue = queue_lines(&queued, panel.queue_paused(), width);
+    // A short body keeps the live row first, then the tool, then as much of the queue as fits.
+    let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
+    let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len()).collect();
+    queue.truncate(height - live.len() - tool.len());
+    let tail: Vec<Line<'static>> = tool.into_iter().chain(live).chain(queue).collect();
     let reserved = match tail.len() {
         0 => 0,
         rows if height >= rows + 3 => rows + 1,

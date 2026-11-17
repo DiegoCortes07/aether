@@ -1857,3 +1857,62 @@ fn a_press_that_opens_the_chat_layout_starts_no_selection() {
     assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"));
     assert_eq!(reversed(&terminal), 0);
 }
+
+// ---------- terminal-manager S14: the tool in use ----------
+
+#[test]
+fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its_finished_chip_stays_as_before() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué hace el agente?");
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: "t-gs1".into() }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.using(), Some(("terminal_agents", "t-gs1")));
+    let (rows, _) = screen(120, 40, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
+    assert!(text[live - 1].contains("◓ usando  terminal_agents  t-gs1 …"), "right above the live row: {text:#?}");
+    assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
+    // It turns with the tick of the live row.
+    panel.set_frame(1);
+    assert!(all_text(120, 40, &panel).contains("◑ usando  terminal_agents"));
+    // What it acts on is cleaned like every text of the log.
+    tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
+    panel.poll();
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("usando  read_file  notas.md …") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
+    tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None);
+    let all = all_text(120, 40, &panel);
+    assert!(!all.contains("usando") && all.contains(" read_file  falló") && !all.contains("sin acceso"), "{all}");
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
+    panel.poll();
+    assert!(all_text(120, 40, &panel).contains("usando  terminal_agents  …"), "nothing to name: just the tool");
+    // The turn's end takes it away too.
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.using(), None);
+    assert!(!all_text(120, 40, &panel).contains("usando"));
+}
+
+#[test]
+fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("uno");
+    panel.submit("dos");
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: "t-gs1".into() }).unwrap();
+    panel.poll();
+    let mut full = false;
+    for h in 4..40 {
+        let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
+        terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
+        let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains("usando"), all.contains("en cola (1)"));
+        assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
+        full |= live && tool && queue && all.contains("› dos");
+    }
+    assert!(full, "with room, all three are drawn");
+    let _ = fake.release.send(Ok(()));
+}
