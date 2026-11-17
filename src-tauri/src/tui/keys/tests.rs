@@ -2427,3 +2427,100 @@ fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
         assert_eq!(State::default().handle(k), action, "{k:?}");
     }
 }
+
+// ---- terminal-manager S14: the chat search (rule 22) ----------------------------------------------------------------
+
+fn ctrl(c: char) -> KeyEvent {
+    ev(K::Char(c), M::CONTROL, Kind::Press)
+}
+
+#[test]
+fn ctrl_f_opens_the_chat_search_and_its_keys_edit_the_query_never_the_input() {
+    let mut s = typing();
+    type_str(&mut s, "borrador ñ");
+    s.handle(key(K::Left));
+    let (input, cursor) = (s.input.clone(), s.cursor);
+    assert_eq!(s.handle(ctrl('f')), Action::Redraw);
+    assert_eq!(s.find_query(), Some(""));
+    type_str(&mut s, "Hola");
+    assert_eq!(s.find_query(), Some("Hola"));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.find_query(), Some("Hol"));
+    // Enter and Up go to the older match, Shift+Enter and Down to the newer one; none is a line break or a send.
+    assert_eq!(s.handle(key(K::Enter)), Action::FindStep(Dir::Up));
+    assert_eq!(s.handle(key(K::Up)), Action::FindStep(Dir::Up));
+    assert_eq!(s.handle(ev(K::Enter, M::SHIFT, Kind::Press)), Action::FindStep(Dir::Down));
+    assert_eq!(s.handle(key(K::Down)), Action::FindStep(Dir::Down));
+    // A paste goes to the query (its first line), and no keystroke paste or image chip may reach the input.
+    assert_eq!(s.paste("a\nb"), Action::Redraw);
+    assert_eq!(s.find_query(), Some("Hola"));
+    assert!(!s.takes_paste_keys() && !s.takes_image() && s.preview().is_none());
+    // The chat still scrolls and Ctrl+X still cancels.
+    assert_eq!(s.handle(key(K::PageUp)), Action::ChatScroll(Scroll::PageUp));
+    assert_eq!(s.handle(ctrl('x')), Action::CancelTurn);
+    assert_eq!((s.input.as_str(), s.cursor), (input.as_str(), cursor), "nothing reached the input");
+    // Esc closes it and the input is exactly as it was: text, cursor and the undo of what was typed.
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.find_query(), None);
+    assert_eq!((s.input.as_str(), s.cursor, s.focus), (input.as_str(), cursor, Focus::Input));
+    s.handle(ctrl('z'));
+    assert_eq!(s.input, "", "the undo step of the typing is the one it was");
+}
+
+#[test]
+fn ctrl_c_closes_the_chat_search_first_and_then_keeps_its_old_rules() {
+    let mut s = typing();
+    type_str(&mut s, "texto");
+    s.handle(ctrl('f'));
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw, "the search closes");
+    assert_eq!((s.find_query(), s.input.as_str()), (None, "texto"), "the input is kept");
+    // Unchanged (rule 2): with text, Ctrl+C clears it; then, empty and idle, it arms the quit.
+    assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+    assert_eq!(s.input, "");
+    assert_eq!(s.handle(ctrl_c()), Action::QuitArmed);
+}
+
+#[test]
+fn ctrl_f_also_searches_from_the_radar_and_its_letters_never_reach_the_radar() {
+    let mut s = State::default();
+    assert_eq!(s.handle(ctrl('f')), Action::Redraw);
+    assert_eq!(s.focus, Focus::Navigation, "the focus stays where it was");
+    for c in ['q', 'j', 'f', 'n', 'x'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c} is a letter of the query");
+    }
+    assert_eq!(s.find_query(), Some("qjfnx"));
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!(s.handle(ch('q')), Action::Quit, "closed: the radar has its keys again");
+}
+
+#[test]
+fn ctrl_f_does_nothing_in_command_mode_the_secret_entry_a_modal_or_the_history_search() {
+    let mut s = commanding();
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "command mode");
+    let mut s = with_modal();
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "modal");
+    let mut s = typing();
+    s.handle(ctrl('r'));
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "history search");
+    let mut s = typing();
+    type_str(&mut s, "/key deepseek");
+    assert_eq!(s.handle(key(K::Enter)), Action::SecretStart);
+    s.handle(ctrl('f'));
+    assert_eq!(s.find_query(), None, "secret entry");
+}
+
+#[test]
+fn ctrl_r_keeps_searching_the_message_history_as_before() {
+    let mut s = typing();
+    type_str(&mut s, "uno");
+    s.handle(key(K::Enter));
+    s.accepted_message("uno");
+    s.handle(ctrl('r'));
+    type_str(&mut s, "un");
+    assert_eq!(s.search_view(), Some(("un", Some("uno"))));
+    assert_eq!(s.handle(key(K::Enter)), Action::Redraw);
+    assert_eq!(s.input, "uno");
+}

@@ -147,3 +147,12 @@ fn the_keys_that_manage_terminals_are_in_the_radar_group_and_say_aether_asks_fir
     let rename = SHORTCUTS.iter().find(|s| s.keys == "r" && s.context == RADAR).expect("r is missing from «radar»");
     assert!(rename.about.contains("/alias") && !rename.about.contains("«sí»"), "{rename:?}");
 }
+
+#[test]
+fn the_chat_search_keys_are_in_the_table() {
+    // terminal-manager S14: «Búsqueda en la conversación (`Ctrl+F`)».
+    assert!(listed("Ctrl+F", RADAR_Y_ENTRADA));
+    for keys in ["letras", "Enter / ↑", "Shift+Enter / ↓", "Esc / Ctrl+C"] {
+        assert!(listed(keys, BUSCAR_CHAT), "{keys} is missing from «{BUSCAR_CHAT}»");
+    }
+}

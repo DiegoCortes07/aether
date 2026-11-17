@@ -38,6 +38,7 @@ mod settings;
 mod shortcuts;
 mod quota;
 mod radar;
+mod search;
 mod sky;
 mod sprite;
 mod theme;
@@ -1809,7 +1810,8 @@ where
                 let closes_window = state.window && state.focus == Focus::Navigation;
                 // ...and the radar filter (terminal-manager S8): Esc clears it first, being typed or kept.
                 let clears_filter = state.focus == Focus::Navigation && state.filter_query().is_some();
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && !closes_window && !clears_filter {
+                // ...and the chat search (terminal-manager S14): Esc closes it, never a question.
+                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && state.find_query().is_none() && !closes_window && !clears_filter {
                     if let Some(panel) = panel.as_mut() {
                         if panel.asking() && !panel.busy() {
                             cancelled = panel.escape();
@@ -1992,6 +1994,14 @@ where
         // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
         let action = match action {
             Action::Manage(manage) => if manage_terminal(manage, &mut board, panel.as_mut()) { Action::Redraw } else { Action::None },
+            other => other,
+        };
+        // The chat search (terminal-manager S14): the panel finds the query the key machine holds, and Enter, Up,
+        // Shift+Enter and Down move between its matches.
+        let found = panel.as_mut().is_some_and(|panel| panel.set_find(state.find_query()));
+        let action = match action {
+            Action::FindStep(dir) => if panel.as_mut().is_some_and(|panel| panel.find_step(dir)) { Action::Redraw } else { Action::None },
+            other if found && other == Action::None => Action::Redraw,
             other => other,
         };
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
@@ -2281,7 +2291,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
                 };
                 frame.render_widget(paragraph.block(block), area);
             }
-            render_input(frame, state, p.input, bar_for(state, window, picker.in_models()));
+            render_input(frame, state, p.input, bar_for(state, window, picker.in_models()), panel.and_then(Panel::find_status));
             // The command preview floats over the lower part of the panels, right above the input bar (T21b).
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
@@ -2342,7 +2352,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     if chat || state.modal.is_some() {
-        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()));
+        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status));
     } else {
         // The terminal has the keys: the row is the badge and the terminal's key bar (S10).
         frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
@@ -2410,7 +2420,7 @@ fn chatting(state: &State) -> bool {
 /// layout (`layout::INPUT_MAX_ROWS`). Navigation, a modal, the secret entry, the history search and an armed quit keep
 /// one row.
 fn input_rows(state: &State) -> u16 {
-    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() || state.quit_hint().is_some() {
+    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() || state.find_query().is_some() || state.quit_hint().is_some() {
         return 1;
     }
     u16::try_from(state.input_lines()).unwrap_or(u16::MAX)
@@ -2591,6 +2601,7 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         Some(Modal::Provider | Modal::Effort) if models_step => shortcuts::BAR_MODELOS,
         Some(Modal::Provider | Modal::Effort) => shortcuts::BAR_SELECTOR,
         None if state.secret.is_some() => &[],
+        None if state.find_query().is_some() => shortcuts::BAR_BUSCAR_CHAT,
         None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
         None if state.focus == Focus::Input && state.preview().is_some() => shortcuts::BAR_COMANDO,
         None if state.focus == Focus::Input => shortcuts::BAR_ENTRADA,
@@ -2629,6 +2640,8 @@ const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 const SEARCH_PROMPT: &str = "historial ❯ ";
 /// The radar filter (terminal-manager S8) while it is typed.
 const FILTER_PROMPT: &str = "filtro ❯ ";
+/// The chat search (terminal-manager S14, Ctrl+F) while it is open.
+const FIND_PROMPT: &str = "buscar en el chat ❯ ";
 const SEARCH_NONE: &str = "sin coincidencias";
 /// Cells a tab of the draft is drawn with.
 const TAB_CELLS: usize = 4;
@@ -2644,7 +2657,7 @@ fn mode(state: &State) -> Span<'static> {
     if state.secret.is_some() {
         return theme::badge("CLAVE", theme::AMBER);
     }
-    if state.search_view().is_some() {
+    if state.search_view().is_some() || state.find_query().is_some() {
         return theme::badge("BUSCAR", theme::AMBER);
     }
     if state.filter_typing() {
@@ -2663,7 +2676,7 @@ fn mode(state: &State) -> Span<'static> {
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
 /// The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal cursor is
 /// shown only while the input has focus, and the line scrolls so it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint]) {
+fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
@@ -2681,6 +2694,31 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         let scroll = (before + 1).saturating_sub(area.width);
         frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
         render_bar_right(frame, area, if scroll > 0 { area.width } else { before }, bar);
+        if area.width > 0 {
+            frame.set_cursor_position((area.x + before - scroll, area.y));
+        }
+        return;
+    }
+    // The chat search (terminal-manager S14): its prompt and query, then «N de M» (the panel's count) or that nothing
+    // matches; the draft waits, untouched, until Esc.
+    if let Some(query) = state.find_query().filter(|_| state.modal.is_none()) {
+        // The key machine keeps control characters out of the query.
+        let query = query.to_owned();
+        let before = spans_width(&[Span::raw(FIND_PROMPT), Span::raw(query.as_str())]);
+        let scroll = (before + 1).saturating_sub(area.width);
+        let count = match found {
+            Some((_, 0)) | None if !query.is_empty() => format!("  {SEARCH_NONE}"),
+            Some((at, total)) if total > 0 => format!("  {at} de {total}"),
+            _ => String::new(),
+        };
+        let line = Line::from(vec![
+            Span::styled(FIND_PROMPT, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled(query, Style::new().fg(theme::TEXT)),
+            Span::styled(count, Style::new().fg(theme::MUTED)),
+        ]);
+        let used = if scroll > 0 { area.width } else { spans_width(&line.spans) };
+        frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
+        render_bar_right(frame, area, used, bar);
         if area.width > 0 {
             frame.set_cursor_position((area.x + before - scroll, area.y));
         }

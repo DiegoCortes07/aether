@@ -5379,3 +5379,58 @@ mod terminal_management {
         assert!(frame.contains(" revisor · test-shell · fixture ") && frame.contains(" 1:revisor "), "{frame}");
     }
 }
+
+// ---- terminal-manager S14: the chat search (Ctrl+F) in the loop ------------------------------------------------------
+
+fn ctrl_key(c: char) -> Event {
+    Event::Key(key(KeyCode::Char(c), KeyModifiers::CONTROL, KeyEventKind::Press))
+}
+
+/// The loop over a chat that says «hola» twice: `i`, the draft «borrador», Ctrl+F and «hola», then `after`. The last
+/// frame and what the engine was sent.
+fn find_run(after: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: Default::default() });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let turn = |role: &str, text: &str| crate::persistence::AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() };
+    let panel = Panel::new(engine.clone(), rx).seeded(&[turn("user", "hola uno"), turn("aether", "dos"), turn("user", "Hola tres")]);
+    let mut script = vec![Some(press(KeyCode::Char('i'))), None];
+    script.extend(chars("borrador").into_iter().map(Some));
+    script.extend([None, Some(ctrl_key('f'))]);
+    script.extend(chars("hola").into_iter().map(Some));
+    script.push(None);
+    script.extend(after);
+    script.extend([None, Some(scripted_quit())]);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+#[test]
+fn ctrl_f_in_the_loop_counts_the_matches_moves_between_them_and_esc_gives_the_draft_back() {
+    let (frame, said) = find_run(vec![]);
+    let input = frame.lines().last().unwrap().to_owned();
+    assert!(input.contains("BUSCAR") && input.contains("buscar en el chat ❯ hola  2 de 2"), "the newest of two: {frame}");
+    assert!(said.is_empty(), "{said:?}");
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Enter))]);
+    assert!(frame.lines().last().unwrap().contains("hola  1 de 2"), "Enter: the older one, and nothing sent: {frame}");
+    let shift_enter = Event::Key(key(KeyCode::Enter, KeyModifiers::SHIFT, KeyEventKind::Press));
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Enter)), None, Some(shift_enter)]);
+    assert!(frame.lines().last().unwrap().contains("hola  2 de 2"), "Shift+Enter: the newer one again: {frame}");
+    let (frame, said) = find_run(vec![Some(press(KeyCode::Down)), None, Some(press(KeyCode::Esc))]);
+    let input = frame.lines().last().unwrap();
+    assert!(input.contains("❯ borrador") && !input.contains("buscar en el chat"), "Esc: the draft as it was: {frame}");
+    assert!(said.is_empty(), "the search never sends: {said:?}");
+    let (frame, _) = find_run(vec![Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Enter))]);
+    assert!(frame.contains("borrador") && !frame.lines().last().unwrap().contains("borrador"), "the kept draft is what Enter sends next: {frame}");
+}
+
+#[test]
+fn esc_closing_the_chat_search_never_cancels_the_open_question() {
+    let later = crate::collector::now_ms() + 60_000;
+    let (frame, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Char('x'))), None, Some(press(KeyCode::Esc)), None]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(!frame.contains("confirmación cancelada") && frame.contains("y sí · n no"), "the card still takes its keys: {frame}");
+    let (_, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('y')))]);
+    assert_eq!(said, ["sí"], "and `y` still answers it");
+}

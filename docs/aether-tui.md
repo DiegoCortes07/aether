@@ -2859,7 +2859,8 @@ Ctrl+C no longer quits on the first press (it replaces «Ctrl+C is `Quit` everyw
 - Otherwise, and always under a modal (the picker, the help window) or in the secret entry, the first press arms the quit:
   the input bar reads «Pulsa Ctrl+C otra vez para salir» and a second Ctrl+C within 2 seconds quits. Any other key press
   (or a paste) disarms it; a key release or a held Ctrl+C does not. The loop drops an arm that got no second press in
-  time on its next tick, and the hint goes with it. In the Ctrl+R search, Ctrl+C leaves the search.
+  time on its next tick, and the hint goes with it. In the Ctrl+R search, Ctrl+C leaves the search; in the Ctrl+F
+  search of the chat, it closes that search and leaves the input as it was.
 - Ctrl+D with an empty input arms or confirms the quit the same way («Pulsa Ctrl+D otra vez para salir»); with text it
   does nothing.
 - `q` in navigation still quits at once. Inside an attached terminal Ctrl+C is still a byte for the child.
@@ -2944,7 +2945,7 @@ secret entry, an attached terminal), or the command `/keys` with nothing after i
 `?`; `/keys` with an argument is answered with its usage), opens one floating window titled «Ayuda» over the panels: first the legend of the
 sky (`legend::lines`, its samples still drawn by the sky's own functions), then every row of `tui/shortcuts.rs` under
 the heading of its context («En cualquier sitio», «Radar», «Ventana», «Radar y entrada», «Entrada», «Sugerencias de
-comandos», «Búsqueda en el historial», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
+comandos», «Búsqueda en el historial», «Búsqueda en el chat», «Selector», «Terminal», «Historial de la terminal», «Ayuda»), the contexts in the
 order they first appear in the table. An explanation too long for the window wraps under its own column; nothing is
 cut. The window is up to 104 cells wide, centred in the body, one row free above and below when the body has more than
 ten rows; the lavender halo and the lifted surface of a floating window; its bottom border says «Esc, q o ? cierra · ↑ ↓
@@ -2974,6 +2975,7 @@ key the help does not describe:
 | Typing | `Enter` envía · `Shift+Enter` línea · `↑` historial · `Ctrl+R` buscar · `Esc` radar · `F1` ayuda |
 | A command with suggestions | `↑ ↓` elegir · `Tab` completar · `Enter` ejecutar · `Esc` ocultar · `F1` ayuda |
 | Ctrl+R search | `Ctrl+R` anterior · `Enter` usar · `Esc` salir |
+| Chat search (Ctrl+F) | `Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar |
 | Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
 | Help window | `↑ ↓` desplazar · `PgUp PgDn` página · `Esc` cerrar |
 | Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `Alt+1–9` saltar · `F1` ayuda |
@@ -3126,3 +3128,26 @@ folders. Ctrl+C closes the picker from any step, as it clears the filter. While 
 and the mouse does nothing under it. The folder is only offered: `/new`'s own gate decides (a folder inside your working
 roots or where a hosted terminal runs or ran), and the card names it. With no program installed, `n` says «No encuentro
 ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).»
+
+## Chat search (terminal-manager T5b; S14 «Búsqueda en la conversación (`Ctrl+F`)»)
+
+**Keys (`keys.rs` rule 22).** Ctrl+F in the input (not in command mode) or in navigation opens a one-line search over
+the conversation: the input row reads ` BUSCAR  buscar en el chat ❯ <query>  N de M` («sin coincidencias» when nothing
+matches), its keys at the right (`Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar). While it is open every
+character (AltGr included) and Backspace edit the query, never the input; a paste adds its first line to the query.
+Enter and Up go to the previous (older) match, Shift+Enter and Down to the next (newer) one, wrapping at both ends. Esc,
+or Ctrl+C, closes it and the input is exactly as it was: its text, chips, cursor and undo. The chat scroll keys and
+Ctrl+X keep working; no command preview, keystroke paste or image paste happens while it is open, and the loop's Esc
+never cancels a waiting question while the search takes the key. In the secret entry, under a modal and in the Ctrl+R
+search, Ctrl+F does nothing.
+
+**What is searched (`tui/search.rs`, `chat/panel/find.rs`).** The rows the conversation draws (`Panel::rendered_rows`),
+case-insensitively one character at a time, never the text behind them: what the log cleans out (escape sequences,
+control characters), the marks of the Markdown it draws (`**`, backticks, fences) and what never enters the log (the
+DeepSeek key of the secret entry) cannot be matched or revealed. A match lies in one row; a word the wrapping cut is two
+rows. A new query starts on the newest match; the view scrolls the least that brings the match it is on into view, and
+closing the search leaves the view where it is. Every match in view is lit amber and the current one cyan, at draw time
+(the cached rows are never changed). The matches are found again only when the drawn rows or the query change.
+
+Manual check owed: Windows Terminal leaves Ctrl+F to the application (its own find is Ctrl+Shift+F); confirm in a real
+Windows Terminal that Ctrl+F reaches the TUI.

@@ -1996,3 +1996,103 @@ fn turning_plan_mode_on_says_the_waiting_question_was_withdrawn() {
     panel.run_command("plan on");
     assert_eq!(panel.note(), Some(PLAN_ON));
 }
+
+// ---------- terminal-manager S14: the chat search (Ctrl+F) ----------
+
+use crate::tui::keys::Dir as Way;
+
+/// A conversation taller than any view: `clave` is said in turns 2, 15 and 28 (of 30).
+fn long_conversation() -> Panel {
+    let turns: Vec<AetherTurn> = (0..30)
+        .map(|n| {
+            let word = if [2, 15, 28].contains(&n) { " con la clave" } else { "" };
+            turn(if n % 2 == 0 { "user" } else { "aether" }, &format!("mensaje {n}{word}"))
+        })
+        .collect();
+    let (_, _, panel) = fixture(turns, false);
+    panel
+}
+
+/// Whether drawn row `row` is in the view the panel scrolled to.
+fn in_view(panel: &Panel, row: usize) -> bool {
+    let total = panel.rendered_rows().len();
+    let bottom = total - panel.scroll_offset();
+    let top = bottom.saturating_sub(panel.view.get().1);
+    (top..bottom).contains(&row)
+}
+
+fn current_row(panel: &Panel) -> usize {
+    let (hits, at) = panel.find_view().unwrap();
+    hits[at].row
+}
+
+#[test]
+fn the_chat_search_counts_its_matches_and_goes_older_and_newer_wrapping_with_the_view_on_each() {
+    let mut panel = long_conversation();
+    drop(drawn(80, 24, &panel));
+    assert!(panel.max_scroll() > 0, "the conversation is taller than the view");
+    assert!(panel.set_find(Some("CLAVE")), "a new query is drawn");
+    assert_eq!(panel.find_status(), Some((3, 3)), "it starts on the newest match");
+    assert!(in_view(&panel, current_row(&panel)));
+    assert!(!panel.set_find(Some("CLAVE")), "the same query changes nothing");
+    // Older, older, then round to the newest; newer from there is the oldest.
+    for (step, status) in [(Way::Up, (2, 3)), (Way::Up, (1, 3)), (Way::Up, (3, 3)), (Way::Down, (1, 3))] {
+        assert!(panel.find_step(step));
+        assert_eq!(panel.find_status(), Some(status), "{step:?}");
+        assert!(in_view(&panel, current_row(&panel)), "the view is on the match after {step:?}");
+    }
+    assert!(panel.scroll_offset() > 0, "the oldest match is above the newest rows");
+    // Closing it leaves the view where it is and nothing lit.
+    let scroll = panel.scroll_offset();
+    assert!(panel.set_find(None));
+    assert_eq!((panel.find_status(), panel.scroll_offset()), (None, scroll));
+    assert!(!panel.find_step(Way::Up), "no search, no step");
+}
+
+#[test]
+fn a_query_with_no_match_says_zero_and_steps_nowhere() {
+    let mut panel = long_conversation();
+    panel.set_find(Some("nada de esto"));
+    assert_eq!(panel.find_status(), Some((0, 0)));
+    assert!(!panel.find_step(Way::Up) && !panel.find_step(Way::Down));
+    assert_eq!(panel.scroll_offset(), 0, "the view did not move");
+    panel.set_find(Some(""));
+    assert_eq!(panel.find_status(), Some((0, 0)), "an empty query matches nothing");
+}
+
+#[test]
+fn the_chat_search_only_matches_what_the_log_draws() {
+    // An escape sequence is cleaned out of the log and the Markdown marks of an answer are drawn, not shown: neither can be
+    // found. The words they surrounded are.
+    let (_, _, mut panel) = fixture(vec![turn("user", "rojo\u{1b}[31mtexto"), turn("aether", "**negrita** y `codigo`")], false);
+    for hidden in ["[31m", "**", "`"] {
+        panel.set_find(Some(hidden));
+        assert_eq!(panel.find_status(), Some((0, 0)), "{hidden:?} is not on screen");
+    }
+    panel.set_find(Some("rojotexto"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+    panel.set_find(Some("NEGRITA"));
+    assert_eq!(panel.find_status(), Some((1, 1)));
+}
+
+#[test]
+fn the_matches_in_view_are_lit_and_the_current_one_apart() {
+    let (_, _, mut panel) = fixture(vec![turn("user", "hola uno"), turn("aether", "hola dos")], false);
+    drop(drawn(120, 40, &panel));
+    panel.set_find(Some("hola"));
+    let (terminal, area) = drawn(120, 40, &panel);
+    let buf = terminal.backend().buffer();
+    let lit = |bg: ratatui::style::Color| -> String {
+        let mut text = String::new();
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if buf[(x, y)].bg == bg {
+                    text.push_str(buf[(x, y)].symbol());
+                }
+            }
+        }
+        text
+    };
+    assert_eq!(lit(theme::CYAN), "hola", "the current match (the newest)");
+    assert_eq!(lit(theme::AMBER), "hola", "the other one");
+}

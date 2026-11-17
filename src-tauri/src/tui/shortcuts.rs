@@ -30,6 +30,8 @@ pub(crate) const BUSQUEDA: &str = "búsqueda en el historial";
 pub(crate) const AYUDA: &str = "ayuda";
 /// The radar filter while it is typed (`f`).
 pub(crate) const FILTRO: &str = "filtro del radar";
+/// The Ctrl+F search of the conversation.
+pub(crate) const BUSCAR_CHAT: &str = "búsqueda en el chat";
 
 /// One row of the table: the key as the user presses it, where it works, what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+X", RADAR_Y_ENTRADA, "cancelar el turno de AETHER (los mensajes en cola se quedan y siguen)"),
     row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
+    row("Ctrl+F", RADAR_Y_ENTRADA, "buscar en la conversación (lo que se ve en el chat)"),
     row("Enter", ENTRADA, "enviar el mensaje o el comando; con AETHER ocupado, el mensaje queda en cola"),
     row("Esc", ENTRADA, "volver al radar (el borrador se guarda)"),
     row("Shift+Enter", ENTRADA, "salto de línea"),
@@ -118,6 +121,10 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+R", BUSQUEDA, "la siguiente coincidencia más antigua"),
     row("Enter / →", BUSQUEDA, "poner la coincidencia en la entrada (no envía nada)"),
     row("Esc", BUSQUEDA, "salir sin cambiar el borrador"),
+    row("letras", BUSCAR_CHAT, "buscan mientras escribes, sin distinguir mayúsculas; abajo, «N de M»"),
+    row("Enter / ↑", BUSCAR_CHAT, "la coincidencia anterior (más antigua)"),
+    row("Shift+Enter / ↓", BUSCAR_CHAT, "la coincidencia siguiente (más reciente)"),
+    row("Esc / Ctrl+C", BUSCAR_CHAT, "cerrar la búsqueda; la entrada queda como estaba"),
     row("letras", FILTRO, "filtran mientras escribes (sin distinguir mayúsculas ni tildes)"),
     row("Backspace", FILTRO, "borrar la última letra"),
     row("↑ / ↓", FILTRO, "mover la selección entre lo que queda"),
@@ -238,6 +245,12 @@ pub(crate) const BAR_BUSQUEDA: &[Hint] = &[
     hint(BUSQUEDA, "Enter / →", "Enter", "usar"),
     hint(BUSQUEDA, "Esc", "Esc", "salir"),
 ];
+/// The Ctrl+F search of the conversation.
+pub(crate) const BAR_BUSCAR_CHAT: &[Hint] = &[
+    hint(BUSCAR_CHAT, "Enter / ↑", "Enter", "anterior"),
+    hint(BUSCAR_CHAT, "Shift+Enter / ↓", "Shift+Enter", "siguiente"),
+    hint(BUSCAR_CHAT, "Esc / Ctrl+C", "Esc", "cerrar"),
+];
 /// The provider picker and the effort modal.
 pub(crate) const BAR_SELECTOR: &[Hint] = &[hint(SELECTOR, "j / k", "j k", "mover"), hint(SELECTOR, "Enter", "Enter", "elegir"), hint(SELECTOR, "Esc / q", "Esc", "cerrar")];
 /// The model step of the picker: Esc goes back to the providers there.
@@ -259,4 +272,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

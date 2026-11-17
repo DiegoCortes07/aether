@@ -1104,6 +1104,19 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
+    // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
+    // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
+    if let Some((hits, current)) = panel.find_view() {
+        let start = panel.rendered_rows().len().saturating_sub(panel.scroll_offset()).saturating_sub(lines.len());
+        for (i, line) in lines.iter_mut().enumerate() {
+            let row = start + i;
+            let first = hits.partition_point(|hit| hit.row < row);
+            let marks: Vec<(usize, usize, bool)> = hits[first..].iter().enumerate().take_while(|(_, hit)| hit.row == row).map(|(n, hit)| (hit.start, hit.len, first + n == current)).collect();
+            if !marks.is_empty() {
+                *line = super::search::highlight(std::mem::take(line), &marks);
+            }
+        }
+    }
     if !tail.is_empty() {
         if reserved > tail.len() && !lines.is_empty() {
             lines.push(Line::default());

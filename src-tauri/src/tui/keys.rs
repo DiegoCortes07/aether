@@ -123,6 +123,15 @@
 //!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
 //!    mode and the secret entry they are text (rule 5).
 //!
+//! 22. Chat search (terminal-manager S14): Ctrl+F in input focus (not in command mode) and in navigation focus opens a
+//!    one-line search over the conversation (`State::find_query`, the panel finds the matches in what the log draws and
+//!    says «N de M»). While it is open every character (AltGr included) and Backspace edit the query, never the input;
+//!    Enter and Up go to the previous (older) match and Shift+Enter and Down to the next (newer) one
+//!    (`Action::FindStep`); Esc or Ctrl+C close it and the input is exactly as it was (text, chips, cursor, undo). A paste
+//!    goes to the query (its first line). The chat scroll keys (rule 6) and Ctrl+X keep working; nothing else does. No
+//!    command preview, image paste or keystroke paste happens while it is open. In the secret entry, under a modal and
+//!    in the history search Ctrl+F does nothing.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -319,6 +328,8 @@ pub(crate) enum Action {
     Unqueue,
     /// Shift+Tab in the input (rule 20): the loop switches the chat's plan mode.
     TogglePlan,
+    /// Enter or Up (`Up`: the older match) and Shift+Enter or Down (`Down`: the newer one) in the chat search (rule 22).
+    FindStep(Dir),
     /// State changed in a way that only needs a redraw (typing, cursor, resize).
     Redraw,
     None,
@@ -382,6 +393,8 @@ pub(crate) struct State {
     pub(crate) question: Question,
     /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
     pub(crate) queued: usize,
+    /// The chat search (rule 22): its query, while it is open.
+    find: Option<String>,
 }
 
 /// The radar filter of rule 16: its query and whether it is being typed.
@@ -587,6 +600,10 @@ impl State {
         if self.search.take().is_some() {
             return Action::Redraw;
         }
+        // The chat search closes and leaves the input as it was (rule 22).
+        if self.find.take().is_some() {
+            return Action::Redraw;
+        }
         // The radar filter being typed is cleared, as a typed line is (rule 16).
         if self.filter_typing() {
             self.filter = None;
@@ -686,7 +703,7 @@ impl State {
     /// Whether a pasted image can become a chip now (rule 14): no modal, secret entry or history search is open. The
     /// loop asks before it saves the image, so nothing is written for a paste that would be dropped.
     pub(crate) fn takes_image(&self) -> bool {
-        self.modal.is_none() && self.secret.is_none() && self.search.is_none()
+        self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none()
     }
 
     /// A pasted image saved at `path` (rule 14): an `[Image #N]` chip at the cursor, which Enter sends as the path. One
@@ -708,7 +725,12 @@ impl State {
     /// Whether the loop may read a run of queued text keys as one paste (rule 11): plain typing into the input, with no
     /// modal, secret entry or history search, which take their keys one by one.
     pub(crate) fn takes_paste_keys(&self) -> bool {
-        self.focus == Focus::Input && self.modal.is_none() && self.secret.is_none() && self.search.is_none()
+        self.focus == Focus::Input && self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none()
+    }
+
+    /// The chat search (rule 22), while it is open: its query (empty until a character is typed).
+    pub(crate) fn find_query(&self) -> Option<&str> {
+        self.find.as_deref()
     }
 
     /// The Ctrl+R search (rule 13), while it is open: the query and the history entry it matched.
@@ -747,7 +769,7 @@ impl State {
     /// The command preview (T21b, S28), when the input shows one: the line is a command (plain input starting with `/`, or
     /// command mode) and no modal, secret entry or Esc has hidden it. It only reads the line; it never changes it.
     pub(crate) fn preview(&self) -> Option<Preview> {
-        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.focus != Focus::Input || self.preview_off {
+        if self.modal.is_some() || self.secret.is_some() || self.search.is_some() || self.find.is_some() || self.focus != Focus::Input || self.preview_off {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
@@ -814,7 +836,7 @@ impl State {
         if is_ctrl(key, 'c') {
             return if key.kind == KeyEventKind::Press { self.ctrl_c() } else { Action::None };
         }
-        if is_ctrl(key, 'd') && self.input.is_empty() && self.modal.is_none() && self.secret.is_none() && self.search.is_none() {
+        if is_ctrl(key, 'd') && self.input.is_empty() && self.modal.is_none() && self.secret.is_none() && self.search.is_none() && self.find.is_none() {
             return if key.kind == KeyEventKind::Press { self.arm_quit('D') } else { Action::None };
         }
         self.quit_armed = None;
@@ -838,6 +860,10 @@ impl State {
         // The radar filter being typed takes every key, before a detail window or the chat scroll (rule 16).
         if self.filter_typing() {
             return self.filter_key(key);
+        }
+        // The chat search takes every key while it is open, from either focus (rule 22).
+        if self.find.is_some() && self.secret.is_none() {
+            return self.find_key(key);
         }
         // A detail window on screen takes its keys before the chat scroll and the radar do (rule 9).
         if self.window && self.focus == Focus::Navigation && self.secret.is_none() {
@@ -866,8 +892,15 @@ impl State {
     /// A paste (bracketed, the clipboard on Ctrl+V or a right click, or the keys of a keystroke paste the loop read as one):
     /// a chip when it is long, else typed inline at the cursor with its line breaks (rule 11; the breaks at its ends go).
     /// One undo step. Ignored outside input focus, while a modal or the history search is open, and when nothing but
-    /// line breaks and control characters is left. The secret entry takes it as before (`Secret::push_str`).
+    /// line breaks and control characters is left. The secret entry takes it as before (`Secret::push_str`). The open
+    /// chat search takes its first line into the query, from either focus (rule 22).
     pub(crate) fn paste(&mut self, text: &str) -> Action {
+        if let Some(query) = self.find.as_mut().filter(|_| self.modal.is_none() && self.secret.is_none()) {
+            self.quit_armed = None;
+            let line: String = clean_paste(text).trim_matches('\n').split('\n').next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+            query.push_str(&line);
+            return if line.is_empty() { Action::None } else { Action::Redraw };
+        }
         if self.modal.is_some() || self.focus != Focus::Input || self.search.is_some() {
             return Action::None;
         }
@@ -939,8 +972,8 @@ impl State {
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
         }
-        // The radar filter is typed like the input (rule 16).
-        if self.filter_typing() {
+        // The radar filter and the chat search are typed like the input (rules 16, 22).
+        if self.filter_typing() || self.find.is_some() {
             return matches!(code, KeyCode::Char(_) | KeyCode::Backspace);
         }
         if self.modal.is_some() || self.focus == Focus::Navigation {
@@ -1098,6 +1131,10 @@ impl State {
     }
 
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
+        // Ctrl+F searches the conversation from the radar too (rule 22).
+        if is_ctrl(key, 'f') && !key.modifiers.contains(KeyModifiers::ALT) {
+            return self.open_find();
+        }
         if !plain(key.modifiers) {
             return Action::None;
         }
@@ -1299,6 +1336,8 @@ impl State {
                 self.typing_run = false;
                 Action::Redraw
             }
+            // The chat search (rule 22): the line stays exactly as it is.
+            (_, Some('f')) if ctrl && !self.command_mode => self.open_find(),
             // Exactly `/clear`: the loop hands it to the panel like the typed command.
             (_, Some('l')) if ctrl => Action::Command("clear".to_owned()),
             _ => return None,
@@ -1341,6 +1380,47 @@ impl State {
             }
             KeyCode::Esc if plain(key.modifiers) => {
                 self.search = None;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Ctrl+F (rule 22): the chat search opens with an empty query; nothing else changes.
+    fn open_find(&mut self) -> Action {
+        self.find = Some(String::new());
+        self.typing_run = false;
+        Action::Redraw
+    }
+
+    /// A key while the chat search is open (rule 22). The input is never touched.
+    fn find_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(scroll) = self.scroll_key(key) {
+            return Action::ChatScroll(scroll);
+        }
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('x' | 'X')) {
+            return Action::CancelTurn;
+        }
+        let Some(query) = self.find.as_mut() else { return Action::None };
+        if let KeyCode::Char(c) = key.code {
+            if !types_text(key.modifiers) || chip_index(c).is_some() || c.is_control() {
+                return Action::None;
+            }
+            query.push(c);
+            return Action::Redraw;
+        }
+        if !plain(key.modifiers) {
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                if query.pop().is_some() { Action::Redraw } else { Action::None }
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => Action::FindStep(Dir::Down),
+            KeyCode::Enter | KeyCode::Up => Action::FindStep(Dir::Up),
+            KeyCode::Down => Action::FindStep(Dir::Down),
+            KeyCode::Esc => {
+                self.find = None;
                 Action::Redraw
             }
             _ => Action::None,
