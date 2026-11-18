@@ -6,10 +6,11 @@
 //! How. `powershell.exe -NoProfile -NonInteractive -Command <line>` on Windows (the system's own copy, by its absolute
 //! path; the line runs after `UTF8_PREFIX`, so what PowerShell prints reaches the pipe as UTF-8), `sh -c <line>`
 //! elsewhere. The working folder is the one given; stdin is null; stdout and stderr go into ONE pipe, so their lines
-//! keep the order they were written in. On Windows the shell starts suspended inside a job object
-//! (`verify::exec::job_containment`, the container the project checks use, which kills every process in it) and only
-//! then runs: whatever it starts is in the job too, so a timeout, a Ctrl+C (`stop`) or the end of the shell kills the
-//! whole tree, and nothing of it outlives the run. It gets a hidden console of its own (`CREATE_NO_WINDOW`), never the
+//! keep the order they were written in. On Windows the shell goes into a job object right after it starts
+//! (`verify::exec::job_containment`, the container the project checks use, which kills every process in it), long
+//! before PowerShell has loaded enough to run the line: whatever it starts is in the job too, so a timeout, a Ctrl+C
+//! (`stop`) or the end of the shell kills the whole tree, and nothing of it outlives the run. It is not started
+//! suspended: that pattern got the release binary quarantined by the antivirus. It gets a hidden console of its own (`CREATE_NO_WINDOW`), never the
 //! TUI's screen. Elsewhere it leads its own process group, which `kill -KILL -<pgid>` ends (not exercised by the tests,
 //! which run on Windows).
 //!
@@ -197,36 +198,24 @@ struct Tree {
     job: Box<dyn crate::verify::exec::Containment>,
 }
 
-#[cfg(windows)]
-#[link(name = "ntdll")]
-extern "system" {
-    /// Resumes every thread of a process created suspended.
-    fn NtResumeProcess(process: *mut std::ffi::c_void) -> i32;
-}
-
 impl Tree {
-    /// Starts `command` with its whole tree contained. On Windows it is created suspended, put in a new job and only then
-    /// resumed, so not one instruction of it runs outside the job; nothing is started when the job cannot be made.
+    /// Starts `command` with its whole tree contained. On Windows it goes into a new job right after it is created: no
+    /// suspended start and no thread resuming, which antivirus heuristics read as code injection and which got the
+    /// release binary quarantined. PowerShell loads for hundreds of milliseconds before the line runs, so whatever the
+    /// line starts is born inside the job. Nothing is started when the job cannot be made, and a shell the job cannot
+    /// take is killed at once.
     #[cfg(windows)]
     fn spawn(command: &mut Command) -> Result<Tree, String> {
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_SUSPENDED: u32 = 0x0000_0004;
         let job = crate::verify::exec::job_containment().map_err(|e| format!("no pude crear el contenedor de procesos ({}): no ejecuté nada", e.kind()))?;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        command.creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|e| format!("no pude iniciar PowerShell ({})", e.kind()))?;
         if job.assign(child.as_raw_handle()).is_err() {
-            // Still suspended: it never ran.
             let _ = child.kill();
             let _ = child.wait();
-            return Err("no pude meter el comando en su contenedor: no ejecuté nada".to_owned());
-        }
-        // SAFETY: the handle is the live process this call just created, owned by `child`.
-        if unsafe { NtResumeProcess(child.as_raw_handle()) } < 0 {
-            job.terminate();
-            let _ = child.wait();
-            return Err("no pude reanudar el comando: no ejecuté nada".to_owned());
+            return Err("no pude meter el comando en su contenedor: lo detuve al instante".to_owned());
         }
         Ok(Tree { child, job })
     }

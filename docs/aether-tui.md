@@ -3233,9 +3233,10 @@ folders `n` starts with, `Board::selected_folder`), else Aether's working folder
 nothing. On Windows: the system's own `powershell.exe` (by its absolute path, never one in the folder) with
 `-NoProfile -NonInteractive -Command`, the line after a prefix that makes PowerShell print UTF-8
 (`shell::UTF8_PREFIX`); elsewhere `sh -c <line>` in a process group of its own (not exercised by the tests). stdin is
-null and stdout and stderr share one pipe, so their lines keep their order. The shell starts suspended inside a job
-object (`verify::exec::job_containment`, the container the project checks use) with a hidden console of its own, and only
-then runs: everything it starts is in the job, and a timeout (30 s, `shell::TIMEOUT`), Ctrl+C or the quit kill the whole
+null and stdout and stderr share one pipe, so their lines keep their order. The shell goes into a job object
+(`verify::exec::job_containment`, the container the project checks use) right after it starts, with a hidden console of
+its own, long before PowerShell has loaded enough to run the line (it is not started suspended and resumed: Windows
+Defender quarantined the release `aether-tui.exe` that did): everything it starts is in the job, and a timeout (30 s, `shell::TIMEOUT`), Ctrl+C or the quit kill the whole
 tree; whatever it leaves running when it exits is killed too. The run is on a thread of its own, never the turn thread:
 it starts at once, even while AETHER runs a turn, is never queued, and the line runs once.
 
