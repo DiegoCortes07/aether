@@ -434,12 +434,12 @@ fn start_agent_without_a_choice_still_calls_plain_spawn() {
 #[test]
 fn a_mission_with_a_model_picks_the_program_that_serves_it_and_names_everything_in_the_question() {
     let r = rig();
-    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "implementa el parser con TDD", "model": "astra", "effort": "high", "slug": "parser"}));
-    assert!(q.contains("lanzar Codex con modelo gpt-6-astra, esfuerzo high allí"), "{q}");
+    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "implementa el parser con TDD", "model": "gpt-6.2-astra", "effort": "high", "slug": "parser"}));
+    assert!(q.contains("lanzar Codex con modelo gpt-6.2-astra, esfuerzo high allí"), "{q}");
     let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("lancé Codex con modelo gpt-6-astra"), "{done}");
+    assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("lancé Codex con modelo gpt-6.2-astra"), "{done}");
     let worktree = r.t.root.join("proj-worktrees").join("parser");
-    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("codex {} Some(\"gpt-6-astra\")/Some(\"high\")/None", worktree.to_string_lossy())]);
+    assert_eq!(*r.host.launches.lock().unwrap(), vec![format!("codex {} Some(\"gpt-6.2-astra\")/Some(\"high\")/None", worktree.to_string_lossy())]);
 }
 
 #[test]

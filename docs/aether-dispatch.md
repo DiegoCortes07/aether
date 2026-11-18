@@ -51,13 +51,13 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 | Program | `model` | `effort` | `profile` |
 |---------|---------|----------|-----------|
 | `claude` | A name of the Claude catalog (`opus` and `sonnet` work as aliases) | One of the model's levels (`low`..`max`) | Not allowed |
-| `codex` | A name of the Codex catalog (`gpt-6-astra`, `gpt-6.1-terra`, `gpt-6-luna`...; `default` means no `-m`) | One of the model's levels (up to `ultra` on some) | Not allowed |
+| `codex` | A name of the Codex catalog (`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-terra`, `gpt-6-luna`...; `default` means no `-m`) | One of the model's levels (up to `ultra` on some) | Not allowed |
 | `agy` (Gemini 4 Hydrogen and Argon, and the Claude models it serves) | A catalog id, which carries the effort (`gemini-4-hydrogen-high`) | Refused: it is part of the id | Not allowed |
 | `opencode` | Any safe name (`[A-Za-z0-9._:/@+-]`, 1 to 100 characters) | Refused | Not allowed |
 | `gentle-shell` | Any safe name | Any known level | A saved profile (read from `profiles.json`); its orchestrator model and thinking level apply to that terminal only, and an explicit `model` or `effort` wins over the profile's |
 
-- A word that only one catalog name contains ("astra") is that model; several matches are listed, never guessed ("hydrogen" lists the four ids).
-- A model with no `program` picks the program that serves it: "opus" starts Claude Code, "astra" Codex, "gemini-4-hydrogen-high" Antigravity.
+- A word that only one catalog name contains ("haiku", "6.2-astra") is that model; several matches are listed, never guessed ("hydrogen" lists the four ids; "astra" lists `gpt-6.2-astra` and `gpt-6-astra`).
+- A model with no `program` picks the program that serves it: "opus" starts Claude Code, "6.2-astra" Codex, "gemini-4-hydrogen-high" Antigravity.
 - The confirmation names the program, model, effort and profile. The audit row of the start repeats them.
 - Execution goes through the host's `spawn_launch`. With no choice it is the plain `spawn` it always was.
 - A host built before `spawn_launch` answers `host_outdated`: AETHER says so instead of starting the agent on another model.

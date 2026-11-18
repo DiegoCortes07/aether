@@ -155,7 +155,7 @@ impl Aether {
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
         let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
-        // A model with no program says which program serves it ("opus" is Claude Code, "astra" is Codex).
+        // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex).
         let named = match (call.text("program"), model.trim()) {
             (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m) { Ok((program, _)) => program.to_owned(), Err(why) => return self.refuse(TOOL, &why) },
             (p, _) => p,

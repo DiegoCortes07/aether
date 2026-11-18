@@ -46,7 +46,7 @@ const LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
 const DEEPSEEK_EFFORTS: &[&str] = &["none", "low", "high", "max"];
 
 const AGY_SRC: &str = "`agy models`, read 2026-11-13 (re-verified 2026-11-14: still exactly these 18)";
-const CODEX_SRC: &str = "`codex debug models` (Codex 0.169.0, visibility \"list\", supported_reasoning_levels), read 2026-11-14";
+const CODEX_SRC: &str = "`codex debug models` (Codex 0.169.0, visibility \"list\", supported_reasoning_levels), read 2026-11-17";
 const CLAUDE_SRC: &str = "`claude --help` (2.1.325): --model takes a full name, --effort low|medium|high|xhigh|max; Anthropic models-overview and effort pages, read 2026-11-14";
 const DEEPSEEK_SRC: &str = "https://api-docs.deepseek.com/quick_start/pricing and the thinking_mode page, read 2026-11-14; also assistant_deepseek::MODEL, the model every DeepSeek request has used so far";
 
@@ -90,8 +90,10 @@ const CLAUDE: [Model; 13] = [
     efforts(model("claude-sonnet-4-6", "Claude Sonnet 4.6", CLAUDE_SRC), NO_XHIGH, Some("high")),
     efforts(model("claude-opus-4-5-20251101", "Claude Opus 4.5", CLAUDE_SRC), LOW_TO_HIGH, Some("high")),
 ];
-const OPENAI: [Model; 9] = [
+const OPENAI: [Model; 11] = [
     efforts(model("default", "Predeterminado de Codex", "no `-m`: the model Codex itself picks (`codex exec --help` has `-m, --model <MODEL>` as optional), read 2026-11-14; efforts: the levels every listed model has"), LOW_TO_MAX, None),
+    efforts(model("gpt-6.2-sol", "GPT-6.2-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6.2-astra", "GPT-6.2-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
     efforts(model("gpt-6.1-sol", "GPT-6.1-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
     efforts(model("gpt-6-astra", "GPT-6-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
     efforts(model("gpt-6.1-terra", "GPT-6.1 Terra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),

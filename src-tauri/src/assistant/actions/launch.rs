@@ -44,7 +44,7 @@ pub fn executables(program: &str) -> String {
 }
 
 /// `typed` as one of the catalog's models of `engine` (an alias becomes its full name; a word that only one listed name
-/// contains, such as "astra", is that model). Several candidates are listed, never guessed.
+/// contains, such as "6.2-astra", is that model). Several candidates are listed, never guessed.
 fn resolve_model(engine: &str, typed: &str, program: &str) -> Result<&'static str, String> {
     if let Some(found) = models::find(engine, typed) { return Ok(models::canonical(engine, found)); }
     let word = typed.to_ascii_lowercase();

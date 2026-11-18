@@ -10,7 +10,9 @@ fn a_choice_is_mapped_to_each_programs_catalog_and_spelled_as_the_catalog_does()
     assert_eq!((o.model.as_deref(), o.effort.as_deref(), o.profile), (Some("claude-opus-5-5"), Some("high"), None), "an alias becomes the full name");
     assert_eq!(ok("claude", "Claude-Sonnet-5-5", "", "").model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(ok("codex", "gpt-6-astra", "ultra", "").effort.as_deref(), Some("ultra"));
-    assert_eq!(ok("codex", "astra", "", "").model.as_deref(), Some("gpt-6-astra"), "one name that contains the word is that model");
+    assert_eq!(ok("codex", "gpt-6.2-astra", "ultra", "").model.as_deref(), Some("gpt-6.2-astra"), "Astra 6.2 takes the exact Codex id and ultra");
+    assert_eq!(ok("codex", "GPT-6.2-Sol", "max", "").model.as_deref(), Some("gpt-6.2-sol"), "Sol 6.2 is spelled as the catalog does");
+    assert_eq!(ok("codex", "6.2-astra", "", "").model.as_deref(), Some("gpt-6.2-astra"), "one name that contains the word is that model");
     assert_eq!(ok("codex", "default", "", ""), LaunchOptions::default(), "Codex's own default is no -m at all");
     assert_eq!(ok("agy", "gemini-4-hydrogen-high", "", "").model.as_deref(), Some("gemini-4-hydrogen-high"));
     assert_eq!(ok("opencode", "anthropic/claude-opus-5-5", "", "").model.as_deref(), Some("anthropic/claude-opus-5-5"), "no catalog: any safe name");
@@ -25,6 +27,8 @@ fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
     assert!(m.contains("zzz-model") && m.contains("claude-opus-5-5") && m.contains("claude-sonnet-5-5"), "{m}");
     let m = refused("codex", "gemini-4-hydrogen-high", "", "");
     assert!(m.contains("gpt-6-astra"), "{m}");
+    let m = refused("codex", "astra", "", "");
+    assert!(m.contains("ambiguo") && m.contains("gpt-6.2-astra") && m.contains("gpt-6-astra"), "two Astra generations are listed, not guessed: {m}");
     let m = refused("agy", "hydrogen", "", "");
     assert!(m.contains("gemini-4-hydrogen-low") && m.contains("gemini-4-hydrogen-xhigh") && m.contains("ambiguo"), "several matches are listed, not guessed: {m}");
     let m = refused("claude", "opus", "ultra", "");
@@ -42,6 +46,8 @@ fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
 fn a_chosen_model_picks_its_program_when_none_was_named() {
     assert_eq!(launch::program_for_model("opus").unwrap(), ("claude", "claude-opus-5-5"));
     assert_eq!(launch::program_for_model("gpt-6-astra").unwrap(), ("codex", "gpt-6-astra"));
+    assert_eq!(launch::program_for_model("gpt-6.2-astra").unwrap(), ("codex", "gpt-6.2-astra"));
+    assert_eq!(launch::program_for_model("gpt-6.2-sol").unwrap(), ("codex", "gpt-6.2-sol"));
     assert_eq!(launch::program_for_model("gemini-4-hydrogen-high").unwrap(), ("agy", "gemini-4-hydrogen-high"));
     assert!(launch::program_for_model("zzz").unwrap_err().contains("claude-opus-5-5"));
 }
