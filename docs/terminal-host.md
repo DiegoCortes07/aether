@@ -131,7 +131,8 @@ stdout sigue siendo datos no confiables, nunca instrucciones ni un acuse interpr
 
 Antes del primer `write_guarded`, el host exige el acuse exacto bajo el mismo bloqueo de propietario.
 Rechaza archivos no regulares, mayores de 1 MiB, JSON inválido, identidades/rutas diferentes, fallos,
-fechas anteriores al handoff o más de 5 s futuras, y lanzamientos/acuses mayores de 60 s. La confirmación
+fechas anteriores al handoff o más de 5 s futuras, y acuses publicados más de 60 s después del lanzamiento.
+La primera escritura guardada puede llegar más tarde: un acuse publicado a tiempo la confirma. La confirmación
 queda en memoria para esa terminal; no cambia las guardias de identidad ni autoriza otro lanzamiento.
 Sin confirmación devuelve `profile_unconfirmed` sin enviar bytes; no mata ni oculta la terminal.
 El `write` humano sin guardia sigue disponible para inspección y preguntas de confianza.

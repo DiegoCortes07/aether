@@ -2519,18 +2519,25 @@ fn by_voice_an_ordinary_question_can_be_answered_but_nothing_dangerous_can_be_au
 }
 
 #[test]
-fn an_agent_can_only_start_inside_a_root_or_where_a_terminal_already_works() {
-    let b = build(vec![], none());
+fn outside_the_roots_or_in_a_root_itself_an_agent_starts_only_after_the_yes_whatever_the_switches_say() {
+    // The user may have AETHER start an agent in any folder they name; only inside a root (or where a Radar terminal
+    // works) may the switches let it start alone.
+    let on = AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };
+    let b = build(vec![], on);
     let outside = std::env::temp_dir().join(format!("outside-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&outside).unwrap();
-    *b.seq.replies.lock().unwrap() = VecDeque::from([
-        format!(r#"{{"say":"","calls":[{{"tool":"start_agent","args":{{"program":"claude","folder":"{}","task":"arregla los tests"}}}},{{"tool":"start_agent","args":{{"program":"claude","folder":"{}","task":"arregla los tests"}}}}]}}"#, esc(&outside.to_string_lossy()), esc(&b.root.to_string_lossy())),
-        DONE.into(),
-    ]);
+    let outside = outside.to_string_lossy().into_owned();
+    for folder in [outside.clone(), b.root.to_string_lossy().into_owned()] {
+        *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, "arregla los tests")]);
+        let q = b.aether.say("arranca").unwrap().reply;
+        assert!(q.starts_with(&format!("Para esto necesito tu OK: voy a iniciar claude en {folder}")), "{q}");
+        assert!(b.host.log.lock().unwrap().is_empty(), "nothing starts alone in {folder}");
+        assert_eq!(b.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    }
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&outside, "arregla los tests")]);
     b.aether.say("arranca").unwrap();
-    let p = &b.seq.prompts.lock().unwrap()[1];
-    assert_eq!(p.matches("refused: Solo se puede iniciar un agente en una carpeta de tus raíces").count(), 2, "{p}");
-    assert!(b.host.log.lock().unwrap().is_empty(), "neither a stray folder nor the root itself");
+    assert!(b.aether.say("sí").unwrap().reply.starts_with("Hecho. Agente iniciado."));
+    assert_eq!(b.host.log.lock().unwrap().first(), Some(&format!("spawn claude {outside}")), "after the yes it starts there");
     let _ = std::fs::remove_dir_all(outside);
 }
 

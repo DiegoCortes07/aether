@@ -144,6 +144,26 @@ fn unconfirmed_binding_withholds_task_and_watch_without_killing_the_terminal() {
 }
 
 #[test]
+fn a_task_waits_for_the_profile_binding_that_arrives_after_the_agent_looks_ready_and_is_typed_once() {
+    // Seen on a real Gentle Shell: quiet 4 s after the launch, its profile acknowledged at 44 s. The early refusal sent
+    // nothing, so the task waits for the binding (one audit row) instead of being dropped.
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.input_error.lock().unwrap() = Some(crate::terminal::gentle_extension::binding_unconfirmed());
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || { flag.store(true, Ordering::SeqCst); })));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.host.log.lock().unwrap().is_empty() && r.says().is_empty(), "still waiting for the binding: {:?}", r.says());
+    *r.host.input_error.lock().unwrap() = None;
+    assert!(wait_for(|| watched.load(Ordering::SeqCst)), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+    assert!(r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea")) && !r.says().iter().any(|s| s.contains("No se confirmó")), "{:?}", r.says());
+    let rows: Vec<String> = r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect();
+    assert_eq!(rows, ["ok"], "one row for the one task");
+}
+
+#[test]
 fn successful_guarded_delivery_occurs_once_and_does_not_claim_execution() {
     let r = rig();
     r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
@@ -253,8 +273,11 @@ fn a_project_root_can_dispatch_to_its_sibling_without_widening_roots() {
         payload: "claude".into(), explanation: "test".into(), launch: Default::default(),
     };
     let count = r.host.spawned.lock().unwrap().len();
-    let (issued, refused, auto) = r.aether.assistant.propose_with(&raw, None, true);
-    assert!(issued.is_none() && refused.is_some() && auto.is_none());
+    // The mission's own scope widened nothing: a folder next to it is still not inside a root, so even with every
+    // switch on, an ordinary start there only waits for the user's yes.
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, ..AutonomySettings::default() }, 9).unwrap();
+    let (issued, refused, auto) = r.aether.assistant.propose_with(&raw, None, false);
+    assert!(issued.is_some() && refused.is_none() && auto.is_none(), "{refused:?}");
     assert_eq!(r.host.spawned.lock().unwrap().len(), count);
     assert_eq!(r.memory.aether_roots(), roots);
 }

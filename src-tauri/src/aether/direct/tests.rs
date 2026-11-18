@@ -305,6 +305,29 @@ fn a_command_is_refused_while_a_turn_runs_and_only_the_agent_tools_can_be_run() 
 }
 
 #[test]
+fn a_typed_new_starts_after_the_yes_in_a_project_the_radar_saw_with_no_radar_terminal_and_no_root_holding_it() {
+    // The reported failure: `/new` on a project the radar shows from an agent run outside Radar was refused with «Solo se
+    // puede iniciar un agente en una carpeta de tus raíces de trabajo o donde ya corre o corrió una terminal de Radar».
+    let r = rig();
+    let seen = std::env::temp_dir().join(format!("aether-seen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&seen).unwrap();
+    let seen = seen.to_string_lossy().into_owned();
+    let mut event = AgentEvent::new(Agent::Claude, "s-outside", 5, Kind::Prompt);
+    event.project = Some(seen.clone());
+    r.store.push(event);
+    assert_eq!(r.aether.session_folder("s-outside"), Some(seen.clone()), "the folder `/new` takes from that radar row");
+    let asked = r.direct("start_agent", serde_json::json!({"program": "codex", "folder": seen}));
+    let Direct::Asked(question) = asked else { panic!("{asked:?}") };
+    assert!(question.contains(&format!("iniciar codex en {seen}")), "{question}");
+    assert!(r.writes().is_empty() && r.audit("term_spawn").is_empty(), "nothing starts before the yes");
+    assert_eq!(r.aether.say("sí").unwrap().reply, "Hecho. Agente iniciado.");
+    assert_eq!(r.writes().first(), Some(&format!("spawn codex {seen}")));
+    assert_eq!(r.audit("term_spawn"), [(true, "ok".to_owned())]);
+    assert_eq!(r.model_calls(), 0);
+    let _ = std::fs::remove_dir_all(seen);
+}
+
+#[test]
 fn the_folder_of_a_radar_row_is_its_terminal_or_its_sessions_project() {
     let r = rig();
     assert_eq!(r.aether.session_folder("t-a1"), Some(r.repo()), "a terminal row: its agent folder");

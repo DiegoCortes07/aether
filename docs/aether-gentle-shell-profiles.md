@@ -159,7 +159,7 @@ AETHER lanza Gentle Shell con un perfil **solo para esa terminal** y sin escribi
 - El orden de carga: `-e` se fusiona antes que los paquetes, así que la extensión debería ir primero; el lector de gentle-pi es «independiente del orden de carga» y se relee en cada lanzamiento, y su `session_start` no añade registros de inicio, por lo que no debería pisar el nuestro.
 
 **No verificado:**
-- Un arranque real de `gentle-shell.cmd` con `-e` (hacerlo exige un modelo/credenciales, así que no se probó), ni el tiempo de arranque real frente a la ventana de 60 s del handoff.
+- Un arranque real de `gentle-shell.cmd` con `-e` (hacerlo exige un modelo/credenciales, así que no se probó). Sobre el tiempo de arranque frente a la ventana de 60 s del handoff hay una observación real (perfil `codex-only`, 2026-11-17): la terminal se quedó quieta a los 4 s y el acuse `bound` llegó a los 44 s. Por eso la tarea inicial espera el acuse en vez de descartarse, y el acuse a tiempo vale para una escritura posterior (`docs/aether-dispatch.md`).
 - Que un subagente real use los modelos del perfil. **La prueba final es una sesión real con un subagente real** (lanzar desde AETHER con un perfil, pedir una delegación y comprobar el modelo del subagente).
 
 **Riesgo de acoplamiento con las actualizaciones:** el formato `gentle-pi.session-profile/v1` y su lectura son internos de gentle-pi (documentados en su `docs/session-profile-format.md`, pero no una API para terceros). Una versión nueva que cambie el formato o la corroboración haría que el registro se ignore o se marque inválido (bloquea lanzamientos de subagentes hasta elegir un perfil o `/gentle:profiles clear`). Tras actualizar Gentle Shell, repetir la prueba final.
