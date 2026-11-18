@@ -199,7 +199,7 @@ pub(super) struct Stats {
     pub(super) working: usize,
     /// The lines that need the user (`tree::needs_user`): a permission wait, an error.
     pub(super) alerts: usize,
-    /// The sessions whose activity the user has not seen yet (terminal-manager S8: the «unread» dot of the sky).
+    /// The sessions whose activity the user has not seen yet (terminal-manager S8: the «unread» dot of the radar).
     pub(super) unread: usize,
 }
 
@@ -289,7 +289,7 @@ pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<
     if let Some(balance) = balance {
         quota.push(Span::styled(format!("{}{balance}", if quota.is_empty() { "" } else { " · " }), muted));
     }
-    // What needs the user, then what changed unseen (terminal-manager S8): the amber pill counts the sky's badges, the
+    // What needs the user, then what changed unseen (terminal-manager S8): the amber pill counts the radar's alert glyphs, the
     // cyan one its «unread» dots. Both always stay on the bar.
     let pills: Vec<Span<'static>> = [
         (stats.alerts > 0).then(|| theme::pill(plural(stats.alerts, "aviso", "avisos"), theme::AMBER)),

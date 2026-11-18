@@ -12,7 +12,7 @@
 //!    releases and held repeats do not. The loop tells the time (`State::now_ms`) and clears an expired arm
 //!    (`expire_quit`). `q` in navigation still quits at once.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
-//!    The legend of the sky is a modal too, with its own one-line form of this rule (rule 10).
+//!    The legend of the radar is a modal too, with its own one-line form of this rule (rule 10).
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
 //!    its alias `:`, `!` and `?` (rule 10) ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
@@ -42,7 +42,7 @@
 //!
 //! 10. Alerts and help (tui-constelacion S8, terminal-manager S10), in navigation focus with no detail window on screen:
 //!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
-//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the sky and every shortcut (`tui::help`). F1 opens it
+//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the radar and every shortcut (`tui::help`). F1 opens it
 //!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
 //!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
 //!    help window is a modal with nothing to choose: Up/Down, `j`/`k`,
@@ -241,7 +241,7 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
-    /// The help window (`?` or F1, rule 10): the legend of the sky and the shortcuts, drawn by `tui::help`. It has nothing
+    /// The help window (`?` or F1, rule 10): the legend of the radar and the shortcuts, drawn by `tui::help`. It has nothing
     /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
 }

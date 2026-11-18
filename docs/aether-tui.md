@@ -3259,3 +3259,53 @@ message, no own command (its text is a message), no `/prompt`, no radar key and 
 Manual checks owed in a real Windows Terminal: a `!` typed quickly enough that the terminal delivers it together with
 the next keys is read as a paste and refused (retype it); PowerShell's startup time on the machine; a command that waits
 for input (stdin is null, so it gets end of input) and one that opens a window.
+
+## TUI remodel (`odd/tasks/tui-remodel.md`; S1–S5)
+
+A calmer terminal. What follows replaces the look described above wherever the two disagree (the «constelación» sky of
+the radar, the full status bar of terminal-manager S14, the key hints of the AETHER panel's footer).
+
+### Only the projects with an active session (S5)
+
+A project is on the radar only while one of its sessions is active (`tree::in_active_projects`, with
+`radar::keeps_project`): it works, runs a tool, waits for a permission, ended in an error, is a hosted terminal that is
+alive (whatever its session does, and although the host cannot be asked right now), or rests since less than 30 minutes
+(`radar::RECENT_REST_MS`). A project where everything rests since longer, or where only closed terminals are left, is
+not listed; it comes back by itself with its next event, and a session that comes back wears the «unread» dot. While a
+project is listed all of its sessions are, the resting ones included. The status bar and the radar's border count what
+the radar lists. AETHER still sees every session (`session_rows` is untouched), and `/agents` still lists every terminal
+of the host, the closed ones too (`/restart`, `/forget`). An empty radar says «sin sesiones activas · n inicia un
+agente» («sin lectura» is only what a terminal with no board behind it says).
+
+### The radar is an aligned list (S1)
+
+`tui/roster.rs` draws the tree lines of `tree.rs` in place of the sky (`sky.rs` is gone): every project is a heading and
+every session one row under it, in columns every row of the radar shares.
+
+```text
+   agent-radar
+ ❯ ⚙ ❀ gentle-shell     claude-opus-5-5      ejecutando  <1m
+     ├ scout                                 trabajando
+     └ review-risk                            en reposo
+   ◆ ⬡ codex            gpt-5.3-codex    espera permiso   3m
+
+   voybus
+   ○ ✻ claude «revisor» • +2  opus-5-5        en reposo   9m
+```
+
+- A row: the state glyph in the state's colour (`●` works, `⚙` a tool, `◆` waits for a permission, `✕` an error, `○`
+  rests or has no telemetry), the agent's brand glyph and name (bold in its colour while it is active, quiet while it
+  rests), the name this computer gave its terminal, the «unread» dot, `+N` sub-agents (amber when one waits for a
+  permission, ruby when one failed), its model (the agent's own name is not said twice: `opus-5-5` beside `claude`;
+  Gentle Shell keeps the whole name), what it does in a word or two (`roster::word`: trabajando, ejecutando, espera
+  permiso, en reposo, con error, abierta, cerrada, sin host) and how long ago it last moved (`<1m`, `18m`, `2h05`, `3d`).
+- Sub-agents are a count until their session, or one of them, is selected; then they are listed under it by the role
+  they were launched as, each with what it does.
+- A panel too narrow for every column gives up, in this order: part of the model, the model, part of the name, the
+  state word (its glyph stays), the age. A row is at most 60 cells wide; a panel wide enough for every column of several
+  lists puts the projects side by side (top to bottom, then left to right), and which list a project is in never
+  depends on the selection.
+- The selected row has the `❯` cursor and the tinted band across the whole row; a click anywhere on a row selects it.
+  The keys, folding, the filter, `!`, Alt+N and the detail panel work on the same lines as before.
+- The panel sits on the canvas like the panels beside it: the night sky and its stars are AETHER's panel alone.
+- The help window's first section is «Leyenda del radar» (`legend.rs`), its samples drawn by `roster.rs` itself.

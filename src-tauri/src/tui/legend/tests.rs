@@ -3,18 +3,17 @@ use crate::tui::tree::{header_id, tree};
 use ratatui::style::Modifier;
 use std::collections::HashSet;
 
-/// The legend section of the help window as S8 draws it: the sample, then what it means, from the same column on every row.
-const ROWS: [&str; 9] = [
-    "  ✻ claude               una sesión que trabaja",
-    "  ◈ deepseek 50 min      una en reposo, y hace cuánto",
-    "  espera permiso · 3 min necesita tu respuesta",
-    "  error · 4 min          terminó con un error",
-    "  ∗                      un subagente (rubí: falló)",
-    "  ·                      une las sesiones de un proyecto",
-    "  proyecto · 2 sesiones  un proyecto plegado",
-    // terminal-manager S8: the badge of a session that needs the user, and the «unread» dot.
-    "  ◆ ✕                    te necesita: espera permiso o falló",
-    "  •                      algo nuevo que aún no has visto",
+/// The legend section of the help window: the sample, then what it means, from the same column on every row.
+const ROWS: [&str; 8] = [
+    "  ● ✻ claude        trabajando  <1m  una sesión que trabaja",
+    "  ⚙ ⬡ codex         ejecutando  <1m  ejecuta una herramienta",
+    "  ◆ ϟ opencode  espera permiso   3m  necesita tu respuesta",
+    "  ✕ ✦ agy            con error   4m  terminó con un error",
+    "  ○ ◈ deepseek       en reposo  50m  en reposo, y hace cuánto",
+    "  +2                                 subagentes: se listan al seleccionar su sesión",
+    // terminal-manager S8: the «unread» dot.
+    "  •                                  algo nuevo que aún no has visto",
+    "  proyecto · 2 sesiones              un proyecto plegado",
 ];
 
 fn text(spans: &[Span]) -> String {
@@ -22,20 +21,19 @@ fn text(spans: &[Span]) -> String {
 }
 
 #[test]
-fn the_section_is_the_one_of_the_mock_up_word_for_word() {
+fn the_section_names_every_mark_of_the_list_word_for_word() {
     let drawn: Vec<String> = lines().iter().map(|line| text(&line.spans)).collect();
     assert_eq!(drawn, ROWS);
-    // One row per mark of the sky, each with its explanation.
+    // One row per mark of the radar, each with its explanation.
     assert_eq!(rows().len(), ROWS.len());
     assert!(rows().iter().all(|(sample, what)| !text(sample).trim().is_empty() && !what.is_empty()));
 }
 
 #[test]
-fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
-    // A sky that holds everything the legend names: a working star with a sub-agent, a resting one with something
-    // unseen, a permission wait and an error in one project (so its stars are joined by dots), and a folded project of
-    // two sessions.
-    let star = |id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64| RadarRow {
+fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
+    // A radar that holds everything the legend names: a session at work with two sub-agents, one with a tool open, a
+    // permission wait, an error, a resting one with something unseen, and a folded project of two sessions.
+    let session = |id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64| RadarRow {
         id: id.into(),
         depth,
         agent: agent.into(),
@@ -51,35 +49,45 @@ fn every_sample_is_a_piece_of_a_real_sky_with_the_style_the_sky_gives_it() {
         alias: None,
     };
     let fleet = vec![
-        star("c", 0, "claude", "p", "working", 0),
-        star("c1", 1, "claude", "p", "working", 0),
-        RadarRow { unread: true, ..star("d", 0, "deepseek", "p", "idle", 50) },
-        star("x", 0, "codex", "p", "waiting-permission", 3),
-        star("a", 0, "agy", "p", "error", 4),
-        star("f1", 0, "claude", "proyecto", "working", 5),
-        star("f2", 0, "claude", "proyecto", "working", 6),
+        session("c", 0, "claude", "p", "working", 0),
+        session("k", 0, "claude", "p", "working", 0),
+        session("k1", 1, "claude", "p", "working", 0),
+        session("k2", 1, "claude", "p", "working", 0),
+        session("x", 0, "codex", "p", "running-tool", 0),
+        session("o", 0, "opencode", "p", "waiting-permission", 3),
+        session("a", 0, "agy", "p", "error", 4),
+        RadarRow { unread: true, ..session("d", 0, "deepseek", "p", "idle", 50) },
+        session("d2", 0, "deepseek", "p", "idle", 50),
+        session("f1", 0, "claude", "proyecto", "working", 5),
+        session("f2", 0, "claude", "proyecto", "working", 6),
     ];
     let folded: HashSet<String> = [header_id(Some("proyecto"))].into();
-    let sky = sky::sky(&tree(&fleet, &folded), None, 200);
-    let in_the_sky: Vec<&Span> = sky.marks.iter().flat_map(|mark| &mark.spans).collect();
+    let list = roster::roster(&tree(&fleet, &folded), None, 200);
+    let on_the_radar: Vec<&Span> = list.marks.iter().flat_map(|mark| &mark.spans).collect();
     for (sample, what) in rows() {
         let drawn: Vec<&Span> = sample.iter().filter(|span| !span.content.trim().is_empty()).collect();
         assert!(!drawn.is_empty(), "{what}");
         for span in drawn {
-            assert!(in_the_sky.contains(&span), "{what}: {span:?} is not drawn like this anywhere in the sky");
+            assert!(on_the_radar.contains(&span), "{what}: {span:?} is not drawn like this anywhere on the radar");
         }
     }
-    // And those styles are the ones S8 names, so a change of the sky's look is seen here too.
+    // And those styles are the ones the list is read by, so a change of its look is seen here too.
     let style_of = |needle: &str| rows().into_iter().flat_map(|(sample, _)| sample).find(|span| span.content.contains(needle)).unwrap_or_else(|| panic!("{needle}")).style;
-    assert_eq!(style_of("✻ claude"), Style::new().fg(theme::identity("claude").color).add_modifier(Modifier::BOLD), "the working star: its brand colour, bold");
-    assert_eq!(style_of("◈ deepseek"), Style::new().fg(theme::MUTED), "the resting star: muted");
-    assert_eq!(style_of("50 min"), Style::new().fg(theme::MUTED));
+    let brand = |agent: &str| Style::new().fg(theme::identity(agent).color);
+    assert_eq!(style_of("✻"), brand("claude").add_modifier(Modifier::BOLD), "a session at work: its brand glyph, bold");
+    assert_eq!(style_of(" claude"), brand("claude").add_modifier(Modifier::BOLD), "and its name in its brand colour, bold");
+    assert_eq!(style_of("◈"), brand("deepseek"), "a resting one keeps its brand glyph");
+    assert_eq!(style_of(" deepseek"), Style::new().fg(theme::MUTED), "and its name is quiet");
+    assert_eq!(style_of("50m"), Style::new().fg(theme::MUTED));
+    assert_eq!(style_of("trabajando"), Style::new().fg(theme::EMERALD));
+    assert_eq!(style_of("ejecutando"), Style::new().fg(theme::CYAN));
     assert_eq!(style_of("espera permiso"), Style::new().fg(theme::AMBER));
-    assert_eq!(style_of("error"), Style::new().fg(theme::RUBY));
-    assert_eq!(style_of(sky::SATELLITE), Style::new().fg(theme::MUTED));
-    assert_eq!(style_of("◆"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD), "the badge of a permission wait");
-    assert_eq!(style_of("✕"), Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD), "the badge of an error");
-    assert_eq!(style_of(sky::UNREAD), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD), "the unread dot");
+    assert_eq!(style_of("con error"), Style::new().fg(theme::RUBY));
+    assert_eq!(style_of("en reposo"), Style::new().fg(theme::MUTED));
+    assert_eq!(style_of("◆"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD), "the glyph of a permission wait");
+    assert_eq!(style_of("✕"), Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD), "the glyph of an error");
+    assert_eq!(style_of("+2"), Style::new().fg(theme::MUTED), "the count of sub-agents");
+    assert_eq!(style_of(roster::UNREAD), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD), "the unread dot");
 }
 
 #[test]

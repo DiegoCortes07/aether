@@ -42,7 +42,7 @@ mod mention;
 mod radar;
 mod shell;
 mod search;
-mod sky;
+mod roster;
 mod sprite;
 mod theme;
 mod terminal_view;
@@ -280,6 +280,9 @@ struct Content {
     filter: Option<FilterView>,
     /// The hosted terminals that are alive, for the status bar (terminal-manager S14).
     agents: usize,
+    /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
+    /// nothing was read.
+    observed: bool,
 }
 
 /// What the radar says about its filter (terminal-manager S8): the query, and how many root sessions of the radar's
@@ -691,10 +694,11 @@ impl Board {
         true
     }
 
-    /// Gives the sub-agents of the open constellation (the selected star's, or the one the selected sub-agent belongs to)
-    /// the role they were launched as, for the sky to list them by (tui-constelacion S3). The roles are the engine's own
-    /// reading (`aether::agents::observed`), the one the detail panel shows: taken from `session` when the star itself is
-    /// selected, read once for the star otherwise. Nothing is read for a star without sub-agents or a project header.
+    /// Gives the sub-agents listed on the radar (the selected session's, or those of the session the selected sub-agent
+    /// belongs to) the role they were launched as, for the list to name them by (tui-constelacion S3, tui-remodel S1).
+    /// The roles are the engine's own reading (`aether::agents::observed`), the one the detail panel shows: taken from
+    /// `session` when the session itself is selected, read once for it otherwise. Nothing is read for a session without
+    /// sub-agents or a project header.
     fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], session: Option<&detail::Model>, now: u64) {
         fn collect(subs: &[detail::Sub], roles: &mut std::collections::HashMap<String, String>) {
             for sub in subs {
@@ -839,7 +843,7 @@ impl Board {
             name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
         };
         let radar_text = tree.iter().map(named).collect();
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents };
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents, observed: true };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -2673,11 +2677,11 @@ fn help_bounds(area: Rect, state: &State, attached: Option<&terminal_view::Attac
 }
 
 /// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
-/// sky (`sky.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
+/// list (`roster.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
 /// a click lands on what the last frame showed.
 struct RadarView {
     header_rows: usize,
-    sky: sky::Sky,
+    list: roster::Roster,
     scroll: usize,
     room: usize,
 }
@@ -2685,14 +2689,16 @@ struct RadarView {
 fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let sky = sky::sky(&content.tree, content.selected, width);
-    let scroll = sky::scroll(&sky, room);
-    RadarView { header_rows, sky, scroll, room }
+    let list = roster::roster(&content.tree, content.selected, width);
+    let scroll = roster::scroll(&list, room);
+    RadarView { header_rows, list, scroll, room }
 }
 
 /// The radar filter (terminal-manager S8): how the radar's border names it, and what the radar says when it leaves nothing.
 const FILTER_WORD: &str = "filtro";
 const NO_MATCH: &str = "sin coincidencias";
+/// What the radar says when the board lists no session (tui-remodel S5: only the projects with an active one are listed).
+const NO_SESSIONS: &str = "sin sesiones activas · n inicia un agente";
 
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
@@ -2703,10 +2709,10 @@ fn radar_count(content: &Content) -> Option<String> {
     (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(sessions, "sesión", "sesiones")))
 }
 
-/// The radar panel (tui-constelacion S3): the night sky of AETHER's panel on every cell, the incomplete-data notice on
-/// its first row when the mirror is not live, then the constellations of `sky.rs`. The bottom border counts what is on
-/// the radar and, when the sky is taller than the panel, says that there is more above or below. With nothing to show
-/// it reads «sin lectura», quietly.
+/// The radar panel (tui-remodel S1): the incomplete-data notice on its first row when the mirror is not live, then the
+/// list of `roster.rs`, on the canvas like the panels beside it. The bottom border counts what is on the radar and,
+/// when the list is taller than the panel, says that there is more above or below. With nothing to show it says so,
+/// quietly: «sin lectura» with no board behind it, «sin sesiones activas» when the board lists none (S5).
 fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
@@ -2715,7 +2721,7 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     if let Some(count) = radar_count(content) {
         block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
     }
-    let more = match (view.scroll > 0, view.sky.height > view.scroll + view.room) {
+    let more = match (view.scroll > 0, view.list.height > view.scroll + view.room) {
         (true, true) => Some("↑ ↓ más"),
         (true, false) => Some("↑ más"),
         (false, true) => Some("↓ más"),
@@ -2732,31 +2738,23 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     }
     frame.render_widget(block, area);
     let buf = frame.buffer_mut();
-    universe::paint_sky(buf, inner);
     if let Some(header) = &content.header {
         buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
     }
     let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
     if content.tree.is_empty() {
-        let empty = if content.filter.is_some() { NO_MATCH } else { SIN_LECTURA };
+        let empty = if content.filter.is_some() { NO_MATCH } else if content.observed { NO_SESSIONS } else { SIN_LECTURA };
         if top < inner.y + inner.height {
-            buf.set_line(inner.x, top, &Line::styled(empty, quiet), inner.width);
+            buf.set_line(inner.x + 1, top, &Line::styled(empty, quiet), inner.width.saturating_sub(1));
         }
         return;
     }
-    for mark in &view.sky.marks {
+    for mark in &view.list.marks {
         let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
         if x >= inner.width {
             continue;
         }
-        let y = top + row as u16;
-        // No star of the background touches a mark: the cell before it and the cell after it are plain night, so a
-        // name never reads as «claude·».
-        let after = u16::try_from(mark.x + mark.width()).ok().filter(|after| *after < inner.width);
-        for clear in x.checked_sub(1).into_iter().chain(after) {
-            buf[(inner.x + clear, y)].set_symbol(" ");
-        }
-        buf.set_line(inner.x + x, y, &Line::from(mark.spans.clone()), inner.width - x);
+        buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans.clone()), inner.width - x);
     }
 }
 

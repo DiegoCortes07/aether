@@ -2,7 +2,7 @@
 //! in, lines out. The classification stays `assistant::session_rows` (through `radar::radar_rows`, S13); the tree only
 //! regroups and counts it, it never reads an event.
 //!
-//! Since tui-constelacion S3 the radar panel draws these lines as a sky (`sky.rs`): the lines, their order and their
+//! The radar panel draws these lines as an aligned list (`roster.rs`, tui-remodel S1): the lines, their order and their
 //! ids are what is selected, folded and clicked, and `line()` stays the text model the board compares to decide
 //! whether the screen changed. The tree below is that model as text; `spans` is its old drawing, kept for the tests.
 //!
@@ -79,7 +79,7 @@ pub(super) fn is_working(state: &str) -> bool {
 
 /// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission, at any depth (nothing moves
 /// until it is answered), or it is a session that ended in an error. A failed sub-agent is its parent's business: the
-/// sky marks it, but it is not an alert of its own.
+/// radar marks it, but it is not an alert of its own.
 pub(super) fn needs_user(row: &RadarRow) -> bool {
     row.state == "waiting-permission" || (row.state == "error" && row.depth == 0)
 }
@@ -104,7 +104,7 @@ fn counters(active: usize, resting: usize) -> String {
 }
 
 /// The identity part of a session line.
-#[cfg_attr(not(test), allow(dead_code))] // the colours are read by `spans`, which only the tests draw since the sky
+#[cfg_attr(not(test), allow(dead_code))] // the colours are read by `spans`, which only the tests draw since the radar is drawn by `roster.rs`
 struct Who {
     /// `❀ gentle-shell`, `✻ claude` or `✻ subagente`, in `color`.
     text: String,
@@ -186,7 +186,7 @@ impl TreeLine {
     /// The line as drawn: a `❯ ` (bright cyan, bold) or two-space gutter, then `line()` styled: the project name bold
     /// with its active count in emerald, a session's name in its brand colour, its state in the state's colour, and the
     /// connectors, separators and ages muted. The selected line has the tinted background across the row (never REVERSED).
-    #[cfg(test)] // the radar panel draws the sky of `sky.rs` since tui-constelacion S3; this stays as the S20 reference the tests pin
+    #[cfg(test)] // the radar panel draws the list of `roster.rs` (tui-remodel S1); this stays as the S20 reference the tests pin
     pub(super) fn spans(&self, selected: bool) -> Line<'static> {
         // Secondary text: muted, and one step lighter on the tinted background of the selected row so it stays readable.
         let muted = Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED });

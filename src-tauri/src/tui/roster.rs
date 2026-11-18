@@ -1,0 +1,503 @@
+//! The list of the radar (tui-remodel S1): every project is a heading and every session one aligned row under it.
+//! Pure: the tree lines of `tree.rs` in, positioned rows out. Nothing is classified here; the lines, their order, their
+//! ids and what is selected are the tree's, so the keys and the mouse keep working on the same list.
+//!
+//! ```text
+//!  agent-radar
+//!  ❯ ● ✻ claude        opus-5-5       trabajando    2m
+//!      ├ Explore                      trabajando
+//!      └ review-risk                   en reposo
+//!    ◆ ⬡ codex         gpt-5.3    espera permiso    5m
+//!    ○ ❀ gentle-shell «revisor»        en reposo   18m
+//!
+//!  voybus
+//!    ● ✦ agy           gemini-3.8     trabajando   <1m
+//!    ○ ✻ claude +2     sonnet-5-5      en reposo    9m
+//! ```
+//!
+//! A row. The state glyph in the state's colour (`theme::state_glyph`), the agent's brand glyph and its name (bright
+//! and bold while the session is active, quiet while it rests), the name this computer gave its terminal (`«revisor»`),
+//! the «unread» dot `•`, how many sub-agents it has (`+2`, amber or ruby when one of them needs a look), then its model,
+//! what it does in a word or two (`word`) and how long ago it last moved (`age`). The state is written, so nothing has
+//! to be read from brightness alone; only what needs a look takes amber or ruby.
+//!
+//! Sub-agents. Closed, a session says how many it has. While it, or one of them, is selected they are listed under it
+//! by the role they were launched as (`RadarRow::role`, or «subagente») with what each one does.
+//!
+//! Columns. Every row of the radar shares the same columns, as wide as the widest cell needs. A panel too narrow for
+//! all of them gives up, in this order: part of the model, the model, part of the name, the state word (its glyph
+//! stays), the age. A panel much wider than the rows keeps them together at its left (`MAX_WIDTH`), and one wide enough
+//! to show every column of several lists puts the projects side by side, in the tree's order, top to bottom and then
+//! left to right; which list a project is in never depends on what is selected.
+//!
+//! Every tree line in view has exactly one row that carries its index (`Mark::line`), so each one can be selected and
+//! clicked; the selected one has the `❯` cursor and the tinted band across its row. The result may be taller than the
+//! panel: `scroll` keeps the selection in view.
+//!
+//! The legend (`legend.rs`) explains these marks with sample rows it draws through `roster`, `project`, `kids` and
+//! `unread`, the functions the list is drawn with: that is why they are visible to it, and why a mark has one look.
+use super::radar::{clean, RadarRow};
+use super::theme;
+use super::tree::{is_active, TreeLine, CURSOR};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_FIELD: usize = 40;
+/// Cells left free at the left edge of the panel.
+const MARGIN: usize = 1;
+/// The cursor's gutter, the state glyph and the cell after it: what comes before the name on every session row.
+const LEFT: usize = 4;
+/// The cell left free after the last column.
+const END: usize = 1;
+/// Cells between two columns of a row.
+const GAP: usize = 2;
+/// The widest a name and a model are drawn, and the narrowest they are cut to before their column gives way.
+const NAME_MAX: usize = 30;
+const NAME_MIN: usize = 8;
+const MODEL_MAX: usize = 22;
+const MODEL_MIN: usize = 8;
+/// The widest a row is stretched to: past this the age would sit too far from its name to be read as one row.
+const MAX_WIDTH: usize = 60;
+/// Cells between two lists of projects that stand side by side.
+const GAP_X: usize = 4;
+/// Rows between two projects.
+const GAP_Y: usize = 1;
+/// What a sub-agent is called when nothing named what it was launched as.
+const NO_ROLE: &str = "subagente";
+/// The «unread» dot (terminal-manager S8): what the session did since the user last selected it is not seen yet.
+pub(super) const UNREAD: &str = "•";
+
+/// One row of the list at a cell of the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Mark {
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) spans: Vec<Span<'static>>,
+    /// The tree line a click on this row picks.
+    pub(super) line: Option<usize>,
+}
+
+impl Mark {
+    pub(super) fn width(&self) -> usize {
+        cells(&self.spans)
+    }
+}
+
+/// The whole list for one width, before scrolling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Roster {
+    pub(super) marks: Vec<Mark>,
+    /// Rows the list takes.
+    pub(super) height: usize,
+    /// The rows of the selected line.
+    pub(super) selected: Option<Range<usize>>,
+}
+
+/// The first row to draw so that a panel of `height` rows shows the selection: the top while it fits, else scrolled
+/// just enough to bring its last row in.
+pub(super) fn scroll(list: &Roster, height: usize) -> usize {
+    if height == 0 || list.height <= height {
+        return 0;
+    }
+    list.selected.as_ref().map_or(0, |rows| rows.end.saturating_sub(height).min(list.height - height))
+}
+
+/// What a session does, in the fewest words a column takes (the detail panel says it in full, `radar::state_word`).
+pub(super) fn word(state: &str) -> &'static str {
+    match state {
+        "working" => "trabajando",
+        "running-tool" => "ejecutando",
+        "waiting-permission" => "espera permiso",
+        "idle" => "en reposo",
+        "error" => "con error",
+        "ended" => "terminada",
+        "host-alive" => "abierta",
+        "host-exited" => "cerrada",
+        "host-stale" => "sin host",
+        _ => "desconocido",
+    }
+}
+
+/// How long ago, in a column's width: «<1m», «18m», «2h05», «3d».
+pub(super) fn age(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "<1m".to_owned(),
+        1..=59 => format!("{minutes}m"),
+        60..=1_439 => format!("{}h{:02}", minutes / 60, minutes % 60),
+        _ => format!("{}d", minutes / 1_440),
+    }
+}
+
+/// The model of a session as its column shows it: the agent's own name is not said twice («opus-5-5» beside «claude»).
+/// A Gentle Shell session keeps the whole name, which is what says whose model it runs.
+fn model(row: &RadarRow) -> String {
+    let Some(model) = row.model.as_deref() else { return String::new() };
+    let model = clean(model, 80);
+    let own = format!("{}-", row.agent);
+    match model.strip_prefix(&own).filter(|rest| !rest.is_empty() && row.source.as_deref() != Some("gentle-shell")) {
+        Some(rest) => rest.to_owned(),
+        None => model,
+    }
+}
+
+fn cells(spans: &[Span]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+fn wide(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn blank(cells: usize) -> Span<'static> {
+    Span::raw(" ".repeat(cells))
+}
+
+fn gutter(selected: bool) -> Span<'static> {
+    if selected { Span::styled(CURSOR, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") }
+}
+
+/// The selected row wears the tinted band on every cell it has (never REVERSED).
+fn banded(mut spans: Vec<Span<'static>>, selected: bool) -> Vec<Span<'static>> {
+    if selected {
+        for span in &mut spans {
+            span.style = span.style.bg(theme::SELECTED_BG);
+        }
+    }
+    spans
+}
+
+/// Secondary text: muted, and one step lighter on the band of the selected row so it stays readable.
+fn quiet(selected: bool) -> Style {
+    Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED })
+}
+
+/// The colour that says a session needs a look, when it does.
+fn alert_colour(state: &str) -> Option<Color> {
+    match state {
+        "waiting-permission" => Some(theme::AMBER),
+        "error" => Some(theme::RUBY),
+        _ => None,
+    }
+}
+
+/// The colour a state is said in: its own while the session is doing or needing something, quiet while it rests.
+fn state_style(state: &str, selected: bool) -> Style {
+    match theme::state_glyph(state) {
+        (_, colour) if colour == theme::MUTED => quiet(selected),
+        (_, colour) => Style::new().fg(colour),
+    }
+}
+
+/// The state glyph at the start of a row: bold when it is what calls for the user (◆ a permission wait, ✕ an error).
+fn glyph(state: &str, selected: bool) -> Span<'static> {
+    let style = state_style(state, selected);
+    Span::styled(theme::state_glyph(state).0, if alert_colour(state).is_some() { style.add_modifier(Modifier::BOLD) } else { style })
+}
+
+/// A project: the gutter, its name (brighter while the selection is `inside` it) and, when it is folded, how many
+/// sessions it `hides`. `picked` is the project line itself being the selected one.
+pub(super) fn project(name: &str, hides: Option<usize>, inside: bool, picked: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![gutter(picked), Span::styled(name.to_owned(), Style::new().fg(if inside { theme::TEXT } else { theme::NEUTRAL }).add_modifier(Modifier::BOLD))];
+    if let Some(sessions) = hides {
+        spans.push(Span::styled(format!(" · {sessions} {}", if sessions == 1 { "sesión" } else { "sesiones" }), quiet(picked)));
+    }
+    spans
+}
+
+/// The «unread» dot, bright cyan like the keys and the cursor.
+pub(super) fn unread() -> Span<'static> {
+    Span::styled(UNREAD, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))
+}
+
+/// How many sub-agents a session has, while they are not listed under it: quiet, or the colour of the one that needs a
+/// look (a permission wait before an error: it is what stops the work).
+pub(super) fn kids(kids: &[&RadarRow], selected: bool) -> Span<'static> {
+    let waits = |state: &str| kids.iter().any(|kid| kid.state == state);
+    let style = match (waits("waiting-permission"), waits("error")) {
+        (true, _) => Style::new().fg(theme::AMBER),
+        (false, true) => Style::new().fg(theme::RUBY),
+        (false, false) => quiet(selected),
+    };
+    Span::styled(format!("+{}", kids.len()), style)
+}
+
+/// A root session and the sub-agents under it, with the text of its cells.
+struct Family<'a> {
+    /// Its tree line.
+    at: usize,
+    row: &'a RadarRow,
+    /// Its sub-agents: tree line, row, and whether each closes its branch.
+    kids: Vec<(usize, &'a RadarRow, bool)>,
+    /// The session or one of its sub-agents is selected: they are listed under it.
+    open: bool,
+    /// Its name and, after it, the name this computer gave its terminal.
+    label: String,
+    model: String,
+    age: String,
+}
+
+impl Family<'_> {
+    /// The marks after the name: the «unread» dot and, closed, the count of its sub-agents.
+    fn extras(&self, selected: bool) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        if self.row.unread {
+            spans.extend([Span::raw(" "), unread()]);
+        }
+        if !self.open && !self.kids.is_empty() {
+            let rows: Vec<&RadarRow> = self.kids.iter().map(|(_, kid, _)| *kid).collect();
+            spans.extend([Span::raw(" "), kids(&rows, selected)]);
+        }
+        spans
+    }
+
+    /// Cells its name cell takes when nothing is cut: the brand glyph, the name and the marks.
+    fn who_width(&self) -> usize {
+        2 + wide(&self.label) + cells(&self.extras(false))
+    }
+}
+
+/// One project of the tree: its header line, when it has one, and its sessions.
+struct Project<'a> {
+    header: Option<(usize, &'a TreeLine)>,
+    families: Vec<Family<'a>>,
+    /// The selection is on its header or on one of its lines.
+    inside: bool,
+}
+
+fn session(line: &TreeLine) -> Option<(&RadarRow, bool)> {
+    match line {
+        TreeLine::Session { row, last } => Some((row, *last)),
+        TreeLine::Header { .. } => None,
+    }
+}
+
+/// The tree as projects of families. A sub-agent with no session above it in its project is listed as a session.
+fn projects(tree: &[TreeLine], selected: Option<usize>) -> Vec<Project<'_>> {
+    let mut out: Vec<Project> = Vec::new();
+    let mut at = 0;
+    while at < tree.len() {
+        let end = (at + 1..tree.len()).find(|&j| tree[j].is_header()).unwrap_or(tree.len());
+        let mut project = Project { header: tree[at].is_header().then(|| (at, &tree[at])), families: Vec::new(), inside: selected.is_some_and(|s| (at..end).contains(&s)) };
+        let mut line = at + usize::from(project.header.is_some());
+        while line < end {
+            let Some((row, _)) = session(&tree[line]) else { break };
+            let next = (line + 1..end).find(|&j| session(&tree[j]).is_some_and(|(r, _)| r.depth == 0)).unwrap_or(end);
+            let kids: Vec<(usize, &RadarRow, bool)> = (line + 1..next).filter_map(|j| session(&tree[j]).map(|(kid, last)| (j, kid, last))).collect();
+            let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
+            let label = match row.alias.as_deref() {
+                Some(alias) => format!("{name} «{alias}»"),
+                None => name,
+            };
+            project.families.push(Family { at: line, row, kids, open: selected.is_some_and(|s| (line..next).contains(&s)), label, model: model(row), age: age(row.age_ms) });
+            line = next;
+        }
+        out.push(project);
+        at = end;
+    }
+    out
+}
+
+/// The cells each column of a session row takes; zero is a column the panel has no room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    name: usize,
+    model: usize,
+    state: usize,
+    age: usize,
+}
+
+impl Columns {
+    /// Cells a row with these columns needs.
+    fn total(self) -> usize {
+        let with_gap = |column: usize| if column == 0 { 0 } else { GAP + column };
+        LEFT + self.name + with_gap(self.model) + with_gap(self.state) + with_gap(self.age) + END
+    }
+
+    /// The columns every row of `projects` shares when nothing is cut: as wide as the widest cell.
+    fn natural(projects: &[Project]) -> Columns {
+        let families = || projects.iter().flat_map(|p| &p.families);
+        let states = families().flat_map(|f| std::iter::once(f.row.state).chain(f.kids.iter().filter(|_| f.open).map(|(_, kid, _)| kid.state)));
+        Columns {
+            name: families().map(Family::who_width).max().unwrap_or(0).min(NAME_MAX),
+            model: families().map(|f| wide(&f.model)).max().unwrap_or(0).min(MODEL_MAX),
+            state: states.map(|state| wide(word(state))).max().unwrap_or(0),
+            age: families().map(|f| wide(&f.age)).max().unwrap_or(0),
+        }
+    }
+
+    /// These columns in `width` cells: what does not fit gives way in the order the module says.
+    fn fit(self, width: usize) -> Columns {
+        if self.total() <= width {
+            return self;
+        }
+        // Part of the model, then all of it.
+        let bare = Columns { model: 0, ..self };
+        if self.model > 0 && bare.total() + GAP + MODEL_MIN <= width {
+            return Columns { model: width - bare.total() - GAP, ..self };
+        }
+        // Part of the name, then the state word, then the age.
+        let narrowed = |columns: Columns| {
+            let rest = Columns { name: 0, ..columns }.total();
+            (rest + NAME_MIN.min(self.name) <= width).then(|| Columns { name: self.name.min(width - rest), ..columns })
+        };
+        narrowed(bare)
+            .or_else(|| narrowed(Columns { state: 0, ..bare }))
+            .unwrap_or(Columns { name: self.name.min(width.saturating_sub(LEFT + END)), model: 0, state: 0, age: 0 })
+    }
+}
+
+/// `text` in at most `room` cells, cut with «…».
+fn cut(text: &str, room: usize) -> String {
+    if wide(text) <= room { text.to_owned() } else { clean(text, room.max(1)) }
+}
+
+/// The right end of a row: the state word and the age, each at the right of its column, and the free cell after them.
+fn tail(columns: Columns, state: &str, age: Option<&str>, selected: bool) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if columns.state > 0 {
+        let said = word(state);
+        spans.push(blank(columns.state.saturating_sub(wide(said))));
+        spans.push(Span::styled(said, state_style(state, selected)));
+    }
+    // The gap before the age is the one after the state word; without that column the row's own gap is enough.
+    let gap = if columns.state > 0 { GAP } else { 0 };
+    match age {
+        Some(age) if columns.age > 0 => {
+            spans.push(blank(gap + columns.age.saturating_sub(wide(age))));
+            spans.push(Span::styled(age.to_owned(), quiet(selected)));
+        }
+        None if columns.age > 0 => spans.push(blank(gap + columns.age)),
+        _ => {}
+    }
+    spans.push(blank(END));
+    spans
+}
+
+/// `left` and `right` as one row of `width` cells, with at least a gap between them when both say something.
+fn joined(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize, selected: bool) -> Vec<Span<'static>> {
+    let gap = if cells(&right) > END { GAP } else { 0 };
+    left.push(blank(width.saturating_sub(cells(&left) + cells(&right)).max(gap)));
+    left.extend(right);
+    banded(left, selected)
+}
+
+/// The row of a root session in `width` cells.
+fn session_row(family: &Family, columns: Columns, width: usize, selected: bool) -> Vec<Span<'static>> {
+    let row = family.row;
+    let who = theme::identity_of(&row.agent, row.source.as_deref());
+    let active = is_active(row.state);
+    let brand = Style::new().fg(who.color);
+    let name = if active { brand.add_modifier(Modifier::BOLD) } else { quiet(selected) };
+    let extras = family.extras(selected);
+    let label = cut(&family.label, columns.name.saturating_sub(2 + cells(&extras)));
+    let mut spans = vec![gutter(selected), glyph(row.state, selected), Span::raw(" ")];
+    spans.push(Span::styled(who.icon, if active { brand.add_modifier(Modifier::BOLD) } else { brand }));
+    spans.push(Span::styled(format!(" {label}"), name));
+    spans.extend(extras);
+    if columns.model > 0 {
+        spans.push(blank((LEFT + columns.name + GAP).saturating_sub(cells(&spans))));
+        spans.push(Span::styled(cut(&family.model, columns.model), quiet(selected)));
+    }
+    joined(spans, tail(columns, row.state, Some(&family.age), selected), width, selected)
+}
+
+/// The row of a sub-agent listed under its session: the branch, the role it was launched as, and what it does in the
+/// state column. One that needs a look says so in its colour, on the branch too when the word has no room.
+fn kid_row(kid: &RadarRow, last: bool, columns: Columns, width: usize, selected: bool) -> Vec<Span<'static>> {
+    let text = Style::new().fg(match (selected, kid.state == "idle") {
+        (true, false) => theme::TEXT,
+        (false, true) => theme::MUTED,
+        _ => theme::NEUTRAL,
+    });
+    let branch = alert_colour(kid.state).map_or(quiet(selected), |colour| Style::new().fg(colour));
+    let right = tail(columns, kid.state, None, selected);
+    let indent = 2 * kid.depth;
+    let room = width.saturating_sub(2 + indent + 2 + GAP + cells(&right));
+    let role = cut(kid.role.as_deref().unwrap_or(NO_ROLE), room);
+    let spans = vec![gutter(selected), blank(indent), Span::styled(if last { "└ " } else { "├ " }, branch), Span::styled(role, text)];
+    joined(spans, right, width, selected)
+}
+
+/// One project, before it is placed: its rows, the tree line each one carries, and the rows the selection takes.
+struct Block {
+    rows: Vec<(Vec<Span<'static>>, usize)>,
+    selected: Option<Range<usize>>,
+}
+
+fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize>) -> Block {
+    let mut out = Block { rows: Vec::new(), selected: None };
+    let push = |spans: Vec<Span<'static>>, line: usize, out: &mut Block| {
+        if selected == Some(line) {
+            out.selected = Some(out.rows.len()..out.rows.len() + 1);
+        }
+        out.rows.push((spans, line));
+    };
+    if let Some((at, TreeLine::Header { name, collapsed, sessions, .. })) = group.header {
+        let picked = selected == Some(at);
+        push(banded(project(name, collapsed.then_some(*sessions), group.inside, picked), picked), at, &mut out);
+    }
+    for family in &group.families {
+        push(session_row(family, columns, width, selected == Some(family.at)), family.at, &mut out);
+        if family.open {
+            for (at, kid, last) in &family.kids {
+                push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// The narrowest inner width that shows every column of `tree` whole, nothing cut and nothing stretched.
+pub(super) fn natural_width(tree: &[TreeLine]) -> usize {
+    MARGIN + Columns::natural(&projects(tree, None)).total()
+}
+
+/// The list of `tree` for an inner width of `width` cells, `selected` being the selected tree line.
+pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -> Roster {
+    let projects = projects(tree, selected);
+    if projects.is_empty() {
+        return Roster::default();
+    }
+    let room = width.saturating_sub(MARGIN);
+    // As many lists side by side as show every column whole, never more than there are projects. How many, and which
+    // projects each one takes, is decided with nothing selected: moving the selection opens and closes sessions, and
+    // a project must not change lists because of it.
+    let headings = tree.iter().filter_map(|line| match line {
+        TreeLine::Header { name, collapsed, sessions, .. } => Some(cells(&project(name, collapsed.then_some(*sessions), false, false)) + END),
+        TreeLine::Session { .. } => None,
+    });
+    let whole = headings.chain([Columns::natural(&self::projects(tree, None)).total()]).max().unwrap_or(0);
+    let lists = ((room + GAP_X) / (whole + GAP_X)).clamp(1, projects.len());
+    let list_width = (room.saturating_sub(GAP_X * (lists - 1))) / lists;
+    let columns = Columns::natural(&projects).fit(list_width);
+    let row_width = list_width.min(MAX_WIDTH.max(columns.total()));
+    // Top to bottom, then left to right: a list takes projects until it is as tall as an even share of them all.
+    let closed: Vec<usize> = projects.iter().map(|project| usize::from(project.header.is_some()) + project.families.len()).collect();
+    let share = closed.iter().map(|rows| rows + GAP_Y).sum::<usize>().div_ceil(lists);
+    let blocks: Vec<Block> = projects.iter().map(|project| block(project, columns, row_width, selected)).collect();
+    let mut out = Roster::default();
+    let (mut list, mut y, mut taken) = (0, 0, 0);
+    for (block, closed) in blocks.into_iter().zip(closed) {
+        if taken > 0 && taken + closed > share && list + 1 < lists {
+            list += 1;
+            (y, taken) = (0, 0);
+        }
+        taken += closed + GAP_Y;
+        if let Some(rows) = block.selected {
+            out.selected = Some(y + rows.start..y + rows.end);
+        }
+        let x = MARGIN + list * (list_width + GAP_X);
+        let rows = block.rows.len();
+        for (row, (spans, line)) in block.rows.into_iter().enumerate() {
+            out.marks.push(Mark { x, y: y + row, spans, line: Some(line) });
+        }
+        out.height = out.height.max(y + rows);
+        y += rows + GAP_Y;
+    }
+    out
+}

@@ -63,7 +63,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row(":", RADAR, "escribir un comando (alias de /)"),
     row("m", RADAR, "elegir proveedor y modelo"),
     row("!", RADAR, "ir al siguiente aviso"),
-    row("?", RADAR, "ayuda: la leyenda del cielo y todas las teclas"),
+    row("?", RADAR, "ayuda: la leyenda del radar y todas las teclas"),
     row("f", RADAR, "filtrar el radar por agente, proyecto, título o estado"),
     row("Esc", RADAR, "quitar el filtro del radar"),
     row("> / <", RADAR, "la terminal alojada siguiente o anterior"),

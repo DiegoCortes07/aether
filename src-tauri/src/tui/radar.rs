@@ -30,7 +30,7 @@
 //! Only `Action::Move`/`Action::Select` act, and the key state machine never emits them while the
 //! input has focus (S14), which `Selection::apply` relies on and the tests assert.
 //!
-//! S20: the radar panel shows the project tree of `tree.rs` (as a sky since tui-constelacion S3, `sky.rs`), whose lines
+//! S20: the radar panel shows the project tree of `tree.rs` (as an aligned list, `roster.rs`, tui-remodel S1), whose lines
 //! (project headers and sessions) are what is selected, so a selection id is a session id or a header id (`tree::header_id`). The first selection is the first
 //! session; while a header is selected the detail shows the project summary.
 use super::keys::{Action, Dir};
@@ -121,15 +121,15 @@ pub(super) struct RadarRow {
     pub(super) word: &'static str,
     pub(super) age_ms: u64,
     pub(super) open_tools: usize,
-    /// What a sub-agent was launched as (`Explore`, `general-purpose`, …), for the sky of an open constellation
+    /// What a sub-agent was launched as (`Explore`, `general-purpose`, …), for the radar's list of an open session
     /// (tui-constelacion S3). `radar_rows` leaves it empty: the board fills it from the engine's reading of the one
-    /// session whose constellation is open, never for the whole radar.
+    /// session whose sub-agents are listed, never for the whole radar.
     pub(super) role: Option<String>,
     /// Its observed activity changed since the user last selected it or had its terminal open (terminal-manager S8): the
-    /// sky draws an «unread» dot. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
+    /// list draws an «unread» dot. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
     pub(super) unread: bool,
     /// The name this computer gave its hosted terminal (`/alias`, `r`; terminal-manager S8), already one clean line:
-    /// the sky draws it after the program's name. `radar_rows` leaves it empty; the board fills it (`Board::rebuild`).
+    /// the list draws it after the program's name. `radar_rows` leaves it empty; the board fills it (`Board::rebuild`).
     pub(super) alias: Option<String>,
 }
 
