@@ -118,9 +118,11 @@
 //!    navigation it does nothing, as before.
 //!
 //! 21. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
-//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` forgets it once it
-//!    ended and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
-//!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` removes the selected
+//!    row from the radar (tui-remodel S4: `/hide` on a session Radar only observes, `/forget` on a hosted terminal that
+//!    ended, `/stop` on one that is alive) and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
+//!    `/stop`, `/restart`, `/forget`, `/hide`, `/alias`), so AETHER asks «sí» before any of its writes runs (hiding is a
+//!    reversible view flag: it runs at once). In the input, command
 //!    mode and the secret entry they are text (rule 5).
 //!
 //! 22. Chat search (terminal-manager S14): Ctrl+F in input focus (not in command mode) and in navigation focus opens a
@@ -256,8 +258,9 @@ pub(crate) enum Manage {
     Close,
     /// `R`: `/restart` on the selected hosted terminal.
     Restart,
-    /// `d`: `/forget` on the selected hosted terminal once it ended.
-    Forget,
+    /// `d`: the selected row leaves the radar (tui-remodel S4): `/hide` on a session Radar only observes, `/forget` on a
+    /// hosted terminal that ended, `/stop` on one that is alive.
+    Remove,
     /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
     Rename,
 }
@@ -1314,7 +1317,7 @@ impl State {
             KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
-            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Forget),
+            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Remove),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

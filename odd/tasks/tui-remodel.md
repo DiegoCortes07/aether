@@ -41,10 +41,10 @@ Runner: `cargo test --lib tui::` (src-tauri), full `cargo test --lib` at the end
 
 ## Tasks
 
-- [ ] T1 | S5 | inline | pending | A project is listed only while one of its sessions is active.
-- [ ] T2 | S1 | inline | pending | The radar panel draws the aligned list (`roster.rs`) in place of the sky; legend, mouse and docs follow.
-- [ ] T3 | S2 | inline | pending | The status bar says less.
-- [ ] T4 | S3 | inline | pending | One row of key hints, with fewer keys.
+- [x] T1 | S5 | inline | done | A project is listed only while one of its sessions is active (`tree::in_active_projects`, `radar::keeps_project`). RED: the three new tests failed to compile before the code; three pinned tests of a closed terminal alone in its project changed with the rule (L4). tui:: 1198 passed | commit: 18308df
+- [x] T2 | S1 | inline | done | The radar panel draws the aligned list (`roster.rs`) in place of the sky; legend, mouse and docs follow. 13 roster tests, 22 pinned tests of the sky's look rewritten for the list; rendered preview checked in a browser (L5). tui:: 1198 passed | commit: 5bceee6
+- [x] T3 | S2 | inline | done | The status bar says less: no engine label, no hosted-agent count, a quota only from 30 % left down. tui:: 1199 passed | commit: aca5318
+- [x] T4 | S3 | inline | done | One row of key hints, with fewer keys: the AETHER panel's footer lists none, `BAR_RADAR` and `BAR_ENTRADA` are short. tui:: 1199 passed | commit: 9662ecc
 - [ ] T5 | S4 | inline | pending | `d` removes any row of the radar; `/hide`, `/unhide`.
 
 Route evidence: one parent session, units that share `tui.rs`, `shortcuts.rs` and the pinned tests (not independent), so no

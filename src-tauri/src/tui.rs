@@ -1351,17 +1351,22 @@ where
     Ok(changed)
 }
 
-/// `x`, `R`, `d`, `r` on a row that no terminal of the host runs (an agent Radar only observes), and `n` with nothing to
+/// `x`, `R`, `r` on a row that no terminal of the host runs (an agent Radar only observes), `d` with no session selected,
+/// and `n` with nothing to
 /// start.
 const NOT_HOSTED_CLOSE: &str = "Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.";
 const NOT_HOSTED_RESTART: &str = "Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).";
-const NOT_HOSTED_FORGET: &str = "Esa fila no es una terminal que aloje Radar: solo olvido las que alojo, cuando ya terminaron.";
+const NOTHING_TO_REMOVE: &str = "Selecciona en el radar la sesión o la terminal que quieres quitar (d).";
 const NOT_HOSTED_RENAME: &str = "Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.";
 const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).";
 
-/// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8). `x` runs `/stop`, `R` `/restart` and `d` `/forget` on the
+/// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8, tui-remodel S4). `x` runs `/stop` and `R` `/restart` on the
 /// selected hosted terminal (its exact `t-` ref), as if typed, so AETHER asks «sí» first; on a row the host does not run,
-/// `x` on an ended terminal or `d` on an alive one, the chat says why and nothing runs. `n` opens the new-terminal picker
+/// or `x` on an ended terminal, the chat says why and nothing runs. `d` takes the selected row off the radar, whatever it
+/// is: a session Radar only observes is hidden (`/hide`: a view flag `/unhide` takes back, nothing erased, no process
+/// touched, so nothing is asked), a hosted terminal that ended is forgotten (`/forget`, AETHER asks «sí») and one that is
+/// alive is closed first (`/stop`, AETHER asks «sí»); with a project header selected the chat says what to select.
+/// `n` opens the new-terminal picker
 /// (`picker::Launcher`), whose Enter runs `/new`, and `r` the name prompt (`picker::Rename`), whose Enter runs `/alias`.
 /// Without a chat there is nobody to ask, so nothing happens. True when the screen changed.
 fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut Panel>) -> bool {
@@ -1382,9 +1387,12 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
         (keys::Manage::Close, None) => panel.tell(NOT_HOSTED_CLOSE.to_owned()),
         (keys::Manage::Restart, Some((id, _))) => panel.run_command_scoped(&format!("restart t-{id}"), session.as_deref()),
         (keys::Manage::Restart, None) => panel.tell(NOT_HOSTED_RESTART.to_owned()),
-        (keys::Manage::Forget, Some((id, false))) => panel.run_command_scoped(&format!("forget t-{id}"), session.as_deref()),
-        (keys::Manage::Forget, Some((id, true))) => panel.tell(format!("{}.", crate::assistant::actions::forget_alive(&id))),
-        (keys::Manage::Forget, None) => panel.tell(NOT_HOSTED_FORGET.to_owned()),
+        (keys::Manage::Remove, Some((id, false))) => panel.run_command_scoped(&format!("forget t-{id}"), session.as_deref()),
+        (keys::Manage::Remove, Some((id, true))) => panel.run_command_scoped(&format!("stop t-{id}"), session.as_deref()),
+        (keys::Manage::Remove, None) => match &session {
+            Some(id) => panel.run_command_scoped(&format!("hide {id}"), Some(id)),
+            None => panel.tell(NOTHING_TO_REMOVE.to_owned()),
+        },
         (keys::Manage::Rename, Some((id, _))) => {
             let what = board.selected_terminal().map(|s| {
                 let title = Some(radar::clean(&s.title, 30)).filter(|t| !t.is_empty() && *t != s.program);

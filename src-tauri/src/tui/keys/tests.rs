@@ -2397,7 +2397,7 @@ fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_d
 fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
     for (k, manage) in [
         (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
-        (ch('d'), Manage::Forget), (ch('r'), Manage::Rename),
+        (ch('d'), Manage::Remove), (ch('r'), Manage::Rename),
     ] {
         assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
     }

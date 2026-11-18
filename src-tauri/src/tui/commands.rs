@@ -50,7 +50,7 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 47] = [
+pub(crate) const COMMANDS: [Command; 50] = [
     Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -97,6 +97,10 @@ pub(crate) const COMMANDS: [Command; 47] = [
     Command { name: "prompt", usage: "/prompt [nombre | guardar <nombre>]", about: "tus prompts y comandos propios; pone uno en la entrada o guarda tu último mensaje", takes_args: true },
     Command { name: "cost", usage: "/cost", about: "consumo de este proceso por proveedor (tokens y coste) y la cuota conocida", takes_args: false },
     Command { name: "usage", usage: "/usage", about: "lo mismo que /cost", takes_args: false },
+    // After `help` and `undo`/`usage`: `/h` still completes to `/help` and `/u` to `/undo` (tui-remodel S4).
+    Command { name: "hide", usage: "/hide <agente>", about: "quita un agente del radar sin borrar nada (/unhide lo devuelve)", takes_args: true },
+    Command { name: "unhide", usage: "/unhide <agente>", about: "vuelve a mostrar un agente oculto", takes_args: true },
+    Command { name: "hidden", usage: "/hidden", about: "lista los agentes ocultos", takes_args: false },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },

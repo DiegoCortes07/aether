@@ -3343,3 +3343,22 @@ The AETHER panel's own footer no longer lists keys (`i escribir · Esc Radar · 
 stood there, right over the input row's bar): its last row only says what the conversation has to, `↓ N nuevos` or
 `↑ historial · End para volver`. A running turn still says `Ctrl+X para cancelar` on its own live row. No key changed:
 every one of them still works and is listed in the help window (`?` on the radar, `F1` anywhere).
+
+### `d` takes any row off the radar (S4)
+
+`d` on the radar removes the selected row, whatever it is (`manage_terminal`, `keys::Manage::Remove`), and is on the
+radar's key bar as `d quitar`:
+
+| The selected row | `d` runs | Asks «sí» |
+| --- | --- | --- |
+| A session Radar only observes (an agent started elsewhere), or one of its sub-agents | `/hide <sesión>`: AETHER's `hide_agent`, a view flag. Nothing is erased, no process or file is touched; the desktop and AETHER's lists drop it too | No: `/unhide <sesión>` takes it back, `/hidden` lists what is hidden |
+| A hosted terminal that ended | `/forget t-…`, as before | Yes |
+| A hosted terminal that is alive | `/stop t-…`: it has to be closed to leave the radar. Closed, it leaves with its project (S5), or with a second `d` when the project keeps other sessions | Yes |
+| A project header | Nothing: the chat says to select a session | |
+
+`/hide`, `/unhide` and `/hidden` are typed commands of the table (`commands::direct`: `Direct::Hide`, `Unhide`,
+`Hidden`), run through `Aether::run_direct` like the others, with the tools' own audit rows (`aether_hide_agent`,
+`aether_unhide_agent`). The radar drops a hidden session on the next tick: the observer mirror reads the events again
+whenever the shared hidden set changed, whoever changed it (`observer::Session::hidden_seen`); before, only a flag the
+desktop wrote to the database did that, and a hide made from this client stayed on the radar until the next event.
+A hidden session's hosted terminal, if it has one, is still a terminal of the host and stays listed as one.

@@ -46,6 +46,11 @@ pub(crate) enum Direct {
     Restart { agent: String },
     /// terminal-manager S8 `/forget`: an ended terminal leaves the host's list (typed-only, always asks).
     Forget { agent: String },
+    /// tui-remodel S4 `/hide`, `/unhide`, `/hidden`: AETHER's `hide_agent`, `unhide_agent` and `hidden_agents`. An agent is
+    /// a session id, a hosted terminal (`t-…`) or a mission; hiding is a reversible view flag, so nothing is asked.
+    Hide { agent: String },
+    Unhide { agent: String },
+    Hidden,
     /// `/watch <agente>`: resolved on the turn thread, then watched by the panel.
     Watch { agent: String },
     /// `/watch` alone and `/watch off <agente>`: the panel's own list, answered at once.
@@ -88,12 +93,21 @@ pub(crate) fn usage_note(name: &str) -> String {
 /// A refusal (from a tool or from the resolution of an agent) as one sentence with the usage of `name`. The model-facing
 /// tool names some refusals mention are given as the commands that do the same here.
 pub(crate) fn refusal(why: &str, name: &str) -> String {
-    let why = why.trim().trim_end_matches(['.', ';', ' ']);
-    let why = why.replace("terminal_agents", "/agents").replace("stop_agent", "/stop").replace("mission_status", "/missions");
+    let why = in_commands(why.trim().trim_end_matches(['.', ';', ' ']));
     let mut chars = why.chars();
     let why: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
     let usage = find(name).map(|c| c.usage).unwrap_or_default();
     format!("{why}. Uso: {usage}")
+}
+
+/// What a tool said, with the model-facing tool names it mentions given as the commands that do the same here.
+fn in_commands(said: &str) -> String {
+    said.replace("terminal_agents", "/agents")
+        .replace("stop_agent", "/stop")
+        .replace("mission_status", "/missions")
+        .replace("unhide_agent", "/unhide")
+        .replace("hidden_agents", "/hidden")
+        .replace("de agent_tree", "del radar")
 }
 
 /// One word of `arg`, and the rest. A word that starts with `"` (or `@"`) runs to the next `"`, so a folder with spaces
@@ -166,6 +180,9 @@ impl Direct {
             "interrupt" => only_word(arg).map(|agent| Direct::Key { key: Key::Interrupt, agent }),
             "restart" => only_word(arg).map(|agent| Direct::Restart { agent }),
             "forget" => only_word(arg).map(|agent| Direct::Forget { agent }),
+            "hide" => only_word(arg).map(|agent| Direct::Hide { agent }),
+            "unhide" => only_word(arg).map(|agent| Direct::Unhide { agent }),
+            "hidden" => arg.trim().is_empty().then_some(Direct::Hidden),
             "watch" => match word(arg) {
                 None => Some(Direct::WatchList),
                 Some((first, after)) if first.eq_ignore_ascii_case("off") => only_word(after).map(|agent| Direct::Unwatch { agent }),
@@ -251,6 +268,9 @@ impl Direct {
             Direct::Key { key: Key::Interrupt, .. } => "interrupt",
             Direct::Restart { .. } => "restart",
             Direct::Forget { .. } => "forget",
+            Direct::Hide { .. } => "hide",
+            Direct::Unhide { .. } => "unhide",
+            Direct::Hidden => "hidden",
             Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => "watch",
             Direct::Alerts => "alerts",
             Direct::Worktrees { .. } => "worktrees",
@@ -267,6 +287,11 @@ impl Direct {
             Direct::Key { key, agent } => ("agent_key", json!({ "target": agent, "key": key.intent() })),
             Direct::Restart { agent } => ("restart_agent", json!({ "target": agent })),
             Direct::Forget { agent } => ("forget_terminal", json!({ "target": agent })),
+            // `session`, not `target`: the engine resolves it itself (a session id, a `t-` ref or a mission), where a
+            // `target` would be taken for a terminal of the host alone.
+            Direct::Hide { agent } => ("hide_agent", json!({ "session": agent })),
+            Direct::Unhide { agent } => ("unhide_agent", json!({ "session": agent })),
+            Direct::Hidden => ("hidden_agents", json!({})),
             Direct::Watch { .. } | Direct::WatchList | Direct::Unwatch { .. } => return None,
             Direct::Alerts => ("work_alerts", json!({})),
             Direct::Worktrees { repo } => ("work_worktrees", match repo.as_deref().or(folder) { Some(repo) => json!({ "repo": repo }), None => json!({}) }),
@@ -308,6 +333,16 @@ impl Direct {
     /// `present`, with the names this computer gives the host's terminals (`/alias`, terminal-manager S8): `/agents` and
     /// `/tail` list a named terminal with its name after its ref.
     pub(crate) fn present_with(&self, answer: &str, aliases: &Aliases) -> Result<(String, String), String> {
+        // `hide_agent` and `unhide_agent` answer in one sentence (tui-remodel S4); a hide also says how to undo it.
+        let said = || in_commands(answer.trim().trim_end_matches('.'));
+        match self {
+            Direct::Hide { agent } => {
+                let undo = if said().contains("/unhide") { String::new() } else { format!(" /unhide {} lo vuelve a mostrar; /hidden lista los ocultos.", text(agent, 80)) };
+                return Ok(("Agente oculto".into(), format!("{}.{undo}", said())));
+            }
+            Direct::Unhide { .. } => return Ok(("Agente visible".into(), format!("{}.", said()))),
+            _ => {}
+        }
         let value: Value = match serde_json::from_str(answer) {
             Ok(value) => value,
             Err(_) => return Ok((format!("/{}", self.name()), answer.trim().to_owned())),
@@ -323,6 +358,7 @@ impl Direct {
             Direct::Project { .. } => project_text(&value),
             Direct::Memory { .. } => Ok(memory_text(&value)),
             Direct::Profile { .. } => Ok(profiles_text(&value, None)),
+            Direct::Hidden => Ok(hidden_text(&value)),
             _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         }
     }
@@ -380,6 +416,20 @@ fn alerts_text(value: &Value) -> (String, String) {
     }
     lines.push("/approve <agente> o /deny <agente> responden a un permiso; /open <agente> abre su terminal.".into());
     (format!("Alertas ({})", rows.len()), lines.join("\n"))
+}
+
+/// `/hidden`: the agents the user hid or deleted, newest first, and how to show one again.
+fn hidden_text(value: &Value) -> (String, String) {
+    let rows = value["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return ("Agentes ocultos".into(), "No hay ningún agente oculto. d en el radar o /hide <agente> oculta uno.".into());
+    }
+    let mut lines: Vec<String> = rows.iter().map(|row| format!("{} · {}", field(row, "sessionId"), if row["deleted"].as_bool() == Some(true) { "borrado" } else { "oculto" })).collect();
+    if value["truncated"].as_bool() == Some(true) {
+        lines.push("… la lista se recortó.".into());
+    }
+    lines.push("/unhide <agente> vuelve a mostrar uno; lo que Radar guardó de uno borrado no se recupera.".into());
+    (format!("Agentes ocultos ({})", value["total"].as_u64().unwrap_or(rows.len() as u64)), lines.join("\n"))
 }
 
 /// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission

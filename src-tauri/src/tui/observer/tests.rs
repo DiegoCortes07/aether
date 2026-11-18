@@ -705,6 +705,27 @@ fn the_terminal_mirror_drops_an_agent_the_desktop_hid_and_brings_it_back_when_sh
 }
 
 #[test]
+fn the_terminal_mirror_drops_an_agent_this_client_hid_itself_at_once() {
+    // tui-remodel S4: `d` on the radar and `/hide` write the flag through the chat's own `Memory`, which shares the
+    // mirrored store's hidden set (`tui::assistant`): the set already holds the id when the next tick reads the
+    // database, so the flag there is no news. The snapshot must be read again all the same, with no event arriving.
+    let (_temp, root) = temp_root();
+    let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
+    for id in ["keep", "gone"] { session.events.push(AgentEvent::new(Agent::Claude, id, 1, Kind::Prompt)); }
+    let ids = |m: &Mirror| m.events.clone().unwrap().into_iter().map(|e| e.session_id).collect::<Vec<_>>();
+    let seen = Some(session.mirror(None).key);
+    assert!(session.mirror(seen.as_ref()).events.is_none());
+    let memory = crate::persistence::Memory::open(&root.memory_path()).unwrap();
+    memory.attach_hidden(&session.events.hidden());
+    memory.hide_agent("gone", 5).unwrap();
+    assert_eq!(ids(&session.mirror(seen.as_ref())), vec!["keep".to_string()], "the very next tick, inside the poll interval");
+    assert!(session.mirror(seen.as_ref()).events.is_none(), "and only once");
+    memory.unhide_agent("gone").unwrap();
+    assert_eq!(ids(&session.mirror(seen.as_ref())).len(), 2);
+    assert!(session.stop());
+}
+
+#[test]
 fn the_terminal_never_creates_the_database_to_read_the_hidden_flag() {
     let (_temp, root) = temp_root();
     let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));

@@ -30,9 +30,11 @@ mod work;
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations of S13 (`work`, and `mission` for `/merge` and `/discard`). Those last ones exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 20] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
     "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
+    // tui-remodel S4 (`/hide`, `/unhide`, `/hidden`): the model's own tools, with their own audit; a view flag, never asked.
+    "hide_agent", "unhide_agent", "hidden_agents",
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;

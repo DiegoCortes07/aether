@@ -1546,11 +1546,11 @@ mod visual {
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "NORMAL i escribir o abrir n nueva f filtrar ? ayuda q salir");
+        assert_eq!(words(&row), "NORMAL i escribir o abrir n nueva d quitar f filtrar ? ayuda q salir");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("i", "escribir"), ("o", "abrir"), ("n", "nueva"), ("f", "filtrar"), ("?", "ayuda"), ("q", "salir")] {
+        for (key, word) in [("i", "escribir"), ("o", "abrir"), ("n", "nueva"), ("d", "quitar"), ("f", "filtrar"), ("?", "ayuda"), ("q", "salir")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1570,8 +1570,8 @@ mod visual {
         // terminal-manager S10: «Clip gracefully on narrow screens». The keys keep their order, the row never wraps onto
         // the panels, and a key that does not fit is not drawn at all rather than cut in the middle of its word.
         for (w, kept) in [
-            (100, "NORMAL i escribir o abrir n nueva f filtrar ? ayuda q salir"),
-            (60, "NORMAL i escribir o abrir n nueva f filtrar"),
+            (100, "NORMAL i escribir o abrir n nueva d quitar f filtrar ? ayuda q salir"),
+            (60, "NORMAL i escribir o abrir n nueva d quitar"),
             (40, "NORMAL i escribir o abrir"),
             (22, "NORMAL i escribir"),
         ] {
@@ -5098,7 +5098,7 @@ mod terminal_management {
     }
 
     /// A temporary data folder with a working root (`proj` inside it), removed when the test ends.
-    pub(super) struct Rig { pub(super) dir: std::path::PathBuf, pub(super) host: Arc<Host>, pub(super) model: Arc<AtomicUsize> }
+    pub(super) struct Rig { pub(super) dir: std::path::PathBuf, pub(super) host: Arc<Host>, pub(super) model: Arc<AtomicUsize>, pub(super) store: Arc<crate::store::EventStore> }
     impl Drop for Rig {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
     }
@@ -5112,12 +5112,13 @@ mod terminal_management {
             let host = Arc::new(Host { sessions: Mutex::new(sessions(&folder)), log: Mutex::new(vec![]), lists: AtomicUsize::new(0), asked: AtomicUsize::new(0) });
             let model = Arc::new(AtomicUsize::new(0));
             let counting = model.clone();
-            let parts = assistant::Parts { store: Arc::new(crate::store::EventStore::new(32)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+            let store = Arc::new(crate::store::EventStore::new(32));
+            let parts = assistant::Parts { store: store.clone(), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
             let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
                 primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
             }, host.clone()).ok().expect("assembles over an existing database");
             let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
-            (Rig { dir, host, model }, panel)
+            (Rig { dir, host, model, store }, panel)
         }
         pub(super) fn folder(&self) -> String { self.dir.join("proj").to_string_lossy().into_owned() }
         pub(super) fn listed(&self) -> usize { self.host.lists.load(Ordering::SeqCst) }
@@ -5262,15 +5263,44 @@ mod terminal_management {
         assert_eq!(rig.host.log(), ["forget a1"]);
         assert!(says(&frame, "voy a olvidar t-a1 (codex · proj)") && says(&frame, "Terminal olvidada."), "{frame}");
         assert_eq!(rig.model.load(Ordering::SeqCst), 0);
-        // Alive: the chat says how to close it, and nothing is asked.
+        // Alive (tui-remodel S4): it has to be closed to leave the radar, so `d` asks what `x` asks; nothing is stopped
+        // before the yes.
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
-        let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d')))]);
-        assert!(says(&aether_note(&frame), "La terminal t-a1 está viva; ciérrala con x o /stop."), "{frame}");
-        assert!(rig.host.log().is_empty() && rig.asked() == 0);
-        // A row the host does not run.
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d'))), (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('j')))];
+        let frame = drive(panel, board(), steps);
+        assert!(says(&frame, "voy a detener"), "{frame}");
+        assert!(rig.host.log().is_empty(), "nothing stopped before the yes\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn d_hides_a_session_radar_only_observes_at_once_and_says_how_to_bring_it_back() {
+        // tui-remodel S4: «permite borrar sesiones del radar, ahora mismo no veo ninguna accion para borrarlo.»
+        let (rig, panel) = Rig::new(|_| vec![]);
+        let now = crate::collector::now_ms();
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "s-ajena", now - 1_000, crate::model::Kind::Prompt);
+        event.project = Some(rig.folder());
+        rig.store.push(event.clone());
+        let mut board = board();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(vec![event]) }), now);
+        assert_eq!(board.selected_session(), Some("s-ajena"));
+        let steps: Vec<Step> = vec![(Box::new(|| true), press(KeyCode::Char('d'))), (Box::new(|| rig.store.hidden().contains("s-ajena")), press(KeyCode::Char('j')))];
+        let frame = drive(panel, board, steps);
+        // The flag every view reads: what the radar reads next no longer lists the session. Nothing is erased (the
+        // event is still in the store), no process is touched, and nothing was asked or sent to the model.
+        assert!(rig.store.hidden().contains("s-ajena") && rig.store.snapshot().is_empty(), "{frame}");
+        assert!(says(&frame, "Agente oculto") && says(&frame, "Oculté") && says(&frame, "/unhide s-ajena"), "{frame}");
+        assert!(!says(&frame, "voy a") && rig.host.log().is_empty(), "{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        rig.store.hidden().replace_ids(Default::default());
+        assert_eq!(rig.store.snapshot().len(), 1, "shown again, the session is all there");
+        // With a project header selected there is no session to take away: the chat says what to select.
         let (_events, panel) = chat_with_reply(None);
-        let frame = panel_run(panel, foreign_board(), vec![Some(press(KeyCode::Char('d')))]);
-        assert!(says(&aether_note(&frame), NOT_HOSTED_FORGET), "{frame}");
+        let mut on_header = foreign_board();
+        on_header.act(&Action::Move(keys::Dir::Up), crate::collector::now_ms());
+        assert_eq!(on_header.selected_session(), None);
+        let frame = panel_run(panel, on_header, vec![Some(press(KeyCode::Char('d')))]);
+        assert!(says(&aether_note(&frame), NOTHING_TO_REMOVE), "{frame}");
     }
 
     /// Each character of `text` as a step of its own.
