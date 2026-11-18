@@ -3309,3 +3309,22 @@ every session one row under it, in columns every row of the radar shares.
   The keys, folding, the filter, `!`, Alt+N and the detail panel work on the same lines as before.
 - The panel sits on the canvas like the panels beside it: the night sky and its stars are AETHER's panel alone.
 - The help window's first section is «Leyenda del radar» (`legend.rs`), its samples drawn by `roster.rs` itself.
+
+### The status bar says less (S2)
+
+`hud::status_bar` no longer repeats what a panel already says. It is the quiet telemetry bar again (the brand, one
+sentence about the radar, the «avisos» and «sin leer» pills, a service only while it is not well, `● en línea` and the
+version) plus:
+
+- «PLAN» while plan mode is on, as before;
+- the quotas that run low, after `cuota baja:`: a provider's lowest share left from 30 % down (amber) and under 10 %
+  (ruby), and a DeepSeek balance only once it is spent (`DeepSeek sin saldo`, ruby).
+
+Gone from the bar: the chat's provider · model · effort (it is the AETHER panel's title), the count of hosted agents
+(they are rows of the radar and of its sentence), and every quota that does not run low or balance that has money (the
+«Cuotas» panel). What does not fit gives way in this order: the version, Engram's address, the low quotas, the sentence,
+«en línea»; PLAN, the pills and a named service always stay.
+
+```text
+ ✦ AETHER │ 3 sesiones · 1 trabajando   • 1 sin leer  │ cuota baja: Codex 5%                      ● en línea  v0.1.0
+```

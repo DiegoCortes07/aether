@@ -4995,22 +4995,23 @@ fn the_loop_draws_every_frame_in_the_active_theme() {
     assert!(light.content.iter().all(|cell| cell.bg != theme::CANVAS && cell.bg != theme::SURFACE), "no dark canvas is left");
 }
 
-/// terminal-manager S14: the status bar the loop draws says the chat's provider · model · effort and the hosted agents
-/// that are alive.
+/// tui-remodel S2: the status bar the loop draws does not repeat what the panels say. The chat's provider · model ·
+/// effort is the AETHER panel's title, and the hosted agents are rows of the radar, counted with its sessions.
 #[test]
-fn the_drawn_status_bar_names_the_chats_engine_and_counts_the_alive_hosted_agents() {
+fn the_drawn_status_bar_leaves_the_chats_engine_to_the_aether_panel_and_the_hosted_agents_to_the_radar() {
     let mut board = Board::default();
     let mut dead = hosted("dead-one");
     (dead.alive, dead.exit_code) = (false, Some(0));
     board.sync_hosted(vec![hosted("alive-one"), hosted("alive-two"), dead], crate::collector::now_ms());
-    assert_eq!(board.content().map(|c| c.agents), Some(2));
     let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let label = panel.engine_label().expect("a chat has a label");
     let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
     terminal.draw(|f| render_board_chat(f, &State::default(), None, board.content(), &Picker::default(), Some(&panel))).unwrap();
-    let hud = screen(&terminal).lines().next().unwrap().to_owned();
-    assert!(hud.contains(&label) && hud.contains("2 agentes alojados"), "{hud:?}");
-    assert!(!hud.contains("PLAN"), "plan mode is off");
+    let text = screen(&terminal);
+    let hud = text.lines().next().unwrap().to_owned();
+    assert!(!hud.contains(&label) && !hud.contains("alojado"), "{hud:?}");
+    assert!(hud.contains("3 sesiones") && !hud.contains("PLAN"), "the radar's sessions, and plan mode is off: {hud:?}");
+    assert!(text.lines().skip(1).any(|row| row.contains(&format!("✦ AETHER · {label}"))), "the AETHER panel is where the engine is named\n{text}");
 }
 
 /// terminal-manager S14: Shift+Tab in the input switches plan mode; the status bar says «PLAN» and the chat says so.

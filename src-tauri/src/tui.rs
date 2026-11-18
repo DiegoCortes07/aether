@@ -278,8 +278,6 @@ struct Content {
     stats: hud::Stats,
     /// The radar filter on screen (terminal-manager S8), while there is one.
     filter: Option<FilterView>,
-    /// The hosted terminals that are alive, for the status bar (terminal-manager S14).
-    agents: usize,
     /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
     /// nothing was read.
     observed: bool,
@@ -312,7 +310,6 @@ impl Content {
             && self.session == other.session
             && self.nav == other.nav
             && self.stats == other.stats
-            && self.agents == other.agents
             && identity(self) == identity(other)
     }
 }
@@ -835,7 +832,6 @@ impl Board {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
-        let agents = self.hosted.iter().filter(|s| s.alive).count();
         // A named terminal's line says its name (`/alias`, `r`; terminal-manager S8).
         let named = |line: &tree::TreeLine| {
             let host = self.hosted.iter().find(|s| radar::host_row_id(s) == line.id()).filter(|_| !line.is_header());
@@ -843,7 +839,7 @@ impl Board {
             name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
         };
         let radar_text = tree.iter().map(named).collect();
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents, observed: true };
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -2497,10 +2493,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
-/// the chat's cached reading: no chat, no chip. The chat's provider · model · effort (its cached label) and plan mode,
-/// and the hosted agents alive, make it the fixed status bar of terminal-manager S14.
+/// the chat's cached reading: no chat, no chip. Plan mode is the chat's too (tui-remodel S2: its provider · model · effort is
+/// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let chat = hud::Chat { engine: panel.and_then(Panel::engine_label), agents: content.agents, plan: panel.is_some_and(Panel::plan_mode) };
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
     let bar = hud::status_bar(hud, content.stats, panel.map(Panel::memory_state), &chat, usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }
