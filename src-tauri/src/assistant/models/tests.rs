@@ -35,7 +35,7 @@ fn the_tables_hold_the_whole_catalogue_of_each_provider_in_order() {
         "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
         "gpt-oss-120b-medium",
     ]);
-    assert_eq!(names("openai"), ["default", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
+    assert_eq!(names("openai"), ["default", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn every_entry_has_a_display_name_and_a_dated_source() {
     assert_eq!(display_name("agy", "gemini-4-argon-high"), Some("Gemini 4 Argon (High)"));
     assert_eq!(display_name("claude", "claude-sonnet-5-5"), Some("Claude Sonnet 5.5"));
     assert_eq!(display_name("agy", "gemini-pro-orchestrator-g1-pro"), Some("Orchestrator (Argon)"));
-    let codex = [("gpt-6.1-sol", "GPT-6.1-Sol"), ("gpt-6-astra", "GPT-6-Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-sol", "GPT-6-Sol"), ("gpt-6-luna", "GPT-6-Luna"), ("gpt-5.6-sol", "GPT-5.6-Sol"), ("gpt-5.6-terra", "GPT-5.6-Terra"), ("gpt-5.6-luna", "GPT-5.6-Luna")];
+    let codex = [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.2-astra", "GPT-6.2-Astra"), ("gpt-6.1-sol", "GPT-6.1-Sol"), ("gpt-6-astra", "GPT-6-Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-sol", "GPT-6-Sol"), ("gpt-6-luna", "GPT-6-Luna"), ("gpt-5.6-sol", "GPT-5.6-Sol"), ("gpt-5.6-terra", "GPT-5.6-Terra"), ("gpt-5.6-luna", "GPT-5.6-Luna")];
     for (id, name) in codex {
         assert_eq!(display_name("openai", id), Some(name), "{id}");
     }
@@ -160,7 +160,7 @@ fn every_listed_model_that_has_efforts_names_them_with_a_default_among_them() {
 
 #[test]
 fn openai_efforts_follow_codex_debug_models_per_model() {
-    for (id, default) in [("gpt-6.1-sol", "low"), ("gpt-6-astra", "medium"), ("gpt-6.1-terra", "low"), ("gpt-6-sol", "medium"), ("gpt-5.6-sol", "low"), ("gpt-5.6-terra", "medium")] {
+    for (id, default) in [("gpt-6.2-sol", "low"), ("gpt-6.2-astra", "low"), ("gpt-6.1-sol", "low"), ("gpt-6-astra", "medium"), ("gpt-6.1-terra", "low"), ("gpt-6-sol", "medium"), ("gpt-5.6-sol", "low"), ("gpt-5.6-terra", "medium")] {
         assert_eq!(efforts_for("openai", id), SIX, "{id}");
         assert_eq!(default_effort("openai", id), Some(default), "{id}");
     }
