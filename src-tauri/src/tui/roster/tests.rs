@@ -1,0 +1,384 @@
+use super::*;
+use crate::tui::radar::state_word;
+use crate::tui::tree::{header_id, tree};
+use std::collections::HashSet;
+
+fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None }
+}
+
+fn rose(mut row: RadarRow) -> RadarRow {
+    row.source = Some("gentle-shell".into());
+    row
+}
+
+fn role(mut row: RadarRow, role: &str) -> RadarRow {
+    row.role = Some(role.into());
+    row
+}
+
+fn with_model(mut row: RadarRow, model: &str) -> RadarRow {
+    row.model = Some(model.into());
+    row
+}
+
+/// The sample fleet: four projects, six sessions, five sub-agents.
+fn fleet() -> Vec<RadarRow> {
+    vec![
+        rose(with_model(row("g", 0, "claude", "agent-radar", "running-tool", 0), "claude-opus-5-5")),
+        role(row("g1", 1, "claude", "agent-radar", "working", 0), "scout"),
+        role(row("g2", 1, "claude", "agent-radar", "working", 1), "review-risk"),
+        role(row("g3", 1, "claude", "agent-radar", "idle", 2), "general-purpose"),
+        with_model(row("c", 0, "claude", "hackamine2026", "running-tool", 2), "claude-sonnet-5-5"),
+        role(row("c1", 1, "claude", "hackamine2026", "working", 2), "Explore"),
+        role(row("c2", 1, "claude", "hackamine2026", "error", 3), "general-purpose"),
+        with_model(row("x", 0, "codex", "hackamine2026", "waiting-permission", 3), "gpt-5.3-codex"),
+        row("a", 0, "agy", "voybus", "error", 4),
+        with_model(row("d", 0, "deepseek", "voybus", "idle", 50), "deepseek-chat"),
+        row("o", 0, "opencode", "notes", "working", 6),
+    ]
+}
+
+/// The tree lines of the fleet: 0 agent-radar, 1 gentle-shell, 2–4 its sub-agents, 5 hackamine2026, 6 claude, 7–8 its
+/// sub-agents, 9 codex, 10 voybus, 11 agy, 12 deepseek, 13 notes, 14 opencode.
+fn lines() -> Vec<TreeLine> {
+    tree(&fleet(), &HashSet::new())
+}
+
+const GENTLE: usize = 1;
+const REVIEW: usize = 3;
+const CLAUDE: usize = 6;
+const CODEX: usize = 9;
+const AGY: usize = 11;
+const DEEPSEEK: usize = 12;
+const OPENCODE: usize = 14;
+
+fn text(mark: &Mark) -> String {
+    mark.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// The list as rows of text, `width` cells each, trailing spaces cut.
+fn drawn(list: &Roster, width: usize) -> Vec<String> {
+    let mut grid = vec![vec![' '; width]; list.height];
+    for mark in &list.marks {
+        for (i, ch) in text(mark).chars().enumerate() {
+            if mark.x + i < width {
+                grid[mark.y][mark.x + i] = ch;
+            }
+        }
+    }
+    grid.into_iter().map(|row| row.into_iter().collect::<String>().trim_end().to_owned()).collect()
+}
+
+fn mark_of(list: &Roster, line: usize) -> &Mark {
+    list.marks.iter().find(|m| m.line == Some(line)).unwrap_or_else(|| panic!("no row carries line {line}"))
+}
+
+/// The style of the span of `mark` that holds `needle`.
+fn style_of(mark: &Mark, needle: &str) -> Style {
+    mark.spans.iter().find(|s| s.content.contains(needle)).unwrap_or_else(|| panic!("{needle:?} in {:?}", text(mark))).style
+}
+
+fn sp(cells: usize) -> String {
+    " ".repeat(cells)
+}
+
+/// The row of tree line `line` as the panel shows it at `width`, trailing spaces cut.
+fn row_at(lines: &[TreeLine], width: usize, line: usize) -> String {
+    let list = roster(lines, None, width);
+    drawn(&list, width)[mark_of(&list, line).y].clone()
+}
+
+/// The cell where `needle` starts in the row of tree line `line`.
+fn column(list: &Roster, line: usize, needle: &str) -> usize {
+    let row = text(mark_of(list, line));
+    let byte = row.find(needle).unwrap_or_else(|| panic!("{needle:?} in {row:?}"));
+    row[..byte].chars().count()
+}
+
+#[test]
+fn the_fleet_is_one_aligned_row_per_session_under_its_project() {
+    // S1 «Lista alineada»: the state glyph, the agent, its model, what it does and since when, in shared columns; the
+    // sub-agents as a count. 58 cells: the inside of the radar beside the chat in a 190-column terminal. The widest
+    // model gives up its end so that every other column is whole.
+    let list = roster(&lines(), None, 58);
+    assert_eq!(
+        drawn(&list, 58),
+        [
+            "   agent-radar".to_owned(),
+            format!("   ⚙ ❀ gentle-shell +3  claude-opus…{}ejecutando  <1m", sp(6)),
+            String::new(),
+            "   hackamine2026".to_owned(),
+            format!("   ⚙ ✻ claude +2{}sonnet-5-5{}ejecutando   2m", sp(8), sp(8)),
+            format!("   ◆ ⬡ codex{}gpt-5.3-cod…  espera permiso   3m", sp(12)),
+            String::new(),
+            "   voybus".to_owned(),
+            format!("   ✕ ✦ agy{}con error   4m", sp(33)),
+            format!("   ○ ◈ deepseek{}chat{}en reposo  50m", sp(9), sp(15)),
+            String::new(),
+            "   notes".to_owned(),
+            format!("   ● ϟ opencode{}trabajando   6m", sp(27)),
+        ]
+    );
+    assert_eq!(list.selected, None);
+    assert_eq!(list.height, 13);
+    // Every row ends at the same cell, one before the panel's edge: the ages read as one column.
+    let rows = drawn(&list, 58);
+    let ends: HashSet<usize> = [GENTLE, CLAUDE, CODEX, AGY, DEEPSEEK, OPENCODE].iter().map(|line| rows[mark_of(&list, *line).y].chars().count()).collect();
+    assert_eq!(ends, HashSet::from([57]));
+}
+
+#[test]
+fn the_selected_session_lists_its_sub_agents_by_role_with_what_each_one_does() {
+    let list = roster(&lines(), Some(CLAUDE), 58);
+    let rows = drawn(&list, 58);
+    assert_eq!(
+        rows[3..8],
+        [
+            "   hackamine2026".to_owned(),
+            format!(" ❯ ⚙ ✻ claude{}sonnet-5-5{}ejecutando   2m", sp(11), sp(8)),
+            format!("     ├ Explore{}trabajando", sp(28)),
+            format!("     └ general-purpose{}con error", sp(21)),
+            format!("   ◆ ⬡ codex{}gpt-5.3-cod…  espera permiso   3m", sp(12)),
+        ]
+    );
+    // The count gave way to the list; the other session keeps its own.
+    assert!(!rows[4].contains("+2") && rows[1].contains("+3"), "{rows:?}");
+    assert_eq!(list.selected, Some(4..5));
+    // A selected sub-agent keeps its session open, and is the selected row.
+    let list = roster(&lines(), Some(CLAUDE + 2), 58);
+    assert_eq!(list.selected, Some(6..7));
+    assert!(text(mark_of(&list, CLAUDE + 2)).starts_with("❯   └ general-purpose"));
+    assert!(text(mark_of(&list, CLAUDE + 1)).starts_with("    ├ Explore"));
+    // Its role is what it was launched as; one nobody named is a «subagente».
+    let mut fleet = fleet();
+    fleet[1].role = None;
+    let list = roster(&tree(&fleet, &HashSet::new()), Some(GENTLE), 58);
+    assert!(text(mark_of(&list, GENTLE + 1)).contains("├ subagente"));
+    assert!(text(mark_of(&list, REVIEW)).contains("├ review-risk") && text(mark_of(&list, REVIEW + 1)).contains("└ general-purpose"));
+}
+
+#[test]
+fn every_line_in_view_has_one_row_and_no_two_rows_share_a_cell_at_any_width() {
+    let lines = lines();
+    let family = |at: usize| [GENTLE..=GENTLE + 3, CLAUDE..=CLAUDE + 2].into_iter().find(|family| family.contains(&at));
+    for width in 0..=260 {
+        for selected in std::iter::once(None).chain((0..lines.len()).map(Some)) {
+            let list = roster(&lines, selected, width);
+            // A header and a root session always have a row; a sub-agent only while its session is open.
+            for (at, line) in lines.iter().enumerate() {
+                let rows = list.marks.iter().filter(|m| m.line == Some(at)).count();
+                let listed = match line {
+                    TreeLine::Session { row, .. } if row.depth > 0 => selected.is_some_and(|s| family(at).is_some_and(|family| family.contains(&s))),
+                    _ => true,
+                };
+                assert_eq!(rows, usize::from(listed), "line {at} at width {width}, selected {selected:?}");
+            }
+            if let Some(selected) = selected {
+                let mark = mark_of(&list, selected);
+                assert_eq!(list.selected, Some(mark.y..mark.y + 1), "width {width}");
+            }
+            for (i, a) in list.marks.iter().enumerate() {
+                assert!(a.y < list.height);
+                for b in &list.marks[i + 1..] {
+                    let apart = a.y != b.y || a.x + a.width() <= b.x || b.x + b.width() <= a.x;
+                    assert!(apart, "{:?} and {:?} overlap at width {width}", text(a), text(b));
+                }
+                // From the narrowest panel a row fits whole in, nothing runs past the edge.
+                if width >= 24 {
+                    assert!(a.x + a.width() <= width, "{:?} runs past the edge at width {width}", text(a));
+                }
+            }
+        }
+    }
+    assert_eq!(roster(&[], None, 80), Roster::default());
+}
+
+#[test]
+fn a_session_at_work_is_bright_in_its_brand_colour_and_one_that_rests_is_quiet() {
+    let list = roster(&lines(), None, 58);
+    let brand = |agent: &str| Style::new().fg(theme::identity(agent).color);
+    let opencode = mark_of(&list, OPENCODE);
+    assert_eq!(style_of(opencode, "ϟ"), brand("opencode").add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(opencode, " opencode"), brand("opencode").add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(opencode, "●"), Style::new().fg(theme::EMERALD));
+    assert_eq!(style_of(opencode, "trabajando"), Style::new().fg(theme::EMERALD));
+    assert_eq!(style_of(opencode, "6m"), Style::new().fg(theme::MUTED));
+    // A Gentle Shell session wears the rose, whatever provider answers behind it; its model says which one.
+    let gentle = mark_of(&list, GENTLE);
+    assert_eq!(style_of(gentle, " gentle-shell"), brand("gentle-shell").add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(gentle, "⚙"), Style::new().fg(theme::CYAN));
+    assert_eq!(style_of(gentle, "ejecutando"), Style::new().fg(theme::CYAN));
+    assert_eq!(style_of(gentle, "claude-opus"), Style::new().fg(theme::MUTED));
+    // Resting: the brand glyph stays, everything else is quiet.
+    let deepseek = mark_of(&list, DEEPSEEK);
+    assert_eq!(style_of(deepseek, "◈"), brand("deepseek"));
+    for quiet in ["○", " deepseek", "chat", "en reposo", "50m"] {
+        assert_eq!(style_of(deepseek, quiet), Style::new().fg(theme::MUTED), "{quiet}");
+    }
+}
+
+#[test]
+fn only_what_needs_a_look_is_amber_or_ruby() {
+    let list = roster(&lines(), None, 58);
+    let codex = mark_of(&list, CODEX);
+    assert_eq!(style_of(codex, "◆"), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(codex, "espera permiso"), Style::new().fg(theme::AMBER));
+    let agy = mark_of(&list, AGY);
+    assert_eq!(style_of(agy, "✕"), Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD));
+    assert_eq!(style_of(agy, "con error"), Style::new().fg(theme::RUBY));
+    // A session whose sub-agent failed says so on its count; one whose sub-agents are well keeps it quiet.
+    assert_eq!(style_of(mark_of(&list, CLAUDE), "+2"), Style::new().fg(theme::RUBY));
+    assert_eq!(style_of(mark_of(&list, GENTLE), "+3"), Style::new().fg(theme::MUTED));
+    // A permission wait comes first: it is what stops the work.
+    let mut fleet = fleet();
+    fleet[5].state = "waiting-permission";
+    let waiting = roster(&tree(&fleet, &HashSet::new()), None, 58);
+    assert_eq!(style_of(mark_of(&waiting, CLAUDE), "+2"), Style::new().fg(theme::AMBER));
+    // Listed, the failed one wears ruby on its branch and on its word; nothing else on the radar is amber or ruby.
+    let open = roster(&lines(), Some(CLAUDE), 58);
+    let failed = mark_of(&open, CLAUDE + 2);
+    assert_eq!(style_of(failed, "└"), Style::new().fg(theme::RUBY));
+    assert_eq!(style_of(failed, "con error"), Style::new().fg(theme::RUBY));
+    assert_eq!(style_of(mark_of(&open, CLAUDE + 1), "├"), Style::new().fg(theme::MUTED));
+    let loud = |mark: &Mark| mark.spans.iter().any(|s| matches!(s.style.fg, Some(c) if c == theme::AMBER || c == theme::RUBY));
+    let calm: Vec<String> = list.marks.iter().filter(|m| ![CLAUDE, CODEX, AGY].iter().any(|l| m.line == Some(*l))).filter(|m| loud(m)).map(text).collect();
+    assert!(calm.is_empty(), "{calm:?}");
+}
+
+#[test]
+fn the_selected_row_has_the_cursor_and_the_band_across_it_and_its_project_name_is_brighter() {
+    let list = roster(&lines(), Some(DEEPSEEK), 58);
+    let selected = mark_of(&list, DEEPSEEK);
+    assert!(text(selected).starts_with("❯ ○ ◈ deepseek"));
+    assert_eq!(selected.spans[0].style.fg, Some(theme::CYAN));
+    assert!(selected.spans.iter().all(|s| s.style.bg == Some(theme::SELECTED_BG)), "the band covers the whole row");
+    assert_eq!(selected.width(), 57, "from the cursor to the cell after the age");
+    // Quiet text is one step lighter on the band, so it stays readable.
+    assert_eq!(style_of(selected, "en reposo").fg, Some(theme::NEUTRAL));
+    assert_eq!(style_of(selected, " deepseek").fg, Some(theme::NEUTRAL));
+    // No other row has a band or a cursor.
+    for mark in list.marks.iter().filter(|m| m.line != Some(DEEPSEEK)) {
+        assert!(mark.spans.iter().all(|s| s.style.bg.is_none()) && !text(mark).contains('❯'), "{:?}", text(mark));
+    }
+    // The project the selection is in has its name in the text colour; the others rest.
+    let name = |line: usize| mark_of(&list, line).spans[1].style;
+    assert_eq!(name(10), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD));
+    assert_eq!(name(0), Style::new().fg(theme::NEUTRAL).add_modifier(Modifier::BOLD));
+    // A selected project header has the cursor and the band on its own text.
+    let list = roster(&lines(), Some(10), 58);
+    let header = mark_of(&list, 10);
+    assert_eq!(text(header), "❯ voybus");
+    assert!(header.spans.iter().all(|s| s.style.bg == Some(theme::SELECTED_BG)));
+    assert_eq!(list.selected, Some(header.y..header.y + 1));
+}
+
+#[test]
+fn a_folded_project_is_its_name_and_how_many_sessions_it_hides() {
+    let folded: HashSet<String> = [header_id(Some("hackamine2026")), header_id(Some("notes"))].into();
+    let lines = tree(&fleet(), &folded);
+    let list = roster(&lines, None, 58);
+    let rows = drawn(&list, 58);
+    assert!(rows.contains(&"   hackamine2026 · 2 sesiones".to_owned()), "{rows:?}");
+    assert!(rows.contains(&"   notes · 1 sesión".to_owned()), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains("codex") || row.contains("opencode")), "{rows:?}");
+    assert_eq!(list.height, 10, "four headings, three sessions and a row between two projects: {rows:?}");
+}
+
+#[test]
+fn an_unseen_session_wears_the_dot_and_a_named_terminal_its_name_before_the_count() {
+    let mut fleet = fleet();
+    fleet[4].unread = true;
+    fleet[4].alias = Some("revisor".into());
+    fleet[7].unread = true;
+    let list = roster(&tree(&fleet, &HashSet::new()), None, 80);
+    let claude = mark_of(&list, CLAUDE);
+    assert!(text(claude).starts_with("  ⚙ ✻ claude «revisor» • +2 "), "{:?}", text(claude));
+    assert_eq!(style_of(claude, UNREAD), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD));
+    assert!(text(mark_of(&list, CODEX)).starts_with("  ◆ ⬡ codex • "));
+    // The model column starts after the widest name cell, marks included, on every row.
+    assert_eq!(column(&list, CLAUDE, "sonnet-5-5"), column(&list, CODEX, "gpt-5.3-codex"));
+    assert_eq!(column(&list, CLAUDE, "sonnet-5-5"), column(&list, GENTLE, "claude-opus-5-5"));
+    assert_eq!(column(&list, CLAUDE, "sonnet-5-5"), 4 + "✻ claude «revisor» • +2".chars().count() + 2);
+}
+
+#[test]
+fn a_narrow_panel_gives_up_the_model_then_part_of_the_name_then_the_state_word_and_the_age() {
+    let lines = lines();
+    // Room for everything: nothing is cut.
+    assert_eq!(row_at(&lines, 62, GENTLE), format!("   ⚙ ❀ gentle-shell +3  claude-opus-5-5{}ejecutando  <1m", sp(6)));
+    // Less: the model is cut, down to eight cells…
+    assert_eq!(row_at(&lines, 54, GENTLE), format!("   ⚙ ❀ gentle-shell +3  claude-…{}ejecutando  <1m", sp(6)));
+    // …and then the whole column goes.
+    assert_eq!(row_at(&lines, 53, GENTLE), format!("   ⚙ ❀ gentle-shell +3{}ejecutando  <1m", sp(15)));
+    assert_eq!(row_at(&lines, 44, GENTLE), format!("   ⚙ ❀ gentle-shell +3{}ejecutando  <1m", sp(6)));
+    // Then the name is cut, its marks whole…
+    assert_eq!(row_at(&lines, 40, GENTLE), format!("   ⚙ ❀ gentle-… +3{}ejecutando  <1m", sp(6)));
+    assert_eq!(row_at(&lines, 40, CODEX), format!("   ◆ ⬡ codex{}espera permiso   3m", sp(8)));
+    // …then the state is its glyph alone, and at last the age goes too.
+    assert_eq!(row_at(&lines, 30, GENTLE), format!("   ⚙ ❀ gentle-shell +3{}<1m", sp(4)));
+    assert_eq!(row_at(&lines, 30, CODEX), format!("   ◆ ⬡ codex{}3m", sp(15)));
+    assert_eq!(row_at(&lines, 18, GENTLE), "   ⚙ ❀ gentle… +3");
+    assert_eq!(row_at(&lines, 18, CODEX), "   ◆ ⬡ codex");
+}
+
+#[test]
+fn a_wide_panel_keeps_a_row_together_and_puts_the_projects_side_by_side() {
+    let lines = lines();
+    // Up to two lists' worth of cells, one list: its rows stop at 60 cells and the rest of the panel is empty.
+    let one = roster(&lines, None, 100);
+    assert!(one.marks.iter().all(|m| m.x == 1 && m.width() <= 60), "one list at the left");
+    assert_eq!(mark_of(&one, GENTLE).width(), 60);
+    assert_eq!(one.height, 13);
+    // 130 cells: two lists, 62 cells apart, the projects in the tree's order, top to bottom and then left to right.
+    let two = roster(&lines, None, 130);
+    let at = |line: usize| (mark_of(&two, line).x, mark_of(&two, line).y);
+    assert_eq!([at(0), at(5), at(10), at(13)], [(1, 0), (1, 3), (67, 0), (67, 4)]);
+    assert_eq!(two.height, 6, "half as tall");
+    assert_eq!(mark_of(&two, GENTLE).width(), 60);
+    // The columns are the same in both lists, so the eye finds the state at the same place in each.
+    assert_eq!(column(&two, GENTLE, "ejecutando"), column(&two, OPENCODE, "trabajando"));
+    // The selection is found wherever its project went.
+    let selected = roster(&lines, Some(AGY), 130);
+    assert_eq!(selected.selected, Some(1..2));
+    // One project never splits: a single one stays one list however wide the panel is.
+    let alone = roster(&lines[..5], None, 200);
+    assert!(alone.marks.iter().all(|m| m.x == 1));
+}
+
+#[test]
+fn a_list_taller_than_the_panel_scrolls_just_enough_to_show_the_selection() {
+    let lines = lines();
+    let top = roster(&lines, Some(GENTLE), 58);
+    assert_eq!(top.height, 16, "the selected session lists its three sub-agents");
+    assert_eq!(scroll(&top, 6), 0, "the selection is in the first rows");
+    let low = roster(&lines, Some(OPENCODE), 58);
+    assert_eq!(low.selected, Some(12..13));
+    assert_eq!(scroll(&low, 6), 7, "the last row of the selection is the last row of the panel");
+    assert_eq!(scroll(&low, 13), 0, "everything fits");
+    assert_eq!(scroll(&low, 0), 0);
+    // Nothing selected: the top.
+    assert_eq!(scroll(&roster(&lines, None, 58), 4), 0);
+}
+
+#[test]
+fn the_state_is_a_word_or_two_and_the_age_fits_a_narrow_column() {
+    let words: Vec<&str> = ["working", "running-tool", "waiting-permission", "idle", "error", "ended", "host-alive", "host-exited", "host-stale", "other"].into_iter().map(word).collect();
+    assert_eq!(words, ["trabajando", "ejecutando", "espera permiso", "en reposo", "con error", "terminada", "abierta", "cerrada", "sin host", "desconocido"]);
+    const MINUTE: u64 = 60_000;
+    let ages: Vec<String> = [0, 59_999, MINUTE, 59 * MINUTE, 60 * MINUTE, 125 * MINUTE, 1_439 * MINUTE, 1_440 * MINUTE, 3 * 1_440 * MINUTE].into_iter().map(age).collect();
+    assert_eq!(ages, ["<1m", "<1m", "1m", "59m", "1h00", "2h05", "23h59", "1d", "3d"]);
+}
+
+#[test]
+fn the_model_does_not_repeat_the_agents_name_except_for_gentle_shell() {
+    let shown = |row: RadarRow| model(&row);
+    assert_eq!(shown(with_model(row("a", 0, "claude", "p", "idle", 0), "claude-opus-5-5")), "opus-5-5");
+    assert_eq!(shown(with_model(row("a", 0, "codex", "p", "idle", 0), "gpt-5.3-codex")), "gpt-5.3-codex");
+    assert_eq!(shown(with_model(row("a", 0, "claude", "p", "idle", 0), "claude-")), "claude-", "nothing is left to say otherwise");
+    assert_eq!(shown(rose(with_model(row("a", 0, "claude", "p", "idle", 0), "claude-opus-5-5"))), "claude-opus-5-5");
+    assert_eq!(shown(row("a", 0, "claude", "p", "idle", 0)), "");
+    // Mirrored text never brings a control character or a second line to the radar.
+    let dirty = format!("gemini{}3.8{}[31m", char::from(10), char::from(27));
+    assert_eq!(shown(with_model(row("a", 0, "agy", "p", "idle", 0), &dirty)), "gemini 3.8 [31m");
+}

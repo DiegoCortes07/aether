@@ -1,26 +1,26 @@
-//! The legend of the sky (tui-constelacion S8): the first section of the help window (`help.rs`, terminal-manager S10),
-//! which `?` in navigation or F1 opens over the panels. Render pieces only: the key machine owns when the window is open
-//! (`keys::Modal::Legend`) and nothing here reads the radar.
+//! The legend of the radar (tui-constelacion S8, tui-remodel S1): the first section of the help window (`help.rs`,
+//! terminal-manager S10), which `?` in navigation or F1 opens over the panels. Render pieces only: the key machine owns
+//! when the window is open (`keys::Modal::Legend`) and nothing here reads the radar.
 //!
 //! ```text
-//!   ✻ claude               una sesión que trabaja
-//!   ◈ deepseek 50 min      una en reposo, y hace cuánto
-//!   espera permiso · 3 min necesita tu respuesta
-//!   error · 4 min          terminó con un error
-//!   ∗                      un subagente (rubí: falló)
-//!   ·                      une las sesiones de un proyecto
-//!   proyecto · 2 sesiones  un proyecto plegado
-//!   ◆ ✕                    te necesita: espera permiso o falló
-//!   •                      algo nuevo que aún no has visto
+//!   ● ✻ claude        trabajando  <1m  una sesión que trabaja
+//!   ⚙ ⬡ codex         ejecutando  <1m  ejecuta una herramienta
+//!   ◆ ϟ opencode  espera permiso   3m  necesita tu respuesta
+//!   ✕ ✦ agy            con error   4m  terminó con un error
+//!   ○ ◈ deepseek       en reposo  50m  en reposo, y hace cuánto
+//!   +2                                 subagentes: se listan al seleccionar su sesión
+//!   •                                  algo nuevo que aún no has visto
+//!   proyecto · 2 sesiones              un proyecto plegado
 //! ```
 //!
-//! The calm rule of the sky (S1) leaves the radar without a legend on its border, so this section is where its marks are
-//! named. Each row is a sample and what it means. The samples are not copies of the sky's look: they are sample sessions
-//! drawn by the functions the sky itself draws with (`sky::star`, `sky::alert`, `sky::orbit`, `sky::link`,
-//! `sky::project`, `sky::badge`, `sky::unread`), so a change of the sky changes its legend and the two cannot disagree. The sessions are examples
-//! (a Claude at work, a DeepSeek that rests), not readings: nothing of the user's radar is shown here.
+//! The radar has no legend on its border, so this section is where its marks are named. Each row is a sample and what
+//! it means. The samples are not copies of the list's look: they are sample sessions drawn by the functions the list
+//! itself draws with (`roster::roster`, `roster::kids`, `roster::unread`, `roster::project`), so a change of the list
+//! changes its legend and the two cannot disagree. The sessions are examples (a Claude at work, a DeepSeek that rests),
+//! not readings: nothing of the user's radar is shown here.
 use super::radar::{state_word, RadarRow};
-use super::{sky, theme};
+use super::tree::TreeLine;
+use super::{roster, theme};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -29,7 +29,7 @@ mod tests;
 
 const MINUTE_MS: u64 = 60_000;
 
-/// A sample session for the sky's own drawing functions: only what they read is filled.
+/// A sample session for the list's own drawing functions: only what they read is filled.
 fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> RadarRow {
     RadarRow {
         id: String::new(),
@@ -48,26 +48,29 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
     }
 }
 
-/// The rows of the legend: a sample of each mark of the sky, drawn as the sky draws it when it is not selected (its
+/// The sample sessions, one per state the list says in its own colour.
+const SESSIONS: [(&str, &str, u64, &str); 5] = [
+    ("claude", "working", 0, "una sesión que trabaja"),
+    ("codex", "running-tool", 0, "ejecuta una herramienta"),
+    ("opencode", "waiting-permission", 3, "necesita tu respuesta"),
+    ("agy", "error", 4, "terminó con un error"),
+    ("deepseek", "idle", 50, "en reposo, y hace cuánto"),
+];
+
+/// The rows of the legend: a sample of each mark of the radar, drawn as the list draws it when it is not selected (its
 /// two-cell gutter included, which is the left margin of the section), and what the mark means.
 pub(super) fn rows() -> Vec<(Vec<Span<'static>>, &'static str)> {
-    // What stands under a star, or alone in the sky, starts where a star's glyph does: after the gutter.
-    let under = |mark: Option<Span<'static>>| std::iter::once(Span::raw("  ")).chain(mark).collect::<Vec<_>>();
-    vec![
-        (sky::star(&sample("claude", 0, "working", 0), &[], false, false), "una sesión que trabaja"),
-        (sky::star(&sample("deepseek", 0, "idle", 50), &[], false, false), "una en reposo, y hace cuánto"),
-        (under(sky::alert(&sample("codex", 0, "waiting-permission", 3))), "necesita tu respuesta"),
-        (under(sky::alert(&sample("agy", 0, "error", 4))), "terminó con un error"),
-        (under(Some(sky::orbit(&sample("claude", 1, "working", 0), false))), "un subagente (rubí: falló)"),
-        (under(Some(sky::link())), "une las sesiones de un proyecto"),
-        (sky::project("proyecto", Some(2), false, false), "un proyecto plegado"),
-        // terminal-manager S8: the badge of a session that needs the user, and the «unread» dot.
-        (
-            under(sky::badge(&sample("codex", 0, "waiting-permission", 3))).into_iter().chain([Span::raw(" ")]).chain(sky::badge(&sample("agy", 0, "error", 4))).collect(),
-            "te necesita: espera permiso o falló",
-        ),
-        (under(Some(sky::unread())), "algo nuevo que aún no has visto"),
-    ]
+    // What stands alone starts where a row's state glyph does: after the gutter.
+    let alone = |mark: Span<'static>| vec![Span::raw("  "), mark];
+    // The sample sessions as one list, so their columns line up as they do on the radar: as narrow as they can be.
+    let tree: Vec<TreeLine> = SESSIONS.iter().map(|(agent, state, age, _)| TreeLine::Session { row: sample(agent, 0, state, *age), last: false }).collect();
+    let listed = roster::roster(&tree, None, roster::natural_width(&tree));
+    let mut rows: Vec<(Vec<Span<'static>>, &'static str)> = listed.marks.into_iter().zip(SESSIONS).map(|(mark, (.., what))| (mark.spans, what)).collect();
+    let kid = sample("claude", 1, "working", 0);
+    rows.push((alone(roster::kids(&[&kid, &kid], false)), "subagentes: se listan al seleccionar su sesión"));
+    rows.push((alone(roster::unread()), "algo nuevo que aún no has visto"));
+    rows.push((roster::project("proyecto", Some(2), false, false), "un proyecto plegado"));
+    rows
 }
 
 /// The rows as lines: every explanation starts at the same column, one cell after the widest sample, in quiet text.

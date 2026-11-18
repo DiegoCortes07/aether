@@ -2,7 +2,7 @@
 //! in, lines out. The classification stays `assistant::session_rows` (through `radar::radar_rows`, S13); the tree only
 //! regroups and counts it, it never reads an event.
 //!
-//! Since tui-constelacion S3 the radar panel draws these lines as a sky (`sky.rs`): the lines, their order and their
+//! The radar panel draws these lines as an aligned list (`roster.rs`, tui-remodel S1): the lines, their order and their
 //! ids are what is selected, folded and clicked, and `line()` stays the text model the board compares to decide
 //! whether the screen changed. The tree below is that model as text; `spans` is its old drawing, kept for the tests.
 //!
@@ -22,6 +22,9 @@
 //! - Group = the project path of the row (`SessionRow.project`), except known Aether mission worktrees use their
 //!   in-memory source repository for the header only; a sub-agent stays in the group of its parent even if
 //!   its own project differs. Rows without a (non-blank) project go under the fixed group «sin proyecto».
+//! - Listed projects (tui-remodel S5). A project is on the radar only while one of its sessions is active
+//!   (`in_active_projects`, with `radar::keeps_project`): the board drops the rows of every other one before the tree is
+//!   built, so the tree, the counts and the keys only ever see listed projects.
 //! - Order: groups by their most recent activity (the smallest age among their rows), ties by first appearance; inside
 //!   a group the radar's own order (newest root first, each sub-agent right under its parent).
 //! - Lines. A session line is the radar text without the project (the header says it) and with the state glyph:
@@ -76,7 +79,7 @@ pub(super) fn is_working(state: &str) -> bool {
 
 /// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission, at any depth (nothing moves
 /// until it is answered), or it is a session that ended in an error. A failed sub-agent is its parent's business: the
-/// sky marks it, but it is not an alert of its own.
+/// radar marks it, but it is not an alert of its own.
 pub(super) fn needs_user(row: &RadarRow) -> bool {
     row.state == "waiting-permission" || (row.state == "error" && row.depth == 0)
 }
@@ -101,7 +104,7 @@ fn counters(active: usize, resting: usize) -> String {
 }
 
 /// The identity part of a session line.
-#[cfg_attr(not(test), allow(dead_code))] // the colours are read by `spans`, which only the tests draw since the sky
+#[cfg_attr(not(test), allow(dead_code))] // the colours are read by `spans`, which only the tests draw since the radar is drawn by `roster.rs`
 struct Who {
     /// `❀ gentle-shell`, `✻ claude` or `✻ subagente`, in `color`.
     text: String,
@@ -183,7 +186,7 @@ impl TreeLine {
     /// The line as drawn: a `❯ ` (bright cyan, bold) or two-space gutter, then `line()` styled: the project name bold
     /// with its active count in emerald, a session's name in its brand colour, its state in the state's colour, and the
     /// connectors, separators and ages muted. The selected line has the tinted background across the row (never REVERSED).
-    #[cfg(test)] // the radar panel draws the sky of `sky.rs` since tui-constelacion S3; this stays as the S20 reference the tests pin
+    #[cfg(test)] // the radar panel draws the list of `roster.rs` (tui-remodel S1); this stays as the S20 reference the tests pin
     pub(super) fn spans(&self, selected: bool) -> Line<'static> {
         // Secondary text: muted, and one step lighter on the tinted background of the selected row so it stays readable.
         let muted = Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED });
@@ -248,6 +251,36 @@ pub(super) fn tree(rows: &[RadarRow], collapsed: &HashSet<String>) -> Vec<TreeLi
     tree_grouped(rows, collapsed, &[])
 }
 
+/// The project each row is listed under, as its header id and the name drawn for it: a root session's own, a
+/// sub-agent's parent's, whatever its own project says.
+fn projects(rows: &[RadarRow], missions: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(rows.len());
+    // The last row at each depth: a sub-agent follows its parent.
+    let mut stack: Vec<usize> = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        let project = match row.depth.checked_sub(1).and_then(|d| stack.get(d).copied()) {
+            Some(parent) => out[parent].clone(),
+            None => match project_of(row, missions) {
+                Some((path, name)) => (header_id(Some(&path)), name),
+                None => (header_id(None), NO_PROJECT.to_string()),
+            },
+        };
+        stack.truncate(row.depth);
+        stack.push(at);
+        out.push(project);
+    }
+    out
+}
+
+/// The rows of the projects that have an active session (tui-remodel S5), in their order: a project is listed only
+/// while `active` holds for one of its rows, a sub-agent included, and then with every row it has. What an active
+/// session is, is the caller's (`radar::keeps_project`, and a hosted terminal that is alive).
+pub(super) fn in_active_projects(rows: &[RadarRow], missions: &[(String, String)], active: impl Fn(&RadarRow) -> bool) -> Vec<RadarRow> {
+    let projects = projects(rows, missions);
+    let kept: HashSet<&str> = rows.iter().zip(&projects).filter(|(row, _)| active(row)).map(|(_, (id, _))| id.as_str()).collect();
+    rows.iter().zip(&projects).filter(|(_, (id, _))| kept.contains(id.as_str())).map(|(row, _)| row.clone()).collect()
+}
+
 /// Trusted mission worktree/source pairs affect headers only, never the session rows.
 pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missions: &[(String, String)]) -> Vec<TreeLine> {
     struct Group<'a> {
@@ -256,27 +289,14 @@ pub(super) fn tree_grouped(rows: &[RadarRow], collapsed: &HashSet<String>, missi
         rows: Vec<&'a RadarRow>,
     }
     let mut groups: Vec<Group> = Vec::new();
-    // The group of the last row at each depth: a sub-agent follows its parent, whatever its own project says.
-    let mut stack: Vec<usize> = Vec::new();
-    for row in rows {
-        let at = match row.depth.checked_sub(1).and_then(|d| stack.get(d).copied()) {
-            Some(parent) => parent,
+    for (row, (id, name)) in rows.iter().zip(projects(rows, missions)) {
+        let at = match groups.iter().position(|g| g.id == id) {
+            Some(at) => at,
             None => {
-                let (key, name) = match project_of(row, missions) {
-                    Some((path, name)) => (header_id(Some(&path)), name),
-                    None => (header_id(None), NO_PROJECT.to_string()),
-                };
-                match groups.iter().position(|g| g.id == key) {
-                    Some(i) => i,
-                    None => {
-                        groups.push(Group { id: key, name, rows: Vec::new() });
-                        groups.len() - 1
-                    }
-                }
+                groups.push(Group { id, name, rows: Vec::new() });
+                groups.len() - 1
             }
         };
-        stack.truncate(row.depth);
-        stack.push(at);
         groups[at].rows.push(row);
     }
     // Stable: ties keep the order the groups first appeared in.

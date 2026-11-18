@@ -3259,3 +3259,106 @@ message, no own command (its text is a message), no `/prompt`, no radar key and 
 Manual checks owed in a real Windows Terminal: a `!` typed quickly enough that the terminal delivers it together with
 the next keys is read as a paste and refused (retype it); PowerShell's startup time on the machine; a command that waits
 for input (stdin is null, so it gets end of input) and one that opens a window.
+
+## TUI remodel (`odd/tasks/tui-remodel.md`; S1–S5)
+
+A calmer terminal. What follows replaces the look described above wherever the two disagree (the «constelación» sky of
+the radar, the full status bar of terminal-manager S14, the key hints of the AETHER panel's footer).
+
+### Only the projects with an active session (S5)
+
+A project is on the radar only while one of its sessions is active (`tree::in_active_projects`, with
+`radar::keeps_project`): it works, runs a tool, waits for a permission, ended in an error, is a hosted terminal that is
+alive (whatever its session does, and although the host cannot be asked right now), or rests since less than 30 minutes
+(`radar::RECENT_REST_MS`). A project where everything rests since longer, or where only closed terminals are left, is
+not listed; it comes back by itself with its next event, and a session that comes back wears the «unread» dot. While a
+project is listed all of its sessions are, the resting ones included. The status bar and the radar's border count what
+the radar lists. AETHER still sees every session (`session_rows` is untouched), and `/agents` still lists every terminal
+of the host, the closed ones too (`/restart`, `/forget`). An empty radar says «sin sesiones activas · n inicia un
+agente» («sin lectura» is only what a terminal with no board behind it says).
+
+### The radar is an aligned list (S1)
+
+`tui/roster.rs` draws the tree lines of `tree.rs` in place of the sky (`sky.rs` is gone): every project is a heading and
+every session one row under it, in columns every row of the radar shares.
+
+```text
+   agent-radar
+ ❯ ⚙ ❀ gentle-shell     claude-opus-5-5      ejecutando  <1m
+     ├ scout                                 trabajando
+     └ review-risk                            en reposo
+   ◆ ⬡ codex            gpt-5.3-codex    espera permiso   3m
+
+   voybus
+   ○ ✻ claude «revisor» • +2  opus-5-5        en reposo   9m
+```
+
+- A row: the state glyph in the state's colour (`●` works, `⚙` a tool, `◆` waits for a permission, `✕` an error, `○`
+  rests or has no telemetry), the agent's brand glyph and name (bold in its colour while it is active, quiet while it
+  rests), the name this computer gave its terminal, the «unread» dot, `+N` sub-agents (amber when one waits for a
+  permission, ruby when one failed), its model (the agent's own name is not said twice: `opus-5-5` beside `claude`;
+  Gentle Shell keeps the whole name), what it does in a word or two (`roster::word`: trabajando, ejecutando, espera
+  permiso, en reposo, con error, abierta, cerrada, sin host) and how long ago it last moved (`<1m`, `18m`, `2h05`, `3d`).
+- Sub-agents are a count until their session, or one of them, is selected; then they are listed under it by the role
+  they were launched as, each with what it does.
+- A panel too narrow for every column gives up, in this order: part of the model, the model, part of the name, the
+  state word (its glyph stays), the age. A row is at most 60 cells wide; a panel wide enough for every column of several
+  lists puts the projects side by side (top to bottom, then left to right), and which list a project is in never
+  depends on the selection.
+- The selected row has the `❯` cursor and the tinted band across the whole row; a click anywhere on a row selects it.
+  The keys, folding, the filter, `!`, Alt+N and the detail panel work on the same lines as before.
+- The panel sits on the canvas like the panels beside it: the night sky and its stars are AETHER's panel alone.
+- The help window's first section is «Leyenda del radar» (`legend.rs`), its samples drawn by `roster.rs` itself.
+
+### The status bar says less (S2)
+
+`hud::status_bar` no longer repeats what a panel already says. It is the quiet telemetry bar again (the brand, one
+sentence about the radar, the «avisos» and «sin leer» pills, a service only while it is not well, `● en línea` and the
+version) plus:
+
+- «PLAN» while plan mode is on, as before;
+- the quotas that run low, after `cuota baja:`: a provider's lowest share left from 30 % down (amber) and under 10 %
+  (ruby), and a DeepSeek balance only once it is spent (`DeepSeek sin saldo`, ruby).
+
+Gone from the bar: the chat's provider · model · effort (it is the AETHER panel's title), the count of hosted agents
+(they are rows of the radar and of its sentence), and every quota that does not run low or balance that has money (the
+«Cuotas» panel). What does not fit gives way in this order: the version, Engram's address, the low quotas, the sentence,
+«en línea»; PLAN, the pills and a named service always stay.
+
+```text
+ ✦ AETHER │ 3 sesiones · 1 trabajando   • 1 sin leer  │ cuota baja: Codex 5%                      ● en línea  v0.1.0
+```
+
+### One row of key hints (S3)
+
+The screen has one row of key hints, the input row's (`keybar`, `shortcuts::BAR_*`), and the two bars seen most are
+short:
+
+| Where | The row says |
+| --- | --- |
+| The radar has the keys (`BAR_RADAR`) | `i` escribir · `o` abrir · `n` nueva · `d` quitar · `f` filtrar · `?` ayuda · `q` salir |
+| Typing to AETHER (`BAR_ENTRADA`) | `Enter` envía · `Esc` radar · `F1` ayuda |
+
+The AETHER panel's own footer no longer lists keys (`i escribir · Esc Radar · Ctrl+X cancelar · PgUp/Dn desplazar`
+stood there, right over the input row's bar): its last row only says what the conversation has to, `↓ N nuevos` or
+`↑ historial · End para volver`. A running turn still says `Ctrl+X para cancelar` on its own live row. No key changed:
+every one of them still works and is listed in the help window (`?` on the radar, `F1` anywhere).
+
+### `d` takes any row off the radar (S4)
+
+`d` on the radar removes the selected row, whatever it is (`manage_terminal`, `keys::Manage::Remove`), and is on the
+radar's key bar as `d quitar`:
+
+| The selected row | `d` runs | Asks «sí» |
+| --- | --- | --- |
+| A session Radar only observes (an agent started elsewhere), or one of its sub-agents | `/hide <sesión>`: AETHER's `hide_agent`, a view flag. Nothing is erased, no process or file is touched; the desktop and AETHER's lists drop it too | No: `/unhide <sesión>` takes it back, `/hidden` lists what is hidden |
+| A hosted terminal that ended | `/forget t-…`, as before | Yes |
+| A hosted terminal that is alive | `/stop t-…`: it has to be closed to leave the radar. Closed, it leaves with its project (S5), or with a second `d` when the project keeps other sessions | Yes |
+| A project header | Nothing: the chat says to select a session | |
+
+`/hide`, `/unhide` and `/hidden` are typed commands of the table (`commands::direct`: `Direct::Hide`, `Unhide`,
+`Hidden`), run through `Aether::run_direct` like the others, with the tools' own audit rows (`aether_hide_agent`,
+`aether_unhide_agent`). The radar drops a hidden session on the next tick: the observer mirror reads the events again
+whenever the shared hidden set changed, whoever changed it (`observer::Session::hidden_seen`); before, only a flag the
+desktop wrote to the database did that, and a hide made from this client stayed on the radar until the next event.
+A hidden session's hosted terminal, if it has one, is still a terminal of the host and stays listed as one.

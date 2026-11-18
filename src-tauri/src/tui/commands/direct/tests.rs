@@ -104,6 +104,7 @@ fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
         "recommend t", "approve a", "deny a", "interrupt a", "restart a", "forget a", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+        "hide a", "unhide a", "hidden",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -376,4 +377,52 @@ fn help_says_how_the_bang_prefix_runs_a_line() {
     let (_, body) = help_text();
     assert!(body.lines().any(|l| l == HELP_SHELL), "{body}");
     assert!(body.ends_with("Atajos de teclado: pulsa ? en el radar."));
+}
+
+// ---------- tui-remodel S4: `/hide`, `/unhide`, `/hidden` ----------
+
+#[test]
+fn hide_and_unhide_name_one_agent_run_without_a_question_and_say_how_to_undo() {
+    assert_eq!(ok("hide s-ext"), Direct::Hide { agent: "s-ext".into() });
+    assert_eq!(ok("unhide s-ext"), Direct::Unhide { agent: "s-ext".into() });
+    assert_eq!(ok("hidden"), Direct::Hidden);
+    for line in ["hide", "hide a b", "unhide", "unhide a b", "hidden algo"] {
+        let name = line.split_whitespace().next().unwrap();
+        assert_eq!(usage(line), usage_note(name), "{line:?}");
+    }
+    // The engine resolves the agent itself (a session id, a `t-` ref or a mission): it goes as `session`, never as the
+    // `target` a terminal of the host is named with.
+    let call = |line: &str| ok(line).call(Some("C:/radar")).map(|c| (c.tool, c.args));
+    assert_eq!(call("hide s-ext"), Some(("hide_agent".into(), json!({"session": "s-ext"}))));
+    assert_eq!(call("unhide t-a1"), Some(("unhide_agent".into(), json!({"session": "t-a1"}))));
+    assert_eq!(call("hidden"), Some(("hidden_agents".into(), json!({}))));
+    // A view flag `/unhide` takes back: none of them asks.
+    assert!(!ok("hide a").is_write() && !ok("unhide a").is_write() && !ok("hidden").is_write());
+    assert_eq!([ok("hide a").name(), ok("unhide a").name(), ok("hidden").name()], ["hide", "unhide", "hidden"]);
+    // What the tool said, with how to undo it in this client's own words.
+    let (title, body) = ok("hide s-ext").present("Oculté «claude · proj»: ya no aparece en el escritorio; no borré nada y puedes mostrarlo de nuevo cuando quieras").unwrap();
+    assert_eq!(title, "Agente oculto");
+    assert_eq!(body, "Oculté «claude · proj»: ya no aparece en el escritorio; no borré nada y puedes mostrarlo de nuevo cuando quieras. /unhide s-ext lo vuelve a mostrar; /hidden lista los ocultos.");
+    // The tool's own names are this client's commands; one that already says how is not told twice.
+    let (_, again) = ok("hide s-ext").present("Ese agente ya estaba oculto; unhide_agent lo vuelve a mostrar").unwrap();
+    assert_eq!(again, "Ese agente ya estaba oculto; /unhide lo vuelve a mostrar.");
+    assert_eq!(ok("unhide s-ext").present("Volví a mostrar a «s-ext»").unwrap(), ("Agente visible".to_owned(), "Volví a mostrar a «s-ext».".to_owned()));
+    assert_eq!(refusal("«x» no está entre los agentes ocultos; consulta hidden_agents", "unhide"), "«x» no está entre los agentes ocultos; consulta /hidden. Uso: /unhide <agente>");
+    assert_eq!(
+        refusal("no encuentro ningún agente «x»; usa un id de sesión de agent_tree, una terminal t-... de terminal_agents o el id o nombre corto de una misión", "hide"),
+        "No encuentro ningún agente «x»; usa un id de sesión del radar, una terminal t-... de /agents o el id o nombre corto de una misión. Uso: /hide <agente>"
+    );
+}
+
+#[test]
+fn hidden_lists_what_was_hidden_or_deleted_and_how_to_show_it_again() {
+    let answer = json!({ "state": "hidden_agents", "rows": [{ "sessionId": "s-new", "hiddenAt": 9, "deleted": false }, { "sessionId": "s-old", "hiddenAt": 3, "deleted": true }], "total": 2, "truncated": false }).to_string();
+    let (title, body) = ok("hidden").present(&answer).unwrap();
+    assert_eq!(title, "Agentes ocultos (2)");
+    assert_eq!(body, "s-new · oculto\ns-old · borrado\n/unhide <agente> vuelve a mostrar uno; lo que Radar guardó de uno borrado no se recupera.");
+    let none = json!({ "state": "hidden_agents", "rows": [], "total": 0, "truncated": false }).to_string();
+    assert_eq!(ok("hidden").present(&none).unwrap(), ("Agentes ocultos".to_owned(), "No hay ningún agente oculto. d en el radar o /hide <agente> oculta uno.".to_owned()));
+    let cut = json!({ "rows": [{ "sessionId": "s", "deleted": false }], "total": 40, "truncated": true }).to_string();
+    let (title, body) = ok("hidden").present(&cut).unwrap();
+    assert!(title == "Agentes ocultos (40)" && body.contains("… la lista se recortó."), "{title}\n{body}");
 }

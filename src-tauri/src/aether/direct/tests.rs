@@ -317,3 +317,30 @@ fn the_folder_of_a_radar_row_is_its_terminal_or_its_sessions_project() {
     assert_eq!(r.aether.session_folder("s-none"), None);
     assert_eq!(r.aether.session_folder("t-zz"), None);
 }
+
+// ---------- tui-remodel S4: `/hide`, `/unhide` and `/hidden` are typed commands too ----------
+
+#[test]
+fn hide_and_unhide_run_at_once_from_a_command_audited_without_a_question_or_a_write_to_the_host() {
+    let r = rig();
+    r.memory.attach_hidden(&r.store.hidden());
+    let mut seen = AgentEvent::new(Agent::Claude, "s-ext", 10, Kind::Prompt);
+    seen.project = Some("C:/work/ajeno".into());
+    r.store.push(seen);
+    // A session Radar only observes, by its id: hidden at once, and every reader of the store stops listing it.
+    let Direct::Answer(said) = r.direct("hide_agent", serde_json::json!({ "session": "s-ext" })) else { panic!("hide answers") };
+    assert!(said.starts_with("Oculté «claude · C:/work/ajeno»") && said.contains("no borré nada"), "{said}");
+    assert!(r.store.hidden().contains("s-ext") && r.store.snapshot().is_empty());
+    assert_eq!(r.audit("aether_hide_agent"), [(false, "auto_ok".to_owned())], "audited as the model's own call is");
+    // What is hidden is listed, and comes back.
+    let Direct::Answer(list) = r.direct("hidden_agents", serde_json::json!({})) else { panic!("hidden answers") };
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    assert_eq!((list["total"].as_u64(), list["rows"][0]["sessionId"].as_str(), list["rows"][0]["deleted"].as_bool()), (Some(1), Some("s-ext"), Some(false)));
+    let Direct::Answer(back) = r.direct("unhide_agent", serde_json::json!({ "session": "s-ext" })) else { panic!("unhide answers") };
+    assert!(back.starts_with("Volví a mostrar a «s-ext»"), "{back}");
+    assert!(!r.store.hidden().contains("s-ext") && r.store.snapshot().len() == 1);
+    // A name nobody has is refused; nothing was asked, written to the host or sent to the model.
+    assert!(matches!(r.direct("hide_agent", serde_json::json!({ "session": "nadie" })), Direct::Refused(why) if why.contains("no encuentro ningún agente «nadie»")));
+    assert!(matches!(r.direct("unhide_agent", serde_json::json!({ "session": "s-ext" })), Direct::Refused(why) if why.contains("no está entre los agentes ocultos")));
+    assert!(r.confirms() == 0 && r.writes().is_empty() && r.model_calls() == 0);
+}

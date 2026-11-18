@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ╭ Ayuda ─────────────────────────────────────────────────────────────────────╮
-//! │ Leyenda del cielo                                                          │
+//! │ Leyenda del radar                                                          │
 //! │   ✻ claude               una sesión que trabaja                            │
 //! │   …                                                                        │
 //! │                                                                            │
@@ -15,10 +15,10 @@
 //! ╰ Esc, q o ? cierra · ↑ ↓ desplaza ──────────────────────────────── ↓ más ───╯
 //! ```
 //!
-//! One window, two parts: the legend of the sky first (`legend::lines`, its samples drawn by the sky's own functions), then
+//! One window, two parts: the legend of the radar first (`legend::lines`, its samples drawn by the list's own functions), then
 //! every row of the shortcut table (`shortcuts::SHORTCUTS`, the one source of what a key does) under the heading of its
 //! context, the contexts in the order they first appear in the table. A key's explanation wraps under its own column when
-//! the window is narrow, so nothing is lost; the legend's samples are cut at the edge, like the sky. The window is as wide
+//! the window is narrow, so nothing is lost; the legend's samples are cut at the edge, like the list. The window is as wide
 //! as `MAX_WIDTH` allows, centred in the body between the telemetry bar and the input row, with the lavender halo of a
 //! floating window, and as tall as the body leaves it (one row free above and below when there is room). What does not
 //! fit scrolls; the bottom border says that there is more above or below.
@@ -36,8 +36,8 @@ mod tests;
 pub(super) const TITLE: &str = "Ayuda";
 /// The bottom border: how to close it and how to move in it.
 pub(super) const CLOSE_HINT: &str = "Esc, q o ? cierra · ↑ ↓ desplaza";
-/// The heading of the legend of the sky.
-pub(super) const LEGEND_HEADING: &str = "Leyenda del cielo";
+/// The heading of the legend of the radar.
+pub(super) const LEGEND_HEADING: &str = "Leyenda del radar";
 /// The widest the window grows, borders included.
 const MAX_WIDTH: u16 = 104;
 /// The key column never takes more than this many cells; a wider key pushes its explanation right.
@@ -122,7 +122,7 @@ fn shortcut_lines(shortcut: &Shortcut, column: usize, width: usize) -> Vec<Line<
         .collect()
 }
 
-/// Every line of the window for an inside `width` cells wide: the legend of the sky under its heading, then each context
+/// Every line of the window for an inside `width` cells wide: the legend of the radar under its heading, then each context
 /// under its heading with its keys, a blank line between the sections.
 pub(super) fn lines(width: usize) -> Vec<Line<'static>> {
     let column = shortcuts::SHORTCUTS.iter().map(|s| s.keys.chars().count()).max().unwrap_or(0).min(KEYS_MAX).min(width / 3);

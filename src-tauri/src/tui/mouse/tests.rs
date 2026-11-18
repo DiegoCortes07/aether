@@ -80,11 +80,12 @@ fn line_of(board: &Board, text: &str) -> usize {
 fn a_click_on_a_session_row_picks_that_line_without_folding() {
     let b = board(0);
     let rows = frame(&b, 120, 30, false);
-    // The session of project `two`: the second `claude` row drawn.
-    let y = rows.iter().enumerate().filter(|(_, r)| r.contains("✻ claude")).map(|(y, _)| y).nth(1).unwrap();
-    let (x, _) = find(&rows[y..=y], "✻ claude");
+    // The session of project `two` is the row under its name, from the same cell on (project `one` may stand beside it).
+    let (hx, hy) = find(&rows, "two");
+    let under: String = rows[usize::from(hy) + 1].chars().skip(usize::from(hx)).collect();
+    let (dx, _) = find(std::slice::from_ref(&under), "✻ claude");
     let expected = line_of(&b, "two") + 1;
-    assert_eq!(act_on(&b, 120, 30, false, click(x, y as u16)), Action::Pick { line: expected, fold: false });
+    assert_eq!(act_on(&b, 120, 30, false, click(hx + dx, hy + 1)), Action::Pick { line: expected, fold: false });
 }
 
 #[test]
@@ -93,7 +94,7 @@ fn a_click_on_a_project_name_picks_it_and_folds() {
     let rows = frame(&b, 120, 30, false);
     let (x, y) = find(&rows, "two");
     assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
-    // The two cells of its gutter are part of it; the cell before them is empty sky.
+    // The two cells of its gutter are part of it.
     assert_eq!(act_on(&b, 120, 30, false, click(x - 2, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
     assert_eq!(act_on(&b, 120, 30, false, click(x + 2, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
     assert_eq!(act_on(&b, 120, 30, false, click(x + 5, y)), Action::None, "past the name");
@@ -110,37 +111,41 @@ fn a_click_on_a_folded_project_unfolds_it_too() {
 }
 
 #[test]
-fn the_alert_under_a_star_and_its_satellites_pick_the_star_and_the_empty_sky_picks_nothing() {
+fn a_click_anywhere_on_a_row_picks_its_session_a_listed_sub_agent_its_own_and_an_empty_cell_nothing() {
     // Project `one`: `alpha` and `gamma`, which waits for a permission. Project `two`: `beta` with a sub-agent.
     let mut wait = AgentEvent::new(Agent::Codex, "gamma", NOW - 60_000, Kind::PermissionRequest);
-    wait.project = Some("C:\\work\\one".into());
-    let mut kid = ev("kid", NOW - 20_000, "C:\\work\\two");
+    wait.project = Some("C:/work/one".into());
+    let mut kid = ev("kid", NOW - 20_000, "C:/work/two");
     kid.parent_session_id = Some("beta".into());
-    let events = vec![ev("alpha", NOW - 30_000, "C:\\work\\one"), ev("beta", NOW - 70_000, "C:\\work\\two"), wait, kid];
+    let events = vec![ev("alpha", NOW - 30_000, "C:/work/one"), ev("beta", NOW - 70_000, "C:/work/two"), wait, kid];
     let mut b = Board::default();
     b.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) }), NOW);
     let line = |b: &Board, id: &str| b.ids.iter().position(|x| x == id).unwrap_or_else(|| panic!("{id}"));
-    // With `alpha` selected the constellation of `beta` is closed: its sub-agent is a satellite beside it.
+    // With `alpha` selected the session `beta` is closed: its sub-agent is a count after its name.
     b.act(&Action::Pick { line: line(&b, "alpha"), fold: false }, NOW);
     let rows = frame(&b, 120, 30, false);
-    let (x, y) = find(&rows, "✻ claude ∗");
-    for dx in [0, 2, 9] {
-        assert_eq!(act_on(&b, 120, 30, false, click(x + dx, y)), Action::Pick { line: line(&b, "beta"), fold: false }, "cell {dx} of the star and its satellite");
+    let (x, y) = find(&rows, "✻ claude +1");
+    // The whole row is the session's: its state glyph, its name, its count, what it does and since when.
+    let (state, _) = find(std::slice::from_ref(&rows[usize::from(y)]), "trabajando");
+    let (age, _) = find(std::slice::from_ref(&rows[usize::from(y)]), "1m");
+    for at in [x - 2, x, x + 2, x + 10, state + 3, age + 1] {
+        assert_eq!(act_on(&b, 120, 30, false, click(at, y)), Action::Pick { line: line(&b, "beta"), fold: false }, "cell {at} of the row");
     }
-    assert_eq!(act_on(&b, 120, 30, false, click(x + 10, y)), Action::None, "past the satellite");
-    // The alert line under `gamma` is the star's: a click on it picks the star.
-    let (x, y) = find(&rows, "espera permiso");
-    assert_eq!(act_on(&b, 120, 30, false, click(x + 3, y)), Action::Pick { line: line(&b, "gamma"), fold: false });
-    let (gx, gy) = find(&rows, "⬡ codex");
-    assert_eq!((gx, gy + 1), (x, y), "it sits under the star's glyph");
-    // Selecting `beta` opens its constellation: the sub-agent has its own line and its own click.
+    // What `gamma` waits for is said on its own row, in the column every state is said in.
+    let (wx, wy) = find(&rows, "espera permiso");
+    assert_eq!(act_on(&b, 120, 30, false, click(wx + 3, wy)), Action::Pick { line: line(&b, "gamma"), fold: false });
+    assert_eq!(find(&rows, "⬡ codex").1, wy);
+    assert_eq!(wx + "espera permiso".chars().count() as u16, state + "trabajando".chars().count() as u16, "the words end at the same cell");
+    // Past the end of a row the panel is empty, and so is the rest of a project's row after its name.
+    let p = panels(120, 30);
+    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, y)), Action::None);
+    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, p.radar.y + 1)), Action::None);
+    // Selecting `beta` lists its sub-agent under it: it has its own row and its own click.
     b.act(&Action::Pick { line: line(&b, "beta"), fold: false }, NOW);
     let rows = frame(&b, 120, 30, false);
-    let (x, y) = find(&rows, "∗ subagente");
+    let (x, y) = find(&rows, "└ subagente");
     assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line(&b, "kid"), fold: false });
-    // The empty sky (the right end of the first row of the panel) picks nothing.
-    let p = panels(120, 30);
-    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, p.radar.y + 1)), Action::None);
+    assert_eq!(act_on(&b, 120, 30, false, click(x + 30, y)), Action::Pick { line: line(&b, "kid"), fold: false }, "its state word too");
 }
 
 #[test]
@@ -149,7 +154,7 @@ fn the_click_uses_the_scroll_the_radar_drew() {
     for _ in 0..20 {
         b.act(&Action::Move(Dir::Down), NOW);
     }
-    // A short, narrow terminal: one constellation per shelf, so the sky scrolls to keep the selection in view.
+    // A short, narrow terminal: the list is taller than the panel, so it scrolls to keep the selection in view.
     let (w, h) = (40, 20);
     let rows = frame(&b, w, h, false);
     let p = panels(w, h);
@@ -166,7 +171,7 @@ fn the_click_uses_the_scroll_the_radar_drew() {
         assert_eq!(act_on(&b, w, h, false, click(x + 1, *y)), Action::Pick { line, fold: true }, "{name} is what row {y} shows");
         drawn += 1;
     }
-    assert!(drawn >= 1 && drawn < headers, "the sky scrolled: {drawn} of {headers} projects are drawn\n{}", rows.join("\n"));
+    assert!(drawn >= 1 && drawn < headers, "the list scrolled: {drawn} of {headers} projects are drawn\n{}", rows.join("\n"));
     assert!(!radar.iter().any(|(_, row)| row.contains(" one ")), "the first project scrolled out\n{}", rows.join("\n"));
 }
 
@@ -391,9 +396,9 @@ fn with_the_help_open_a_click_outside_it_closes_it_a_click_on_it_does_nothing_an
     }
     // Without the help the clicks under it keep their meaning: the rule is the help's alone.
     let rows = frame(&b, 120, 30, false);
-    let (star_x, star_y) = find(&rows, "✻ claude");
-    assert!(matches!(act_on(&b, 120, 30, false, click(star_x, star_y)), Action::Pick { fold: false, .. }));
-    assert_eq!(act_under_the_help(&b, 120, 30, click(star_x, star_y)), if window.contains(Position::new(star_x, star_y)) { Action::None } else { Action::CloseHelp });
+    let (row_x, row_y) = find(&rows, "✻ claude");
+    assert!(matches!(act_on(&b, 120, 30, false, click(row_x, row_y)), Action::Pick { fold: false, .. }));
+    assert_eq!(act_under_the_help(&b, 120, 30, click(row_x, row_y)), if window.contains(Position::new(row_x, row_y)) { Action::None } else { Action::CloseHelp });
     assert_eq!(act_on(&b, 120, 30, false, click(p.aether.x + 3, p.aether.y + 3)), Action::FocusInput);
 }
 

@@ -12,7 +12,7 @@
 //!    releases and held repeats do not. The loop tells the time (`State::now_ms`) and clears an expired arm
 //!    (`expire_quit`). `q` in navigation still quits at once.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
-//!    The legend of the sky is a modal too, with its own one-line form of this rule (rule 10).
+//!    The legend of the radar is a modal too, with its own one-line form of this rule (rule 10).
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
 //!    its alias `:`, `!` and `?` (rule 10) ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
@@ -42,7 +42,7 @@
 //!
 //! 10. Alerts and help (tui-constelacion S8, terminal-manager S10), in navigation focus with no detail window on screen:
 //!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
-//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the sky and every shortcut (`tui::help`). F1 opens it
+//!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the radar and every shortcut (`tui::help`). F1 opens it
 //!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
 //!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
 //!    help window is a modal with nothing to choose: Up/Down, `j`/`k`,
@@ -118,9 +118,11 @@
 //!    navigation it does nothing, as before.
 //!
 //! 21. Managing terminals (terminal-manager S8), in navigation focus with no detail window on screen, like `f`: `n`
-//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` forgets it once it
-//!    ended and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
-//!    `/stop`, `/restart`, `/forget`, `/alias`), so AETHER asks «sí» before any of its writes runs. In the input, command
+//!    opens the new-terminal picker, `x` closes the selected hosted terminal, `R` restarts it, `d` removes the selected
+//!    row from the radar (tui-remodel S4: `/hide` on a session Radar only observes, `/forget` on a hosted terminal that
+//!    ended, `/stop` on one that is alive) and `r` names it on this computer (`Action::Manage`). The loop does each through the typed command (`/new`,
+//!    `/stop`, `/restart`, `/forget`, `/hide`, `/alias`), so AETHER asks «sí» before any of its writes runs (hiding is a
+//!    reversible view flag: it runs at once). In the input, command
 //!    mode and the secret entry they are text (rule 5).
 //!
 //! 22. Chat search (terminal-manager S14): Ctrl+F in input focus (not in command mode) and in navigation focus opens a
@@ -241,7 +243,7 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
-    /// The help window (`?` or F1, rule 10): the legend of the sky and the shortcuts, drawn by `tui::help`. It has nothing
+    /// The help window (`?` or F1, rule 10): the legend of the radar and the shortcuts, drawn by `tui::help`. It has nothing
     /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
 }
@@ -256,8 +258,9 @@ pub(crate) enum Manage {
     Close,
     /// `R`: `/restart` on the selected hosted terminal.
     Restart,
-    /// `d`: `/forget` on the selected hosted terminal once it ended.
-    Forget,
+    /// `d`: the selected row leaves the radar (tui-remodel S4): `/hide` on a session Radar only observes, `/forget` on a
+    /// hosted terminal that ended, `/stop` on one that is alive.
+    Remove,
     /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
     Rename,
 }
@@ -1314,7 +1317,7 @@ impl State {
             KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
-            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Forget),
+            KeyCode::Char('d') if !self.window => Action::Manage(Manage::Remove),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

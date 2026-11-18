@@ -12,9 +12,9 @@
 //!    over it does nothing (the chat below does not scroll).
 //! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
 //!    chat `WHEEL_LINES` rows per notch.
-//! 5. Radar: a click on a star, on the alert line under it or on a listed sub-agent picks that line; on a project name it
-//!    picks and folds it; on the empty sky it does nothing. The marks are those of the last frame (`radar_view`, the
-//!    same sky and the same scroll the radar drew). The wheel moves the selection one line.
+//! 5. Radar: a click on the row of a session or of a listed sub-agent picks that line; on a project name it
+//!    picks and folds it; on an empty cell it does nothing. The rows are those of the last frame (`radar_view`, the
+//!    same list and the same scroll the radar drew). The wheel moves the selection one line.
 //! 6. Detail (detail windows, S2), while a session is selected: in the overview a click on a window opens it and a click on
 //!    the header opens the «Sesión» sheet; with a window open a click on the `Esc volver` hint of the top border goes back,
 //!    a click on any row of a sub-agent of the Subagentes list opens its sheet, and the wheel anywhere over the panel moves
@@ -119,7 +119,7 @@ fn radar_click(content: &Content, radar: Rect, at: Position) -> Option<Action> {
     let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
     let row = usize::from(at.y - inner.y).checked_sub(view.header_rows).filter(|row| *row < view.room)?;
     let (x, y) = (usize::from(at.x - inner.x), view.scroll + row);
-    let line = view.sky.marks.iter().find(|mark| mark.y == y && (mark.x..mark.x + mark.width()).contains(&x))?.line?;
+    let line = view.list.marks.iter().find(|mark| mark.y == y && (mark.x..mark.x + mark.width()).contains(&x))?.line?;
     let fold = content.tree.get(line)?.is_header();
     Some(Action::Pick { line, fold })
 }

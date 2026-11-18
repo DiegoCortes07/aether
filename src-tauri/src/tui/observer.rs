@@ -105,6 +105,10 @@ pub(super) struct Session {
     memory_db: std::path::PathBuf,
     /// When the flag was last read, so the 250 ms tick does not open the database each time.
     hidden_polled: Mutex<Option<std::time::Instant>>,
+    /// The hidden ids the last mirror was read with. The set is shared with the chat's own `Memory` (`tui::assistant`),
+    /// so an agent hidden from this client (`/hide`, `d` on the radar, AETHER's `hide_agent`) is in it before the
+    /// database is read again: comparing with what the panels last saw is what tells them to read the events again.
+    hidden_seen: Mutex<std::collections::HashSet<String>>,
     /// Result of the last `stop`, so a second call answers the same.
     clean: bool,
 }
@@ -241,7 +245,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_facts, on_feed);
 
-    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), clean: true }
+    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -278,7 +282,7 @@ impl Session {
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
     }
 
-    /// Copies the desktop's hidden-agents flag into the mirrored store, at most once a second. True when it changed.
+    /// Copies the desktop's hidden-agents flag into the mirrored store, at most once a second. True when that changed the set.
     fn refresh_hidden(&self) -> bool {
         let mut polled = self.hidden_polled.lock().unwrap_or_else(PoisonError::into_inner);
         if polled.is_some_and(|t| t.elapsed() < HIDDEN_POLL) { return false; }
@@ -299,7 +303,10 @@ impl Session {
         let key = counters.map_or([0; 3], |c| [c.events_applied, c.epoch_resets, c.retention_losses]);
         let now = collector::now_ms();
         let coverage = serde_json::to_value(self.status()).map_or(Coverage::Incomplete, |view| coverage(&view, now));
-        let hidden_changed = self.refresh_hidden();
+        self.refresh_hidden();
+        // Whoever changed the set, the desktop through the database or this client through the shared set.
+        let hidden = self.events.hidden().ids();
+        let hidden_changed = std::mem::replace(&mut *self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner), hidden.clone()) != hidden;
         let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
         Mirror { key, coverage, offset_min: local_offset_min(), events }
     }

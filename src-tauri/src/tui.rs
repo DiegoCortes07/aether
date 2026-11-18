@@ -42,7 +42,7 @@ mod mention;
 mod radar;
 mod shell;
 mod search;
-mod sky;
+mod roster;
 mod sprite;
 mod theme;
 mod terminal_view;
@@ -278,8 +278,9 @@ struct Content {
     stats: hud::Stats,
     /// The radar filter on screen (terminal-manager S8), while there is one.
     filter: Option<FilterView>,
-    /// The hosted terminals that are alive, for the status bar (terminal-manager S14).
-    agents: usize,
+    /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
+    /// nothing was read.
+    observed: bool,
 }
 
 /// What the radar says about its filter (terminal-manager S8): the query, and how many root sessions of the radar's
@@ -309,7 +310,6 @@ impl Content {
             && self.session == other.session
             && self.nav == other.nav
             && self.stats == other.stats
-            && self.agents == other.agents
             && identity(self) == identity(other)
     }
 }
@@ -691,10 +691,11 @@ impl Board {
         true
     }
 
-    /// Gives the sub-agents of the open constellation (the selected star's, or the one the selected sub-agent belongs to)
-    /// the role they were launched as, for the sky to list them by (tui-constelacion S3). The roles are the engine's own
-    /// reading (`aether::agents::observed`), the one the detail panel shows: taken from `session` when the star itself is
-    /// selected, read once for the star otherwise. Nothing is read for a star without sub-agents or a project header.
+    /// Gives the sub-agents listed on the radar (the selected session's, or those of the session the selected sub-agent
+    /// belongs to) the role they were launched as, for the list to name them by (tui-constelacion S3, tui-remodel S1).
+    /// The roles are the engine's own reading (`aether::agents::observed`), the one the detail panel shows: taken from
+    /// `session` when the session itself is selected, read once for it otherwise. Nothing is read for a session without
+    /// sub-agents or a project header.
     fn name_satellites(&self, tree: &mut [tree::TreeLine], rows: &[crate::assistant::SessionRow], session: Option<&detail::Model>, now: u64) {
         fn collect(subs: &[detail::Sub], roles: &mut std::collections::HashMap<String, String>) {
             for sub in subs {
@@ -747,7 +748,13 @@ impl Board {
                 }
             }
         }
+        // Every root session's activity is noted, the ones about to leave the radar included: one that comes back
+        // says it moved.
         self.note_activity(&radar.rows, &rows);
+        // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
+        // the host last answered counts, whatever its session does and although the host is not current.
+        let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
+        radar.rows = tree::in_active_projects(&radar.rows, &self.mission_groups, |row| radar::keeps_project(row) || alive.contains(&row.id));
         // The radar filter (terminal-manager S8) keeps every family where a row matches; a project header stays with the
         // sessions it keeps. The telemetry bar still counts the whole radar.
         let needle = radar::fold(self.filter.trim());
@@ -818,13 +825,13 @@ impl Board {
             sessions: sessions().count(),
             working: sessions().filter(|r| tree::is_working(r.state)).count(),
             alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
-            unread: self.unread.len(),
+            // Of the sessions on the radar: one whose project left it (S5) is not counted.
+            unread: sessions().filter(|r| self.unread.contains(&r.id)).count(),
         };
         let header = if self.host_known && !self.host_current {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
         } else { radar.header() };
         let filter = (!needle.is_empty()).then(|| FilterView { query: self.filter.clone(), shown: listed.iter().filter(|r| r.depth == 0).count(), total: stats.sessions });
-        let agents = self.hosted.iter().filter(|s| s.alive).count();
         // A named terminal's line says its name (`/alias`, `r`; terminal-manager S8).
         let named = |line: &tree::TreeLine| {
             let host = self.hosted.iter().find(|s| radar::host_row_id(s) == line.id()).filter(|_| !line.is_header());
@@ -832,7 +839,7 @@ impl Board {
             name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
         };
         let radar_text = tree.iter().map(named).collect();
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, agents };
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -987,9 +994,18 @@ mod tests_hosted {
         assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "history before the delayed link");
         hosted.alive = false;
         hosted.exit_code = Some(7);
-        board.sync_hosted(vec![hosted], now);
-        assert_eq!(board.rows.len(), 1);
-        assert_eq!(board.rows[0].state, "host-exited");
+        // tui-remodel S5: a project where only closed terminals are left leaves the radar…
+        board.sync_hosted(vec![hosted.clone()], now);
+        assert!(board.rows.is_empty() && board.content().unwrap().tree.is_empty(), "a closed terminal alone keeps no project");
+        // …and one with an active session keeps its closed terminal, with what is known of its exit.
+        let mut sibling = AgentEvent::new(crate::model::Agent::Claude, "sibling", now, crate::model::Kind::TurnEnd);
+        sibling.project = Some(hosted.cwd.clone());
+        board.events.push(sibling);
+        board.rebuild(now);
+        board.selection.select_id("feed-1", &board.ids);
+        board.rebuild(now);
+        assert_eq!(board.rows.len(), 2);
+        assert_eq!(board.rows.iter().find(|r| r.id == "feed-1").unwrap().state, "host-exited");
         assert!(board.content().unwrap().detail.iter().any(|s| s.contains("7")));
         assert_eq!(board.selected_terminal().unwrap().id, "host-1");
         assert!(board.content().unwrap().session.is_none(), "a dead process must not render stale working telemetry");
@@ -999,6 +1015,46 @@ mod tests_hosted {
         let text = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>();
         assert!(text.contains("t-host-1"), "{text}");
         assert!(text.contains("exitCode: Some(7)"), "{text}");
+    }
+
+    #[test]
+    fn a_project_without_an_active_session_is_not_on_the_radar_and_an_alive_terminal_keeps_one() {
+        // tui-remodel S5: «Si un proyecto no tiene una sesion activa de cualquier agente, no tiene sentido mostrar el proyecto.»
+        const MINUTE: u64 = 60_000;
+        let now = 100 * MINUTE;
+        let event = |id: &str, project: &str, kind: crate::model::Kind, age: u64| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now - age, kind);
+            e.project = Some(project.into());
+            e
+        };
+        let events = vec![
+            event("asleep", "C:/work/asleep", crate::model::Kind::TurnEnd, 45 * MINUTE),
+            event("hosted", "C:/work/hosted", crate::model::Kind::TurnEnd, 45 * MINUTE),
+            event("recent", "C:/work/recent", crate::model::Kind::TurnEnd, 5 * MINUTE),
+        ];
+        let mut board = Board { events, coverage: Some(Coverage::Live), ..Board::default() };
+        board.rebuild(now);
+        let listed = |board: &Board| board.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(listed(&board), ["recent"], "thirty minutes of rest and the project is gone");
+        let content = board.content().unwrap();
+        assert_eq!(content.tree.iter().filter(|l| l.is_header()).count(), 1);
+        assert_eq!((content.stats.sessions, content.stats.unread), (1, 0), "the bar counts what the radar lists");
+        // A terminal of the host that is alive keeps its project, although its session rests since long ago; and it
+        // still does while the host cannot be asked.
+        let host = SessionInfo { id: "h".into(), program: "claude".into(), title: "t".into(), cwd: "C:/work/hosted".into(),
+            linked_session_id: Some("hosted".into()), started_ms: now, alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        board.sync_hosted(vec![host.clone()], now);
+        assert_eq!(listed(&board), ["recent", "hosted"]);
+        board.host_unavailable(now);
+        assert_eq!(listed(&board), ["recent", "hosted"], "what the host last said still counts");
+        // Closed, it keeps nothing.
+        board.sync_hosted(vec![SessionInfo { alive: false, exit_code: Some(0), ..host }], now);
+        assert_eq!(listed(&board), ["recent"]);
+        // A session that comes back is listed again, and says that it moved.
+        board.events.push(event("asleep", "C:/work/asleep", crate::model::Kind::Prompt, 0));
+        board.rebuild(now);
+        assert_eq!(listed(&board), ["asleep", "recent"]);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
     }
 }
 
@@ -1295,17 +1351,22 @@ where
     Ok(changed)
 }
 
-/// `x`, `R`, `d`, `r` on a row that no terminal of the host runs (an agent Radar only observes), and `n` with nothing to
+/// `x`, `R`, `r` on a row that no terminal of the host runs (an agent Radar only observes), `d` with no session selected,
+/// and `n` with nothing to
 /// start.
 const NOT_HOSTED_CLOSE: &str = "Esa fila no es una terminal que aloje Radar: no puedo cerrar lo que no alojo.";
 const NOT_HOSTED_RESTART: &str = "Esa fila no es una terminal que aloje Radar: solo reinicio las que alojo (n abre una nueva).";
-const NOT_HOSTED_FORGET: &str = "Esa fila no es una terminal que aloje Radar: solo olvido las que alojo, cuando ya terminaron.";
+const NOTHING_TO_REMOVE: &str = "Selecciona en el radar la sesión o la terminal que quieres quitar (d).";
 const NOT_HOSTED_RENAME: &str = "Esa fila no es una terminal que aloje Radar: solo pongo nombre a las que alojo.";
 const NO_PROGRAMS: &str = "No encuentro ningún agente instalado que pueda iniciar (Claude Code, Codex, Gentle Shell…).";
 
-/// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8). `x` runs `/stop`, `R` `/restart` and `d` `/forget` on the
+/// `n`, `x`, `R`, `d`, `r` on the radar (terminal-manager S8, tui-remodel S4). `x` runs `/stop` and `R` `/restart` on the
 /// selected hosted terminal (its exact `t-` ref), as if typed, so AETHER asks «sí» first; on a row the host does not run,
-/// `x` on an ended terminal or `d` on an alive one, the chat says why and nothing runs. `n` opens the new-terminal picker
+/// or `x` on an ended terminal, the chat says why and nothing runs. `d` takes the selected row off the radar, whatever it
+/// is: a session Radar only observes is hidden (`/hide`: a view flag `/unhide` takes back, nothing erased, no process
+/// touched, so nothing is asked), a hosted terminal that ended is forgotten (`/forget`, AETHER asks «sí») and one that is
+/// alive is closed first (`/stop`, AETHER asks «sí»); with a project header selected the chat says what to select.
+/// `n` opens the new-terminal picker
 /// (`picker::Launcher`), whose Enter runs `/new`, and `r` the name prompt (`picker::Rename`), whose Enter runs `/alias`.
 /// Without a chat there is nobody to ask, so nothing happens. True when the screen changed.
 fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut Panel>) -> bool {
@@ -1326,9 +1387,12 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
         (keys::Manage::Close, None) => panel.tell(NOT_HOSTED_CLOSE.to_owned()),
         (keys::Manage::Restart, Some((id, _))) => panel.run_command_scoped(&format!("restart t-{id}"), session.as_deref()),
         (keys::Manage::Restart, None) => panel.tell(NOT_HOSTED_RESTART.to_owned()),
-        (keys::Manage::Forget, Some((id, false))) => panel.run_command_scoped(&format!("forget t-{id}"), session.as_deref()),
-        (keys::Manage::Forget, Some((id, true))) => panel.tell(format!("{}.", crate::assistant::actions::forget_alive(&id))),
-        (keys::Manage::Forget, None) => panel.tell(NOT_HOSTED_FORGET.to_owned()),
+        (keys::Manage::Remove, Some((id, false))) => panel.run_command_scoped(&format!("forget t-{id}"), session.as_deref()),
+        (keys::Manage::Remove, Some((id, true))) => panel.run_command_scoped(&format!("stop t-{id}"), session.as_deref()),
+        (keys::Manage::Remove, None) => match &session {
+            Some(id) => panel.run_command_scoped(&format!("hide {id}"), Some(id)),
+            None => panel.tell(NOTHING_TO_REMOVE.to_owned()),
+        },
         (keys::Manage::Rename, Some((id, _))) => {
             let what = board.selected_terminal().map(|s| {
                 let title = Some(radar::clean(&s.title, 30)).filter(|t| !t.is_empty() && *t != s.program);
@@ -2437,10 +2501,10 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
-/// the chat's cached reading: no chat, no chip. The chat's provider · model · effort (its cached label) and plan mode,
-/// and the hosted agents alive, make it the fixed status bar of terminal-manager S14.
+/// the chat's cached reading: no chat, no chip. Plan mode is the chat's too (tui-remodel S2: its provider · model · effort is
+/// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let chat = hud::Chat { engine: panel.and_then(Panel::engine_label), agents: content.agents, plan: panel.is_some_and(Panel::plan_mode) };
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
     let bar = hud::status_bar(hud, content.stats, panel.map(Panel::memory_state), &chat, usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }
@@ -2617,11 +2681,11 @@ fn help_bounds(area: Rect, state: &State, attached: Option<&terminal_view::Attac
 }
 
 /// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
-/// sky (`sky.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
+/// list (`roster.rs`), from row `scroll` on so the selection stays in view. Drawn and hit-tested through this one function, so
 /// a click lands on what the last frame showed.
 struct RadarView {
     header_rows: usize,
-    sky: sky::Sky,
+    list: roster::Roster,
     scroll: usize,
     room: usize,
 }
@@ -2629,14 +2693,16 @@ struct RadarView {
 fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let sky = sky::sky(&content.tree, content.selected, width);
-    let scroll = sky::scroll(&sky, room);
-    RadarView { header_rows, sky, scroll, room }
+    let list = roster::roster(&content.tree, content.selected, width);
+    let scroll = roster::scroll(&list, room);
+    RadarView { header_rows, list, scroll, room }
 }
 
 /// The radar filter (terminal-manager S8): how the radar's border names it, and what the radar says when it leaves nothing.
 const FILTER_WORD: &str = "filtro";
 const NO_MATCH: &str = "sin coincidencias";
+/// What the radar says when the board lists no session (tui-remodel S5: only the projects with an active one are listed).
+const NO_SESSIONS: &str = "sin sesiones activas · n inicia un agente";
 
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
@@ -2647,10 +2713,10 @@ fn radar_count(content: &Content) -> Option<String> {
     (projects > 0).then(|| format!("{} · {}", plural(projects, "proyecto", "proyectos"), plural(sessions, "sesión", "sesiones")))
 }
 
-/// The radar panel (tui-constelacion S3): the night sky of AETHER's panel on every cell, the incomplete-data notice on
-/// its first row when the mirror is not live, then the constellations of `sky.rs`. The bottom border counts what is on
-/// the radar and, when the sky is taller than the panel, says that there is more above or below. With nothing to show
-/// it reads «sin lectura», quietly.
+/// The radar panel (tui-remodel S1): the incomplete-data notice on its first row when the mirror is not live, then the
+/// list of `roster.rs`, on the canvas like the panels beside it. The bottom border counts what is on the radar and,
+/// when the list is taller than the panel, says that there is more above or below. With nothing to show it says so,
+/// quietly: «sin lectura» with no board behind it, «sin sesiones activas» when the board lists none (S5).
 fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
@@ -2659,7 +2725,7 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     if let Some(count) = radar_count(content) {
         block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
     }
-    let more = match (view.scroll > 0, view.sky.height > view.scroll + view.room) {
+    let more = match (view.scroll > 0, view.list.height > view.scroll + view.room) {
         (true, true) => Some("↑ ↓ más"),
         (true, false) => Some("↑ más"),
         (false, true) => Some("↓ más"),
@@ -2676,31 +2742,23 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     }
     frame.render_widget(block, area);
     let buf = frame.buffer_mut();
-    universe::paint_sky(buf, inner);
     if let Some(header) = &content.header {
         buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
     }
     let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
     if content.tree.is_empty() {
-        let empty = if content.filter.is_some() { NO_MATCH } else { SIN_LECTURA };
+        let empty = if content.filter.is_some() { NO_MATCH } else if content.observed { NO_SESSIONS } else { SIN_LECTURA };
         if top < inner.y + inner.height {
-            buf.set_line(inner.x, top, &Line::styled(empty, quiet), inner.width);
+            buf.set_line(inner.x + 1, top, &Line::styled(empty, quiet), inner.width.saturating_sub(1));
         }
         return;
     }
-    for mark in &view.sky.marks {
+    for mark in &view.list.marks {
         let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
         if x >= inner.width {
             continue;
         }
-        let y = top + row as u16;
-        // No star of the background touches a mark: the cell before it and the cell after it are plain night, so a
-        // name never reads as «claude·».
-        let after = u16::try_from(mark.x + mark.width()).ok().filter(|after| *after < inner.width);
-        for clear in x.checked_sub(1).into_iter().chain(after) {
-            buf[(inner.x + clear, y)].set_symbol(" ");
-        }
-        buf.set_line(inner.x + x, y, &Line::from(mark.spans.clone()), inner.width - x);
+        buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans.clone()), inner.width - x);
     }
 }
 

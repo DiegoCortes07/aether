@@ -63,14 +63,14 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row(":", RADAR, "escribir un comando (alias de /)"),
     row("m", RADAR, "elegir proveedor y modelo"),
     row("!", RADAR, "ir al siguiente aviso"),
-    row("?", RADAR, "ayuda: la leyenda del cielo y todas las teclas"),
+    row("?", RADAR, "ayuda: la leyenda del radar y todas las teclas"),
     row("f", RADAR, "filtrar el radar por agente, proyecto, título o estado"),
     row("Esc", RADAR, "quitar el filtro del radar"),
     row("> / <", RADAR, "la terminal alojada siguiente o anterior"),
     row("n", RADAR, "nueva terminal: programa, carpeta (o escribe una) y Enter corre /new; AETHER pide «sí» antes de iniciarla"),
     row("x", RADAR, "cerrar la terminal alojada seleccionada con /stop (AETHER pide «sí»)"),
     row("R", RADAR, "reiniciar la terminal alojada seleccionada en su carpeta, reanudando su sesión si puede (/restart; AETHER pide «sí»)"),
-    row("d", RADAR, "olvidar la terminal alojada seleccionada cuando ya terminó, con su salida guardada (/forget; AETHER pide «sí»)"),
+    row("d", RADAR, "quitar del radar la fila seleccionada: oculta una sesión que Radar solo observa (/hide; /unhide la devuelve, no borra nada), olvida una terminal alojada que ya terminó (/forget; AETHER pide «sí») y cierra una viva (/stop; AETHER pide «sí»)"),
     row("r", RADAR, "poner nombre a la terminal alojada seleccionada en este equipo; vacío, se lo quita (/alias)"),
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),
@@ -192,20 +192,16 @@ const fn hint(context: &'static str, keys: &'static str, cap: &'static str, word
     Hint { context, keys, cap, word }
 }
 
-/// Navigation: the radar has the keys. The most useful first: a narrow bar keeps the start.
+/// Navigation: the radar has the keys. The few one starts with, the most useful first (a narrow bar keeps the start);
+/// every other key is in the help window `?` opens (tui-remodel S3).
 pub(crate) const BAR_RADAR: &[Hint] = &[
-    hint(RADAR, "o", "o", "abrir"),
     hint(RADAR, "i", "i", "escribir"),
-    hint(RADAR, "/", "/", "comandos"),
+    hint(RADAR, "o", "o", "abrir"),
+    hint(RADAR, "n", "n", "nueva"),
+    hint(RADAR, "d", "d", "quitar"),
     hint(RADAR, "f", "f", "filtrar"),
     hint(RADAR, "?", "?", "ayuda"),
     hint(RADAR, "q", "q", "salir"),
-    hint(RADAR, "!", "!", "avisos"),
-    hint(GLOBAL, "Alt+1 – 9", "Alt+1–9", "saltar"),
-    hint(RADAR, "> / <", "< >", "terminal"),
-    hint(RADAR, "m", "m", "proveedor"),
-    hint(RADAR, "Espacio / Tab", "Tab", "plegar"),
-    hint(RADAR, "j / k", "j k", "mover"),
 ];
 /// Navigation with a kept filter on the radar.
 pub(crate) const BAR_FILTRADO: &[Hint] = &[
@@ -230,12 +226,9 @@ pub(crate) const BAR_VENTANA: &[Hint] = &[
     hint(VENTANA, "Enter", "Enter", "ficha"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];
-/// Typing to AETHER.
+/// Typing to AETHER: how to send, how to leave, and where every other key is (tui-remodel S3).
 pub(crate) const BAR_ENTRADA: &[Hint] = &[
     hint(ENTRADA, "Enter", "Enter", "envía"),
-    hint(ENTRADA, "Shift+Enter", "Shift+Enter", "línea"),
-    hint(ENTRADA, "↑ / ↓", "↑", "historial"),
-    hint(ENTRADA, "Ctrl+R", "Ctrl+R", "buscar"),
     hint(ENTRADA, "Esc", "Esc", "radar"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];

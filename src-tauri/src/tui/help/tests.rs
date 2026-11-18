@@ -37,7 +37,7 @@ fn the_lines_are_the_legend_then_every_context_under_its_heading() {
     let texts: Vec<String> = lines.iter().map(text).collect();
     assert_eq!(texts[0], LEGEND_HEADING);
     let legend: Vec<String> = legend::lines().iter().map(text).collect();
-    assert_eq!(texts[1..=legend.len()], legend[..], "the legend of the sky, as its own section draws it");
+    assert_eq!(texts[1..=legend.len()], legend[..], "the legend of the radar, as its own section draws it");
     // Every context: a blank line, its heading, then its keys.
     for context in contexts() {
         let heading = heading(context);
