@@ -41,6 +41,9 @@ struct Host {
     launch_error: Mutex<Option<TermError>>,
     sessions: Mutex<Option<Vec<SessionInfo>>>,
     input_error: Mutex<Option<TermError>>,
+    write_attempts: AtomicU64,
+    fail_enter: AtomicBool,
+    link_on_write: Mutex<Option<SessionInfo>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
@@ -60,7 +63,17 @@ impl Terminals for Host {
             ProgramInfo { id: "shell".into(), label: "Consola".into(), available: true, can_resume: false },
         ])
     }
-    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.write_attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(linked) = self.link_on_write.lock().unwrap().take() {
+            *self.sessions.lock().unwrap() = Some(vec![linked]);
+        }
+        if let Some(sessions) = self.sessions.lock().unwrap().as_ref() {
+            if !sessions.iter().any(|s| s.id == id && crate::terminal::protocol::accepts_owner(s, owner)) {
+                return Err(TermError::not_found());
+            }
+        }
+        if bytes == b"\r" && self.fail_enter.load(Ordering::SeqCst) { return Err(TermError::io()); }
         if let Some(error) = self.input_error.lock().unwrap().clone() { return Err(error); }
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
         Ok(())
@@ -83,7 +96,7 @@ impl Terminals for Host {
     }
 }
 
-struct Rig { aether: Arc<Aether>, host: Arc<Host>, memory: Arc<Memory>, events: Arc<Mutex<Vec<AetherEvent>>>, script: Arc<Script>, t: TempRepo }
+struct Rig { aether: Arc<Aether>, host: Arc<Host>, memory: Arc<Memory>, events: Arc<Mutex<Vec<AetherEvent>>>, script: Arc<Script>, t: TempRepo, store: Arc<EventStore> }
 impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
@@ -97,8 +110,9 @@ fn rig() -> Rig { rig_with_project_root(false) }
 fn rig_with_project_root(project_root: bool) -> Rig {
     let t = temp_repo();
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
-    let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(100)), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None) });
+    let store = Arc::new(EventStore::new(100));
+    let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -109,7 +123,7 @@ fn rig_with_project_root(project_root: bool) -> Rig {
     let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
     let aether = Aether::with(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), Arc::new(workspace::SystemRunner), Duration::from_millis(3_000));
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 400, max_ms: 60_000 };
-    Rig { aether, host, memory, events, script, t }
+    Rig { aether, host, memory, events, script, t, store }
 }
 
 fn call(tool: &str, args: serde_json::Value) -> String {
@@ -124,6 +138,158 @@ fn wait_for(cond: impl Fn() -> bool) -> bool {
 
 fn result(outcome: ToolOutcome) -> String {
     match outcome { ToolOutcome::Result(text) => text, ToolOutcome::Ask(q) => panic!("unexpected question: {q}") }
+}
+
+#[test]
+fn routine_model_mission_uses_saved_autonomy_but_not_unknown_destination_scope() {
+    for project_root in [false, true] {
+        let r = rig_with_project_root(project_root);
+        r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() }, 3).unwrap();
+        let out = r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo":r.repo(), "task":"agrega un test", "slug":"routine"}) }, 4000);
+        if project_root {
+            assert!(matches!(out, ToolOutcome::Ask(_)));
+            assert!(!r.t.root.join("proj-worktrees/routine").exists());
+            assert!(r.host.spawned.lock().unwrap().is_empty());
+            assert!(!r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_dispatch_mission"));
+        } else {
+            assert!(matches!(out, ToolOutcome::Result(ref text) if text.contains("Creé el worktree")));
+            assert!(r.t.root.join("proj-worktrees/routine").is_dir());
+            assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+            assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_dispatch_mission" && !a.approved_by_user && a.execution_status == "auto_ok"));
+        }
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn external_worktree_groups_with_parent_without_a_mission() {
+    let r = rig();
+    let external = r.t.root.join("external-tree");
+    git(&r.t.repo, &["worktree", "add", "-b", "external-branch", external.to_str().unwrap()]);
+    let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "external", 1, crate::model::Kind::SessionStart);
+    event.project = Some(external.to_string_lossy().into_owned());
+    r.store.push(event);
+    let metadata = workspace::worktree_project(&external).unwrap();
+    assert_eq!(metadata.path, external);
+    assert_eq!(metadata.parent, r.t.repo);
+    assert_eq!(metadata.branch.as_deref(), Some("external-branch"));
+    assert!(r.aether.mission_project_groups().iter().any(|(tree, parent)| std::path::Path::new(tree) == external && std::path::Path::new(parent) == r.t.repo));
+    assert!(r.host.log.lock().unwrap().is_empty(), "display grouping never types or launches");
+    assert!(workspace::worktree_project(&r.t.repo).is_none(), "ordinary repository is not a worktree");
+}
+
+#[test]
+fn multiline_initial_task_is_cleaned_to_one_submission_not_raw_newlines() {
+    let r = rig();
+    let q = r.aether.run_tool(&Call { tool: "start_agent".into(), args: serde_json::json!({
+        "program":"claude", "folder":r.repo(), "task":"revisa README\nagrega tests"
+    }) }, 4000);
+    assert!(matches!(q, ToolOutcome::Ask(ref text) if text.contains("revisa README agrega tests")));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("Ya le pasé"))));
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("spawn claude {}", r.repo()), "n1:revisa README agrega tests".into(), "n1:\r".into()]);
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
+    r.aether.stop_all();
+}
+
+fn native_link_race(r: &Rig, replacement_program: &str) {
+    let mut native: SessionInfo = serde_json::from_value(serde_json::json!({
+        "id":"n1", "program":"claude", "title":"Claude", "cwd":r.repo(),
+        "startedMs":1000, "alive":true, "idleMs":5000
+    })).unwrap();
+    native.agents = vec![crate::terminal::protocol::native_launch_run("n1", "claude", &native.cwd, 1000).unwrap()];
+    let mut linked = native.clone();
+    linked.program = replacement_program.into();
+    linked.linked_session_id = Some("feed".into());
+    linked.agents.clear();
+    *r.host.sessions.lock().unwrap() = Some(vec![native]);
+    *r.host.link_on_write.lock().unwrap() = Some(linked);
+}
+
+#[test]
+fn delivery_native_link_race_refetches_once_after_zero_byte_rejection() {
+    let r = rig();
+    native_link_race(&r, "claude");
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("Ya le pasé"))));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task", "n1:\r"]);
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 3);
+    let rows: Vec<_> = r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().filter(|a| a.execution_status == "ok" && a.target_session.as_deref().unwrap().contains("owner=feed")).count(), 1);
+    assert_eq!(rows.iter().filter(|a| a.execution_status == "failed").count(), 1);
+}
+
+#[test]
+fn delivery_native_link_race_second_rejection_is_not_retried() {
+    let r = rig();
+    native_link_race(&r, "claude");
+    *r.host.input_error.lock().unwrap() = Some(TermError::not_found());
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| !r.says().is_empty()));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "failed").count(), 2);
+}
+
+#[test]
+fn delivery_native_link_race_never_substitutes_another_agent() {
+    let r = rig();
+    native_link_race(&r, "codex");
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| !r.says().is_empty()));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 1);
+    assert!(!r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_task" && a.execution_status == "ok"));
+}
+
+#[test]
+fn delivery_waits_for_observed_output_before_typing_once() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    r.host.tail.lock().unwrap().clear();
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(r.host.log.lock().unwrap().is_empty(), "spawn-clock quiet is not readiness");
+    assert!(!r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_task"));
+    r.host.tail.lock().unwrap().push("ready".into());
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("Ya le pasé"))));
+    assert_eq!(*r.host.log.lock().unwrap(), vec!["n1:initial task", "n1:\r"]);
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
+}
+
+#[test]
+fn delivery_ambiguous_write_is_not_replayed_or_claimed_accepted() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.input_error.lock().unwrap() = Some(TermError::timeout());
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("terminal se conserva"))));
+    *r.host.input_error.lock().unwrap() = None;
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 1);
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")));
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "failed").count(), 1);
+}
+
+#[test]
+fn delivery_partial_text_without_enter_never_replays_or_starts_watch() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    r.host.fail_enter.store(true, Ordering::SeqCst);
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "initial task".into(), false, Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("parcialmente"))));
+    r.host.fail_enter.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(*r.host.log.lock().unwrap(), vec!["n1:initial task"]);
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 2);
+    assert!(!watched.load(Ordering::SeqCst));
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")));
+    assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "failed").count(), 1);
 }
 
 #[test]

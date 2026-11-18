@@ -134,6 +134,10 @@ impl Op {
     fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_)) }
 }
 
+/// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchAuthorization { Proposal, Typed }
+
 /// What to say to a new agent once it is ready.
 #[derive(Debug, Clone)]
 struct Followup { task: String, /// Delivered without the user's yes in this chat (so the autonomy switches still apply when it goes out).
@@ -1216,13 +1220,36 @@ impl Aether {
         Ok((task, danger, confirm_only))
     }
 
-    fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, false) }
+    fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, LaunchAuthorization::Proposal) }
 
-    /// `start_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it start
-    /// the agent alone (a command the user typed: `direct`). Only there may the call carry no `task` at all (a `/new`
-    /// with nothing after the folder): the agent then opens without one, which the card says, and nothing is typed into
-    /// it. The model's calls, and an empty task from anyone, still get the task question (`first_task`).
-    fn start_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+    // Only canonical saved roots authorize routine local work; event/model wording never does.
+    fn saved_local_folder(&self, folder: &str) -> bool {
+        projects::guarded(folder, &projects::Access { roots: self.roots(), seen: vec![] }, true)
+            .is_ok_and(|path| self.mission_repo_allowed(&path).is_ok())
+    }
+
+    fn act_authorized(&self, raw: RawProposal, then: Option<Followup>) -> ToolOutcome {
+        let (pending, rejected, _) = self.assistant.propose_with(&raw, None, true);
+        let Some(p) = pending else { return self.refuse(&raw.action, &rejected.unwrap_or_else(|| "no se pudo validar".into())); };
+        // A typed authorization cannot approve a risk discovered by the proposal gate itself.
+        if !p.danger.is_empty() { return self.act_with(raw, then, vec![], true); }
+        match self.assistant.execute_action(&p.token, &p.proposal, None) {
+            Ok(done) => {
+                self.drop_pending();
+                self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
+                if let (Some(then), Some(id)) = (then, done.spawned) { self.deliver_later(id, then.task, false); }
+                let profile_note = if raw.launch.profile.is_some() { " Perfil solicitado; el arranque no confirma su enlace ni ejecución." } else { "" };
+                ToolOutcome::Result(format!("done: {}{profile_note}", done.message))
+            }
+            Err(e) => self.refuse(&raw.action, &e.message),
+        }
+    }
+
+    /// Typed launches carry code-owned authorization, not a tool argument. A routine task (or no followup at all)
+    /// in a guarded saved project reuses the audited single-use path without a second yes. Other scopes/tasks retain
+    /// confirmation. Model calls and an explicitly empty task still get the task question (`first_task`).
+    fn start_agent_with(&self, call: &Call, authorization: LaunchAuthorization) -> ToolOutcome {
+        let always_ask = authorization == LaunchAuthorization::Typed;
         let without_task = always_ask && call.args.get("task").is_none();
         let (task, danger, confirm_only) = if without_task {
             (None, Vec::new(), true)
@@ -1248,6 +1275,16 @@ impl Aether {
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
         };
+        let typed_safe = authorization == LaunchAuthorization::Typed && danger.is_empty()
+            && (without_task || policy::is_task_text(&call.text("task")))
+            && self.saved_local_folder(&call.text("folder"));
+        if typed_safe {
+            let out = self.act_authorized(raw, task.map(|task| Followup { task, automatic: false }));
+            return match out {
+                ToolOutcome::Result(text) if without_task && text.starts_with("done:") => ToolOutcome::Result(format!("{text} {NO_TASK}")),
+                other => other,
+            };
+        }
         match task {
             Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
@@ -1327,20 +1364,41 @@ impl Aether {
             let Some(term) = assistant.terminals() else { return };
             let started = std::time::Instant::now();
             let mut held_back = false;
-            // The task's one audit row, once written. A Gentle Shell launched with a profile may look ready before its
+            // The current attempt's audit row. A Gentle Shell launched with a profile may look ready before its
             // extension acknowledges the profile: that refusal typed nothing, so the row stays pending and the task waits.
             let mut audit_id: Option<String> = None;
             let mut unconfirmed = false;
+            let mut poll_ms = 20;
+            let mut rejected_native: Option<crate::terminal::protocol::SessionInfo> = None;
+            let mut recovered_owner = None;
             while started.elapsed() < wait && !cancelled() {
-                std::thread::sleep(Duration::from_millis(if wait < Duration::from_secs(5) { 20 } else { 500 }));
+                // Bounded backoff while observing readiness, never a replay after a possibly accepted write.
+                std::thread::sleep(Duration::from_millis(poll_ms).min(wait.saturating_sub(started.elapsed())));
+                poll_ms = (poll_ms * 2).min(500);
+                if started.elapsed() >= wait || cancelled() { break; }
                 let Ok(list) = term.list() else { continue };
+                let Some(current) = list.iter().find(|s| s.id == hosted) else { continue };
+                if let Some(original) = &rejected_native {
+                    // Only the native -> feed link of this exact launch can recover. No
+                    // replacement process/agent/run, and never a second ownership retry.
+                    if current.program != original.program || current.cwd != original.cwd
+                        || current.started_ms != original.started_ms || !current.alive
+                        || current.linked_session_id.is_none() || !current.agents.is_empty() { break; }
+                }
                 let Some(t) = targets(&list).into_iter().find(|t| t.hosted_id == hosted) else { continue };
                 let Some(owner) = t.owner.clone() else { continue };
+                if rejected_native.is_some() {
+                    if recovered_owner.as_ref().is_some_and(|previous| previous != &owner) { break; }
+                    recovered_owner = Some(owner.clone());
+                }
                 // Quiet means the program said so: no news is not "quiet".
                 let quiet = list.iter().find(|s| s.id == hosted).and_then(|s| s.idle_ms).is_some_and(|ms| ms >= 1_500);
                 if !quiet { continue; }
                 if crate::assistant::waiting_sessions(&assistant.events()).contains(&owner.session_id) { continue; }
                 let Ok(tail) = term.tail(&hosted, 30) else { continue };
+                // A process can be quiet for minutes before it has initialized its input.
+                // Require actual visible output as well as host-observed idle, not spawn-clock age.
+                if !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
                 if looks_like_question(&tail) { held_back = true; continue; }
                 if cancelled() { break; }
                 // The log first: with no audit row, nothing is typed.
@@ -1361,12 +1419,21 @@ impl Aether {
                 };
                 let first = term.write_guarded(&hosted, task.as_bytes(), &owner);
                 if matches!(&first, Err(e) if e.code == "profile_unconfirmed") { unconfirmed = true; continue; }
+                // Host find/owner rejection returns not_found before accessing the writer.
+                // Only this first (text) write is safe to retry; Enter and transport/IO
+                // failures remain ambiguous. Re-observe readiness with the same backoff.
+                if matches!(&first, Err(e) if e.code == "not_found") && rejected_native.is_none()
+                    && crate::terminal::protocol::native_launch_owner(current).as_ref() == Some(&owner) {
+                    let _ = memory.audit_update_status(&row, "failed");
+                    audit_id = None; // the recovered attempt records its actual new owner
+                    rejected_native = Some(current.clone());
+                    continue;
+                }
                 let sent = first.and_then(|_| term.write_guarded(&hosted, b"\r", &owner));
                 let _ = memory.audit_update_status(&row, if sent.is_ok() { "ok" } else { "failed" });
                 say(&match &sent {
                     Ok(()) => format!("Ya le pasé la tarea al agente nuevo ({}). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.", clean(&t.agent, 30)),
-                    Err(e) if e.code == "profile_unconfirmed" => crate::terminal::gentle_extension::binding_unconfirmed().message,
-                    Err(_) => "No pude pasarle la tarea al agente nuevo; la terminal se conserva para inspección.".to_owned(),
+                    Err(_) => "No pude confirmar el envío completo de la tarea; puede haberse escrito parcialmente y no la reintentaré para evitar duplicados. La terminal se conserva para inspección.".to_owned(),
                 });
                 if let (Ok(()), Some(after)) = (sent, after) { after(); }
                 return;

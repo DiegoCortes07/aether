@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// A mission dispatched the real way: its worktree, its branch and the terminal its agent runs in.
 fn dispatched(r: &Rig, slug: &str) -> (PathBuf, String, String) {
-    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": slug })), Direct::Asked(_)));
-    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": slug })), Direct::Answer(text) if text.contains("Creé el worktree")));
     let m = r.aether.missions.lock().unwrap().iter().rev().find(|m| m.request.plan.slug == slug).cloned().expect("dispatched");
     let hosted = m.hosted.clone();
     // The task was typed: nothing of the dispatch is still running in its own thread.

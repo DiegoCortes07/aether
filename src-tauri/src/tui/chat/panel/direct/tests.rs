@@ -48,6 +48,11 @@ impl Terminals for Host {
         self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
         Ok("n1".into())
     }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
+        if options.is_empty() { return self.spawn(program, cwd, title); }
+        self.log.lock().unwrap().push(format!("spawn {program} {cwd} profile={:?}", options.profile));
+        Ok("n1".into())
+    }
 }
 
 struct Rig { panel: Panel, host: Arc<Host>, model: Arc<AtomicUsize>, db: std::path::PathBuf, dir: std::path::PathBuf, store: Arc<EventStore> }
@@ -197,13 +202,14 @@ fn new_starts_in_the_folder_typed_or_the_radar_row_and_otherwise_refuses_with_th
     assert!(!r.panel.busy(), "refused at once");
     assert_eq!(r.panel.note(), Some(refusal(super::NO_FOLDER, "new").as_str()));
     r.run_scoped("new codex revisa el README", Some("t-a1"));
-    assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("proj") && what.contains("revisa el README"))), "the radar row's folder: {:?}", r.entries());
-    assert!(r.writes().is_empty(), "nothing starts before the yes");
-    r.say("no");
+    assert!(!r.panel.asking());
+    assert_eq!(r.writes(), [format!("spawn codex {}", r.folder())]);
+    assert_eq!(r.audit("term_spawn"), ["ok"]);
     let typed = format!("new codex @\"{}\" otra tarea", r.folder());
     r.run(&typed);
-    assert!(r.entries().iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("otra tarea"))));
-    r.say("no");
+    assert!(!r.panel.asking());
+    assert_eq!(r.writes(), [format!("spawn codex {}", r.folder()), format!("spawn codex {}", r.folder())]);
+    assert_eq!(r.audit("term_spawn"), ["ok", "ok"]);
     r.run_scoped("new codex tarea", Some("s-nadie"));
     assert!(matches!(r.last(), Entry::Error(why) if why.ends_with("Uso: /new <programa> [carpeta] [tarea]")), "{:?}", r.last());
     assert_eq!(r.calls(), 0);
@@ -220,26 +226,22 @@ fn new_takes_an_existing_folder_without_the_at_and_opens_the_agent_without_a_tas
     // An absolute folder needs neither the @ nor a radar row; nothing after it: the agent opens without a task.
     let typed = format!("new codex \"{}\"", r.folder());
     r.run(&typed);
-    let what = card(&r);
-    assert!(what.contains(&r.folder()) && what.contains("sin tarea"), "{what}");
-    r.say("no");
+    assert!(!r.panel.asking());
+    assert!(matches!(r.last(), Entry::Output { body, .. } if body.starts_with("done:") && body.contains("sin tarea")));
     // A folder inside the radar row's project, then the task.
     let web = r.dir.join("proj").join("web");
     std::fs::create_dir_all(&web).unwrap();
     r.run_scoped("new codex web revisa el README", Some("t-a1"));
-    let what = card(&r);
-    assert!(what.contains(&*web.to_string_lossy()) && what.contains("pasarle esta tarea: «revisa el README»"), "{what}");
-    r.say("no");
+    assert!(!r.panel.asking());
+    assert_eq!(r.writes().last(), Some(&format!("spawn codex {}", web.display())));
     // Only the program: the radar row's folder and no task.
     r.run_scoped("new codex", Some("t-a1"));
-    let what = card(&r);
-    assert!(what.contains(&r.folder()) && what.contains("sin tarea"), "{what}");
-    r.say("sí");
-    assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Hecho. Agente iniciado."), "{:?}", r.last());
-    assert_eq!(r.writes(), [format!("spawn codex {}", r.folder())]);
+    assert!(!r.panel.asking());
+    assert!(matches!(r.last(), Entry::Output { body, .. } if body.starts_with("done:") && body.contains("sin tarea")), "{:?}", r.last());
+    assert_eq!(r.writes(), [format!("spawn codex {}", r.folder()), format!("spawn codex {}", web.display()), format!("spawn codex {}", r.folder())]);
     let mut audit = r.audit("term_spawn");
     audit.sort();
-    assert_eq!(audit, ["ok", "rejected", "rejected"]);
+    assert_eq!(audit, ["ok", "ok", "ok"]);
     assert_eq!(r.calls(), 0);
 }
 

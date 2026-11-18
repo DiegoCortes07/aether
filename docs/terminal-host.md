@@ -12,11 +12,39 @@ Radar (Tauri)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe ->
 
 Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `commands.rs`, `win.rs`, `base64.rs`).
 
+## Entrega de la tarea inicial
+
+AETHER espera salida visible y al menos 1,5 s de inactividad observada; el tiempo
+transcurrido desde `spawn` sin salida no demuestra preparación. Consulta con backoff
+acotado (20–500 ms), conserva el límite total de espera y no escribe ante preguntas,
+permisos pendientes, dueño cambiado o perfil sin ACK. El texto y Enter (`\r`) pasan
+por `write_guarded` con el mismo `ExpectedOwner`; no se relajan los límites de workspace.
+Tras enlazar sesiones, la lista TUI se refresca una sola vez para no devolver el dueño anterior.
+Un `not_found` del primer envío de texto se rechaza en el host antes de acceder al escritor.
+Solo para un dueño nativo permite una nueva observación y un único reintento si el mismo
+host/programa/cwd/instante de lanzamiento ahora tiene vínculo de sesión y ningún otro run.
+La identidad recuperada queda fijada; no se sustituye por otro agente. El intento rechazado
+queda auditado como fallido y el recuperado registra su dueño real. No se reintenta Enter.
+Un rechazo de perfil antes de escribir permite seguir esperando. Un timeout/error de E/S,
+o un Enter fallido tras escribir texto, es ambiguo: se informa y no se repite el prompt.
+El éxito solo prueba escritura en la terminal, nunca aceptación del agente ni ejecución.
+La tarea inicial pasa por `clean_message`: los saltos de línea se normalizan a una sola
+línea antes de enviar texto y un único Enter. No es una API de envío multilínea literal;
+la prueba de aceptación por Claude/Codex/Gentle sigue pendiente de ejecución real.
+La salida visible más inactividad es una heurística conservadora, no un protocolo de
+readiness del proveedor; puede agotar el plazo ante pantallas que parezcan preguntas.
+
 ## Abrir una consola
 
 En Terminales, elige **Consola**, selecciona o escribe la carpeta del proyecto y pulsa **Abrir consola**. Es la opción predeterminada cuando PowerShell está disponible; si no, siguen disponibles los lanzamientos directos instalados. Dentro de PowerShell, usa Tab para el menú de completado de `cd` y otros comandos (PSReadLine); la predicción del historial depende de la versión instalada.
 
 Escribe `claude`, `codex`, `agy` u `opencode` para ejecutar el agente en esa misma consola, no en otro proceso duplicado. El host observa marcadores de inicio y fin emitidos por las funciones envolventes de PowerShell. Una tarjeta solo se vincula si existe una coincidencia única del agente, posterior al inicio, en la misma carpeta cuando se conoce y sin otro vínculo; ante ambigüedad no se vincula. Al finalizar, termina el vínculo y la consola deja de presentarse como un agente activo. Alias, rutas directas a ejecutables y otras invocaciones que eviten las funciones envolventes pueden no producir marcadores ni vínculo.
+
+Los lanzamientos nativos sin ID de sesión prefijado (por ejemplo Codex) también
+pueden enlazarse con el correlador compartido: se exige un inicio de sesión nuevo,
+carpeta coincidente y relación uno-a-uno entre terminal y sesión. Ante ambigüedad
+no se enlaza. El host no permite que dos terminales reclamen la misma identidad;
+un `ExpectedOwner` anterior al enlace deja de autorizar escrituras.
 
 ## Terminal dentro de Aether TUI
 

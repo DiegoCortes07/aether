@@ -174,15 +174,15 @@ fn profile_chooses_the_gentle_shell_profile_of_new_for_this_run_and_never_for_an
     r.run("profile");
     assert!(output(&r.last()).1.contains("Predeterminado de /new gentle-shell en esta sesión: work"));
     r.run_scoped("new gentle-shell revisa el README", Some("t-a1"));
-    let card = r.entries().into_iter().rev().find_map(|e| if let Entry::Confirm { what, .. } = e { Some(what) } else { None }).unwrap();
-    assert!(card.contains("perfil work"), "the run's profile goes with a Gentle Shell start: {card}");
-    r.say("no");
+    assert!(!r.panel.asking());
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {} profile=Some(\"work\")", r.folder())]);
+    assert!(output(&r.last()).1.contains("Perfil solicitado"), "launch is not profile ACK");
     // Any other program starts as before, with no profile.
     r.run_scoped("new codex revisa el README", Some("t-a1"));
-    let card = r.entries().into_iter().rev().find_map(|e| if let Entry::Confirm { what, .. } = e { Some(what) } else { None }).unwrap();
-    assert!(card.contains("iniciar codex") && !card.contains("perfil"), "{card}");
-    r.say("no");
-    assert!(r.writes().is_empty() && r.calls() == 0);
+    assert!(!r.panel.asking());
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {} profile=Some(\"work\")", r.folder()), format!("spawn codex {}", r.folder())]);
+    assert_eq!(r.audit("term_spawn"), ["ok", "ok"]);
+    assert_eq!(r.calls(), 0);
 }
 
 #[test]

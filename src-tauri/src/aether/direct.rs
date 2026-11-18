@@ -5,8 +5,10 @@
 //! read-only `terminal_agents`, `mission_status`, `recommend_agent`), so every gate, every refusal, the question with its
 //! `Confirm` event and pending slot, and the audit rows are the ones a model call gets. Two things differ, both on the
 //! user's side and both stricter or equal:
-//! * A write ALWAYS waits for the user's yes, even when the autonomy switches would let AETHER act alone: a command
-//!   asks exactly what the confirmation card says, and nothing runs before «sí».
+//! * A plain explicit instruction to an observed agent inside a canonical saved workspace needs no second yes.
+//!   `local_instruction` retains confirmations for danger, permission prompts, unobserved owners and other folders.
+//!   Typed safe launches/missions likewise carry explicit authorization through guarded saved roots; other writes
+//!   still ask exactly what the confirmation card says, and nothing runs before «sí».
 //! * What the user calls an agent (`resolve_reference`) also accepts a unique, case-insensitive prefix of the program or
 //!   title, and an ambiguous word lists its candidates instead of guessing. The model's own resolution
 //!   (`resolve_agent`, `resolve_selected`) is untouched: this one only turns the user's word into the exact `t-` ref the
@@ -79,9 +81,10 @@ impl Aether {
             }
         }
         let outcome = match call.tool.as_str() {
-            "message_agent" => self.message_agent_with(&call, true),
+            "message_agent" => self.local_instruction(&call).unwrap_or_else(|| self.message_agent_with(&call, true)),
             "stop_agent" => self.stop_agent_with(&call, true),
-            "start_agent" => self.start_agent_with(&call, true),
+            "start_agent" => self.start_agent_with(&call, super::LaunchAuthorization::Typed),
+            "dispatch_mission" => self.dispatch_mission_with(&call, super::LaunchAuthorization::Typed),
             work::KEY => self.agent_key(&call),
             work::RESTART => self.restart_agent(&call),
             work::FORGET => self.forget_terminal(&call),
@@ -91,7 +94,7 @@ impl Aether {
             work::PROFILES => self.work_profiles(&call),
             mission::MERGE => self.merge_mission(&call),
             mission::DISCARD => self.discard_mission(&call),
-            // `dispatch_mission` always asks (`ask_op`); the read tools never write.
+            // Read tools never write; launch authorization is carried explicitly above.
             _ => self.run_tool_recorded(&call, BUDGET, None),
         };
         let direct = match outcome {
