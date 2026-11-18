@@ -314,6 +314,8 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
         if let Some(row) = radar.rows.iter_mut().find(|r| r.id == id) {
             if s.program == crate::terminal::console::PROGRAM_SHELL {
                 row.agent = agent.into();
+            }
+            if !cwd.trim().is_empty() && (row.project.as_ref().map_or(true, |p| p.trim().is_empty()) || s.program == crate::terminal::console::PROGRAM_SHELL) {
                 row.project = Some(crate::assistant::norm(cwd));
             }
             if !s.alive {
@@ -329,6 +331,28 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
             age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod hosted_correlation_tests {
+    use super::*;
+
+    #[test]
+    fn hosted_session_correlation_keeps_one_openable_row_with_project() {
+        let now = 1_000;
+        let event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "seeded-id", now, crate::model::Kind::SessionStart);
+        let hosted: crate::terminal::protocol::SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "host-1", "program": "claude", "title": "Claude", "cwd": "C:/work/project",
+            "linkedSessionId": "seeded-id", "startedMs": now, "alive": true, "exitCode": null,
+            "idleMs": 2000, "agents": []
+        })).unwrap();
+        let mut radar = radar(&[event], now, Coverage::Live);
+        reconcile_hosted(&mut radar, &[hosted.clone()], now);
+        assert_eq!(radar.rows.len(), 1, "no phantom no-project duplicate");
+        assert_eq!(radar.rows[0].project.as_deref(), Some("c:/work/project"));
+        assert_eq!(host_row_id(&hosted), radar.rows[0].id, "selection resolves the exact attachable host");
+        assert_eq!(crate::hosted_id_for(&[hosted], &radar.rows[0].id).as_deref(), Some("host-1"));
     }
 }
 

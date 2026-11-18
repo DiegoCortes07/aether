@@ -26,6 +26,7 @@ fn norm(path: &str) -> String {
 struct Seen {
     first_ts: u64,
     project: Option<String>,
+    started: bool,
 }
 
 /// `(console id, Radar session id)` pairs that can be linked now.
@@ -35,11 +36,15 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
         s.agents.iter().filter_map(|r| r.session_id.as_deref())
             .chain((s.program != crate::terminal::console::PROGRAM_SHELL).then_some(s.linked_session_id.as_deref()).flatten())
     }).collect();
-    let waiting: Vec<(&SessionInfo, &AgentRun)> = list
-        .iter()
-        .filter(|s| s.alive && s.program == crate::terminal::console::PROGRAM_SHELL)
-        .flat_map(|s| s.agents.iter().filter(|r| r.running() && r.session_id.is_none()).map(move |r| (s, r)))
-        .collect();
+    let waiting: Vec<(&SessionInfo, AgentRun)> = list.iter().filter(|s| s.alive).flat_map(|s| {
+        let runs = if s.program == crate::terminal::console::PROGRAM_SHELL {
+            s.agents.iter().filter(|r| r.running() && r.session_id.is_none()).cloned().collect::<Vec<_>>()
+        } else if crate::terminal::protocol::native_launch_owner(s).is_some() {
+            // Only the host's exact advertised native identity is eligible, never a guessed process.
+            crate::terminal::protocol::native_launch_run(&s.id, &s.program, &s.cwd, s.started_ms).into_iter().collect()
+        } else { Vec::new() };
+        runs.into_iter().map(move |r| (s, r))
+    }).collect();
     if waiting.is_empty() {
         return Vec::new();
     }
@@ -50,27 +55,29 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
         if e.parent_session_id.is_some() || e.actor.is_some() || e.source.as_deref() == Some("gentle-shell") || taken.contains(e.session_id.as_str()) {
             continue;
         }
-        let entry = seen.entry((e.agent, e.session_id.as_str())).or_insert(Seen { first_ts: e.ts, project: None });
+        let entry = seen.entry((e.agent, e.session_id.as_str())).or_insert(Seen { first_ts: e.ts, project: None, started: false });
         entry.first_ts = entry.first_ts.min(e.ts);
+        entry.started |= e.kind == crate::model::Kind::SessionStart;
         if entry.project.is_none() {
-            entry.project = e.project.clone();
+            entry.project = e.project.clone().filter(|p| !p.trim().is_empty());
         }
     }
 
-    let fits = |run: &AgentRun, agent: Agent, session: &(Agent, &str)| -> bool {
+    let fits = |run: &AgentRun, agent: Agent, session: &(Agent, &str), require_cwd: bool| -> bool {
         let Some(s) = seen.get(session) else { return false };
         session.0 == agent
+            && (!require_cwd || s.started)
             && s.first_ts >= run.started_ms
-            && s.project.as_deref().map_or(true, |p| norm(p) == norm(&run.cwd))
+            && s.project.as_deref().filter(|p| !p.trim().is_empty()).map_or(!require_cwd, |p| norm(p) == norm(&run.cwd))
     };
 
     let mut candidates: Vec<Vec<&str>> = Vec::new();
-    for (_, run) in &waiting {
+    for (host, run) in &waiting {
         let Some(agent) = agent_of(&run.agent) else {
             candidates.push(Vec::new());
             continue;
         };
-        let mut ids: Vec<&str> = seen.keys().filter(|k| fits(run, agent, k)).map(|k| k.1).collect();
+        let mut ids: Vec<&str> = seen.keys().filter(|k| fits(run, agent, k, host.program != crate::terminal::console::PROGRAM_SHELL)).map(|k| k.1).collect();
         ids.sort_unstable();
         candidates.push(ids);
     }

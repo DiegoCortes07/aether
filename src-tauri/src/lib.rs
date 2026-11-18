@@ -986,7 +986,7 @@ pub fn run() {
                     continue;
                 }
                 let Ok(list) = client.list() else { continue };
-                for (console, session) in console_link::console_links(&list, &link_store.snapshot()) {
+                for (console, session) in terminal::protocol::session_links(&list, &link_store.snapshot()) {
                     let _ = client.link(&console, &session);
                 }
             });

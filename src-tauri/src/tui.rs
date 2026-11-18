@@ -132,8 +132,11 @@ pub(crate) fn run() -> i32 {
     };
     let body = |session: &mut Session| {
         // Built before the first frame, inside the guard: opening the database and the providers is quick and prints nothing.
-        let hidden = Stop::chat_parts(&*session).map(|p| p.store.hidden()).unwrap_or_default();
-        let panel = chat_panel(&*session).observe_host(hidden);
+        let parts = Stop::chat_parts(&*session);
+        let hidden = parts.as_ref().map(|p| p.store.hidden()).unwrap_or_default();
+        let terminals = assistant::HostTerminals::system();
+        let terminals = match parts { Some(p) => terminals.with_store(p.store), None => terminals };
+        let panel = chat_panel(&*session).observe_host_with(std::sync::Arc::new(terminals), hidden);
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
         run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})

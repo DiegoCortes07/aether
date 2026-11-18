@@ -12,6 +12,68 @@
 //! some other repository.
 use std::path::{Path, PathBuf};
 
+/// Display-only external worktree metadata. Never use this association for authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeProject {
+    pub path: PathBuf,
+    pub parent: PathBuf,
+    pub branch: Option<String>,
+}
+
+/// Reads only bounded Git administrative pointer files, without spawning Git or scanning directories.
+/// Positive and negative results are cached briefly; at most 64 distinct paths are retained.
+pub(crate) fn worktree_project(path: &Path) -> Option<WorktreeProject> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    type Cache = Vec<(PathBuf, Instant, Option<WorktreeProject>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, _, result)) = cache.lock().unwrap().iter().find(|(p, at, _)| p == path && at.elapsed() < Duration::from_secs(5)) {
+        return result.clone();
+    }
+    fn pointer(path: &Path) -> Option<String> {
+        use std::io::Read;
+        if std::fs::symlink_metadata(path).ok()?.file_type().is_symlink() { return None; }
+        let mut text = String::new();
+        std::fs::File::open(path).ok()?.take(4097).read_to_string(&mut text).ok()?;
+        (text.len() <= 4096).then(|| text.trim().to_owned())
+    }
+    let result = (|| {
+        if !path.is_absolute() || path.to_string_lossy().replace('\\', "/").starts_with("//") { return None; }
+        #[cfg(windows)] {
+            let text = path.to_string_lossy();
+            if text.as_bytes().get(1) == Some(&b':') && crate::terminal::win::is_remote_drive(text.as_bytes()[0] as char) { return None; }
+        }
+        let mut path = path.canonicalize().ok()?;
+        // First Git boundary wins, including an ordinary repository or malformed pointer.
+        // Never walk through a nested repository to claim its enclosing worktree.
+        let git_file = (0..32).find_map(|_| {
+            let marker = path.join(".git");
+            if std::fs::symlink_metadata(&marker).is_ok() { return Some(marker); }
+            if !path.pop() { return Some(PathBuf::new()); }
+            None
+        })?;
+        let text = pointer(&git_file)?;
+        let target = text.strip_prefix("gitdir: ")?;
+        if target.replace('\\', "/").starts_with("//") { return None; }
+        let gitdir = path.join(target).canonicalize().ok()?;
+        // Worktree administrative directories are under <parent>/.git/worktrees/<id>.
+        if gitdir.parent()?.file_name()? != "worktrees" || gitdir.parent()?.parent()?.file_name()? != ".git" { return None; }
+        let common = gitdir.join(pointer(&gitdir.join("commondir"))?).canonicalize().ok()?;
+        if common.file_name()? != ".git" || gitdir.parent()? != common.join("worktrees") { return None; }
+        // Reciprocal pointer prevents a forged .git file from claiming somebody else's worktree.
+        let backlink = PathBuf::from(pointer(&gitdir.join("gitdir"))?).canonicalize().ok()?;
+        if backlink != git_file.canonicalize().ok()? { return None; }
+        let branch = pointer(&gitdir.join("HEAD")).and_then(|head| head.strip_prefix("ref: refs/heads/").map(str::to_owned));
+        Some(WorktreeProject { parent: real_path(common.parent()?).ok()?, path: real_path(&path).ok()?, branch })
+    })();
+    let mut cache = cache.lock().unwrap();
+    cache.retain(|(p, _, _)| p != path);
+    if cache.len() >= 64 { cache.remove(0); }
+    cache.push((path.to_path_buf(), Instant::now(), result.clone()));
+    result
+}
+
 /// Pins git for a folder we do not trust: nothing from `GIT_*` in our own environment, and command-line level settings
 /// (they beat the repository's own) with no hooks, no fsmonitor program and no custom ssh command. One source of truth for
 /// every place that runs git on a user folder (`SystemRunner`, the verification reader).
