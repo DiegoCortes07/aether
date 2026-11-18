@@ -1450,12 +1450,18 @@ const OWN_COMMANDS_EVERY: Duration = Duration::from_secs(1);
 
 /// The user's own commands for the `/` preview (terminal-manager S14), read from the chat's data root while a command
 /// line is typed, at most once every `OWN_COMMANDS_EVERY` (`read` is when they were last read).
-fn sync_own_commands(state: &mut State, panel: Option<&Panel>, read: &mut Option<std::time::Instant>) {
+fn sync_own_commands(state: &mut State, panel: Option<&Panel>, read: &mut Option<std::time::Instant>, board: &Board) {
     if !state.wants_own_commands() || read.is_some_and(|at| at.elapsed() < OWN_COMMANDS_EVERY) {
         return;
     }
     *read = Some(std::time::Instant::now());
     state.set_own_commands(panel.map(Panel::own_commands).unwrap_or_default());
+    state.set_completion_context(commands::CompletionContext {
+        programs: Some(board.startable_programs().into_iter().map(|p| p.id).collect()),
+        folders: board.new_folders().into_iter().map(|f| f.path).collect(),
+        profiles: crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok())
+            .into_iter().map(|p| (p.name, p.active)).collect(),
+    });
 }
 
 /// Aether's own working folder: where `@` files come from and `!` runs with nothing selected on the radar
@@ -1863,7 +1869,7 @@ where
                 }
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
-                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
@@ -1904,7 +1910,7 @@ where
                 let disarmed = state.expire_quit(crate::collector::now_ms());
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
-                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
                 if now != shown || panels || chat || disarmed || output || mentioned {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
@@ -1988,7 +1994,7 @@ where
                 }
                 // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
                 sync_mentions(&mut state, &mut board);
-                sync_own_commands(&mut state, panel.as_ref(), &mut own_read);
+                sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
                 let action = match state.handle(key) {
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),

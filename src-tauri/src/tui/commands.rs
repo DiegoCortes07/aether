@@ -30,6 +30,8 @@ pub(crate) mod conversation;
 pub(crate) mod direct;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod completion_tests;
 
 /// One command of the input bar.
 #[derive(Debug, PartialEq, Eq)]
@@ -123,14 +125,31 @@ pub(crate) fn unknown_note() -> String {
     format!("Comando desconocido. Disponibles: {}.", usages.join(", "))
 }
 
+/// Runtime data refreshed outside rendering, using the existing project/profile helpers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompletionContext {
+    pub(crate) programs: Option<Vec<String>>,
+    pub(crate) folders: Vec<String>,
+    pub(crate) profiles: Vec<(String, bool)>,
+}
+
+/// A value replaces only the argument being completed, never submits the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Value {
+    pub(crate) insert: String,
+    pub(crate) about: String,
+}
+
 /// What the popup shows for the line typed after the command prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Preview {
     /// The first word is still being typed: the commands that match it, then the user's own commands that match it
     /// (terminal-manager S14, «comando propio»), and the chosen one (counted over both).
     List { items: Vec<&'static Command>, own: Vec<String>, cursor: usize },
-    /// The first word is a complete command that takes arguments: its usage, as one row.
+    /// A complete command with no enumerable values (or no matching value): its usage and description.
     Usage(&'static Command),
+    /// Contextual values; `start` is the replacement byte within the prefix-free line.
+    Arguments { command: &'static Command, items: Vec<Value>, cursor: usize, start: usize },
     /// `/model ` or `/effort ` and what follows: its usage and, as the hint, the models the active provider accepts or the levels
     /// the active model accepts (one row).
     Models(&'static Command, Vec<&'static str>),
@@ -170,7 +189,7 @@ impl Preview {
                 Some(Preview::List { items, own, cursor })
             }
             Some(end) => {
-                let command = find(&line[..end]).filter(|c| c.takes_args)?;
+                let command = find(&line[..end])?;
                 let hint = match command.name {
                     "model" => models,
                     "effort" => efforts,
@@ -181,22 +200,72 @@ impl Preview {
         }
     }
 
+    /// Context-aware extension of the same preview, with no disk access in the render path.
+    pub(crate) fn contextual(line: &str, choice: usize, context: &CompletionContext) -> Option<Self> {
+        let end = line.find(char::is_whitespace)?;
+        let command = find(&line[..end])?;
+        let arg = &line[end..];
+        let start = line.len() - arg.trim_start().len();
+        let typed = &line[start..];
+        let mut values: Vec<Value> = Vec::new();
+        let mut add = |insert: String, about: String| values.push(Value { insert, about });
+        match command.name {
+            "theme" => for name in theme::theme_names() {
+                add(name.to_owned(), if name == theme::active_theme() { "tema activo" } else { "tema" }.to_owned());
+            },
+            "profile" => for (name, active) in &context.profiles {
+                add(name.clone(), if *active { "perfil activo" } else { "perfil guardado" }.to_owned());
+            },
+            "new" => {
+                // The direct parser already accepts @folder and quoted paths; do not invent a new syntax.
+                if typed.split_whitespace().count() <= 1 && !typed.ends_with(char::is_whitespace) {
+                    let defaults = ["claude", "codex", "gentle-shell", "opencode", "agy"].map(str::to_owned);
+                    for name in context.programs.as_deref().unwrap_or(&defaults) {
+                        add(name.clone(), "programa · [@carpeta] [tarea]".to_owned());
+                    }
+                }
+                let folder_start = typed.find(char::is_whitespace).map_or(start, |first_end| {
+                    start + first_end + typed[first_end..].len() - typed[first_end..].trim_start().len()
+                });
+                let folder_typed = &line[folder_start..];
+                if folder_start > start {
+                    for folder in &context.folders {
+                        let value = format!("@{}", mention::quote(folder));
+                        if value.to_lowercase().starts_with(&folder_typed.to_lowercase()) {
+                            add(value, "proyecto · después escribe la tarea".to_owned());
+                        }
+                    }
+                }
+                if folder_start > start {
+                    let items = values;
+                    return (!items.is_empty()).then(|| Self::Arguments { command, cursor: choice.min(items.len() - 1), items, start: folder_start });
+                }
+            }
+            _ => return None,
+        }
+        let typed = typed.to_lowercase();
+        values.retain(|v| v.insert.to_lowercase().starts_with(&typed));
+        if values.is_empty() { return None; }
+        Some(Self::Arguments { command, cursor: choice.min(values.len() - 1), items: values, start })
+    }
+
     pub(crate) fn rows(&self) -> usize {
         match self {
             Preview::List { items, own, .. } => items.len() + own.len(),
             Preview::Mentions { items, .. } => items.len(),
+            Preview::Arguments { items, .. } => items.len(),
             Preview::Usage(_) | Preview::Models(..) => 1,
         }
     }
 
     fn cursor(&self) -> Option<usize> {
         match self {
-            Preview::List { cursor, .. } | Preview::Mentions { cursor, .. } => Some(*cursor),
+            Preview::List { cursor, .. } | Preview::Mentions { cursor, .. } | Preview::Arguments { cursor, .. } => Some(*cursor),
             Preview::Usage(_) | Preview::Models(..) => None,
         }
     }
 
-    /// A list to choose from (commands or mentions), not a usage row.
+    /// A list to choose from (commands, argument values or mentions), not a usage row.
     pub(crate) fn is_list(&self) -> bool {
         self.cursor().is_some()
     }
@@ -212,7 +281,7 @@ const TITLE: &str = "Comandos";
 pub(crate) const OWN_ABOUT: &str = "comando propio";
 /// The title of the `@` popup (S14).
 const MENTIONS_TITLE: &str = "Menciones";
-const KEYS_HINT: &str = " ↑↓ elige · Tab completa · Esc oculta ";
+const KEYS_HINT: &str = " ↑↓ elige · Tab/Enter completa · Esc oculta ";
 
 /// The rows inside the popup's border.
 fn inner(area: Rect) -> Rect {
@@ -277,6 +346,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
                 .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = label - 1), &format!("  {about}"), i == *cursor, width))
                 .collect()
         }
+        Preview::Arguments { items, cursor, .. } => items.iter().enumerate()
+            .skip(window_start(*cursor, usize::from(inside.height)))
+            .take(usize::from(inside.height))
+            .map(|(i, value)| row_line(&super::radar::clean(&value.insert, usize::MAX), &format!("  {}", value.about), i == *cursor, width))
+            .collect(),
         Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
         Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
         Preview::Mentions { items, cursor } => {
@@ -290,8 +364,14 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
                 .collect()
         }
     };
-    let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE } else { TITLE };
-    let mut block = theme::panel(title, theme::Halo::Lavender);
+    let usage = match preview {
+        Preview::List { items, cursor, .. } => items.get(*cursor).map(|c| c.usage),
+        Preview::Arguments { command, .. } => Some(command.usage),
+        _ => None,
+    };
+    let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE.to_owned() }
+        else { usage.map_or_else(|| TITLE.to_owned(), |usage| format!("{TITLE} · {usage}")) };
+    let mut block = theme::panel(&title, theme::Halo::Lavender);
     if preview.is_list() {
         block = block.title_bottom(Span::styled(KEYS_HINT, Style::new().fg(theme::MUTED)));
     }

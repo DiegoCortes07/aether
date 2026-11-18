@@ -387,6 +387,7 @@ pub(crate) struct State {
     history_draft: Option<(String, usize)>,
     /// The suggestion of the command preview Up/Down moved to (T21b); starts over on every edit.
     choice: usize,
+    completion_context: commands::CompletionContext,
     /// Esc hid the command preview for the line being typed.
     preview_off: bool,
     /// The models the active provider accepts, for the hint row of `/model ` (T3); the loop refreshes it, empty when unknown.
@@ -846,7 +847,28 @@ impl State {
             return None;
         }
         let line = if self.command_mode { self.input.strip_prefix('/').unwrap_or(&self.input) } else { self.input.strip_prefix('/')? };
-        Preview::for_line_full(line, self.choice, &self.model_names, &self.effort_names, &self.own_commands)
+        let preview = commands::Preview::contextual(line, self.choice, &self.completion_context)
+            .or_else(|| Preview::for_line_full(line, self.choice, &self.model_names, &self.effort_names, &self.own_commands));
+        // Model/effort used to be a single, noninteractive hint. Reuse the contextual value path,
+        // but leave a complete value (and its trailing space) executable exactly as typed.
+        if let Some(Preview::Models(command, names)) = &preview {
+            let end = line.find(char::is_whitespace)?;
+            let start = line.len() - line[end..].trim_start().len();
+            let typed = &line[start..];
+            if !typed.ends_with(char::is_whitespace) && !names.iter().any(|name| name.eq_ignore_ascii_case(typed)) {
+                let prefix = typed.to_lowercase();
+                let items: Vec<commands::Value> = names.iter().filter(|name| name.to_lowercase().starts_with(&prefix))
+                    .map(|name| commands::Value { insert: (*name).to_owned(), about: command.about.to_owned() }).collect();
+                if !items.is_empty() {
+                    return Some(Preview::Arguments { command, cursor: self.choice.min(items.len() - 1), items, start });
+                }
+            }
+        }
+        preview
+    }
+
+    pub(crate) fn set_completion_context(&mut self, context: commands::CompletionContext) {
+        self.completion_context = context;
     }
 
     /// The user's own commands (terminal-manager S14), listed after the built-ins while a command word is typed.
@@ -923,6 +945,16 @@ impl State {
             self.typing_run = false;
             return true;
         }
+        if let Some(Preview::Arguments { items, start, .. }) = &preview {
+            let Some(value) = items.get(i) else { return false };
+            let offset = usize::from(self.input.starts_with('/'));
+            self.checkpoint(false);
+            self.input.replace_range(start + offset.., &format!("{} ", value.insert));
+            self.cursor = self.input.len();
+            self.choice = 0;
+            self.typing_run = false;
+            return true;
+        }
         let Some(Preview::List { items, own, .. }) = preview else { return false };
         let slash = if self.input.starts_with('/') { "/" } else { "" };
         // After the built-ins, the user's own commands (S14): they take what is typed after them, so a space follows.
@@ -939,9 +971,15 @@ impl State {
         true
     }
 
-    /// Whether the word being typed (after the optional slash) already names a command, so Enter runs it.
+    /// Whether Enter runs the typed command rather than filling a command or argument suggestion.
     fn word_is_command(&self) -> bool {
         let word = self.input.strip_prefix('/').unwrap_or(&self.input);
+        if let Some(Preview::Arguments { items, start, .. }) = self.preview() {
+            // An exact typed value is already complete. Keep the suggestions visible, but do not
+            // intercept its submission as another completion (or replace it with a different row).
+            let typed = word[start..].trim_end();
+            return items.iter().any(|value| value.insert.eq_ignore_ascii_case(typed));
+        }
         commands::find(word).is_some() || self.own_commands.iter().any(|name| name.eq_ignore_ascii_case(word))
     }
 

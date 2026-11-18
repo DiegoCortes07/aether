@@ -70,7 +70,7 @@ fn a_click_maps_to_the_suggestion_drawn_under_it_following_the_window() {
     assert_eq!(suggestion_at(Rect::new(0, 0, 40, 3), &usage, Position::new(5, 1)), None, "a hint is not clickable");
 }
 
-fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
+pub(super) fn drawn(w: u16, h: u16, area: Rect, preview: &Preview) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| render(f, area, preview)).unwrap();
     let buf = terminal.backend().buffer();
@@ -108,7 +108,7 @@ fn the_preview_after_a_completion_is_the_hint_row_or_the_one_matching_name() {
     }
     for c in COMMANDS.iter().filter(|c| !c.takes_args) {
         assert!(matches!(Preview::for_line(c.name, 0), Some(Preview::List { ref items, cursor: 0, .. }) if items == &[c]), "{}", c.name);
-        assert!(Preview::for_line(&format!("{} ", c.name), 0).is_none(), "{} takes no arguments: nothing after the space", c.name);
+        assert!(matches!(Preview::for_line(&format!("{} ", c.name), 0), Some(Preview::Usage(u)) if u == c), "{} still shows its guide after a space", c.name);
     }
 }
 
