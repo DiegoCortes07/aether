@@ -171,13 +171,14 @@ impl Session {
             program: self.program.clone(),
             title: self.title.clone(),
             cwd: self.cwd.clone(),
-            linked_session_id: if self.program == console::PROGRAM_SHELL { console::linked_session(&st.runs) } else { self.linked_session_id.clone() },
+            linked_session_id: if self.program == console::PROGRAM_SHELL { console::linked_session(&st.runs) }
+                else { self.linked_session_id.clone().or_else(|| console::linked_session(&st.runs)) },
             started_ms: self.started_ms,
             alive: st.alive,
             exit_code: st.exit_code,
-            idle_ms: Some(now_ms().saturating_sub(st.last_output_ms)),
+            idle_ms: (st.last_output_ms != 0).then(|| now_ms().saturating_sub(st.last_output_ms)),
             agents: if self.program == console::PROGRAM_SHELL { st.runs.clone() }
-                else if self.linked_session_id.is_none() {
+                else if self.linked_session_id.is_none() && console::linked_session(&st.runs).is_none() {
                     protocol::native_launch_run(&self.id, &self.program, &self.cwd, self.started_ms).into_iter().collect()
                 } else { Vec::new() },
         }
@@ -393,10 +394,16 @@ impl Host {
             "link" => {
                 let session = self.find(request)?;
                 let sid = request.get("sessionId").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
-                if session.program != console::PROGRAM_SHELL {
-                    return Err(TermError::bad_request());
-                }
-                let linked = console::link_run(&mut session.state.lock().unwrap().runs, sid);
+                // Serialize links with the session registry: a feed identity can belong to only one host.
+                let sessions = self.sessions.lock().unwrap();
+                if sessions.iter().any(|s| s.id != session.id && {
+                    let info = s.info();
+                    info.linked_session_id.as_deref() == Some(sid) || info.agents.iter().any(|r| r.session_id.as_deref() == Some(sid))
+                }) { return Err(TermError::not_found()); }
+                let mut state = session.state.lock().unwrap();
+                let linked = state.alive && console::link_run(&mut state.runs, sid);
+                drop(state);
+                drop(sessions);
                 if !linked {
                     return Err(TermError::not_found());
                 }
@@ -523,6 +530,8 @@ impl Host {
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // Capture before the child can emit its first hook: fast-start telemetry must not predate its host.
+        let started_ms = now_ms();
         let mut child = pair.slave.spawn_command(cmd).map_err(|_| TermError::spawn_failed())?;
         drop(pair.slave);
         // Right after start, so everything the program launches is in the same job.
@@ -536,19 +545,22 @@ impl Host {
             }
         };
 
+        let native_run = program.linked_session_id.is_none().then(|| protocol::native_launch_run(
+            &launch_id, program_id, &cwd.to_string_lossy(), started_ms,
+        )).flatten().map(|mut run| { run.session_id = None; run });
         let session = Arc::new(Session {
             id: launch_id,
             program: program_id.to_string(),
             title,
             cwd: cwd.to_string_lossy().to_string(),
             linked_session_id: program.linked_session_id.clone(),
-            started_ms: now_ms(),
+            started_ms,
             profile_binding,
             state: Mutex::new(SessionState {
                 alive: true,
                 exit_code: None,
-                last_output_ms: now_ms(),
-                runs: Vec::new(),
+                last_output_ms: 0,
+                runs: native_run.into_iter().collect(),
                 title_carry: Vec::new(),
                 ring: Ring::new(SCROLLBACK_BYTES),
                 pending: Vec::new(),

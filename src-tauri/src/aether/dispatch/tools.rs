@@ -81,13 +81,21 @@ fn new_shortid() -> String { uuid::Uuid::new_v4().simple().to_string()[..6].to_o
 /// A mission may use a repository that is itself a configured project root.
 /// This does not change ordinary start_agent or filesystem-tool authorization.
 impl Aether {
-    /// Run-local worktree/source pairs for display grouping only, capped at the newest remembered
-    /// missions. No path resolution, Git/terminal query, persistence or authorization change.
+    /// Worktree/source pairs for display grouping only: remembered missions plus at most 64
+    /// observed project paths. External Git metadata uses a bounded cache; no authorization changes.
     pub(crate) fn mission_project_groups(&self) -> Vec<(String, String)> {
-        self.missions.lock().unwrap().iter().rev().take(MAX_KEPT).rev().map(|m| (
+        let mut groups: Vec<_> = self.missions.lock().unwrap().iter().rev().take(MAX_KEPT).rev().map(|m| (
             m.request.plan.path.to_string_lossy().into_owned(),
             m.request.plan.repo.to_string_lossy().into_owned(),
-        )).collect()
+        )).collect();
+        let paths: std::collections::BTreeSet<_> = self.assistant.events().into_iter().rev().filter_map(|e| e.project).take(64).collect();
+        for path in paths {
+            if groups.iter().any(|(p, _)| crate::assistant::norm(p) == crate::assistant::norm(&path)) { continue; }
+            if let Some(tree) = workspace::worktree_project(Path::new(&path)) {
+                groups.push((path, tree.parent.to_string_lossy().into_owned()));
+            }
+        }
+        groups
     }
 
     pub(in crate::aether) fn mission_repo_allowed(&self, repo: &Path) -> Result<(), String> {
@@ -142,9 +150,15 @@ impl Aether {
         }).to_string())
     }
 
-    /// `dispatch_mission`: checks everything, then asks once. Nothing exists until the user says yes.
+    /// `dispatch_mission`: checks source and destination scope before routine local authorization; unknown scope
+    /// or a risky/nonplain task retains the existing confirmation. Model calls additionally need saved autonomy.
     pub(in crate::aether) fn dispatch_mission(&self, call: &Call) -> ToolOutcome {
+        self.dispatch_mission_with(call, crate::aether::LaunchAuthorization::Proposal)
+    }
+
+    pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
+
         let (task, danger) = match self.first_task(TOOL, &call.text("task")) {
             Ok((task, danger, _)) => (task, danger),
             Err(refused) => return refused,
@@ -173,7 +187,20 @@ impl Aether {
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
-        self.ask_op(Op::Dispatch(Box::new(request)), danger)
+        let settings_allow = self.assistant.memory().is_some_and(|m| {
+            let s = m.settings().effective(); s.auto_spawn && s.auto_message
+        });
+        let routine = danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
+            && self.saved_local_folder(&call.text("repo"))
+            && self.mission_repo_allowed(&request.plan.path).is_ok();
+        let op = Op::Dispatch(Box::new(request));
+        if routine && (authorization == crate::aether::LaunchAuthorization::Typed || settings_allow) {
+            self.drop_pending();
+            return match self.run_op(&op, authorization == crate::aether::LaunchAuthorization::Typed) {
+                Ok(text) => ToolOutcome::Result(text), Err(why) => self.refuse(TOOL, &why),
+            };
+        }
+        self.ask_op(op, danger)
     }
 
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.

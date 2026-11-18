@@ -164,7 +164,38 @@ impl FakeLink {
     fn note(&self, what: String) { self.calls.lock().unwrap().push(what); }
 }
 
+#[test]
+fn observation_links_unique_native_origin_off_ui_thread() {
+    let store = Arc::new(EventStore::new(10));
+    let mut event = crate::model::AgentEvent::new(crate::model::Agent::Codex, "feed", 1100, crate::model::Kind::SessionStart);
+    event.project = Some("C:/work/project".into());
+    store.push(event);
+    let mut session: SessionInfo = serde_json::from_value(serde_json::json!({
+        "id":"native", "program":"codex", "title":"Codex", "cwd":"C:/work/project",
+        "startedMs":1000, "alive":true
+    })).unwrap();
+    session.agents = vec![protocol::native_launch_run("native", "codex", &session.cwd, 1000).unwrap()];
+    let (terminals, calls) = with_link(FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![session])), ..Default::default() });
+    let terminals = terminals.with_store(store);
+    let list = terminals.list().unwrap();
+    let owner = crate::assistant::actions::targets(&list)[0].owner.clone().unwrap();
+    let actual = terminals.link.list().unwrap();
+    assert!(protocol::accepts_owner(&actual[0], &owner), "returned owner must match the state changed by link");
+    calls.lock().unwrap().clear();
+    let observation = HostObservation::start(Arc::new(terminals), crate::persistence::Hidden::default());
+    observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["list"]);
+}
+
 impl HostLink for FakeLink {
+    fn link(&self, host: &str, session: &str) -> Result<(), TermError> {
+        self.note(format!("link {host} {session}"));
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.iter_mut().find(|s| s.id == host).ok_or_else(TermError::not_found)?;
+        s.linked_session_id = Some(session.into());
+        s.agents.clear();
+        Ok(())
+    }
     fn running(&self) -> bool { self.running }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         self.note("list".into());

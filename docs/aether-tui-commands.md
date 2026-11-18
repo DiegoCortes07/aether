@@ -1,8 +1,16 @@
 # AETHER TUI: slash commands
 
-Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see them with their usage; Tab completes, Enter runs. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
+Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see the command list, filtered as you type. Each row describes its command; the popup title shows the selected command's usage. Up/Down choose; Tab, Enter on a partial command, or a click completes without executing. Enter on an already recognized command still runs that command. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
 
 Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
+
+## Contextual suggestions
+
+- `/theme ` lists themes and marks the active one («tema activo»).
+- `/new ` lists the programs the host can start. After the program and a space, known project/worktree folders are offered as `@carpeta` (quoted when needed); then type the task. The usage remains visible when there are no known folders or you start writing the task.
+- `/profile ` lists saved Gentle Shell profiles, filtered by prefix, with the saved active profile marked. Missing profiles leave the usage guide visible.
+- Up/Down select these values; Tab, Enter on an empty or partial value, or a click inserts the value and a trailing space, never executing it. Enter on an explicitly typed complete value (for example `/theme claro`) executes that exact command even while suggestions remain visible. Once no next-stage value list remains, another Enter submits the completed line. Esc hides suggestions so you can execute the exact text instead.
+- Every built-in keeps a usage/description guide after a space, including commands without arguments. Existing model/effort hints still list the active provider/model's available values. Unknown commands remain unknown; completion never changes command recognition or dispatch.
 
 ## Commands
 
@@ -67,6 +75,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 - A write (`/send`, `/stop`, `/new`, `/mission`) shows the same confirmation card the model's request would, and runs only after you answer «sí»; «no» cancels it. A dangerous text needs the exact phrase, as always. The question expires after a minute. It always asks, even when AETHER's autonomy switches would let it act alone.
 - One question waits at a time. While one waits, a typed write (`/send`, `/stop`, `/new`, `/mission`, `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/forget`) is refused at once with «Hay una pregunta pendiente: responde sí o no primero.», so it never replaces the question on screen; the read-only commands still run.
 - `/new` without a task opens the agent without one: the card says «sin tarea», and after «sí» the agent starts (same programs, model, effort and profile rules, same audit row) and nothing is typed into it. Only a typed `/new` can do that: AETHER's own `start_agent` still asks for the task first (`docs/aether-dispatch.md`, "A task is required before launch").
+- `/new` (and the `n` picker) starts in any existing folder given by its full path: a project the radar saw, one outside every working root, a folder you type. It asks first like every typed write; where you do not already work (no Radar terminal started there, not inside a root, or a root itself) even AETHER's own start asks first (`docs/aether-dispatch.md`, "Where an agent may start").
 - Every gate and audit row is the tools' own: the working roots, the allowlisted programs, the owner check of a terminal, the `!` refusal, the audit log written before anything runs.
 
 ### Naming an agent

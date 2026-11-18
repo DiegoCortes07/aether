@@ -1,6 +1,7 @@
 //! Asking the terminal host about its agents and pointing a message at one: `terminal_agents` (read-only) and the
 //! resolution of whatever the model calls an agent (`t-...`, a terminal id, a mission id or its slug) into the
-//! `t-` ref the supervised actions take. The confirmation rules of writes are not touched here.
+//! `t-` ref the supervised actions take. Explicit safe local instructions reuse the supervised execution path without
+//! asking the user to authorize the same instruction twice; model proposals and permission answers still ask.
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, AetherEvent, ToolOutcome};
 use crate::assistant::actions::{targets, RawProposal};
@@ -39,14 +40,57 @@ impl Aether {
     /// mission's id or slug. The confirmation rules are those of every `term_write`.
     pub(in crate::aether) fn message_agent(&self, call: &Call) -> ToolOutcome { self.message_agent_with(call, false) }
 
-    /// `message_agent`; with `always_ask` it waits for the user's yes even when the autonomy switches would let it
-    /// write alone (a command the user typed: `aether::direct`).
+    /// `message_agent`; `always_ask` retains the model/proposal confirmation path. Typed commands first try the
+    /// separately guarded `local_instruction` path in `direct`, not the model's autonomy switches.
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
         self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
             payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
         }, None, vec![], always_ask)
+    }
+
+    /// A typed instruction is already authorized, but only in a canonical saved workspace, to an observed agent that
+    /// is not asking a question. Return `None` to retain the ordinary confirmation/denial path for every other case.
+    pub(in crate::aether) fn local_instruction(&self, call: &Call) -> Option<ToolOutcome> {
+        use super::super::projects::{guarded, Access};
+        use crate::assistant::policy;
+        let text = call.text("text");
+        // Inspect the original input, not a cleaned version that could hide shell/control syntax.
+        if !policy::is_task_text(&text) { return None; }
+        let term = self.assistant.terminals()?;
+        let list = term.list().ok()?;
+        let target = targets(&list).into_iter().find(|t| t.reference == call.text("target"))?;
+        let owner = target.owner.as_ref()?;
+        // A native launch without feed ownership cannot report permission prompts reliably.
+        if owner.session_id.starts_with("host:") || crate::assistant::waiting_sessions(&self.assistant.events()).contains(&owner.session_id) {
+            return None;
+        }
+        // Seen events alone do not authorize writes. Resolve the full canonical path through the existing guard.
+        let folder = guarded(&target.cwd, &Access { roots: self.roots(), seen: vec![] }, true).ok()?;
+        self.mission_repo_allowed(&folder).ok()?;
+        if crate::assistant::actions::under_root(&target.cwd, &self.roots()).is_none() { return None; }
+        let tail = term.tail(&target.hosted_id, 30).ok()?;
+        if crate::aether::looks_like_question(&tail) { return None; }
+        let raw = RawProposal {
+            title: "Mensaje a un agente".into(), target_session: target.reference, action: "term_write".into(),
+            payload: text, explanation: "Instrucción local explícita del usuario".into(), launch: Default::default(),
+        };
+        // Issue as confirmation-only: this cannot accidentally enable a model's automatic action or consume a rate
+        // slot. The command itself is the approval; the existing single-use token, audit and owner recheck still apply.
+        let (pending, rejected, _) = self.assistant.propose_with(&raw, None, true);
+        let Some(p) = pending else {
+            return Some(self.refuse("message_agent", &rejected.unwrap_or_else(|| "no se pudo validar la instrucción".into())));
+        };
+        let result = self.assistant.execute_action(&p.token, &p.proposal, None);
+        Some(match result {
+            Ok(done) => {
+                self.drop_pending();
+                self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
+                ToolOutcome::Result(format!("done: {}", done.message))
+            }
+            Err(e) => self.refuse("message_agent", &e.message),
+        })
     }
 
     /// `stop_agent`: stops that terminal and everything it started, after the user's yes.

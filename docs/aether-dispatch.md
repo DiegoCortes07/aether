@@ -11,10 +11,19 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 | `recommend_agent {task, program?}` | Suggests a program among the ones the host can start, with the reason, plus a model (or Gentle Shell profile) for it | Nothing |
 | `dispatch_mission {repo, task, program?, model?, effort?, profile?, slug?}` | Plans the worktree, asks once, then creates the worktree, starts the agent there (with the chosen model) and types its task | Worktree and branch, after the user's yes |
 | `mission_status {mission?}` | Each mission of this run (by id or slug): agent, branch, worktree, state and its diff, read now | Nothing |
-| `start_agent {program, folder, task, model?, effort?, profile?}` | Starts an agent in a project folder, after the user's yes | A terminal, after the user's yes |
+| `start_agent {program, folder, task, model?, effort?, profile?}` | Starts an agent in any existing local folder named by its full path (see "Where an agent may start"), after the user's yes | A terminal, after the user's yes |
 | `terminal_agents {target?, lines?}` | The agents the terminal host runs: id, program, title, folder, alive or exit code, linked session, mission; with `target` (or `mission`) also the last `lines` (default 20, at most 60) plain lines of its output, masked | Nothing |
 | `message_agent {target, text}` | Types the user's words into an agent and sends them; `target` is a `t-` ref, a terminal id, or a mission id or slug | The agent's terminal, after the user's yes |
 | `stop_agent {target}` | Stops that terminal and what it started; same kinds of `target` | After the user's yes |
+
+## Where an agent may start
+
+The `term_spawn` gate (`start_folder` in `src-tauri/src/assistant/actions.rs`) takes the folder the user named, by `/new`, the `n` picker or the chat, and sorts it in two:
+
+- **Where the user already works**: a folder a Radar terminal was started in (its own folder, chosen by the user, even when no event names it), a project the events name where an agent of a Radar console ran, or a folder strictly inside a working root. A start there may run alone when the user switched `auto_spawn` on.
+- **Any other existing local folder**, given by its full path: a project the radar only saw through events, a folder only a console's run marker names, a working root itself (an agent there would see every project at once), a folder the user just typed. It is accepted, but it always waits for the user's yes, whatever the switches say: events and a console's run markers can be printed by any local program, and the model's words prove nothing about a folder.
+
+A relative path, a path with `..` or with control or invisible characters is refused with «Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí»; a network path or a folder this computer does not have with «La carpeta del proyecto no está disponible en este equipo». The card shows the path the agent starts in (cut with «…» past 200 characters, as every card). The folders offered to the model's context stay the ones where a Radar terminal works. `/restart` follows the same rule with the terminal's own folder.
 
 ## Hosted targets before telemetry
 
@@ -78,9 +87,14 @@ permit supervised task input. The host keeps the terminal alive for inspection a
 
 This confirms **the session binding record**, not provider execution or successful subagent routing.
 Pi may keep the record in memory until the first user message; the existing gentle-pi disk-authority
-caveat remains. There is no fabricated startup message or task to force persistence. A startup racing
-the first guarded write can retain the task rather than retrying it automatically. Recheck the terminal
-and explicitly request delivery after resolving the failure. A successful write reports text sent, not
+caveat remains. There is no fabricated startup message or task to force persistence. A Gentle Shell can look ready
+(quiet) well before its extension acknowledges the profile: a real launch was quiet at 4 s and bound at
+44 s. A refusal for an unconfirmed profile types nothing, so the first task keeps waiting for the
+acknowledgement, with its one audit row pending, until the task wait (60 s) ends; only then is it held
+back, with that row marked `failed`. The acknowledgement must be published within 60 s of the launch, but
+the first guarded input may come any time after it, so a task held back or a later message is sent once the
+binding is confirmed. A message the profile guard holds back says so («Gentle Shell no confirmó el enlace
+del perfil…»), not that the agent refused it. A successful write reports text sent, not
 acceptance by the agent, work performed or task completion. The status/diff tools likewise treat output
 and idle time as observations, not execution evidence.
 

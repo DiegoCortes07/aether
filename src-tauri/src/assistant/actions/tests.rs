@@ -11,12 +11,14 @@ struct Fake {
     log: Mutex<Vec<String>>,
     fail_kill: std::sync::atomic::AtomicBool,
     spawn_error: Mutex<Option<TermError>>,
+    write_error: Mutex<Option<TermError>>,
 }
 
 impl Terminals for Fake {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(self.programs.lock().unwrap().clone()) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        if let Some(e) = self.write_error.lock().unwrap().clone() { return Err(e); }
         self.log.lock().unwrap().push(format!("write {id} {:?} {}/{:?}", String::from_utf8_lossy(bytes), owner.session_id, owner.run_id));
         Ok(())
     }
@@ -187,6 +189,26 @@ fn proposals_the_model_cannot_back_up_are_refused_with_a_reason_and_leave_no_tok
 }
 
 #[test]
+fn a_message_the_profile_guard_holds_back_says_why_instead_of_that_the_agent_refused_it() {
+    // The reported «term_write falló» on a Gentle Shell launched with a profile: the host refused because the profile
+    // binding was not confirmed, and the card said only «El agente ya no acepta el mensaje».
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    *w.write_error.lock().unwrap() = Some(crate::terminal::gentle_extension::binding_unconfirmed());
+    let issued = reg.issue(&raw("term_write", "t-gs1", "Fase 1"), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "action_failed");
+    assert!(err.message.contains("perfil") && err.message.contains("no se envió el mensaje") && !err.message.contains("ya no acepta"), "{}", err.message);
+    assert!(w.log().is_empty());
+    assert_eq!(mem.audit_list(5)[0].execution_status, "failed");
+    // Any other refusal keeps its words.
+    *w.write_error.lock().unwrap() = Some(TermError::io());
+    let issued = reg.issue(&raw("term_write", "t-gs1", "Fase 1"), &w, &[], NOW + 2).unwrap();
+    assert_eq!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 3).unwrap_err().message, "El agente ya no acepta el mensaje; no se envió");
+}
+
+#[test]
 fn approving_writes_the_text_then_enter_to_the_owner_and_records_pending_then_ok() {
     let w = world();
     let reg = Registry::new();
@@ -327,20 +349,81 @@ fn a_new_agent_starts_only_from_an_allowlisted_program_in_a_known_existing_proje
 
 #[test]
 fn a_folder_that_only_events_mention_is_never_offered_for_starting_an_agent() {
-    // Events can be posted by any local process: a folder is startable only where the user already runs a hosted terminal.
+    // Events can be posted by any local process: the context offers only folders where the user already runs a hosted
+    // terminal. Starting anywhere else is still possible, but only after the user's yes (the next tests).
     let w = world();
-    let reg = Registry::new();
     let planted = dir();
     let text = context_section(&w.list().unwrap(), &w.programs().unwrap(), &[planted.clone(), "C:\\work\\alpha".into()]);
     assert!(!text.contains(&planted) && text.contains("- C:\\work\\alpha"), "{text}");
-    let err = reg.issue(&raw("term_spawn", &planted, "claude"), &w, &[planted.clone()], NOW).unwrap_err();
-    assert_eq!(err.code, "action_invalid");
-    assert!(err.message.contains("ya corre o corrió una terminal de Radar"));
-    // The card carries the whole path, not just the folder name.
-    w.sessions.lock().unwrap().push(session_in("mine", &planted));
-    let ok = reg.issue(&raw("term_spawn", &planted, "claude"), &w, &[planted.clone()], NOW).unwrap();
-    assert!(ok.target_label.contains(&planted), "{}", ok.target_label);
     let _ = std::fs::remove_dir_all(planted);
+}
+
+fn switches_on<'a>(mem: &'a Memory, roots: &'a [String], confirm_only: bool) -> AutoContext<'a> {
+    AutoContext { settings: all_on(), memory: Some(mem), only_sessions: None, waiting: &[], roots, confirm_only }
+}
+
+#[test]
+fn a_folder_a_radar_terminal_works_or_worked_in_is_where_the_user_works_even_when_no_event_names_it() {
+    // A console, or an agent whose events already left memory: the host's own list is the proof, as the rule says.
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("mine", &project));
+    let Issued::Auto(done) = reg.issue_with(&raw("term_spawn", &project, "claude"), &w, &[], &switches_on(&mem, &[], false), NOW).unwrap() else {
+        panic!("a folder the user already works in may start alone when the switch is on")
+    };
+    assert_eq!((done.status, done.proposal.target_session.as_str()), ("ok", project.as_str()));
+    assert_eq!(w.log(), vec![format!("spawn claude {project} Asistente")]);
+    // Restarting that ended terminal, whose folder no event names either.
+    let Issued::Pending(again) = reg.issue_with(&raw("term_restart", "t-mine", ""), &w, &[], &switches_on(&mem, &[], true), NOW + 1).unwrap() else {
+        panic!("a restart always waits for the yes")
+    };
+    assert!(again.target_label.contains(&project), "{}", again.target_label);
+    let _ = std::fs::remove_dir_all(project);
+}
+
+#[test]
+fn any_existing_local_folder_the_user_names_can_start_an_agent_but_only_after_the_users_yes() {
+    // The user may name any folder, by `/new` or in the chat: one no Radar terminal works in and no root holds (the
+    // events alone prove nothing), or a root itself, waits for the yes whatever the switches say.
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let (named, root) = (dir(), dir());
+    let roots = [root.clone()];
+    for folder in [&named, &root] {
+        let Issued::Pending(asked) = reg.issue_with(&raw("term_spawn", folder, "claude"), &w, &[named.clone()], &switches_on(&mem, &roots, false), NOW).unwrap() else {
+            panic!("{folder} starts only after the yes")
+        };
+        assert_eq!(asked.proposal.target_session, *folder, "the folder as the user named it");
+        assert!(asked.target_label.contains(folder.as_str()), "the card carries the whole path: {}", asked.target_label);
+    }
+    // A root stays a root with a Radar terminal in it; and a folder only a console's run marker names (any program in
+    // that console can print one) is not where the user works either, while no event names it.
+    let planted = dir();
+    let mut console = session("con-x", PROGRAM_SHELL, None, 400, false);
+    console.agents = vec![AgentRun { run_id: Some("run-x".into()), agent: "claude".into(), cwd: planted.clone(), started_ms: 400, ended_ms: Some(401), session_id: None }];
+    w.sessions.lock().unwrap().extend([session_in("at-root", &root), console]);
+    for folder in [&root, &planted] {
+        let issued = reg.issue_with(&raw("term_spawn", folder, "claude"), &w, &[named.clone()], &switches_on(&mem, &roots, false), NOW).unwrap();
+        assert!(matches!(issued, Issued::Pending(_)), "{folder} waits for the yes");
+    }
+    assert!(w.log().is_empty() && mem.audit_list(5).is_empty(), "nothing started, nothing audited before the yes");
+    let asked = reg.issue(&raw("term_spawn", &format!("  {named}  "), "claude"), &w, &[], NOW).unwrap();
+    assert!(reg.execute(&asked.token, &asked.proposal, &w, Some(&mem), NOW + 1).is_ok());
+    assert_eq!(w.log(), vec![format!("spawn claude {named} Asistente")]);
+    assert_eq!(mem.audit_list(5)[0].execution_status, "ok");
+    // Only a folder this computer has, named by its whole path.
+    for (folder, why) in [
+        ("", "Falta la carpeta"), ("proyecto", "ruta completa"), (&format!("{named}\\..\\{}", base_name(&root)), "ruta completa"),
+        (&format!("{named}\u{202E}"), "ruta completa"),
+        ("C:\\no\\existe\\nunca", "no está disponible"), ("\\\\server\\share\\x", "no está disponible"),
+    ] {
+        let err = reg.issue(&raw("term_spawn", folder, "claude"), &w, &[], NOW).unwrap_err();
+        assert!(err.code == "action_invalid" && err.message.contains(why), "{folder}: {}", err.message);
+    }
+    let _ = (std::fs::remove_dir_all(named), std::fs::remove_dir_all(root), std::fs::remove_dir_all(planted));
 }
 
 #[test]

@@ -209,8 +209,7 @@ fn worktrees_list_the_missions_and_the_repositorys_own_worktrees_through_the_gua
     let value = answer(r.direct("work_worktrees", serde_json::json!({ "repo": outside })));
     assert!(value["repoNote"].as_str().is_some_and(|n| n.contains("no la leí")) && value.get("worktrees").is_none(), "{value}");
     // A mission's worktree is listed with its terminal.
-    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "wt" })), Direct::Asked(_)));
-    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "wt" })), Direct::Answer(text) if text.contains("Creé el worktree")));
     let value = answer(r.direct("work_worktrees", serde_json::json!({ "repo": r.repo() })));
     let mission = &value["missions"][0];
     assert_eq!((mission["slug"].as_str(), mission["alive"].as_bool()), (Some("wt"), Some(true)), "{value}");

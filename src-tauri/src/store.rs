@@ -3,7 +3,7 @@
 use crate::model::AgentEvent;
 use crate::persistence::Hidden;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// Maximum number of event records returned in one page (not a byte limit).
@@ -44,6 +44,8 @@ struct State {
     events: VecDeque<AgentEvent>,
     epoch: String,
     sequence: u64,
+    // Identity outlives the event ring and live-window refresh, but is bounded.
+    projects: HashMap<(crate::model::Agent, String), (String, u64)>,
 }
 
 impl State {
@@ -68,12 +70,25 @@ impl EventStore {
                 events: VecDeque::with_capacity(cap),
                 epoch: uuid::Uuid::new_v4().to_string(),
                 sequence: 0,
+                projects: HashMap::new(),
             }),
         }
     }
 
-    pub fn push(&self, event: AgentEvent) {
+    pub fn push(&self, mut event: AgentEvent) {
         let mut state = self.state.lock().unwrap();
+        let key = (event.agent, event.session_id.clone());
+        let project = event.project.as_ref().filter(|p| !p.trim().is_empty()).cloned()
+            .or_else(|| state.projects.get(&key).map(|(p, _)| p.clone()));
+        if let Some(project) = project {
+            if !state.projects.contains_key(&key) && state.projects.len() >= self.cap.max(1) {
+                if let Some(oldest) = state.projects.iter().min_by_key(|(_, (_, ts))| ts).map(|(k, _)| k.clone()) {
+                    state.projects.remove(&oldest);
+                }
+            }
+            event.project = Some(project.clone());
+            state.projects.insert(key, (project, event.ts));
+        }
         if state.events.len() == self.cap {
             state.events.pop_front();
         }
@@ -109,6 +124,7 @@ impl EventStore {
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
         state.events.clear();
+        state.projects.clear();
         state.epoch = uuid::Uuid::new_v4().to_string();
         state.sequence = 0;
     }
@@ -179,6 +195,45 @@ mod tests {
         }
         let ts: Vec<u64> = store.snapshot().iter().map(|e| e.ts).collect();
         assert_eq!(ts, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn claude_retention_keeps_project_after_ten_minutes_and_ring_eviction() {
+        let store = EventStore::new(2);
+        let mut first = ev(1);
+        first.project = Some("C:/work/project".into());
+        store.push(first);
+        for ts in [600_002, 660_002, 720_002] { store.push(ev(ts)); }
+        let mut blank = ev(780_002);
+        blank.project = Some("   ".into());
+        store.push(blank);
+        let events = store.snapshot();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.project.as_deref() == Some("C:/work/project")));
+        let rows = crate::assistant::session_rows(&events);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project.as_deref(), Some("c:/work/project"));
+        assert_eq!(store.read_page(None, 2).unwrap().events[0].event.project, events[0].project);
+        store.clear();
+        store.push(ev(800_000));
+        assert_eq!(store.snapshot()[0].project, None, "clear resets retained identity");
+    }
+
+    #[test]
+    fn project_retention_preserves_explicit_updates_and_isolates_sessions() {
+        let store = EventStore::new(4);
+        for (ts, project) in [(1, "C:/first"), (2, "C:/second")] {
+            let mut event = ev(ts);
+            event.project = Some(project.into());
+            store.push(event);
+        }
+        store.push(AgentEvent::new(Agent::Claude, "other", 3, Kind::SessionStart));
+        store.push(AgentEvent::new(Agent::Codex, "s", 4, Kind::SessionStart));
+        let events = store.snapshot();
+        assert_eq!(events[0].project.as_deref(), Some("C:/first"));
+        assert_eq!(events[1].project.as_deref(), Some("C:/second"));
+        assert_eq!(events[2].project, None);
+        assert_eq!(events[3].project, None);
     }
 
     #[test]

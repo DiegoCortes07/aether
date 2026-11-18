@@ -1,6 +1,28 @@
 use super::*;
 use std::sync::Mutex;
 
+#[test]
+fn external_worktree_subdirectories_resolve_but_nested_repositories_stop_walk() {
+    let root = scratch();
+    let parent = root.join("repo");
+    let tree = root.join("tree");
+    let admin = parent.join(".git/worktrees/tree");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::create_dir_all(tree.join("src/nested")).unwrap();
+    std::fs::write(tree.join(".git"), format!("gitdir: {}", admin.display())).unwrap();
+    std::fs::write(admin.join("commondir"), "../..").unwrap();
+    std::fs::write(admin.join("gitdir"), tree.join(".git").to_string_lossy().as_bytes()).unwrap();
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/topic").unwrap();
+    let found = worktree_project(&tree.join("src")).expect("ancestor worktree");
+    assert_eq!(found.parent, real_path(&parent).unwrap());
+    assert_eq!(found.path, real_path(&tree).unwrap());
+    assert_eq!(found.branch.as_deref(), Some("topic"));
+    std::fs::create_dir(tree.join("src/nested/.git")).unwrap();
+    assert!(worktree_project(&tree.join("src/nested")).is_none());
+    // The root lookup still works; display inference never grants workspace authorization.
+    assert!(worktree_project(&tree).is_some());
+}
+
 /// Records every command and answers from a table of (command prefix) -> (code, output).
 struct Fake { calls: Mutex<Vec<String>>, answers: Mutex<Vec<(String, i32, String)>> }
 impl Fake {

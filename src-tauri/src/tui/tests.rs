@@ -3244,7 +3244,10 @@ fn the_model_hint_row_lists_the_models_of_the_active_provider() {
     events.push(press(KeyCode::Char('/')));
     events.extend(chars("model "));
     let frame = run_chat(panel, events);
-    assert!(frame.contains("/model <nombre>") && frame.contains("deepseek-flash · deepseek-v4-pro"), "{frame}");
+    assert!(frame.contains("Comandos · /model <nombre>") && frame.contains("Tab/Enter completa"), "{frame}");
+    assert!(frame.lines().any(|line| line.contains("❯ deepseek-flash")), "{frame}");
+    assert!(frame.lines().any(|line| line.contains("  deepseek-v4-pro")), "{frame}");
+    assert!(!frame.contains("claude-sonnet") && !frame.contains("gpt-"), "only the active provider's models: {frame}");
 }
 
 #[test]
@@ -3666,14 +3669,21 @@ fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is
 
 #[test]
 fn effort_opens_from_the_popup_and_from_a_trailing_space_and_the_text_forms_still_answer_in_the_chat() {
-    // `/` + four Downs picks «effort» (the last command of the table); Enter completes it, the next Enter runs it.
+    // `/` + four Downs picks «effort»; Enter fills the command, then its first contextual level.
     let mut events = vec![press(KeyCode::Char('/'))];
     events.extend(downs(4));
     events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]);
+    let run = effort_run(&["provider claude"], events.clone());
+    the_modal_is_closed(&run.frame);
+    assert!(run.frame.contains("/effort low"), "from the popup:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0, "completion saves nothing");
+    events.push(press(KeyCode::Enter));
     let run = effort_run(&["provider claude"], events);
-    assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5") && run.frame.contains("Enter guarda"), "from the popup:\n{}", run.frame);
+    assert_eq!((run.efforts.get("claude").map(String::as_str), run.audits), (Some("low"), 1), "the next Enter executes the filled value");
     let run = effort_run(&["provider claude"], command("effort "));
-    assert!(run.frame.contains("Enter guarda"), "with a trailing space:\n{}", run.frame);
+    the_modal_is_closed(&run.frame);
+    assert!(run.frame.contains("/effort low"), "with a trailing space:\n{}", run.frame);
+    assert!(run.efforts.is_empty() && run.audits == 0, "a trailing space offers completion without saving");
     for line in ["effort high", "effort default"] {
         let run = effort_run(&["provider claude"], command(line));
         the_modal_is_closed(&run.frame);
@@ -5169,24 +5179,19 @@ mod terminal_management {
     fn n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it() {
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let folder = rig.folder();
-        let before_yes = Mutex::new(None);
         let steps: Vec<Step> = vec![
             // The radar has the host's terminal (its row is selected) once the observation listed it.
             (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))),
             (now(), press(KeyCode::Enter)),
             (now(), press(KeyCode::Enter)),
-            // AETHER checked the host (the start's own gate) and asked: nothing was started.
-            (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('i'))),
-            (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
-            (now(), press(KeyCode::Char('í'))),
-            (now(), press(KeyCode::Enter)),
+            // The selected folder is a saved authorized root: no redundant approval is needed.
             (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
         ];
         let frame = drive(panel, board(), steps);
-        assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing ran before the yes\n{frame}");
-        assert_eq!(rig.host.log(), [format!("spawn codex {folder}")], "the program, in the selected session's folder\n{frame}");
-        assert!(says(&frame, "voy a iniciar codex"), "AETHER asked, as for a typed /new\n{frame}");
-        assert_eq!(rig.model.load(Ordering::SeqCst), 0, "neither the command nor its yes reached the model");
+        assert_eq!(rig.host.log(), [format!("spawn codex {folder}")], "exactly one launch in the selected authorized folder\n{frame}");
+        assert!(says(&frame, "Agente iniciado"), "the launch completed\n{frame}");
+        assert!(!says(&frame, "voy a iniciar codex"), "no redundant approval for the saved root\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0, "the command never reached the model");
     }
 
     #[test]

@@ -875,7 +875,7 @@ fn tab_completes_the_chosen_command_with_a_space_only_when_it_takes_arguments() 
     assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "T3: /model takes a name, so Tab leaves the space");
     assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "the usage takes over");
     s.set_model_names(vec!["deepseek-flash", "deepseek-v4-pro"]);
-    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "model" && names.len() == 2), "with the active provider's models known, the hint lists them");
+    assert!(matches!(s.preview(), Some(Preview::Arguments { command, ref items, .. }) if command.name == "model" && items.len() == 2), "known models are selectable contextual values");
     // Command mode keeps what it had: no slash was typed, none is added.
     let mut s = commanding();
     type_str(&mut s, "pr");
@@ -1123,16 +1123,17 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!((listed(&s), chosen(&s)), (all_names(), Some(0)));
     assert_eq!(press_all(&mut s, &vec![K::Down; COMMANDS.len()]), Action::None, "clamped at the last one");
     assert_eq!(chosen(&s), Some(COMMANDS.len() - 1));
-    // Back up to the last command that takes an argument (`clear`, the last row, takes none): its completed line is a
-    // hint row, where Tab has nothing left to do.
+    // Back up to the last argument command: /theme now offers contextual values after its completion.
     let target = COMMANDS.iter().rposition(|c| c.takes_args).expect("a command with arguments");
     assert!(target < COMMANDS.len() - 1, "at least one Up");
     for _ in target..COMMANDS.len() - 1 {
         assert_eq!(s.handle(key(K::Up)), Action::Redraw);
     }
     assert_eq!(press_all(&mut s, &[K::Tab]), Action::Redraw);
-    assert_eq!(s.handle(key(K::Tab)), Action::None, "a second Tab on a completed line (the hint row) is harmless");
-    assert_eq!(s.input, format!("/{} ", COMMANDS[target].name));
+    assert_eq!(COMMANDS[target].name, "theme");
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw, "a second Tab completes a theme, never executes it");
+    assert_eq!(s.input, format!("/theme {} ", crate::tui::theme::theme_names()[0]));
+    assert_eq!(s.handle(key(K::Tab)), Action::None, "a value already completed stays put");
     // The first Enter after a Tab on /model (it waits for a name) runs it bare; the line is then empty and free again.
     let mut s = slashing("/mo");
     press_all(&mut s, &[K::Tab, K::Tab, K::Tab]);
@@ -1267,6 +1268,74 @@ fn input_focus_the_modal_the_command_preview_and_the_secret_entry_keep_every_key
     assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
 }
 
+#[test]
+fn model_and_effort_values_render_navigate_and_complete_without_execution() {
+    use ratatui::{backend::TestBackend, layout::{Position, Rect}, Terminal};
+    for (word, names) in [("model", vec!["modelo-a", "modelo-b"]), ("effort", vec!["low", "high", "default"])] {
+        for accept in [K::Tab, K::Enter] {
+            let mut s = slashing(&format!("/{word} "));
+            s.set_model_names(if word == "model" { names.clone() } else { vec![] });
+            s.set_effort_names(if word == "effort" { names.clone() } else { vec![] });
+            let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            terminal.draw(|frame| crate::tui::render(frame, &s, None)).unwrap();
+            let shown: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+            for name in &names { assert!(shown.contains(name), "{word}: {shown}"); }
+            assert!(s.preview().unwrap().is_list(), "{word}: values must be selectable, not just a hint");
+            assert_eq!(s.handle(key(K::Up)), Action::None);
+            assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+            assert_eq!(s.input, format!("/{word} "));
+            assert_eq!(s.handle(key(accept)), Action::Redraw);
+            assert_eq!(s.input, format!("/{word} {} ", names[1]));
+            assert_eq!(s.handle(key(K::Enter)), Action::Command(format!("{word} {} ", names[1])));
+            assert!(s.input.is_empty());
+        }
+        let mut s = slashing(&format!("/{word} {}", &names[0][..1]));
+        s.set_model_names(if word == "model" { names.clone() } else { vec![] });
+        s.set_effort_names(if word == "effort" { names.clone() } else { vec![] });
+        let preview = s.preview().unwrap();
+        assert!(preview.is_list());
+        let index = crate::tui::commands::suggestion_at(Rect::new(0, 0, 64, 4), &preview, Position::new(2, 1)).unwrap();
+        assert!(s.complete(index));
+        assert_eq!(s.input, format!("/{word} {} ", names[0]));
+    }
+}
+
+#[test]
+fn fully_typed_contextual_values_execute_without_an_extra_completion_enter() {
+    for text in ["/theme claro", "/theme CLARO", "/profile trabajo", "/new codex", "/new codex @repo"] {
+        let mut s = slashing(text);
+        s.set_completion_context(commands::CompletionContext {
+            profiles: vec![("trabajo".to_owned(), false)],
+            folders: vec!["repo".to_owned()],
+            ..Default::default()
+        });
+        assert!(matches!(s.preview(), Some(Preview::Arguments { .. })), "{text}");
+        assert_eq!(s.handle(key(K::Enter)), Action::Command(text[1..].to_owned()), "{text}");
+        assert!(s.input.is_empty(), "executed text is consumed: {text}");
+    }
+}
+
+#[test]
+fn partial_contextual_values_still_complete_without_execution() {
+    for (text, value) in [("/theme ", "constelación"), ("/theme cla", "claro")] {
+        let mut s = slashing(text);
+        assert_eq!(s.handle(key(K::Enter)), Action::Redraw, "{text}");
+        assert_eq!(s.input, format!("/theme {value} "));
+        assert_eq!(s.handle(key(K::Enter)), Action::Command(format!("theme {value} ")));
+    }
+}
+
+#[test]
+fn complete_model_effort_arguments_and_bare_words_keep_their_execution_path() {
+    for text in ["/model", "/effort", "/model modelo-a", "/effort high", "/model inexistente", "/effort inexistente"] {
+        let mut s = slashing(text);
+        s.set_model_names(vec!["modelo-a", "modelo-b"]);
+        s.set_effort_names(vec!["low", "high", "default"]);
+        assert_eq!(s.handle(key(K::Enter)), Action::Command(text[1..].to_owned()), "{text}");
+        assert!(s.input.is_empty());
+    }
+}
+
 // ---- T4 (S2): /effort in the key machine ------------------------------------------------------------------------
 
 #[test]
@@ -1277,7 +1346,7 @@ fn tab_completes_effort_with_a_space_and_the_hint_lists_the_levels_once_they_are
     assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "effort"), "the usage takes over");
     assert!(s.wants_model_names(), "the loop must read the levels for this line");
     s.set_effort_names(vec!["low", "high", "default"]);
-    assert!(matches!(s.preview(), Some(Preview::Models(c, ref names)) if c.name == "effort" && names == &["low", "high", "default"]), "the hint lists the levels");
+    assert!(matches!(s.preview(), Some(Preview::Arguments { command, ref items, .. }) if command.name == "effort" && items.iter().map(|item| item.insert.as_str()).collect::<Vec<_>>() == ["low", "high", "default"]), "known levels are selectable contextual values");
     let mut s = slashing("/model ");
     s.set_effort_names(vec!["low"]);
     assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "model"), "/model is not given the levels");

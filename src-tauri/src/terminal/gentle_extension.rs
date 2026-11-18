@@ -151,9 +151,10 @@ impl ProfileBinding {
         if bytes.len() > 1024 * 1024 { return Err(fail()); }
         let status: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| fail())?;
         let created = status["createdMs"].as_u64().ok_or_else(fail)?;
-        let timely = created >= self.created_ms && created <= now_ms.saturating_add(5_000)
-            && now_ms.saturating_sub(created) <= HANDOFF_TTL_MS
-            && now_ms.saturating_sub(self.created_ms) <= HANDOFF_TTL_MS;
+        // The window belongs to the launch: the extension must publish the ACK within it (it ignores an older handoff),
+        // and the first guarded input may come any time after, a task held back or a message minutes later.
+        let timely = created >= self.created_ms && created <= self.created_ms.saturating_add(HANDOFF_TTL_MS)
+            && created <= now_ms.saturating_add(5_000);
         if timely && status["version"] == 1 && status["launchId"] == self.launch_id && status["sessionId"] == self.session_id
             && status["profile"] == self.profile && status["state"] == "bound" && status["modelProfiles"] == self.routing {
             Ok(())
@@ -218,7 +219,15 @@ mod tests {
         assert!(confirmed);
         assert_eq!(writes, ["task", "enter"], "confirmation remains launch-scoped for later guarded input");
         guarded_profile_input(None, &mut false, 80_000, || Ok(())).unwrap();
-        assert!(binding.verify_at(70_001).is_err(), "expired launch cannot be revived by a late ACK");
+        // The window belongs to the launch: an ACK it published in time confirms a first guarded input that comes
+        // later (a task held back, a message minutes after), while an ACK published after it never does.
+        assert!(binding.verify_at(10 * 60_000).is_ok(), "a timely ACK still confirms a late first input");
+        let mut late = valid.clone();
+        late["createdMs"] = serde_json::json!(70_001);
+        std::fs::write(&binding.status_path, late.to_string()).unwrap();
+        for now in [70_001, 10 * 60_000] {
+            assert_eq!(binding.verify_at(now).unwrap_err().code, "profile_unconfirmed", "an expired launch cannot be revived by a late ACK ({now})");
+        }
         assert_eq!(std::fs::read_to_string(cfg.join("profiles.json")).unwrap(), profiles);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -113,12 +113,14 @@ pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> 
 /// The real assembly for `root`. The providers are only built once the database is known to exist. The feed coverage
 /// the observer sends (S4) goes in with it: AETHER's coverage tools read it exactly as the desktop's.
 pub(super) fn open_with_feed(root: &DataRoot, parts: Parts, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
-    assemble_feed(&root.memory_path(), parts, Providers::from_env, Arc::new(HostTerminals::system()), feed)
+    let terminals = Arc::new(HostTerminals::system().with_store(parts.store.clone()));
+    assemble_feed(&root.memory_path(), parts, Providers::from_env, terminals, feed)
 }
 
 /// Builds the chat over the database at `db`, which must already be a file.
 pub(super) fn assemble(db: &Path, parts: Parts, providers: impl FnOnce() -> Providers) -> Result<Chat, &'static str> {
-    assemble_with(db, parts, providers, Arc::new(HostTerminals::system()))
+    let terminals = Arc::new(HostTerminals::system().with_store(parts.store.clone()));
+    assemble_with(db, parts, providers, terminals)
 }
 
 /// `assemble` over any terminals, so a test does not depend on what this machine has installed.
@@ -168,6 +170,7 @@ pub(super) trait HostLink: Send + Sync {
     /// True when a host is already up. Never starts one.
     fn running(&self) -> bool;
     fn list(&self) -> Result<Vec<SessionInfo>, TermError>;
+    fn link(&self, _host: &str, _session: &str) -> Result<(), TermError> { Err(TermError::bad_request()) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError>;
     fn kill(&self, id: &str) -> Result<(), TermError>;
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
@@ -207,6 +210,7 @@ impl HostLink for ClientLink {
         terminal::client::probe_host(&info)
     }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.client.list() }
+    fn link(&self, host: &str, session: &str) -> Result<(), TermError> { self.client.link(host, session) }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
         self.client.write_guarded(id, &terminal::base64::encode(bytes), owner)
     }
@@ -232,6 +236,7 @@ pub(super) struct HostTerminals {
     env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
     /// What the last `list` found: `HOST_UNKNOWN` before the first, then `HOST_UP` or `HOST_DOWN` (`connected`).
     up: AtomicU8,
+    store: Option<Arc<EventStore>>,
 }
 
 const HOST_UNKNOWN: u8 = 0;
@@ -243,8 +248,13 @@ impl HostTerminals {
         Self::with_link(Box::new(ClientLink::system()), |key| std::env::var(key).ok())
     }
 
+    pub(super) fn with_store(mut self, store: Arc<EventStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     pub(super) fn with_link(link: Box<dyn HostLink>, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
-        Self { link, env: Box::new(env), up: AtomicU8::new(HOST_UNKNOWN) }
+        Self { link, env: Box::new(env), up: AtomicU8::new(HOST_UNKNOWN), store: None }
     }
 }
 
@@ -253,7 +263,16 @@ impl Terminals for HostTerminals {
         let running = self.link.running();
         self.up.store(if running { HOST_UP } else { HOST_DOWN }, Ordering::SeqCst);
         if !running { return Ok(vec![]); }
-        self.link.list()
+        let list = self.link.list()?;
+        let mut linked = false;
+        if let Some(store) = &self.store {
+            for (host, session) in protocol::session_links(&list, &store.snapshot()) {
+                linked |= self.link.link(&host, &session).is_ok();
+            }
+        }
+        // Linking changes ExpectedOwner synchronously. Never return the pre-link owner;
+        // one refresh is enough here (later changes still face the host's guarded write).
+        if linked { self.link.list() } else { Ok(list) }
     }
     /// What the last `list` found; asks nothing.
     fn connected(&self) -> Option<bool> {
