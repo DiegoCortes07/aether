@@ -50,10 +50,10 @@ Delivery: local reviewable work-unit commits only, no push/merge; forecast 1200�
 > ÚNICA restricción: no hagas `git push` al remoto, no hagas merge directo a `main` sin dejarlo en una rama/worktree revisable, ni ejecutes comandos destructivos fuera del repositorio. Trabaja en una rama dedicada (por ejemplo `feat/overnight-ux-terminal-radar`) con commits incrementales y limpios.
 
 ## Tasks
-- T1 | S1 | worker permissions; parallel independent substantial behavior | in_progress | commit pending | Risk: item 2 (permission guards)
-- T2 | S2,S3 | worker terminal/session integration; coupled delivery and identity share host/dispatch | pending | commit pending | Risk: items 3,4 (shared contracts and concurrency)
-- T3 | S4 | worker slash completion; independent TUI behavior | pending | commit pending | Risk: item 3 (shared command input)
-- T4 | S1-S5 | parent integration, independent verifier, complete cargo check/test, local commits | pending | commit pending
+- T1 | S1 | worker permissions + integration | blocked (implementation/tests complete; awaits human-authorized independent dynamic verification after unavailable proof) | commit 4957cb0 | Risk: item 2 (permission guards)
+- T2 | S2,S3 | worker terminal/session integration | blocked (awaits live Claude/Codex/Gentle acceptance proof and independent verification; nonstandard layouts unsupported) | commits d345cbd,4957cb0 | Risk: items 3,4 (shared contracts and concurrency)
+- T3 | S4 | worker slash completion | blocked (implementation/full suite pass; awaits independent correction recheck after unavailable verifier execution) | commit 9f499e8 | Risk: item 3 (shared command input)
+- T4 | S1-S5 | parent integration, independent verifier, complete cargo check/test, local commits | blocked (local checks/checkpoints complete; independent proof requires a new human-controlled bounded verification) | commits d345cbd,4957cb0,9f499e8; final tracking checkpoint
 
 ## Log
 ### L1 — Original request
@@ -201,3 +201,27 @@ MODO AUTÓNOMO NOCTURNO — PERMISOS ABSOLUTOS
 - Three substantial independent writer units: permissions (policy/direct gates), terminal/session integration (delivery and correlation are coupled), slash UI (preview/render/input). Parent alone integrates seams and commits. Exactly one visible task is in_progress; parallel units remain pending until integrated.
 - Risk items 2/3/4 require one independent verification after self-checks. RDD is off, no native review lifecycle.
 - Autonomous implementation decisions use conservative bounded behavior; no secrets/credentials read, no publishing, no main merge.
+
+### L3 — Integration verification and recovery
+- Focused suites after integration: direct 56, dispatch tools 40, panel 156 passed/1 ignored, protocol 40, workspace 22, TUI assistant 39, worktree 10. Command/key suites earlier 56/168 passed.
+- Full cargo check passed. First full cargo test: 3762 passed, 9 failed, 14 ignored. Five failures reflect fixture environment (AppData guards avoided by target temp, but target path assertion and enclosing Git discovery exposed); four TUI loop failures are being corrected, including complete typed theme incorrectly intercepted as completion.
+- Final test environment: ignored `.tmp-overnight` as TMP/TEMP/TMPDIR and Git ceiling; no production workspace guard weakened. Logs remain `src-tauri/target/overnight-temp/`.
+- Independent verifier static review active; dynamic differential unavailable after guard-denied synthetic scripts and bounded runner setup failure (stale compiled build-script manifest path). No denied payload retried by parent; no dynamic evidence claimed.
+- Verifier identified stale list snapshot after synchronous session link as a high-confidence candidate defect; focused stateful reproduction/correction pending.
+- Correction worker accidentally emptied `src-tauri/src/tui/keys/tests.rs` before edits. Parent restored ONLY this file from verifier's frozen candidate backup; both SHA256 `5e6408f1bbe0270768c3615ed4322d50d4aa06094ce36083fa65a9cb118b0015`, restored prior diff 50 additions/6 deletions. Incident resolved, prior changes retained.
+
+### L4 — Final automated checks and local checkpoints
+- Final `cargo check` and complete `cargo test` exited 0. Unit tests: 3776 passed, 14 ignored; integration tests: 95 passed, 2 ignored; doc tests: 0. No remaining failures. Logs: `src-tauri/target/overnight-temp/final-cargo-{check,test}.log`. Frontend `ui/` unchanged; no frontend suite needed.
+- Correction self-tests: TUI loop 267, keys 170, commands 56; owner correlation 39, delivery 9, binding 2 all passed. These do not replace independent execution.
+- Local slice 1: `d345cbd` — session/project retention, native correlation, TUI host refresh and bounded worktree ancestry (401 authored lines including docs/tests).
+- Local slice 2: `4957cb0` — authorization plus reliable initial submission, shared launch/dispatch modules and regression tests (618 authored lines). Larger than ~400 lines because the audited launch-to-delivery contract and shared test fixtures are kept coherent; no PR/publishing requested.
+- Local slice 3: `9f499e8` — contextual slash completion and rendering/input regressions (433 authored lines). Final tracking checkpoint records remaining proof and exact commit IDs.
+- Delivery is a reviewable LOCAL checkpoint, not a declaration that all S1-S5 acceptance proof is complete. Independent dynamic verification/differential unavailable; live provider acceptance unverified; nonstandard/bare Git metadata unsupported.
+
+### L5 — Bounded stop / needs human decision
+- All authorized implementation and ordinary complete checks above are preserved in local reviewable commits. No push, PR, merge, dependency change or private credential read performed. Baseline `ed0a199` separately preserves the initial dirty state; planning commit `956fa6d` records the original request.
+- Final code slices include 3871 passing tests with 16 ignored; previously observed nine full-suite failures are resolved. Final source differs from tested candidate only by removal of an extra blank line in documentation and tracking updates. Existing compiler warnings remain; no claim of warning-free build.
+- Independent verifier completed static review, but executed zero tests. Safety guards blocked synthetic credential/destructive probe payloads; a permitted differential then failed before tests due a stale build-script manifest path from shared Cargo target. Preparation allowance exhausted; no independent GREEN or complete differential equivalence claimed.
+- Its two source findings (stale owner snapshot and complete-value Enter interception) were reproduced and corrected with self-tests; no independent dynamic recheck was available. Existing earlier differentials covered UI snapshots, console linking and resolver behavior; the later launch/mission shared-command differential remains missing.
+- Missing product proof: actual Claude/Codex/Gentle startup and prompt processing, live attach/reopen, sustained hooks beyond ten minutes, measured terminal latency. Output/idle readiness remains a bounded heuristic, not a provider-ready protocol. External worktrees support standard non-bare reciprocal metadata, not arbitrary separate/bare Git layouts. No blanket slash-popup failure was reproduced; contextual completion failures were.
+- Suggested human-controlled continuation: one independent verifier in a fresh isolated Cargo target, one setup correction maximum, restricted to the existing changed contracts and the two corrected findings; then manual real-provider fast/slow startup, multiline task and attach/reopen checks. Do not reset earlier verification limits or rerun denied payloads. Implementation is not declared fully complete while these checks remain unavailable.
