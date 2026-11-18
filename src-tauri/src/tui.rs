@@ -747,7 +747,13 @@ impl Board {
                 }
             }
         }
+        // Every root session's activity is noted, the ones about to leave the radar included: one that comes back
+        // says it moved.
         self.note_activity(&radar.rows, &rows);
+        // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
+        // the host last answered counts, whatever its session does and although the host is not current.
+        let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
+        radar.rows = tree::in_active_projects(&radar.rows, &self.mission_groups, |row| radar::keeps_project(row) || alive.contains(&row.id));
         // The radar filter (terminal-manager S8) keeps every family where a row matches; a project header stays with the
         // sessions it keeps. The telemetry bar still counts the whole radar.
         let needle = radar::fold(self.filter.trim());
@@ -818,7 +824,8 @@ impl Board {
             sessions: sessions().count(),
             working: sessions().filter(|r| tree::is_working(r.state)).count(),
             alerts: radar.rows.iter().filter(|r| tree::needs_user(r)).count(),
-            unread: self.unread.len(),
+            // Of the sessions on the radar: one whose project left it (S5) is not counted.
+            unread: sessions().filter(|r| self.unread.contains(&r.id)).count(),
         };
         let header = if self.host_known && !self.host_current {
             Some(format!("{}host sin observación actual; datos de terminal anteriores", radar.header().map_or(String::new(), |h| format!("{h} · "))))
@@ -987,9 +994,18 @@ mod tests_hosted {
         assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "history before the delayed link");
         hosted.alive = false;
         hosted.exit_code = Some(7);
-        board.sync_hosted(vec![hosted], now);
-        assert_eq!(board.rows.len(), 1);
-        assert_eq!(board.rows[0].state, "host-exited");
+        // tui-remodel S5: a project where only closed terminals are left leaves the radar…
+        board.sync_hosted(vec![hosted.clone()], now);
+        assert!(board.rows.is_empty() && board.content().unwrap().tree.is_empty(), "a closed terminal alone keeps no project");
+        // …and one with an active session keeps its closed terminal, with what is known of its exit.
+        let mut sibling = AgentEvent::new(crate::model::Agent::Claude, "sibling", now, crate::model::Kind::TurnEnd);
+        sibling.project = Some(hosted.cwd.clone());
+        board.events.push(sibling);
+        board.rebuild(now);
+        board.selection.select_id("feed-1", &board.ids);
+        board.rebuild(now);
+        assert_eq!(board.rows.len(), 2);
+        assert_eq!(board.rows.iter().find(|r| r.id == "feed-1").unwrap().state, "host-exited");
         assert!(board.content().unwrap().detail.iter().any(|s| s.contains("7")));
         assert_eq!(board.selected_terminal().unwrap().id, "host-1");
         assert!(board.content().unwrap().session.is_none(), "a dead process must not render stale working telemetry");
@@ -999,6 +1015,46 @@ mod tests_hosted {
         let text = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>();
         assert!(text.contains("t-host-1"), "{text}");
         assert!(text.contains("exitCode: Some(7)"), "{text}");
+    }
+
+    #[test]
+    fn a_project_without_an_active_session_is_not_on_the_radar_and_an_alive_terminal_keeps_one() {
+        // tui-remodel S5: «Si un proyecto no tiene una sesion activa de cualquier agente, no tiene sentido mostrar el proyecto.»
+        const MINUTE: u64 = 60_000;
+        let now = 100 * MINUTE;
+        let event = |id: &str, project: &str, kind: crate::model::Kind, age: u64| {
+            let mut e = AgentEvent::new(crate::model::Agent::Claude, id, now - age, kind);
+            e.project = Some(project.into());
+            e
+        };
+        let events = vec![
+            event("asleep", "C:/work/asleep", crate::model::Kind::TurnEnd, 45 * MINUTE),
+            event("hosted", "C:/work/hosted", crate::model::Kind::TurnEnd, 45 * MINUTE),
+            event("recent", "C:/work/recent", crate::model::Kind::TurnEnd, 5 * MINUTE),
+        ];
+        let mut board = Board { events, coverage: Some(Coverage::Live), ..Board::default() };
+        board.rebuild(now);
+        let listed = |board: &Board| board.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert_eq!(listed(&board), ["recent"], "thirty minutes of rest and the project is gone");
+        let content = board.content().unwrap();
+        assert_eq!(content.tree.iter().filter(|l| l.is_header()).count(), 1);
+        assert_eq!((content.stats.sessions, content.stats.unread), (1, 0), "the bar counts what the radar lists");
+        // A terminal of the host that is alive keeps its project, although its session rests since long ago; and it
+        // still does while the host cannot be asked.
+        let host = SessionInfo { id: "h".into(), program: "claude".into(), title: "t".into(), cwd: "C:/work/hosted".into(),
+            linked_session_id: Some("hosted".into()), started_ms: now, alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        board.sync_hosted(vec![host.clone()], now);
+        assert_eq!(listed(&board), ["recent", "hosted"]);
+        board.host_unavailable(now);
+        assert_eq!(listed(&board), ["recent", "hosted"], "what the host last said still counts");
+        // Closed, it keeps nothing.
+        board.sync_hosted(vec![SessionInfo { alive: false, exit_code: Some(0), ..host }], now);
+        assert_eq!(listed(&board), ["recent"]);
+        // A session that comes back is listed again, and says that it moved.
+        board.events.push(event("asleep", "C:/work/asleep", crate::model::Kind::Prompt, 0));
+        board.rebuild(now);
+        assert_eq!(listed(&board), ["asleep", "recent"]);
+        assert_eq!(board.content().unwrap().stats.unread, 1);
     }
 }
 

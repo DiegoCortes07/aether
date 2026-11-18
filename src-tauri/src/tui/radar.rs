@@ -270,6 +270,21 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
     Radar { rows, incomplete: coverage == Coverage::Incomplete }
 }
 
+/// How long a session may rest and still keep its project on the radar (tui-remodel S5).
+pub(super) const RECENT_REST_MS: u64 = 30 * 60_000;
+
+/// Whether a row is an active session, one that keeps its project on the radar (tui-remodel S5): it works, runs a
+/// tool, waits for a permission, ended in an error nobody attended, is a hosted terminal that is alive, or rests since
+/// less than `RECENT_REST_MS`. A closed terminal (`host-exited`) and one the host no longer vouches for keep nothing. A
+/// hosted terminal that is alive behind a session that rests is the board's to add: a row does not say who hosts it.
+pub(super) fn keeps_project(row: &RadarRow) -> bool {
+    match row.state {
+        "idle" => row.age_ms < RECENT_REST_MS,
+        "host-exited" | "host-stale" => false,
+        _ => true,
+    }
+}
+
 /// Stable host target before telemetry; a later link uses the real session id for
 /// all existing detail/chat paths. Board transfers selection across that alias.
 pub(super) fn host_row_id(s: &crate::terminal::protocol::SessionInfo) -> String {

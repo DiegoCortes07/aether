@@ -5204,7 +5204,7 @@ mod terminal_management {
             assert_eq!(rig.model.load(Ordering::SeqCst), 0);
         }
         // An ended terminal has nothing to close: the chat says so and nothing is asked.
-        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false), agent("a2", "docs", folder, true)]);
         let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('x')))]);
         assert!(says(&aether_note(&frame), "t-a1 ya terminó"), "{frame}");
         assert!(!says(&frame, "voy a detener") && rig.host.log().is_empty(), "{frame}");
@@ -5235,7 +5235,7 @@ mod terminal_management {
 
     #[test]
     fn d_forgets_an_ended_hosted_terminal_only_after_aethers_question_and_says_an_alive_one_must_be_closed_first() {
-        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false)]);
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, false), agent("a2", "docs", folder, true)]);
         let before_yes = Mutex::new(None);
         let steps: Vec<Step> = vec![
             (Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d'))),

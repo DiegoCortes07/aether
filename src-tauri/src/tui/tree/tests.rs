@@ -357,3 +357,37 @@ fn sub_agents_hang_from_their_parent_with_a_tee_and_the_last_one_closes_the_bran
     // A sub-agent of a sub-agent is one level deeper and, alone, closes its own branch.
     assert_eq!(of("deep"), "    └─ ");
 }
+
+// ---------- only the projects with an active session (tui-remodel S5) ----------
+
+#[test]
+fn a_project_is_listed_only_while_one_of_its_sessions_is_active_and_then_whole() {
+    // S5: «Si un proyecto no tiene una sesion activa de cualquier agente, no tiene sentido mostrar el proyecto.»
+    const MINUTE: u64 = 60_000;
+    let rows = rows_of(vec![
+        // `live`: one session works and another rests since long ago; both stay, the project has an active session.
+        claude("works", Some("C:/work/live"), Kind::Prompt, 2 * MINUTE),
+        claude("rests", Some("C:/work/live"), Kind::TurnEnd, 50 * MINUTE),
+        // `asleep`: everything rests since more than 30 min.
+        claude("old", Some("C:/work/asleep"), Kind::TurnEnd, 45 * MINUTE),
+        // `kid`: the session rests since long ago but its sub-agent still works, in a folder of its own.
+        claude("parent", Some("C:/work/kid"), Kind::TurnEnd, 40 * MINUTE),
+        child_of(claude("child", Some("C:/elsewhere"), Kind::Prompt, MINUTE), "parent"),
+    ]);
+    let kept = in_active_projects(&rows, &[], crate::tui::radar::keeps_project);
+    let mut ids: Vec<&str> = kept.iter().map(|r| r.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["child", "parent", "rests", "works"]);
+    // The rows keep their order and their content: the tree of what is kept is the tree without the hidden project.
+    let headers: Vec<String> = tree(&kept, &HashSet::new()).iter().filter(|l| l.is_header()).map(|l| l.line()).collect();
+    assert_eq!(headers.len(), 2, "{headers:?}");
+    assert!(headers.iter().all(|h| !h.contains("asleep")), "{headers:?}");
+    // Nothing active anywhere: nothing is listed.
+    assert!(in_active_projects(&rows, &[], |_| false).is_empty());
+    // A known mission worktree counts for its source project's header (one group, one decision).
+    let worktree = "C:/work/asleep-worktrees/mission";
+    let with_mission = rows_of(vec![claude("old", Some("C:/work/asleep"), Kind::TurnEnd, 45 * MINUTE), claude("mission", Some(worktree), Kind::Prompt, MINUTE)]);
+    let mapping = vec![(worktree.to_owned(), "C:/work/asleep".to_owned())];
+    assert_eq!(in_active_projects(&with_mission, &mapping, crate::tui::radar::keeps_project).len(), 2);
+    assert_eq!(in_active_projects(&with_mission, &[], crate::tui::radar::keeps_project).len(), 1);
+}

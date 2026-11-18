@@ -598,3 +598,26 @@ fn the_filter_keeps_whole_families_so_no_sub_agent_loses_its_star() {
     assert_eq!(ids(filtered(&rows, |r| matches(r, "nada", &[]))), Vec::<String>::new());
     assert_eq!(ids(filtered(&rows, |_| true)), ["a", "a1", "a2", "b", "c", "c1"], "in the radar's order");
 }
+
+// ---------- what keeps a project on the radar (tui-remodel S5) ----------
+
+#[test]
+fn a_session_keeps_its_project_while_it_is_open_or_rested_less_than_thirty_minutes() {
+    // S5: «Activa = trabajando, ejecutando una herramienta, esperando tu permiso, con error sin atender, terminal alojada
+    // viva, o en reposo desde hace menos de 30 min.»
+    let row = |state: &'static str, age_ms: u64| RadarRow {
+        id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: None, model: None, state, word: state_word(state),
+        age_ms, open_tools: 0, role: None, unread: false, alias: None,
+    };
+    let long = 5 * 60 * 60_000;
+    for state in ["working", "running-tool", "waiting-permission", "error", "host-alive"] {
+        assert!(keeps_project(&row(state, long)), "{state} is active whatever its age");
+    }
+    assert!(keeps_project(&row("idle", 0)));
+    assert!(keeps_project(&row("idle", RECENT_REST_MS - 1)));
+    assert!(!keeps_project(&row("idle", RECENT_REST_MS)), "thirty minutes of rest is no longer recent");
+    assert_eq!(RECENT_REST_MS, 30 * 60_000);
+    // A closed terminal and one the host no longer vouches for keep nothing.
+    assert!(!keeps_project(&row("host-exited", 0)));
+    assert!(!keeps_project(&row("host-stale", 0)));
+}
