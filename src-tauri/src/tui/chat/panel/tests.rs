@@ -886,13 +886,21 @@ fn the_aether_name_appears_once_in_the_panel() {
 }
 
 #[test]
-fn key_hints_are_one_line_of_key_caps_at_the_bottom_right() {
-    let (rows, inner) = screen(120, 40, &conversation());
-    let hint_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| text_of(r).contains("cancelar")).map(|(i, _)| i).collect();
-    assert_eq!(hint_rows, [rows.len() - 1], "one row, the last");
+fn the_panel_has_no_row_of_key_hints_and_its_last_row_only_says_what_the_conversation_has_to() {
+    // tui-remodel S3: «i  escribir  Esc  Radar  Ctrl+X  cancelar  PgUp/Dn  desplazar» stood here, over the key bar of
+    // the input row. The keys are the input row's alone now.
+    let mut panel = long_chat();
+    let (rows, inner) = screen(120, 40, &panel);
+    for gone in ["escribir", "cancelar", "desplazar", "PgUp"] {
+        assert!(rows.iter().all(|row| !text_of(row).contains(gone)), "{gone} is on no row of the panel");
+    }
     let last = text_of(rows.last().unwrap());
-    assert!(last.starts_with("  ") && last.ends_with("desplazar "), "right-aligned: {last:?}");
+    assert!(last.trim().is_empty(), "at the newest message the last row is empty: {last:?}");
     assert_eq!(last.chars().count(), usize::from(inner.width));
+    // Scrolled up, the last row says so and how to come back; nothing else.
+    panel.scroll_by(5);
+    let (rows, _) = screen(120, 40, &panel);
+    assert_eq!(text_of(rows.last().unwrap()).trim(), "↑ historial · End para volver");
 }
 
 #[test]

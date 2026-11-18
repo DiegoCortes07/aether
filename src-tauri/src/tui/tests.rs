@@ -149,7 +149,7 @@ fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
     let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
     // The placeholder is gone; the keys of the input stay at the right end of the row (terminal-manager S10).
     assert!(row.starts_with(" INPUT  ❯ x ") && !row.contains("escribe a AETHER"), "{row:?}");
-    assert_eq!(words(&row), "INPUT ❯ x Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
+    assert_eq!(words(&row), "INPUT ❯ x Enter envía Esc radar F1 ayuda");
 }
 
 #[test]
@@ -1546,11 +1546,11 @@ mod visual {
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
         let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
-        assert_eq!(words(&row), "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos Alt+1–9 saltar < > terminal m proveedor Tab plegar j k mover");
+        assert_eq!(words(&row), "NORMAL i escribir o abrir n nueva f filtrar ? ayuda q salir");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
         assert_bold(&badge, "badge");
-        for (key, word) in [("/", "comandos"), ("i", "escribir"), ("m", "proveedor"), ("!", "avisos"), ("?", "ayuda"), ("q", "salir"), ("o", "abrir")] {
+        for (key, word) in [("i", "escribir"), ("o", "abrir"), ("n", "nueva"), ("f", "filtrar"), ("?", "ayuda"), ("q", "salir")] {
             let cap = format!(" {key}  {word}");
             let at = row[..row.find(&cap).unwrap_or_else(|| panic!("{cap:?} in {row:?}"))].chars().count() as u16;
             // The cap is three cells on the pill background, its key bright and bold.
@@ -1570,10 +1570,10 @@ mod visual {
         // terminal-manager S10: «Clip gracefully on narrow screens». The keys keep their order, the row never wraps onto
         // the panels, and a key that does not fit is not drawn at all rather than cut in the middle of its word.
         for (w, kept) in [
-            (100, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda q salir ! avisos"),
-            (80, "NORMAL o abrir i escribir / comandos f filtrar ? ayuda"),
-            (40, "NORMAL o abrir i escribir"),
-            (20, "NORMAL o abrir"),
+            (100, "NORMAL i escribir o abrir n nueva f filtrar ? ayuda q salir"),
+            (60, "NORMAL i escribir o abrir n nueva f filtrar"),
+            (40, "NORMAL i escribir o abrir"),
+            (22, "NORMAL i escribir"),
         ] {
             let p = panels(w, 30);
             let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
@@ -1597,19 +1597,19 @@ mod visual {
         typing.paste("hola");
         let text = row(&typing, 140);
         assert!(text.starts_with(" INPUT  ❯ hola "), "{text:?}");
-        assert!(words(&text).ends_with("hola Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda"), "{text:?}");
+        assert!(words(&text).ends_with("hola Enter envía Esc radar F1 ayuda"), "{text:?}");
         assert!(text.ends_with("F1  ayuda"), "flush with the right edge: {text:?}");
         // The empty input: the placeholder, then the keys.
         let mut empty = State::default();
         empty.handle(KeyEvent::from(KeyCode::Char('i')));
-        assert_eq!(words(&row(&empty, 140)), "INPUT ❯ escribe a AETHER Enter envía Shift+Enter línea ↑ historial Ctrl+R buscar Esc radar F1 ayuda");
+        assert_eq!(words(&row(&empty, 140)), "INPUT ❯ escribe a AETHER Enter envía Esc radar F1 ayuda");
         // A draft long enough to need the room takes it: the keys give way first, the end of the list first.
         let mut long = State::default();
         long.handle(KeyEvent::from(KeyCode::Char('i')));
-        long.paste(&"x".repeat(80));
+        long.paste(&"x".repeat(100));
         let text = row(&long, 140);
-        assert!(words(&text).ends_with("Enter envía Shift+Enter línea"), "{text:?}");
-        long.paste(&"x".repeat(45));
+        assert!(words(&text).ends_with("x Enter envía Esc radar"), "{text:?}");
+        long.paste(&"x".repeat(25));
         assert!(!row(&long, 140).contains("Enter"), "no room left");
         // A command with its suggestions, the history search, the help window and the picker have keys of their own.
         let mut command = State::default();

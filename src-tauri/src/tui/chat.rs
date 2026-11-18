@@ -890,13 +890,6 @@ fn clear(buf: &mut Buffer, area: Rect) {
     }
 }
 
-/// The keys of the footer line, each in its cap, and its width.
-fn hints() -> (Vec<Span<'static>>, usize) {
-    let word = |t: &'static str| Span::styled(t, Style::new().fg(MUTED).bg(NIGHT));
-    let spans = vec![theme::key("i"), word(" escribir "), theme::key("Esc"), word(" Radar "), theme::key("Ctrl+X"), word(" cancelar "), theme::key("PgUp/Dn"), word(" desplazar ")];
-    let width = spans.iter().map(Span::width).sum();
-    (spans, width)
-}
 
 /// What a running turn is doing, in the user's words, and the colour it is said in. The engine's states are a closed
 /// list (`AetherEvent::State`); a state outside it still says that work is going on, never that nothing is.
@@ -1065,7 +1058,9 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 
 /// Draws the panel into `inner` (the block's inside): the universe and, when it fits, the figure; the state pill beside the
 /// figure; the conversation below it, full width, over a star-free text area with its scroll thumb; and the footer
-/// (new-content hint, key hints). The name is the block's title, not repeated here.
+/// (what the conversation itself has to say: content below the view, or that the view is scrolled). The keys are the
+/// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
+/// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The sky and, where it fits, the large planet whatever the conversation holds (tui-five-adjustments S1 restores the
     // look from before tui-constelacion S6). `layout` is the one decision for the drawing and for the text, so the text
@@ -1168,12 +1163,6 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         } else {
             None
         };
-        let left_width = left.as_ref().map_or(0, Span::width);
-        let (spans, width) = hints();
-        if usize::from(footer.width) >= left_width + width + 1 {
-            let at = footer.x + footer.width - width as u16;
-            frame.render_widget(Paragraph::new(Line::from(spans)).style(base()), Rect::new(at, footer.y, width as u16, 1));
-        }
         if let Some(left) = left {
             frame.render_widget(Paragraph::new(Line::from(vec![margin(), left])).style(base()), footer);
         }

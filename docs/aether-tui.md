@@ -3328,3 +3328,18 @@ Gone from the bar: the chat's provider · model · effort (it is the AETHER pane
 ```text
  ✦ AETHER │ 3 sesiones · 1 trabajando   • 1 sin leer  │ cuota baja: Codex 5%                      ● en línea  v0.1.0
 ```
+
+### One row of key hints (S3)
+
+The screen has one row of key hints, the input row's (`keybar`, `shortcuts::BAR_*`), and the two bars seen most are
+short:
+
+| Where | The row says |
+| --- | --- |
+| The radar has the keys (`BAR_RADAR`) | `i` escribir · `o` abrir · `n` nueva · `d` quitar · `f` filtrar · `?` ayuda · `q` salir |
+| Typing to AETHER (`BAR_ENTRADA`) | `Enter` envía · `Esc` radar · `F1` ayuda |
+
+The AETHER panel's own footer no longer lists keys (`i escribir · Esc Radar · Ctrl+X cancelar · PgUp/Dn desplazar`
+stood there, right over the input row's bar): its last row only says what the conversation has to, `↓ N nuevos` or
+`↑ historial · End para volver`. A running turn still says `Ctrl+X para cancelar` on its own live row. No key changed:
+every one of them still works and is listed in the help window (`?` on the radar, `F1` anywhere).

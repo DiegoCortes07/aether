@@ -91,10 +91,10 @@ fn every_hint_of_every_key_bar_is_a_row_of_the_table() {
             assert!(!hint.cap.is_empty() && !hint.word.is_empty() && !hint.word.contains(' '), "{hint:?}: one word after the cap");
         }
     }
-    // The bars the spec names, in its order.
+    // The two bars a user sees most are short (tui-remodel S3); every other key is a row of the table, in the help window.
     let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
-    assert_eq!(words(BAR_ENTRADA)[..5], ["Enter envía", "Shift+Enter línea", "↑ historial", "Ctrl+R buscar", "Esc radar"]);
-    assert_eq!(words(BAR_RADAR)[..5], ["o abrir", "i escribir", "/ comandos", "f filtrar", "? ayuda"]);
+    assert_eq!(words(BAR_ENTRADA), ["Enter envía", "Esc radar", "F1 ayuda"]);
+    assert_eq!(words(BAR_RADAR), ["i escribir", "o abrir", "n nueva", "f filtrar", "? ayuda", "q salir"]);
     assert!(words(BAR_TERMINAL).contains(&"Ctrl+] volver".to_owned()));
 }
 
@@ -114,7 +114,7 @@ fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
         assert!(listed(keys, FILTRO), "{keys} is missing from «{FILTRO}»");
     }
     let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
-    assert!(words(BAR_RADAR).contains(&"Alt+1–9 saltar".to_owned()) && words(BAR_TERMINAL).contains(&"Alt+1–9 saltar".to_owned()));
+    assert!(words(BAR_TERMINAL).contains(&"Alt+1–9 saltar".to_owned()));
     assert_eq!(words(BAR_FILTRO), ["Enter mantener", "Esc borrar", "↑ ↓ mover"]);
     assert_eq!(words(BAR_FILTRADO)[..2], ["Esc quitar", "f filtro"]);
 }
