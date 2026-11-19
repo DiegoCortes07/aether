@@ -68,7 +68,7 @@ async function start(options = {}) {
   };
 }
 
-const confirmPayload = (what, danger = []) => ({ type: 'confirm', what, danger, expiresAt: 1700000000000 });
+const confirmPayload = (what, danger = []) => ({ type: 'confirm', what, danger, expiresAt: Date.now() + 60000 });
 
 test('the pending bar starts hidden and shows nothing until AETHER asks something', async () => {
   const app = await start();
@@ -173,7 +173,8 @@ test('forgetting, parar todo or a working turn are the only things that clear an
 
 test('a cancel that fails keeps the question open instead of claiming nothing was happening', async () => {
   const app = await start({ failCancel: true });
-  app.emit('aether://event', confirmPayload('escribir en gentle-shell: «hola»', ['borra datos']));
+  // no deadline here: the point is that only the user's cancel (not a timer) decides, and flush() runs every timer
+  app.emit('aether://event', { ...confirmPayload('escribir en gentle-shell: «hola»', ['borra datos']), expiresAt: undefined });
   app.cancelButton().handlers.click();
   await app.tick();
   assert.equal(app.bar().hidden, false, 'the card is still there');
