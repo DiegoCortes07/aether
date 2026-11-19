@@ -160,37 +160,78 @@ fn pull_requests(b: &Bounded, dir: &Path) -> Value {
     }
 }
 
+/// Long options refused anywhere, also abbreviated (git accepts any unambiguous prefix of a long option): they write
+/// files, run programs, read files outside the repository, verify signatures with a program or rewrite the index.
+const REFUSED_LONG: &[&str] = &["--output", "--output-directory", "--ext-diff", "--textconv", "--no-index", "--contents", "--open-files-in-pager",
+    "--exec", "--upload-pack", "--receive-pack", "--filters", "--batch", "--git-dir", "--work-tree", "--edit-description", "--paginate",
+    "--ignore-revs-file", "--file", "--dirty", "--broken", "--show-signature", "--exclude-from", "--exclude-per-directory", "--orderfile"];
+/// Short options of the diff family that take their value from the rest of the argument (`-n5`, `-U3`, `-M50%`,
+/// `-S<text>`, `-G<regex>`, `-L<range>`): what follows them is a value, not more flags.
+const VALUE_SHORT: &str = "nUMCBSGLlI";
+/// `blame` takes only these options (it can read revision lists and contents from any file).
+const BLAME_FLAGS: &[&str] = &["-w", "-M", "-C", "-e", "-s", "-l", "-t", "-n", "-f", "-p", "-c", "-b", "--porcelain", "--line-porcelain",
+    "--show-email", "--root", "--show-stats", "--show-name", "--show-number"];
+const BLAME_VALUED: &[&str] = &["-L", "-M", "-C", "--abbrev=", "--date="];
+const READ_SUBCOMMANDS: &str = "log, show, diff, status, branch/tag (listar), remote (-v, get-url), rev-list, rev-parse, merge-base, ls-files, ls-tree, shortlog, describe, blame, cherry, show-ref, for-each-ref, name-rev, count-objects, stash list, worktree list";
+
+/// An absolute path, or one that climbs out with `..` (also after `rev:` in `HEAD:../x`): git would read it from
+/// outside the repository (`git diff <outside> <file>` silently becomes `--no-index`). Revision ranges (`a..b`) pass.
+fn leaves_repo(value: &str) -> bool {
+    let b = value.as_bytes();
+    let absolute = value.starts_with(['/', '\\', '~']) || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic());
+    absolute || value.split(['/', '\\', ':']).any(|part| part == "..")
+}
+
 /// S2: the read-only subset of git. Returns the full argument list to run, or why it is refused.
 pub(super) fn read_only_args(sub: &str, args: &[String]) -> Result<Vec<String>, String> {
     if args.len() > MAX_ARGS { return Err(format!("demasiados argumentos (máximo {MAX_ARGS})")); }
     if args.iter().any(|a| a.chars().count() > MAX_ARG_CHARS || a.chars().any(char::is_control)) { return Err("argumento demasiado largo o con caracteres de control".into()); }
-    const ALWAYS_REFUSED: &[&str] = &["--output", "--ext-diff", "--textconv", "--no-index", "--contents", "--open-files-in-pager", "--exec", "--upload-pack",
-        "--receive-pack", "--filters", "--batch", "--git-dir", "--work-tree", "--edit-description", "--paginate", "--ignore-revs-file", "--file"];
-    // `grep -O` opens a program and `grep -f` reads patterns from any file on disk.
-    let grep_only = |a: &str| sub == "grep" && (a.starts_with("-O") || a == "-f" || (a.starts_with("-f") && !a.starts_with("--")));
-    if let Some(bad) = args.iter().find(|a| ALWAYS_REFUSED.iter().any(|r| a.starts_with(r)) || grep_only(a)) {
-        return Err(format!("la opción «{}» puede escribir, ejecutar programas o leer fuera del repositorio; no la uso", crate::assistant::clean(bad, 60)));
+    let refused = |a: &str| Err(format!("«{}» puede escribir, ejecutar programas o leer fuera del repositorio; no lo uso", crate::assistant::clean(a, 80)));
+    let mut paths = false;
+    for a in args {
+        if paths || a == "--" || !a.starts_with('-') || a == "-" {
+            if a == "--" { paths = true; continue; }
+            if leaves_repo(a) { return Err(format!("«{}» queda fuera del repositorio; usa rutas relativas dentro de él", crate::assistant::clean(a, 80))); }
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = long.split_once('=').map_or((long, None), |(n, v)| (n, Some(v)));
+            let name = format!("--{name}");
+            if name.len() > 2 && REFUSED_LONG.iter().any(|r| r.starts_with(name.as_str()) || name.starts_with(r)) { return refused(a); }
+            if value.is_some_and(leaves_repo) { return refused(a); }
+        } else {
+            // Bundled short flags, read like git does: booleans until one that takes the rest of the argument as its value.
+            let flags = &a[1..];
+            let cut = flags.char_indices().find(|(_, c)| VALUE_SHORT.contains(*c) || c.is_ascii_digit()).map(|(i, c)| i + c.len_utf8());
+            let (booleans, value) = cut.map_or((flags, ""), |i| (&flags[..i], &flags[i..]));
+            if matches!(sub, "log" | "show" | "diff") && booleans.contains('O') { return refused(a); }
+            if sub == "ls-files" && flags.contains('X') { return refused(a); }
+            if leaves_repo(value) { return refused(a); }
+        }
     }
-    let positional = |a: &&String| !a.starts_with('-');
     let ok = match sub {
-        "log" | "show" | "diff" | "status" | "shortlog" | "describe" | "blame" | "rev-list" | "rev-parse" | "merge-base" | "ls-files" | "ls-tree"
-        | "cherry" | "show-ref" | "for-each-ref" | "grep" | "name-rev" | "count-objects" | "cat-file" => true,
+        "log" | "show" | "diff" | "status" | "shortlog" | "describe" | "rev-list" | "rev-parse" | "merge-base" | "ls-files" | "ls-tree"
+        | "cherry" | "show-ref" | "for-each-ref" | "name-rev" | "count-objects" => true,
+        "blame" => args.iter().take_while(|a| *a != "--").filter(|a| a.starts_with('-')).all(|a| BLAME_FLAGS.contains(&a.as_str()) || BLAME_VALUED.iter().any(|v| a.starts_with(v))),
         "branch" => listing(args, &["-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current", "--merged", "--no-merged",
             "--contains", "--no-contains", "--no-color", "-i", "--ignore-case", "--omit-empty", "--no-column"],
             &["--merged=", "--no-merged=", "--contains=", "--no-contains=", "--sort=", "--format=", "--points-at=", "--abbrev="]),
         "tag" => listing(args, &["-l", "--list", "-n", "--no-color", "-i", "--ignore-case", "--merged", "--no-merged", "--contains", "--no-contains", "--no-column"],
             &["--merged=", "--no-merged=", "--contains=", "--no-contains=", "--sort=", "--format=", "--points-at="]),
         "remote" => matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], [] | ["-v"] | ["--verbose"] | ["get-url", _] | ["get-url", "--all", _]),
-        "stash" => matches!(args.first().map(String::as_str), Some("list" | "show")),
+        // `stash list` takes log options (diffs, external diff drivers): only the bare list.
+        "stash" => matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], ["list"]),
         "worktree" => matches!(args.iter().map(String::as_str).collect::<Vec<_>>()[..], ["list"] | ["list", "--porcelain"] | ["list", "-v"]),
-        "reflog" => !matches!(args.iter().find(positional).map(|s| s.as_str()), Some("expire" | "delete" | "drop")),
-        _ => return Err(format!("«git {}» no es de solo lectura o no está permitido; puedo usar: log, show, diff, status, branch, tag, remote, rev-list, rev-parse, merge-base, ls-files, ls-tree, shortlog, describe, blame, cherry, show-ref, for-each-ref, grep, name-rev, reflog, stash list/show, worktree list", crate::assistant::clean(sub, 40))),
+        _ => return Err(format!("«git {}» no es de solo lectura o no está permitido; puedo usar: {READ_SUBCOMMANDS} (para buscar texto usa search)", crate::assistant::clean(sub, 40))),
     };
-    if !ok { return Err(format!("«git {sub}» solo se permite para listar o leer; con estos argumentos podría cambiar el repositorio (en branch/tag usa --list para patrones y --merged=<rama>)")); }
-    let mut out: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", sub].iter().map(|s| (*s).to_owned()).collect();
+    if !ok { return Err(format!("«git {sub}» solo se permite para listar o leer; con estos argumentos podría cambiar el repositorio o leer fuera de él (en branch/tag usa --list para patrones y --merged=<rama>)")); }
+    let mut out: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", "-c", "log.showSignature=false", sub]
+        .iter().map(|s| (*s).to_owned()).collect();
     if matches!(sub, "log" | "show" | "diff") { out.extend(["--no-ext-diff".to_owned(), "--no-textconv".to_owned()]); }
-    let limited = args.iter().any(|a| a.starts_with("-n") || a.starts_with("--max-count") || (a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|c| c.is_ascii_digit())));
-    if matches!(sub, "log" | "rev-list" | "reflog") && !limited { out.push(DEFAULT_LOG_LIMIT.into()); }
+    if sub == "blame" { out.push("--no-textconv".into()); }
+    let options = || args.iter().take_while(|a| *a != "--");
+    let limited = options().any(|a| a.starts_with("-n") || a.starts_with("--max-count") || (a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|c| c.is_ascii_digit())));
+    if matches!(sub, "log" | "rev-list") && !limited { out.push(DEFAULT_LOG_LIMIT.into()); }
     out.extend(args.iter().cloned());
     Ok(out)
 }

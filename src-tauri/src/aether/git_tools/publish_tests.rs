@@ -267,3 +267,81 @@ fn bad_requests_are_refused_before_anything_runs() {
     assert!(refused(&["feat/a"], "", "").contains("no es de GitHub"));
     assert!(!h.calls().iter().any(|c| c.starts_with("git push") || c.starts_with("gh pr create")));
 }
+
+// ---- regressions from the independent verification (odd/tasks/aether-self-sufficient.md L9) ----
+
+#[test]
+fn the_default_branch_needs_the_phrase_whatever_base_says() {
+    let (repo, bare) = published();
+    commit(&repo.repo, "main.txt", "on main\n");
+    sh(&repo.repo, &["push", "-q", "origin", "main:develop"]);
+    commit(&repo.repo, "main2.txt", "more on main\n");
+    let h = Hybrid::new();
+    h.github();
+    for (base, pr) in [("zzz", false), ("develop", true)] {
+        let p = plan(&*h, &repo.repo, &names(&["main"]), base, pr, "", "").unwrap();
+        assert_eq!(p.danger(), vec!["sube commits directamente a «main», sin PR ni revisión".to_owned()], "base {base}");
+    }
+    assert!(remote_tip(&bare, "main").is_some_and(|tip| tip != sh(&repo.repo, &["rev-parse", "main"])), "nothing pushed by planning");
+}
+
+/// The scan follows what origin really has (`git ls-remote`), not the local origin/* refs: a repointed origin that lacks
+/// the history gets the whole history scanned, at plan time and again right before pushing.
+#[test]
+fn commits_the_destination_lacks_are_scanned_even_when_local_remote_refs_say_otherwise() {
+    let (repo, _bare) = published();
+    let dir = &repo.repo;
+    let token = format!("ghp{}{}", '_', "z9".repeat(18));
+    commit(dir, "config.rs", &format!("const K: &str = \"{token}\";\n"));
+    sh(dir, &["push", "-q", "origin", "main"]);
+    branch(dir, "feat/clean", 1);
+    let empty = repo.root.join("empty.git");
+    sh(&repo.root, &["init", "-q", "--bare", "-b", "main", &empty.to_string_lossy()]);
+    let h = Hybrid::new();
+    h.github();
+    // Planned against the real origin: only the clean commit leaves.
+    let p = plan(&*h, dir, &names(&["feat/clean"]), "", true, "", "").unwrap();
+    assert_eq!(p.checked, 1);
+    // origin repointed to an empty repository between the question and the yes: the push would carry the token commit.
+    sh(dir, &["remote", "set-url", "origin", &empty.to_string_lossy()]);
+    let why = run(&*h, &p).unwrap_err();
+    assert!(why.contains("credenciales"), "{why}");
+    assert!(remote_tip(&empty, "feat/clean").is_none(), "nothing reached the new origin");
+    // Planned against the empty origin from the start: refused before asking.
+    let why = plan(&*h, dir, &names(&["feat/clean"]), "", false, "", "").unwrap_err();
+    assert!(why.contains("credenciales"), "{why}");
+}
+
+#[test]
+fn an_origin_that_pushes_to_several_addresses_is_refused() {
+    let (repo, bare) = published();
+    branch(&repo.repo, "feat/a", 1);
+    let second = repo.root.join("second.git");
+    sh(&repo.root, &["init", "-q", "--bare", "-b", "main", &second.to_string_lossy()]);
+    sh(&repo.repo, &["remote", "set-url", "--add", "--push", "origin", &bare.to_string_lossy()]);
+    sh(&repo.repo, &["remote", "set-url", "--add", "--push", "origin", &second.to_string_lossy()]);
+    let h = Hybrid::new();
+    h.github();
+    assert!(plan(&*h, &repo.repo, &names(&["feat/a"]), "", true, "", "").unwrap_err().contains("varias direcciones"));
+}
+
+#[test]
+fn more_credential_formats_are_caught_and_templates_are_not() {
+    let (repo, _bare) = published();
+    let dir = &repo.repo;
+    let h = Hybrid::new();
+    h.github();
+    let pgp = format!("-----BEGIN PGP {} KEY BLOCK-----\n", "PRIVATE");
+    let url = format!("postgres://admin:{}@db.example.com/app\n", "s3cretpw");
+    let npm = format!("//registry.npmjs.org/:_authToken=npm{}{}\n", '_', "A1b2".repeat(9));
+    for (name, text) in [("s/pgp", pgp), ("s/url", url), ("s/npm", npm)] {
+        sh(dir, &["checkout", "-q", "-b", name, "main"]);
+        commit(dir, "leak.txt", &text);
+        sh(dir, &["checkout", "-q", "main"]);
+        assert!(plan(&*h, dir, &names(&[name]), "", true, "", "").unwrap_err().contains("credenciales"), "{name}");
+    }
+    sh(dir, &["checkout", "-q", "-b", "feat/template", "main"]);
+    commit(dir, "t.rs", "let u = format!(\"https://x-access-token:{}@github.com/o/r.git\", t);\nlet v = \"https://user:$PASS@host\";\n");
+    sh(dir, &["checkout", "-q", "main"]);
+    assert!(plan(&*h, dir, &names(&["feat/template"]), "", true, "", "").is_ok(), "a URL template is not a credential");
+}

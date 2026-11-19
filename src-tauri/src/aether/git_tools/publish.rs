@@ -30,6 +30,8 @@ pub(in crate::aether) struct Publish {
     /// The GitHub address `origin` had when the user was asked; a different one at run time stops everything.
     pub url: String,
     pub base: String,
+    /// The repository's default branch when known: pushing it needs the typed phrase whatever `base` says.
+    pub default: Option<String>,
     pub branches: Vec<Branch>,
     pub pr: bool,
     pub title: String,
@@ -68,21 +70,49 @@ fn open_pr(runner: &dyn Runner, dir: &Path, branch: &str) -> Result<Option<Strin
     }
 }
 
+/// The branches `origin` has right now (`git ls-remote`, network, read-only): what a push is negotiated against, so
+/// the scan sees exactly what would leave even when the local `origin/*` refs are stale or `origin` was repointed.
+fn remote_heads(runner: &dyn Runner, dir: &Path) -> Result<Vec<(String, String)>, String> {
+    const MAX_HEADS: usize = 600;
+    let failed = || "no pude leer qué ramas tiene origin (git ls-remote); no subí nada".to_owned();
+    let (code, out) = git(runner, dir, &["ls-remote", "--heads", "origin"]).ok_or_else(failed)?;
+    if code != 0 { return Err(format!("{}: {}", failed(), first_line(&out))); }
+    let heads: Vec<(String, String)> = out.lines().filter_map(|l| {
+        let (id, name) = l.split_once('\t')?;
+        Some((name.trim().strip_prefix("refs/heads/")?.to_owned(), id.trim().to_owned()))
+    }).filter(|(_, id)| oid(id)).collect();
+    if heads.len() > MAX_HEADS { return Err(format!("origin tiene más de {MAX_HEADS} ramas; no puedo revisar con seguridad lo que saldría")); }
+    Ok(heads)
+}
+fn known(heads: &[(String, String)]) -> Vec<String> {
+    let mut ids: Vec<String> = heads.iter().map(|(_, id)| id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+fn same_branch(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) }
+
 /// Everything checked before the user is asked: the remote, each branch and its commit, what leaves (scanned), open PRs.
 pub(in crate::aether) fn plan(runner: &dyn Runner, dir: &Path, names: &[String], base: &str, pr: bool, title: &str, body: &str) -> Result<Publish, String> {
     let url = workspace::origin_url(runner, dir)?;
+    // A push goes to every push address of origin; the user is shown one, so there must be only one.
+    let addresses = ok_out(runner, dir, &["remote", "get-url", "--push", "--all", "origin"]).ok_or("no pude leer las direcciones de subida de origin")?;
+    if addresses.lines().filter(|l| !l.trim().is_empty()).count() != 1 { return Err("origin sube a varias direcciones a la vez; no subo nada que no te pueda enseñar entero".into()); }
+    let heads = remote_heads(runner, dir)?;
+    let ids = known(&heads);
+    let default = super::default_branch(runner, dir).map(|(name, _)| name);
     let mut unique: Vec<String> = Vec::new();
     for n in names.iter().map(|n| n.trim()) { if !unique.iter().any(|u| u == n) { unique.push(n.to_owned()); } }
     if unique.is_empty() { return Err("falta «branches»: la lista de ramas locales a subir (git_status dice cuáles tienen commits sin subir)".into()); }
     if unique.len() > MAX_BRANCHES { return Err(format!("son demasiadas ramas de una vez (máximo {MAX_BRANCHES})")); }
     let base = if base.trim().is_empty() {
-        super::default_branch(runner, dir).map(|(name, _)| name).ok_or("no sé cuál es la rama principal; dime la base de las PRs (base)")?
+        default.clone().ok_or("no sé cuál es la rama principal; dime la base de las PRs (base)")?
     } else {
         let base = base.trim().to_owned();
         valid_branch(runner, dir, &base)?;
         base
     };
-    if pr && ok_out(runner, dir, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{base}^{{commit}}")]).is_none() {
+    if pr && !heads.iter().any(|(name, _)| *name == base) {
         return Err(format!("«{base}» no está en origin, así que no puede ser la base de una PR"));
     }
     if title.chars().count() > MAX_TITLE || body.chars().count() > MAX_BODY || title.chars().any(char::is_control) {
@@ -94,17 +124,19 @@ pub(in crate::aether) fn plan(runner: &dyn Runner, dir: &Path, names: &[String],
         valid_branch(runner, dir, &name)?;
         let tip = ok_out(runner, dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}^{{commit}}")]).filter(|o| oid(o))
             .ok_or_else(|| format!("no hay una rama local «{}»", crate::assistant::clean(&name, 80)))?;
-        let outgoing = ok_out(runner, dir, &["rev-list", "--count", &tip, "--not", "--remotes=origin"]).and_then(|n| n.parse::<usize>().ok())
-            .ok_or("no pude contar los commits que saldrían")?;
-        let on_remote = ok_out(runner, dir, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{name}^{{commit}}")]).filter(|o| oid(o));
-        // Never a force push: a remote copy that is not an ancestor of the local tip has commits this branch lacks.
+        let mut count: Vec<&str> = vec!["rev-list", "--count", "--ignore-missing", &tip];
+        if !ids.is_empty() { count.push("--not"); count.extend(ids.iter().map(String::as_str)); }
+        let outgoing = ok_out(runner, dir, &count).and_then(|n| n.parse::<usize>().ok()).ok_or("no pude contar los commits que saldrían")?;
+        let on_remote = heads.iter().find(|(remote, _)| *remote == name).map(|(_, id)| id.clone());
+        // Never a force push: a remote copy that is not an ancestor of the local tip (or that this clone does not even
+        // have) holds commits this branch lacks.
         let skip = on_remote.as_ref().filter(|remote| *remote != &tip)
             .filter(|remote| !git(runner, dir, &["merge-base", "--is-ancestor", remote.as_str(), tip.as_str()]).is_some_and(|(code, _)| code == 0))
             .map(|_| format!("origin/{name} tiene commits que tu rama no tiene; trae esos cambios primero (git pull --rebase) y vuelve a pedírmelo"));
-        let open = if pr && name != base && skip.is_none() { open_pr(runner, dir, &name)? } else { None };
+        let open = if pr && !same_branch(&name, &base) && skip.is_none() { open_pr(runner, dir, &name)? } else { None };
         branches.push(Branch { name, oid: tip, outgoing, on_remote, open_pr: open, skip });
     }
-    let todo: Vec<&Branch> = branches.iter().filter(|b| b.skip.is_none() && (b.on_remote.as_deref() != Some(b.oid.as_str()) || (pr && b.name != base && b.open_pr.is_none()))).collect();
+    let todo: Vec<&Branch> = branches.iter().filter(|b| b.skip.is_none() && (b.on_remote.as_deref() != Some(b.oid.as_str()) || (pr && !same_branch(&b.name, &base) && b.open_pr.is_none()))).collect();
     if todo.is_empty() {
         let why: Vec<String> = branches.iter().map(|b| match (&b.skip, &b.open_pr) {
             (Some(s), _) => format!("{}: {s}", b.name),
@@ -114,19 +146,20 @@ pub(in crate::aether) fn plan(runner: &dyn Runner, dir: &Path, names: &[String],
         return Err(format!("no hay nada que subir ni PRs que abrir: {}", why.join("; ")));
     }
     let tips: Vec<String> = todo.iter().map(|b| b.oid.clone()).collect();
-    let checked = push_safety::inspect_outgoing(runner, dir, &tips, "origin")?;
-    Ok(Publish { folder: dir.to_path_buf(), url, base, branches, pr, title: title.trim().to_owned(), body: body.trim().to_owned(), checked })
+    let checked = push_safety::inspect_outgoing(runner, dir, &tips, &ids)?;
+    Ok(Publish { folder: dir.to_path_buf(), url, base, default, branches, pr, title: title.trim().to_owned(), body: body.trim().to_owned(), checked })
 }
 
 impl Publish {
     fn pushes(&self, b: &Branch) -> bool { b.skip.is_none() && b.on_remote.as_deref() != Some(b.oid.as_str()) }
-    fn opens_pr(&self, b: &Branch) -> bool { self.pr && b.skip.is_none() && b.name != self.base && b.open_pr.is_none() }
+    fn opens_pr(&self, b: &Branch) -> bool { self.pr && b.skip.is_none() && !same_branch(&b.name, &self.base) && b.open_pr.is_none() }
+    /// The default branch (whatever `base` says) or the PR base itself: a push there skips review.
+    fn protected(&self, b: &Branch) -> bool { same_branch(&b.name, &self.base) || self.default.as_deref().is_some_and(|d| same_branch(&b.name, d)) }
 
-    /// A push straight into the base branch skips review: that one needs the typed phrase.
+    /// A push straight into the default branch or the base skips review: that one needs the typed phrase.
     pub(in crate::aether) fn danger(&self) -> Vec<String> {
-        if self.branches.iter().any(|b| b.name == self.base && self.pushes(b)) {
-            vec![format!("sube commits directamente a «{}», sin PR ni revisión", self.base)]
-        } else { vec![] }
+        self.branches.iter().filter(|b| self.protected(b) && self.pushes(b))
+            .map(|b| format!("sube commits directamente a «{}», sin PR ni revisión", crate::assistant::clean(&b.name, 80))).collect()
     }
 
     /// The sentence of the question: where, what each branch gets, and what was checked.
@@ -142,7 +175,7 @@ impl Publish {
             format!("{} ({what})", crate::assistant::clean(&b.name, 80))
         }).collect();
         let title = if self.title.is_empty() { String::new() } else { format!(" Título de la PR: «{}».", crate::assistant::clean(&self.title, 120)) };
-        format!("subir a origin ({}) desde {}, sin forzar y sin ejecutar los hooks de git: {}. Revisé los {} commit(s) que saldrían: sin credenciales ni rutas sensibles. No commiteo nada de lo que esté sin commitear.{title}",
+        format!("subir a origin ({}) desde {}, sin forzar y sin ejecutar los hooks de git: {}. Revisé los {} commit(s) que saldrían: sin rutas sensibles ni formatos de credencial conocidos (tokens, claves privadas, URLs con contraseña); no es una auditoría completa del contenido. No commiteo nada de lo que esté sin commitear.{title}",
             crate::assistant::clean(&self.url, 120), crate::assistant::clean(&self.folder.to_string_lossy(), 160), rows.join("; "), self.checked)
     }
 
@@ -155,6 +188,9 @@ impl Publish {
 /// nothing at all could be done.
 pub(in crate::aether) fn run(runner: &dyn Runner, p: &Publish) -> Result<String, String> {
     if workspace::origin_url(runner, &p.folder)? != p.url { return Err("el remoto «origin» cambió desde que te lo mostré; no subí nada".into()); }
+    // What leaves is decided by what origin has at push time: scan again against it, right before pushing.
+    let tips: Vec<String> = p.branches.iter().filter(|b| p.pushes(b)).map(|b| b.oid.clone()).collect();
+    if !tips.is_empty() { push_safety::inspect_outgoing(runner, &p.folder, &tips, &known(&remote_heads(runner, &p.folder)?))?; }
     let mut lines = Vec::new();
     let mut done = 0;
     for b in &p.branches {

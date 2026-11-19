@@ -83,31 +83,35 @@ const OUTGOING_ERROR: &str = "no pude revisar de forma segura los commits que sa
 const OUTGOING_SECRET: &str = "los commits que saldrían contienen posibles credenciales o rutas sensibles; no subí nada";
 
 /// Known credential formats as one extended regex for `git log -G/--grep`: the token prefixes `redact` masks (at the
-/// start of a token, as long as `redact` requires) and private-key PEM headers. Built at run time, so this source file
-/// never carries a line the scan would flag.
+/// start of a token, as long as `redact` requires) plus a few more token formats, private-key PEM and PGP headers, and
+/// URLs that carry a password. Built at run time, so this source file never carries a line the scan would flag.
 fn secret_pattern() -> String {
-    let mut parts: Vec<String> = crate::assistant::SECRET_PREFIXES.iter()
+    const MORE_PREFIXES: [(&str, usize); 3] = [("npm_", 36), ("GOCSPX-", 28), ("glsa_", 32)];
+    let mut parts: Vec<String> = crate::assistant::SECRET_PREFIXES.iter().chain(MORE_PREFIXES.iter())
         .map(|(prefix, min)| format!("(^|[^A-Za-z0-9_-]){prefix}[A-Za-z0-9_-]{{{}}}", min.saturating_sub(prefix.len()).max(1)))
         .collect();
-    parts.push(format!("-----BEGIN [A-Z ]*{} KEY-----", "PRIVATE"));
+    parts.push(format!("-----BEGIN [A-Z ]*{} KEY( BLOCK)?-----", "PRIVATE"));
+    // scheme://user:password@host, not a template (`{}`, `$VAR`, `<pass>`).
+    parts.push("[A-Za-z][A-Za-z0-9+.-]*://[^/ :@{}$<>]+:[^/ @{}$<>]{3,}@".to_owned());
     parts.join("|")
 }
 
-/// What a push of `tips` would add beyond the commits the local `remote/*` refs already know (odd/tasks/
-/// aether-self-sufficient.md S3), checked in four bounded git processes, fail closed: at most 256 commits leave; none adds
-/// or changes a sensitive path (.env, keys, credential files); no added or removed line and no commit message carries a
-/// known credential format. Unlike the first push, whole blobs are not scanned with `redact`'s hash-shaped heuristic:
-/// source code is full of hashes and `token: String`, and the remote already holds the earlier history. Returns how many
-/// commits leave. Remote-tracking refs can be stale, so this is the local view of the remote.
-pub(super) fn inspect_outgoing(runner: &dyn Runner, dir: &Path, tips: &[String], remote: &str) -> Result<usize, String> {
+/// What a push of `tips` would send to a remote whose branches point at `known` (odd/tasks/aether-self-sufficient.md
+/// S3): the commits reachable from the tips and from none of `known` (ids this clone lacks are ignored, so an empty or
+/// unknown remote means the whole history). Checked in four bounded git processes, fail closed: at most 256 commits
+/// leave; none adds or changes a sensitive path (.env, keys, credential files); no added or removed line and no commit
+/// message carries a known credential format. Unlike the first push, whole blobs are not scanned with `redact`'s
+/// hash-shaped heuristic: source code is full of hashes and `token: String`, and the remote already holds the rest of
+/// the history. Returns how many commits leave.
+pub(super) fn inspect_outgoing(runner: &dyn Runner, dir: &Path, tips: &[String], known: &[String]) -> Result<usize, String> {
     let outgoing = |_: String| OUTGOING_ERROR.to_owned();
     let mut budget = 0;
-    if tips.is_empty() || tips.iter().any(|t| !oid(t)) || remote.is_empty() || remote.starts_with('-') || remote.contains(['*', '?', '[']) { return Err(OUTGOING_ERROR.into()); }
+    if tips.is_empty() || tips.iter().chain(known).any(|t| !oid(t)) { return Err(OUTGOING_ERROR.into()); }
     let shallow = git(runner, dir, &["rev-parse", "--is-shallow-repository"], &mut budget).map_err(outgoing)?;
     if shallow.trim() != "false" { return Err(OUTGOING_ERROR.into()); }
-    let known = format!("--remotes={remote}");
     let mut run = |head: &[&str]| -> Result<String, String> {
-        let args: Vec<&str> = head.iter().copied().chain(tips.iter().map(String::as_str)).chain(["--not", known.as_str()]).collect();
+        let mut args: Vec<&str> = head.iter().copied().chain(["--ignore-missing"]).chain(tips.iter().map(String::as_str)).collect();
+        if !known.is_empty() { args.push("--not"); args.extend(known.iter().map(String::as_str)); }
         git(runner, dir, &args, &mut budget).map_err(outgoing)
     };
     let commits = run(&["rev-list", "--max-count=257"])?;

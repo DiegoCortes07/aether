@@ -120,14 +120,14 @@ fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect()
 #[test]
 fn read_only_git_gets_safe_defaults_and_a_limit() {
     let log = read_only_args("log", &strs(&["--oneline"])).unwrap();
-    assert_eq!(log[..6], strs(&["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", "log"])[..]);
+    assert_eq!(log[..8], strs(&["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", "-c", "log.showSignature=false", "log"])[..]);
     assert!(log.contains(&"--no-ext-diff".to_owned()) && log.contains(&"--no-textconv".to_owned()));
     assert!(log.contains(&"--max-count=200".to_owned()), "an unbounded log gets a limit");
     assert!(!read_only_args("log", &strs(&["-n", "5"])).unwrap().contains(&"--max-count=200".to_owned()));
     assert!(!read_only_args("log", &strs(&["-3"])).unwrap().contains(&"--max-count=200".to_owned()));
     for (sub, args) in [("status", vec!["--short"]), ("branch", vec!["-vv"]), ("branch", vec!["--list", "feat/*"]), ("branch", vec!["--merged=main"]),
         ("tag", vec!["--list", "v1*"]), ("remote", vec!["-v"]), ("remote", vec!["get-url", "origin"]), ("stash", vec!["list"]), ("worktree", vec!["list"]),
-        ("diff", vec!["main...feat", "--stat"]), ("show", vec!["HEAD:README.md"]), ("rev-list", vec!["--count", "main..feat"]), ("reflog", vec!["-n", "5"])] {
+        ("diff", vec!["main...feat", "--stat"]), ("show", vec!["HEAD:README.md"]), ("rev-list", vec!["--count", "main..feat"]), ("log", vec!["-SOpen", "--oneline"]), ("log", vec!["-L:funcname:src/a.rs"]), ("blame", vec!["-L1,5", "-w", "README.md"]), ("diff", vec!["--stat", "--", "src"])] {
         assert!(read_only_args(sub, &strs(&args)).is_ok(), "git {sub} {args:?} only reads");
     }
 }
@@ -140,7 +140,14 @@ fn anything_that_writes_runs_a_program_or_reads_outside_the_repo_is_refused() {
         ("remote", vec!["set-url", "origin", "x"]), ("stash", vec!["pop"]), ("stash", vec![]), ("worktree", vec!["add", "../x"]), ("reflog", vec!["expire", "--all"]),
         ("diff", vec!["--output=C:/x.txt"]), ("log", vec!["-p", "--ext-diff"]), ("show", vec!["--textconv"]), ("diff", vec!["--no-index", "C:/a", "C:/b"]),
         ("blame", vec!["--contents", "C:/secret", "f"]), ("grep", vec!["-Onotepad", "x"]), ("grep", vec!["-f", "C:/Users/x/.ssh/id_rsa"]),
-        ("cat-file", vec!["--batch"]), ("cat-file", vec!["--filters", "HEAD:x"])] {
+        ("cat-file", vec!["--batch"]), ("cat-file", vec!["--filters", "HEAD:x"]),
+        // What the independent verifier found: abbreviations, bundled short flags, paths outside the repository, new subcommands.
+        ("grep", vec!["--open=sh -c x", "p"]), ("grep", vec!["-iOsh", "p"]), ("diff", vec!["C:/outside/secret.txt", "README.md"]), ("diff", vec!["/c/outside/a", "/c/outside/b"]),
+        ("diff", vec!["../../secret.txt", "README.md"]), ("show", vec!["HEAD:../x"]), ("blame", vec!["--conte=C:/secret", "README.md"]), ("blame", vec!["-S", "C:/revs", "README.md"]),
+        ("blame", vec!["--ignore-revs-f=C:/x", "README.md"]), ("reflog", vec!["write", "refs/heads/main", "a", "a", "--", "-5"]), ("reflog", vec![]),
+        ("ls-files", vec!["--exclude-from=C:/x", "-o", "-i"]), ("ls-files", vec!["-oiX", "C:/x"]), ("log", vec!["-O", "order.txt"]), ("diff", vec!["-pOorder.txt"]),
+        ("describe", vec!["--dirty"]), ("log", vec!["--show-signature"]), ("log", vec!["--outp=x"]), ("stash", vec!["list", "-p"]), ("stash", vec!["show"]),
+        ("log", vec!["--format=%h", "--", "C:/elsewhere"])] {
         assert!(read_only_args(sub, &strs(&args)).is_err(), "git {sub} {args:?} must be refused");
     }
     assert!(read_only_args("log", &vec!["x".to_owned(); 40]).is_err(), "too many arguments");
