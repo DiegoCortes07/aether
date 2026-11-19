@@ -375,7 +375,7 @@ fn a_roomy_grid_draws_the_mascot_beside_four_header_rows_and_a_click_on_any_of_t
     let mut typing = State::default();
     typing.focus = Focus::Input;
     let (buf, panel) = drawn(&board, 158, 52, &typing);
-    assert_eq!((panel.width, panel.height, plan(panel).header.height), (48, 12, 4));
+    assert_eq!((panel.width, panel.height, plan(panel).header.height), (48, 13, 4)); // 13: chatting, the detail runs to the bottom beside the chat's input bar (one row more)
     assert_eq!(buf[(panel.x + 2, panel.y + 1)].symbol(), "▀");
     assert_eq!(rows(&buf, Rect { x: panel.x + 14, width: 34, height: 4, ..panel }), ["✻ claude · claude-opus-5-5", "ejecutando herramienta · <1 min", "one · 2 subagentes", " 0  ficha de la sesión"]);
     // One column or one row less (47×15, 48×11): the grid keeps the two rows of text, with no mascot.

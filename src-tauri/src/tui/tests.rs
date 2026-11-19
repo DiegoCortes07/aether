@@ -25,6 +25,27 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
+/// Where the input bar starts on row `y`: wide, the bar is the foot of AETHER's column, so the row begins with the border
+/// of the panel on its left (the detail's foot); stacked, the bar is the whole row.
+fn bar_x(buf: &ratatui::buffer::Buffer, y: u16) -> u16 {
+    if buf[(0, y)].symbol() != "╰" { return 0; }
+    (0..buf.area.width).find(|&x| buf[(x, y)].symbol() == "╯").map_or(0, |x| x + 1)
+}
+
+/// The input bar's text on row `y` of a `w`-column buffer, without what is left of it.
+fn bar_row(buf: &ratatui::buffer::Buffer, w: u16, y: u16) -> String {
+    (bar_x(buf, y)..w).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+/// Where the input bar starts at 120 columns while typing: the left edge of AETHER's column (the quota panel's width).
+const BAR_X: u16 = 42;
+
+/// The input bar's part of a screen's last row. Wide, the bar sits under AETHER's panel (its column), so the row starts with
+/// the border of the panel on its left (the detail's foot); stacked, it is the whole row.
+fn input_part(row: &str) -> &str {
+    if row.starts_with('╰') { row.split_once('╯').map_or(row, |(_, rest)| rest) } else { row }
+}
+
 fn drawn(w: u16, h: u16, state: &State) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| render(f, state, None)).unwrap();
@@ -66,7 +87,7 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
         assert!(title_row(13).contains(title), "{}", title_row(13));
     }
     assert_eq!(text.matches(SIN_LECTURA).count(), 6, "HUD, one per panel, Claude's own and the row the other providers share\n{text}");
-    let last = text.lines().last().unwrap();
+    let last = text.lines().last().map(input_part).unwrap();
     assert!(last.starts_with(" NORMAL ") && last.contains(" q  salir"), "{text}");
 }
 
@@ -115,13 +136,31 @@ fn input_line_shows_prompt_cursor_only_in_input_focus() {
     state.paste("añ");
     let mut typing = drawn(120, 30, &state);
     // S26: the mode badge, then the `❯ ` prompt; the cursor sits after the typed text.
-    assert!(screen(&typing).lines().last().unwrap().starts_with(" INPUT  ❯ añ"));
-    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(12, 29));
+    assert!(screen(&typing).lines().last().map(input_part).unwrap().starts_with(" INPUT  ❯ añ"));
+    assert_eq!(typing.get_cursor_position().unwrap(), Position::new(12 + BAR_X, 29));
+}
+
+#[test]
+fn what_is_typed_to_aether_is_in_the_chat_column_not_in_a_bar_across_the_whole_screen() {
+    let mut state = State::default();
+    state.handle(KeyEvent::from(KeyCode::Char('i')));
+    state.paste("hola");
+    let terminal = drawn(120, 30, &state);
+    let buf = terminal.backend().buffer();
+    let row: Vec<String> = (0..120).map(|x| buf[(x, 29)].symbol().to_owned()).collect();
+    let left: String = row[..BAR_X as usize].concat();
+    let column: String = row[BAR_X as usize..].concat();
+    assert!(left.starts_with('╰') && left.ends_with('╯') && !left.contains("INPUT"), "the foot of the detail panel is on the left: {left:?}");
+    assert!(column.starts_with(" INPUT  ❯ hola"), "the bar is the foot of AETHER's column: {column:?}");
+    // Navigation keeps the radar's keys across the whole row: they need it.
+    let nav = drawn(120, 30, &State::default());
+    let nav_row: String = (0..120).map(|x| nav.backend().buffer()[(x, 29)].symbol().to_owned()).collect::<Vec<_>>().concat();
+    assert!(nav_row.starts_with(" NORMAL "), "{nav_row:?}");
 }
 
 #[test]
 fn the_mode_badge_says_what_the_keys_do() {
-    let badge = |state: &State| words(screen(&drawn(120, 30, state)).lines().last().unwrap()).split(' ').next().unwrap().to_owned();
+    let badge = |state: &State| words(screen(&drawn(120, 30, state)).lines().last().map(input_part).unwrap()).split(' ').next().unwrap().to_owned();
     let mut state = State::default();
     assert_eq!(badge(&state), "NORMAL");
     state.handle(KeyEvent::from(KeyCode::Char('i')));
@@ -142,11 +181,11 @@ fn an_empty_input_with_focus_says_what_to_do_and_typing_replaces_it() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('i')));
     let mut empty = drawn(120, 30, &state);
-    let row = screen(&empty).lines().last().unwrap().to_owned();
+    let row = screen(&empty).lines().last().map(input_part).unwrap().to_owned();
     assert!(row.starts_with(" INPUT  ❯ escribe a AETHER"), "{row:?}");
-    assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10, 29), "the cursor is where the text will start");
+    assert_eq!(empty.get_cursor_position().unwrap(), Position::new(10 + BAR_X, 29), "the cursor is where the text will start");
     state.paste("x");
-    let row = screen(&drawn(120, 30, &state)).lines().last().unwrap().to_owned();
+    let row = screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap().to_owned();
     // The placeholder is gone; the keys of the input stay at the right end of the row (terminal-manager S10).
     assert!(row.starts_with(" INPUT  ❯ x ") && !row.contains("escribe a AETHER"), "{row:?}");
     assert_eq!(words(&row), "INPUT ❯ x Enter envía Esc radar F1 ayuda");
@@ -158,7 +197,7 @@ fn command_mode_shows_a_colon_prefix() {
     state.handle(KeyEvent::from(KeyCode::Char(':')));
     state.paste("provider");
     let mut t = drawn(120, 30, &state);
-    assert!(screen(&t).lines().last().unwrap().starts_with(" CMD  :provider"));
+    assert!(screen(&t).lines().last().map(input_part).unwrap().starts_with(" CMD  :provider"));
     assert_eq!(t.get_cursor_position().unwrap(), Position::new(15, 29));
 }
 
@@ -175,7 +214,7 @@ fn long_input_scrolls_so_the_cursor_stays_on_screen() {
 fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
-    let hint = screen(&drawn(120, 30, &state)).lines().last().unwrap().trim_end().to_owned();
+    let hint = screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap().trim_end().to_owned();
     assert_eq!(words(&hint), "PROVEEDOR j k mover Enter elegir Esc cerrar");
 }
 
@@ -202,7 +241,7 @@ fn typing_q_in_the_input_does_not_quit_and_ctrl_c_clears_then_arms_then_quits() 
     }
     let last_row = |script: Vec<Option<Event>>| {
         let frame = live_run(script);
-        frame.lines().last().unwrap().to_owned()
+        frame.lines().last().map(input_part).unwrap().to_owned()
     };
     assert!(last_row([typing.clone(), vec![Some(scripted_quit())]].concat()).contains("❯ qqj:m"));
     let once = [typing.clone(), vec![Some(ctrl_c()), None]].concat();
@@ -457,6 +496,24 @@ mod board_tests {
         let mut b = ev("beta", Kind::Prompt, now - 70_000);
         b.project = Some("C:\\work\\two".into());
         vec![b, a, t]
+    }
+
+    #[test]
+    fn a_root_session_whose_turn_ends_is_marked_on_the_radar_and_reported_once_but_a_session_already_idle_is_not() {
+        let mut working = sessions_at(NOW);
+        let mut board = Board::default();
+        board.sync(Some(feed(working.clone(), 1, Coverage::Live)), NOW);
+        assert!(board.take_finished().is_empty(), "first sight: nothing finished");
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(false));
+        // alpha's turn ends: it goes from running a tool to idle.
+        working.push(ev("alpha", Kind::TurnEnd, NOW + 1_000));
+        board.sync(Some(feed(working, 2, Coverage::Live)), NOW + 1_000);
+        let news = board.take_finished();
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].project.as_deref(), Some("c:/work/one"));
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(true), "the radar row wears the mark");
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "beta" => Some(row.done), _ => None }), Some(false));
+        assert!(board.take_finished().is_empty(), "said once");
     }
 
     fn drawn_board(board: &Board, w: u16, h: u16) -> String {
@@ -892,8 +949,8 @@ mod board_tests {
     #[test]
     fn a_click_on_the_input_row_focuses_the_input() {
         let mut seen = Vec::new();
-        let (_, text) = run_with(vec![left_click((5, 29)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.lines().last().unwrap().starts_with(" INPUT  ❯ x"), "{text}");
+        let (_, text) = run_with(vec![left_click((150, 29)), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], one_board(), &mut seen);
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" INPUT  ❯ x"), "{text}");
     }
 
     #[test]
@@ -946,7 +1003,7 @@ mod board_tests {
         assert!(text.contains("❯ deepseek"), "{text}");
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((200, 20)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
-        assert!(text.lines().last().unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
     }
 
     // ---------- tui-constelacion S8: `!` goes to the next line that needs the user ----------
@@ -1084,13 +1141,13 @@ mod board_tests {
         let (draws, text) = run_with(script, alert_board(), &mut seen);
         assert_eq!(draws, 4, "the first frame, the focus and one per character");
         // terminal-manager S14 (T5b): a `!` typed first makes a shell line, which the badge says; the keys are still text.
-        assert!(text.lines().last().unwrap().starts_with(" SHELL  ❯ !?"), "{text}");
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" SHELL  ❯ !?"), "{text}");
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso") && text.contains("trabajando"), "no legend, and the selection stayed on alpha\n{text}");
         let mut script = vec![Some(press(KeyCode::Char('/')))];
         script.extend(chars("?!").into_iter().map(Some));
         script.push(Some(ctrl_c()));
         let (_, text) = run_with(script, alert_board(), &mut seen);
-        assert!(text.lines().last().unwrap().starts_with(" CMD  /?!"), "{text}");
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" CMD  /?!"), "{text}");
         assert!(!text.contains("Leyenda") && !text.contains("esperando permiso"), "{text}");
     }
 
@@ -1106,7 +1163,7 @@ mod board_tests {
         assert_eq!(draws, 2);
         assert!(text.contains("╭ Ayuda ─") && text.contains("Leyenda del radar") && text.contains("una sesión que trabaja") && text.contains("Esc, q o ? cierra"), "{text}");
         assert!(text.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{text}");
-        assert_eq!(words(text.lines().last().unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
+        assert_eq!(words(text.lines().last().map(input_part).unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
         // Esc, `q` and `?` close it and that is all they do: the screen is the one before `?` (`q` did not quit).
         for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
             let (draws, text) = run_with(vec![open(), Some(press(code)), Some(ctrl_c())], alert_board(), &mut seen);
@@ -1168,7 +1225,7 @@ mod board_tests {
         let f1 = || Some(press(KeyCode::F(1)));
         let (draws, text) = run_with(script.iter().cloned().chain([f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
         assert_eq!(draws, 7, "the first frame, the focus, four characters and the help");
-        assert!(text.contains("╭ Ayuda ─") && text.lines().last().unwrap().starts_with(" AYUDA "), "{text}");
+        assert!(text.contains("╭ Ayuda ─") && text.lines().last().map(input_part).unwrap().starts_with(" AYUDA "), "{text}");
         let (_, text) = run_with(script.iter().cloned().chain([f1(), Some(press(KeyCode::Char('x'))), f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
         assert_eq!(text, typed, "F1 typed nothing, `x` under the help typed nothing, and F1 closed it");
     }
@@ -1204,7 +1261,7 @@ fn colon_provider_enter_opens_the_same_modal() {
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(text.contains("Proveedor") && text.contains("deepseek"), "{text}");
-    let last = text.lines().last().unwrap();
+    let last = text.lines().last().map(input_part).unwrap();
     assert!(last.starts_with(" PROVEEDOR ") && last.contains("cerrar"), "{text}");
 }
 
@@ -1252,7 +1309,7 @@ fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it_with_a_second_press() {
     // terminal-manager S7: under the modal the first Ctrl+C only arms the quit, the modal stays; the second quits.
     let armed = live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(scripted_quit())]);
     assert!(armed.contains("Selección actual"), "{armed}");
-    assert_eq!(words(armed.lines().last().unwrap()), "PROVEEDOR Pulsa Ctrl+C otra vez para salir");
+    assert_eq!(words(armed.lines().last().map(input_part).unwrap()), "PROVEEDOR Pulsa Ctrl+C otra vez para salir");
     live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(ctrl_c())]);
 }
 
@@ -1263,7 +1320,7 @@ fn the_modal_fits_the_narrow_terminals() {
         assert_eq!(text.lines().count(), usize::from(h));
         assert!(text.lines().all(|l| l.chars().count() == usize::from(w)));
         assert!(text.contains("claude") && text.contains("agy"), "{text}");
-        assert!(text.lines().last().unwrap().starts_with(" PROVEEDOR "), "the input row keeps its modal badge\n{text}");
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" PROVEEDOR "), "the input row keeps its modal badge\n{text}");
     }
 }
 
@@ -1545,7 +1602,7 @@ mod visual {
         // radar's bar of the shortcut table, the most useful first.
         let p = panels(180, 30);
         let buf = buffer(180, 30, &State::default(), &board_of(vec![]), &Picker::default());
-        let row: String = (0..180).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        let row: String = bar_row(&buf, 180, p.input.y);
         assert_eq!(words(&row), "NORMAL i escribir o abrir n nueva d quitar f filtrar ? ayuda q salir");
         let badge = cells(&buf, p.input, "NORMAL");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::CYAN), "a solid badge");
@@ -1577,7 +1634,7 @@ mod visual {
         ] {
             let p = panels(w, 30);
             let buf = buffer(w, 30, &State::default(), &board_of(vec![]), &Picker::default());
-            let row: String = (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect();
+            let row: String = bar_row(&buf, w, p.input.y);
             assert_eq!(words(&row), kept, "{w}: {row:?}");
             assert_eq!(p.input.height, 1, "{w}: the row stays one row");
         }
@@ -1589,7 +1646,7 @@ mod visual {
         let row = |state: &State, w: u16| {
             let p = panels(w, 30);
             let buf = buffer(w, 30, state, &board_of(vec![]), &Picker::default());
-            (0..w).map(|x| buf[(x, p.input.y)].symbol()).collect::<String>()
+            bar_row(&buf, w, p.input.y)
         };
         // Typing: the draft at the left, the keys of the input at the right end of the row.
         let mut typing = State::default();
@@ -1606,7 +1663,7 @@ mod visual {
         // A draft long enough to need the room takes it: the keys give way first, the end of the list first.
         let mut long = State::default();
         long.handle(KeyEvent::from(KeyCode::Char('i')));
-        long.paste(&"x".repeat(100));
+        long.paste(&"x".repeat(50));
         let text = row(&long, 140);
         assert!(words(&text).ends_with("x Enter envía Esc radar"), "{text:?}");
         long.paste(&"x".repeat(25));
@@ -1697,7 +1754,7 @@ mod visual {
         }
         assert_fg(&cells(&buf, Rect::new(p.radar.x, p.radar.y, p.radar.width, 1), "Radar"), theme::NEUTRAL, "Radar");
         // The input row: the mode badge, solid lavender like the window's halo, and the keys of the window.
-        let row: String = (0..140).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        let row: String = bar_row(&buf, 140, p.input.y);
         assert_eq!(words(&row), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
         let badge = cells(&buf, p.input, "AYUDA");
         assert!(badge.iter().all(|c| c.fg == theme::CANVAS && c.bg == theme::FOCUS), "a solid badge");
@@ -1769,11 +1826,11 @@ mod visual {
         state.paste("provider");
         let p = panels(120, 30);
         let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
-        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        let row: String = bar_row(&buf, 120, p.input.y);
         assert!(row.starts_with(" CMD  /provider"), "{row:?}");
-        assert_eq!(buf[(1, p.input.y)].bg, theme::AMBER, "the badge");
-        assert_eq!(buf[(6, p.input.y)].fg, theme::AMBER, "the prefix");
-        assert_eq!(buf[(7, p.input.y)].fg, theme::TEXT, "the typed text");
+        assert_eq!(buf[(bar_x(&buf, p.input.y) + 1, p.input.y)].bg, theme::AMBER, "the badge");
+        assert_eq!(buf[(bar_x(&buf, p.input.y) + 6, p.input.y)].fg, theme::AMBER, "the prefix");
+        assert_eq!(buf[(bar_x(&buf, p.input.y) + 7, p.input.y)].fg, theme::TEXT, "the typed text");
     }
 
     #[test]
@@ -1784,11 +1841,11 @@ mod visual {
         state.paste("hola");
         let p = panels(120, 30);
         let buf = buffer(120, 30, &state, &board_of(vec![]), &Picker::default());
-        let row: String = (0..120).map(|x| buf[(x, p.input.y)].symbol()).collect();
+        let row: String = bar_row(&buf, 120, p.input.y);
         assert!(row.starts_with(" INPUT  ❯ hola"), "{row:?}");
-        assert_eq!(buf[(1, p.input.y)].bg, theme::LAVENDER, "the badge");
-        assert_eq!(buf[(8, p.input.y)].fg, theme::LAVENDER, "the chevron");
-        assert!(buf[(8, p.input.y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(bar_x(&buf, p.input.y) + 1, p.input.y)].bg, theme::LAVENDER, "the badge");
+        assert_eq!(buf[(bar_x(&buf, p.input.y) + 8, p.input.y)].fg, theme::LAVENDER, "the chevron");
+        assert!(buf[(bar_x(&buf, p.input.y) + 8, p.input.y)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -2038,7 +2095,7 @@ fn slash_provider_enter_opens_the_same_modal_from_navigation_and_from_the_chat_i
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let from_navigation = last_screen(80, 24, events);
     assert!(from_navigation.contains("Proveedor") && from_navigation.contains("deepseek"), "{from_navigation}");
-    assert!(from_navigation.lines().last().unwrap().starts_with(" PROVEEDOR "), "{from_navigation}");
+    assert!(from_navigation.lines().last().map(input_part).unwrap().starts_with(" PROVEEDOR "), "{from_navigation}");
     // Input focus: the typed line `/provider` is a command, not a chat message.
     let mut events = vec![press(KeyCode::Char('i'))];
     events.extend(chars("/provider"));
@@ -2338,7 +2395,7 @@ fn a_busy_enter_queues_the_message_into_the_history_and_up_takes_it_back_with_it
             })))
         }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         let frame = screen(&terminal);
-        let input = frame.lines().last().unwrap();
+        let input = frame.lines().last().map(input_part).unwrap();
         if take_back {
             assert!(input.contains("borrador éX!"), "taken back, cursor kept before the multi-byte end: {frame}");
             assert!(!frame.contains("en cola"), "it left the queue: {frame}");
@@ -2394,10 +2451,10 @@ fn y_on_the_empty_input_answers_an_open_question_through_the_loop_and_an_expired
     // Expired: the card says so, and `y` is a letter in the input; nothing is sent.
     let (frame, said) = asked_run(crate::collector::now_ms().saturating_sub(1), false, false, vec![Some(press(KeyCode::Char('y')))]);
     assert!(said.is_empty(), "{said:?}");
-    assert!(frame.lines().last().unwrap().contains("❯ y") && frame.contains("la pregunta venció"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ y") && frame.contains("la pregunta venció"), "{frame}");
     // Dangerous: `y` is typed (the phrase authorizes it), `n` still answers «no».
     let (frame, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('y')))]);
-    assert!(said.is_empty() && frame.lines().last().unwrap().contains("❯ y"), "{said:?}\n{frame}");
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ y"), "{said:?}\n{frame}");
     let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('n')))]);
     assert_eq!(said, ["no"]);
     // An engine that holds no question (answered elsewhere): the letter is text.
@@ -2519,7 +2576,7 @@ fn esc_dispatch_preserves_active_turn_to_completion_and_ctrl_x_explicitly_cancel
         }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
         assert_eq!(engine.cancels.load(Ordering::SeqCst), usize::from(cancel), "finished turn was not cancelled on shutdown");
         let frame = screen(&terminal);
-        assert!(frame.lines().last().unwrap().contains("NORMAL") && frame.lines().last().unwrap().contains("draft ñ"), "Radar focus and draft: {frame}");
+        assert!(frame.lines().last().map(input_part).unwrap().contains("NORMAL") && frame.lines().last().map(input_part).unwrap().contains("draft ñ"), "Radar focus and draft: {frame}");
         assert_eq!(frame.contains("synthetic completed reply"), !cancel, "{frame}");
     }
 }
@@ -2685,7 +2742,7 @@ fn a_bare_slash_draws_the_first_commands_just_above_the_input_bar_at_80x24_and_t
     }
     assert!(inside[0].contains('❯') && inside[0].contains("/provider"), "the first one is chosen:\n{text}");
     assert!(text.contains(ABOUTS[0]), "with what it does:\n{text}");
-    let input = text.lines().last().unwrap();
+    let input = text.lines().last().map(input_part).unwrap();
     assert!(input.starts_with(" CMD ") && !input.contains("Comandos"), "{input}");
     // Down to the last entry: the window follows the cursor, so `/clear` is in view on the bottom row, chosen, under the
     // rows that come right before it in the table.
@@ -2714,7 +2771,7 @@ fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
     for about in &ABOUTS[1..] {
         assert!(!text.contains(about), "not a match of /pr: {about}\n{text}");
     }
-    assert!(text.lines().last().unwrap().contains("/pr"), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/pr"), "{text}");
 }
 
 #[test]
@@ -2761,7 +2818,7 @@ fn narrow_and_short_terminals_draw_fewer_rows_or_none_and_never_panic() {
     }
     let small = typed_screen(28, 8, "/");
     assert!(small.contains('…'), "rows are cut with an ellipsis:\n{small}");
-    assert!(small.lines().last().unwrap().starts_with(" CMD "), "{small}");
+    assert!(small.lines().last().map(input_part).unwrap().starts_with(" CMD "), "{small}");
 }
 
 #[test]
@@ -2776,7 +2833,7 @@ fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
     events.extend(chars("/pr"));
     events.extend([press(KeyCode::Tab), ctrl_c()]);
     let text = last_screen(80, 24, events);
-    assert!(text.lines().last().unwrap().contains("/provider "), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/provider "), "{text}");
     assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "the usage takes the list's place:\n{text}");
 }
 
@@ -2786,7 +2843,7 @@ fn shortcut_letters_are_text_with_the_popup_open() {
     events.extend(chars("/qjkim"));
     events.push(ctrl_c());
     let text = last_screen(80, 24, events);
-    assert!(text.lines().last().unwrap().contains("/qjkim"), "nothing quit, nothing moved:\n{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/qjkim"), "nothing quit, nothing moved:\n{text}");
 }
 
 #[test]
@@ -2798,7 +2855,7 @@ fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
     let text = bare_chat_screen(events);
     assert!(!text.contains("Comando desconocido") && !text.contains("Selección actual"), "nothing ran:
 {text}");
-    assert!(text.lines().last().unwrap().contains("/provider "), "the line was completed:
+    assert!(text.lines().last().map(input_part).unwrap().contains("/provider "), "the line was completed:
 {text}");
     assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "and the hint row follows:
 {text}");
@@ -2880,7 +2937,7 @@ fn esc_hides_the_popup_then_leaves_focus_without_cancelling_a_running_turn() {
     };
     let once = run(&[KeyCode::Esc]);
     assert!(!once.contains("Comandos") && !once.contains("cancelando"), "the popup went, the turn was not cancelled:\n{once}");
-    assert!(once.lines().last().unwrap().contains("/pr"), "the input is kept:\n{once}");
+    assert!(once.lines().last().map(input_part).unwrap().contains("/pr"), "the input is kept:\n{once}");
     let twice = run(&[KeyCode::Esc, KeyCode::Esc]);
     assert!(!twice.contains("cancelando"), "with no popup Esc leaves focus without cancelling:\n{twice}");
 }
@@ -2934,7 +2991,7 @@ fn the_number_keys_open_the_detail_windows_and_esc_goes_back_one_level_through_t
     assert!(text.contains("proyecto: one") && text.contains("╭ Detalle ─"), "{text}");
     // Typing: a digit is text and opens nothing.
     let (_, text) = keys(&[KeyCode::Char('i'), KeyCode::Char('1')]);
-    assert!(text.contains("╭ Detalle ─") && text.lines().last().unwrap().contains("❯ 1"), "{text}");
+    assert!(text.contains("╭ Detalle ─") && text.lines().last().map(input_part).unwrap().contains("❯ 1"), "{text}");
 }
 
 #[test]
@@ -3017,7 +3074,7 @@ fn clicking_a_suggestion_in_the_loop_fills_the_input() {
     events.extend(chars("/"));
     events.extend([click, ctrl_c()]);
     let text = last_screen(80, 24, events);
-    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/key "), "{text}");
     assert!(text.contains("/key deepseek"), "the usage hint follows:\n{text}");
 }
 
@@ -3045,14 +3102,14 @@ fn flow(line: &str, keys: &[KeyCode]) -> String {
 #[test]
 fn slash_down_tab_completes_key_and_shows_its_hint_in_the_loop() {
     let text = flow("/", &[KeyCode::Down, KeyCode::Tab]);
-    assert!(text.lines().last().unwrap().contains("/key "), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/key "), "{text}");
     assert!(text.contains("/key deepseek") && !text.contains(ABOUTS[0]), "one hint row replaced the list:\n{text}");
 }
 
 #[test]
 fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
     let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
-    assert!(text.lines().last().unwrap().contains("/login "), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/login "), "{text}");
     assert!(text.contains("/login openai") && !text.contains("Comando desconocido"), "completed, nothing run yet:\n{text}");
     let text = flow("/", &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Enter]);
     assert!(text.contains("Uso: /login openai"), "the note of /login:\n{text}");
@@ -3061,7 +3118,7 @@ fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
 #[test]
 fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
     let text = flow("/pr", &[KeyCode::Enter]);
-    assert!(!text.contains("Selección actual") && text.lines().last().unwrap().contains("/provider "), "{text}");
+    assert!(!text.contains("Selección actual") && text.lines().last().map(input_part).unwrap().contains("/provider "), "{text}");
     let text = flow("/pr", &[KeyCode::Enter, KeyCode::Enter]);
     assert!(text.contains("Selección actual"), "{text}");
 }
@@ -3069,7 +3126,7 @@ fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
 #[test]
 fn model_is_completed_by_tab_and_the_following_enter_runs_it() {
     let text = flow("/model", &[KeyCode::Tab]);
-    assert!(text.lines().last().unwrap().contains("/model") && !text.contains("Sin chat"), "completed, not run:\n{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/model") && !text.contains("Sin chat"), "completed, not run:\n{text}");
     // T9: a bare `/model` opens the two-step picker (here without a chat: the unchecked one).
     let text = flow("/mo", &[KeyCode::Tab, KeyCode::Enter]);
     assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");
@@ -3088,7 +3145,7 @@ fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
     events.extend(chars("/"));
     events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
     let text = bare_chat_screen(events);
-    assert!(text.lines().last().unwrap().contains("/key ") && text.contains("/key deepseek"), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/key ") && text.contains("/key deepseek"), "{text}");
 }
 
 #[test]
@@ -3453,7 +3510,7 @@ fn the_model_step_fits_a_narrow_terminal_with_a_long_list() {
 
 #[test]
 fn the_input_row_legend_says_volver_in_the_model_step_and_cerrar_in_the_provider_step() {
-    let last = |frame: String| words(frame.lines().last().unwrap());
+    let last = |frame: String| words(frame.lines().last().map(input_part).unwrap());
     let (_d, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let step1 = last(run_chat(panel, command("model")));
     assert!(step1.contains("Esc cerrar") && !step1.contains("volver"), "{step1}");
@@ -3737,7 +3794,7 @@ fn closing_the_help_never_reopens_the_picker_a_saved_model_left_in_its_second_st
         events.extend([press(KeyCode::Char('?')), press(close)]);
         let closed = run_chat(panel, events);
         assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
-        assert!(closed.lines().last().unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
+        assert!(closed.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
     }
 }
@@ -3806,7 +3863,7 @@ fn keys_that_queue_up_while_a_frame_is_drawn_are_all_typed_and_drawn_once() {
     let text = "el veloz murciélago hindú comía feliz cardillo y kiwi";
     let script = [vec![Some(press(KeyCode::Char('i'))), None], typed(text), vec![None]].concat();
     let (frame, draws) = burst_run(script);
-    assert!(frame.lines().last().unwrap().contains(&format!("❯ {text}")), "every character is in the input:\n{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains(&format!("❯ {text}")), "every character is in the input:\n{frame}");
     assert_eq!(draws, 3, "the first frame, the focus, then one frame for the whole burst");
 }
 
@@ -3825,7 +3882,7 @@ fn an_enter_with_nothing_typed_behind_it_still_sends_the_line() {
     for tail in [vec![None], vec![Some(release(KeyCode::Enter)), None]] {
         let script = [vec![Some(press(KeyCode::Char('i'))), None], typed("hola"), vec![None, Some(press(KeyCode::Enter))], tail].concat();
         let (frame, _) = burst_run(script);
-        assert!(!frame.lines().last().unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
+        assert!(!frame.lines().last().map(input_part).unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
     }
 }
 
@@ -3894,7 +3951,7 @@ fn a_right_click_and_ctrl_v_paste_the_clipboard_into_the_input() {
     // An empty clipboard pastes nothing and a right click then changes nothing.
     clipboard::set("").unwrap();
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
-    assert!(frame.lines().last().unwrap().contains("NORMAL"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("NORMAL"), "{frame}");
 }
 
 // ---------- terminal-manager S3: an image on the clipboard becomes an [Image #N] chip ----------
@@ -3943,7 +4000,7 @@ fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() 
     clipboard::set_image(tiny_dib());
     let script = vec![Some(press(KeyCode::Char('i'))), None, alt_v()];
     let (frame, said) = said_run(script.clone());
-    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]") && said.is_empty(), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Image #1]") && said.is_empty(), "{frame}");
     let saved = root.saved();
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert!(saved[0].starts_with(root.0.join(clipboard::PASTES)) && saved[0].is_absolute());
@@ -3963,11 +4020,11 @@ fn ctrl_v_and_a_right_click_paste_an_image_when_the_clipboard_has_no_text() {
     clipboard::set_image(tiny_dib());
     // From navigation focus a right click focuses the input, as it does for text.
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
-    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Image #1]"), "{frame}");
     clipboard::set_image(tiny_dib());
     let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
-    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Image #1]"), "{frame}");
     assert_eq!(root.saved().len(), 2);
 }
 
@@ -3979,10 +4036,10 @@ fn a_right_click_pastes_text_before_an_image_and_alt_v_the_image_before_text() {
     clipboard::set("hola").unwrap();
     clipboard::set_image(tiny_dib());
     let frame = screen(&clip_run(vec![mouse_at(MouseEventKind::Down(MouseButton::Right), 60, 12)]));
-    assert!(frame.lines().last().unwrap().contains("❯ hola"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ hola"), "{frame}");
     assert!(root.saved().is_empty(), "nothing is saved for a text paste");
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, alt_v()]));
-    assert!(frame.lines().last().unwrap().contains("❯ [Image #1]"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Image #1]"), "{frame}");
 }
 
 #[test]
@@ -4052,12 +4109,12 @@ fn a_keystroke_paste_of_three_lines_is_one_chip_and_enter_sends_it_expanded() {
     let pasted = "primera linea\nsegunda linea\ntercera linea";
     let script = [vec![Some(press(KeyCode::Char('i'))), None], typed_paste(pasted), vec![None]].concat();
     let (frame, said) = said_run(script.clone());
-    let last = frame.lines().last().unwrap();
+    let last = frame.lines().last().map(input_part).unwrap();
     assert!(last.contains("❯ [Pasted text #1 +2 lines]") && !frame.contains("segunda"), "one chip, never the text:\n{frame}");
     assert!(said.is_empty(), "no Enter of the paste sent anything: {said:?}");
     let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
     assert_eq!(said, [pasted], "the chip went out as the exact pasted text");
-    assert!(!frame.lines().last().unwrap().contains("Pasted"), "{frame}");
+    assert!(!frame.lines().last().map(input_part).unwrap().contains("Pasted"), "{frame}");
 }
 
 #[test]
@@ -4077,7 +4134,7 @@ fn a_bracketed_paste_and_the_clipboard_follow_the_same_chip_rule() {
     clipboard::set(pasted).unwrap();
     let ctrl_v = Some(Event::Key(key(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
-    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +3 lines]"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Pasted text #1 +3 lines]"), "{frame}");
 }
 
 #[test]
@@ -4085,7 +4142,7 @@ fn a_refused_message_comes_back_to_the_input_with_its_chip() {
     // No chat: the panel refuses the line, which comes back as it was typed.
     let script = [vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste("a\nb\nc".into())), None], typed("!"), vec![None, Some(press(KeyCode::Enter))]].concat();
     let frame = screen(&clip_run(script));
-    assert!(frame.lines().last().unwrap().contains("❯ [Pasted text #1 +2 lines]!"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Pasted text #1 +2 lines]!"), "{frame}");
 }
 
 #[test]
@@ -4104,12 +4161,12 @@ fn the_input_bar_grows_with_the_lines_up_to_six_rows_and_shrinks_after_sending()
     for (row, line) in (24..30).zip(3..=8) {
         assert!(rows[row].trim_end().ends_with(&format!("L{line}")), "row {row} shows line {line}:\n{frame}");
     }
-    assert!(rows[24].starts_with(" INPUT ") && !rows[23].contains("L2") && !frame.contains("L1"), "six rows, the cursor's line in view:\n{frame}");
+    assert!(rows[24].contains(" INPUT ") && !rows[23].contains("L2") && !frame.contains("L1"), "six rows, the cursor's line in view:\n{frame}");
     assert!(!rows[29].contains('❯'), "a later line is indented under the prompt: {:?}", rows[29]);
     let (frame, said) = said_run([script, vec![Some(press(KeyCode::Enter))]].concat());
     assert_eq!(said, [(1..=8).map(|n| format!("L{n}")).collect::<Vec<_>>().join("\n")]);
     let rows: Vec<&str> = frame.lines().collect();
-    assert!(rows[29].starts_with(" INPUT ") && rows[29].contains("escribe a AETHER"), "back to one row:\n{frame}");
+    assert!(rows[29].contains(" INPUT ") && rows[29].contains("escribe a AETHER"), "back to one row:\n{frame}");
 }
 
 #[test]
@@ -4120,10 +4177,10 @@ fn the_chip_is_drawn_highlighted_and_the_cursor_sits_after_its_label() {
     state.paste("x\ny\nz");
     state.paste("b");
     let mut terminal = drawn(120, 30, &state);
-    let row = screen(&terminal).lines().last().unwrap().to_owned();
+    let row = screen(&terminal).lines().last().map(input_part).unwrap().to_owned();
     assert!(row.starts_with(" INPUT  ❯ a[Pasted text #1 +2 lines]b"), "{row:?}");
-    let label_at = row.chars().position(|c| c == '[').unwrap() as u16;
     let buf = terminal.backend().buffer();
+    let label_at = bar_x(buf, 29) + row.chars().position(|c| c == '[').unwrap() as u16;
     assert_eq!(buf[(label_at, 29)].bg, theme::PILL_BG, "the chip has its own background");
     assert_ne!(buf[(label_at - 1, 29)].bg, theme::PILL_BG, "the text before it does not");
     let end = label_at + "[Pasted text #1 +2 lines]b".chars().count() as u16;
@@ -4140,11 +4197,11 @@ fn the_history_search_shows_its_query_and_the_match_in_the_input_bar() {
         state.handle(KeyEvent::from(KeyCode::Char(c)));
     }
     // The keys of the search at the right end of the row (terminal-manager S10).
-    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
-    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior Enter usar Esc salir");
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior Enter usar");
     state.handle(KeyEvent::from(KeyCode::Char('z')));
-    let row = words(screen(&drawn(120, 30, &state)).lines().last().unwrap());
-    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias Ctrl+R anterior Enter usar Esc salir");
+    let row = words(screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap());
+    assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias Ctrl+R anterior Enter usar");
 }
 
 #[test]
@@ -4173,19 +4230,19 @@ fn ctrl_d_on_an_empty_input_arms_the_quit_and_a_second_ctrl_d_or_ctrl_c_quits() 
     let ctrl_d = || Some(Event::Key(key(KeyCode::Char('d'), KeyModifiers::CONTROL, KeyEventKind::Press)));
     let start = vec![Some(press(KeyCode::Char('i'))), None, ctrl_d(), None];
     let armed = live_run([start.clone(), vec![Some(scripted_quit())]].concat());
-    assert_eq!(words(armed.lines().last().unwrap()), "INPUT Pulsa Ctrl+D otra vez para salir");
+    assert_eq!(words(armed.lines().last().map(input_part).unwrap()), "INPUT Pulsa Ctrl+D otra vez para salir");
     live_run([start.clone(), vec![ctrl_d()]].concat());
     live_run([start, vec![Some(ctrl_c())]].concat());
     // With text, Ctrl+D does nothing, and the text stays.
     let kept = live_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('a'))), None, ctrl_d(), None, Some(scripted_quit())]);
-    assert!(kept.lines().last().unwrap().contains("❯ a"), "{kept}");
+    assert!(kept.lines().last().map(input_part).unwrap().contains("❯ a"), "{kept}");
 }
 
 #[test]
 fn another_key_between_the_two_presses_disarms_the_quit() {
     let script = vec![Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(press(KeyCode::Char('j'))), None, Some(ctrl_c()), None, Some(scripted_quit())];
     let frame = live_run(script);
-    assert_eq!(words(frame.lines().last().unwrap()), "NORMAL Pulsa Ctrl+C otra vez para salir", "armed again, not quit: {frame}");
+    assert_eq!(words(frame.lines().last().map(input_part).unwrap()), "NORMAL Pulsa Ctrl+C otra vez para salir", "armed again, not quit: {frame}");
     // A release of the key between them disarms nothing.
     live_run(vec![Some(ctrl_c()), Some(Event::Key(key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Release))), None, Some(ctrl_c())]);
 }
@@ -4222,7 +4279,7 @@ fn ctrl_c_cancels_a_running_turn_and_the_next_presses_arm_and_quit_even_when_the
     };
     // The first press cancels (the panel says so), the second arms the quit although the turn still runs.
     let (frame, cancels) = run([send.clone(), vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(scripted_quit())]].concat());
-    assert!(frame.contains("cancelando") && words(frame.lines().last().unwrap()) == "INPUT Pulsa Ctrl+C otra vez para salir", "{frame}");
+    assert!(frame.contains("cancelando") && words(frame.lines().last().map(input_part).unwrap()) == "INPUT Pulsa Ctrl+C otra vez para salir", "{frame}");
     assert_eq!(cancels, 2, "one from Ctrl+C, one from quitting");
     // The third press quits: exactly three presses, and the turn was cancelled once by the key and once by the quit.
     let (_, cancels) = run([send, vec![Some(ctrl_c()), None, Some(ctrl_c()), None, Some(ctrl_c())]].concat());
@@ -4378,7 +4435,7 @@ fn ctrl_b_y_copies_the_text_the_attached_pane_shows_and_never_sends_it_to_the_ch
     clipboard::set("antes").unwrap();
     let (frame, host) = attached_run_with(b"linea A\r\n  linea B  \r\n", vec![ctrl('b'), press(KeyCode::Char('y'))]);
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("linea A\n  linea B"), "the rows on screen, blank ends and rows dropped\n{frame}");
-    let status = frame.lines().last().unwrap();
+    let status = frame.lines().last().map(input_part).unwrap();
     assert!(status.contains("Copiado al portapapeles: 17"), "the status bar says it, in view even when the pane is zoomed\n{frame}");
     assert!(frame.lines().filter(|row| row.contains("Copiado al portapapeles: 17")).count() == 2, "so does the chat's note, as for a drag\n{frame}");
     assert!(host.writes().is_empty(), "the prefix and its y never reach the child: {:?}", host.writes());
@@ -4621,7 +4678,7 @@ fn y_in_navigation_says_in_the_note_what_it_copied_and_types_in_the_input() {
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('y')))]));
     assert!(aether_note(&frame).contains("No hay ninguna respuesta de AETHER en pantalla que copiar"), "{frame}");
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, Some(press(KeyCode::Char('y')))]));
-    assert!(frame.lines().last().unwrap().contains("❯ y"), "{frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ y"), "{frame}");
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
 }
 
@@ -4796,7 +4853,7 @@ mod radar_management {
     fn typed_in_the_loop_the_filter_narrows_the_radar_q_is_a_letter_and_esc_brings_everything_back() {
         let typed = run([vec![press(KeyCode::Char('f'))], chars("codex")].concat());
         assert!(typed.contains("filtro «codex» · 1 de 3") && !typed.contains("✻ claude"), "{typed}");
-        let row = typed.lines().last().unwrap();
+        let row = typed.lines().last().map(input_part).unwrap();
         assert!(row.starts_with(" FILTRO  filtro ❯ codex") && words(row).ends_with("Enter mantener Esc borrar ↑ ↓ mover"), "{row:?}");
         // `q` is a letter of the query: the loop did not quit, the query has it (and nothing matches).
         let q = run([vec![press(KeyCode::Char('f'))], chars("qx")].concat());
@@ -4804,7 +4861,7 @@ mod radar_management {
         // Enter keeps it and gives the keys back to the radar: the bar offers to take it away.
         let kept = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter)]].concat());
         assert!(kept.contains("filtro «codex» · 1 de 3"), "{kept}");
-        assert!(words(kept.lines().last().unwrap()).starts_with("NORMAL Esc quitar f filtro o abrir"), "{kept}");
+        assert!(words(kept.lines().last().map(input_part).unwrap()).starts_with("NORMAL Esc quitar f filtro o abrir"), "{kept}");
         // Esc clears it: the whole radar again.
         let cleared = run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter), press(KeyCode::Esc)]].concat());
         assert!(!cleared.contains("filtro «") && cleared.contains("✻ claude") && cleared.contains("⬡ codex"), "{cleared}");
@@ -4973,7 +5030,7 @@ fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation(
     };
     let (cancels, frame) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Esc)]);
     assert_eq!(cancels, 0, "the typed filter took the Esc\n{frame}");
-    assert!(!frame.contains("filtro «") && frame.lines().last().unwrap().starts_with(" NORMAL "), "{frame}");
+    assert!(!frame.contains("filtro «") && frame.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "{frame}");
     let (cancels, _) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Enter), press(KeyCode::Esc)]);
     assert_eq!(cancels, 0, "a kept filter took it too");
     let (cancels, _) = run(vec![press(KeyCode::Esc)]);
@@ -5475,20 +5532,20 @@ fn find_run(after: Vec<Option<Event>>) -> (String, Vec<String>) {
 #[test]
 fn ctrl_f_in_the_loop_counts_the_matches_moves_between_them_and_esc_gives_the_draft_back() {
     let (frame, said) = find_run(vec![]);
-    let input = frame.lines().last().unwrap().to_owned();
+    let input = frame.lines().last().map(input_part).unwrap().to_owned();
     assert!(input.contains("BUSCAR") && input.contains("buscar en el chat ❯ hola  2 de 2"), "the newest of two: {frame}");
     assert!(said.is_empty(), "{said:?}");
     let (frame, _) = find_run(vec![Some(press(KeyCode::Enter))]);
-    assert!(frame.lines().last().unwrap().contains("hola  1 de 2"), "Enter: the older one, and nothing sent: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("hola  1 de 2"), "Enter: the older one, and nothing sent: {frame}");
     let shift_enter = Event::Key(key(KeyCode::Enter, KeyModifiers::SHIFT, KeyEventKind::Press));
     let (frame, _) = find_run(vec![Some(press(KeyCode::Enter)), None, Some(shift_enter)]);
-    assert!(frame.lines().last().unwrap().contains("hola  2 de 2"), "Shift+Enter: the newer one again: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("hola  2 de 2"), "Shift+Enter: the newer one again: {frame}");
     let (frame, said) = find_run(vec![Some(press(KeyCode::Down)), None, Some(press(KeyCode::Esc))]);
-    let input = frame.lines().last().unwrap();
+    let input = frame.lines().last().map(input_part).unwrap();
     assert!(input.contains("❯ borrador") && !input.contains("buscar en el chat"), "Esc: the draft as it was: {frame}");
     assert!(said.is_empty(), "the search never sends: {said:?}");
     let (frame, _) = find_run(vec![Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Enter))]);
-    assert!(frame.contains("borrador") && !frame.lines().last().unwrap().contains("borrador"), "the kept draft is what Enter sends next: {frame}");
+    assert!(frame.contains("borrador") && !frame.lines().last().map(input_part).unwrap().contains("borrador"), "the kept draft is what Enter sends next: {frame}");
 }
 
 #[test]
@@ -5589,7 +5646,7 @@ fn prompt_guardar_saves_the_last_line_of_the_input_history_and_prompt_name_puts_
     drop(frame);
     let (frame, said) = rooted_run(&root.0, typed_line("/prompt saludo"));
     assert!(said.is_empty(), "nothing is sent: {said:?}");
-    assert!(frame.lines().last().unwrap().contains("❯ hola mundo"), "the prompt is in the input: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("❯ hola mundo"), "the prompt is in the input: {frame}");
 }
 
 #[test]
@@ -5663,7 +5720,7 @@ fn the_enter_a_keystroke_paste_ends_with_never_runs_a_typed_bang_line_and_the_us
     let (frame, before, after) = bang_run(runner.clone(), burst.clone());
     std::thread::sleep(Duration::from_millis(100));
     assert!(runner.calls.lock().unwrap().is_empty(), "the paste's Enter ran nothing: {frame}");
-    assert!(frame.lines().last().unwrap().contains("!echo burst"), "the line waits in the input: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("!echo burst"), "the line waits in the input: {frame}");
     assert_eq!(after, before);
     // The user's own Enter, read on its own, runs it.
     burst.extend([Some(press(KeyCode::Enter)), None, None]);
@@ -5689,7 +5746,7 @@ fn a_typed_bang_line_runs_in_aethers_folder_shows_its_output_and_stores_no_turn(
     assert_eq!(ran_times(&runner, 1), [("echo hola".to_owned(), std::env::current_dir().unwrap())], "nothing selected: Aether's folder");
     assert!(frame.contains("!echo hola · terminó con código 0") && frame.contains("salida de echo hola"), "{frame}");
     assert_eq!(after, before, "no turn was recorded, in either conversation");
-    assert!(frame.lines().last().unwrap().contains("escribe a AETHER"), "the input is empty again: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("escribe a AETHER"), "the input is empty again: {frame}");
 }
 
 #[test]
@@ -5700,7 +5757,7 @@ fn a_pasted_or_empty_bang_line_runs_nothing_and_stays_in_the_input() {
     pasted.extend([Some(press(KeyCode::Enter)), None]);
     let (frame, before, after) = bang_run(runner.clone(), pasted);
     assert!(frame.contains("Ese «!» no lo escribiste tú"), "{frame}");
-    assert!(frame.lines().last().unwrap().contains("!echo pegado"), "still in the input: {frame}");
+    assert!(frame.lines().last().map(input_part).unwrap().contains("!echo pegado"), "still in the input: {frame}");
     let (frame, _, _) = bang_run(runner.clone(), [vec![Some(press(KeyCode::Char('!'))), None], vec![Some(press(KeyCode::Enter)), None]].concat());
     assert!(frame.contains("Escribe el comando después de «!»"), "{frame}");
     std::thread::sleep(Duration::from_millis(100));

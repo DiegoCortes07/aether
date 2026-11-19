@@ -107,7 +107,9 @@
 //!    engine still holds it, unexpired, and no turn runs): `y` is `Submit("sí")` and `n` is `Submit("no")`,
 //!    exactly as typing the word and Enter would. `s` is always typed: «sí», «sigue…» or «solo…» start with it. A
 //!    dangerous question takes only `n`: `y` is typed, since its exact phrase is what authorizes it. Any other key, and
-//!    every key once a character is typed or in command mode, keeps rule 5.
+//!    every key once a character is typed or in command mode, keeps rule 5. In navigation focus (the radar) the same
+//!    question is answered by lowercase `y` and `n` alone, with no detail window open: while it waits they answer it instead
+//!    of copying the reply (rule 15) or opening a terminal (rule 21), so the user never has to move focus to answer.
 //!
 //! 19. The message queue (S14): with an EMPTY input and messages waiting in the chat's queue (`State::queued`, set by
 //!    the loop), Up is `Unqueue`: the loop takes the newest queued message back into the input (`State::take_back`),
@@ -1313,6 +1315,19 @@ impl State {
         }
         if !plain(key.modifiers) {
             return Action::None;
+        }
+        // Rule 18 from the radar too: an open question is answered where the user is, not only in input focus. Only the
+        // lowercase letters (`Y` still copies code) and only with no detail window open; while the question waits, `y`
+        // and `n` mean its answer here instead of «copy the reply» and «new terminal».
+        if !self.window && !key.modifiers.contains(KeyModifiers::SHIFT) {
+            let answer = match (self.question, key.code) {
+                (Question::Plain, KeyCode::Char('y')) => Some("sí"),
+                (Question::Plain | Question::Danger, KeyCode::Char('n')) => Some("no"),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                return Action::Submit(answer.to_owned());
+            }
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,

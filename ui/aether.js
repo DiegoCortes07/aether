@@ -15,6 +15,7 @@
 
   // Steps are what AETHER did on the way (notes, tool calls); everything else is an answer and stays in view.
   const STEP_KINDS = new Set(['note', 'tool', 'tool-bad']);
+  const DONE_GRACE = 2; // seconds an agent may still read as working after it finished before that counts as new work
   const hash7 = (key) => Math.floor(unit(String(key)) * 0xfffffff).toString(16).padStart(7, '0');
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
@@ -33,6 +34,9 @@
         if (last && last.type === 'steps') last.items.push(m); else cur.parts.push({ type: 'steps', items: [m] });
         cur.steps++;
         if (m.kind === 'tool-bad') cur.failed++;
+      } else if (m.kind === 'done') {
+        // A root agent finished on its own: news in the thread, never the answer to the user's turn.
+        cur.parts.push({ type: 'msg', m });
       } else {
         cur.parts.push({ type: 'msg', m });
         cur.reply = m.text;
@@ -166,14 +170,18 @@
       entity: { state: 'reposo', target: null, boost: 0, since: 0 }, busy: false, thread: [], seq: 0, loop: 0, started: now(), loaded: false, ripples: [],
       outsideReads: new Map(), openSteps: new Map(), selected: null, partyHidden: false, partySig: '', questionSession: null,
       raw: new Map(), con: newConsoleState(),
+      done: new Map(), // body id -> scene seconds when a root agent finished a task (the radar's badge)
+      confirmTimer: null,
     };
+    const later = deps.setTimeout || ((fn, ms) => setTimeout(fn, ms));
+    const unlater = deps.clearTimeout || ((id) => clearTimeout(id));
     const sprites = makeSprites(deps.makeCanvas || (typeof document !== 'undefined' ? (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; } : null));
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
     const button = (cls, text, onClick) => { const b = el('button', cls, text); b.type = 'button'; if (onClick) b.addEventListener('click', onClick); return b; };
 
     /** opts.reply: a notice that answers the user (an error, a stop) and must not fold away with the steps. */
     function addMessage(role, text, kind, opts) {
-      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply), at: now() });
+      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply), at: now(), ...(opts && opts.done ? { done: opts.done } : {}) });
       while (s.thread.length > 80) s.thread.shift();
       renderThread(role === 'user');
     }
@@ -225,6 +233,27 @@
       return card;
     }
 
+    /** A root agent finished its task: a card in the agent's own colour, apart from AETHER's answers and notes. */
+    function doneNode(m) {
+      const d = m.done;
+      const card = el('article', 'ae-done');
+      card.setAttribute('aria-label', `${d.label} terminó su tarea`);
+      const hue = (s.raw.get(d.bodyId) || {}).hue;
+      if (hue && card.style && card.style.setProperty) card.style.setProperty('--hue', colors(hue));
+      const glyph = el('span', 'ae-done-gl', '✓');
+      glyph.setAttribute('aria-hidden', 'true');
+      const head = el('div', 'ae-done-head');
+      head.append(glyph, el('strong', 'ae-done-title', `${d.label} terminó su tarea`));
+      if (m.at) head.append(el('time', 'ae-ans-time', clock(m.at)));
+      card.append(head);
+      const facts = [d.project, d.agent, d.model, d.subs ? plural(d.subs, 'subagente', 'subagentes') : ''].filter(Boolean);
+      if (facts.length) card.append(el('div', 'ae-done-facts', facts.join(' · ')));
+      const open = button('ae-done-open', 'Abrir consola', () => { if (s.scene.bodies.some((b) => b.id === d.bodyId)) openAgent(d.bodyId, false); });
+      open.setAttribute('aria-label', `Abrir la consola de ${d.label}`);
+      card.append(open);
+      return card;
+    }
+
     /** The one card a busy turn shows instead of its intermediate text: how far it got and the latest tool line. */
     function pendingNode(x) {
       const card = el('div', 'ae-pending-turn');
@@ -256,7 +285,7 @@
         const outside = s.outsideReads.get(x.key) || 0;
         if (outside) d.append(el('span', 'ae-outside-read', `leyó ${plural(outside, 'archivo', 'archivos')} fuera de tus proyectos`));
         x.parts.forEach((p, k) => {
-          if (p.type === 'msg') { d.append(p.m.role === 'aether' && !p.m.kind ? answerNode(p.m, x.key) : msgNode(p.m)); return; }
+          if (p.type === 'msg') { d.append(p.m.role === 'aether' && !p.m.kind ? answerNode(p.m, x.key) : p.m.kind === 'done' && p.m.done ? doneNode(p.m) : msgNode(p.m)); return; }
           const stepsId = `${x.key}:${k}`;
           const st = el('details', 'ae-steps');
           st.open = s.openSteps.get(stepsId) === true; // folded unless the user opened it: nothing moves while AETHER works
@@ -348,6 +377,7 @@
         renderChips();
         addMessage('aether', danger ? `⚠ ${e.what}` : `¿${e.what}?`, danger ? 'confirm-danger' : 'confirm');
         if (!danger) renderQuick();
+        armExpiry(e.expiresAt);
       } else if (e.type === 'engine') {
         onEngine(e);
       } else if (e.type === 'cleared') {
@@ -368,7 +398,29 @@
     }
 
     // "Sí" / "No" are only shortcuts for typing the same word; the answer is read by Rust from the text.
-    function endConfirm() { if (s.confirming) { s.confirming = false; renderChips(); } }
+    function endConfirm() {
+      disarmExpiry();
+      if (s.confirming) { s.confirming = false; renderChips(); }
+    }
+
+    function disarmExpiry() { if (s.confirmTimer != null) { unlater(s.confirmTimer); s.confirmTimer = null; } }
+
+    /**
+     * Rust drops a question after `expiresAt` (epoch ms) and refuses a late yes, so the screen must stop offering one:
+     * otherwise the Sí/No row and the hidden suggestions outlive the question and the chat looks stuck on it.
+     * A question without a usable deadline is left to the other ways it ends (an answer, a new turn, `cleared`).
+     */
+    function armExpiry(expiresAt) {
+      disarmExpiry();
+      if (!Number.isFinite(expiresAt)) return;
+      s.confirmTimer = later(() => {
+        s.confirmTimer = null;
+        if (!s.confirming) return;
+        if (ui.quick) { ui.quick.hidden = true; ui.quick.replaceChildren(); }
+        endConfirm();
+        addMessage('aether', 'La pregunta caducó sin respuesta, así que no hice nada. Pídemelo otra vez si lo quieres.', 'alert');
+      }, Math.max(0, expiresAt - Date.now()));
+    }
 
     /** The suggestions under the input: rebuilt only when they change (so focus stays), disabled while busy. */
     function renderChips() {
@@ -402,11 +454,12 @@
     }
 
     async function send(text, opts) {
-      const value = String(text == null ? ui.input.value : text).trim();
+      // `ui.input` is gone while the AETHER view is not mounted: an answer from elsewhere (`answer`) still works.
+      const value = String(text == null ? (ui.input ? ui.input.value : '') : text).trim();
       if (!value || s.busy) return;
       s.voiceTurn = !!(opts && opts.voice);
       if (!s.voiceTurn) cancelSpeech();
-      ui.input.value = '';
+      if (ui.input) ui.input.value = '';
       if (ui.quick) { ui.quick.hidden = true; ui.quick.replaceChildren(); }
       endConfirm();
       setBusy(true);
@@ -747,16 +800,57 @@
       syncHeadSpace();
     }
 
-    function refreshScene() {
+    /**
+     * A root agent that finished a task keeps its mark on the radar until it works again (a short grace covers the
+     * refresh that lands before the state settles) or leaves the scene; `doneAt` is what `drawFrame` reads.
+     */
+    function markDone() {
+      const at = (now() - s.started) / 1000;
+      for (const [id, since] of [...s.done]) {
+        const body = s.scene.bodies.find((b) => b.id === id);
+        if (!body || (body.state === 'active' && at - since > DONE_GRACE)) { s.done.delete(id); continue; }
+        body.doneAt = since;
+      }
+    }
+
+    /**
+     * Called by the app shell when a root agent (never a sub-agent) ends a turn live. Marks it on the radar and says so in
+     * the chat with a card of its own, so it is not lost among the plain lines. A session the radar does not show as a
+     * root body is ignored: nothing to point at.
+     */
+    function taskDone(info) {
+      const sessionId = info && typeof info.sessionId === 'string' ? info.sessionId : '';
+      if (!sessionId) return;
+      // The view may be on another screen, with the scene of the last time it was drawn: read the sessions as they are now.
+      syncScene();
+      const body = s.scene.bodies.find((b) => (s.raw.get(b.id) || {}).sessionId === sessionId);
+      if (!body) return;
+      s.done.set(body.id, (now() - s.started) / 1000);
+      body.doneAt = s.done.get(body.id);
+      const raw = s.raw.get(body.id) || {};
+      addMessage('aether', `${body.label} terminó su tarea`, 'done', {
+        done: { bodyId: body.id, label: body.label, agent: body.agent, project: body.project || '', model: body.model || '', subs: body.subs.length, role: raw.role || '' },
+      });
+      ripple();
+      if (still()) frame();
+    }
+
+    /** The data half of a refresh: no DOM, so it also runs while the view is not on screen. */
+    function syncScene() {
       // an agent that changes state glides to its new ring: the scene remembers where it came from
       const list = deps.getSessions ? deps.getSessions() : [];
       s.raw = new Map(list.map((x) => [x.id, x])); // the console reads the activity from the sessions as given
       s.scene = carryTransitions(s.scene, buildScene(list, deps.getAlerts ? deps.getAlerts() : []), (now() - s.started) / 1000);
+      markDone();
       if (s.selected && !s.scene.bodies.some((b) => b.id === s.selected)) { s.selected = null; s.questionSession = null; s.con = newConsoleState(); } // it left the scene
       else if (s.selected) {
         const sid = sessionOf(s.selected), was = s.questionSession;
         if ((sid && sid.sessionId) !== (was && was.sessionId)) s.questionSession = sid; // it got (or lost) a session
       }
+    }
+
+    function refreshScene() {
+      syncScene();
       if (ui.root) {
         ui.root.dataset.agents = String(s.scene.summary.total);
         ui.root.dataset.alerts = String(s.scene.summary.alerts);
@@ -977,6 +1071,14 @@
       update() { if (!s.mounted) return; refreshScene(); renderChips(); if (still()) frame(); },
       /** Asks AETHER something on the user's behalf (a clicked alert): it appears in the thread and is sent as typed. */
       ask(text) { if (s.mounted) return send(String(text || '')); },
+      /**
+       * The user's own words as the answer to an open question, from anywhere in the app (the banner of the other views):
+       * sent as typed, never as voice, and shown in the thread like any message. Rust still reads the words, so a dangerous
+       * question keeps needing its exact phrase.
+       */
+      answer(text) { return s.busy ? false : send(String(text || '')); }, // false: not sent (a turn is running), so the question stays open
+      /** A root agent ended a task: `{ sessionId }`. A card in the chat and a badge on the radar. */
+      taskDone,
       /** A note from AETHER about an alert arrived: the drawer shows it, and the thread says so once. */
       refreshNotes() { if (ui.settings) ui.settings.refreshNotes(); },
       tick() { if (!s.mounted || !visible()) return; if (still()) frame(); },

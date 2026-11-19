@@ -555,7 +555,7 @@ fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_c
 fn filter_row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str) -> RadarRow {
     RadarRow {
         id: id.into(), depth, agent: agent.into(), source: None, project: Some(format!(r"C:\work\{project}")), model: None,
-        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None,
+        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
     }
 }
 
@@ -607,7 +607,7 @@ fn a_session_keeps_its_project_while_it_is_open_or_rested_less_than_thirty_minut
     // viva, o en reposo desde hace menos de 30 min.»
     let row = |state: &'static str, age_ms: u64| RadarRow {
         id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: None, model: None, state, word: state_word(state),
-        age_ms, open_tools: 0, role: None, unread: false, alias: None,
+        age_ms, open_tools: 0, role: None, unread: false, alias: None, done: false,
     };
     let long = 5 * 60 * 60_000;
     for state in ["working", "running-tool", "waiting-permission", "error", "host-alive"] {

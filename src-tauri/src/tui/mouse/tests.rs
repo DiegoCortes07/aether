@@ -602,4 +602,8 @@ fn a_click_on_a_grown_input_bar_focuses_the_input_where_the_one_row_bar_left_a_p
     assert_eq!(act(&view(1), click(5, 37)), Action::None, "the detail panel of the one-row layout");
     assert_eq!(act(&view(3), click(5, 37)), Action::FocusInput, "the first row of a three-row bar");
     assert_eq!(act(&view(3), click(5, 36)), Action::None, "the row above it is the panel again");
+    // Chatting, the bar is the foot of AETHER's column: a click on it (or on the panel above it) focuses the input; the detail beside it does not.
+    let chatting = |input_rows| View { area: area(120, 40), content: None, modal: false, help: false, chat: true, picker: &picker, preview: None, input_rows };
+    assert_eq!(act(&chatting(3), click(60, 37)), Action::FocusInput, "the first row of the three-row bar, in AETHER's column");
+    assert_eq!(act(&chatting(3), click(5, 37)), Action::None, "the detail beside the bar, whatever its height");
 }

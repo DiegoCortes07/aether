@@ -76,6 +76,8 @@
 
   // How long an agent takes to glide from one ring to another when its state changes, and how long the burst lasts.
   const GLIDE = 1.2, BURST = 1.6;
+  // A root agent that finished a task: gold (no state uses it), a burst of DONE_BURST s, and the badge for DONE_KEEP s.
+  const DONE_COLOR = '#ffd166', DONE_BURST = 2.6, DONE_KEEP = 150;
   const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
 
   /**
@@ -1200,6 +1202,34 @@
         ctx.strokeStyle = col; ctx.stroke();
         ctx.fillStyle = col; ctx.fillText(word, p.x, ty);
         ctx.globalAlpha = 1;
+      }
+      // a root agent that finished a task: a gold crown ring and a check badge for a while, and a burst when it happens
+      const doneAge = Number.isFinite(b.doneAt) ? t - b.doneAt : -1;
+      if (doneAge >= 0 && doneAge < DONE_KEEP) {
+        const fade = 1 - 0.45 * (doneAge / DONE_KEEP);
+        ctx.globalCompositeOperation = 'lighter';
+        glow(ctx, sprites, DONE_COLOR, p.x, p.y, 64, 0.28 * fade);
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = withAlpha(DONE_COLOR, 0.9 * fade); ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 10 * px, 0, TAU); ctx.stroke(); ctx.lineWidth = 1;
+        const bx = box.left - 5, by = box.top - 9;
+        notch(ctx, bx, by, 14, 14, 2); ctx.fillStyle = DONE_COLOR; ctx.fill();
+        ctx.fillStyle = '#2a1c00'; ctx.font = '700 10px "Geist Mono", ui-monospace, monospace'; ctx.textAlign = 'center';
+        ctx.fillText('✓', bx + 7, by + 11);
+        if (!still && doneAge < DONE_BURST) {
+          const k = doneAge / DONE_BURST;
+          ctx.strokeStyle = withAlpha(DONE_COLOR, Math.max(0, 0.9 - k)); ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.arc(p.x, p.y, 12 * px + ease(Math.min(1, k * 1.4)) * 34, 0, TAU); ctx.stroke(); ctx.lineWidth = 1;
+          ctx.globalAlpha = Math.max(0, 1 - k * k);
+          const word = '✓ tarea terminada';
+          const ty = box.top - 22 - ease(Math.min(1, k * 1.4)) * 16;
+          ctx.font = '10px "Silkscreen", "Geist Mono", ui-monospace, monospace'; ctx.textAlign = 'center';
+          const tw = (ctx.measureText && ctx.measureText(word).width) || word.length * 7;
+          notch(ctx, p.x - tw / 2 - 6, ty - 10, tw + 12, 14, 2); ctx.fillStyle = 'rgba(30, 20, 4, 0.9)'; ctx.fill();
+          ctx.strokeStyle = DONE_COLOR; ctx.stroke();
+          ctx.fillStyle = DONE_COLOR; ctx.fillText(word, p.x, ty);
+          ctx.globalAlpha = 1;
+        }
       }
       // the target lock of the selected body
       if (selected === b.id) {

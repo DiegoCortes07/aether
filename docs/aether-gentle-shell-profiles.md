@@ -78,8 +78,8 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Perfil de Coste:** Bajo.
 
 5. **`sol-deepseek-economy`** *(El caballo de batalla sin modelos flagship)*
-   - **Orchestrator:** `openai-codex/gpt-6.1-sol` (thinking: `medium`)
-   - **Worker:** `openai-codex/gpt-6.1-sol` (thinking: `medium`)
+   - **Orchestrator:** `openai-codex/gpt-6.2-sol` (thinking: `medium`)
+   - **Worker:** `openai-codex/gpt-6.2-sol` (thinking: `medium`)
    - **Explore, Verify & Lentes:** `deepseek/deepseek-flash`
    - **Judges:** DeepSeek Flash (A) / Sol (Fix) / DeepSeek Flash (B)
    - **Perfil de Coste:** Ultrabajo.
@@ -99,12 +99,12 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Orchestrator:** `claude-bridge/claude-opus-5-5`
    - **Worker:** `openai-codex/gpt-6.1-terra`
    - **Explore:** `openai-codex/gpt-6-luna`
-   - **Verify & Lentes:** `openai-codex/gpt-6.1-sol`
+   - **Verify & Lentes:** `openai-codex/gpt-6.2-sol`
    - **Judges:** Sol (A) / Terra (Fix) / Opus 5.5 (B).
 
 8. **`opus-sol-cross`** *(Tanque Pesado Multimodelo)*
    - **Orchestrator:** `claude-bridge/claude-opus-5-5`
-   - **Worker:** `openai-codex/gpt-6.1-sol`
+   - **Worker:** `openai-codex/gpt-6.2-sol`
    - **Explore:** `openai-codex/gpt-6-luna`
    - **Verify:** `claude-bridge/claude-sonnet-5-5`
    - **Judges:** Sol (A y Fix) / Opus 5.5 (B).
@@ -117,10 +117,10 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Judges:** Sol (A) / Terra (Fix) / Astra (B).
 
 10. **`codex-only-balanced`** *(Rutina habitual OpenAI)*
-    - **Orchestrator:** `openai-codex/gpt-6.1-sol`
+    - **Orchestrator:** `openai-codex/gpt-6.2-sol`
     - **Worker:** `openai-codex/gpt-6.1-terra`
     - **Explore:** `openai-codex/gpt-6-luna`
-    - **Verify:** `openai-codex/gpt-6.1-sol`.
+    - **Verify:** `openai-codex/gpt-6.2-sol`.
 
 11. **`claude-only-balanced`** *(Rutina habitual Anthropic)*
     - **Orchestrator:** `claude-bridge/claude-sonnet-5-5`
@@ -129,6 +129,14 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 
 12. **`deepseek-only`** *(Puro DeepSeek Flash para todo)*
     - Todos los roles en `deepseek/deepseek-flash` con reasoning calibrado.
+
+13. **`openai-anthropic-latest`** *(Flagship Multi-Proveedor: Lo último de OpenAI + Anthropic)*
+    - **Orchestrator:** `claude-bridge/claude-opus-5-5` (thinking: `high`)
+    - **Worker:** `openai-codex/gpt-6.2-sol` (thinking: `medium`)
+    - **Explore:** `claude-bridge/claude-haiku-5-5` (thinking: `low`)
+    - **Verify:** `openai-codex/gpt-6.2-astra` (thinking: `high`)
+    - **Lentes RDD:** Risk (`gpt-6.2-astra`), Refuter (`gpt-6.2-astra`), Resilience (`sonnet-5-5`), Readability (`haiku-5-5`), Reliability (`gpt-6.2-sol`), Validator (`sonnet-5-5`)
+    - **Judges:** Judge A: `gpt-6.2-sol` | Fix: `sonnet-5-5` | Judge B: `opus-5-5` (`high`)
 
 ---
 

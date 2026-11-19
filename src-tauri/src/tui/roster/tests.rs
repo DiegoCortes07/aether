@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, tree};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {
@@ -381,4 +381,16 @@ fn the_model_does_not_repeat_the_agents_name_except_for_gentle_shell() {
     // Mirrored text never brings a control character or a second line to the radar.
     let dirty = format!("gemini{}3.8{}[31m", char::from(10), char::from(27));
     assert_eq!(shown(with_model(row("a", 0, "agy", "p", "idle", 0), &dirty)), "gemini 3.8 [31m");
+}
+
+#[test]
+fn a_root_session_that_just_finished_wears_a_gold_check_before_the_unread_dot() {
+    let mut fleet = fleet();
+    fleet[4].done = true;
+    fleet[4].unread = true;
+    let list = roster(&tree(&fleet, &HashSet::new()), None, 80);
+    let claude = mark_of(&list, CLAUDE);
+    assert!(text(claude).starts_with("  ⚙ ✻ claude ✔ • +2 "), "{:?}", text(claude));
+    assert_eq!(style_of(claude, DONE), Style::new().fg(theme::GOLD).add_modifier(Modifier::BOLD));
+    assert!(!text(mark_of(&list, CODEX)).contains(DONE), "only the one that finished");
 }
