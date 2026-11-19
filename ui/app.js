@@ -2483,7 +2483,7 @@
     speech: { Recognition: window.SpeechRecognition || window.webkitSpeechRecognition || null, synth: window.speechSynthesis || null, Utterance: window.SpeechSynthesisUtterance || null, lang: 'es-ES' },
   }) : {
     mount(r) { r.replaceChildren(el('p', 'col-empty', 'AETHER necesita la aplicación de escritorio.')); },
-    update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {},
+    update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {}, taskDone() {}, answer() { return false; },
   };
   views.aether = aetherView;
   // ===== the pending bar: the open question, fixed above the composer ==========================
@@ -2500,6 +2500,7 @@
     let busy = false;          // one press, one cancellation
     let label = 'Cancelar', aria = QUESTION_ARIA;
     let hideTimer = 0;
+    let expiryTimer = 0;       // Rust drops the question at its deadline and refuses a late yes: the card must go with it
 
     function build() {
       bar = el('div', 'ae-pending');
@@ -2526,10 +2527,24 @@
 
     function stopTimer() { if (hideTimer) { clearTimeout(hideTimer); hideTimer = 0; } }
 
+    function stopExpiry() { if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = 0; } }
+
     function hide() {
       stopTimer();
+      stopExpiry();
       answering = false;
       if (bar) bar.hidden = true;
+    }
+
+    function armExpiry(expiresAt) {
+      stopExpiry();
+      if (!Number.isFinite(expiresAt)) return;
+      expiryTimer = setTimeout(() => {
+        expiryTimer = 0;
+        if (answering) return; // the answer to a cancel is still being read
+        question = false;
+        hide();
+      }, Math.max(0, expiresAt - Date.now()));
     }
 
     async function onCancel() {
@@ -2565,13 +2580,14 @@
         stopTimer();
         bar.dataset.danger = Array.isArray(e.danger) && e.danger.length ? '1' : '0';
         show(e.what, 'Cancelar', QUESTION_ARIA);
+        armExpiry(e.expiresAt);
         return;
       }
       if (answering) return; // the answer to the last cancel is what the user needs to read
       if (e.type === 'state') {
         const state = String(e.state || '');
         // Working means the user already answered: the open question is done and the turn is live.
-        if (WORKING.has(state)) { question = false; show('AETHER está trabajando', 'Cancelar turno', TURN_ARIA); return; }
+        if (WORKING.has(state)) { question = false; stopExpiry(); show('AETHER está trabajando', 'Cancelar turno', TURN_ARIA); return; }
         // An open question outlives the rest of its own turn: Rust goes on to peligro, hablando, the final
         // answer and reposo while it still waits for the user, so the card stays reachable the whole time.
         // "parado" is the exception: parar todo drops the question in Rust, so there is nothing left to cancel.
@@ -2593,6 +2609,76 @@
     }
 
     return { apply, attach };
+  })();
+  // ===== the question banner: the same open question, reachable from every other view =========
+  // Before this the only place to answer AETHER was its own chat, so a question asked while the user was in Hilo
+  // sat there until they went looking for it. Answering stays the user's own words, read by Rust: "Sí" and "No" are
+  // the same text the chat's quick row sends, and a dangerous question has no "Sí" here at all (it needs its exact
+  // phrase, typed in the chat), only a way to that chat and a way to say no.
+  const aetherAsk = (() => {
+    const WORKING = new Set(['pensando', 'investigando', 'actuando']);
+    let bar = null, what = null, actions = null;
+    let q = null;        // the open question: { what, danger }
+    let expiry = 0;      // timer for its deadline
+    let sending = false; // one press, one answer
+
+    const away = () => document.body.dataset.view !== 'aether'; // the chat already carries it when AETHER is the view
+    const btn = (cls, text, onClick) => { const b = el('button', cls, text); b.type = 'button'; b.addEventListener('click', onClick); return b; };
+
+    function build() {
+      bar = el('div', 'ae-ask');
+      bar.hidden = true;
+      bar.setAttribute('role', 'alert');
+      what = el('span', 'ae-ask-what');
+      actions = el('span', 'ae-ask-actions');
+      bar.append(el('span', 'ae-ask-who', 'AETHER pregunta'), what, actions);
+      document.body.append(bar); // fixed at the bottom of the window, over any view
+    }
+
+    function render() {
+      if (!q || !away()) { if (bar) bar.hidden = true; return; } // nothing is built until there is a question
+      if (!bar) build();
+      bar.dataset.danger = q.danger ? '1' : '0';
+      what.textContent = q.danger ? `⚠ ${q.what}` : `¿${q.what}?`;
+      const open = btn('btn ae-ask-open', 'Abrir chat', () => setView('aether'));
+      const no = btn('btn ae-ask-no', 'No', () => answer('no'));
+      no.setAttribute('aria-label', 'Responder no: cancelar lo que AETHER pregunta');
+      const yes = q.danger ? null : btn('btn ae-ask-yes', 'Sí', () => answer('sí'));
+      if (yes) yes.setAttribute('aria-label', 'Responder sí a lo que AETHER pregunta');
+      actions.replaceChildren(...(yes ? [yes, no] : [open, no]));
+      for (const b of actions.children) b.disabled = sending;
+      bar.hidden = false;
+    }
+
+    function close() {
+      q = null;
+      if (expiry) { clearTimeout(expiry); expiry = 0; }
+      render();
+    }
+
+    async function answer(text) {
+      if (!q || sending) return;
+      sending = true; render();
+      let sent = false;
+      try { sent = (await aetherView.answer(text)) !== false; } catch (e) { sent = false; }
+      sending = false;
+      if (sent) close(); else render(); // refused (busy): the question is still open, so the buttons come back
+    }
+
+    function apply(e) {
+      if (!e || typeof e !== 'object') return;
+      if (e.type === 'confirm' || e.type === 'confirm-danger') {
+        q = { what: String(e.what == null ? '' : e.what), danger: Array.isArray(e.danger) && e.danger.length > 0 };
+        if (expiry) clearTimeout(expiry);
+        expiry = Number.isFinite(e.expiresAt) ? setTimeout(close, Math.max(0, e.expiresAt - Date.now())) : 0;
+        render();
+        return;
+      }
+      if (!q) return;
+      if (e.type === 'cleared' || (e.type === 'state' && (WORKING.has(String(e.state)) || e.state === 'parado'))) close();
+    }
+
+    return { apply, sync: render };
   })();
   // The view is built again on every mount, so the bar is put back each time.
   const mountAetherView = aetherView.mount;
@@ -2841,6 +2927,7 @@
     for (const b of document.querySelectorAll('#views button')) b.setAttribute('aria-pressed', String(b.dataset.view === name));
     positionViewSelector();
     views[name].mount($('view'));
+    aetherAsk.sync();
     if (wipeReady && previous !== name) playWipe();
     wipeReady = true;
   }
@@ -2941,7 +3028,7 @@
     if (Date.now() - ts > 60000) return; // minutes old: a replay, not news
     if (ev.kind === 'permission.request') { chime.play('attention'); attentionAt = Date.now(); return; }
     if (pausedNow || ev.actor || ev.actorId || ev.parentSessionId) return; // sub-agents and paused views stay quiet
-    if (ev.kind === 'turn.end') chime.play('done');
+    if (ev.kind === 'turn.end') { chime.play('done'); aetherView.taskDone({ sessionId: ev.sessionId }); }
     else if (ev.kind === 'error') chime.play('fail');
   }
   const pendingAsks = () => [...store.values()].reduce((n, a) => n + a.perms.filter((p) => !p.resolved).length, 0);
@@ -4388,7 +4475,7 @@
     await tauri.event.listen('observer://status', (e) => { observerEvents++; setObserverView(e.payload); });
     // The observer restarted or cleared: its history arrives again, so drop ours. Not `clear_events`: that would wipe the observer's store.
     await tauri.event.listen('radar://events-reset', () => { resetAll(); schedule(); });
-    await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherView.onEvent(e.payload); });
+    await tauri.event.listen('aether://event', (e) => { aetherPending.apply(e.payload); aetherAsk.apply(e.payload); aetherView.onEvent(e.payload); });
     if (verifyReceipts) {
       await tauri.event.listen('verify://receipt', (e) => verifyReceipts.onReceipt(e.payload));
       await tauri.event.listen('verify://state', (e) => verifyReceipts.onState(e.payload));

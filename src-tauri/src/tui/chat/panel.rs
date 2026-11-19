@@ -1276,6 +1276,13 @@ impl Panel {
         self.queue.len()
     }
 
+    /// A root session finished its task (`finished`): a card of its own at the bottom of the conversation, and the view
+    /// with it. Not a message: the model never sees it and `/retry` is unaffected.
+    pub(in crate::tui) fn note_done(&mut self, who: &str, project: &str) {
+        self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned() });
+        self.rendered.take();
+    }
+
     /// The queue waits for the answer to a question, not for a turn (S14).
     pub(in crate::tui) fn queue_paused(&self) -> bool {
         self.turn.is_none() && !self.queue.is_empty() && self.question_waits()

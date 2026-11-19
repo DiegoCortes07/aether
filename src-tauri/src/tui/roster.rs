@@ -70,6 +70,8 @@ const GAP_Y: usize = 1;
 const NO_ROLE: &str = "subagente";
 /// The «unread» dot (terminal-manager S8): what the session did since the user last selected it is not seen yet.
 pub(super) const UNREAD: &str = "•";
+/// The check of a root session that just finished its task.
+pub(super) const DONE: &str = "✔";
 
 /// One row of the list at a cell of the panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +216,11 @@ pub(super) fn unread() -> Span<'static> {
     Span::styled(UNREAD, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))
 }
 
+/// The mark of a root session that just finished its task: a bold check in the gold nothing else on the radar uses.
+pub(super) fn done() -> Span<'static> {
+    Span::styled(DONE, Style::new().fg(theme::GOLD).add_modifier(Modifier::BOLD))
+}
+
 /// How many sub-agents a session has, while they are not listed under it: quiet, or the colour of the one that needs a
 /// look (a permission wait before an error: it is what stops the work).
 pub(super) fn kids(kids: &[&RadarRow], selected: bool) -> Span<'static> {
@@ -245,6 +252,9 @@ impl Family<'_> {
     /// The marks after the name: the «unread» dot and, closed, the count of its sub-agents.
     fn extras(&self, selected: bool) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
+        if self.row.done {
+            spans.extend([Span::raw(" "), done()]);
+        }
         if self.row.unread {
             spans.extend([Span::raw(" "), unread()]);
         }

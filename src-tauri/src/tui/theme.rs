@@ -54,6 +54,8 @@ pub(super) const FOCUS: Color = Color::Rgb(188, 150, 255);
 pub(super) const CYAN: Color = Color::Rgb(100, 220, 255);
 pub(super) const EMERALD: Color = Color::Rgb(52, 211, 153);
 pub(super) const AMBER: Color = Color::Rgb(251, 191, 36);
+/// A root session that just finished its task: nothing else on the radar is this pale gold (amber is «waiting»).
+pub(super) const GOLD: Color = Color::Rgb(255, 214, 120);
 pub(super) const RUBY: Color = Color::Rgb(248, 113, 113);
 /// AETHER's own hue.
 pub(super) const LAVENDER: Color = Color::Rgb(196, 167, 255);

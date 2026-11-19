@@ -137,6 +137,8 @@ const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra v
 const QUEUE_HEAD: &str = "en cola";
 /// Queued messages drawn one per row; the rest are counted.
 const QUEUE_ROWS: usize = 3;
+/// Rows of the panel one queued message may take: its own words, wrapped, before it is cut with «…».
+const QUEUE_TEXT_ROWS: usize = 4;
 
 /// How the newest confirmation card says it is answered (terminal-manager S14). The panel sets it from the engine's
 /// question once no turn runs (`Panel::poll`); every older card is `Closed`.
@@ -162,6 +164,9 @@ pub(super) enum Entry {
     Tool { tool: String, ok: bool },
     Confirm { title: String, what: String, danger: Vec<String> },
     Notice(String),
+    /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
+    /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
+    Done { who: String, project: String },
     Error(String),
     /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
     /// never stored with the conversation and never sent to the model.
@@ -257,6 +262,7 @@ impl Log {
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
             Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
             Entry::Notice(t) => Entry::Notice(clean(t)),
+            Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
@@ -784,6 +790,28 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card:
     lines
 }
 
+/// The card of a root session that finished its task: a gold bar on every row, the check and who finished in bold, the
+/// project under it. It is the only gold in the chat, so it reads as news at a glance.
+fn done_lines(who: &str, project: &str, inner: usize) -> Vec<Line<'static>> {
+    let accent = theme::GOLD;
+    let bg = theme::mix(NIGHT, accent, 0.14);
+    let on = Style::new().fg(TEXT).bg(bg);
+    let room = inner.saturating_sub(3).max(1);
+    let head = format!("✔ {who} terminó su tarea");
+    let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&head, room).into_iter().map(|l| vec![Span::styled(l, on.fg(accent).add_modifier(Modifier::BOLD))]).collect();
+    if !project.is_empty() {
+        rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+    }
+    let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
+    rows.into_iter().map(|row| {
+        let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
+        let mut spans = vec![margin(), bar.clone()];
+        spans.extend(row);
+        spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
+        Line::from(spans)
+    }).collect()
+}
+
 /// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered.
 fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
@@ -817,6 +845,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
         }
         Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner, card),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
+        Entry::Done { who, project } => done_lines(who, project, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.
@@ -1007,12 +1036,15 @@ fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>
     let (lit, rest): (String, String) = (head.chars().take(count).collect(), head.chars().skip(count).collect());
     let mut lines = vec![Line::from(vec![margin(), Span::styled(lit, base().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(rest, quiet)])];
     for text in queued.iter().take(QUEUE_ROWS) {
-        // The start of its first line, cleaned like every text that reaches the screen.
-        let first: String = text.split('\n').next().unwrap_or_default().chars().take(room + 1).collect();
-        let first = last::sanitize(&first);
-        let more = if text.contains('\n') { " …" } else { "" };
-        let row = super::commands::clip(&format!("  › {}{more}", first.trim()), room);
-        lines.push(Line::from(vec![margin(), Span::styled(row, base().fg(theme::NEUTRAL))]));
+        // What the user typed, wrapped and cleaned like every text that reaches the screen: a queued message is read in
+        // the panel (up to `QUEUE_TEXT_ROWS` rows), not cut to the start of its first line.
+        let wrapped = last::wrap(&last::sanitize(text), room.saturating_sub(4).max(1));
+        let cut = wrapped.len() > QUEUE_TEXT_ROWS;
+        for (i, row) in wrapped.iter().take(QUEUE_TEXT_ROWS).enumerate() {
+            let tail = if cut && i + 1 == QUEUE_TEXT_ROWS { " …" } else { "" };
+            let row = super::commands::clip(&format!("{}{}{tail}", if i == 0 { "  › " } else { "    " }, row.trim_end()), room);
+            lines.push(Line::from(vec![margin(), Span::styled(row, base().fg(theme::NEUTRAL))]));
+        }
     }
     if queued.len() > QUEUE_ROWS {
         lines.push(Line::from(vec![margin(), Span::styled(super::commands::clip(&format!("  … y {} más", queued.len() - QUEUE_ROWS), room), quiet)]));
