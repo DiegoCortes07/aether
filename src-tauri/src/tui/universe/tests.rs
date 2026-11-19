@@ -100,31 +100,71 @@ fn every_palette_char_used_is_mapped_and_the_palette_has_no_duplicates() {
     }
 }
 
-#[test]
-fn the_large_figure_shades_with_lavender_tones_a_bright_core_a_halo_a_ring_and_sparkles() {
-    let colours: Vec<Color> = LARGE.iter().flat_map(|r| r.chars()).filter_map(figure::colour).collect();
-    assert!(colours.contains(&BODY), "the body is #bc96ff");
-    assert!(colours.contains(&RING), "and it has its ring");
-    for ch in ['h', 'p', 's', 'd'] {
-        assert!(LARGE.iter().any(|r| r.contains(ch)), "tone {ch}");
+/// The pixel font the figure spells with: cap height 6, x-height 4 (the last four rows), `#` lit.
+const GLYPHS: [(char, [&str; 6]); 8] = [
+    ('N', ["#..#", "##.#", "##.#", "#.##", "#.##", "#..#"]),
+    ('i', ["#", ".", "#", "#", "#", "#"]),
+    ('k', ["#..", "#..", "#.#", "##.", "#.#", "#.#"]),
+    ('o', ["...", "...", "###", "#.#", "#.#", "###"]),
+    ('l', ["#", "#", "#", "#", "#", "#"]),
+    ('s', ["...", "...", ".##", "#..", "..#", "##."]),
+    ('t', [".#.", ".#.", "###", ".#.", ".#.", "..#"]),
+    ('a', ["...", "...", "##.", ".##", "#.#", "###"]),
+];
+/// The heart beside the name: two lobes and a point, 7×6.
+const HEART: [&str; 6] = [".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."];
+
+/// `word` in `GLYPHS`, one transparent column between letters.
+fn spelled(word: &str) -> Vec<String> {
+    let glyph = |ch: char| GLYPHS.iter().find(|(c, _)| *c == ch).map(|(_, rows)| rows).expect("in the font");
+    (0..6).map(|row| word.chars().map(|ch| glyph(ch)[row]).collect::<Vec<_>>().join(".")).collect()
+}
+
+/// A box of the sprite as a mask: `#` for an opaque pixel, `.` for a transparent one.
+fn mask(sprite: &[&str], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
+    (y..y + h).map(|row| (x..x + w).map(|col| if pixel(sprite, row, col).is_some() { '#' } else { '.' }).collect()).collect()
+}
+
+/// The colours of the opaque pixels inside a box of the sprite.
+fn colours_in(sprite: &[&str], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Color> {
+    (y..y + h).flat_map(|row| (x..x + w).map(move |col| (row, col))).filter_map(|(row, col)| pixel(sprite, row, col)).collect()
+}
+
+/// Checks the sprite draws exactly `words` (each at its top-left pixel, in `BODY`) and the heart (at its top-left pixel,
+/// in `RING` save one lighter shine), and nothing else.
+fn assert_spells(sprite: &[&str], words: &[(&str, usize, usize)], heart: (usize, usize)) {
+    let mut boxes = Vec::new();
+    for &(word, x, y) in words {
+        let want = spelled(word);
+        let area = (x, y, want[0].len(), 6);
+        assert_eq!(mask(sprite, area), want, "{word:?} at ({x}, {y})");
+        assert!(colours_in(sprite, area).iter().all(|c| *c == BODY), "{word:?} is drawn in the lavender body colour");
+        boxes.push(area);
     }
-    assert!(LARGE.iter().any(|r| r.contains('w')), "bright core");
-    assert!(LARGE.iter().any(|r| r.contains('g')) && LARGE.iter().any(|r| r.contains('G')), "two halo tones");
-    assert!(LARGE.iter().any(|r| r.contains('*')), "sparkles");
-    // The light comes from one side, so the lit pixels are not mirrored.
-    let (mut left, mut right) = (0u32, 0u32);
-    for row in LARGE {
-        for (i, ch) in row.chars().enumerate() {
-            if matches!(ch, 'h' | 'w') {
-                if i < 12 {
-                    left += 1;
-                } else {
-                    right += 1;
-                }
-            }
+    let area = (heart.0, heart.1, 7, 6);
+    assert_eq!(mask(sprite, area), HEART, "the heart at {heart:?}");
+    let pinks = colours_in(sprite, area);
+    assert!(pinks.iter().filter(|c| **c == RING).count() >= pinks.len() - 1, "the heart is the ring pink, one shine pixel at most");
+    assert!(!pinks.contains(&BODY), "and never the letters' colour");
+    boxes.push(area);
+    for (row, line) in sprite.iter().enumerate() {
+        for col in 0..line.chars().count() {
+            let inside = boxes.iter().any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row));
+            assert!(inside || pixel(sprite, row, col).is_none(), "nothing else is drawn: pixel ({col}, {row})");
         }
     }
-    assert!(left > right, "lit from the upper left ({left} vs {right})");
+}
+
+#[test]
+fn the_large_figure_spells_nikolsita_in_pixels_over_two_lines_with_a_heart_beside_it() {
+    // «Nikolsita» is 30 pixels wide in this font, more than the 24 of the figure, so it takes two lines: «Nikol» over
+    // «sita», and the heart to their right, centred on them.
+    assert_spells(&LARGE, &[("Nikol", 0, 1), ("sita", 1, 8)], (17, 4));
+}
+
+#[test]
+fn the_small_figure_is_the_initial_with_the_heart_beside_it() {
+    assert_spells(&SMALL, &[("N", 0, 1)], (5, 1));
 }
 
 #[test]
@@ -139,7 +179,7 @@ fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_backgroun
         }
     }
     let colours: Vec<_> = figure::lines(&SMALL).iter().flat_map(|l| l.spans.iter()).filter_map(|s| s.style.fg).collect();
-    assert!(colours.contains(&BODY) && colours.contains(&RING), "the fallback keeps the planet and its ring");
+    assert!(colours.contains(&BODY) && colours.contains(&RING), "the fallback keeps the lavender letter and the pink heart");
 }
 
 #[test]
