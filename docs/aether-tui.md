@@ -16,6 +16,15 @@ in detail. This is process evidence, not invented work or idle telemetry, and do
 not increment observed-work/rest counters. Exited terminals retain their exit code
 and cannot render a stale working-session detail window.
 
+Hosted sessions always use the existing full detail layout, including Subagentes,
+Actividad, Archivos and Mensaje, even before a feed is linked. With no current
+agent reading those windows say `sin observación`, not that no activity exists;
+model and effort remain unknown. The same layout remains available for stale or
+exited hosts without presenting old working telemetry as current. **0** opens the
+Sesión sheet with terminal reference, alias, real cwd and process status (including
+last-known alive/exit values when stale); **1–4** and **Esc** keep their usual
+window navigation. Existing project visibility rules still apply to closed terminals.
+
 Fresh native Claude launches are seeded with `--session-id <uuid>` by the shared
 host and advertise that exact, unprefixed feed ID in `linkedSessionId`. Their
 observed history and subagents therefore join the existing hosted row, never a

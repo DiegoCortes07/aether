@@ -100,6 +100,72 @@ fn model(board: &Board) -> &Model {
     board.content().and_then(|c| c.session.as_ref()).expect("a session is selected")
 }
 
+#[test]
+fn observed_subagent_history_messages_and_files_are_readable_and_scroll_at_narrow_widths() {
+    for (agent, source) in [(Agent::Claude, None), (Agent::Claude, Some("gentle-shell")), (Agent::Codex, None)] {
+        let mut events = vec![ev("orch", Kind::Prompt, 60_000)];
+        for i in 0..30 {
+            let mut e = tool("orch", Kind::ToolStart, 40_000 - i, "Read", Some(&format!("src/observed-{i}.rs")), &format!("r{i}"));
+            e.actor = Some("worker".into()); e.actor_id = Some("worker".into());
+            events.push(e);
+        }
+        events.push(by(tool("orch", Kind::ToolStart, 2_000, "Edit", Some("src/changed.rs"), "edit"), "worker", "worker"));
+        let mut said = by(ev("orch", Kind::Message, 1_000), "worker", "worker");
+        said.text = Some("Observed report api_key=sk-secret1234567890".into());
+        events.push(said);
+        events.push(by(ev("orch", Kind::Message, 500), "worker", "worker"));
+        for e in &mut events {
+            e.agent = agent; e.source = source.map(str::to_owned);
+            // Gentle Shell and native Codex identify child sessions; Claude hooks identify actors.
+            if e.actor_id.is_some() && (source.is_some() || agent == Agent::Codex) {
+                e.session_id = "worker-session".into(); e.parent_session_id = Some("orch".into());
+            }
+        }
+        let mut board = board_of(events.clone());
+        let m = model(&board).clone();
+        let sub = &m.subs[0];
+        for width in [19, 39, 79] {
+            let lines = sub_sheet(sub, width);
+            assert!(lines.iter().all(|l| l.width() <= width), "overflow at {width}");
+            let text = lines.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+            for fact in ["actividad observada", "Read", "changed.rs", "mensajes", "Observed", "el texto no se capturó"] {
+                assert!(text.contains(fact), "missing {fact}: {text}");
+            }
+            assert!(!text.contains("sk-secret1234567890"));
+        }
+        assert!(board.nav.apply(Win::Open(Pane::Subagents), &m, 40, 12));
+        assert!(board.nav.apply(Win::Enter, &m, 40, 12));
+        let before = sheet(&m, &board.nav, 39).body.len();
+        assert!(before > 12);
+        assert!(board.nav.apply(Win::Page(Dir::Down), &m, 40, 12));
+        assert!(board.nav.scroll > 0);
+        // Read the actual terminal output, including content beyond the initial viewport.
+        for (w, h) in [(180, 50), (140, 40), (80, 24)] {
+            let mut board = board_of(events.clone());
+            assert!(board.window(Win::Open(Pane::Subagents), size(w, h)));
+            assert!(board.window(Win::Enter, size(w, h)));
+            let mut output = String::new();
+            loop {
+                let (buf, panel) = drawn(&board, w, h, &State::default());
+                output.push_str(&rows(&buf, panel).join(" "));
+                if !board.window(Win::Step(Dir::Down), size(w, h)) { break; }
+            }
+            for fact in ["Read", "changed.rs", "Observed", "mensajes"] { assert!(output.contains(fact), "missing {fact} at {w}x{h}"); }
+            assert!(!output.contains("sk-secret1234567890"));
+        }
+    }
+}
+
+#[test]
+fn subagent_unavailable_evidence_does_not_claim_no_work() {
+    let board = board_of(fleet());
+    let sub = &model(&board).subs[1];
+    let text = sub_sheet(sub, 79).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    for fact in ["sin actividad observada", "sin mensajes observados", "sin archivos observados"] {
+        assert!(text.contains(fact), "missing {fact}: {text}");
+    }
+}
+
 // ---------- T1: the typed data of the selected session ----------
 
 #[test]
@@ -713,7 +779,7 @@ fn the_cursor_moves_in_the_list_and_enter_opens_the_sheet_of_a_subagent() {
     let started = format!("inicio: {}", radar::local(NOW - 40_000, 0));
     let ended = format!("fin: {}", radar::local(NOW - 30_000, 0));
     assert_eq!(
-        rows(&buf, panel)[..16],
+        rows(&buf, panel).iter().take(16).map(|s| s.trim_end_matches('┃').trim_end().to_owned()).collect::<Vec<_>>(),
         [
             "✓ review-risk · modelo sin lectura",
             "terminado · hace <1 min",
@@ -727,7 +793,7 @@ fn the_cursor_moves_in_the_list_and_enter_opens_the_sheet_of_a_subagent() {
             "  sin comandos",
             "",
             "archivos",
-            "  sin archivos",
+            "  sin archivos observados",
             "",
             "subagentes",
             "  ● scout · corriendo · <1 min",
@@ -739,7 +805,7 @@ fn the_cursor_moves_in_the_list_and_enter_opens_the_sheet_of_a_subagent() {
     assert!(board.window(Win::Page(Dir::Up), size(120, 40)) && board.window(Win::Enter, size(120, 40)));
     let (buf, panel) = drawn(&board, 120, 40, &State::default());
     assert!(top_border(&buf, panel).starts_with("╭ Detalle › Subagentes › Explore ─"));
-    let text = rows(&buf, panel);
+    let text: Vec<String> = rows(&buf, panel).iter().map(|s| s.trim_end_matches('┃').trim_end().to_owned()).collect();
     assert_eq!(text[..3], ["● Explore · claude-haiku-5-5", "corriendo · <1 min", "ahora: ejecutando Grep · fn hud"]);
     assert_eq!(text[5..7], ["tarea", "  mapear cómo se dibuja el HUD"]);
     assert_eq!(text[8..10], ["comandos".to_owned(), format!("  {:<45}✓ ok", "rg hud src")]);

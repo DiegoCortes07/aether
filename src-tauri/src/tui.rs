@@ -811,7 +811,8 @@ impl Board {
         // The session model of the detail windows, for the selected session alone (its last message and the engine's
         // reading of its sub-agents included), here where the board already rebuilds on change.
         let session = self.selected_session().filter(|_| self.selected_terminal().is_none_or(|s| s.alive && self.host_current))
-            .and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min));
+            .and_then(|id| detail::Model::build(&self.events, &rows, id, now, coverage, self.offset_min))
+            .or_else(|| self.selected_terminal().map(|s| detail::Model::hosted(s, self.host_current, detail.clone())));
         // The open window stays open across sessions; its cursor and its scroll belong to one and start again with another.
         if let Some(model) = &session {
             let id = self.selection.selected().map(str::to_owned);
@@ -856,6 +857,59 @@ impl Board {
 mod tests_hosted {
     use super::*;
     use crate::terminal::protocol::SessionInfo;
+
+    #[test]
+    fn host_only_detail_keeps_windows_sheet_alias_and_truthful_lifecycle() {
+        let now = 100_000;
+        let mut host = SessionInfo { id: "detail-host".into(), program: "agy".into(), title: "task".into(),
+            cwd: "C:/work/detail".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        let mut board = Board { coverage: Some(Coverage::Live), ..Board::default() };
+        board.aliases.insert(host.id.clone(), "mi sesión".into());
+        board.sync_hosted(vec![host.clone()], now);
+        for state in ["host-alive", "host-stale", "host-exited"] {
+            if state == "host-stale" { board.host_unavailable(now); }
+            if state == "host-exited" {
+                // Existing project visibility rules still apply: a sibling keeps the closed terminal listed.
+                let mut sibling = AgentEvent::new(crate::model::Agent::Claude, "sibling", now, crate::model::Kind::Prompt);
+                sibling.project = Some(host.cwd.clone());
+                board.events.push(sibling);
+                host.alive = false;
+                host.exit_code = Some(7);
+                board.sync_hosted(vec![host.clone()], now);
+            }
+            board.selection.select_id("t-detail-host", &board.ids);
+            board.rebuild(now);
+            assert_eq!(board.selected_terminal().unwrap().id, host.id);
+            let content = board.content().unwrap();
+            let model = content.session.as_ref().expect("host-only sessions have full detail").clone();
+            assert_eq!(model.state, state);
+            assert!(model.model.is_none() && model.effort.is_none());
+            assert!(model.open.is_empty() && model.subs.is_empty() && model.files.is_empty());
+            assert!(model.message.placeholder);
+            assert!(content.radar.iter().any(|s| s.contains("mi sesión")));
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(180, 50)).unwrap();
+            terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+            let text = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>();
+            for label in ["Subagentes", "Actividad", "Archivos", "Mensaje", "modelo sin lectura", "sin observación"] {
+                assert!(text.contains(label), "missing {label}: {text}");
+            }
+            for pane in [keys::Pane::Session, keys::Pane::Subagents, keys::Pane::Activity, keys::Pane::Files, keys::Pane::Message] {
+                assert!(board.nav.apply(keys::Win::Open(pane), &model, 80, 30));
+                board.rebuild(now);
+                terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();
+                let text = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>();
+                if pane == keys::Pane::Session {
+                    for fact in ["t-detail-host", "mi sesión", "C:/work/detail"] { assert!(text.contains(fact), "{text}"); }
+                    if state == "host-exited" { assert!(text.contains("exitCode: Some(7)"), "{text}"); }
+                    if state == "host-stale" { assert!(text.contains("último alive=true"), "{text}"); }
+                } else { assert!(text.contains("sin observación"), "{text}"); }
+                let model = board.content().unwrap().session.as_ref().unwrap().clone();
+                assert!(board.nav.apply(keys::Win::Back, &model, 80, 30));
+                board.rebuild(now);
+            }
+        }
+    }
 
     #[test]
     fn fresh_native_launch_snapshot_keeps_observed_history_and_exact_target() {
@@ -958,7 +1012,8 @@ mod tests_hosted {
         assert_eq!(board.rows.iter().find(|r| r.id == "feed-console").unwrap().state, "host-stale");
         let content = board.content().unwrap();
         assert!(content.header.as_ref().unwrap().contains("host sin observación actual"));
-        assert!(content.session.is_none());
+        assert_eq!(content.session.as_ref().unwrap().state, "host-stale");
+        assert!(!content.session.as_ref().unwrap().telemetry);
         assert!(content.detail.iter().any(|s| s.contains("último alive=true")));
         assert_eq!(board.rows.len(), 2, "stale evidence retains the target");
         assert!(board.sync_hosted(vec![host], now), "same facts restore current coverage");
@@ -1011,7 +1066,11 @@ mod tests_hosted {
         assert_eq!(board.rows.iter().find(|r| r.id == "feed-1").unwrap().state, "host-exited");
         assert!(board.content().unwrap().detail.iter().any(|s| s.contains("7")));
         assert_eq!(board.selected_terminal().unwrap().id, "host-1");
-        assert!(board.content().unwrap().session.is_none(), "a dead process must not render stale working telemetry");
+        let model = board.content().unwrap().session.as_ref().unwrap().clone();
+        assert_eq!(model.state, "host-exited");
+        assert!(!model.telemetry && model.open.is_empty(), "a dead process must not render stale working telemetry");
+        assert!(board.nav.apply(keys::Win::Open(keys::Pane::Session), &model, 80, 30));
+        board.rebuild(now);
         assert_eq!(board.content().unwrap().stats.working, 0);
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 44)).unwrap();
         terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();

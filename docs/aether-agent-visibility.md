@@ -1,5 +1,35 @@
 # Hiding and deleting agents
 
+## Observed subagent work in the terminal
+
+In Aether TUI, open **1 · Subagentes**, select with **↑/↓**, then **Enter**
+(or click the row) to open the full subagent sheet. **↑/↓**, **PgUp/PgDn**
+and the wheel scroll it; **Esc** returns to the list. The sheet keeps the
+existing task, state, commands, files and child summaries, followed by:
+
+- **actividad observada**: the newest 24 tool starts/ends, including reads,
+  searches and edits, with observed time and tool-reported outcome;
+- **mensajes**: the newest six assistant messages, up to 2,000 characters each.
+
+These are bounded observations, not a complete transcript or proof that an edit
+succeeded. Tool output and reasoning are not promoted to assistant messages.
+Existing redaction and terminal sanitization apply. Narrow sheets wrap the new
+content and use the existing scroll, rather than shrinking it to a summary.
+
+Gentle Shell child sessions and Claude's in-session actors use the same
+`AgentEvent` → `agents::observed` → detail path. Codex child sessions use their
+observed parent link too. Native Codex shell argument objects may carry the
+command in captured text rather than `detail`: only `cmd`/`command` is extracted,
+never the raw object. No adapter or capture policy is changed by this view.
+
+**Missing rendering is not missing capture:** an observed assistant message with
+no text says `el texto no se capturó`; no message evidence says
+`sin mensajes observados`. Likewise, `sin actividad observada` and
+`sin archivos observados` do not claim that the worker did nothing. Capture-off,
+missing parent/actor links, older events outside the retained window, and provider
+fields not emitted by the existing capture cannot be reconstructed by the TUI.
+
+
 An agent is identified by its `session_id`. The flag lives in the table `hidden_agents`
 (`session_id`, `hidden_at`, `deleted`) of `radar_memory.db`, created with `CREATE TABLE IF NOT EXISTS`;
 no existing table changes.

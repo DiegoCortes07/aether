@@ -55,6 +55,8 @@ struct Act {
     label: Option<String>,
     cmds: Vec<Cmd>,
     files: Vec<String>,
+    activity: Vec<Activity>,
+    messages: Vec<Message>,
 }
 
 fn is_shell(tool: &str) -> bool {
@@ -71,6 +73,15 @@ fn launches_subagent(tool: &str) -> bool {
     t == "task" || t == "agent" || t.contains("subagent")
 }
 
+/// Native Codex captures function arguments in text, not detail. Extract only the shell command;
+/// never promote arbitrary tool output, opaque blocks or whole argument objects into activity prose.
+fn activity_detail(e: &AgentEvent) -> Option<String> {
+    if let Some(detail) = &e.detail { return Some(clean(detail, 160)); }
+    if e.kind != Kind::ToolStart || e.agent != crate::model::Agent::Codex || !is_shell(e.tool.as_deref().unwrap_or("")) { return None; }
+    let args: Value = serde_json::from_str(e.text.as_deref()?).ok()?;
+    args.get("cmd").or_else(|| args.get("command")).and_then(Value::as_str).map(|s| clean(s, 160))
+}
+
 fn act(events: &[&AgentEvent]) -> Act {
     let mut a = Act { first_ts: events.first().map_or(0, |e| e.ts), ..Act::default() };
     for e in events {
@@ -79,6 +90,14 @@ fn act(events: &[&AgentEvent]) -> Act {
         if e.model.is_some() { a.model = e.model.clone(); }
         if a.label.is_none() { a.label = e.actor.clone(); }
         let tool = e.tool.as_deref().unwrap_or("tool");
+        if matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) {
+            a.activity.push(Activity { ts: e.ts, tool: clean(tool, 40), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) });
+            if a.activity.len() > 24 { a.activity.remove(0); }
+        }
+        if e.kind == Kind::Message {
+            a.messages.push(Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) });
+            if a.messages.len() > 6 { a.messages.remove(0); }
+        }
         match e.kind {
             Kind::SessionEnd | Kind::SubagentEnd => { a.ended = Some(e.status); a.open.clear(); }
             Kind::Prompt => {
@@ -412,6 +431,23 @@ pub(crate) struct Command {
     pub(crate) running: bool,
 }
 
+/// Bounded observed tool history, including non-shell tools. Never includes raw tool payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Activity {
+    pub(crate) ts: u64,
+    pub(crate) tool: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) ended: bool,
+    pub(crate) ok: Option<bool>,
+}
+
+/// An assistant message, not tool output or reasoning. None means a message was seen without captured text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Message {
+    pub(crate) ts: u64,
+    pub(crate) text: Option<String>,
+}
+
 /// One sub-agent, with the fields `agent_status` reports for it and decided by the same helpers (`act`, `state`,
 /// `executing`, `linked_brief`), so the terminal and AETHER never disagree about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,6 +470,8 @@ pub(crate) struct SubAgent {
     pub(crate) last_ms: u64,
     pub(crate) files: Vec<String>,
     pub(crate) commands: Vec<Command>,
+    pub(crate) activity: Vec<Activity>,
+    pub(crate) messages: Vec<Message>,
     pub(crate) subagents: Vec<SubAgent>,
 }
 
@@ -493,6 +531,8 @@ fn seen(id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64
         last_ms: a.last_ts,
         files: files(a, &[]),
         commands: seen_commands(a),
+        activity: a.activity.clone(),
+        messages: a.messages.clone(),
         subagents,
     }
 }

@@ -491,6 +491,85 @@ fn a_session_lists_its_own_open_tools_and_its_commands_with_what_the_tool_report
 }
 
 #[test]
+fn detailed_observation_is_bounded_redacted_and_keeps_parallel_streams_separate() {
+    for agent in [Agent::Claude, Agent::Codex] {
+        for child in [false, true] {
+            let mut events = vec![prompt(agent, "root", 1, None)];
+            let scope = |mut e: AgentEvent| {
+                if child { e.session_id = "kid".into(); e.parent_session_id = Some("root".into()); e.source = Some("gentle-shell".into()); }
+                else { e.actor_id = Some("kid".into()); e.actor = Some("worker".into()); }
+                e
+            };
+            for i in 0..30 {
+                events.push(scope(tool_start(agent, "root", 100 + i, "Read", Some(&format!("src/{i}.rs")), None, &format!("c{i}"))));
+            }
+            events.push(scope(tool_end(agent, "root", 200, "Read", "c29", Status::Error, Some("private tool output"))));
+            for i in 0..8 {
+                let mut msg = ev(agent, "root", 300 + i, Kind::Message);
+                msg.text = Some(format!("report-{i} api_key=sk-secret1234567890 {}", "x".repeat(3000)));
+                events.push(scope(msg));
+            }
+            events.push(scope(ev(agent, "root", 400, Kind::Message)));
+            let mut parent = ev(agent, "root", 500, Kind::Message);
+            parent.text = Some("parent-only".into()); events.push(parent);
+            let o = seen(&events, "root", NOW);
+            let s = &o.subagents[0];
+            assert_eq!(s.activity.len(), 24);
+            assert_eq!(s.activity[0].detail.as_deref(), Some("src/7.rs"));
+            assert_eq!((s.activity[23].ended, s.activity[23].ok), (true, Some(false)));
+            assert_eq!(s.messages.len(), 6);
+            assert!(s.messages[0].text.as_ref().unwrap().starts_with("report-3"));
+            assert!(s.messages.iter().all(|m| m.text.as_ref().is_none_or(|t| t.chars().count() <= 2000)));
+            assert!(s.messages[5].text.is_none(), "capture unavailable, not an invented report");
+            let dump = format!("{s:?}");
+            for forbidden in ["parent-only", "private tool output", "sk-secret1234567890"] { assert!(!dump.contains(forbidden)); }
+            assert!(s.files.is_empty(), "reading a path is not editing it");
+            assert_eq!(s.open.as_ref().unwrap().detail, "src/28.rs", "existing call correlation is preserved");
+        }
+    }
+}
+
+#[test]
+fn codex_argument_capture_is_rendered_as_allowlisted_activity_not_raw_payload() {
+    let events = vec![prompt(Agent::Codex, "root", 1, None),
+        child_of(tool_start(Agent::Codex, "kid", 2, "exec_command", None,
+            Some(r#"{"cmd":"cargo test","secret":"do not display","signature":"opaque"}"#), "c1"), "root")];
+    let o = seen(&events, "root", NOW);
+    assert_eq!(o.subagents[0].activity[0].detail.as_deref(), Some("cargo test"));
+    assert!(!format!("{:?}", o.subagents[0].activity).contains("do not display"));
+}
+
+#[test]
+fn provider_fixtures_reach_observed_detail_without_new_capture() {
+    let adapter = crate::adapters::claude::ClaudeAdapter::new();
+    let mut events = vec![prompt(Agent::Claude, "root", 1, None)];
+    for payload in [
+        json!({"hook_event_name":"PreToolUse","session_id":"root","agent_id":"kid","agent_type":"worker","tool_name":"Edit","tool_use_id":"edit","tool_input":{"file_path":"src/fixture.rs"}}),
+        json!({"hook_event_name":"PostToolUse","session_id":"root","agent_id":"kid","tool_name":"Edit","tool_use_id":"edit"}),
+    ] { events.push(adapter.normalize_with(&payload, T0 + 1000, true).unwrap()); }
+    let s = seen(&events, "root", NOW).subagents.remove(0);
+    assert_eq!(s.files, ["src/fixture.rs"]);
+    assert_eq!(s.activity.len(), 2);
+    assert_eq!(s.activity[1].ok, Some(true));
+    assert!(s.messages.is_empty(), "hooks did not supply an assistant message");
+    for provider in ["anthropic", "openai-codex"] {
+        let mut parser = crate::pi_session::PiParser::new("kid");
+        let fixture = json!({"type":"message","message":{"role":"assistant","provider":provider,"model":"fixture-model","stopReason":"toolUse","content":[
+            {"type":"text","text":"provider report"},
+            {"type":"thinking","thinking":"private reasoning"},
+            {"type":"toolCall","id":"edit","name":"edit","arguments":{"path":"src/fixture.rs"}}
+        ]}});
+        let mut events = vec![prompt(Agent::Claude, "root", 1, None)];
+        events.extend(parser.parse_line(&fixture.to_string(), T0 + 2000, true).into_iter().map(|mut e| { e.parent_session_id = Some("root".into()); e }));
+        let s = seen(&events, "root", NOW).subagents.remove(0);
+        assert_eq!(s.messages[0].text.as_deref(), Some("provider report"));
+        assert_eq!(s.files, ["src/fixture.rs"]);
+        assert_eq!(s.activity.len(), 1);
+        assert!(!format!("{s:?}").contains("private reasoning"));
+    }
+}
+
+#[test]
 fn a_session_nobody_observed_is_none_not_an_empty_answer() {
     let events = claude_events(true);
     assert_eq!(observed(&events, &assistant::session_rows(&events), "nope", NOW), None);
