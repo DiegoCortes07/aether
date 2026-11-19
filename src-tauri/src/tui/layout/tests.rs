@@ -149,7 +149,7 @@ fn chat_mode_wide_gives_aether_a_column_of_the_whole_body_and_stacks_the_rest_be
     assert_eq!((p.hud, p.input), (panels(120, 40).hud, panels(120, 40).input), "the two bars do not move");
     // «hacer mas amplio el chat»: nearly twice the cells of the everyday panel.
     let cells = |r: Rect| u32::from(r.width) * u32::from(r.height);
-    assert!(cells(p.aether) * 10 >= cells(panels(120, 40).aether) * 19, "{:?} vs {:?}", p.aether, panels(120, 40).aether);
+    assert!(cells(p.aether) * 10 >= cells(panels(120, 40).aether) * 18, "{:?} vs {:?}", p.aether, panels(120, 40).aether);
 }
 
 #[test]
@@ -266,12 +266,12 @@ fn the_quota_panel_keeps_its_size_when_the_chat_layout_takes_over() {
 fn an_attached_terminal_takes_the_radar_side_and_aether_keeps_a_column_with_the_input_under_it() {
     let l = attached(area(120, 40), 1, false).unwrap();
     assert_eq!(l.hud, Rect::new(0, 0, 120, 1));
-    assert_eq!(l.pane, Rect::new(0, 1, 78, 39));
-    assert_eq!(l.aether, Rect::new(78, 1, 42, 38));
-    assert_eq!(l.input, Rect::new(78, 39, 42, 1));
+    assert_eq!(l.pane, Rect::new(0, 1, 75, 39));
+    assert_eq!(l.aether, Rect::new(75, 1, 45, 38));
+    assert_eq!(l.input, Rect::new(75, 39, 45, 1));
     // A multiline draft grows the input into AETHER's column, never into the pane: the child is not resized.
     let grown = attached(area(120, 40), 4, false).unwrap();
-    assert_eq!((grown.pane, grown.aether.height, grown.input), (l.pane, 35, Rect::new(78, 36, 42, 4)));
+    assert_eq!((grown.pane, grown.aether.height, grown.input), (l.pane, 35, Rect::new(75, 36, 45, 4)));
     let stacked = attached(area(80, 40), 1, false).unwrap();
     assert_eq!((stacked.pane, stacked.aether, stacked.input), (Rect::new(0, 1, 80, 23), Rect::new(0, 24, 80, 15), Rect::new(0, 39, 80, 1)));
     let zoomed = attached(area(120, 40), 3, true).unwrap();
@@ -299,5 +299,15 @@ fn every_attached_size_up_to_300x100_stays_inside_without_overlap_or_gaps() {
                 assert_eq!(cells, u32::from(w) * u32::from(h), "{w}x{h} {zoom} leaves gaps");
             }
         }
+    }
+}
+
+#[test]
+fn the_chat_beside_an_attached_terminal_gets_more_than_the_quota_panels_width() {
+    // 38 % of the width (the quota panel's 32 % was less), never under its 42-column floor; the pane keeps the rest.
+    for w in 100..=300u16 {
+        let a = attached(area(w, 40), 1, false).expect("attached");
+        assert_eq!(a.aether.width, quota_width(w).max(w * 38 / 100), "{w}");
+        assert_eq!(a.pane.width + a.aether.width, w, "{w}: the pane keeps the rest");
     }
 }

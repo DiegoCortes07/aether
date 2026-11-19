@@ -459,6 +459,24 @@ mod board_tests {
         vec![b, a, t]
     }
 
+    #[test]
+    fn a_root_session_whose_turn_ends_is_marked_on_the_radar_and_reported_once_but_a_session_already_idle_is_not() {
+        let mut working = sessions_at(NOW);
+        let mut board = Board::default();
+        board.sync(Some(feed(working.clone(), 1, Coverage::Live)), NOW);
+        assert!(board.take_finished().is_empty(), "first sight: nothing finished");
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(false));
+        // alpha's turn ends: it goes from running a tool to idle.
+        working.push(ev("alpha", Kind::TurnEnd, NOW + 1_000));
+        board.sync(Some(feed(working, 2, Coverage::Live)), NOW + 1_000);
+        let news = board.take_finished();
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].project.as_deref(), Some("c:/work/one"));
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(true), "the radar row wears the mark");
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "beta" => Some(row.done), _ => None }), Some(false));
+        assert!(board.take_finished().is_empty(), "said once");
+    }
+
     fn drawn_board(board: &Board, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| render_board(f, &State::default(), None, board.content())).unwrap();

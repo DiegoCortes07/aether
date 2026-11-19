@@ -2406,10 +2406,11 @@ fn the_question_keys_are_text_once_something_is_typed_without_an_open_question_i
     s.question = Question::Plain;
     assert_eq!(s.handle(ev(K::Char('y'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr types");
     assert_eq!(s.input, "y");
-    // In navigation `y` keeps copying the last reply (rule 15).
+    // In navigation the question is answered from the radar too (rule 18); `y` copies the last reply only without one.
     let mut s = State::default();
     s.question = Question::Plain;
-    assert_eq!(s.handle(ch('y')), Action::CopyReply);
+    assert_eq!(s.handle(ch('y')), Action::Submit("sí".into()));
+    assert_eq!(State::default().handle(ch('y')), Action::CopyReply);
 }
 
 #[test]
@@ -2858,4 +2859,27 @@ fn ctrl_c_stops_a_running_bang_line_after_clearing_the_input_and_before_the_turn
     assert_eq!(s.handle(ctrl_c()), Action::KillShell, "from the radar too");
     s.shell = false;
     assert_eq!(s.handle(ctrl_c()), Action::QuitArmed, "nothing runs: the quit arms as before");
+}
+
+#[test]
+fn y_and_n_answer_an_open_question_from_the_radar_too_and_keep_their_other_meaning_without_one() {
+    let mut s = State::default();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('y')), Action::Submit("sí".into()), "navigation focus, plain question");
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+    assert_eq!(s.handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::CopyCode, "Y still copies");
+    // A dangerous question takes only n: its phrase is typed in the input, so y is not an answer.
+    let mut s = State::default();
+    s.question = Question::Danger;
+    assert_eq!(s.handle(ch('y')), Action::CopyReply);
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+    // No question (or one that no longer applies): the keys are what they always were.
+    let mut s = State::default();
+    assert_eq!(s.handle(ch('y')), Action::CopyReply);
+    assert_eq!(s.handle(ch('n')), Action::Manage(Manage::New));
+    // With a detail window open the window owns the keys.
+    let mut s = State::default();
+    s.question = Question::Plain;
+    s.window = true;
+    assert_ne!(s.handle(ch('y')), Action::Submit("sí".into()));
 }

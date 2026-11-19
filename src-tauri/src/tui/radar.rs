@@ -131,6 +131,9 @@ pub(super) struct RadarRow {
     /// The name this computer gave its hosted terminal (`/alias`, `r`; terminal-manager S8), already one clean line:
     /// the list draws it after the program's name. `radar_rows` leaves it empty; the board fills it (`Board::rebuild`).
     pub(super) alias: Option<String>,
+    /// This root session just finished a task (its turn ended; `Board::note_finished`) and has not worked since: the list
+    /// draws a check beside its name. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
+    pub(super) done: bool,
 }
 
 impl RadarRow {
@@ -264,6 +267,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 role: None,
                 unread: false,
                 alias: None,
+                done: false,
             }
         })
         .collect();
@@ -329,7 +333,7 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
-            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None,
+            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None, done: false,
         });
     }
 }

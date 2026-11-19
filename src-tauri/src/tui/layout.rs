@@ -30,6 +30,13 @@ fn quota_width(width: u16) -> u16 {
     (width * 32 / 100).max(QUOTA_MIN_WIDTH)
 }
 
+/// Share of the width the detail takes in the everyday wide layout; AETHER, beside it, gets the rest. The detail's grid
+/// needs 40 columns and its text is laid out for the width this gives it, so it stays as it was.
+const DETAIL_SHARE: u16 = 45;
+/// Share of the width AETHER's column takes beside an attached terminal, from the quota panel's width up: the pane keeps
+/// the rest.
+const ATTACHED_SHARE: u16 = 38;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Panels {
     pub(crate) hud: Rect,
@@ -50,7 +57,7 @@ pub(crate) enum Screen {
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 4 rows, one for each of four stacked panels.
 /// Wide (width ≥ 100): a top band of 9/20 of the body rows (room for the project cards) holds the radar (left) and the quota
 /// panel (right, `quota_width`: 32 % of the width, never under `QUOTA_MIN_WIDTH` columns, so the radar keeps 56 inner
-/// cells at 100 columns); below it the detail (left, 45 % of the width) and AETHER (right, the rest), both with the
+/// cells at 100 columns); below it the detail (left, `DETAIL_SHARE` % of the width) and AETHER (right, the rest), both with the
 /// remaining height.
 /// Stacked (width < 100): radar, quota, detail, AETHER top to bottom, full width. The quota band is `QUOTA_BAND` rows (borders plus a
 /// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
@@ -101,7 +108,7 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
         )
     } else if width >= WIDE_FROM {
         let top = bh * 9 / 20;
-        let left = width * 45 / 100;
+        let left = width * DETAIL_SHARE / 100;
         let side = quota_width(width);
         (
             Rect::new(x, by, width - side, top),
@@ -173,7 +180,9 @@ pub(crate) fn attached(area: Rect, input_rows: u16, zoom: bool) -> Option<Attach
         return Some(Attached { hud, pane: Rect::new(x, by, width, bh - 1), aether: Rect::default(), input: Rect::new(x, by + bh - 1, width, 1) });
     }
     if width >= WIDE_FROM {
-        let side = quota_width(width);
+        // The column is `ATTACHED_SHARE` of the screen at least (never narrower than the quota panel is): the chat beside
+        // a terminal needs room to read, and the pane keeps the rest.
+        let side = quota_width(width).max(width * ATTACHED_SHARE / 100);
         // AETHER keeps its border and one row of conversation.
         let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(bh - 3);
         return Some(Attached {

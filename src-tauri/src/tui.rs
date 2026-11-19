@@ -21,6 +21,7 @@ mod chat;
 mod clipboard;
 mod commands;
 mod detail;
+mod finished;
 mod guard;
 mod help;
 mod hud;
@@ -167,6 +168,15 @@ trait Stop {
     fn chat_parts(&self) -> Option<assistant::Parts> { None }
     /// The observer's feed coverage for the chat; `None` reads «sin datos».
     fn chat_feed(&self) -> Option<crate::agent_feed::worker::CoverageSnapshot> { None }
+}
+
+/// Tells the chat which root sessions just finished a task, named as the radar names them.
+fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
+    for n in news {
+        let who = theme::display_name(&n.agent, n.source.as_deref());
+        let project = n.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default();
+        panel.note_done(who, &project);
+    }
 }
 
 /// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
@@ -354,6 +364,8 @@ struct Board {
     /// the ones whose activity moved since the user last selected them or had their terminal open (terminal-manager S8).
     seen: std::collections::HashMap<String, (u64, &'static str)>,
     unread: HashSet<String>,
+    /// The root sessions that just finished a task: a check on the radar and one line in the chat (`finished`).
+    finished: finished::Tracker,
     /// The host id of the terminal attached in a pane: the user is looking at it, so it is never unread.
     watching: Option<String>,
     /// The window `n` opened over the radar (terminal-manager S8), while it is open: it takes every key.
@@ -681,6 +693,11 @@ impl Board {
         self.unread.retain(|id| present.contains(id));
     }
 
+    /// The root sessions that finished a task since the last call, ready for the chat to say.
+    fn take_finished(&mut self) -> Vec<finished::News> {
+        self.finished.take()
+    }
+
     /// Folds or unfolds the group of the selected line and leaves the selection on its header (a session of a group
     /// that just folded is no longer displayed). False when nothing is selected.
     fn toggle_group(&mut self) -> bool {
@@ -754,6 +771,7 @@ impl Board {
         // Every root session's activity is noted, the ones about to leave the radar included: one that comes back
         // says it moved.
         self.note_activity(&radar.rows, &rows);
+        self.finished.observe(&radar.rows, now);
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();
@@ -785,6 +803,7 @@ impl Board {
         for line in &mut tree {
             if let tree::TreeLine::Session { row, .. } = line {
                 row.unread = self.unread.contains(&row.id);
+                row.done = self.finished.marked(&row.id);
                 let host = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id);
                 row.alias = host.and_then(|s| self.aliases.get(&s.id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).filter(|name| !name.is_empty());
             }
@@ -1919,6 +1938,7 @@ where
                 board.sync(mirror(board.key()), crate::collector::now_ms());
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
+                    say_finished(panel, board.take_finished());
                     panel.poll();
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
@@ -1961,6 +1981,7 @@ where
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
+                    say_finished(panel, board.take_finished());
                     let polled = panel.poll();
                     chat = panel.animate() || polled;
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;

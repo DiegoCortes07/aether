@@ -174,12 +174,12 @@ fn an_enter_during_a_turn_is_queued_shown_under_the_conversation_and_sent_in_ord
     assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "a queued message is not in the conversation until it is sent");
     let all = all_text(120, 40, &panel);
     assert!(all.contains("en cola (2) · ↑ edita el último"), "{all}");
-    assert!(all.contains("› dos …") && all.contains("› tres") && !all.contains("segunda línea"), "the first line of each: {all}");
+    assert!(all.contains("› dos") && all.contains("segunda línea") && all.contains("› tres"), "each one in full, wrapped: {all}");
     // The queue sits under the live row of the running turn.
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let live = text.iter().position(|r| r.contains("Escuchando…")).expect("the live row");
-    assert!(text[live + 1].contains("en cola (2)") && text[live + 2].contains("› dos") && text[live + 3].contains("› tres"), "{text:#?}");
+    assert!(text[live + 1].contains("en cola (2)") && text[live + 2].contains("› dos") && text[live + 3].contains("segunda línea") && text[live + 4].contains("› tres"), "{text:#?}");
     // The first turn ends: the oldest queued message goes, through the very path of Enter.
     fake.release.send(Ok(())).unwrap();
     wait_until(&mut panel, || said(&fake).len() == 2);
@@ -2467,4 +2467,31 @@ fn the_chat_search_counts_again_when_new_content_arrives() {
         drop(drawn(80, 24, &panel));
         assert_eq!(panel.find_status().map(|(_, total)| total), Some(n + 2), "after «{text}»");
     }
+}
+
+#[test]
+fn a_root_session_that_finished_is_told_in_a_gold_card_that_is_not_a_message() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.note_done("Claude", "blog");
+    assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, project }) if who == "Claude" && project == "blog"));
+    let (rows, _) = screen(100, 20, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let head = text.iter().position(|r| r.contains("✔ Claude terminó su tarea")).unwrap_or_else(|| panic!("{text:#?}"));
+    assert!(text[head + 1].contains("proyecto blog"), "{text:#?}");
+    let gold = rows[head].iter().find(|c| c.symbol() == "✔").map(|c| c.fg);
+    assert_eq!(gold, Some(crate::tui::theme::GOLD), "the head is the gold nothing else in the chat uses");
+    // Not a message of the user's nor of the model's: nothing was said and `/copy` has nothing to take.
+    assert!(fake.said.lock().unwrap().is_empty());
+    assert!(panel.log().replies().is_empty());
+    assert!(!panel.busy());
+}
+
+#[test]
+fn a_finished_card_with_no_project_says_only_who_and_a_long_name_wraps() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.note_done("Gentle Shell con un nombre muy muy largo para que no quepa en una sola fila del panel", "");
+    let all = all_text(60, 20, &panel);
+    assert!(all.contains("✔ Gentle Shell"), "{all}");
+    assert!(all.contains("fila del panel"), "the whole name is there, wrapped: {all}");
+    assert!(!all.contains("proyecto"), "{all}");
 }
