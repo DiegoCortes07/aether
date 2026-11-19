@@ -22,7 +22,7 @@ fn wide_120x40_is_a_radar_and_quota_band_over_detail_45_and_aether_55() {
     assert_eq!(p.quota, Rect::new(78, 1, 42, 17));
     assert_eq!(p.detail, Rect::new(0, 18, 54, 21));
     assert_eq!(p.aether, Rect::new(54, 18, 66, 21));
-    assert_eq!(p.input, Rect::new(0, 39, 120, 1));
+    assert_eq!(p.input, Rect::new(0, 39, 120, 1), "everyday the bar is the row of the radar's keys, the whole width");
 }
 
 #[test]
@@ -145,8 +145,9 @@ fn chat_mode_wide_gives_aether_a_column_of_the_whole_body_and_stacks_the_rest_be
     assert_eq!(p.aether, Rect::new(42, 1, 78, 38));
     assert_eq!(p.radar, Rect::new(0, 1, 42, 10));
     assert_eq!(p.quota, Rect::new(0, 11, 42, 17));
-    assert_eq!(p.detail, Rect::new(0, 28, 42, 11));
-    assert_eq!((p.hud, p.input), (panels(120, 40).hud, panels(120, 40).input), "the two bars do not move");
+    assert_eq!(p.detail, Rect::new(0, 28, 42, 12));
+    assert_eq!(p.input, Rect::new(42, 39, 78, 1), "the bar is the foot of the chat column");
+    assert_eq!(p.hud, panels(120, 40).hud, "the HUD does not move");
     // «hacer mas amplio el chat»: nearly twice the cells of the everyday panel.
     let cells = |r: Rect| u32::from(r.width) * u32::from(r.height);
     assert!(cells(p.aether) * 10 >= cells(panels(120, 40).aether) * 18, "{:?} vs {:?}", p.aether, panels(120, 40).aether);
@@ -218,10 +219,15 @@ fn the_input_bar_grows_one_row_per_line_up_to_six_taken_from_the_body() {
         for rows in 0..=9u16 {
             let Screen::Panels(p) = layout_with(area(120, 40), chat, rows) else { panic!("{rows}") };
             let grown = rows.clamp(1, INPUT_MAX_ROWS);
-            assert_eq!(p.input, Rect::new(0, 40 - grown, 120, grown), "chat {chat}, {rows} rows: the bar ends at the bottom");
+            // Chatting, wide, the bar is the foot of AETHER's column and the detail beside it runs to the bottom; otherwise the bar
+            // is the whole bottom row and the body ends right above it.
+            let x = if chat { p.aether.x } else { 0 };
+            assert_eq!(p.input, Rect::new(x, 40 - grown, 120 - x, grown), "chat {chat}, {rows} rows: the bar ends at the bottom");
             assert_eq!(p.hud, one.hud, "the HUD does not move");
-            let bottom = [p.radar, p.quota, p.detail, p.aether].iter().map(|r| r.y + r.height).max().unwrap();
+            assert_eq!(p.aether.y + p.aether.height, p.input.y, "chat {chat}, {rows} rows: the chat ends right above the bar");
+            let bottom = [p.radar, p.quota, p.aether].iter().map(|r| r.y + r.height).max().unwrap();
             assert_eq!(bottom, p.input.y, "chat {chat}, {rows} rows: the body ends right above the bar");
+            assert_eq!(p.detail.y + p.detail.height, if chat { 40 } else { p.input.y }, "chat {chat}, {rows} rows: the detail");
         }
         assert_eq!(layout_with(area(120, 40), chat, 1), layout_for(area(120, 40), chat), "one row is the layout as it was");
     }

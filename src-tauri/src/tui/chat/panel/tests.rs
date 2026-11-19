@@ -1858,7 +1858,9 @@ fn verifier_production_history_preserves_draft_through_completed_command() {
     ).unwrap();
     let buf = terminal.backend().buffer();
     let row = (0..120).map(|x| buf[(x, 29)].symbol()).collect::<String>();
-    assert!(row.starts_with(" INPUT  ❯ é draft"), "lost parked draft: {row:?}");
+    // Chatting, the bar is the foot of AETHER's column: the row starts with the detail's border.
+    let bar = row.split_once('╯').map_or(row.as_str(), |(_, rest)| rest);
+    assert!(bar.starts_with(" INPUT  ❯ é draft"), "lost parked draft: {row:?}");
     assert_eq!(*fake.said.lock().unwrap(), ["prior"]);
 }
 

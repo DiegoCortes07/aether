@@ -73,7 +73,8 @@ pub(crate) fn layout(area: Rect) -> Screen {
 /// panel and the detail stack in the left column, which is as wide as the everyday quota panel (`quota_width`, so the
 /// radar keeps at least 40 inner cells, room for a constellation with its alert line). The quota panel keeps its
 /// everyday height too (9/20 of the body), so opening the chat neither squeezes nor reshapes it (tui-five-adjustments
-/// S2); the radar and the detail share the rest, the remainder row to the detail. Stacked: the quota band is the
+/// S2); the radar and the detail share the rest, the remainder row to the detail. The input bar is the foot of AETHER's
+/// column (what is typed is in the chat box, not across the whole screen) and the detail takes the rows beside it. Stacked: the quota band is the
 /// everyday one, AETHER takes half of what it leaves and the radar and the detail share the rest. The same guarantees
 /// hold (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
 #[cfg(test)] // the loop and the mouse go through `layout_with`, with the rows the input bar has
@@ -94,19 +95,25 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
     let Rect { x, y, width, height } = area;
     let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - (MIN_HEIGHT - 1));
     let hud = Rect::new(x, y, width, HUD_ROWS);
-    let input = Rect::new(x, y + height - rows, width, rows);
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - rows);
-    let (radar, quota, detail, aether) = if width >= WIDE_FROM && chat {
+    let wide = width >= WIDE_FROM;
+    // Wide and chatting: the input bar is the foot of AETHER's column, so what is typed is in the chat box (the panel above it
+    // gives the `rows` up) and the detail beside it takes the rows the bar no longer uses. Everyday (the bar then only shows
+    // the keys of the radar, whose whole row is needed) and stacked (AETHER and the bar are both full width) it is the
+    // full-width row at the bottom, as it always was.
+    let mut input = Rect::new(x, y + height - rows, width, rows);
+    let (radar, quota, detail, aether) = if wide && chat {
         let (side, top) = (quota_width(width), bh * 9 / 20);
         let rest = bh - top;
         let upper = rest / 2;
+        input = Rect::new(x + side, y + height - rows, width - side, rows);
         (
             Rect::new(x, by, side, upper),
             Rect::new(x, by + upper, side, top),
-            Rect::new(x, by + upper + top, side, rest - upper),
+            Rect::new(x, by + upper + top, side, rest - upper + rows),
             Rect::new(x + side, by, width - side, bh),
         )
-    } else if width >= WIDE_FROM {
+    } else if wide {
         let top = bh * 9 / 20;
         let left = width * DETAIL_SHARE / 100;
         let side = quota_width(width);
