@@ -2941,6 +2941,26 @@ fn ev(agent: Agent, session: &str, kind: Kind, ts: u64, project: Option<&str>, t
     e
 }
 
+/// odd/tasks/aether-self-sufficient.md S4: an action request is carried out in the same turn up to its confirmation,
+/// never handed back as a menu of investigation steps; the git tools are named where the model learns how to act.
+#[test]
+fn the_rules_tell_aether_to_act_in_the_same_turn_instead_of_asking_where_to_start() {
+    for phrase in [
+        "Act like a senior engineer with your own hands, not a dispatcher",
+        "gather what you need with your tools in this same turn and carry the work as far as your tools go",
+        "Never end a turn asking the user which of your own investigation steps to take first, offering a menu of things you could look at, or announcing that you will look",
+        "Ask the user only for a decision that is genuinely theirs",
+        "For a repository's real state call git_status (with fetch:true when the task is about pushing, pulling or syncing)",
+        "to push branches and open PRs call publish_branches once with every branch that needs it",
+        "Never commit, stash, discard or move the user's uncommitted work",
+        "to run git, read files or act, put the tool (git_status, git, read_file, search, publish_branches, …) in \"calls\"",
+    ] {
+        assert!(RULES.contains(phrase), "missing: {phrase}");
+    }
+    assert!(!RULES.contains("no commands of your own"), "the old rule told the model it could not act at all");
+    assert!(MAX_STEPS >= 10, "room to read state, read history and act in one turn");
+}
+
 #[test]
 fn the_rules_say_there_are_no_native_functions_only_the_json_calls() {
     let r = RULES.to_lowercase();
