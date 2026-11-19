@@ -2763,7 +2763,7 @@ fn first_request_guidance_is_approachable_without_empty_introductions() {
 fn first_request_guidance_explains_observed_failure_impact() {
     let rules = delivered_status_guidance();
     assert!(rules.contains("When observations show an error, a repeated loop or risk, explain the likely impact and recommend one concrete next step"));
-    assert!(rules.contains("label any inference instead of asserting an unobserved cause"));
+    assert!(rules.contains("say in plain words when something is an inference instead of asserting an unobserved cause"));
 }
 
 #[test]
@@ -2773,14 +2773,77 @@ fn first_request_guidance_structures_technical_evidence() {
     assert!(rules.contains("do not turn the answer into a raw log"));
 }
 
+/// odd/tasks/aether-staff-dsml-tui-selection.md S1: answering from World alone is only for greetings, presence or a
+/// World that answers everything; questions about an agent's work always triangulate with Git.
 #[test]
-fn first_request_guidance_stops_snapshot_covered_discovery() {
+fn first_request_guidance_answers_without_tools_only_when_world_suffices() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("For status questions, if the supplied observations answer the requested fields with adequate freshness, reply in this first turn with say and no calls."));
+    assert!(rules.contains("Answer without tools in this first turn only for a greeting, basic presence, or when <world> answers everything requested unambiguously and with adequate freshness."));
     assert!(rules.contains("stale, partial, warming or missing fields remain uncertain"));
-    assert!(rules.contains("Use tools only for a material gap, conflicting evidence, or an explicit request to refresh or inspect more detail"));
+    assert!(rules.contains("use tools only for a material gap, conflicting evidence, or an explicit request to refresh or inspect more detail"));
     assert!(rules.contains("If World lacks adequate recent evidence for a running Pi/Gentle Shell session, fill that gap with session_read"));
+    assert!(!rules.contains("reply in this first turn with say and no calls"), "the old blanket no-tools shortcut is gone");
     assert!(!rules.contains("To learn what a running Pi/Gentle Shell session is doing now, read its recent activity"));
+}
+
+/// S1, S2: what an agent does, its goal, what it delivered or how much it has left needs Git, not only World.
+#[test]
+fn first_request_guidance_triangulates_agent_work_with_git() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("If the user asks what an agent is doing, what its goal is, what it delivered or how much it has left, <world> only gives the immediate pulse and is not enough: triangulate with Git and the workspace artifacts."));
+    for phrase in [
+        "Trajectory and deliverables first: in 1-2 parallel steps (at most 3 calls per step) call git_status on the agent's repository or worktree (its workingDirectory)",
+        r#"git with ["log","-n","5","--stat"], ["diff","--stat"] and, when there are parallel fronts, ["worktree","list"]"#,
+        "If a task document or a key module was just created, read its header with read_file.",
+        "Live pulse as a complement: cross that Git evidence with <world>, mission_status and terminal_agents only to place the current sub-step and to detect blockers (waiting for a confirmation or input, error loops).",
+    ] {
+        assert!(rules.contains(phrase), "missing Staff Engineer step: {phrase}");
+    }
+    // The other two places that used to make World or a terminal tail enough say the same thing now.
+    assert!(rules.contains("it is never the only source for those"), "terminal_agents is the live pulse, not the whole answer");
+    assert!(!rules.contains(r#"use it for "cómo va", "qué está haciendo" and "qué te respondió""#));
+    assert!(rules.contains("for what an agent delivered, its goal or how much it has left, triangulate with Git as in the Staff Engineer diagnosis"));
+    assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
+}
+
+/// S2: scope drift is judged as an engineer would, and progress is a phase of the delivery cycle, never a made-up figure.
+#[test]
+fn staff_engineer_reads_the_architecture_and_reports_a_delivery_phase() {
+    let rules = delivered_status_guidance();
+    for phrase in [
+        "Architectural reading: before warning about scope drift, check whether the edited files are complementary layers of one feature (for example Web UI + Rust TUI, code + tests, or sibling worktrees).",
+        "A build failure or a red test while a milestone is being closed is normal operational friction, not drift.",
+        "never invent percentages or assume unobserved tests; report the real phase of the delivery cycle from Git and code (exploration/design, active implementation, verification/closing tests, or clean tree/ready)",
+        "saying naturally what is verified and what is your phase estimate",
+    ] {
+        assert!(rules.contains(phrase), "missing: {phrase}");
+    }
+}
+
+/// S3: the answer goes from product to detail, in this order.
+#[test]
+fn staff_engineer_answer_goes_from_product_to_detail() {
+    let rules = delivered_status_guidance();
+    let parts = [
+        "the real goal and the big picture (the problem it solves and the active branch or worktree; never open with bash commands)",
+        "what is already delivered (concrete commits with short hash and the value each adds, or closed documents/modules)",
+        "what it is doing now (the milestone in progress and its intent; quote literal commands only for a blocker or a recurring failure)",
+        "the state of the tree and the next step (clean or dirty, whether it needs the user's action or is on its way to closing)",
+    ];
+    let at: Vec<usize> = parts.iter().map(|p| rules.find(p).unwrap_or_else(|| panic!("missing answer part: {p}"))).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "the parts must come in product-to-detail order: {at:?}");
+}
+
+/// S4: no plumbing narration and no defensive template sections; uncertainty in plain Spanish. S5: the honesty rules stay.
+#[test]
+fn staff_engineer_answer_avoids_plumbing_and_defensive_templates() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("Never narrate plumbing micro-commands (sed, temporary scripts, escapes) as if they were the agent's goal."));
+    assert!(rules.contains(r#"Never use bureaucratic templates or defensive sections such as "Lo que no puedo afirmar:", "Lectura de ingeniero (inferencia, no observación):" or "No puedo dártelo con honestidad:"; state any technical uncertainty in direct, natural Spanish."#));
+    // No other rule may ask for the labelled sections S4 forbids.
+    assert!(!rules.contains("label any inference"));
+    assert!(rules.contains("Distingue explícitamente, en prosa natural y sin secciones etiquetadas, lo Observado (evidencia en vivo), lo Recordado (Engram) y lo Inferido (deducción)."));
+    assert!(rules.contains("Never report tests, builds or results as passing unless an observation says so"), "S5: no invented green tests");
 }
 
 #[test]
