@@ -95,6 +95,9 @@ enum Op {
     CreateRepo { folder: PathBuf, name: String, public: bool, description: String },
     /// `url` is the GitHub address `origin` had when the user was asked; a different one at run time stops the push.
     PushInitial { folder: PathBuf, url: String },
+    /// Listed branches pushed to `origin` (never forced) and their PRs opened, after one question
+    /// (odd/tasks/aether-self-sufficient.md S3).
+    Publish(Box<git_tools::publish::Publish>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
@@ -113,6 +116,7 @@ impl Op {
             Op::CreateProject { .. } => "aether_create_project",
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
+            Op::Publish(_) => "aether_git_publish",
             Op::Dispatch(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
@@ -125,6 +129,7 @@ impl Op {
             Op::AddRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
+            Op::Publish(p) => p.target(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
             Op::MergeMission(m) => m.target(),
@@ -291,6 +296,7 @@ Tools:
 {\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional one line\",\"root\":\"optional working root\"}}   (folder + README + git, inside a working root)
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
+{\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}
@@ -419,6 +425,7 @@ fn op_summary(op: &Op) -> String {
         Op::CreateRepo { folder, name, public, description } => format!("crear el repositorio {} «{name}» en tu GitHub y enlazarlo a {} (todavía no subo nada){}", if *public { "PÚBLICO" } else { "privado" }, clean(&folder.to_string_lossy(), 200),
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
+        Op::Publish(p) => p.summary(),
         Op::Dispatch(m) => m.summary(),
         Op::DeleteAgent(a) => visibility::summary(a),
         Op::MergeMission(m) => m.summary(),
@@ -1066,6 +1073,7 @@ impl Aether {
             "project_card" | "list_projects" | "scan_projects" => self.project_tool(call, budget),
             "git_status" => self.git_status_tool(call, budget),
             "git" => self.git_tool(call, budget),
+            "publish_branches" => self.publish_tool(call),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "agent_tree" => self.agent_tree(call, budget),
             "verification_status" => self.verification_status(call, budget),
@@ -1578,6 +1586,7 @@ impl Aether {
             Op::CreateRepo { folder, name, public, description } => self.inside_roots(folder)
                 .and_then(|_| workspace::create_remote(&*self.runner, folder, name, *public, description)),
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
+            Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
             Op::MergeMission(m) => self.run_merge(m),

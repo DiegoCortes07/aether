@@ -95,7 +95,8 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
     let limit = format!("--max-count={MAX_COMMITS}");
     let (_, unpushed) = b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &limit])
         .map(|out| rows(&out, MAX_COMMITS)).unwrap_or_default();
-    let tree = b.git(dir, &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal"]);
+    // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
+    let tree = b.git(dir, &["--no-optional-locks", "-c", "core.safecrlf=false", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=normal"]);
     let (changed, files) = tree.as_deref().map(|out| rows(out, MAX_FILES)).unwrap_or_default();
     let remotes: Vec<Value> = b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
         let mut parts = l.split_whitespace();
@@ -186,7 +187,7 @@ pub(super) fn read_only_args(sub: &str, args: &[String]) -> Result<Vec<String>, 
         _ => return Err(format!("«git {}» no es de solo lectura o no está permitido; puedo usar: log, show, diff, status, branch, tag, remote, rev-list, rev-parse, merge-base, ls-files, ls-tree, shortlog, describe, blame, cherry, show-ref, for-each-ref, grep, name-rev, reflog, stash list/show, worktree list", crate::assistant::clean(sub, 40))),
     };
     if !ok { return Err(format!("«git {sub}» solo se permite para listar o leer; con estos argumentos podría cambiar el repositorio (en branch/tag usa --list para patrones y --merged=<rama>)")); }
-    let mut out: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=false", sub].iter().map(|s| (*s).to_owned()).collect();
+    let mut out: Vec<String> = ["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", sub].iter().map(|s| (*s).to_owned()).collect();
     if matches!(sub, "log" | "show" | "diff") { out.extend(["--no-ext-diff".to_owned(), "--no-textconv".to_owned()]); }
     let limited = args.iter().any(|a| a.starts_with("-n") || a.starts_with("--max-count") || (a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|c| c.is_ascii_digit())));
     if matches!(sub, "log" | "rev-list" | "reflog") && !limited { out.push(DEFAULT_LOG_LIMIT.into()); }
@@ -205,7 +206,33 @@ impl Aether {
     pub(super) fn git_folder(&self, call: &Call) -> Result<PathBuf, String> {
         let folder = call.text("folder");
         if folder.trim().is_empty() { return Err("falta «folder»: la ruta absoluta del repositorio".into()); }
-        projects::guarded(&folder, &projects::Access { roots: self.roots(), seen: self.known_projects() }, false).map_err(|_| DENIED_FOLDER.to_owned())
+        self.git_folder_allowed(&folder)
+    }
+    /// The guard's canonical path without the verbatim `\\?\` prefix, so the same folder passes the guard again at run time.
+    pub(super) fn git_folder_allowed(&self, folder: &str) -> Result<PathBuf, String> {
+        let path = projects::guarded(folder, &projects::Access { roots: self.roots(), seen: self.known_projects() }, false).map_err(|_| DENIED_FOLDER.to_owned())?;
+        let text = path.to_string_lossy();
+        Ok(text.strip_prefix("\\\\?\\").filter(|rest| rest.as_bytes().get(1) == Some(&b':')).map(PathBuf::from).unwrap_or_else(|| path.clone()))
+    }
+
+    /// `publish_branches` (S3): everything is checked first (remote, branches, what leaves, open PRs), then ONE question;
+    /// the user's yes runs `publish::run`, whose report is the answer.
+    pub(super) fn publish_tool(&self, call: &Call) -> ToolOutcome {
+        const TOOL: &str = "publish_branches";
+        self.state("investigando");
+        let dir = match self.git_folder(call) { Ok(d) => d, Err(why) => return self.refuse(TOOL, &why) };
+        let names = call.args.get("branches").and_then(Value::as_array)
+            .and_then(|list| list.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>());
+        let Some(names) = names else { return self.refuse(TOOL, "falta «branches»: la lista de ramas locales a subir (git_status dice cuáles tienen commits sin subir)") };
+        let pr = call.args.get("pr").and_then(Value::as_bool).unwrap_or(true);
+        let (title, body) = (call.text("title"), call.text("body"));
+        if let crate::assistant::policy::Danger::Deny(why) = crate::assistant::policy::danger(&format!("{title}\n{body}")) {
+            return self.refuse(TOOL, &format!("Bloqueado por seguridad: {why}"));
+        }
+        match publish::plan(&*self.runner, &dir, &names, &call.text("base"), pr, &title, &body) {
+            Ok(plan) => { let danger = plan.danger(); self.ask_op(super::Op::Publish(Box::new(plan)), danger) }
+            Err(why) => self.refuse(TOOL, &why),
+        }
     }
 
     /// `git_status` (S1, read-only, plan mode allowed, not behind the investigate switch).
@@ -263,6 +290,8 @@ fn fit(mut value: Value, budget: usize) -> String {
         value["truncated"] = json!(true);
     }
 }
+
+pub(super) mod publish;
 
 #[cfg(test)]
 mod tests;

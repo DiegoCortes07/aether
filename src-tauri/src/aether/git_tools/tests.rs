@@ -120,7 +120,7 @@ fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect()
 #[test]
 fn read_only_git_gets_safe_defaults_and_a_limit() {
     let log = read_only_args("log", &strs(&["--oneline"])).unwrap();
-    assert_eq!(log[..4], strs(&["--no-optional-locks", "-c", "core.quotepath=false", "log"])[..]);
+    assert_eq!(log[..6], strs(&["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", "log"])[..]);
     assert!(log.contains(&"--no-ext-diff".to_owned()) && log.contains(&"--no-textconv".to_owned()));
     assert!(log.contains(&"--max-count=200".to_owned()), "an unbounded log gets a limit");
     assert!(!read_only_args("log", &strs(&["-n", "5"])).unwrap().contains(&"--max-count=200".to_owned()));

@@ -2796,10 +2796,43 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
         "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
-        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent", "git_status", "git",
+        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent", "git_status", "git", "publish_branches",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }
+}
+
+/// odd/tasks/aether-self-sufficient.md S3: the model's one call asks once; the yes pushes, opens the PR and its answer
+/// is the full report (no model turn after it), audited. A push into the default branch needs the typed phrase.
+#[test]
+fn publish_branches_asks_once_and_the_yes_answers_with_every_push_and_pr() {
+    use crate::aether::git_tools::publish::tests::{branch, commit, published_under, Hybrid, PR_URL};
+    let (repo, bare) = published_under(&std::env::current_dir().unwrap().join(".tmp"));
+    branch(&repo.repo, "feat/a", 2);
+    let h = Hybrid::new();
+    h.github();
+    let folder = repo.repo.to_string_lossy().into_owned();
+    let call = one_call("publish_branches", serde_json::json!({ "folder": folder, "branches": ["feat/a"] }));
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([call, r#"{"say":"no debería hablar"}"#.to_owned()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), h.clone(), repo.repo.clone(), |_, _| {});
+    let question = r.aether.say("sube feat/a y abre su PR").unwrap().reply;
+    assert!(question.starts_with("Para esto necesito tu OK") && question.contains("feat/a (2 commit(s) nuevo(s) y PR nueva a main)") && question.contains("¿Lo hago?"), "{question}");
+    assert!(!h.calls().iter().any(|c| c.starts_with("git push") || c.starts_with("gh pr create")), "nothing before the yes");
+    let prompts = r.prompts().len();
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.starts_with("Hecho. feat/a: subida (2 commit(s) nuevo(s))") && answer.contains(&format!("feat/a: PR abierta a main: {PR_URL}")), "{answer}");
+    assert_eq!(r.prompts().len(), prompts, "the yes runs the op; the model is not asked again");
+    assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_git_publish" && a.approved_by_user && a.execution_status == "ok"));
+    let out = std::process::Command::new("git").args(["rev-parse", "--verify", "--quiet", "refs/heads/feat/a"]).current_dir(&bare).output().unwrap();
+    assert!(out.status.success(), "feat/a is on origin");
+    // Straight into main: the phrase, not a yes.
+    commit(&repo.repo, "main.txt", "on main\n");
+    let call = one_call("publish_branches", serde_json::json!({ "folder": folder, "branches": ["main"] }));
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call]);
+    let warning = r.aether.say("sube main directo").unwrap().reply;
+    assert!(warning.starts_with("⚠ Esto es peligroso (sube commits directamente a «main», sin PR ni revisión)"), "{warning}");
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert!(!h.calls().iter().any(|c| c.starts_with("git push") && c.contains(":refs/heads/main")), "a yes is not the phrase");
 }
 
 /// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the
@@ -4428,6 +4461,7 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
         ("create_project", serde_json::json!({"name": "demo"})),
         ("create_github_repo", serde_json::json!({"folder": "C:/x", "visibility": "private"})),
         ("push_initial", serde_json::json!({"folder": "C:/x"})),
+        ("publish_branches", serde_json::json!({"folder": "C:/x", "branches": ["feat/a"]})),
         ("add_root", serde_json::json!({"path": "C:/x"})),
         ("memory_save", serde_json::json!({"project": "p", "type": "decision", "title": "t", "content": "c"})),
         ("a_tool_added_later", serde_json::json!({})),
