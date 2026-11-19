@@ -1814,7 +1814,7 @@ where
                         if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
                             if selection.logical_bound() {
                                 selection.refresh(panel.rendered_rows());
-                                selection.viewport(area, panel.transcript_top(), false);
+                                selection.viewport(area, panel.transcript_top(), None);
                             }
                         }
                     }
@@ -1894,6 +1894,12 @@ where
                     let pointer = view.mouse(*m);
                     // A press on a pane gave it the keys; it also ends a selection on screen, as anywhere else.
                     let unselected = pointer != terminal_view::Pointer::Pass && matches!(m.kind, MouseEventKind::Down(_)) && selection.take().is_some_and(|s| !s.is_empty());
+                    // A wheel that moved a pane's history put other text under its cells: a selection read from the
+                    // screen's cells would highlight and copy that text, so it ends; the chat's reads its own rows, which
+                    // did not move, and stays (staff-dsml-tui-selection S10). The `Redraw` below draws it gone.
+                    if pointer == terminal_view::Pointer::Redraw && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                        selection.take_if(|s| !s.logical_bound());
+                    }
                     if view.focus == terminal_view::Focus::Terminal {
                         state.focus = Focus::Navigation;
                     }
@@ -2195,10 +2201,15 @@ where
                         Some(panel) => {
                             let before = panel.scroll_offset();
                             panel.scroll_by(lines);
-                            if let (Some(selection), Some(area)) = (selection.as_mut(), transcript) {
-                                if selection.logical_bound() { selection.viewport(area, panel.transcript_top(), true); }
-                            }
-                            if panel.scroll_offset() != before { Action::Redraw } else { Action::None }
+                            // A held chat selection's free end goes under the pointer where the wheel turned; one that
+                            // cannot scroll further still moves it, and that is worth a frame (staff-dsml-tui-selection S8).
+                            // Any other selection is read from the screen's cells, which the chat's scroll never moves.
+                            let pointer = Position::new(event.column, event.row);
+                            let moved = match (selection.as_mut(), transcript) {
+                                (Some(selection), Some(area)) if selection.logical_bound() => selection.viewport(area, panel.transcript_top(), Some(pointer)),
+                                _ => false,
+                            };
+                            if panel.scroll_offset() != before || moved { Action::Redraw } else { Action::None }
                         }
                         None => Action::None,
                     },
@@ -2224,8 +2235,14 @@ where
                 };
                 // A press that changed what is on screen (it focused the input and brought the chat layout, opened a
                 // window, closed a modal, folded a group...) anchors nothing: the cells under the release would not be
-                // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor.
-                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
+                // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor. A press on
+                // the chat's text that only gave the chat the keys (from an attached terminal) keeps it too, as long as
+                // AETHER's panel is where the press found it: its rows did not move (staff-dsml-tui-selection S9).
+                let aether = |screen: Screen| match screen { Screen::Panels(p) => Some(p.aether), _ => None };
+                let kept = action == Action::FocusInput
+                    && selection.as_ref().is_some_and(selection::Selection::logical_bound)
+                    && aether(screen) == aether(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)));
+                if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && !kept
                     && !matches!(action, Action::None | Action::Pick { fold: false, .. }) {
                     selection = None;
                 }

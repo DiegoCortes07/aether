@@ -4357,6 +4357,13 @@ fn attached_run(keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
 
 /// `attached_run` with `snapshot` as what the terminal shows when it is attached.
 fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_view::FakeHost) {
+    let (_events, rx) = std::sync::mpsc::channel();
+    let (terminal, host) = attached_terminal(snapshot, keys, Panel::new(std::sync::Arc::new(Quiet), rx));
+    (screen(&terminal), host)
+}
+
+/// `attached_run_with` beside `panel` as AETHER's chat, keeping the terminal for the cells' styles.
+fn attached_terminal(snapshot: &[u8], keys: Vec<Event>, panel: Panel) -> (Terminal<TestBackend>, terminal_view::FakeHost) {
     let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", snapshot)]);
     let mut board = Board::default();
     board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
@@ -4381,9 +4388,8 @@ fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_vie
         }
         Ok(None)
     };
-    let (_events, rx) = std::sync::mpsc::channel();
-    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
-    (screen(&terminal), host)
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}, board, host.config()).unwrap();
+    (terminal, host)
 }
 
 fn pointer_at(kind: MouseEventKind, column: u16, row: u16) -> Event {
@@ -4422,6 +4428,110 @@ fn the_wheel_over_the_attached_pane_reads_its_history_and_a_key_returns_to_the_l
     let (frame, host) = attached_run_with(lines.as_bytes(), vec![wheel(), press(KeyCode::Char('x'))]);
     assert!(!frame.contains("historial −") && frame.contains("linea 59"), "back on the live screen\n{frame}");
     assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "{:?}", host.writes());
+}
+
+/// Where `needle` starts on the last frame: the column of its first character and its row.
+fn cell_of(terminal: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
+    let frame = screen(terminal);
+    frame.lines().enumerate()
+        .find_map(|(y, row)| row.find(needle).map(|byte| (row[..byte].chars().count() as u16, y as u16)))
+        .unwrap_or_else(|| panic!("{needle} is not on screen\n{frame}"))
+}
+
+/// The highlighted cells of the last frame and the text under them, row by row (the blank end of each row dropped).
+fn highlighted(terminal: &Terminal<TestBackend>) -> (String, Vec<(u16, u16)>) {
+    let buf = terminal.backend().buffer();
+    let (mut rows, mut cells) = (Vec::new(), Vec::new());
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width)
+            .filter(|&x| buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED))
+            .map(|x| { cells.push((x, y)); buf[(x, y)].symbol() })
+            .collect();
+        if !row.is_empty() { rows.push(row.trim_end().to_owned()); }
+    }
+    (rows.join("\n"), cells)
+}
+
+/// AETHER's chat beside the attached terminal: 90 rows, more than its view holds, so the wheel over it scrolls.
+fn long_chat() -> Panel {
+    Panel::unavailable(&(0..90).map(|i| format!("row{i:02}")).collect::<Vec<_>>().join("\n"))
+}
+
+/// staff-dsml-tui-selection S8/S10 ("La selección en la terminal adjunta debe ser inmune al scroll en el chat"): a
+/// selection over the attached pane is read from the pane's cells, so the wheel over AETHER scrolls the chat and leaves
+/// the selection where it was, never painted over the chat, whether the release came before the wheel or after it
+/// (Windows Terminal sends no drag events: the release carries the free end).
+#[test]
+fn a_selection_on_the_attached_pane_is_immune_to_the_wheel_over_the_chat() {
+    let (shown, _) = attached_terminal(b"snapshot-line\r\n", vec![], long_chat());
+    let (x, y) = cell_of(&shown, "snapshot-line");
+    let down = || pointer_at(MouseEventKind::Down(MouseButton::Left), x, y);
+    let up = || pointer_at(MouseEventKind::Up(MouseButton::Left), x + 12, y);
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 120, 10);
+    for keys in [vec![down(), up(), wheel(), wheel()], vec![down(), wheel(), wheel(), up()]] {
+        clipboard::set("antes").unwrap();
+        let (terminal, host) = attached_terminal(b"snapshot-line\r\n", keys, long_chat());
+        let frame = screen(&terminal);
+        assert!(frame.contains("↑ historial"), "the chat scrolled\n{frame}");
+        assert_eq!(clipboard::get().unwrap().as_deref(), Some("snapshot-line"), "{frame}");
+        let (text, cells) = highlighted(&terminal);
+        assert_eq!(text, "snapshot-line", "{frame}");
+        assert_eq!(cells, (x..=x + 12).map(|c| (c, y)).collect::<Vec<_>>(), "the pane's cells only, none of AETHER's");
+        assert!(host.writes().is_empty(), "{:?}", host.writes());
+    }
+}
+
+/// staff-dsml-tui-selection S8/S10 ("El scroll en la terminal adjunta con selección activa en esa misma terminal debe
+/// mantenerse coherente o limpiarse de forma segura sin artefactos visuales"): the wheel that moves the pane's history
+/// puts other text under the cells a selection of the screen highlights, so it ends that selection: no highlight is left
+/// over the moved text and a release after the wheel copies nothing. The chat's selection reads the chat's rows, which
+/// did not move, so it stays.
+#[test]
+fn the_wheel_over_the_attached_pane_ends_a_selection_of_its_cells_and_keeps_the_chats() {
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let (shown, _) = attached_terminal(lines.as_bytes(), vec![], long_chat());
+    let (x, y) = cell_of(&shown, "linea 50");
+    let down = || pointer_at(MouseEventKind::Down(MouseButton::Left), x, y);
+    let up = || pointer_at(MouseEventKind::Up(MouseButton::Left), x + 7, y);
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    for (keys, copied) in [(vec![down(), up(), wheel()], "linea 50"), (vec![down(), wheel(), up()], "antes")] {
+        clipboard::set("antes").unwrap();
+        let (terminal, host) = attached_terminal(lines.as_bytes(), keys, long_chat());
+        let frame = screen(&terminal);
+        assert!(frame.contains("historial −3"), "the pane went back in its history\n{frame}");
+        assert_eq!(clipboard::get().unwrap().as_deref(), Some(copied), "{frame}");
+        assert_eq!(highlighted(&terminal), (String::new(), vec![]), "no highlight over the moved text\n{frame}");
+        assert!(host.writes().is_empty(), "{:?}", host.writes());
+    }
+    // A selection in the chat (its keys given with Ctrl+B c) is not on the pane's cells: the pane's wheel leaves it.
+    let (cx, cy) = cell_of(&shown, "row89");
+    clipboard::set("antes").unwrap();
+    let keys = vec![ctrl('b'), press(KeyCode::Char('c')), pointer_at(MouseEventKind::Down(MouseButton::Left), cx, cy), pointer_at(MouseEventKind::Up(MouseButton::Left), cx + 4, cy), wheel()];
+    let (terminal, _) = attached_terminal(lines.as_bytes(), keys, long_chat());
+    let frame = screen(&terminal);
+    assert!(frame.contains("historial −3"), "{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("row89"), "{frame}");
+    assert_eq!(highlighted(&terminal).0, "row89", "{frame}");
+}
+
+/// staff-dsml-tui-selection S9/S10 ("La selección en el chat debe funcionar al primer intento (incluso viniendo de foco
+/// en terminal adjunta)"): with the attached terminal holding the keys, the first press on the chat's text gives the chat
+/// the keys and, AETHER's panel staying where it was, anchors a selection there, so the first drag copies.
+#[test]
+fn the_first_drag_on_the_chat_beside_a_focused_attached_terminal_selects_and_copies() {
+    let (shown, _) = attached_terminal(b"snapshot-line\r\n", vec![], long_chat());
+    assert!(screen(&shown).contains("foco: terminal"), "{}", screen(&shown));
+    let (x, y) = cell_of(&shown, "row89");
+    clipboard::set("antes").unwrap();
+    let keys = vec![pointer_at(MouseEventKind::Down(MouseButton::Left), x, y), pointer_at(MouseEventKind::Up(MouseButton::Left), x + 4, y)];
+    let (terminal, host) = attached_terminal(b"snapshot-line\r\n", keys, long_chat());
+    let frame = screen(&terminal);
+    assert!(frame.contains("foco: chat"), "the press gave the chat the keys\n{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("row89"), "{frame}");
+    let (text, cells) = highlighted(&terminal);
+    assert_eq!(text, "row89", "{frame}");
+    assert!(cells.iter().all(|&(column, _)| column >= 96), "AETHER's cells only: {cells:?}");
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
 fn ctrl(c: char) -> Event {

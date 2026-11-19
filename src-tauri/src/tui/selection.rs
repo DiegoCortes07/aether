@@ -69,13 +69,18 @@ impl Selection {
     /// The button that anchored it is still down: its drags and its release are this selection's.
     pub(crate) fn held(&self) -> bool { self.held }
 
-    /// Reproject the logical range; only a wheel updates the drag head, never an incoming message.
-    pub(crate) fn viewport(&mut self, area: Rect, top: usize, wheel: bool) {
+    /// Reproject the logical range; only a wheel updates the drag head, never an incoming message. The wheel brings the
+    /// cell it turned over (`wheel`): Windows Terminal sends no drag events, so the head last known may still be the
+    /// press's cell, and the free end goes under the pointer (staff-dsml-tui-selection S8). True when the head moved.
+    pub(crate) fn viewport(&mut self, area: Rect, top: usize, wheel: Option<Position>) -> bool {
         self.bounds = Some(area);
         if let Some(log) = &mut self.logical {
             log.top = top;
         }
-        if wheel && self.held { self.extend(self.head); }
+        match wheel {
+            Some(at) if self.held => self.extend(at),
+            _ => false,
+        }
     }
 
     /// Moves the free end to `to`; true when it moved.
