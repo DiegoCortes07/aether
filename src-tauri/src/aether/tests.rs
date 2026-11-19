@@ -2235,7 +2235,12 @@ impl Terminals for Build {
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
         Ok(vec![ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true }])
     }
-    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes))); Ok(()) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        // An agent's input shows what is typed into it: Enter only follows that.
+        if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
+        Ok(())
+    }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {

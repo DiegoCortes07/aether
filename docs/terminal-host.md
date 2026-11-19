@@ -14,25 +14,90 @@ Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `comm
 
 ## Entrega de la tarea inicial
 
-AETHER espera salida visible y al menos 1,5 s de inactividad observada; el tiempo
-transcurrido desde `spawn` sin salida no demuestra preparación. Consulta con backoff
-acotado (20–500 ms), conserva el límite total de espera y no escribe ante preguntas,
-permisos pendientes, dueño cambiado o perfil sin ACK. El texto y Enter (`\r`) pasan
-por `write_guarded` con el mismo `ExpectedOwner`; no se relajan los límites de workspace.
-Tras enlazar sesiones, la lista TUI se refresca una sola vez para no devolver el dueño anterior.
-Un `not_found` del primer envío de texto se rechaza en el host antes de acceder al escritor.
-Solo para un dueño nativo permite una nueva observación y un único reintento si el mismo
-host/programa/cwd/instante de lanzamiento ahora tiene vínculo de sesión y ningún otro run.
-La identidad recuperada queda fijada; no se sustituye por otro agente. El intento rechazado
-queda auditado como fallido y el recuperado registra su dueño real. No se reintenta Enter.
-Un rechazo de perfil antes de escribir permite seguir esperando. Un timeout/error de E/S,
-o un Enter fallido tras escribir texto, es ambiguo: se informa y no se repite el prompt.
-El éxito solo prueba escritura en la terminal, nunca aceptación del agente ni ejecución.
-La tarea inicial pasa por `clean_message`: los saltos de línea se normalizan a una sola
-línea antes de enviar texto y un único Enter. No es una API de envío multilínea literal;
-la prueba de aceptación por Claude/Codex/Gentle sigue pendiente de ejecución real.
-La salida visible más inactividad es una heurística conservadora, no un protocolo de
-readiness del proveedor; puede agotar el plazo ante pantallas que parezcan preguntas.
+La entrega no espera un glifo de prompt: el `tail` del host es una transcripción en el
+orden de llegada de los bytes, no una pantalla, y cada programa dibuja la suya. Escribe el
+texto una sola vez, comprueba que aparece, pulsa Enter y observa qué hizo ese Enter
+(`src-tauri/src/aether/first_task.rs`).
+
+**Antes de escribir** (consulta con backoff acotado, 20–500 ms, hasta 60 s):
+
+- la terminal sigue viva y su dueño (`ExpectedOwner`) es el del lanzamiento;
+- hay salida visible y al menos 1,5 s de silencio (el tiempo desde `spawn` sin salida no cuenta);
+- no hay una pregunta en pantalla ni un permiso pendiente en el feed. Las palabras de estado
+  del propio programa no son preguntas: el pie de Claude Code dice «bypass permissions on»
+  y Pi «Permissions: NORMAL» en una pantalla que espera una tarea;
+- un programa que declara su estado se toma por su palabra: Gentle Shell debe haber mostrado
+  «waiting for input». Si en 20 s no lo dice (otra versión, otro tema), su silencio vale como
+  en los demás programas, para que la tarea no quede sin entregar;
+- con perfil solicitado, el host rechaza la escritura (`profile_unconfirmed`) hasta el ACK.
+
+**Texto y Enter.** Ambos pasan por `write_guarded` con el mismo `ExpectedOwner`; no se relajan
+los límites de workspace. La tarea pasa por `clean_message` (una sola línea) y se escribe una sola
+vez. **Enter solo se pulsa cuando el texto aparece en una entrada**: una línea nueva de la
+transcripción que muestra el inicio de la tarea (se toleran espacios y algún carácter perdidos:
+los programas que repintan solo las celdas que cambian dejan fuera de la transcripción lo que ya
+estaba en pantalla) o el marcador con que la entrada pliega un pegado largo («[Pasted text …]»,
+«[Pasted Content …]», «[paste #…]»). Una pantalla que cambia de otro modo es lo que hace un
+diálogo al ocupar la terminal, y Enter ahí lo contestaría: así aceptó una prueba en vivo el
+«Update now» de Codex. El eco se espera hasta 45 s (un Gentle Shell que aún arranca lo muestra
+tarde) y Enter va 300 ms después: pegado al texto puede leerse como parte de un pegado.
+
+| Entre el texto y Enter | Resultado | Qué se dice |
+| --- | --- | --- |
+| Aparece una pregunta (el eco de la tarea no cuenta: «arregla el login» no es el agente pidiendo iniciar sesión) | no se pulsa Enter | «parece estar preguntándote algo y no pulsé Enter» |
+| El texto no aparece en 45 s | no se pulsa Enter | «no apareció en su entrada y no pulsé Enter» |
+| La entrega se detiene («parar todo», un turno cancelado) | no se pulsa Enter | «la entrega se detuvo antes de pulsar Enter» |
+
+En los tres casos la fila de auditoría queda `failed`. La vigilancia de una misión empieza con el
+primer Enter aceptado.
+
+**Qué hizo el Enter** (hasta 45 s):
+
+| Observado | Resultado | Qué se dice |
+| --- | --- | --- |
+| Eventos del propio agente en el feed posteriores al tecleo | recibido | «la recibió: su actividad ya aparece en el radar» |
+| La terminal sigue escribiendo 1,5 s seguidos | recibido | «su terminal se puso a trabajar tras el envío» |
+| «Startup is still in progress» (Pi/Gentle Shell arrancando: el texto queda en su editor) | rechazado | se pulsa Enter otra vez cuando calla |
+| Nada: silencio 3 s, al menos 6 s tras el Enter | enviado | «Texto enviado a la terminal; aún no hay prueba de ejecución» |
+
+Solo se repite Enter tras un rechazo que el propio programa declaró (como máximo 8 pulsaciones);
+el texto no se vuelve a escribir nunca. Un segundo rechazo puede no imprimir nada nuevo, así que
+tras un rechazo declarado una terminal callada y sin señal de trabajo recibe otro Enter. Si el
+arranque no termina a tiempo se avisa de que el texto quedó en el editor y la fila de auditoría
+queda `failed`. Ningún resultado afirma trabajo terminado.
+
+**Reintentos de escritura.** Tras enlazar sesiones, la lista TUI se refresca una sola vez para no
+devolver el dueño anterior. Un `not_found` del primer envío de texto se rechaza en el host antes
+de acceder al escritor: solo para un dueño nativo permite una nueva observación y un único
+reintento si el mismo host/programa/cwd/instante de lanzamiento ahora tiene vínculo de sesión y
+ningún otro run. La identidad recuperada queda fijada; el intento rechazado queda auditado como
+fallido y el recuperado registra su dueño real. La misma regla vale para Enter: si el feed enlazó
+el lanzamiento nativo entre el texto y Enter, el host rechaza al dueño anterior sin escribir y ese
+Enter se repite una vez como el dueño enlazado del mismo lanzamiento, nunca como otro programa.
+Un timeout/error de E/S al escribir el texto, o cualquier otro Enter fallido, es ambiguo: se
+informa y no se repite.
+
+**Comprobado en real** (2026-11-18, host propio, entrega de producción): Gentle Shell 4.8.0
+respondió la tarea (también en un arranque lento, de ~30 s, donde rechazó el primer Enter y
+tomó el segundo) y Claude Code 2.1 la ejecutó. Codex 0.169.1 la recibió mientras no tuvo aviso
+de actualización; con el aviso «Update available» en pantalla la entrega no escribe nada y lo
+dice. La prueba es `first_task_live` (ignorada por defecto: arranca un agente y gasta un prompt):
+`AETHER_LIVE_AGENT=gentle-shell cargo test --lib -- --ignored --nocapture first_task_live`.
+
+**Límites.** El modo Vim de Gentle Shell arranca en INSERT; una terminal que alguien dejó en
+NORMAL interpreta el texto como órdenes, y eso no se detecta. `looks_like_question` es una lista
+de frases: una pregunta redactada de otro modo no se reconoce antes de escribir (el permiso
+pendiente del feed sí), y el texto tecleado en un menú numerado puede elegir una opción si la
+tarea contiene dígitos; lo que no puede pasar es que Enter la confirme. Un programa cuya
+transcripción pierda más de una sexta parte del inicio de la tarea deja la entrega en «no
+apareció en su entrada»: se avisa y no se envía.
+
+Las peticiones previas del usuario conservan en el prompt el mismo límite de 2000
+caracteres con que se admitieron (12 turnos recientes; resúmenes de AETHER: 800).
+Una pregunta intermedia sobre profiles no borra una tarea disponible: «lánzalo con
+las tareas anteriores» puede referirse a ella, sin sustituir la confirmación nativa.
+Un profile recomendado, uno solicitado y un enlace activo confirmado son evidencias
+distintas; sin enlace observado no se afirma qué profile está activo.
 
 ## Abrir una consola
 
