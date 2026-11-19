@@ -4530,7 +4530,8 @@ fn the_first_drag_on_the_chat_beside_a_focused_attached_terminal_selects_and_cop
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("row89"), "{frame}");
     let (text, cells) = highlighted(&terminal);
     assert_eq!(text, "row89", "{frame}");
-    assert!(cells.iter().all(|&(column, _)| column >= 96), "AETHER's cells only: {cells:?}");
+    // Exactly the dragged cells of the chat's row, wherever the layout puts AETHER's column: none of the pane's.
+    assert_eq!(cells, (x..=x + 4).map(|column| (column, y)).collect::<Vec<_>>(), "AETHER's cells only");
     assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
