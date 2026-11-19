@@ -2342,13 +2342,12 @@ events, the turn thread). Every message still enters through `Aether::say` (S12)
 3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink, plus about 0.3 % bright `✦` hearts with four
 dim `·` arms): static, no timer, no extra redraw; every cell keeps the night background so text stays readable (T17b, S23).
 The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
-rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, a planet lit from the upper
-left in five lavender tones (`#bc96ff` body, light, mid shadow, shadow, bright core), a two-tone glow halo, a ring tilted up
-to the right (back arc behind the body, front arc over it) and three satellite sparkles (plus a dim speck). Its pixels were
-redrawn by tui-five-adjustments S1b without changing that design: a round body shaded per pixel, a halo one pixel thin so
-it reads as a glow and not a dark square, and a one-pixel ring on a smooth ellipse tilted 12°. The large planet is drawn
-whatever the conversation holds. Small (fallback): the 12×8-pixel
-ringed planet as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
+rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, the name «Nikolsita» in
+lavender (`#bc96ff`) pixel letters with a pink heart beside it. It replaced the ringed lavender planet in the same box:
+in its font (cap height 6 pixels, x-height 4, one pixel between letters) «Nikolsita» is 30 pixels wide, more than the 24
+of the box, so it takes two lines, «Nikol» over «sita», with the 7×6 heart (one lighter shine pixel) to their right,
+centred on them. The large figure is drawn whatever the conversation holds. Small (fallback): the initial «N» and the
+same heart, 12×8 pixels as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
 `universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
 
 | panel inside (width × height) | figure | header rows | conversation |
@@ -3043,7 +3042,7 @@ unknown name changes nothing and says which names there are. The chat panel answ
 default palette and, once drawn and before the terminal gets it, the loop's `draw` passes it through `theme::repaint`:
 every cell's foreground and background is taken to the active palette. `theme::SOURCE` lists every colour drawn on
 purpose, once each (the 19 constants of `theme.rs`, the chat's code background, code, chip, strong-text and prose
-colours, and the night sky's and the figure's ring of `universe.rs`, all referenced by their names there, never copied
+colours, and the night sky's and the figure's heart (`RING`) of `universe.rs`, all referenced by their names there, never copied
 as values); a palette gives each of them its
 colour. A colour that is a mix of two of them, which is how `tint` makes every pill's background, the chat its code
 labels, the picker its shadow and the quota panel its bar shades, becomes the same mix of their colours in the palette

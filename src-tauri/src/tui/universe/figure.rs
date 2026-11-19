@@ -2,15 +2,16 @@
 //! panels and `SMALL` as the fallback. Render layer only and static.
 //!
 //! No AETHER orb exists in ui/aether-render.js (`SPRITES` :250-257 holds the five agents and the Gentle Shell rose), so
-//! this is a design of the TUI. `LARGE` is 24×16 pixels = 24 columns × 8 text rows: a lavender planet lit from the upper
-//! left (tones `h` light, `p` body `#bc96ff`, `s` mid shadow, `d` shadow, `w` bright core where the light hits), a two
-//! tone glow halo (`G` inner, `g` outer), a ring tilted up to the right (`q` back arc, only outside the body; `r` front
-//! arc, over the body) and satellite sparkles (`*` bright heart, `y` dim arms). `SMALL` is the first 12×8 ringed planet
-//! (`p h d r`). `.` is transparent: the cell shows the night colour, never the terminal's own background.
+//! this is a design of the TUI. It spells «Nikolsita» in pixels with a heart beside it (it replaced the ringed lavender
+//! planet of T16c and tui-five-adjustments S1b, in the same box). `LARGE` is 24×16 pixels = 24 columns × 8 text rows:
+//! «Nikolsita» is 30 pixels wide in its font, more than the 24 of the box, so it takes two lines, «Nikol» over «sita»,
+//! with the heart to their right, centred on them. `SMALL` (12×8) is the initial «N» with the same heart. `p` is a
+//! letter (the lavender body `#bc96ff`), `r` the heart (the pink `RING`) and `w` the heart's one shine pixel; `.` is
+//! transparent: the cell shows the night colour, never the terminal's own background. `BODY` and `RING` keep their
+//! values: the theme table (`theme::SOURCE`) maps them, so `/theme` recolours the letters and the heart.
 //!
-//! The pixels of `LARGE` (tui-five-adjustments S1b) keep that design and redraw it cleanly: a round body of radius 5.8
-//! pixels shaded per pixel from the upper-left light, a halo one pixel thin (`G`) fading to `g` so it reads as a glow
-//! rather than a dark square, and a one-pixel ring traced on a smooth ellipse tilted 12° up to the right.
+//! The font: cap height 6 pixels, x-height 4 (the last four rows), one transparent column between letters; `N` is 4
+//! wide, `i` and `l` 1, the rest 3. The heart is 7×6: two lobes and a point.
 //!
 //! Half blocks, as in `sprite.rs`: two pixel rows make one text row; `▀` has the top pixel as foreground and the bottom
 //! one as background; top transparent + bottom opaque is `▄`; top opaque + bottom transparent is `▀` over the night;
@@ -23,43 +24,31 @@ pub(super) const BODY: Color = Color::Rgb(0xbc, 0x96, 0xff);
 pub(super) const RING: Color = Color::Rgb(255, 150, 210);
 
 /// Every char a sprite may use besides `.`.
-pub(super) const PALETTE: [(char, Color); 11] = [
-    ('w', Color::Rgb(0xff, 0xf6, 0xff)),
-    ('h', Color::Rgb(0xdc, 0xc8, 0xff)),
-    ('p', BODY),
-    ('s', Color::Rgb(0x8f, 0x72, 0xd6)),
-    ('d', Color::Rgb(0x62, 0x4c, 0xa6)),
-    ('G', Color::Rgb(0x2e, 0x27, 0x62)),
-    ('g', Color::Rgb(0x1c, 0x1a, 0x40)),
-    ('r', RING),
-    ('q', Color::Rgb(0x9a, 0x5a, 0x86)),
-    ('*', Color::Rgb(0xff, 0xff, 0xff)),
-    ('y', Color::Rgb(0x84, 0x78, 0xc0)),
-];
+pub(super) const PALETTE: [(char, Color); 3] = [('p', BODY), ('r', RING), ('w', Color::Rgb(0xff, 0xd8, 0xee))];
 
 pub(super) const LARGE_COLS: u16 = 24;
 pub(super) const LARGE_ROWS: u16 = 8;
 pub(super) const SMALL_COLS: u16 = 12;
 pub(super) const SMALL_ROWS: u16 = 4;
 
-pub(super) const SMALL: [&str; 8] = ["....hhpp....", "..hhhppppp..", ".hhpppppppd.", "rrrrrrrrrrrr", ".pppppppddd.", "..ppppdddd..", "...pddddd...", "....dddd...."];
+pub(super) const SMALL: [&str; 8] = ["............", "p..p..rr.rr.", "pp.p.rwrrrrr", "pp.p.rrrrrrr", "p.pp..rrrrr.", "p.pp...rrr..", "p..p....r...", "............"];
 
 pub(super) const LARGE: [&str; 16] = [
-    "....................y...",
-    "...y.....ggGGgg....y*y..",
-    "..y*y..gGGhppsGGg...y...",
-    "...y..gGhwhhppsdGg......",
-    "......Ghwwhhppssdqqqqqqq",
-    ".....gGhhhhpppssdGg....r",
-    "....qqphhhpppssdddg...rr",
-    "..qqqGppppppsssdddG..rr.",
-    ".qq..GpppppsssddddGrrr..",
-    "qq...gsppssssdddrrrr....",
-    "r....gGssssdrrrrrGg.....",
-    "rrrrrrrrrrrrrddddG......",
-    "......gGddddddddGg...y..",
-    ".......gGGddddGGg...y*y.",
-    ".....y...ggGGgg......y..",
+    "........................",
+    "p..p.p.p.......p........",
+    "pp.p...p.......p........",
+    "pp.p.p.p.p.ppp.p........",
+    "p.pp.p.pp..p.p.p..rr.rr.",
+    "p.pp.p.p.p.p.p.p.rwrrrrr",
+    "p..p.p.p.p.ppp.p.rrrrrrr",
+    "..................rrrrr.",
+    ".....p..p..........rrr..",
+    "........p...........r...",
+    "..pp.p.ppp.pp...........",
+    ".p...p..p...pp..........",
+    "...p.p..p..p.p..........",
+    ".pp..p...p.ppp..........",
+    "........................",
     "........................",
 ];
 

@@ -537,11 +537,11 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
-        assert_eq!((figure.width, figure.height), (24, 8), "a conversation keeps the large planet");
+        assert_eq!((figure.width, figure.height), (24, 8), "a conversation keeps the large figure");
         for y in inner.y..inner.y + inner.height {
             for x in inner.x..inner.x + inner.width {
                 if figure.contains((x, y).into()) {
-                    continue; // the half blocks of the planet carry their own colours
+                    continue; // the half blocks of the figure carry their own colours
                 }
                 let bg = buf[(x, y)].bg;
                 // One sheet of night: besides it, only the user block, the state pill and the key caps have a background.
@@ -636,30 +636,30 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
 }
 
 /// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
-fn planet_cells(rows: &[Row]) -> Vec<(usize, usize)> {
+fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
     rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()
 }
 
 #[test]
-fn the_figure_stays_the_large_planet_once_there_is_a_message_and_the_conversation_starts_under_its_eight_rows() {
-    // tui-five-adjustments S1: the planet does not shrink to the 12x4 one when the conversation starts (the look from
+fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_starts_under_its_eight_rows() {
+    // tui-five-adjustments S1: the figure does not shrink to the 12x4 one when the conversation starts (the look from
     // before tui-constelacion S6).
     for (w, h) in [(120, 40), (120, 60), (200, 60)] {
         for panel in [fixture(vec![], false).2, Panel::unavailable("sin backend"), long_chat()] {
             let (rows, inner) = screen(w, h, &panel);
             assert!(inner.width >= universe::LARGE_MIN_WIDTH && inner.height >= universe::LARGE_MIN_HEIGHT, "{w}x{h}: a panel with room for the large one");
             let right = usize::from(inner.width) - 1;
-            let large = planet_cells(&rows);
+            let large = figure_cells(&rows);
             assert!(large.iter().all(|(x, y)| (right - 24..right).contains(x) && *y < 8), "{w}x{h} {large:?}");
             assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 24x8 one {large:?}");
         }
-        // The header is the eight rows beside the planet, the state on the first one; the conversation takes every row
+        // The header is the eight rows beside the figure, the state on the first one; the conversation takes every row
         // under them (its scroll track, drawn on each of its rows, starts on the ninth).
         let (rows, _) = screen(w, h, &long_chat());
         assert!(text_of(&rows[0]).starts_with("  en reposo "), "{w}x{h} {:?}", text_of(&rows[0]));
         let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
         assert!(!track(7) && (8..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 8 to the footer");
-        assert!(rows[8..12].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the planet");
+        assert!(rows[8..12].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
     }
 }
 
