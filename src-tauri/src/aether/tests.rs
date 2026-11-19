@@ -3063,6 +3063,74 @@ fn if_it_keeps_trying_a_native_tool_the_answer_is_still_useful() {
     assert!(!reply.contains("AGY ejecutó"), "the provider's technical sentence is not shown");
 }
 
+// ---- odd/tasks/aether-staff-dsml-tui-selection.md S6, S7: native tool-call markup printed as text (DeepSeek DSML) ----
+const DSML_LEAK: &str = r#"{"folder":"C:/repo","fetch":false}} <｜｜DSML｜｜ invoke name="git","args":{"args":["log"]}}"#;
+
+/// No raw markup reached the chat: not the final reply, not a progress line, not a streamed delta.
+fn assert_no_raw_markup(r: &Rig, reply: &str) {
+    let events = r.events.lock().unwrap();
+    let shown = events.iter().filter_map(|e| match e {
+        AetherEvent::Say { text, .. } | AetherEvent::SayDelta { text } => Some(text.as_str()),
+        _ => None,
+    });
+    for text in shown.chain([reply]) {
+        assert!(!text.contains("DSML") && !text.contains('｜') && !text.contains("\"fetch\":false"), "raw markup reached the chat: {text}");
+    }
+}
+
+#[test]
+fn leaked_native_markup_is_retried_once_and_the_retry_calls_run() {
+    let r = rig(&["x"], none());
+    let f = r.folder.to_string_lossy().replace('\\', "\\\\");
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read_file\">".to_owned(),
+        format!(r#"{{"say":"Leo las notas.","calls":[{{"tool":"read_file","args":{{"folder":"{f}","path":"notes.md"}}}}]}}"#),
+        r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned(),
+    ]);
+    let reply = r.aether.say("¿qué dicen las notas?").unwrap().reply;
+    assert_eq!(synthesis(&reply), "Las notas dicen FOUND_ME.");
+    let p = r.prompts();
+    assert_eq!(p.len(), 3, "the leak, one retry, then the answer after the tool");
+    assert_eq!(p[1], format!("{}{}", p[0], NO_NATIVE_TOOLS), "the retry is the same prompt plus the reminder");
+    assert!(!p[2].contains("REMINDER (no native tools)"), "the next step is asked normally");
+    assert!(p[2].contains("[1.1] read_file ->") && p[2].contains("FOUND_ME in the notes"), "the retry's calls ran: {}", p[2]);
+    assert_no_raw_markup(&r, &reply);
+}
+
+#[test]
+fn json_that_starts_with_tool_arguments_is_retried_too() {
+    let r = rig(&[r#"{"folder":"C:/repo","fetch":false}"#, r#"{"say":"Todo en orden."}"#], none());
+    let reply = r.aether.say("¿cómo va el repo?").unwrap().reply;
+    assert!(reply.starts_with("Todo en orden."), "{reply}");
+    let p = r.prompts();
+    assert_eq!(p.len(), 2, "one retry, no more");
+    assert!(p[1].ends_with(NO_NATIVE_TOOLS));
+    assert_no_raw_markup(&r, &reply);
+}
+
+#[test]
+fn persistent_native_markup_degrades_to_a_clean_fallback() {
+    let r = rig(&[DSML_LEAK, "<｜DSML｜invoke name=\"git_status\">"], none());
+    let reply = r.aether.say("¿qué está haciendo Claude?").unwrap().reply;
+    assert_eq!(r.prompts().len(), 2, "never a third try");
+    assert!(reply.starts_with("No pude pensar ahora"), "{reply}");
+    assert!(reply.contains("marcas de herramientas nativas"), "the reason, in plain words: {reply}");
+    assert!(reply.contains("Esto es lo que veo"), "and what it does see: {reply}");
+    assert_no_raw_markup(&r, &reply);
+}
+
+#[test]
+fn clean_answers_are_not_retried() {
+    // Prose and a valid envelope that names a tool tag keep their single model call (previous behaviour).
+    for answer in ["Hola, todo bien por aquí.", r#"{"say":"DeepSeek a veces escribe <tool_call> en texto."}"#] {
+        let r = rig(&[answer], none());
+        let reply = r.aether.say("hola").unwrap().reply;
+        assert_eq!(r.prompts().len(), 1, "{answer}");
+        assert!(!r.prompts()[0].contains("REMINDER (no native tools)"));
+        assert!(!reply.starts_with("No pude pensar ahora"), "{reply}");
+    }
+}
+
 #[test]
 fn another_failure_is_not_retried_but_is_just_as_helpful() {
     let p = Flaky::new(9, "provider");

@@ -347,6 +347,9 @@ const NO_NATIVE_TOOLS: &str = "
 REMINDER (no native tools): you cannot run anything yourself and you have no functions to call. Answer with ONE JSON object: put every request for data or action in \"calls\" and write the rest in \"say\".
 ";
 
+/// The turn's own error code for an answer that was still native tool-call markup after the reminder.
+const NATIVE_MARKUP: &str = "native_markup";
+
 /// What to say when the model gives no answer: why, and what AETHER does see right now.
 fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
     let agent = |id: &str| match id { "claude" => "Claude Code", "codex" => "Codex", "agy" => "Antigravity", "opencode" => "OpenCode", "deepseek" => "DeepSeek", other => other }.to_owned();
@@ -788,7 +791,13 @@ impl Aether {
                     self.emit(AetherEvent::SayDelta { text: text.to_owned() });
                 });
             });
-            if matches!(&attempt, Err(e) if e.code == "tool_use") && !self.stop.load(Ordering::SeqCst) {
+            // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
+            // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
+            let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
+                Err(e) => e.code == "tool_use",
+                Ok(r) => protocol::leaked_native_tools(&r.response),
+            };
+            if native(&attempt) && !self.stop.load(Ordering::SeqCst) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
@@ -798,6 +807,10 @@ impl Aether {
                         self.emit(AetherEvent::SayDelta { text: text.to_owned() });
                     });
                 });
+                // Still markup after the reminder: drop it, and say why below.
+                if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
+                    attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
+                }
             }
             self.note_engine(&used);
             if attempt.is_ok() { sticky = Some(used.engine); }
@@ -806,7 +819,11 @@ impl Aether {
                 Err(e) if e.code == "cancelled" => return Ok(self.finish("Me detuve.")),
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
-                    let why = if e.code == "tool_use" { "el modelo intentó usar una herramienta que no tiene y descarté su respuesta (lo intenté dos veces)".to_owned() } else { e.message };
+                    let why = match e.code {
+                        "tool_use" => "el modelo intentó usar una herramienta que no tiene y descarté su respuesta (lo intenté dos veces)".to_owned(),
+                        NATIVE_MARKUP => "el modelo respondió con marcas de herramientas nativas en vez del formato que le pido y descarté su respuesta (lo intenté dos veces)".to_owned(),
+                        _ => e.message,
+                    };
                     let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
                     return Ok(self.finish(&sources.finish(&msg, omitted)));
                 }

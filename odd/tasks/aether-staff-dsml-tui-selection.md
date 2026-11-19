@@ -20,8 +20,8 @@ S11. Tests and acceptance: RULES "Mantener invariantes de seguridad y la disponi
 
 ## Tasks
 Routes: T1 and T2 share `aether.rs` and `aether/tests.rs`, so the parent writes them inline in this worktree. T3 owns only `src-tauri/src/tui.rs` and `src-tauri/src/tui/**`; it runs in parallel with T1/T2 (Writer trigger (a): two independent units, disjoint edit surfaces, each several hundred lines with tests) in the isolated worktree `C:\Users\diego\Aether-worktrees\staff-dsml-tui-selection-tui` on `feat/staff-dsml-tui-selection-tui`, because the crate compiles as one unit and a half-edited `aether.rs` would break the writer's `cargo test tui::`. The parent merges it back (T4).
-- T1 | S1, S2, S3, S4, S5, S11 (RULES) | inline | pending | RULES Staff Engineer protocol + tests.
-- T2 | S6, S7, S11 (DSML) | inline | pending | Leak predicate, single retry, clean fallback, stream guard + tests.
+- T1 | S1, S2, S3, S4, S5, S11 (RULES) | inline | done | RULES Staff Engineer protocol + tests. RED: 6 new assertions failed before the RULES edit; GREEN: 12 RULES/guard tests pass, full `aether::` 656 passed + the Engram guard test (which caught "Observado/Recordado/Inferido" losing their capitals; restored) | commit: 9d221a1.
+- T2 | S6, S7, S11 (DSML) | inline | in progress | Leak predicate, single retry, clean fallback, stream guard + tests. RED (with a `false` stub): 5 behaviour tests failed, the 4 previous-behaviour tests passed; GREEN: 63 targeted tests pass, 18 warnings as at baseline.
 - T3 | S8, S9, S10, S11 (TUI) | delegated writer, isolated worktree | pending | Selection isolation, wheel head from event coordinates, post-action geometry, focus-preserving first click + RED tests.
 - T4 | S11 (general) | inline | pending | Merge T3, full `aether::` and `tui::` runs, no new warnings.
 

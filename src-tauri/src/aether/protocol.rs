@@ -32,6 +32,48 @@ pub fn parse_reply(response: &str) -> Reply {
     }
 }
 
+/// DeepSeek's native tool-call markup (odd/tasks/aether-staff-dsml-tui-selection.md S6). It is never something to show,
+/// wherever it appears.
+const DSML_MARKERS: &[&str] = &["<｜DSML｜", "<｜｜DSML｜｜", "<|DSML|"];
+/// Generic tool-call tags: a leak outside a clean envelope; a valid answer may still talk about them.
+const TOOL_TAGS: &[&str] = &["<tool_call>", "<function_calls>"];
+
+/// The model answered with a native tool call printed as text instead of the `{"say","calls"}` envelope: DSML markup
+/// anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
+/// any of these is still an answer (`parse_reply` keeps it).
+pub fn leaked_native_tools(response: &str) -> bool {
+    if DSML_MARKERS.iter().any(|m| response.contains(m)) { return true; }
+    let payload = crate::assistant::json_payload(response);
+    let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty());
+    if envelope {
+        let outside = response.replacen(payload, "", 1);
+        return TOOL_TAGS.iter().any(|m| outside.contains(m));
+    }
+    if TOOL_TAGS.iter().any(|m| response.contains(m)) { return true; }
+    first_key(response).is_some_and(|key| key != "say" && key != "calls")
+}
+
+/// The first key of a reply that is a JSON object (after an optional ```json fence), if it is one.
+fn first_key(response: &str) -> Option<&str> {
+    let t = response.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    let rest = t.trim_start().strip_prefix('{')?.trim_start().strip_prefix('"')?;
+    rest.find('"').map(|end| &rest[..end])
+}
+
+/// Where the first marker starts in `text`, if one does.
+fn marker_at(text: &str, markers: &[&str]) -> Option<usize> {
+    markers.iter().filter_map(|m| text.find(m)).min()
+}
+
+/// Where a tail of `text` that could still grow into a marker starts (`text.len()` when none could).
+fn open_marker(text: &str, markers: &[&str]) -> usize {
+    text.match_indices('<')
+        .map(|(i, _)| i)
+        .find(|&i| markers.iter().any(|m| m.len() > text.len() - i && m.starts_with(&text[i..])))
+        .unwrap_or(text.len())
+}
+
 /// How the user answered a question AETHER asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -69,6 +111,14 @@ pub struct SayStreamExtractor {
     state: SayState,
     buf: String,
     esc: Option<Esc>,
+    /// Text held back because it could still become native tool-call markup in the next chunk.
+    tail: String,
+}
+
+/// The markers a stream must never show: DSML always, the generic tool tags too when the model skipped the envelope.
+fn stream_markers(plain: bool) -> Vec<&'static str> {
+    let tags: &[&str] = if plain { TOOL_TAGS } else { &[] };
+    DSML_MARKERS.iter().chain(tags).copied().collect()
 }
 
 impl Default for SayStreamExtractor {
@@ -77,12 +127,29 @@ impl Default for SayStreamExtractor {
 
 impl SayStreamExtractor {
     pub fn new() -> Self {
-        Self { state: SayState::Start, buf: String::new(), esc: None }
+        Self { state: SayState::Start, buf: String::new(), esc: None, tail: String::new() }
+    }
+
+    /// Emits `text` unless it carries native tool-call markup (odd/tasks/aether-staff-dsml-tui-selection.md S7). A tail
+    /// that could still grow into a marker waits for the next chunk; once a marker shows, only the text before it is
+    /// emitted and the rest of the stream is dropped.
+    fn guard(&mut self, text: &str, plain: bool, emit: &mut dyn FnMut(&str)) {
+        let markers = stream_markers(plain);
+        let mut pending = std::mem::take(&mut self.tail);
+        pending.push_str(text);
+        if let Some(at) = marker_at(&pending, &markers) {
+            if at > 0 { emit(&pending[..at]); }
+            self.state = SayState::Done;
+            return;
+        }
+        let open = open_marker(&pending, &markers);
+        if open > 0 { emit(&pending[..open]); }
+        self.tail = pending[open..].to_owned();
     }
 
     pub fn push(&mut self, chunk: &str, emit: &mut dyn FnMut(&str)) {
         if chunk.is_empty() || self.state == SayState::Done { return; }
-        if self.state == SayState::PlainText { emit(chunk); return; }
+        if self.state == SayState::PlainText { self.guard(chunk, true, emit); return; }
         self.buf.push_str(chunk);
         loop {
             match self.state {
@@ -102,7 +169,7 @@ impl SayStreamExtractor {
                     } else {
                         let out = std::mem::take(&mut self.buf);
                         self.state = SayState::PlainText;
-                        if !out.trim_start().is_empty() { emit(&out); }
+                        self.guard(&out, true, emit);
                         return;
                     }
                 }
@@ -170,7 +237,9 @@ impl SayStreamExtractor {
                             other => out.push(other),
                         }
                     }
-                    if !out.is_empty() { emit(&out); }
+                    self.guard(&out, false, emit);
+                    // The say string closed: what was held back can no longer become markup.
+                    if self.state == SayState::Done && !self.tail.is_empty() { emit(&std::mem::take(&mut self.tail)); }
                     return;
                 }
                 SayState::PlainText | SayState::Done => return,
@@ -204,6 +273,61 @@ mod tests {
     #[test]
     fn ignores_stream_when_calls_comes_before_say() {
         assert_eq!(collect(&["{\"calls\":[],\"say\":\"hola\"}"]), "");
+    }
+
+    // odd/tasks/aether-staff-dsml-tui-selection.md S6, S7: DeepSeek's native tool calls printed as text.
+    #[test]
+    fn native_tool_markup_is_a_leak() {
+        for leak in [
+            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"git\">",
+            r#"{"folder":"C:/repo","fetch":false}} <｜｜DSML｜｜ invoke name="git","args":{"args":["log"]}}"#,
+            "<|DSML|invoke name=\"git_status\">",
+            r#"{"say":"Reviso el repositorio.","calls":[]} <｜DSML｜invoke name="git_status">"#,
+            "<tool_call>{\"name\":\"git\"}</tool_call>",
+            "Voy a mirar.<function_calls><invoke name=\"git\"></invoke></function_calls>",
+            r#"{"folder":"C:/repo","fetch":false}"#,
+            "```json\n{\"args\":[\"log\",\"-n\",\"5\"]}\n```",
+        ] {
+            assert!(leaked_native_tools(leak), "not caught: {leak}");
+        }
+    }
+
+    #[test]
+    fn ordinary_answers_are_not_leaks() {
+        for fine in [
+            r#"{"say":"Hola","calls":[]}"#,
+            r#"{"calls":[{"tool":"git_status","args":{"folder":"C:/r"}}]}"#,
+            r#"{"say":"El modelo imprimió <tool_call> en vez de usar \"calls\"."}"#,
+            r#"{"thought":"breve","say":"hola"}"#,
+            "Hola, todo en orden.",
+            "Un ejemplo de JSON: {\"a\":1}",
+            "{}",
+        ] {
+            assert!(!leaked_native_tools(fine), "flagged by mistake: {fine}");
+        }
+    }
+
+    #[test]
+    fn stream_drops_dsml_markup_even_split_across_chunks() {
+        assert_eq!(collect(&["<｜DS", "ML｜invoke name=\"git\">", "{}"]), "");
+        assert_eq!(collect(&["Reviso. <", "｜｜DSML｜｜ invoke name=\"git\""]), "Reviso. ");
+        assert_eq!(collect(&["<|DSML|invoke"]), "");
+        assert_eq!(collect(&["<tool_call>{\"name\":\"git\"}"]), "");
+        assert_eq!(collect(&["{\"say\":\"Hola <｜DSML｜", "invoke\"}"]), "Hola ");
+    }
+
+    #[test]
+    fn stream_drops_json_whose_root_key_is_not_say() {
+        assert_eq!(collect(&["{\"folder\":\"C:/r\",\"fetch\":false}} <｜｜DSML｜｜ invoke"]), "");
+        assert_eq!(collect(&["```json\n{\"args\":[\"log\"]}"]), "");
+    }
+
+    #[test]
+    fn stream_keeps_angle_brackets_that_are_not_markup() {
+        assert_eq!(collect(&["a < b", " y c > d"]), "a < b y c > d");
+        assert_eq!(collect(&["{\"say\":\"1 <", " 2\"}"]), "1 < 2");
+        assert_eq!(collect(&["{\"say\":\"menor <\"}"]), "menor <");
+        assert_eq!(collect(&["{\"say\":\"usa <tool_call> así\"}"]), "usa <tool_call> así", "a clean envelope may name the tag");
     }
 }
 
