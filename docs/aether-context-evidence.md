@@ -14,6 +14,8 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 | Aether / session_read | The original retained page actually returned, with its source/session reference | Unread pages or a live terminal buffer |
 | Aether / terminal_tail | A bounded tail of an Aether-hosted terminal | External terminal buffers or a complete transcript |
 | Project / project_card | A bounded metadata card | Reading the project's code |
+| Project / git_status | The repository's git state read now (branch, distances, unpushed commits, changed files, unmerged branches, open PRs when `gh` answers) | Fresh remote state unless `fetch:true` ran; who changed each file |
+| Project / git | The output of one read-only git command run now | Anything the command did not print |
 | Aether / read_file | Successful bounded file content read through existing guards | Reading every project file |
 
 `available` describes this query, not universal coverage. `partial` preserves truncation, pagination and incomplete coverage. `unavailable` and `refused` do not count as consulted content; a failed memory lookup is **not** evidence that no memories exist. If earlier results are evicted from the model's context budget, the footer discloses that limit.

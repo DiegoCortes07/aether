@@ -2796,10 +2796,48 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
         "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
-        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent",
+        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent", "git_status", "git",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }
+}
+
+/// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the
+/// investigate switch and in plan mode, and refuse folders it does not accept and commands that are not read-only.
+#[test]
+fn git_status_and_git_read_a_seen_repository_even_in_plan_mode_and_refuse_the_rest() {
+    use crate::aether::dispatch::worktree_tests::git;
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    git(&r.folder, &["init", "-q", "-b", "main"]);
+    git(&r.folder, &["config", "user.name", "Aether Test"]);
+    git(&r.folder, &["config", "user.email", "aether@example.invalid"]);
+    git(&r.folder, &["add", "-A"]);
+    git(&r.folder, &["commit", "-q", "-m", "first commit of the rig"]);
+    r.aether.set_plan_mode(true);
+    let state = evidence(&r, "git_status", serde_json::json!({ "folder": r.folder }));
+    assert_eq!(state["state"], "available", "{state}");
+    assert_eq!(state["branch"], "main");
+    assert_eq!(state["workingTree"]["clean"], true);
+    let log = evidence(&r, "git", serde_json::json!({ "folder": r.folder, "args": ["log", "--oneline"] }));
+    assert_eq!(log["exitCode"], 0);
+    assert!(log["output"].as_str().unwrap().contains("first commit of the rig"), "{log}");
+    let refused = |tool: &str, args: serde_json::Value| match r.aether.run_tool(&Call { tool: tool.into(), args }, 12_000) {
+        ToolOutcome::Result(text) => text,
+        ToolOutcome::Ask(q) => panic!("{tool} never asks: {q}"),
+    };
+    let outside = std::env::temp_dir().join(format!("aether-unseen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let unseen = refused("git_status", serde_json::json!({ "folder": outside }));
+    let _ = std::fs::remove_dir_all(&outside);
+    assert!(unseen.starts_with("refused: carpeta no permitida"), "a folder outside the roots and never seen: {unseen}");
+    assert!(refused("git", serde_json::json!({ "folder": r.folder, "args": ["push", "origin", "main"] })).starts_with("refused: «git push» no es de solo lectura"));
+    assert!(refused("git", serde_json::json!({ "folder": r.folder })).starts_with("refused: falta «args»"));
+    // Through the model in plan mode: nothing is refused for being a write.
+    let call = one_call("git_status", serde_json::json!({ "folder": r.folder }));
+    let m = rig(&[call.as_str(), r#"{"say":"Estado leído."}"#], none());
+    m.aether.set_plan_mode(true);
+    m.aether.say("¿cómo está el repo?").unwrap();
+    assert!(!m.prompts()[1].contains(PLAN_REFUSAL), "git_status is read-only");
 }
 
 #[test]

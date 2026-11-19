@@ -26,6 +26,7 @@ use workspace::Runner;
 #[cfg(test)] mod egress; // pure egress policy seam (G-05/G-06); W-02 (web_fetch) drops the cfg when it calls it
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
+mod git_tools;
 pub mod protocol;
 mod push_safety;
 pub mod quota;
@@ -281,6 +282,8 @@ Tools:
 {\"tool\":\"project_card\",\"args\":{\"path\":\"absolute path of a project under a working root or seen in sessions\"}}
 {\"tool\":\"list_projects\",\"args\":{}}
 {\"tool\":\"scan_projects\",\"args\":{\"base\":\"explicit absolute base under a working root\"}}
+{\"tool\":\"git_status\",\"args\":{\"folder\":\"absolute path of the repository\",\"fetch\":false}}   (git state now: branch, upstream, ahead/behind vs upstream and default branch, unpushed commits, changed files, remotes, unmerged branches, open PRs; fetch:true refreshes remote refs first)
+{\"tool\":\"git\",\"args\":{\"folder\":\"absolute path of the repository\",\"args\":[\"log\",\"--oneline\",\"-n\",\"20\"]}}   (one read-only git command: log, show, diff, status, branch/tag listing, remote -v, rev-list, rev-parse, merge-base, ls-files, ls-tree, shortlog, describe, blame, cherry, show-ref, for-each-ref, grep, name-rev, reflog, stash list/show, worktree list)
 {\"tool\":\"start_agent\",\"args\":{\"program\":\"claude|codex|opencode|agy|gentle-shell\",\"folder\":\"absolute path\",\"task\":\"required first instruction supplied by the user; ask what task if missing\",\"model\":\"optional, e.g. opus, gpt-6-astra, gemini-4-hydrogen-high\",\"effort\":\"optional, not for agy\",\"profile\":\"optional, Gentle Shell only\"}}
 {\"tool\":\"recommend_agent\",\"args\":{\"task\":\"the user's request\",\"program\":\"optional: keep the user's program\"}}   (read-only: Claude Code for UI/TUI/frontend, Gentle Shell then Codex for TDD/Rust backend, agy for docs and quick searches, among the agents that can start; plus a suggested model: Opus for design, Sonnet for code, Astra/Terra for rigorous backend, Hydrogen via agy for docs, Haiku/Luna for cheap exploration, and for Gentle Shell a saved profile)
 {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"absolute path of a git repository at or under a working root\",\"task\":\"required first instruction supplied by the user; ask what task if missing\",\"program\":\"optional; empty = the recommended one (or the one that serves model)\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\",\"slug\":\"optional short name, a-z 0-9 and dashes\"}}   (worktree <repo>-worktrees/<slug> on branch aether/<slug>-<id>, agent + task; Radar asks the user once)
@@ -300,11 +303,11 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 26] = [
+const READ_ONLY_TOOLS: [&str; 28] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
-    "recommend_agent", "mission_status", "hidden_agents", "list_workspaces",
+    "recommend_agent", "mission_status", "hidden_agents", "list_workspaces", "git_status", "git",
 ];
 
 /// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
@@ -1061,6 +1064,8 @@ impl Aether {
                 ToolOutcome::Result(text)
             }
             "project_card" | "list_projects" | "scan_projects" => self.project_tool(call, budget),
+            "git_status" => self.git_status_tool(call, budget),
+            "git" => self.git_tool(call, budget),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "agent_tree" => self.agent_tree(call, budget),
             "verification_status" => self.verification_status(call, budget),
