@@ -1,0 +1,384 @@
+//! What happens to a new agent's first instruction once its text is in the terminal: Enter, and whether the agent
+//! took it.
+//!
+//! A terminal's text says little about readiness, and the same screen means different things in different programs, so
+//! nothing here waits for a particular prompt glyph. The typed text is watched for in the agent's input and Enter
+//! follows only once it shows there: an Enter into a screen that does not show the text answers whatever took that
+//! screen (a live run confirmed Codex's «Update now» that way). What the Enter did is then observed: the agent's own
+//! events in the feed, or a terminal that keeps working. Enter is pressed again only when the program itself said it
+//! refused the last one (Pi and Gentle Shell keep the text in their editor and print `STARTUP_REFUSAL` while they are
+//! still starting).
+use crate::assistant::actions::{targets, Terminals};
+use crate::assistant::Assistant;
+use crate::model::Kind;
+use crate::terminal::protocol::{native_launch_owner, ExpectedOwner, SessionInfo};
+use std::time::{Duration, Instant};
+
+/// How much of the terminal's end is read: all the host gives. It is a transcript in the order the bytes arrived, not a
+/// screen, so a status line painted early sits above everything painted after it (Gentle Shell's «waiting for input»
+/// was measured 153 lines from the end once its startup notices were out).
+pub(super) const SCREEN_LINES: usize = crate::terminal::protocol::MAX_TAIL_LINES;
+
+/// Pi's (and so Gentle Shell's) answer to an Enter that arrives before its startup ends. The text stays in its editor.
+const STARTUP_REFUSAL: &str = "Startup is still in progress";
+
+/// Gentle Shell's own word for an input that takes text.
+const GENTLE_SHELL_READY: &str = "waiting for input";
+
+/// A terminal that wrote something this recently is busy.
+const BUSY_IDLE_MS: u64 = 700;
+
+/// At most this many Enters for one instruction, all but the first after a refusal the program stated.
+const MAX_PRESSES: usize = 8;
+
+/// The waits of one delivery, all in proportion to the time a new agent gets to be ready (60 s outside the tests).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pace {
+    /// How long a program that states its readiness is waited for before its silence is taken as readiness.
+    pub declared: Duration,
+    /// How long the typed text is watched for in the terminal. Without it there is no Enter: a program still
+    /// starting shows it late (Gentle Shell took 30 s once), a dialog never does.
+    echo: Duration,
+    /// Between the text showing and Enter: an Enter right behind a burst of text can be read as part of a paste.
+    settle: Duration,
+    /// How long, from the first Enter, the agent has to show it took the instruction.
+    confirm: Duration,
+    /// How long the terminal must keep writing to count as working, and twice this of silence after an Enter that
+    /// nothing refused ends the wait: an agent that took a task shows it at once.
+    sustain: Duration,
+    /// How long a refused terminal must be quiet before Enter is tried again.
+    quiet: Duration,
+    poll: Duration,
+}
+
+impl Pace {
+    pub(super) fn of(wait: Duration) -> Self {
+        let confirm = wait.mul_f32(0.75);
+        Self {
+            declared: wait / 3,
+            echo: confirm,
+            settle: (confirm / 30).min(Duration::from_millis(300)),
+            confirm,
+            sustain: confirm / 30,
+            quiet: confirm / 30,
+            poll: (confirm / 150).clamp(Duration::from_millis(5), Duration::from_millis(250)),
+        }
+    }
+}
+
+/// What became of an instruction whose text reached the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    /// The agent took it: `Proof` says how that was seen.
+    Started(Proof),
+    /// Text and Enter went in and nothing was seen afterwards, either way.
+    Sent,
+    /// The program kept refusing Enter (still starting); the text waits in its editor.
+    Refused,
+    /// A question took the screen before Enter, which would have answered it.
+    Question,
+    /// The Enter itself failed; the text may sit unsent in the input.
+    Unsent,
+    /// The delivery was stopped («parar todo», a cancelled turn) between the text and Enter.
+    Stopped,
+    /// The text never showed in an input, so Enter was not pressed: something else has the screen.
+    Unechoed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Proof {
+    /// The agent's own events (a prompt, a tool) reached the feed after the text was typed.
+    Feed,
+    /// The terminal kept writing after Enter, as an agent at work does.
+    Screen,
+}
+
+impl Delivery {
+    /// Text and Enter both went in.
+    pub(super) fn sent(self) -> bool { matches!(self, Delivery::Started(_) | Delivery::Sent) }
+
+    /// What the user is told. Typing is never reported as execution: only `Started` says the agent is at work, and
+    /// none of them says the work is done.
+    pub(super) fn report(self, agent: &str) -> String {
+        match self {
+            Delivery::Started(Proof::Feed) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y la recibió: su actividad ya aparece en el radar. Aún no hay prueba de trabajo completado."),
+            Delivery::Started(Proof::Screen) => format!("Ya le pasé la tarea al agente nuevo ({agent}) y su terminal se puso a trabajar tras el envío. Aún no hay prueba de trabajo completado."),
+            Delivery::Sent => format!("Ya le pasé la tarea al agente nuevo ({agent}). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+            Delivery::Refused => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero sigue arrancando y todavía no la aceptó. El texto quedó en su editor: pulsa Enter en su terminal cuando termine de arrancar."),
+            Delivery::Question => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
+            Delivery::Stopped => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero la entrega se detuvo antes de pulsar Enter. El texto quedó en su entrada sin enviar: pulsa Enter en su terminal si quieres que la haga."),
+            Delivery::Unechoed => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero no apareció en su entrada y no pulsé Enter: puede haber un aviso o un diálogo en pantalla que Enter habría contestado. Revisa su terminal; no la reenvío para evitar duplicados."),
+            Delivery::Unsent => "No pude confirmar el envío completo de la tarea; puede haberse escrito parcialmente y no la reintentaré para evitar duplicados. La terminal se conserva para inspección.".to_owned(),
+        }
+    }
+}
+
+/// `Some` when `program` says in its own words whether its input takes text, and what it says now; `None` for a
+/// program that states nothing, whose quiet screen is all there is to go by.
+pub(super) fn declares_ready(program: &str, screen: &[String]) -> Option<bool> {
+    (program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL).then(|| shows(screen, GENTLE_SHELL_READY) > 0)
+}
+
+/// Text with no whitespace: the transcript drops cursor moves, so words that the screen shows apart arrive glued.
+fn squeeze(text: &str) -> String { text.chars().filter(|c| !c.is_whitespace()).collect() }
+
+/// The start of `task` as an input would show it, spaces gone.
+fn needle(task: &str) -> String { squeeze(task).chars().take(24).collect() }
+
+/// Whether `line` (spaces gone) shows `needle`: all of it, or all but a few characters in one place. A program that
+/// repaints only the cells that changed (Codex) leaves out of the transcript the characters that were already on
+/// screen: its «Update available» arrived as «Updat available».
+fn carries(line: &str, needle: &str) -> bool {
+    if needle.is_empty() { return false; }
+    if line.contains(needle) { return true; }
+    let (wanted, shown): (Vec<char>, Vec<char>) = (needle.chars().collect(), line.chars().collect());
+    if wanted.len() < 12 || shown.len() < wanted.len() * 5 / 6 { return false; }
+    // The longest common subsequence with every stretch of the line as long as the needle: scattered letters of a
+    // long line are not the task.
+    let width = wanted.len().min(shown.len());
+    shown.windows(width).any(|window| {
+        let mut row = vec![0usize; wanted.len() + 1];
+        for c in window {
+            let mut diagonal = 0;
+            for (j, w) in wanted.iter().enumerate() {
+                let above = row[j + 1];
+                row[j + 1] = if c == w { diagonal + 1 } else { above.max(row[j]) };
+                diagonal = above;
+            }
+        }
+        row[wanted.len()] * 6 >= wanted.len() * 5
+    })
+}
+
+/// True when a line the terminal did not show before the typing shows the task: its start, or the marker an input
+/// folds a long paste into («[Pasted text #1 +3 lines]» in Claude Code, «[Pasted Content 1200 chars]» in Codex,
+/// «[paste #1 +12 lines]» in Pi).
+fn echoed(before: &[String], now: &[String], task: &str) -> bool {
+    let needle = needle(task);
+    let old: std::collections::HashSet<&str> = before.iter().map(String::as_str).collect();
+    now.iter().filter(|line| !old.contains(line.as_str())).any(|line| {
+        let shown = squeeze(line);
+        let folded = shown.to_lowercase();
+        carries(&shown, &needle) || folded.contains("[pasted") || folded.contains("[paste#")
+    })
+}
+
+/// How many lines of the terminal carry `words`, glued or not.
+fn shows(screen: &[String], words: &str) -> usize {
+    let mark = squeeze(words);
+    screen.iter().filter(|line| squeeze(line).contains(&mark)).count()
+}
+
+fn refusals(screen: &[String]) -> usize { shows(screen, STARTUP_REFUSAL) }
+
+
+/// The screen without the lines that only show the task back. A task's own words («arregla el login», «choose the
+/// fastest fix») are the user's, not the agent asking something: judged as a question they would keep Enter away
+/// from every task that names one of those words.
+fn beyond_echo(screen: &[String], task: &str) -> Vec<String> {
+    let whole = squeeze(task).to_lowercase();
+    let needle = needle(task).to_lowercase();
+    // Only the end of the screen is ever judged as a question, and only the end is worth the comparison.
+    screen.iter().skip(screen.len().saturating_sub(40)).filter(|line| {
+        let shown = squeeze(line).to_lowercase();
+        // A wrapped task shows its later lines without its start, inside whatever frame the input draws.
+        let core = shown.trim_matches(|c: char| !c.is_alphanumeric());
+        // A short task or a short line could sit inside a real question («login» in «Select login method:»): a task
+        // under 12 characters only counts as its own echo when the line is nothing else.
+        let starts_it = if needle.chars().count() >= 12 { carries(&shown, &needle) } else { !whole.is_empty() && core == whole };
+        let continues_it = core.chars().count() >= 12 && whole.contains(core);
+        !starts_it && !continues_it
+    }).cloned().collect()
+}
+
+/// Enter, from whoever owns the terminal now. The feed links a native launch (Codex, Antigravity, OpenCode) to its
+/// session at any moment, and from then on the host refuses the launch's first owner before writing anything: that
+/// one proven refusal is tried again as the owner the same launch has now, never as another program's.
+fn press(term: &dyn Terminals, hosted: &str, launch: &SessionInfo, owner: &mut ExpectedOwner) -> bool {
+    match term.write_guarded(hosted, b"\r", owner) {
+        Ok(()) => true,
+        Err(e) if e.code == "not_found" && native_launch_owner(launch).as_ref() == Some(&*owner) => {
+            let Ok(list) = term.list() else { return false };
+            let same_launch = list.iter().any(|s| s.id == hosted && s.alive && s.program == launch.program && s.cwd == launch.cwd && s.started_ms == launch.started_ms);
+            let Some(linked) = targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner).filter(|now| same_launch && now != &*owner) else { return false };
+            if term.write_guarded(hosted, b"\r", &linked).is_err() { return false; }
+            *owner = linked;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when the agent that owns the terminal reported doing something since `typed_at`.
+fn fed(assistant: &Assistant, owner: &ExpectedOwner, typed_at: u64) -> bool {
+    assistant.events().iter().any(|e| e.session_id == owner.session_id && e.ts >= typed_at
+        && !matches!(e.kind, Kind::SessionStart | Kind::SessionEnd | Kind::Error))
+}
+
+/// The task's text is in the terminal `hosted` (typed at `typed_at`, over the screen `before`, into the launch
+/// `launch` as `owner`): presses Enter and reports what came of it. `asks` says whether a screen is a question to the
+/// user; `stop` ends the wait; `entered` runs once, when the first Enter is in (a mission's watch starts there).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit(
+    term: &dyn Terminals, assistant: &Assistant, hosted: &str, launch: &SessionInfo, mut owner: ExpectedOwner, task: &str, before: &[String],
+    typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
+) -> Delivery {
+    let read = || term.tail(hosted, SCREEN_LINES).ok();
+    let idle = || term.list().ok().and_then(|list| list.into_iter().find(|s| s.id == hosted)).and_then(|s| s.idle_ms);
+
+    // Enter only follows the text showing in an input. A screen that changed some other way is what a dialog taking
+    // the terminal looks like, and Enter there answers it.
+    let typed = Instant::now();
+    let mut screen = before.to_vec();
+    let mut shown = false;
+    while !shown && typed.elapsed() < pace.echo {
+        if stop() { return Delivery::Stopped; }
+        std::thread::sleep(pace.poll);
+        let Some(now) = read() else { continue };
+        shown = echoed(before, &now, task);
+        if !shown && asks(&beyond_echo(&now, task)) { return Delivery::Question; }
+        screen = now;
+    }
+    if !shown { return Delivery::Unechoed; }
+    std::thread::sleep(pace.settle);
+
+    let mut presses = 0;
+    let mut refused = false;
+    let mut deadline = Instant::now() + pace.confirm;
+    loop {
+        if stop() { return if presses == 0 { Delivery::Stopped } else { Delivery::Refused }; }
+        if let Some(now) = read() { screen = now; }
+        // Enter answers a question: never press it into one, the first time or again. The task's own echo is not one.
+        let waiting = crate::assistant::waiting_sessions(&assistant.events()).contains(&owner.session_id);
+        if waiting || asks(&beyond_echo(&screen, task)) { return if presses == 0 { Delivery::Question } else { Delivery::Refused }; }
+        let seen = refusals(&screen);
+        if !press(term, hosted, launch, &mut owner) { return if refused { Delivery::Refused } else { Delivery::Unsent }; }
+        presses += 1;
+        if presses == 1 {
+            deadline = Instant::now() + pace.confirm;
+            entered();
+        }
+        let pressed = Instant::now();
+        let mut busy_since: Option<Instant> = None;
+        let mut rebuffed = false;
+        // What that Enter did.
+        loop {
+            std::thread::sleep(pace.poll);
+            // The refusal is read before anything ends the wait: a stop must not report a refused Enter as sent.
+            if read().is_some_and(|now| refusals(&now) > seen) { rebuffed = true; refused = true; }
+            if fed(assistant, &owner, typed_at) { return Delivery::Started(Proof::Feed); }
+            if stop() { return if refused { Delivery::Refused } else { Delivery::Sent }; }
+            let quiet_for = idle();
+            if rebuffed {
+                // The program said no: once it stops writing (its startup is over), Enter again.
+                if quiet_for.is_some_and(|ms| ms >= pace.quiet.as_millis() as u64) { break; }
+            } else {
+                match quiet_for {
+                    Some(ms) if ms < BUSY_IDLE_MS => {
+                        let since = *busy_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= pace.sustain { return Delivery::Started(Proof::Screen); }
+                    }
+                    _ => busy_since = None,
+                }
+                // A second refusal may print nothing new (the same status line): after one stated refusal, a quiet
+                // terminal with no sign of work is still holding the text.
+                if refused && busy_since.is_none() && pressed.elapsed() >= pace.quiet * 2 { break; }
+                // Nothing refused it and the terminal went quiet again: more waiting would only delay the report.
+                if !refused && pressed.elapsed() >= pace.sustain * 4 && quiet_for.is_some_and(|ms| ms >= (pace.sustain * 2).as_millis() as u64) { return Delivery::Sent; }
+            }
+            if Instant::now() >= deadline { return if refused { Delivery::Refused } else { Delivery::Sent }; }
+        }
+        if presses >= MAX_PRESSES || Instant::now() >= deadline { return Delivery::Refused; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &[&str]) -> Vec<String> { text.iter().map(|l| l.to_string()).collect() }
+
+    #[test]
+    fn the_echo_is_found_through_glued_words_and_only_counts_the_task() {
+        let task = "Responde solo con la palabra: hola";
+        let before = lines(&["›   type, or / for commands", "~\\Aether"]);
+        let with = |line: &str| { let mut now = before.clone(); now.push(line.into()); now };
+        assert!(echoed(&before, &with("› Responde solo con la palabra: hola"), task));
+        // The transcript drops cursor moves, so a repaint can arrive with its spaces gone.
+        assert!(echoed(&before, &with("›Respondesoloconlapalabra:hola"), task));
+        // ...and a program that repaints only changed cells loses a few characters of it.
+        assert!(echoed(&before, &with("› Respnde solo con l palabra: hola"), task));
+        assert!(!echoed(&before, &before, task), "nothing new on screen");
+        assert!(!echoed(&before, &with("› 1. Update now (runs `npm install -g @openai/codex`)"), task));
+        assert!(!echoed(&before, &with("  btw, chained-pr, cognitive-doc-design, gentle-ai, gentle-ai-branch-pr, responde, solo, con, la, palabra"), "revisa el README y dime qué falta"));
+        assert!(!echoed(&before, &with("anything"), "   "), "an empty needle matches nothing");
+        // A line that was already there is not the echo, even when it reads like the task.
+        assert!(!echoed(&with("› Responde solo con la palabra: hola"), &with("› Responde solo con la palabra: hola"), task));
+    }
+
+    #[test]
+    fn the_tasks_own_words_are_not_the_agent_asking_something() {
+        let asks = |screen: &[String]| screen.iter().any(|line| ["login", "theme", "choose", "allow ", "trust"].iter().any(|k| line.to_lowercase().contains(k)));
+        for task in ["arregla el login de la app", "add a dark theme toggle to settings", "choose the fastest fix and apply it", "allow users to export csv"] {
+            let echo = lines(&["─ ✿ waiting for input──── [ Panel ] INSERT ─", &format!("› {task}")]);
+            assert!(asks(&echo), "the keyword list alone would hold this task back: {task}");
+            assert!(!asks(&beyond_echo(&echo, task)), "{task}");
+            let asked = lines(&[&format!("› {task}"), "Do you trust the files in this folder?"]);
+            assert!(asks(&beyond_echo(&asked, task)), "a real question next to the echo still counts: {task}");
+        }
+        // A long task wraps: its later lines show no start, inside the frame the input draws.
+        let long = "revisa el flujo de login completo y dime si el usuario puede elegir un theme antes de entrar";
+        let wrapped = lines(&["│ > revisa el flujo de login completo y dime si el │", "│   usuario puede elegir un theme antes de entrar   │"]);
+        assert!(beyond_echo(&wrapped, long).is_empty());
+        assert_eq!(beyond_echo(&lines(&["Select login method:", "❯"]), long).len(), 2, "a prompt that is not the task stays");
+        // A one-word task hides only its own line, and a short question that repeats a word of the task stays.
+        assert_eq!(beyond_echo(&lines(&["› login", "Select login method:"]), "login"), lines(&["Select login method:"]));
+        assert_eq!(beyond_echo(&lines(&["Continue?"]), "continue with the plan we agreed").len(), 1);
+    }
+
+    #[test]
+    fn a_long_task_folded_by_the_input_counts_as_shown() {
+        let task = "revisa ".repeat(200);
+        for marker in ["> [Pasted text #1 +3 lines]", "› [Pasted Content 1200 chars]", "[paste #1 +12 lines]"] {
+            assert!(echoed(&lines(&["ready"]), &lines(&["ready", marker]), &task), "{marker}");
+        }
+        assert!(!echoed(&lines(&["ready"]), &lines(&["ready", "pasted nothing", "Update available"]), &task));
+    }
+
+    #[test]
+    fn a_refusal_or_a_ready_label_is_found_with_its_spaces_gone() {
+        assert_eq!(refusals(&lines(&[" Startup is still in progress", "Startupisstillinprogress", "startup notes"])), 2);
+        assert_eq!(declares_ready("gentle-shell", &lines(&["─✿waitingforinput──"])), Some(true));
+    }
+
+    #[test]
+    fn only_gentle_shell_states_its_readiness_and_only_with_its_own_label() {
+        // Captured from Gentle Shell 4.8.0 in the terminal host: the status rule comes long before the last lines.
+        let ready = lines(&["─ ✿ waiting for input──────── [ Panel ] INSERT ─", "›   type, or / for commands", " Package Updates Available"]);
+        let starting = lines(&["Warning: No project session found with id 'x'; creating a new session with that id."]);
+        assert_eq!(declares_ready("gentle-shell", &ready), Some(true));
+        assert_eq!(declares_ready("gentle-shell", &starting), Some(false));
+        assert_eq!(declares_ready("claude", &ready), None);
+        assert_eq!(declares_ready("codex", &starting), None);
+    }
+
+    #[test]
+    fn the_pace_follows_the_wait_and_keeps_its_order() {
+        let p = Pace::of(Duration::from_secs(60));
+        assert_eq!((p.declared, p.confirm, p.echo, p.settle), (Duration::from_secs(20), Duration::from_secs(45), Duration::from_secs(45), Duration::from_millis(300)));
+        assert_eq!((p.sustain, p.quiet, p.poll), (Duration::from_millis(1_500), Duration::from_millis(1_500), Duration::from_millis(250)));
+        let quick = Pace::of(Duration::from_millis(1_500));
+        assert!(quick.poll < quick.quiet && quick.quiet <= quick.sustain && quick.sustain < quick.echo && quick.echo <= quick.confirm);
+    }
+
+    #[test]
+    fn only_a_started_delivery_says_the_agent_is_at_work_and_none_says_it_finished() {
+        for outcome in [Delivery::Started(Proof::Feed), Delivery::Started(Proof::Screen), Delivery::Sent, Delivery::Refused, Delivery::Question, Delivery::Stopped, Delivery::Unechoed, Delivery::Unsent] {
+            let text = outcome.report("gentle-shell");
+            assert_eq!(text.starts_with("Ya le pasé la tarea"), outcome.sent(), "{text}");
+            assert!(!text.contains("terminó") && !text.contains("completó la tarea"), "{text}");
+        }
+        assert!(Delivery::Sent.report("codex").contains("aún no hay prueba de ejecución"));
+        assert!(Delivery::Refused.report("gentle-shell").contains("quedó en su editor"));
+    }
+}

@@ -44,7 +44,11 @@ struct Host {
     write_attempts: AtomicU64,
     fail_enter: AtomicBool,
     link_on_write: Mutex<Option<SessionInfo>>,
+    /// What the program in the terminal does with each accepted write (its screen, its idle clock). By default it
+    /// shows typed text in its input, as every agent's does.
+    on_write: Mutex<Option<Reaction>>,
 }
+type Reaction = Box<dyn FnMut(&Host, &[u8]) + Send>;
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
@@ -76,6 +80,11 @@ impl Terminals for Host {
         if bytes == b"\r" && self.fail_enter.load(Ordering::SeqCst) { return Err(TermError::io()); }
         if let Some(error) = self.input_error.lock().unwrap().clone() { return Err(error); }
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        match self.on_write.lock().unwrap().as_mut() {
+            Some(react) => react(self, bytes),
+            None if bytes != b"\r" => self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))),
+            None => {}
+        }
         Ok(())
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
@@ -112,7 +121,7 @@ fn rig_with_project_root(project_root: bool) -> Rig {
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -323,6 +332,7 @@ fn a_task_waits_for_the_profile_binding_that_arrives_after_the_agent_looks_ready
     assert!(r.host.log.lock().unwrap().is_empty() && r.says().is_empty(), "still waiting for the binding: {:?}", r.says());
     *r.host.input_error.lock().unwrap() = None;
     assert!(wait_for(|| watched.load(Ordering::SeqCst)), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
     assert!(r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea")) && !r.says().iter().any(|s| s.contains("No se confirmó")), "{:?}", r.says());
     let rows: Vec<String> = r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect();
@@ -337,9 +347,314 @@ fn successful_guarded_delivery_occurs_once_and_does_not_claim_execution() {
     let flag = watched.clone();
     r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || { flag.store(true, Ordering::SeqCst); })));
     assert!(wait_for(|| watched.load(Ordering::SeqCst)));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
     assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
     assert!(r.says().iter().any(|s| s.contains("aún no hay prueba de ejecución o trabajo completado")));
     assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
+}
+
+/// One Gentle Shell terminal `n1`, as the host lists it: owned by its Pi session from the launch on.
+fn gentle_shell(r: &Rig, idle_ms: u64) -> SessionInfo {
+    serde_json::from_value(serde_json::json!({
+        "id":"n1", "program":"gentle-shell", "title":"Gentle Shell", "cwd":r.repo(), "linkedSessionId":"pi-1",
+        "startedMs":1000, "alive":true, "idleMs":idle_ms
+    })).unwrap()
+}
+
+/// A Gentle Shell that draws what is typed into its editor and, like Pi, answers an Enter that comes while it starts
+/// with «Startup is still in progress» (once: the same status line is not printed twice) and keeps the text. The
+/// Enter number `accepts` submits: the prompt moves to the chat and the terminal keeps writing.
+fn pi_like(r: &Rig, accepts: usize) -> Arc<AtomicU64> {
+    *r.host.sessions.lock().unwrap() = Some(vec![gentle_shell(r, 5_000)]);
+    *r.host.tail.lock().unwrap() = vec!["─ ✿ waiting for input──── [ Panel ] INSERT ─".into(), "›   type, or / for commands".into()];
+    let enters = Arc::new(AtomicU64::new(0));
+    let (count, quiet) = (enters.clone(), gentle_shell(r, 5_000));
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        let mut screen = host.tail.lock().unwrap();
+        if bytes != b"\r" {
+            screen.push(format!("› {}", String::from_utf8_lossy(bytes)));
+            return;
+        }
+        let n = count.fetch_add(1, Ordering::SeqCst) as usize + 1;
+        if n == 1 && accepts > 1 { screen.push(" Startup is still in progress".into()); }
+        if n == accepts {
+            screen.push("  ❯ exact user task".into());
+            screen.push("─ ✾ working…────".into());
+            let mut busy = quiet.clone();
+            busy.idle_ms = Some(20);
+            *host.sessions.lock().unwrap() = Some(vec![busy]);
+        }
+    }));
+    enters
+}
+
+fn task_rows(r: &Rig) -> Vec<String> {
+    r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect()
+}
+
+#[test]
+fn an_enter_refused_by_a_starting_gentle_shell_is_pressed_again_and_the_text_is_typed_once() {
+    // Reproduced on Gentle Shell 4.8.0: text and Enter that arrive during startup leave the text in the editor under
+    // «Startup is still in progress»; an Enter after startup submits it. A second refusal prints nothing new.
+    let r = rig();
+    let enters = pi_like(&r, 3);
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+    assert!(wait_for(|| watched.load(Ordering::SeqCst)), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?} {:?}", r.says(), r.host.log.lock().unwrap());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r", "n1:\r", "n1:\r"], "the text once, Enter until it is taken");
+    assert_eq!(enters.load(Ordering::SeqCst), 3);
+    assert!(r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (gentle-shell) y su terminal se puso a trabajar tras el envío. Aún no hay prueba de trabajo completado."), "{:?}", r.says());
+    assert_eq!(task_rows(&r), ["ok"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(enters.load(Ordering::SeqCst), 3, "no Enter into an agent that is already working");
+}
+
+#[test]
+fn a_gentle_shell_that_takes_the_first_enter_gets_exactly_one() {
+    let r = rig();
+    let enters = pi_like(&r, 1);
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("se puso a trabajar tras el envío"))), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+    assert_eq!(enters.load(Ordering::SeqCst), 1);
+    assert_eq!(task_rows(&r), ["ok"]);
+}
+
+#[test]
+fn a_gentle_shell_that_never_finishes_starting_keeps_the_text_and_the_user_is_told() {
+    let r = rig();
+    let enters = pi_like(&r, usize::MAX);
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("sigue arrancando") && s.contains("quedó en su editor"))), "{:?}", r.says());
+    let log = r.host.log.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|w| w.as_str() == "n1:exact user task").count(), 1, "never typed twice: {log:?}");
+    assert!((2..=8).contains(&enters.load(Ordering::SeqCst)), "bounded Enters: {log:?}");
+    assert!(watched.load(Ordering::SeqCst), "a mission's watch starts with the first Enter: the user may press the one that submits it");
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")));
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+#[test]
+fn the_agents_own_events_after_the_typing_prove_it_took_the_task() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    let store = r.store.clone();
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        if bytes == b"\r" {
+            store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::Prompt));
+        } else {
+            host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        }
+    }));
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s == "Ya le pasé la tarea al agente nuevo (claude) y la recibió: su actividad ya aparece en el radar. Aún no hay prueba de trabajo completado.")), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+    assert_eq!(task_rows(&r), ["ok"]);
+}
+
+#[test]
+fn events_from_before_the_typing_or_from_another_session_prove_nothing() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", 5, crate::model::Kind::Prompt));
+    let store = r.store.clone();
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        if bytes == b"\r" {
+            store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "someone-else", crate::collector::now_ms(), crate::model::Kind::Prompt));
+            store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::SessionStart));
+        } else {
+            host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        }
+    }));
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("aún no hay prueba de ejecución o trabajo completado"))), "{:?}", r.says());
+    assert!(!r.says().iter().any(|s| s.contains("la recibió") || s.contains("se puso a trabajar")));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+}
+
+#[test]
+fn a_question_that_takes_the_screen_after_the_typing_is_never_answered_with_enter() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, _: &[u8]| {
+        host.tail.lock().unwrap().push("Do you trust the files in this folder?".into());
+    }));
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("no pulsé Enter"))), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task"], "Enter would have answered the question");
+    assert!(!watched.load(Ordering::SeqCst));
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+#[test]
+fn enter_waits_until_the_input_shows_the_text() {
+    // An Enter right behind the text is read by some programs as part of a paste, and by one that is not reading
+    // yet as nothing at all.
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    let times: Arc<Mutex<Vec<(bool, std::time::Instant)>>> = Arc::new(Mutex::new(vec![]));
+    let seen = times.clone();
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |_: &Host, bytes: &[u8]| seen.lock().unwrap().push((bytes == b"\r", std::time::Instant::now()))));
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| times.lock().unwrap().len() == 1));
+    std::thread::sleep(Duration::from_millis(120));
+    let shown = std::time::Instant::now();
+    r.host.tail.lock().unwrap().push("> exact user task".into());
+    assert!(wait_for(|| times.lock().unwrap().len() == 2));
+    let times = times.lock().unwrap();
+    assert!(times[1].0 && times[1].1 >= shown, "Enter came after the echo");
+}
+
+#[test]
+fn a_task_that_names_a_question_word_is_still_submitted() {
+    // The echo of «arregla el login» in the agent's input is the user's task, not the agent asking to log in.
+    for task in ["arregla el login de la app", "choose the fastest fix and apply it", "add a dark theme toggle to settings", "allow users to export csv"] {
+        for pi in [true, false] {
+            let r = rig();
+            if pi {
+                pi_like(&r, 1);
+            } else {
+                r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+                *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, bytes: &[u8]| {
+                    if bytes != b"\r" { host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
+                }));
+            }
+            r.aether.deliver_later("n1".into(), task.into(), false);
+            assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{task} (pi: {pi}): {:?}", r.says());
+            assert_eq!(*r.host.log.lock().unwrap(), [format!("n1:{task}"), "n1:\r".to_string()], "{task} (pi: {pi})");
+            assert_eq!(task_rows(&r), ["ok"]);
+        }
+    }
+}
+
+#[test]
+fn stopping_after_a_stated_refusal_never_reports_the_task_as_passed() {
+    let r = rig();
+    let enters = pi_like(&r, usize::MAX);
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| enters.load(Ordering::SeqCst) >= 1 && r.host.tail.lock().unwrap().iter().any(|l| l.contains("Startup is still in progress"))));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("quedó en su editor"))), "{:?}", r.says());
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")), "{:?}", r.says());
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+#[test]
+fn a_delivery_stopped_between_the_text_and_enter_says_the_text_was_left_unsent() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|_: &Host, _: &[u8]| {})); // still starting: nothing shows yet
+    r.aether.deliver_later("n1".into(), "exact user task".into(), false);
+    assert!(wait_for(|| r.host.log.lock().unwrap().len() == 1));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("se detuvo antes de pulsar Enter") && s.contains("sin enviar"))), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task"]);
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+/// What Codex 0.169.1 drew over its input when a live run typed a task into it (2026-11-18), as the host's `tail`
+/// gave it. Enter there chose «Update now» and ran `npm install -g @openai/codex`.
+const CODEX_UPDATE_PROMPT: [&str; 6] = [
+    "Updat available · 0.169.1 → 0.170.0",
+    "Release noes: https://github.com/openai/codex/releases/latest",
+    "› 1. Update now (runs `npm install -g @openai/codex`)",
+    "2.Skip",
+    "3.Skipuntilnextversion",
+    "enter continue · esc skip",
+];
+
+#[test]
+fn enter_is_never_pressed_into_codexs_update_prompt() {
+    assert!(crate::aether::looks_like_question(&CODEX_UPDATE_PROMPT.map(String::from)));
+    assert!(crate::aether::looks_like_question(&["2.Skip".to_string(), "3.Skipuntilnextversion".into(), "enter continue · esc skip".into()]), "found with its words glued");
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    // The prompt takes the screen after the text went in; the text shows nowhere.
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, _: &[u8]| host.tail.lock().unwrap().extend(CODEX_UPDATE_PROMPT.map(String::from))));
+    let watched = Arc::new(AtomicBool::new(false));
+    let flag = watched.clone();
+    r.aether.deliver_then("n1".into(), "initial task".into(), false, Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("parece estar preguntándote algo y no pulsé Enter"))), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task"]);
+    assert!(!watched.load(Ordering::SeqCst));
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+#[test]
+fn no_enter_while_the_text_does_not_show_in_an_input_whatever_else_the_screen_does() {
+    // A dialog no list of phrases knows: the screen changes, the text is nowhere, and Enter would answer the dialog.
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, _: &[u8]| host.tail.lock().unwrap().push("  ▸ Reiniciar ahora    Más tarde".into())));
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("no apareció en su entrada y no pulsé Enter"))), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task"]);
+    assert!(!r.says().iter().any(|s| s.contains("Ya le pasé")));
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
+#[test]
+fn a_long_task_the_input_folds_into_a_paste_marker_is_still_submitted() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, bytes: &[u8]| {
+        if bytes != b"\r" { host.tail.lock().unwrap().push("> [Pasted text #1 +0 lines]".into()); }
+    }));
+    let task = "revisa ".repeat(200);
+    r.aether.deliver_later("n1".into(), task.trim().to_owned(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert_eq!(r.host.log.lock().unwrap().len(), 2);
+    assert_eq!(task_rows(&r), ["ok"]);
+}
+
+/// A native launch (no session yet) that the feed links to its session right after the text went in.
+fn linked_after_the_text(r: &Rig, linked_program: &str) {
+    let mut native: SessionInfo = serde_json::from_value(serde_json::json!({
+        "id":"n1", "program":"codex", "title":"Codex", "cwd":r.repo(), "startedMs":1000, "alive":true, "idleMs":5000
+    })).unwrap();
+    native.agents = vec![crate::terminal::protocol::native_launch_run("n1", "codex", &native.cwd, 1000).unwrap()];
+    let mut linked = native.clone();
+    linked.program = linked_program.into();
+    linked.linked_session_id = Some("feed".into());
+    linked.agents.clear();
+    *r.host.sessions.lock().unwrap() = Some(vec![native]);
+    *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+        if bytes != b"\r" {
+            host.tail.lock().unwrap().push(format!("› {}", String::from_utf8_lossy(bytes)));
+            *host.sessions.lock().unwrap() = Some(vec![linked.clone()]);
+        }
+    }));
+}
+
+#[test]
+fn a_native_launch_linked_between_the_text_and_enter_still_gets_its_enter() {
+    let r = rig();
+    linked_after_the_text(&r, "codex");
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task", "n1:\r"]);
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 3, "the text, the Enter the host refused before writing, the Enter as the linked owner");
+    assert_eq!(task_rows(&r), ["ok"]);
+}
+
+#[test]
+fn an_enter_is_never_given_to_another_program_that_took_the_terminal() {
+    let r = rig();
+    linked_after_the_text(&r, "claude");
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("parcialmente"))), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task"]);
+    assert_eq!(task_rows(&r), ["failed"]);
 }
 
 #[test]
@@ -383,10 +698,10 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let audit = r.memory.audit_list(20);
     assert!(audit.iter().any(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok"));
     assert!(audit.iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
-    assert!(audit.iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok"));
 
     // The agent works, commits and leaves a file uncommitted; then its terminal ends.
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok"), "the row closes once the Enter is in");
     r.host.idle.store(0, Ordering::SeqCst);
     std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
     git(&worktree, &["add", "menu.css"]);
