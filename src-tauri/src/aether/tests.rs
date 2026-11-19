@@ -966,6 +966,23 @@ fn first_request_rejects_ambiguous_known_project_names() {
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
 }
 
+/// odd/tasks/aether-self-sufficient.md S5: one folder that arrives spelled two ways (letter case, slashes, a trailing
+/// slash) is one project, not an ambiguity.
+#[test]
+fn first_request_treats_one_folder_spelled_two_ways_as_one_project() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("spelled-{}", uuid::Uuid::new_v4())).join("aether-proj");
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let mut event = AgentEvent::new(Agent::Codex, "other-spelling", crate::collector::now_ms(), Kind::Prompt);
+        event.project = Some(format!("{}/", cwd.replace('\\', "/").to_uppercase()));
+        store.push(event);
+    });
+    r.aether.say("¿cómo está aether-proj?").unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("## Background Git"), "{prompt}");
+    assert!(!prompt.contains("Proyecto no identificado o ambiguo"), "the same folder twice is not two projects");
+}
+
 #[test]
 fn first_request_selects_saved_root_without_agent_events() {
     struct Owned(std::path::PathBuf);
