@@ -136,7 +136,9 @@ impl Request {
 // ---------------------------------------------------------------------------------------------
 
 const REDACTED: &str = "[redacted]";
-const SECRET_PREFIXES: [(&str, usize); 14] = [
+/// Known credential formats: a token that starts with the prefix and is at least that long. Also what the publish scan
+/// looks for in outgoing commits (aether::push_safety::inspect_outgoing).
+pub(crate) const SECRET_PREFIXES: [(&str, usize); 14] = [
     ("sk-", 16), ("sk_", 16), ("pk_live", 12), ("AIza", 20), ("ghp_", 16), ("gho_", 16), ("ghs_", 16), ("ghu_", 16),
     ("github_pat_", 16), ("xox", 12), ("AKIA", 16), ("ASIA", 16), ("glpat-", 16), ("eyJ", 20),
 ];

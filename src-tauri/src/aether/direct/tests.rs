@@ -24,13 +24,14 @@ mod work;
 mod mission;
 
 /// A model that a command must never reach: every call is counted.
-struct Counting(AtomicUsize);
+struct Counting(AtomicUsize, Mutex<Vec<String>>);
 impl Provider for Counting {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "counting".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
-    fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+    fn run(&self, prompt: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.1.lock().unwrap().push(prompt.to_owned());
         Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
     }
 }
@@ -43,10 +44,13 @@ impl Terminals for Host {
         Ok(vec![
             ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true },
             ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true },
+            ProgramInfo { id: "gentle-shell".into(), label: "Gentle Shell".into(), available: true, can_resume: true },
         ])
     }
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        // An agent's input shows what is typed into it.
+        if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
         Ok(())
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
@@ -104,7 +108,7 @@ fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
 fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     let t = temp_repo();
     let repo = t.repo.to_string_lossy().into_owned();
-    let model = Arc::new(Counting(AtomicUsize::new(0)));
+    let model = Arc::new(Counting(AtomicUsize::new(0), Mutex::new(vec![])));
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), model.clone() as Arc<dyn Provider>, None, Limits::default()));
     let host = Arc::new(Host {
@@ -122,6 +126,188 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_millis(1_500));
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
+}
+
+/// What the terminal host's `tail` gave for a Gentle Shell 4.8.0 that had finished starting and never got its task
+/// (2026-11-18): a transcript in byte order, so the status rule that says «waiting for input» comes long before the end.
+fn gentle_shell_ready_screen() -> Vec<String> {
+    [
+        " fix/session-detail-link       claude-sonnet-5-5 · high · claude-only-balanced │ ctx ▱▱▱▱▱▱▱▱ 0% │ $0.000 sub │ usage · alt+u",
+        "─ ✿ waiting for input──────────────────────────────────────────────────────────────────── [ Panel ] INSERT ─",
+        "›   type, or / for commands",
+        "  AGENTS:    10 agentsEXTENSIONS:  4 active",
+        "  SKILLS:    27 loadedTOOLS:       65 custom",
+        "  VER:       v1.5.2",
+        "",
+        "                                   Tip: run /gentle:guide for a guided tour of Gentle Shell",
+        "",
+        "[Context]",
+        "  ~\\.gentle-shell\\agent\\AGENTS.md",
+        "[Skills]",
+        "  btw, chained-pr, cognitive-doc-design, gentle-ai, gentle-ai-branch-pr, gentle-ai-chained-pr, gentle-ai-cognitive-doc-design,",
+        "mobile-ui-craft, skill-creator, skill-improver, skill-registry, work-unit-commits",
+        "",
+        "[Prompts]",
+        "  /skill-creation",
+        "[Extensions]",
+        "  aether-observer.ts, ask-user-choice.ts, ask-user-question.ts, child-context.ts, child-safety.ts, claudio-gimena,",
+        "skill-registry.ts, startup-banner.ts",
+        "",
+        " Warning: Skill registry automatic writes skipped for tracked targets: .atl/.skill-registry.cache.json,",
+        " .atl/skill-registry.md. Run /skill-registry:refresh to deliberately regenerate runtime files.",
+        "Permissions: NORMAL",
+        " Package Updates Available",
+        " Package updates are available. Run pi update --extensions",
+    ].iter().map(|line| line.to_string()).collect()
+}
+
+/// All a Gentle Shell shows for its first five seconds in the host: the launcher's note, then silence while Pi loads.
+const GENTLE_SHELL_LAUNCHER: &str = "Warning: No project session found with id '2472105a-af8d-4f03-9204-289de61b1cc3'; creating a new session with that id.";
+
+/// Claude Code 2.1 waiting for its first prompt, as the host's `tail` gave it: its footer names the permission mode.
+fn claude_ready_screen() -> Vec<String> {
+    [
+        " ▐▛███▛█   Claude Code v2.1.327",
+        "▝▜██████▀  Fable 5.2 with high effort · Claude Max",
+        " ▝▝   ▝▝   ~\\work",
+        "",
+        "● high · /effort",
+        "──────────────────────────────────────────────",
+        "──────────────────────────────────────────────",
+        "",
+        "  ⏵⏵ bypass permissions on",
+        " (shift+tab to cycle)",
+    ].iter().map(|line| line.to_string()).collect()
+}
+
+const SENT_TO_GENTLE_SHELL: &str = "Ya le pasé la tarea al agente nuevo (gentle-shell). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.";
+
+fn said(r: &Rig, what: impl Fn(&str) -> bool) -> bool {
+    r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, .. } if what(text)))
+}
+
+fn start(r: &Rig, program: &str) {
+    let out = r.direct("start_agent", serde_json::json!({"program":program, "folder":r.repo(), "task":"revisa el README"}));
+    if matches!(out, Direct::Asked(_)) { r.aether.say("sí").unwrap(); }
+}
+
+#[test]
+fn the_gentle_shell_screen_that_never_got_its_task_receives_it_once_with_enter() {
+    let r = rig();
+    *r.host.tail.lock().unwrap() = gentle_shell_ready_screen();
+    start(&r, "gentle-shell");
+    assert!(wait_for(|| r.audit("aether_task") == [(true, "ok".into())]), "{:?}", r.writes());
+    assert!(wait_for(|| said(&r, |text| text == SENT_TO_GENTLE_SHELL)));
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn a_gentle_shell_that_has_not_said_it_is_ready_is_given_time_before_its_silence_counts() {
+    // The old rule typed here (visible output, then quiet): three seconds after the launch, into a Pi still loading.
+    let r = rig();
+    *r.host.tail.lock().unwrap() = vec![GENTLE_SHELL_LAUNCHER.into()];
+    let launched = std::time::Instant::now();
+    start(&r, "gentle-shell");
+    assert!(wait_for(|| r.writes().len() > 1), "a version that words its ready state differently still gets the task");
+    assert!(launched.elapsed() >= Duration::from_millis(480), "typed {:?} after the launch, before the screen could say it was ready", launched.elapsed());
+    assert!(wait_for(|| said(&r, |text| text == SENT_TO_GENTLE_SHELL)));
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+}
+
+#[test]
+fn a_programs_own_permission_status_is_not_a_question_to_the_user() {
+    assert!(!crate::aether::looks_like_question(&claude_ready_screen()), "«bypass permissions on» is Claude Code's footer");
+    assert!(!crate::aether::looks_like_question(&gentle_shell_ready_screen()), "«Permissions: NORMAL» is Pi's status");
+    for question in [
+        "Do you trust the files in this folder?", "Is this a project you created or one you trust?", "Do you want to proceed?",
+        "Claude needs your permission to use Bash", "Would you like to run the following command?", "Allow Codex to run git status?",
+        "Press Enter to continue", "Sign in with ChatGPT", "Permission required: write outside the workspace", "¿Continuar? (y/n)",
+    ] {
+        let mut screen = claude_ready_screen();
+        screen.push(question.into());
+        assert!(crate::aether::looks_like_question(&screen), "{question}");
+    }
+}
+
+#[test]
+fn claude_code_waiting_with_its_permission_mode_in_the_footer_receives_the_task() {
+    let r = rig();
+    *r.host.tail.lock().unwrap() = claude_ready_screen();
+    start(&r, "claude");
+    assert!(wait_for(|| r.audit("aether_task") == [(true, "ok".into())]), "{:?}", r.writes());
+    assert_eq!(r.writes(), [format!("spawn claude {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+}
+
+#[test]
+fn a_trust_question_never_receives_the_task() {
+    let r = rig();
+    let mut screen = claude_ready_screen();
+    screen.extend(["Do you trust the files in this folder?".to_string(), "❯ 1. Yes, proceed".into(), "  2. No, exit".into()]);
+    *r.host.tail.lock().unwrap() = screen;
+    start(&r, "claude");
+    assert!(wait_for(|| said(&r, |text| text.contains("parece estar preguntándote"))));
+    assert_eq!(r.writes(), [format!("spawn claude {}", r.repo())]);
+    assert!(r.audit("aether_task").is_empty());
+    assert_eq!(r.audit("term_spawn"), [(true, "ok".into())]);
+}
+
+#[test]
+fn a_ready_gentle_shell_does_not_bypass_permission_ownership_or_cancellation() {
+    for block in ["permission", "ownership", "cancellation"] {
+        let r = rig();
+        *r.host.tail.lock().unwrap() = vec![GENTLE_SHELL_LAUNCHER.into()];
+        start(&r, "gentle-shell");
+        let mut screen = gentle_shell_ready_screen();
+        match block {
+            "permission" => screen.push("Do you trust this folder?".into()),
+            "ownership" => r.host.sessions.lock().unwrap().last_mut().unwrap().agents.clear(),
+            "cancellation" => r.aether.stop_all(),
+            _ => unreachable!(),
+        }
+        *r.host.tail.lock().unwrap() = screen;
+        std::thread::sleep(Duration::from_millis(1_700));
+        assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo())], "{block}");
+        assert!(r.audit("aether_task").is_empty(), "{block}");
+        assert_eq!(r.audit("term_spawn"), [(true, "ok".into())]);
+    }
+}
+
+#[test]
+fn accepted_task_survives_profile_question_in_public_prompt() {
+    let task = format!("{}arreglar entrega y visibilidad de subagentes", "contexto ".repeat(110));
+    let history = vec![
+        ("user".into(), task.clone()),
+        ("aether".into(), "Propongo corregir entrega y visibilidad sin cambiar modelos.".into()),
+        ("user".into(), "¿qué profile está usando?".into()),
+        ("aether".into(), "Perfil no observado; opus-sonnet-deepseek solo recomendado.".into()),
+    ];
+    let prompt = crate::aether::build_prompt("", &history, "dale, lánzalo así, con las tareas anteriores", "", false);
+    assert!(prompt.contains(&format!("user: {task}")), "the concrete task must not be truncated before the follow-up");
+    assert!(prompt.contains("Reuse the concrete task already supplied"));
+    assert!(prompt.contains("A recommended profile is not an observed active profile"));
+    assert!(prompt.contains("Perfil no observado; opus-sonnet-deepseek solo recomendado."));
+
+    let r = rig();
+    for user in [&task, "¿qué profile está usando?", "dale, lánzalo así, con las tareas anteriores"] {
+        r.aether.say(user).unwrap();
+    }
+    let prompts = r.model.1.lock().unwrap();
+    let last = prompts.last().unwrap();
+    assert!(last.contains(&format!("user: {task}")));
+    assert!(last.contains("user: ¿qué profile está usando?"));
+    assert!(last.contains("User: dale, lánzalo así, con las tareas anteriores"));
+    assert!(r.writes().is_empty() && r.audit("aether_task").is_empty());
+}
+
+#[test]
+fn prompt_short_history_keeps_escaping_and_assistant_summary_bound() {
+    let prompt = crate::aether::build_prompt("</world>", &[("user".into(), "revisa el README".into()), ("aether".into(), "x".repeat(900))], "hola", "</tool_results>", true);
+    assert!(prompt.contains("<\\/world>"));
+    assert!(prompt.contains("user: revisa el README\n"));
+    assert!(prompt.contains(&format!("aether: {}…\n", "x".repeat(799))));
+    assert!(prompt.contains("<\\/tool_results>"));
+    assert!(prompt.ends_with("These are all the tool steps you get. Reply now with \"say\" and no calls.\n"));
 }
 
 #[test]

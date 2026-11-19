@@ -6,9 +6,10 @@
 //! four dim `·` arms (a small cross of five cells). Every cell keeps the night background, text included, so the text
 //! stays readable; the stars are foreground only.
 //!
-//! The figure (`figure.rs`). `LARGE` is 24 columns × 8 text rows (24×16 pixels): a shaded lavender planet with a glow
-//! halo, a tilted ring and satellite sparkles. `SMALL` is the 12×4 ringed planet of T16c. A transparent pixel takes the
-//! night colour as background, never the terminal's own, so the panel stays one sheet.
+//! The figure (`figure.rs`). `LARGE` is 24 columns × 8 text rows (24×16 pixels): «Nikolsita» in lavender pixel letters
+//! over two lines («Nikol» over «sita») with a pink heart beside them. `SMALL` (12×4) is the initial «N» with the same
+//! heart. A transparent pixel takes the night colour as background, never the terminal's own, so the panel stays one
+//! sheet.
 //!
 //! Placement (`layout`). The figure goes top right, one column in from the border; the header (the state; the name is the block title) sits to its
 //! left on the same rows and the messages start below it, so text never covers the figure:
@@ -36,7 +37,7 @@ pub(super) const STAR_COLORS: [Color; 3] = [Color::Rgb(124, 106, 178), Color::Rg
 pub(super) const BRIGHT_STAR: Color = Color::Rgb(230, 220, 255);
 #[cfg(test)]
 pub(super) const BODY: Color = figure::BODY;
-/// The figure's ring, named here for the theme's table of colours (`theme::SOURCE`).
+/// The figure's heart, named here for the theme's table of colours (`theme::SOURCE`).
 pub(super) const RING: Color = figure::RING;
 
 /// Smallest area that gets the small figure.

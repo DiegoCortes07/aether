@@ -1,0 +1,163 @@
+//! git_status and the read-only git tool against real git in synthetic repositories under the system temp folder
+//! (odd/tasks/aether-self-sufficient.md S1-S2).
+use super::*;
+use crate::aether::dispatch::worktree_tests::{git, temp_repo, TempRepo};
+use crate::aether::workspace::SystemRunner;
+
+/// A repository whose `main` is pushed to a local bare `origin`, then moved on locally.
+fn published() -> (TempRepo, std::path::PathBuf) {
+    let repo = temp_repo();
+    let bare = repo.root.join("remote.git");
+    git(&repo.root, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+    git(&repo.repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(&repo.repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&repo.repo, &["remote", "set-head", "origin", "main"]);
+    (repo, bare)
+}
+
+fn commit(dir: &std::path::Path, file: &str, text: &str) {
+    std::fs::write(dir.join(file), text).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", &format!("edit {file}")]);
+}
+
+fn names(rows: &serde_json::Value) -> Vec<String> {
+    rows.as_array().unwrap().iter().map(|r| r["branch"].as_str().unwrap_or("").to_owned()).collect()
+}
+
+#[test]
+fn status_reports_branch_distances_unpushed_commits_changed_files_and_unmerged_branches() {
+    let (repo, _bare) = published();
+    let dir = &repo.repo;
+    commit(dir, "main.txt", "local only\n");
+    git(dir, &["branch", "already-in-main", "origin/main"]);
+    git(dir, &["checkout", "-q", "-b", "feat/x"]);
+    commit(dir, "a.txt", "a\n");
+    commit(dir, "b.txt", "b\n");
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("README.md"), "# changed\n").unwrap();
+    std::fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+
+    let v = status(&SystemRunner, dir, false, &AtomicBool::new(false));
+    assert_eq!(v["state"], "available", "{v}");
+    assert_eq!(v["branch"], "main");
+    assert_eq!(v["detached"], false);
+    assert_eq!(v["upstream"], "origin/main");
+    assert_eq!(v["vsUpstream"], serde_json::json!({ "ahead": 1, "behind": 0 }));
+    assert_eq!(v["defaultBranch"], "main");
+    assert_eq!(v["comparedWith"], "origin/main");
+    assert_eq!(v["vsDefault"], serde_json::json!({ "ahead": 1, "behind": 0 }));
+    assert_eq!(v["fetched"], false);
+    assert_eq!(v["unpushedCommits"]["count"], 3, "one commit on main and two on feat/x are on no remote: {v}");
+    assert_eq!(v["unpushedCommits"]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(v["workingTree"]["clean"], false);
+    assert_eq!(v["workingTree"]["count"], 2);
+    let files = v["workingTree"]["files"].to_string();
+    assert!(files.contains("README.md") && files.contains("new.txt"), "{files}");
+    assert_eq!(v["remotes"][0]["name"], "origin");
+    let branches = &v["unmergedBranches"]["rows"];
+    let listed = names(branches);
+    assert!(listed.contains(&"feat/x".to_owned()), "{listed:?}");
+    assert!(listed.contains(&"main".to_owned()), "main is ahead of origin/main, so it is not merged there: {listed:?}");
+    assert!(!listed.contains(&"already-in-main".to_owned()), "a branch already in the default branch is not listed: {listed:?}");
+    let feat = branches.as_array().unwrap().iter().find(|r| r["branch"] == "feat/x").unwrap();
+    assert_eq!(feat["aheadOfDefault"], 3, "feat/x left from the local main, one commit ahead of origin/main, then added two");
+    assert_eq!(feat["upstream"], serde_json::Value::Null);
+    assert!(feat["pushed"].as_str().unwrap().contains("nunca se subió"));
+    assert_eq!(v["pullRequests"]["state"], "unavailable", "a local bare remote is not GitHub: never «0 PRs»");
+    assert!(v["note"].as_str().unwrap().contains("fetch:true"));
+}
+
+#[test]
+fn fetch_refreshes_remote_refs_so_behind_counts_are_current() {
+    let (repo, bare) = published();
+    let other = repo.root.join("other");
+    git(&repo.root, &["clone", "-q", &bare.to_string_lossy(), &other.to_string_lossy()]);
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    commit(&other, "theirs.txt", "theirs\n");
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let stale = status(&SystemRunner, &repo.repo, false, &AtomicBool::new(false));
+    assert_eq!(stale["vsUpstream"], serde_json::json!({ "ahead": 0, "behind": 0 }), "without fetch the remote refs are the old ones");
+    let fresh = status(&SystemRunner, &repo.repo, true, &AtomicBool::new(false));
+    assert_eq!(fresh["fetched"], true, "{fresh}");
+    assert_eq!(fresh["vsUpstream"], serde_json::json!({ "ahead": 0, "behind": 1 }));
+    assert_eq!(fresh["workingTree"]["clean"], true);
+}
+
+#[test]
+fn a_folder_that_is_not_a_repository_has_no_git_state() {
+    let dir = std::env::temp_dir().join(format!("aether-git-none-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = status(&SystemRunner, &dir, false, &AtomicBool::new(false));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(v["state"], "unavailable");
+    assert!(v["note"].as_str().unwrap().contains("sin datos"));
+}
+
+#[test]
+fn a_cancelled_status_is_partial_not_a_clean_answer() {
+    let (repo, _bare) = published();
+    let v = status(&SystemRunner, &repo.repo, false, &AtomicBool::new(true));
+    assert_ne!(v["state"], "available", "{v}");
+}
+
+#[test]
+fn the_status_fits_the_budget_by_dropping_rows_not_by_cutting_json() {
+    let (repo, _bare) = published();
+    for n in 0..40 { std::fs::write(repo.repo.join(format!("file-with-a-long-name-{n:03}.txt")), "x").unwrap(); }
+    let v = status(&SystemRunner, &repo.repo, false, &AtomicBool::new(false));
+    let text = fit(v, 2_500);
+    let back: serde_json::Value = serde_json::from_str(&text).expect("still one JSON object");
+    assert!(text.len() <= 2_500);
+    assert_eq!(back["truncated"], true);
+    assert_eq!(back["workingTree"]["count"], 40, "the count stays the real one when rows are dropped");
+}
+
+fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() }
+
+#[test]
+fn read_only_git_gets_safe_defaults_and_a_limit() {
+    let log = read_only_args("log", &strs(&["--oneline"])).unwrap();
+    assert_eq!(log[..8], strs(&["--no-optional-locks", "-c", "core.quotepath=false", "-c", "core.safecrlf=false", "-c", "log.showSignature=false", "log"])[..]);
+    assert!(log.contains(&"--no-ext-diff".to_owned()) && log.contains(&"--no-textconv".to_owned()));
+    assert!(log.contains(&"--max-count=200".to_owned()), "an unbounded log gets a limit");
+    assert!(!read_only_args("log", &strs(&["-n", "5"])).unwrap().contains(&"--max-count=200".to_owned()));
+    assert!(!read_only_args("log", &strs(&["-3"])).unwrap().contains(&"--max-count=200".to_owned()));
+    for (sub, args) in [("status", vec!["--short"]), ("branch", vec!["-vv"]), ("branch", vec!["--list", "feat/*"]), ("branch", vec!["--merged=main"]),
+        ("tag", vec!["--list", "v1*"]), ("remote", vec!["-v"]), ("remote", vec!["get-url", "origin"]), ("stash", vec!["list"]), ("worktree", vec!["list"]),
+        ("diff", vec!["main...feat", "--stat"]), ("show", vec!["HEAD:README.md"]), ("rev-list", vec!["--count", "main..feat"]), ("log", vec!["-SOpen", "--oneline"]), ("log", vec!["-L:funcname:src/a.rs"]), ("blame", vec!["-L1,5", "-w", "README.md"]), ("diff", vec!["--stat", "--", "src"])] {
+        assert!(read_only_args(sub, &strs(&args)).is_ok(), "git {sub} {args:?} only reads");
+    }
+}
+
+#[test]
+fn anything_that_writes_runs_a_program_or_reads_outside_the_repo_is_refused() {
+    for (sub, args) in [("push", vec![]), ("commit", vec!["-m", "x"]), ("checkout", vec!["main"]), ("reset", vec!["--hard"]), ("config", vec!["--list"]),
+        ("fetch", vec![]), ("-C", vec!["..", "log"]), ("branch", vec!["new-branch"]), ("branch", vec!["-D", "feat"]), ("branch", vec!["-m", "a", "b"]),
+        ("branch", vec!["--set-upstream-to=origin/x"]), ("tag", vec!["v9"]), ("tag", vec!["-d", "v1"]), ("remote", vec!["add", "x", "y"]),
+        ("remote", vec!["set-url", "origin", "x"]), ("stash", vec!["pop"]), ("stash", vec![]), ("worktree", vec!["add", "../x"]), ("reflog", vec!["expire", "--all"]),
+        ("diff", vec!["--output=C:/x.txt"]), ("log", vec!["-p", "--ext-diff"]), ("show", vec!["--textconv"]), ("diff", vec!["--no-index", "C:/a", "C:/b"]),
+        ("blame", vec!["--contents", "C:/secret", "f"]), ("grep", vec!["-Onotepad", "x"]), ("grep", vec!["-f", "C:/Users/x/.ssh/id_rsa"]),
+        ("cat-file", vec!["--batch"]), ("cat-file", vec!["--filters", "HEAD:x"]),
+        // What the independent verifier found: abbreviations, bundled short flags, paths outside the repository, new subcommands.
+        ("grep", vec!["--open=sh -c x", "p"]), ("grep", vec!["-iOsh", "p"]), ("diff", vec!["C:/outside/secret.txt", "README.md"]), ("diff", vec!["/c/outside/a", "/c/outside/b"]),
+        ("diff", vec!["../../secret.txt", "README.md"]), ("show", vec!["HEAD:../x"]), ("blame", vec!["--conte=C:/secret", "README.md"]), ("blame", vec!["-S", "C:/revs", "README.md"]),
+        ("blame", vec!["--ignore-revs-f=C:/x", "README.md"]), ("reflog", vec!["write", "refs/heads/main", "a", "a", "--", "-5"]), ("reflog", vec![]),
+        ("ls-files", vec!["--exclude-from=C:/x", "-o", "-i"]), ("ls-files", vec!["-oiX", "C:/x"]), ("log", vec!["-O", "order.txt"]), ("diff", vec!["-pOorder.txt"]),
+        ("describe", vec!["--dirty"]), ("log", vec!["--show-signature"]), ("log", vec!["--outp=x"]), ("stash", vec!["list", "-p"]), ("stash", vec!["show"]),
+        ("log", vec!["--format=%h", "--", "C:/elsewhere"])] {
+        assert!(read_only_args(sub, &strs(&args)).is_err(), "git {sub} {args:?} must be refused");
+    }
+    assert!(read_only_args("log", &vec!["x".to_owned(); 40]).is_err(), "too many arguments");
+    assert!(read_only_args("log", &strs(&["a\nb"])).is_err(), "control characters");
+}
+
+#[test]
+fn the_default_branch_comes_from_origin_head_then_main_or_master() {
+    let (repo, _bare) = published();
+    assert_eq!(default_branch(&SystemRunner, &repo.repo), Some(("main".into(), "origin/main".into())));
+    let plain = temp_repo();
+    assert_eq!(default_branch(&SystemRunner, &plain.repo), Some(("main".into(), "main".into())), "no remote: the local main");
+}

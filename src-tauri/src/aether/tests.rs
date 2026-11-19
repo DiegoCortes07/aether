@@ -966,6 +966,23 @@ fn first_request_rejects_ambiguous_known_project_names() {
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
 }
 
+/// odd/tasks/aether-self-sufficient.md S5: one folder that arrives spelled two ways (letter case, slashes, a trailing
+/// slash) is one project, not an ambiguity.
+#[test]
+fn first_request_treats_one_folder_spelled_two_ways_as_one_project() {
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Consultado."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("spelled-{}", uuid::Uuid::new_v4())).join("aether-proj");
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
+        let mut event = AgentEvent::new(Agent::Codex, "other-spelling", crate::collector::now_ms(), Kind::Prompt);
+        event.project = Some(format!("{}/", cwd.replace('\\', "/").to_uppercase()));
+        store.push(event);
+    });
+    r.aether.say("¿cómo está aether-proj?").unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("## Background Git"), "{prompt}");
+    assert!(!prompt.contains("Proyecto no identificado o ambiguo"), "the same folder twice is not two projects");
+}
+
 #[test]
 fn first_request_selects_saved_root_without_agent_events() {
     struct Owned(std::path::PathBuf);
@@ -2218,7 +2235,12 @@ impl Terminals for Build {
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
         Ok(vec![ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true }])
     }
-    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes))); Ok(()) }
+    fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
+        // An agent's input shows what is typed into it: Enter only follows that.
+        if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
+        Ok(())
+    }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
@@ -2796,10 +2818,81 @@ fn the_safety_rules_and_every_tool_survive_the_rewrite() {
         "create_github_repo", "push_initial", "add_root", "list_workspaces", "list_dir", "read_file", "search",
         "terminal_tail", "memory", "audit", "agent_status", "last_failure", "verification_status",
         "project_card", "list_projects", "scan_projects", "memory_search", "memory_context",
-        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent",
+        "hide_agent", "unhide_agent", "hidden_agents", "delete_agent", "git_status", "git", "publish_branches",
     ] {
         assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "tool missing from the prompt: {tool}");
     }
+}
+
+/// odd/tasks/aether-self-sufficient.md S3: the model's one call asks once; the yes pushes, opens the PR and its answer
+/// is the full report (no model turn after it), audited. A push into the default branch needs the typed phrase.
+#[test]
+fn publish_branches_asks_once_and_the_yes_answers_with_every_push_and_pr() {
+    use crate::aether::git_tools::publish::tests::{branch, commit, published_under, Hybrid, PR_URL};
+    let (repo, bare) = published_under(&std::env::current_dir().unwrap().join(".tmp"));
+    branch(&repo.repo, "feat/a", 2);
+    let h = Hybrid::new();
+    h.github();
+    let folder = repo.repo.to_string_lossy().into_owned();
+    let call = one_call("publish_branches", serde_json::json!({ "folder": folder, "branches": ["feat/a"] }));
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([call, r#"{"say":"no debería hablar"}"#.to_owned()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), h.clone(), repo.repo.clone(), |_, _| {});
+    let question = r.aether.say("sube feat/a y abre su PR").unwrap().reply;
+    assert!(question.starts_with("Para esto necesito tu OK") && question.contains("feat/a (2 commit(s) nuevo(s) y PR nueva a main)") && question.contains("¿Lo hago?"), "{question}");
+    assert!(!h.calls().iter().any(|c| c.starts_with("git push") || c.starts_with("gh pr create")), "nothing before the yes");
+    let prompts = r.prompts().len();
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.starts_with("Hecho. feat/a: subida (2 commit(s) nuevo(s))") && answer.contains(&format!("feat/a: PR abierta a main: {PR_URL}")), "{answer}");
+    assert_eq!(r.prompts().len(), prompts, "the yes runs the op; the model is not asked again");
+    assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_git_publish" && a.approved_by_user && a.execution_status == "ok"));
+    let out = std::process::Command::new("git").args(["rev-parse", "--verify", "--quiet", "refs/heads/feat/a"]).current_dir(&bare).output().unwrap();
+    assert!(out.status.success(), "feat/a is on origin");
+    // Straight into main: the phrase, not a yes.
+    commit(&repo.repo, "main.txt", "on main\n");
+    let call = one_call("publish_branches", serde_json::json!({ "folder": folder, "branches": ["main"] }));
+    *r.seq.replies.lock().unwrap() = VecDeque::from([call]);
+    let warning = r.aether.say("sube main directo").unwrap().reply;
+    assert!(warning.starts_with("⚠ Esto es peligroso (sube commits directamente a «main», sin PR ni revisión)"), "{warning}");
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert!(!h.calls().iter().any(|c| c.starts_with("git push") && c.contains(":refs/heads/main")), "a yes is not the phrase");
+}
+
+/// odd/tasks/aether-self-sufficient.md S1-S2: the git tools read a repository the project guard accepts, without the
+/// investigate switch and in plan mode, and refuse folders it does not accept and commands that are not read-only.
+#[test]
+fn git_status_and_git_read_a_seen_repository_even_in_plan_mode_and_refuse_the_rest() {
+    use crate::aether::dispatch::worktree_tests::git;
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    git(&r.folder, &["init", "-q", "-b", "main"]);
+    git(&r.folder, &["config", "user.name", "Aether Test"]);
+    git(&r.folder, &["config", "user.email", "aether@example.invalid"]);
+    git(&r.folder, &["add", "-A"]);
+    git(&r.folder, &["commit", "-q", "-m", "first commit of the rig"]);
+    r.aether.set_plan_mode(true);
+    let state = evidence(&r, "git_status", serde_json::json!({ "folder": r.folder }));
+    assert_eq!(state["state"], "available", "{state}");
+    assert_eq!(state["branch"], "main");
+    assert_eq!(state["workingTree"]["clean"], true);
+    let log = evidence(&r, "git", serde_json::json!({ "folder": r.folder, "args": ["log", "--oneline"] }));
+    assert_eq!(log["exitCode"], 0);
+    assert!(log["output"].as_str().unwrap().contains("first commit of the rig"), "{log}");
+    let refused = |tool: &str, args: serde_json::Value| match r.aether.run_tool(&Call { tool: tool.into(), args }, 12_000) {
+        ToolOutcome::Result(text) => text,
+        ToolOutcome::Ask(q) => panic!("{tool} never asks: {q}"),
+    };
+    let outside = std::env::temp_dir().join(format!("aether-unseen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let unseen = refused("git_status", serde_json::json!({ "folder": outside }));
+    let _ = std::fs::remove_dir_all(&outside);
+    assert!(unseen.starts_with("refused: carpeta no permitida"), "a folder outside the roots and never seen: {unseen}");
+    assert!(refused("git", serde_json::json!({ "folder": r.folder, "args": ["push", "origin", "main"] })).starts_with("refused: «git push» no es de solo lectura"));
+    assert!(refused("git", serde_json::json!({ "folder": r.folder })).starts_with("refused: falta «args»"));
+    // Through the model in plan mode: nothing is refused for being a write.
+    let call = one_call("git_status", serde_json::json!({ "folder": r.folder }));
+    let m = rig(&[call.as_str(), r#"{"say":"Estado leído."}"#], none());
+    m.aether.set_plan_mode(true);
+    m.aether.say("¿cómo está el repo?").unwrap();
+    assert!(!m.prompts()[1].contains(PLAN_REFUSAL), "git_status is read-only");
 }
 
 #[test]
@@ -2851,6 +2944,26 @@ fn ev(agent: Agent, session: &str, kind: Kind, ts: u64, project: Option<&str>, t
     e.project = project.map(str::to_owned);
     e.text = text.map(str::to_owned);
     e
+}
+
+/// odd/tasks/aether-self-sufficient.md S4: an action request is carried out in the same turn up to its confirmation,
+/// never handed back as a menu of investigation steps; the git tools are named where the model learns how to act.
+#[test]
+fn the_rules_tell_aether_to_act_in_the_same_turn_instead_of_asking_where_to_start() {
+    for phrase in [
+        "Act like a senior engineer with your own hands, not a dispatcher",
+        "gather what you need with your tools in this same turn and carry the work as far as your tools go",
+        "Never end a turn asking the user which of your own investigation steps to take first, offering a menu of things you could look at, or announcing that you will look",
+        "Ask the user only for a decision that is genuinely theirs",
+        "For a repository's real state call git_status (with fetch:true when the task is about pushing, pulling or syncing)",
+        "to push branches and open PRs call publish_branches once with every branch that needs it",
+        "Never commit, stash, discard or move the user's uncommitted work",
+        "to run git, read files or act, put the tool (git_status, git, read_file, search, publish_branches, …) in \"calls\"",
+    ] {
+        assert!(RULES.contains(phrase), "missing: {phrase}");
+    }
+    assert!(!RULES.contains("no commands of your own"), "the old rule told the model it could not act at all");
+    assert!(MAX_STEPS >= 10, "room to read state, read history and act in one turn");
 }
 
 #[test]
@@ -4390,6 +4503,7 @@ fn in_plan_mode_every_write_tool_of_the_model_is_refused_before_any_question_or_
         ("create_project", serde_json::json!({"name": "demo"})),
         ("create_github_repo", serde_json::json!({"folder": "C:/x", "visibility": "private"})),
         ("push_initial", serde_json::json!({"folder": "C:/x"})),
+        ("publish_branches", serde_json::json!({"folder": "C:/x", "branches": ["feat/a"]})),
         ("add_root", serde_json::json!({"path": "C:/x"})),
         ("memory_save", serde_json::json!({"project": "p", "type": "decision", "title": "t", "content": "c"})),
         ("a_tool_added_later", serde_json::json!({})),

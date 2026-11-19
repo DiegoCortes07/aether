@@ -1062,7 +1062,7 @@ fn scroll_thumb(buf: &mut Buffer, body: Rect, panel: &Panel) {
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
 pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
-    // The sky and, where it fits, the large planet whatever the conversation holds (tui-five-adjustments S1 restores the
+    // The sky and, where it fits, the large figure whatever the conversation holds (tui-five-adjustments S1 restores the
     // look from before tui-constelacion S6). `layout` is the one decision for the drawing and for the text, so the text
     // never runs under the figure.
     universe::paint(frame.buffer_mut(), inner);

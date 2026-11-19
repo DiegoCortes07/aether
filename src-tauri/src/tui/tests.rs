@@ -3163,7 +3163,7 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
 // ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
 
 /// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
-/// The words of the AETHER header beside the planet (the state pill and the note), its eight rows joined by one space:
+/// The words of the AETHER header beside the figure (the state pill and the note), its eight rows joined by one space:
 /// a note reads the same wherever the panel's width wraps it.
 fn aether_note(frame: &str) -> String {
     let lines: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();

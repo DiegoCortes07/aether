@@ -41,6 +41,8 @@ impl Sources {
             "memory_projects" | "memory_status" => ("Engram", "descubrimiento/conexión; no recuerdos leídos"),
             "project_card" => ("Proyecto", if v["card"].as_str().is_some_and(|s|!s.is_empty()) { "metadatos; no lectura del código" } else { "sin ficha consultada" }),
             "list_projects" | "scan_projects" => ("Proyecto", "inventario acotado; no contenido de archivos"),
+            "git_status" => ("Proyecto", if v["fetched"] == true { "estado git leído ahora, con fetch de los remotos" } else { "estado git leído ahora; refs remotas sin refrescar" }),
+            "git" => ("Proyecto", "comando git de solo lectura ejecutado ahora"),
             "agent_status" | "last_failure" => ("Aether", "evidencia derivada local; no transcripción original ni terminal viva"),
             "agent_tree" => ("Aether", "árbol observado/derivado; no historial completo"),
             "verification_status" => ("Aether", "recibos locales; solo sus veredictos respaldan resultados"),

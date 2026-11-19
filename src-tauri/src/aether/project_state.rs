@@ -253,8 +253,10 @@ impl ProjectState {
             .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.')
             .filter(|s| !s.is_empty()).map(str::to_owned).collect();
         let matches: Vec<&String> = permitted.iter().filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase())).collect();
+        // One folder that arrives spelled two ways (case, slashes, a trailing slash) is one project: keep its first
+        // spelling, a saved root before an event's (odd/tasks/aether-self-sufficient.md S5).
         let mut unique: Vec<&String> = Vec::new();
-        for path in matches { if !unique.contains(&path) { unique.push(path); } }
+        for path in matches { if !unique.iter().any(|u| crate::assistant::norm(u) == crate::assistant::norm(path)) { unique.push(path); } }
         if unique.len() != 1 {
             return "\n## Background Git\nProyecto no identificado o ambiguo; sin datos Git seleccionados.\n".into();
         }

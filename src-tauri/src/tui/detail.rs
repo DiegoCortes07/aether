@@ -100,6 +100,8 @@ pub(super) struct Sub {
     pub(super) ended: Option<String>,
     pub(super) commands: Vec<Command>,
     pub(super) files: Vec<Modified>,
+    pub(super) activity: Vec<String>,
+    pub(super) messages: Vec<last::Shown>,
     pub(super) subs: Vec<Sub>,
 }
 
@@ -120,6 +122,8 @@ pub(super) struct Model {
     pub(super) age: String,
     /// Whether the mirror vouches for what is shown.
     pub(super) live: bool,
+    /// False when only host process facts are available, not an agent activity reading.
+    pub(super) telemetry: bool,
     /// The «Sesión» sheet: the facts of `radar::detail` the header does not already say.
     pub(super) facts: Vec<String>,
     pub(super) subs: Vec<Sub>,
@@ -166,12 +170,36 @@ impl Sub {
             ended: seen.ended_ms.map(|ms| radar::local(ms, offset_min)),
             commands: commands(&seen.commands),
             files: seen.files.iter().map(|f| last::named(f)).collect(),
+            activity: seen.activity.iter().map(|a| {
+                let phase = if a.ended { match a.ok { Some(true) => "fin: ok", Some(false) => "fin: falló", None => "fin: resultado no observado" } } else { "inicio" };
+                format!("{} · {} · {} {}", radar::local(a.ts, offset_min), phase,
+                    radar::clean(&a.tool, FIELD), a.detail.as_deref().map(|s| radar::clean(s, 160)).unwrap_or_else(|| "detalle no capturado".into()))
+            }).collect(),
+            messages: seen.messages.iter().map(|m| last::shown(Some(&last::Last {
+                ts: m.ts, actor: None, text: m.text.as_deref().map(last::sanitize),
+            }), now)).collect(),
             subs: seen.subagents.iter().map(|s| Sub::of(s, now, offset_min)).collect(),
         }
     }
 }
 
 impl Model {
+    /// A complete detail layout without claiming that process facts are agent telemetry.
+    pub(super) fn hosted(s: &crate::terminal::protocol::SessionInfo, current: bool, facts: Vec<String>) -> Self {
+        let (agent, cwd) = radar::host_agent(s);
+        Self {
+            who: theme::identity_of(agent, None),
+            name: radar::clean(theme::display_name(agent, None), FIELD),
+            mascot: sprite::mascot(agent, None),
+            project: radar::clean(cwd, 240),
+            model: None, effort: None,
+            state: if !current { "host-stale" } else if s.alive { "host-alive" } else { "host-exited" },
+            age: NO_READING.into(), live: current, telemetry: false, facts,
+            subs: Vec::new(), open: Vec::new(), commands: Vec::new(), files: Vec::new(),
+            message: last::Shown { head: String::new(), body: "sin observación".into(), placeholder: true },
+        }
+    }
+
     /// The model of session `id`; `None` when it is not in `rows` (`assistant::session_rows` of `events`).
     pub(super) fn build(events: &[AgentEvent], rows: &[SessionRow], id: &str, now: u64, coverage: Coverage, offset_min: i32) -> Option<Self> {
         let row = rows.iter().find(|r| r.id == id)?;
@@ -187,6 +215,7 @@ impl Model {
             state: row.state,
             age: radar::age_text(now.saturating_sub(row.last_ts)),
             live: coverage == Coverage::Live,
+            telemetry: true,
             facts: facts.into_iter().filter(|fact| !fact.starts_with("agente: ") && !fact.starts_with("modelo: ")).collect(),
             subs: seen.subagents.iter().map(|s| Sub::of(s, now, offset_min)).collect(),
             open: seen.open.iter().map(tool).collect(),
@@ -422,7 +451,11 @@ fn header(model: &Model, width: usize) -> Vec<Line<'static>> {
 /// The two rows under those in the header that carries the mascot: the project with how many sub-agents the session has
 /// (only when it has any), and the key that opens the «Sesión» sheet.
 fn header_more(model: &Model, width: usize) -> [Line<'static>; 2] {
-    let mut project = vec![muted(model.project.clone())];
+    // Keep the hosted reference and local alias visible, as in the former process-only panel.
+    // Its cwd remains in the session sheet; no observed session header changes.
+    let label = if model.telemetry { model.project.as_str() }
+        else { model.facts.first().map(String::as_str).unwrap_or(&model.project) };
+    let mut project = vec![muted(label.to_owned())];
     match model.subs.len() {
         0 => {}
         1 => project.extend([dot(), muted("1 subagente")]),
@@ -634,6 +667,9 @@ fn message_rows(message: &last::Shown, width: usize) -> Vec<Line<'static>> {
 /// grid, more when the panel is taller). No row carries a state glyph (tui-constelacion S1). An empty window says so,
 /// quietly.
 fn summary(model: &Model, pane: Pane, width: usize, height: usize) -> Vec<Line<'static>> {
+    if !model.telemetry && pane != Pane::Session {
+        return vec![Line::from(muted("sin observación"))];
+    }
     match pane {
         // The counts by state on one row, then a row per sub-agent; when they do not all fit, the last row counts the rest.
         Pane::Subagents if model.subs.is_empty() => vec![Line::from(muted("sin subagentes"))],
@@ -680,6 +716,9 @@ fn summary(model: &Model, pane: Pane, width: usize, height: usize) -> Vec<Line<'
 
 /// The one-row summary of a window in the compact layout, for `width` cells: `2 corriendo · 1 terminado`.
 fn brief(model: &Model, pane: Pane, width: usize) -> Vec<Span<'static>> {
+    if !model.telemetry && pane != Pane::Session {
+        return vec![muted("sin observación")];
+    }
     match pane {
         Pane::Subagents if model.subs.is_empty() => vec![muted("sin subagentes")],
         Pane::Subagents => counts(&model.subs),
@@ -996,10 +1035,14 @@ fn sub_sheet(sub: &Sub, width: usize) -> Vec<Line<'static>> {
         Some(task) => rows.extend(last::wrap(task, width.saturating_sub(2).max(1)).into_iter().map(|row| indented(Line::from(text(row))))),
         None => rows.push(indented(Line::from(muted("tarea no capturada")))),
     }
+    let prose = |value: &str| -> Vec<Line<'static>> {
+        last::wrap(value, width.saturating_sub(2).max(1)).into_iter().map(|s| indented(Line::from(text(s)))).collect()
+    };
     rows.extend([Line::default(), section("comandos")]);
     rows.extend(command_rows(sub.commands.iter().rev().filter(|c| !c.running), width));
     rows.extend([Line::default(), section("archivos")]);
-    rows.extend(file_rows(&sub.files, width));
+    if sub.files.is_empty() { rows.extend(prose("sin archivos observados")); }
+    else { rows.extend(file_rows(&sub.files, width)); }
     rows.extend([Line::default(), section("subagentes")]);
     if sub.subs.is_empty() {
         rows.push(indented(Line::from(muted("sin subagentes"))));
@@ -1010,7 +1053,16 @@ fn sub_sheet(sub: &Sub, width: usize) -> Vec<Line<'static>> {
         spans.extend(state_phrase(nested));
         rows.push(indented(fit(spans, width.saturating_sub(2))));
     }
-    rows
+    rows.extend([Line::default(), section("actividad observada")]);
+    if sub.activity.is_empty() { rows.extend(prose("sin actividad observada")); }
+    for activity in sub.activity.iter().rev() { rows.extend(prose(activity)); }
+    rows.extend([Line::default(), section("mensajes")]);
+    if sub.messages.is_empty() { rows.extend(prose("sin mensajes observados")); }
+    for message in sub.messages.iter().rev() {
+        rows.push(fit(vec![muted(message.head.clone())], width));
+        rows.extend(message_rows(message, width.saturating_sub(2).max(1)).into_iter().map(indented));
+    }
+    rows.into_iter().map(|line| fit(line.spans, width)).collect()
 }
 
 /// An open tool with its whole detail, wrapped under its glyph: nothing of a long command or path is lost.
@@ -1068,6 +1120,7 @@ fn sheet(model: &Model, nav: &Nav, width: usize) -> Sheet {
         (None, _) => plain(Vec::new(), Vec::new()),
         // The header stays on top of its own sheet, then the facts the panel used to list.
         (Some(Pane::Session), _) => plain(header(model, width).into_iter().chain([Line::default()]).collect(), model.facts.iter().flat_map(|fact| fact_rows(fact, room)).collect()),
+        (Some(_), _) if !model.telemetry => plain(Vec::new(), vec![Line::from(muted("sin observación"))]),
         (Some(Pane::Subagents), Some(sub)) => plain(Vec::new(), sub_sheet(sub, room)),
         (Some(Pane::Subagents), None) => {
             let head: Vec<Line<'static>> = counts_rows(&model.subs, width).into_iter().chain([Line::default()]).collect();
