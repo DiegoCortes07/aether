@@ -59,6 +59,8 @@ A user's typed `/new` may open an agent without a task: `run_direct` sends `star
 
 ## Choosing the model, effort and profile
 
+**TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
+
 The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mission` accept three optional arguments, checked **before** the user is asked anything (`assistant/actions/launch.rs`):
 
 | Program | `model` | `effort` | `profile` |

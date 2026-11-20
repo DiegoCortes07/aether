@@ -399,6 +399,32 @@ fn fresh_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roots: &[String]) -> Result<(Proposal, String, bool), AssistantError> {
+    if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
+    let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
+    let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
+        .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
+    let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+    let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+    let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots)?;
+    if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid(FOLDER_UNAVAILABLE)); }
+    let label = format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200));
+    Ok((Proposal { title: clean(&visible(&raw.title), 120), target_session: cwd, action: ACTION_SPAWN.into(), payload: program.id.clone(), explanation: clean(&visible(&raw.explanation), 600), launch: chosen }, label, elsewhere))
+}
+
+impl super::Assistant {
+    /// Preflight for the selector: run the exact spawn guard without issuing a token or audit row.
+    pub(crate) fn check_launch(&self, raw: &RawProposal) -> Result<Proposal, AssistantError> {
+        let term = self.terminals().ok_or_else(|| invalid("No hay conexión con las terminales de Radar"))?;
+        check_spawn(raw, &*term, &self.known_projects(), &self.roots()).map(|(proposal, _, _)| proposal)
+    }
+
+    /// An unpublished token is not a user rejection and must not add an audit row.
+    pub(crate) fn withdraw_unshown_action(&self, token: &str) {
+        self.actions.reject(token, None, crate::collector::now_ms());
+    }
+}
+
 impl Registry {
     pub fn new() -> Self { Self::default() }
 
@@ -438,18 +464,10 @@ impl Registry {
                 }
             }
             ACTION_SPAWN => {
-                if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
-                let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
-                let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
-                    .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
-                let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
-                let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
-                let (cwd, elsewhere) = start_folder(&raw.target_session, &list, known_projects, auto.roots)?;
+                let (proposal, label, elsewhere) = check_spawn(raw, term, known_projects, auto.roots)?;
                 ask_first = elsewhere;
-                if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid(FOLDER_UNAVAILABLE)); }
-                // The label carries the whole path: it is what decides where code will run.
-                (Proposal { title, target_session: cwd.clone(), action: raw.action.clone(), payload: program.id.clone(), explanation, launch: chosen.clone() },
-                    Plan::Spawn { program: program.id.clone(), cwd: cwd.clone(), launch: chosen.clone() }, format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200)))
+                let plan = Plan::Spawn { program: proposal.payload.clone(), cwd: proposal.target_session.clone(), launch: proposal.launch.clone() };
+                (proposal, plan, label)
             }
             ACTION_KEY => {
                 if !auto.confirm_only { return Err(invalid("Una tecla solo se pulsa desde un comando que escribiste, siempre con tu confirmación")); }

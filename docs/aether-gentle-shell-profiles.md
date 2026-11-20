@@ -142,6 +142,8 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 
 ## 3. Integración Técnica en el Sistema
 
+El selector de inicio del chat de la TUI muestra «Catálogo no disponible» para Gentle Shell. Radar no ejecuta `gentle-shell --list-models`: el lanzador prepara la configuración e inicia servicios antes de procesar esa opción. Un perfil y sus workers definen el enrutamiento, no la disponibilidad de modelos, y no se usan como lista alternativa. Esc cancela sin abrir nada. Los comandos de inicio escritos y el escritorio conservan el flujo anterior y no cambian el perfil ni sus workers.
+
 ### Ubicación de los Archivos de Configuración
 - **Archivo maestro:** `C:\Users\diego\AppData\Local\gentle-shell\config\gentle-ai\profiles.json`
 - **Settings del Orquestador:** `C:\Users\diego\.gentle-shell\agent\settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`).

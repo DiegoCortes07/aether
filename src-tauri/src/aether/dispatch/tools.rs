@@ -159,6 +159,7 @@ impl Aether {
 
     pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
+        let epoch = self.launch_epoch();
 
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
@@ -200,6 +201,9 @@ impl Aether {
         let routine = !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
+        if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
+            return self.stage_launch(crate::aether::launch_selection::Request::Mission(Box::new(request)), danger, epoch);
+        }
         let op = Op::Dispatch(Box::new(request));
         if routine && (authorization == crate::aether::LaunchAuthorization::Typed || settings_allow) {
             self.drop_pending();

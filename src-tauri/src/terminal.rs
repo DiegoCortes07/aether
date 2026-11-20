@@ -14,6 +14,7 @@ pub mod gentle_profiles;
 pub mod host;
 pub mod protocol;
 pub(crate) mod win;
+pub(crate) mod launch_models;
 
 use std::path::PathBuf;
 
