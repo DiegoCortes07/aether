@@ -15,7 +15,7 @@ use super::super::dispatch::integrate::{self, changes_word, commits_word, named,
 use super::super::dispatch::tools::Mission;
 use super::super::dispatch::worktree::Plan;
 use crate::aether::protocol::Call;
-use crate::aether::{Aether, Op, ToolOutcome};
+use crate::aether::{Aether, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::{clean, norm};
 use crate::terminal::protocol::SessionInfo;
 
@@ -101,6 +101,16 @@ impl MergeOp {
         }
         let lines: Vec<String> = self.facts.stat.iter().map(|l| format!("│ {}", clean(l, 160))).collect();
         format!("\ngit diff --stat {}...{}:\n{}", self.facts.source_branch, self.plan.branch, lines.join("\n"))
+    }
+
+    /// `summary` and `details` said apart for the card (chat-prompts-y-estado S1a): the merge, then git's own lines.
+    pub(in crate::aether) fn parts(&self) -> Vec<ConfirmPart> {
+        let mut parts = vec![ConfirmPart::action(self.summary())];
+        if !self.facts.stat.is_empty() {
+            let lines: Vec<String> = self.facts.stat.iter().map(|l| clean(l, 160)).collect();
+            parts.push(ConfirmPart::data(format!("git diff --stat {}...{}", self.facts.source_branch, self.plan.branch), lines.join("\n")));
+        }
+        parts
     }
 }
 

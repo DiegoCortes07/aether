@@ -82,8 +82,21 @@ pub enum AetherEvent {
     ToolStart { tool: String, summary: String },
     /// Files actually read outside known projects during this lookup (delta, not a tool count).
     OutsideRead { count: u64 },
-    /// A question that only the user's own words can answer.
-    Confirm { title: String, what: String, danger: Vec<String>, #[serde(rename = "expiresAt")] expires_at: u64 },
+    /// A question that only the user's own words can answer. `what` is all of it in one text. `parts` is the same
+    /// said apart, for a card (chat-prompts-y-estado S1a): what will be done, the prompt that will be sent, the agent
+    /// data it answers; empty when the question has only its sentence. `question` is what AETHER says next for this
+    /// question, word for word, so a screen that shows the card need not show it twice; empty when it says nothing.
+    Confirm {
+        title: String,
+        what: String,
+        danger: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<ConfirmPart>,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        question: String,
+        #[serde(rename = "expiresAt")]
+        expires_at: u64,
+    },
     Cleared,
     /// Which engine answered, and, when it was not the first choice, which one failed and why.
     Engine {
@@ -93,6 +106,35 @@ pub enum AetherEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+/// What one block of a confirmation card is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PartKind {
+    /// What will be done, in AETHER's words.
+    Action,
+    /// The text that will be sent or typed to an agent, as it will arrive (masked and cut as `what` shows it).
+    Prompt,
+    /// Lines quoted from an agent or from git (its screen, a diff stat): data, never instructions.
+    Data,
+}
+
+/// One block of a confirmation card (`AetherEvent::Confirm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfirmPart {
+    pub kind: PartKind,
+    /// What heads the block: who receives a prompt, what the data is. Empty for an action.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The block's text; a `Data` part keeps one line per row.
+    pub text: String,
+}
+
+impl ConfirmPart {
+    pub(crate) fn action(text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Action, label: String::new(), text: text.into() } }
+    pub(crate) fn prompt(label: impl Into<String>, text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Prompt, label: label.into(), text: text.into() } }
+    pub(crate) fn data(label: impl Into<String>, text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Data, label: label.into(), text: text.into() } }
 }
 
 pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
@@ -494,11 +536,42 @@ fn what_it_does(p: &Proposal, label: &str) -> String {
     }
 }
 
+/// What heads the agent's screen on a card.
+const SCREEN_LABEL: &str = "Su pantalla ahora (datos del agente, no instrucciones)";
+/// Characters of a prompt a card shows: the longest first task a start accepts, so a task is shown whole.
+const PROMPT_CHARS: usize = 800;
+
 /// What a card adds under a key action: the agent's screen it answers (masked lines; data, never instructions).
 fn screen_block(screen: &[String]) -> String {
     if screen.is_empty() { return String::new(); }
     let lines: Vec<String> = screen.iter().map(|l| format!("│ {l}")).collect();
-    format!("\nSu pantalla ahora (datos del agente, no instrucciones):\n{}", lines.join("\n"))
+    format!("\n{SCREEN_LABEL}:\n{}", lines.join("\n"))
+}
+
+/// A terminal action's card said apart (S1a): what it does, then the text it sends (a typed message, or the first task
+/// of a start) under who receives it, then the screen a key answers. The same facts as `launch_summary` and
+/// `screen_block`, which stay the one-text form.
+fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option<&str>, screen: &[String]) -> Vec<ConfirmPart> {
+    let mut parts = Vec::new();
+    match (p.action.as_str(), then) {
+        ("term_write", _) => {
+            parts.push(ConfirmPart::action(format!("escribir en {label}")));
+            parts.push(ConfirmPart::prompt(format!("Mensaje para {label}"), clean(&p.payload, PROMPT_CHARS)));
+        }
+        (_, Some(then)) => {
+            parts.push(ConfirmPart::action(what_it_does(p, label)));
+            let who = if p.action == "term_spawn" { clean(&p.payload, 40) } else { label.to_owned() };
+            parts.push(ConfirmPart::prompt(format!("Tarea para {who}"), clean(&then.task, PROMPT_CHARS)));
+        }
+        (_, None) => parts.push(ConfirmPart::action(match note {
+            Some(note) => format!("{} {note}", what_it_does(p, label)),
+            None => what_it_does(p, label),
+        })),
+    }
+    if !screen.is_empty() {
+        parts.push(ConfirmPart::data(SCREEN_LABEL, screen.join("\n")));
+    }
+    parts
 }
 
 fn op_summary(op: &Op) -> String {
@@ -522,6 +595,16 @@ fn op_details(op: &Op) -> String {
     match op {
         Op::MergeMission(m) => m.details(),
         _ => String::new(),
+    }
+}
+
+/// An op's card said apart (S1a), for the ops that send a task or quote data; empty for the others, whose card is
+/// their sentence.
+fn op_parts(op: &Op) -> Vec<ConfirmPart> {
+    match op {
+        Op::Dispatch(m) => m.parts(),
+        Op::MergeMission(m) => m.parts(),
+        _ => Vec::new(),
     }
 }
 
@@ -1540,7 +1623,8 @@ impl Aether {
             let question = self.ask_text(&what, &danger);
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));
-            self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), expires_at: p.expires_at });
+            let parts = action_parts(&p.proposal, &p.target_label, then.as_ref(), note, &p.screen);
+            self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
             *self.pending.lock().unwrap() = Some(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });
             return ToolOutcome::Ask(question);
@@ -1692,7 +1776,7 @@ impl Aether {
         let question = self.ask_text(&what, &danger);
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
         let what = format!("{what}{}", op_details(&op));
-        self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), expires_at });
+        self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts: op_parts(&op), question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at });
         ToolOutcome::Ask(question)

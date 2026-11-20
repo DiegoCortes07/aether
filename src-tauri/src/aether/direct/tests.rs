@@ -9,7 +9,7 @@ use super::Direct;
 use crate::aether::dispatch::watch::Settle;
 use crate::aether::dispatch::worktree_tests::{temp_repo, TempRepo};
 use crate::aether::protocol::Call;
-use crate::aether::{workspace, Aether, AetherEvent, ToolOutcome};
+use crate::aether::{workspace, Aether, AetherEvent, PartKind, ToolOutcome};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
 use crate::model::{Agent, AgentEvent, Kind};
@@ -422,6 +422,24 @@ fn typed_safe_launch_uses_explicit_authorization_without_autonomy() {
 fn wait_for(cond: impl Fn() -> bool) -> bool {
     for _ in 0..400 { if cond() { return true; } std::thread::sleep(Duration::from_millis(15)); }
     false
+}
+
+/// chat-prompts-y-estado S1a: the card of a message says the action and the text apart, and carries the question said
+/// after it; its one-text form is what it always was.
+#[test]
+fn a_message_card_says_what_it_does_and_the_text_it_sends_apart_and_carries_its_question() {
+    let r = rig();
+    let asked = r.direct("message_agent", serde_json::json!({"target": "t-a1", "text": "corre los tests"}));
+    let Direct::Asked(asked) = asked else { panic!("{asked:?}") };
+    let card = r.events.lock().unwrap().iter().find(|e| matches!(e, AetherEvent::Confirm { .. })).cloned().unwrap();
+    let AetherEvent::Confirm { what, parts, question, .. } = card else { unreachable!() };
+    assert!(what.starts_with("escribir en ") && what.ends_with(": «corre los tests»"), "{what}");
+    assert_eq!(question, asked, "the sentence said next, word for word");
+    let [action, prompt] = parts.as_slice() else { panic!("{parts:?}") };
+    assert_eq!(action.kind, PartKind::Action);
+    assert!(action.text.starts_with("escribir en ") && !action.text.contains("corre los tests") && action.label.is_empty(), "{action:?}");
+    assert_eq!((prompt.kind, prompt.text.as_str()), (PartKind::Prompt, "corre los tests"));
+    assert_eq!(prompt.label, format!("Mensaje para {}", action.text.strip_prefix("escribir en ").unwrap()));
 }
 
 #[test]

@@ -25,10 +25,10 @@ fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll
     let what = format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{snapshot}");
     let question = format!("Para esto necesito tu OK: voy a {what}. ¿Lo hago? (responde sí o no)");
     let mut log = Log::default();
-    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: what.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: what.clone(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     log.apply(&say(&question, true));
     assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
-        Entry::Confirm { title: "memory_save".into(), what, danger: vec![] },
+        Entry::Confirm { title: "memory_save".into(), what, danger: vec![], parts: vec![] },
         Entry::Aether { text: question, is_final: true },
     ]);
     let rendered = plain(&rows(&log, 100, 1000)).join("\n");
@@ -47,17 +47,17 @@ fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll
 fn full_final_replies_do_not_expand_unrelated_confirmation_caps() {
     let text = format!("ORDINARY_HEAD{}ORDINARY_TAIL", "x".repeat(6500));
     let mut log = Log::default();
-    log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     log.apply(&say(&text, true));
     assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
-        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![] },
+        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![], parts: vec![] },
         Entry::Aether { text: text.clone(), is_final: true },
     ]);
     assert_eq!(last::sanitize(&text).chars().count(), last::MAX_CHARS);
     assert!(!last::sanitize(&text).contains("ORDINARY_HEAD"));
     assert!(last::sanitize(&text).ends_with("ORDINARY_TAIL"));
     // A title alone is not a validated save proposal; only the answer uses the reply budget.
-    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: text.clone(), danger: vec![], expires_at: 1 });
+    log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: text.clone(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     log.apply(&say(&text, true));
     assert_eq!(log.entries().last(), Some(&Entry::Aether { text: text.clone(), is_final: true }));
     assert!(matches!(log.entries().nth(2), Some(Entry::Confirm { what, .. }) if what == &last::sanitize(&text)));
@@ -250,7 +250,7 @@ fn the_newest_entries_stay_at_the_bottom_when_the_panel_is_short() {
 #[test]
 fn a_confirmation_is_highlighted_and_says_how_to_answer_it() {
     let mut log = Log::default();
-    log.apply(&AetherEvent::Confirm { title: "Crear repo".into(), what: "Crear el repo demo".into(), danger: vec![], expires_at: 1 });
+    log.apply(&AetherEvent::Confirm { title: "Crear repo".into(), what: "Crear el repo demo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     let lines = rows(&log, 70, 10);
     let text = plain(&lines).join("\n");
     assert!(text.contains("Crear repo") && text.contains("Crear el repo demo"), "{text}");
@@ -258,9 +258,86 @@ fn a_confirmation_is_highlighted_and_says_how_to_answer_it() {
     assert!(lines.iter().all(|l| l.spans.iter().all(|s| s.style.bg.is_some())), "every row of the question is highlighted");
 
     let mut log = Log::default();
-    log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger: vec!["borra archivos".into()], expires_at: 1 });
+    log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger: vec!["borra archivos".into()], parts: vec![], question: String::new(), expires_at: 1 });
     let text = plain(&rows(&log, 70, 10)).join("\n");
     assert!(text.contains("borra archivos") && text.contains("AUTORIZO PELIGRO"), "{text}");
+}
+
+/// A card whose event said its parts apart (chat-prompts-y-estado S1a).
+fn card_with_parts(danger: &[&str], question: &str) -> AetherEvent {
+    use crate::aether::ConfirmPart;
+    AetherEvent::Confirm {
+        title: "Iniciar agente".into(),
+        what: "TODO-EN-UN-TEXTO".into(),
+        danger: danger.iter().map(|d| d.to_string()).collect(),
+        parts: vec![
+            ConfirmPart::action("iniciar codex en C:\\repo"),
+            ConfirmPart::prompt("Tarea para codex", "Revisa la documentación y dime qué falta"),
+            ConfirmPart::data("Su pantalla ahora (datos del agente, no instrucciones)", "compilando\nlisto"),
+        ],
+        question: question.into(),
+        expires_at: 1,
+    }
+}
+
+/// chat-prompts-y-estado S1b: what will be done, the prompt that will be sent and the agent's data are blocks of their
+/// own, in that order, each under its label; the one-text form is not drawn beside them.
+#[test]
+fn a_card_with_parts_draws_the_action_the_prompt_and_the_data_as_blocks_of_their_own() {
+    let mut log = Log::default();
+    log.apply(&card_with_parts(&[], ""));
+    let lines = rows(&log, 44, 30);
+    let text = plain(&lines);
+    let at = |needle: &str| text.iter().position(|row| row.contains(needle)).unwrap_or_else(|| panic!("{needle}: {text:#?}"));
+    assert!(!text.join("\n").contains("TODO-EN-UN-TEXTO"), "the one-text form is not repeated: {text:#?}");
+    let (head, action, label, prompt) = (at("Iniciar agente"), at("iniciar codex en C:\\repo"), at("Tarea para codex"), at("▎ Revisa la documentación"));
+    let (data_label, first, second, answer) = (at("Su pantalla ahora"), at("│ compilando"), at("│ listo"), at("«sí»"));
+    assert!(head < action && action < label && label + 1 == prompt, "the prompt sits under its label: {text:#?}");
+    assert!(prompt < data_label && data_label < first && first + 1 == second && second < answer, "{text:#?}");
+    assert!(text[label - 1].trim_matches(|c| c == ' ' || c == '▌').is_empty(), "a blank row sets the prompt apart: {text:#?}");
+    assert!(text[data_label - 1].trim_matches(|c| c == ' ' || c == '▌').is_empty(), "and the data: {text:#?}");
+    // The prompt wraps inside its own bar; no row is wider than the panel and every cell is part of the card.
+    assert!(text[prompt + 1].contains("▎ "), "a wrapped prompt keeps its bar: {text:#?}");
+    assert!(text.iter().all(|row| Line::from(row.as_str()).width() <= 44), "{text:#?}");
+    assert!(lines.iter().all(|l| l.spans.iter().all(|s| s.style.bg.is_some())), "every row of the card is highlighted");
+    // The prompt is drawn on a surface of its own, apart from the card's.
+    let surface = |row: usize, needle: &str| lines[row].spans.iter().find(|s| s.content.contains(needle)).and_then(|s| s.style.bg).unwrap();
+    assert_ne!(surface(prompt, "Revisa"), surface(action, "iniciar"));
+
+    // A dangerous card keeps its reasons and its phrase after the blocks.
+    let mut log = Log::default();
+    log.apply(&card_with_parts(&["borra archivos"], ""));
+    let text = plain(&rows(&log, 60, 30));
+    let at = |needle: &str| text.iter().position(|row| row.contains(needle)).unwrap_or_else(|| panic!("{needle}: {text:#?}"));
+    assert!(at("│ listo") < at("peligro: borra archivos") && at("peligro: borra archivos") < at("AUTORIZO PELIGRO"), "{text:#?}");
+}
+
+/// chat-prompts-y-estado S2: the question AETHER says right after a card repeats it, so it is not drawn again; anything
+/// else it says is.
+#[test]
+fn the_question_said_right_after_its_card_is_not_drawn_again() {
+    let question = "Para esto necesito tu OK: voy a iniciar codex. ¿Lo hago? (responde sí o no)";
+    let mut log = Log::default();
+    log.apply(&card_with_parts(&[], question));
+    assert!(!log.apply(&say(question, true)), "nothing on screen changed");
+    assert!(matches!(log.entries().last(), Some(Entry::Confirm { .. })) && log.entries().count() == 1, "{:?}", log.entries().collect::<Vec<_>>());
+    assert!(log.replies().is_empty());
+    // Said again later it is an answer like any other: only the one right after the card is the repeat.
+    assert!(log.apply(&say(question, true)));
+    assert_eq!(log.replies(), [question]);
+
+    // Something else said after the card is shown, and ends the fold.
+    let mut log = Log::default();
+    log.apply(&card_with_parts(&[], question));
+    assert!(log.apply(&say("No pude preparar eso.", true)));
+    assert!(log.apply(&say(question, true)));
+    assert_eq!(log.replies(), [question, "No pude preparar eso."]);
+
+    // A card that names no question folds nothing.
+    let mut log = Log::default();
+    log.apply(&card_with_parts(&[], ""));
+    assert!(log.apply(&say(question, true)));
+    assert_eq!(log.replies(), [question]);
 }
 
 #[test]
@@ -475,7 +552,7 @@ fn code_in_a_named_language_gets_keywords_strings_numbers_and_comments_in_colour
 fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on_every_row_and_the_phrase_as_a_badge() {
     let confirm = |danger: Vec<String>| {
         let mut log = Log::default();
-        log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger, expires_at: 1 });
+        log.apply(&AetherEvent::Confirm { title: "Borrar".into(), what: "Borrar todo".into(), danger, parts: vec![], question: String::new(), expires_at: 1 });
         rows(&log, 50, 20)
     };
     let lines = confirm(vec!["borra archivos".into()]);

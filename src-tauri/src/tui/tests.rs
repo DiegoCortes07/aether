@@ -2433,7 +2433,7 @@ fn asked_run(at: u64, held: bool, danger: bool, script: Vec<Option<Event>>) -> (
     let engine = Arc::new(Asker { said: Default::default(), question: std::sync::Mutex::new(held.then_some(at)) });
     let (tx, rx) = std::sync::mpsc::channel();
     let danger = if danger { vec!["borra archivos".to_owned()] } else { vec![] };
-    tx.send(crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger, expires_at: at }).unwrap();
+    tx.send(crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger, parts: vec![], question: String::new(), expires_at: at }).unwrap();
     let panel = Panel::new(engine.clone(), rx);
     let script = [vec![Some(press(KeyCode::Char('i'))), None], script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -5231,7 +5231,7 @@ fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation(
     let run = |keys: Vec<Event>| {
         let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(crate::aether::AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+        tx.send(crate::aether::AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
         let panel = Panel::new(Arc::new(Cancels(cancels.clone())), rx);
         let mut script = vec![None];
         script.extend(keys.into_iter().flat_map(|key| [Some(key), None]));
@@ -5482,7 +5482,7 @@ mod terminal_management {
 
     #[test]
     fn x_and_shift_r_stop_and_restart_the_selected_hosted_terminal_only_after_aethers_question() {
-        for (key, question) in [('x', "voy a detener"), ('R', "volver a iniciar Codex")] {
+        for (key, question) in [('x', "detener codex · proj"), ('R', "volver a iniciar Codex")] {
             let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
             let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char(key))), (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('j')))];
             let frame = drive(panel, board(), steps);
@@ -5535,14 +5535,14 @@ mod terminal_management {
         let frame = drive(panel, board(), steps);
         assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing was forgotten before the yes\n{frame}");
         assert_eq!(rig.host.log(), ["forget a1"]);
-        assert!(says(&frame, "voy a olvidar t-a1 (codex · proj)") && says(&frame, "Terminal olvidada."), "{frame}");
+        assert!(says(&frame, "olvidar t-a1 (codex · proj)") && !says(&frame, "Para esto necesito tu OK") && says(&frame, "Terminal olvidada."), "{frame}");
         assert_eq!(rig.model.load(Ordering::SeqCst), 0);
         // Alive (tui-remodel S4): it has to be closed to leave the radar, so `d` asks what `x` asks; nothing is stopped
         // before the yes.
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('d'))), (Box::new(|| rig.asked() >= 1), press(KeyCode::Char('j')))];
         let frame = drive(panel, board(), steps);
-        assert!(says(&frame, "voy a detener"), "{frame}");
+        assert!(says(&frame, "detener codex · proj"), "{frame}");
         assert!(rig.host.log().is_empty(), "nothing stopped before the yes\n{frame}");
         assert_eq!(rig.model.load(Ordering::SeqCst), 0);
     }
