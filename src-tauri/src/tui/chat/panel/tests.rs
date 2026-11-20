@@ -1803,6 +1803,57 @@ fn incoming_message_during_wheel_drag_does_not_replace_the_anchor() {
     }
 }
 
+/// staff-dsml-tui-selection S8/S10 ("Rueda en chat durante selección con coordenadas reales"): Windows Terminal sends no
+/// drag events, so the cell where the wheel turns is the free end. The frame after the notch highlights from the press to
+/// the text under the pointer, with no row offset and no ghost cells, and a release there copies exactly that text. A
+/// notch that cannot scroll still moves the free end to the pointer, and draws it.
+#[test]
+fn the_wheel_during_a_chat_selection_moves_its_free_end_to_the_pointer() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let at = |kind, (column, row): (u16, u16)| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+    // The text under the highlighted cells of the last frame, row by row, the blank end of each row dropped.
+    let highlighted = |terminal: &Terminal<TestBackend>| {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).filter(|&x| buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED)).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .filter(|row| !row.is_empty())
+            .map(|row| row.trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let focus = || VecDeque::from([press(KeyCode::Char('i'))]);
+    let words = (0..90).map(|n| format!("row{n:02}")).collect::<Vec<_>>().join("\n");
+    let seeded = || fixture(vec![turn("aether", &words)], false).2;
+    let baseline = selection_script(focus(), seeded(), 120, 30);
+    let (last, _) = find(&baseline, "row89");
+    let (above, _) = find(&baseline, "row85");
+    // Pressed on the «o» of «row89»; the wheel turns over the «w» of «row85», which is «row82» once three rows back.
+    let (pressed, pointer) = ((last.0 + 1, last.1), (above.0 + 2, above.1));
+    let script = || {
+        let mut script = focus();
+        script.extend([at(MouseEventKind::Down(MouseButton::Left), pressed), at(MouseEventKind::ScrollUp, pointer)]);
+        script
+    };
+    crate::tui::clipboard::set("antes").unwrap();
+    let terminal = selection_script(script(), seeded(), 120, 30);
+    assert_eq!(highlighted(&terminal), "w82\n   row83\n   row84\n   row85\n   row86", "«row89» is below the view now");
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"), "nothing is copied before the release");
+    let mut released = script();
+    released.push_back(at(MouseEventKind::Up(MouseButton::Left), pointer));
+    let terminal = selection_script(released, seeded(), 120, 30);
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("w82\n   row83\n   row84\n   row85\n   row86\n   row87\n   row88\n   ro"));
+    assert_eq!(highlighted(&terminal), "w82\n   row83\n   row84\n   row85\n   row86");
+    // A conversation that fits its view does not scroll: the notch still takes the free end to the pointer.
+    let words = "primera línea\nsegunda línea\ntercera línea";
+    let seeded = || fixture(vec![turn("aether", words)], false).2;
+    let baseline = selection_script(focus(), seeded(), 120, 30);
+    let ((first, _), (third, _)) = (find(&baseline, "primera"), find(&baseline, "tercera"));
+    let mut script = focus();
+    script.extend([at(MouseEventKind::Down(MouseButton::Left), third), at(MouseEventKind::ScrollUp, first)]);
+    let terminal = selection_script(script, seeded(), 120, 30);
+    assert_eq!(highlighted(&terminal), "primera línea\n   segunda línea\n   t");
+}
+
 #[test]
 fn resize_cancels_a_transcript_drag_without_copying() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
