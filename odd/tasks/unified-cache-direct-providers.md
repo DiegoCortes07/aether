@@ -1,6 +1,6 @@
 # Unified usage + optional direct providers
 Phase 1: one provider-agnostic `Usage` (null vs 0) from DeepSeek, Claude, Codex, AGY/ACP into `/cost` and `get_deepseek_usage`; Phase 2: optional direct SSE providers (Anthropic, OpenAI).
-Branch: `aether/unified-cache-direct-providers-477dd0` (worktree `unified-cache-direct-providers`); runner: `cargo test --locked --lib` (baseline from earlier work: 52 pre-existing failures, so compare by name).
+Branch: `aether/unified-cache-direct-providers-477dd0` (worktree `unified-cache-direct-providers`); runner: `cargo test --locked --lib` (current baseline evidence is recorded in the Log; do not assume a green suite).
 
 ## Specs
 - S1: "Unificar Usage (input/output/cache_read/cache_write/cache_miss/elapsed_ms; null vs 0) desde deepseek_usage.rs/assistant_deepseek.rs, mantener get_deepseek_usage, ampliar /cost TUI". Check: one `Usage` type with Option fields; unknown serializes as null, never 0; `get_deepseek_usage` keeps every existing field; `/cost` shows usage of every provider that reported any.
@@ -11,10 +11,10 @@ Branch: `aether/unified-cache-direct-providers-477dd0` (worktree `unified-cache-
 - S6: "Selección CLI/API key explícita; nunca guardar prompts, respuestas ni claves." Check: API engines are chosen explicitly and need a key; keys never logged or serialized; usage rows hold counts only.
 
 ## Tasks
-- T1 | S1 | route: inline | `assistant::usage` (Usage, totals, UsageLog rows inside SpendLog, Metered decorator) + DeepSeek mapped onto it | pending final verification; implemented; focused tests passed | commit: pending
-- T2 | S1 | route: inline | `ProviderReply.usage`, `get_deepseek_usage` additive `providers` block, `/cost` per-provider lines | pending final verification; implemented; focused tests passed | commit: pending
-- T3 | S2 | route: bounded writer (context backstop) | Claude, Codex, AGY/ACP cache extraction (+ OpenCode: null) | pending
-- T4 | S3 | route: bounded writer (context backstop) | AGY isolation tests (cancel/model/reset); document why Claude/Codex are not reused | pending
+- T1 | S1 | route: parent + bounded correction writer + independent source verifier | done (scoped tests and differential pass; global limitations in Log) | commits: 5c5584e, cbba10b.
+- T2 | S1 | route: parent + bounded correction writer + independent source verifier | done (provider report and /cost checks pass) | commits: cbba10b plus current cost-display slice (hash recorded after commit).
+- T3 | S2 | route: bounded writer + independent source verifier | done (conservative counts, unknown preserved) | commit: cfc1a23.
+- T4 | S3 | route: bounded writer + independent source verifier | done (public /reset on same warm worker, cancellation and model checks) | commit: cfc1a23.
 - T5 | S4-S6 | route: decided after T1-T4 (writers only if disjoint) | Anthropic API provider | pending
 - T6 | S4-S6 | route: as T5 | OpenAI API provider | pending
 
@@ -31,3 +31,8 @@ Independent source review mwp3w9wc-9-ecda found missing DeepSeek unified rows, p
 Parent job-5 full library: 3896 passed,50 failed,15 ignored,exit101. Isolated HEAD1b7c3da job-4:3834 passed,79 failed,15 ignored,exit101. Exact failure-name comparison: all50 candidate failures also fail in baseline,0 new failure names; baseline temp-path differences mean no claim that29 extra baseline failures were fixed. Full suite is not green.
 Historical bridge compatibility compile job-6 failed linking LNK1181 windows.0.53.0.lib;0 standalone tests executed, documented historical/current hashes separately. No environment maintenance or silent retry. Current Cargo test-target compilation succeeds.
 Public-interface differential job-7 is running: base/current stdout,stderr,exit comparison for engine/model/effort configuration, launch validation and provider wrapper behavior. Synthetic scratch only: C:/Users/diego/AppData/Local/Temp/aether-public-differential.JJaDSC. Do not advance phase2 or mark T1-T4 done before evaluating its result and recording local work-unit evidence.
+
+### L4 — Differential result and review slices
+Public differential job-7 passed: base/current builds exit0; each execution exit0, stdout9275bytes identical, stderr0bytes identical. Covers public engine/model/effort operations, per-program launch validation, provider readiness/rebuild/streaming/completion/cancel/error forwarding. It is not a real UI or paid API run. Full logs/result at C:/Users/diego/AppData/Local/Temp/aether-public-differential.JJaDSC.
+Local review slices (no push/PR): 5c5584e nullable-count domain+tests281 changed lines; cbba10b shared reply/metering/DeepSeek migration333 changed lines; cfc1a23 CLI extraction+warm-worker/reset tests321 changed lines; current /cost slice includes its tests/help. Risk items3/4 for shared contracts/accounting; no new regression in measured public contracts. Existing global50failures, independent-runtime unavailability and standalone-link limitation remain explicitly reported, not converted to passes.
+Phase1 scoped outcomes are verified. Phase2 remains unimplemented; keep its original order and optional explicit API selection. Separate TUI selector work remains unstaged and awaits authorized Gentle repository path.
