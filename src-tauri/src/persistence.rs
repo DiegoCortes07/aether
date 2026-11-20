@@ -729,6 +729,75 @@ impl Memory {
         conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('away_last_seen', ?1)", [now.to_string()]).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    /// Remembered Gentle Shell profiles stored in `radar_memory.db` (`jarvis_settings` key `'gentle_profiles'`).
+    pub fn remembered_gentle_profiles(&self) -> Vec<crate::terminal::gentle_profiles::ProfileInfo> {
+        let conn = self.conn.lock().unwrap();
+        read_gentle_profiles_row(&conn).profiles
+    }
+
+    /// Remembers Gentle Shell profiles in `radar_memory.db`, merging with any previously remembered profiles by canonical name.
+    pub fn remember_gentle_profiles(&self, profiles: &[crate::terminal::gentle_profiles::ProfileInfo]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stored = read_gentle_profiles_row(&conn);
+        for p in profiles {
+            let canonical = crate::terminal::gentle_profiles::canonical_name(&p.name);
+            if crate::terminal::gentle_profiles::validate_name(canonical).is_err() {
+                continue;
+            }
+            let normalized = crate::terminal::gentle_profiles::ProfileInfo {
+                name: canonical.to_owned(),
+                orchestrator_model: p.orchestrator_model.as_deref().map(crate::terminal::gentle_profiles::canonical_model),
+                orchestrator_thinking: p.orchestrator_thinking.clone(),
+                worker_model: p.worker_model.as_deref().map(crate::terminal::gentle_profiles::canonical_model),
+                active: p.active,
+            };
+            if let Some(existing) = stored.profiles.iter_mut().find(|e| e.name == normalized.name) {
+                *existing = normalized;
+            } else {
+                stored.profiles.push(normalized);
+            }
+        }
+        stored.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('gentle_profiles', ?1)", [&json])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Seeds and remembers AETHER's built-in multi-provider Gemini profiles (`claude-gemini`, `openai-gemini`,
+    /// `deepseek-gemini`, `solo-gemini`) in `radar_memory.db`.
+    pub fn seed_gentle_profiles(&self) -> Result<Vec<crate::terminal::gentle_profiles::ProfileInfo>, String> {
+        self.remember_gentle_profiles(&crate::terminal::gentle_profiles::preset_profiles())?;
+        Ok(self.remembered_gentle_profiles())
+    }
+
+    /// The last Gentle Shell profile explicitly selected in AETHER, if remembered and valid.
+    pub fn selected_gentle_profile(&self) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        let row = read_gentle_profiles_row(&conn);
+        let selected = row.selected?;
+        row.profiles.iter().any(|p| p.name == selected).then_some(selected)
+    }
+
+    /// Remembers the selected Gentle Shell profile in `radar_memory.db`.
+    pub fn set_selected_gentle_profile(&self, profile: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stored = read_gentle_profiles_row(&conn);
+        stored.selected = match profile {
+            Some(raw) if !raw.trim().is_empty() => {
+                let canonical = crate::terminal::gentle_profiles::canonical_name(raw);
+                crate::terminal::gentle_profiles::validate_name(canonical)
+                    .map_err(|_| format!("Invalid Gentle Shell profile name: {raw}"))?;
+                Some(canonical.to_owned())
+            }
+            _ => None,
+        };
+        let json = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('gentle_profiles', ?1)", [&json])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Root sessions stored as closed after `after_ms` and up to `until_ms`, newest first, at most 50.
     pub fn closed_roots_between(&self, after_ms: u64, until_ms: u64) -> Vec<SessionRecord> {
         let conn = self.conn.lock().unwrap();
@@ -1077,4 +1146,62 @@ mod forget_tests {
         }
         assert!(m.project("C:/w/Alpha").is_some());
     }
+
+    #[test]
+    fn gentle_shell_profiles_and_selected_profile_persist_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("radar-gentle-mem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("radar_memory.db");
+        {
+            let m = Memory::open(&db).unwrap();
+            assert!(m.remembered_gentle_profiles().is_empty());
+            let seeded = m.seed_gentle_profiles().unwrap();
+            let names: Vec<&str> = seeded.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
+            m.set_selected_gentle_profile(Some("claude+gemini")).unwrap();
+            assert_eq!(m.selected_gentle_profile().as_deref(), Some("claude-gemini"));
+        }
+        {
+            let reopened = Memory::open(&db).unwrap();
+            let remembered = reopened.remembered_gentle_profiles();
+            let names: Vec<&str> = remembered.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
+            assert_eq!(reopened.selected_gentle_profile().as_deref(), Some("claude-gemini"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GentleProfilesRow {
+    #[serde(default)]
+    selected: Option<String>,
+    #[serde(default)]
+    profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+}
+
+fn read_gentle_profiles_row(conn: &Connection) -> GentleProfilesRow {
+    let raw = conn
+        .query_row("SELECT value FROM jarvis_settings WHERE key = 'gentle_profiles'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(mut row) = raw.and_then(|v| serde_json::from_str::<GentleProfilesRow>(&v).ok()) else {
+        return GentleProfilesRow::default();
+    };
+    row.profiles.retain(|p| crate::terminal::gentle_profiles::validate_name(crate::terminal::gentle_profiles::canonical_name(&p.name)).is_ok());
+    for p in &mut row.profiles {
+        p.name = crate::terminal::gentle_profiles::canonical_name(&p.name).to_owned();
+        p.orchestrator_model = p.orchestrator_model.as_deref().map(crate::terminal::gentle_profiles::canonical_model);
+        p.worker_model = p.worker_model.as_deref().map(crate::terminal::gentle_profiles::canonical_model);
+    }
+    row.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    row.profiles.dedup_by(|a, b| a.name == b.name);
+    row.selected = row
+        .selected
+        .as_deref()
+        .map(crate::terminal::gentle_profiles::canonical_name)
+        .filter(|s| crate::terminal::gentle_profiles::validate_name(s).is_ok())
+        .map(str::to_owned);
+    row
 }

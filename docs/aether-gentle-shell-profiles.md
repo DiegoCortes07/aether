@@ -140,9 +140,49 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 
 ---
 
+### Bloque C: Perfiles Integrados con Antigravity Gemini (`antigravity-bridge`)
+
+AETHER incluye de serie cuatro perfiles integrados que combinan proveedores con los modelos Gemini servidos por `@estebanforge/pi-antigravity-bridge` (`antigravity/*`). Se recuerdan automáticamente en `radar_memory.db` (`gentle_shell_profiles_v1`) y aceptan tanto el nombre canónico compatible con `gentle-pi` como los alias pedidos por el usuario:
+
+14. **`claude-gemini`** *(alias: `claude+gemini`)*
+    - **Orchestrator:** `claude-bridge/claude-opus-5-5` (thinking: `high`)
+    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
+    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
+    - **Judges:** Judge A: `antigravity/gemini-4-neon-xhigh` (`xhigh`) | Fix: `claude-bridge/claude-sonnet-5-5` (`medium`) | Judge B: `claude-bridge/claude-opus-5-5` (`high`)
+
+15. **`openai-gemini`** *(alias: `openai+gemini`, `codex+gemini`)*
+    - **Orchestrator:** `openai-codex/gpt-6.2-astra` (thinking: `high`)
+    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
+    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
+    - **Judges:** Judge A: `antigravity/gemini-4-neon-xhigh` (`xhigh`) | Fix: `openai-codex/gpt-6.2-sol` (`medium`) | Judge B: `openai-codex/gpt-6.2-astra` (`high`)
+
+16. **`deepseek-gemini`** *(alias: `deepseek+gemini`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
+    - **Worker:** `deepseek/deepseek-flash` (thinking: `high`)
+    - **Explore:** `deepseek/deepseek-flash` (thinking: `low`)
+    - **Verify:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Judges:** Judge A: `deepseek/deepseek-flash` (`high`) | Fix: `deepseek/deepseek-flash` (`high`) | Judge B: `antigravity/gemini-4-neon-xhigh` (`xhigh`)
+
+17. **`solo-gemini`** *(alias: `solo gemini`, `gemini-only`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
+    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
+    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
+    - **Judges:** Judge A: `antigravity/gemini-4-hydrogen-xhigh` (`xhigh`) | Fix: `antigravity/gemini-4-neon` (`high`) | Judge B: `antigravity/gemini-4-neon-xhigh` (`xhigh`)
+
+### Derivación por Cuota Restante
+
+Cuando `recommend_agent` evalúa `gentle-shell`, cruza los proveedores de cada perfil (`claude`, `codex`, `agy`, `deepseek`) con la cuota restante (`quota::remaining_from_brief`, umbral de cuota baja `< 15%`):
+- Si un proveedor tiene cuota baja o agotada, AETHER penaliza los perfiles que dependen de él y deriva automáticamente a los perfiles cuyos proveedores conservan cuota holgada (`claude-gemini` → `openai-gemini` → `deepseek-gemini` → `solo-gemini`).
+- Una ventana o proveedor `"sin datos"` nunca se trata como `0%`.
+
+---
+
 ## 3. Integración Técnica en el Sistema
 
-El selector de inicio del chat de la TUI muestra «Catálogo no disponible» para Gentle Shell. Radar no ejecuta `gentle-shell --list-models`: el lanzador prepara la configuración e inicia servicios antes de procesar esa opción. Un perfil y sus workers definen el enrutamiento, no la disponibilidad de modelos, y no se usan como lista alternativa. Esc cancela sin abrir nada. Los comandos de inicio escritos y el escritorio conservan el flujo anterior y no cambian el perfil ni sus workers.
+El selector de inicio del chat de la TUI muestra para Gentle Shell el catálogo integrado de modelos de `antigravity-bridge` (`antigravity/gemini-4-neon`, `antigravity/gemini-4-neon-xhigh`, `antigravity/gemini-4-argon`, `antigravity/gemini-4-hydrogen`, `antigravity/gemini-4-hydrogen-xhigh`, `antigravity/gemini-3-8-flash`, `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator-g1-pro`) junto con los modelos de `claude-bridge`, `openai-codex` y `deepseek`. Radar no ejecuta `gentle-shell --list-models` porque ese flag arranca servicios antes de listar. Aether normaliza cualquier prefijo `antigravity-bridge/<modelo>` al ID de proveedor real `antigravity/<modelo>`. Esc cancela sin abrir nada.
 
 ### Ubicación de los Archivos de Configuración
 - **Archivo maestro:** `C:\Users\diego\AppData\Local\gentle-shell\config\gentle-ai\profiles.json`

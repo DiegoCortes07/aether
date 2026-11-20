@@ -296,6 +296,7 @@ fn launch_selection_gentle_catalog_unavailable_never_uses_profile_as_fallback() 
     let r = rig();
     chat_profiles(&r);
     r.aether.enable_launch_selection();
+    *r.aether.launch_fixture.lock().unwrap() = Some(Vec::new());
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
     r.aether.say("Crea un agente de gentle shell con profile codex-only, sin tarea").unwrap();
     let view = r.aether.launch_selection().unwrap();
@@ -303,6 +304,25 @@ fn launch_selection_gentle_catalog_unavailable_never_uses_profile_as_fallback() 
     assert_eq!(r.aether.choose_launch_model(&view.id, "openai/gpt-6-astra").unwrap_err(), "El modelo no está disponible para este agente.");
     assert!(r.aether.launch_approval().is_none());
     assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_selection_gentle_offers_antigravity_bridge_gemini_and_accepts_hybrid_profile_aliases() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.aether.set_profile_source(Arc::new(crate::terminal::gentle_profiles::preset_profiles));
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
+    r.aether.say("Crea un agente de gentle shell dentro de aether, quiero que este con el profile de solo gemini, sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(view.catalog_available);
+    assert!(view.models.contains(&"antigravity/gemini-4-neon".to_string()));
+    assert_eq!(view.preferred.as_deref(), Some("antigravity/gemini-4-neon"));
+    r.aether.choose_launch_model(&view.id, "antigravity-bridge/gemini-4-neon").unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(
+        *r.host.launches.lock().unwrap(),
+        [format!("gentle-shell {} Some(\"antigravity/gemini-4-neon\")/Some(\"high\")/Some(\"solo-gemini\")", r.repo())]
+    );
 }
 
 #[test]
@@ -1649,4 +1669,31 @@ fn a_dangerous_mission_task_needs_the_exact_typed_phrase() {
     assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty());
     assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Creé el worktree"));
     assert!(worktree.is_dir());
+}
+
+#[test]
+fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_quota() {
+    let r = rig();
+    r.memory.seed_gentle_profiles().unwrap();
+    assert_eq!(r.aether.profiles().len(), 4);
+    let rec = |task: &str| -> serde_json::Value {
+        serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
+    };
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 75.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let healthy = rec("implementa el parser con TDD");
+    assert_eq!(healthy["profile"], "claude-gemini");
+    assert!(healthy["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-4-neon"));
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 4.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let low_claude = rec("implementa el parser con TDD");
+    assert_eq!(low_claude["profile"], "openai-gemini");
+    assert!(low_claude["modelReason"].as_str().unwrap().contains("falta de cuota en Claude"), "{}", low_claude["modelReason"]);
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 3.0%\n- Codex: ventana 5h resta 5.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let low_claude_and_openai = rec("implementa el parser con TDD");
+    assert_eq!(low_claude_and_openai["profile"], "deepseek-gemini");
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 2.0%\n- Codex: ventana 5h resta 4.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $0.00\n".into()));
+    let only_gemini = rec("implementa el parser con TDD");
+    assert_eq!(only_gemini["profile"], "solo-gemini");
 }

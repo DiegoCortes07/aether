@@ -217,3 +217,43 @@ test('a failing appendEntry or session manager is swallowed', async t => {
   (await load()).default(broken.pi);
   await broken.hooks.session_start({}, {hasUI: true, sessionManager: null, ui: {notify() {}}});
 });
+
+test('preset multi-provider Gemini profiles bind and normalize antigravity-bridge routes', async t => {
+  for (const [name, expectedOrch, expectedWorker] of [
+    ['claude-gemini', 'claude-bridge/claude-opus-5-5', 'antigravity/gemini-4-neon'],
+    ['openai-gemini', 'openai-codex/gpt-6-astra', 'antigravity/gemini-4-neon'],
+    ['deepseek-gemini', 'antigravity/gemini-4-neon', 'deepseek/deepseek-flash'],
+    ['solo-gemini', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon'],
+  ]) {
+    const env = setup(t);
+    (await load()).default(env.pi);
+    env.handoff(SESSION, {profile: name, createdMs: Date.now()});
+    await env.start();
+    assert.equal(env.appended.length, 1, name);
+    const [type, payload] = env.appended[0];
+    assert.equal(type, TYPE);
+    assert.equal(payload.name, name);
+    assert.equal(payload.modelProfiles.orchestrator.model, expectedOrch);
+    assert.equal(payload.modelProfiles['gentle-ai-worker'].model, expectedWorker);
+  }
+  const bridgeProfiles = JSON.stringify({
+    profiles: {
+      bridge: {
+        orchestrator: {model: 'antigravity-bridge/gemini-4-neon-high'},
+        'gentle-ai-explore': 'antigravity-bridge/gemini-3.8-flash-low',
+      },
+    },
+  });
+  const env = setup(t, {profiles: bridgeProfiles});
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'bridge', createdMs: Date.now()});
+  await env.start();
+  assert.deepEqual(env.appended, [[TYPE, {
+    kind: 'bind', origin: 'user', name: 'bridge',
+    modelProfiles: {
+      orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+      'gentle-ai-explore': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    },
+  }]]);
+});
+

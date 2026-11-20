@@ -96,13 +96,30 @@ fn closing_quote(first: char) -> Option<char> {
 
 fn take_name(rest: &str) -> Result<(&str, &str), String> {
     let missing = || "Falta el nombre del perfil de Gentle Shell.".to_owned();
+    let mut rest = rest.trim_start();
+    // Skip optional Spanish/English preposition before an unquoted profile name ("con el profile de solo gemini").
+    for prep in ["de ", "of ", "del "] {
+        if rest.len() > prep.len() && rest[..prep.len()].eq_ignore_ascii_case(prep) {
+            rest = rest[prep.len()..].trim_start();
+            break;
+        }
+    }
     let first = rest.chars().next().ok_or_else(missing)?;
     let (name, remaining) = if let Some(end) = closing_quote(first) {
         rest[first.len_utf8()..].split_once(end).ok_or_else(|| "Cierra las comillas del nombre de perfil de Gentle Shell.".to_owned())?
     } else {
         let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '?' | '!')).unwrap_or(rest.len());
-        let (name, remaining) = rest.split_at(end);
-        (name.strip_suffix('.').unwrap_or(name), remaining)
+        let (word, after_first) = rest.split_at(end);
+        let trimmed_after = after_first.trim_start_matches([' ', '\t']);
+        let next_end = trimmed_after.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '?' | '!')).unwrap_or(trimmed_after.len());
+        let next_word = trimmed_after[..next_end].strip_suffix('.').unwrap_or(&trimmed_after[..next_end]);
+        if word.eq_ignore_ascii_case("solo") && next_word.eq_ignore_ascii_case("gemini") {
+            let total_len = (trimmed_after.as_ptr() as usize - rest.as_ptr() as usize) + next_end;
+            let (two_words, rem) = rest.split_at(total_len);
+            (two_words.strip_suffix('.').unwrap_or(two_words), rem)
+        } else {
+            (word.strip_suffix('.').unwrap_or(word), after_first)
+        }
     };
     if name.trim().is_empty() { return Err(missing()); }
     Ok((name, remaining))

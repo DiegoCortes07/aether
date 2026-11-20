@@ -22,6 +22,82 @@ const MODEL_ID = /^[A-Za-z0-9._~:@/+%-]+$/;
 const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const TIERS = ['standard', 'fast'];
 
+const PRESET_PROFILES = {
+  'claude-gemini': {
+    orchestrator: {model: 'claude-bridge/claude-opus-5-5', thinking: 'medium'},
+    'gentle-ai-explore': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'gentle-ai-worker': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'gentle-ai-verify': {model: 'claude-bridge/claude-sonnet-5-5', thinking: 'high'},
+    'review-risk': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-resilience': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-readability': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'review-reliability': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-refuter': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-validator': {model: 'claude-bridge/claude-sonnet-5-5', thinking: 'medium'},
+    'jd-judge-a': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'jd-fix-agent': {model: 'claude-bridge/claude-sonnet-5-5', thinking: 'medium'},
+    'jd-judge-b': {model: 'claude-bridge/claude-opus-5-5', thinking: 'high'},
+  },
+  'deepseek-gemini': {
+    orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'gentle-ai-explore': {model: 'deepseek/deepseek-flash', thinking: 'low'},
+    'gentle-ai-worker': {model: 'deepseek/deepseek-flash', thinking: 'high'},
+    'gentle-ai-verify': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-risk': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-resilience': {model: 'deepseek/deepseek-flash', thinking: 'high'},
+    'review-readability': {model: 'deepseek/deepseek-flash', thinking: 'low'},
+    'review-reliability': {model: 'deepseek/deepseek-flash', thinking: 'high'},
+    'review-refuter': {model: 'deepseek/deepseek-flash', thinking: 'max'},
+    'review-validator': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'jd-judge-a': {model: 'deepseek/deepseek-flash', thinking: 'high'},
+    'jd-fix-agent': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'jd-judge-b': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+  },
+  'openai-gemini': {
+    orchestrator: {model: 'openai-codex/gpt-6-astra', thinking: 'medium'},
+    'gentle-ai-explore': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'gentle-ai-worker': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'gentle-ai-verify': {model: 'openai-codex/gpt-6.2-sol', thinking: 'high'},
+    'review-risk': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-resilience': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-readability': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'review-reliability': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-refuter': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-validator': {model: 'openai-codex/gpt-6.2-sol', thinking: 'medium'},
+    'jd-judge-a': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'jd-fix-agent': {model: 'openai-codex/gpt-6.2-sol', thinking: 'medium'},
+    'jd-judge-b': {model: 'openai-codex/gpt-6-astra', thinking: 'high'},
+  },
+  'solo-gemini': {
+    orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'gentle-ai-explore': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'gentle-ai-worker': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'gentle-ai-verify': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-risk': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-resilience': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-readability': {model: 'antigravity/gemini-3-8-flash', thinking: 'low'},
+    'review-reliability': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'review-refuter': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+    'review-validator': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'jd-judge-a': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'jd-fix-agent': {model: 'antigravity/gemini-4-neon', thinking: 'medium'},
+    'jd-judge-b': {model: 'antigravity/gemini-4-neon', thinking: 'high'},
+  },
+};
+
+function normalizeBridgeModel(rawModel, explicitThinking) {
+  const trimmed = typeof rawModel === 'string' ? rawModel.trim() : '';
+  const match = /^antigravity(?:-bridge)?\/(.+)$/.exec(trimmed);
+  if (!match) return {model: trimmed, thinking: explicitThinking};
+  const slug = match[1].trim();
+  if (!slug) return {model: trimmed, thinking: explicitThinking};
+  const tierMatch = /^((?:gemini|claude)-.+)-(low|medium|high)$/.exec(slug);
+  const base = tierMatch ? tierMatch[1] : slug;
+  const tier = tierMatch ? tierMatch[2] : undefined;
+  const piId = base === 'gemini-3.8-flash' ? 'gemini-3-8-flash' : base;
+  return {model: `antigravity/${piId}`, thinking: explicitThinking || tier};
+}
+
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -34,7 +110,12 @@ function readJson(file) {
 
 // One routing entry reduced to the fields gentle-pi knows, or undefined when any of them is invalid.
 function route(value) {
-  if (typeof value === 'string') return MODEL_ID.test(value.trim()) && value.trim() ? {model: value.trim()} : undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || !MODEL_ID.test(trimmed)) return undefined;
+    const normalized = normalizeBridgeModel(trimmed, undefined);
+    return normalized.thinking ? {model: normalized.model, thinking: normalized.thinking} : {model: normalized.model};
+  }
   if (!isRecord(value)) return undefined;
   const out = {};
   if ('model' in value) {
@@ -50,6 +131,12 @@ function route(value) {
   if ('tier' in value) {
     if (!TIERS.includes(value.tier)) return undefined;
     out.tier = value.tier;
+  }
+  if ('model' in out) {
+    const explicit = out.thinking || out.effort;
+    const normalized = normalizeBridgeModel(out.model, explicit);
+    out.model = normalized.model;
+    if (!explicit && normalized.thinking) out.thinking = normalized.thinking;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -103,9 +190,13 @@ function bind(pi, ctx) {
     try {
       const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
       const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
-      routing = profiles && Object.hasOwn(profiles, name) ? modelProfiles(profiles[name]) : undefined;
+      if (profiles && Object.hasOwn(profiles, name)) {
+        routing = modelProfiles(profiles[name]);
+      } else if (profiles && Object.hasOwn(PRESET_PROFILES, name)) {
+        routing = modelProfiles(PRESET_PROFILES[name]);
+      }
     } catch {
-      routing = undefined;
+      routing = acknowledged && Object.hasOwn(PRESET_PROFILES, name) ? modelProfiles(PRESET_PROFILES[name]) : undefined;
     }
     if (!routing) {
       notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);

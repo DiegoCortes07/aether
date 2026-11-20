@@ -3,6 +3,7 @@
 //! orchestrator flags and a normalized whole-profile snapshot for the per-launch session binding.
 
 use super::protocol::TermError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ const NAME_MAX: usize = 64;
 /// The profile entry that holds the model Gentle Shell gives its workers.
 const WORKER_KEY: &str = "gentle-ai-worker";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub name: String,
     pub orchestrator_model: Option<String>,
@@ -27,6 +28,167 @@ pub fn validate_name(name: &str) -> Result<&str, TermError> {
     let ok = (1..=NAME_MAX).contains(&name.len()) && name.chars().all(ok_char)
         && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && !matches!(name, "constructor" | "prototype" | "__proto__");
     if ok { Ok(name) } else { Err(TermError::bad_launch()) }
+}
+
+/// Maps user-facing multi-provider profile aliases (`claude+gemini`, `openai+gemini`, `deepseek+gemini`, `solo gemini`)
+/// to their `gentle-pi`-safe canonical identifiers (`claude-gemini`, `openai-gemini`, `deepseek-gemini`, `solo-gemini`).
+pub fn canonical_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "claude+gemini" | "claude-gemini" | "gemini+claude" | "gemini-claude" => "claude-gemini",
+        "openai+gemini" | "openai-gemini" | "codex+gemini" | "codex-gemini" | "gemini+openai" | "gemini-openai" => "openai-gemini",
+        "deepseek+gemini" | "deepseek-gemini" | "gemini+deepseek" | "gemini-deepseek" => "deepseek-gemini",
+        "solo gemini" | "solo-gemini" | "gemini-only" | "solo_gemini" => "solo-gemini",
+        _ => trimmed,
+    }
+}
+
+/// Normalizes `antigravity-bridge/*` and `antigravity/*` Gemini model references to the canonical Pi model id
+/// registered by `@estebanforge/pi-antigravity-bridge` (`antigravity/<slug>`), extracting a `-low|-medium|-high`
+/// suffix as the thinking level when no explicit effort was supplied.
+pub fn normalize_bridge_model(raw: &str, effort: Option<&str>) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let effort = effort.map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned);
+    let Some(slug) = trimmed.strip_prefix("antigravity-bridge/").or_else(|| trimmed.strip_prefix("antigravity/")) else {
+        return (trimmed.to_owned(), effort);
+    };
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return (trimmed.to_owned(), effort);
+    }
+    let (base, tier) = match slug.rsplit_once('-') {
+        Some((b, t @ ("low" | "medium" | "high"))) if b.starts_with("gemini-") || b.starts_with("claude-") => (b, Some(t)),
+        _ => (slug, None),
+    };
+    let pi_id = if base == "gemini-3.8-flash" { "gemini-3-8-flash" } else { base };
+    let next_effort = effort.or_else(|| tier.map(str::to_owned));
+    (format!("antigravity/{pi_id}"), next_effort)
+}
+
+/// Canonical model identifier for Gentle Shell comparisons (`antigravity-bridge/*` -> `antigravity/*`).
+pub fn canonical_model(raw: &str) -> String {
+    normalize_bridge_model(raw, None).0
+}
+
+fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'static str, Value); 4] {
+    use serde_json::json;
+    [
+        (
+            "claude-gemini",
+            "claude-bridge/claude-opus-5-5",
+            "medium",
+            "antigravity/gemini-4-neon",
+            json!({
+                "orchestrator": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium" },
+                "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" },
+                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-validator": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
+                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "jd-fix-agent": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
+                "jd-judge-b": { "model": "claude-bridge/claude-opus-5-5", "thinking": "high" }
+            }),
+        ),
+        (
+            "deepseek-gemini",
+            "antigravity/gemini-4-neon",
+            "high",
+            "deepseek/deepseek-flash",
+            json!({
+                "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "gentle-ai-explore": { "model": "deepseek/deepseek-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "deepseek/deepseek-flash", "thinking": "high" },
+                "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-resilience": { "model": "deepseek/deepseek-flash", "thinking": "high" },
+                "review-readability": { "model": "deepseek/deepseek-flash", "thinking": "low" },
+                "review-reliability": { "model": "deepseek/deepseek-flash", "thinking": "high" },
+                "review-refuter": { "model": "deepseek/deepseek-flash", "thinking": "max" },
+                "review-validator": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-judge-a": { "model": "deepseek/deepseek-flash", "thinking": "high" },
+                "jd-fix-agent": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
+            }),
+        ),
+        (
+            "openai-gemini",
+            "openai-codex/gpt-6-astra",
+            "medium",
+            "antigravity/gemini-4-neon",
+            json!({
+                "orchestrator": { "model": "openai-codex/gpt-6-astra", "thinking": "medium" },
+                "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "openai-codex/gpt-6.2-sol", "thinking": "high" },
+                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-validator": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "jd-fix-agent": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "jd-judge-b": { "model": "openai-codex/gpt-6-astra", "thinking": "high" }
+            }),
+        ),
+        (
+            "solo-gemini",
+            "antigravity/gemini-4-neon",
+            "high",
+            "antigravity/gemini-4-neon",
+            json!({
+                "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-validator": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-fix-agent": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
+            }),
+        ),
+    ]
+}
+
+/// Built-in multi-provider Gemini profiles requested for Gentle Shell (`claude-gemini`, `openai-gemini`,
+/// `deepseek-gemini`, `solo-gemini`).
+pub fn preset_profiles() -> Vec<ProfileInfo> {
+    preset_profile_table()
+        .into_iter()
+        .map(|(name, orch, thinking, worker, _)| ProfileInfo {
+            name: name.into(),
+            orchestrator_model: Some(orch.into()),
+            orchestrator_thinking: Some(thinking.into()),
+            worker_model: Some(worker.into()),
+            active: false,
+        })
+        .collect()
+}
+
+fn preset_entry(name: &str) -> Option<Value> {
+    preset_profile_table().into_iter().find(|(n, ..)| *n == name).map(|(.., v)| v)
+}
+
+/// Saved Gentle Shell profiles merged with AETHER's built-in Gemini profiles (`profiles.json` wins on same name).
+pub fn list_with_presets(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProfileInfo> {
+    let mut out = list(env);
+    for preset in preset_profiles() {
+        if !out.iter().any(|p| p.name == preset.name) {
+            out.push(preset);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 fn profiles_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -68,19 +230,22 @@ pub fn list(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProfileInfo> {
 /// The orchestrator model and thinking level of profile `name`. An unsafe name is `bad_launch`; a name that is not saved, or a
 /// profile with no orchestrator model, is `unknown_profile`.
 pub fn orchestrator(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<(String, Option<String>), TermError> {
-    let name = validate_name(name)?;
-    routing(env, name)?;
-    let profile = list(env).into_iter().find(|p| p.name == name).ok_or_else(TermError::unknown_profile)?;
-    let model = profile.orchestrator_model.ok_or_else(TermError::unknown_profile)?;
-    Ok((model, profile.orchestrator_thinking))
+    let name = validate_name(canonical_name(name))?;
+    let routed = routing(env, name)?;
+    let orch = routed.get("orchestrator").and_then(Value::as_object).ok_or_else(TermError::unknown_profile)?;
+    let model = orch.get("model").and_then(Value::as_str).map(str::to_owned).ok_or_else(TermError::unknown_profile)?;
+    let thinking = orch.get("thinking").or_else(|| orch.get("effort")).and_then(Value::as_str).map(str::to_owned);
+    Ok((model, thinking))
 }
 
 /// Validated, normalized whole-session routing; keep in sync with aether-profile.ts.
 /// Unknown fields are dropped, never interpreted as instructions.
 pub fn routing(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Value, TermError> {
-    validate_name(name)?;
-    let doc = read_document(env).ok_or_else(TermError::unknown_profile)?;
-    let profile = doc.get("profiles").and_then(|p| p.get(name)).ok_or_else(TermError::unknown_profile)?;
+    let name = validate_name(canonical_name(name))?;
+    let profile = read_document(env)
+        .and_then(|doc| doc.get("profiles").and_then(|p| p.get(name)).cloned())
+        .or_else(|| preset_entry(name))
+        .ok_or_else(TermError::unknown_profile)?;
     let bad = TermError::bad_launch;
     let routes = profile.as_object().filter(|p| !p.is_empty()).ok_or_else(bad)?;
     let identifier = |s: &str, model: bool| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()
@@ -91,7 +256,11 @@ pub fn routing(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Value
         let mut route = serde_json::Map::new();
         if let Some(model) = value.as_str() {
             if !identifier(model.trim(), true) { return Err(bad()); }
-            route.insert("model".into(), Value::String(model.trim().into()));
+            let (norm_model, norm_thinking) = normalize_bridge_model(model.trim(), None);
+            route.insert("model".into(), Value::String(norm_model));
+            if let Some(thinking) = norm_thinking {
+                route.insert("thinking".into(), Value::String(thinking));
+            }
         } else {
             let fields = value.as_object().ok_or_else(bad)?;
             for key in ["model", "thinking", "effort", "tier"] {
@@ -104,6 +273,16 @@ pub fn routing(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Value
                     };
                     if !valid { return Err(bad()); }
                     route.insert(key.into(), Value::String(if key == "model" { text.trim() } else { text }.into()));
+                }
+            }
+            if let Some(raw_model) = route.get("model").and_then(Value::as_str).map(str::to_owned) {
+                let explicit_thinking = route.get("thinking").or_else(|| route.get("effort")).and_then(Value::as_str).map(str::to_owned);
+                let (norm_model, norm_thinking) = normalize_bridge_model(&raw_model, explicit_thinking.as_deref());
+                route.insert("model".into(), Value::String(norm_model));
+                if !route.contains_key("thinking") && !route.contains_key("effort") {
+                    if let Some(thinking) = norm_thinking {
+                        route.insert("thinking".into(), Value::String(thinking));
+                    }
                 }
             }
             if route.is_empty() { return Err(bad()); }
@@ -229,5 +408,35 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(profile_listing(&|_: &str| None), "No hay perfiles de Gentle Shell guardados");
+    }
+
+    #[test]
+    fn preset_gemini_profiles_and_antigravity_bridge_models_resolve_and_canonicalize() {
+        for (alias, canonical, expected_orch, expected_worker) in [
+            ("claude+gemini", "claude-gemini", "claude-bridge/claude-opus-5-5", "antigravity/gemini-4-neon"),
+            ("openai+gemini", "openai-gemini", "openai-codex/gpt-6-astra", "antigravity/gemini-4-neon"),
+            ("deepseek+gemini", "deepseek-gemini", "antigravity/gemini-4-neon", "deepseek/deepseek-flash"),
+            ("solo gemini", "solo-gemini", "antigravity/gemini-4-neon", "antigravity/gemini-4-neon"),
+            ("gemini-only", "solo-gemini", "antigravity/gemini-4-neon", "antigravity/gemini-4-neon"),
+        ] {
+            assert_eq!(canonical_name(alias), canonical);
+            let (orch, thinking) = orchestrator(&|_: &str| None, alias).unwrap();
+            assert_eq!(orch, expected_orch, "{alias}");
+            assert!(thinking.is_some(), "{alias}");
+            let r = routing(&|_: &str| None, alias).unwrap();
+            assert_eq!(r["orchestrator"]["model"].as_str(), Some(expected_orch));
+            assert_eq!(r["gentle-ai-worker"]["model"].as_str(), Some(expected_worker));
+        }
+        let presets = list_with_presets(&|_: &str| None);
+        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
+        assert_eq!(
+            normalize_bridge_model("antigravity-bridge/gemini-4-neon-high", None),
+            ("antigravity/gemini-4-neon".to_string(), Some("high".to_string()))
+        );
+        assert_eq!(
+            normalize_bridge_model("antigravity-bridge/gemini-3.8-flash-low", None),
+            ("antigravity/gemini-3-8-flash".to_string(), Some("low".to_string()))
+        );
     }
 }

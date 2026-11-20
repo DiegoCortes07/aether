@@ -169,10 +169,14 @@ impl Aether {
     /// `/profile [perfil]`: the saved Gentle Shell profiles (read-only); with `args.name`, that name checked against
     /// them first (a profile that is not saved is refused naming the ones that are).
     pub(super) fn work_profiles(&self, call: &Call) -> ToolOutcome {
-        let name = call.text("name");
+        let raw_name = call.text("name");
+        let name = crate::terminal::gentle_profiles::canonical_name(&raw_name).to_owned();
         if !name.is_empty() {
             if let Err(why) = self.check_profile(Some(&name)) {
                 return self.refuse(PROFILES, &why);
+            }
+            if let Some(m) = self.assistant.memory() {
+                let _ = m.set_selected_gentle_profile(Some(&name));
             }
         }
         let rows: Vec<Value> = self.profiles().iter().map(|p| json!({

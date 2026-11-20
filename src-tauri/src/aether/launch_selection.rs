@@ -48,7 +48,7 @@ impl Aether {
     pub(crate) fn enable_launch_selection(&self) { self.select_launch_model.store(true, Ordering::SeqCst); }
 
     fn selected_profile(&self, options: &LaunchOptions) -> Option<crate::terminal::gentle_profiles::ProfileInfo> {
-        let name = options.profile.as_deref()?;
+        let name = crate::terminal::gentle_profiles::canonical_name(options.profile.as_deref()?);
         self.profiles().into_iter().find(|p| p.name == name)
     }
 
@@ -59,12 +59,18 @@ impl Aether {
     pub(super) fn stage_launch(&self, request: Request, danger: Vec<String>, epoch: (u64, u64)) -> ToolOutcome {
         let (program, options) = request.options();
         let profile = self.selected_profile(options);
-        let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model));
+        let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model)).map(|m| {
+            if program == "gentle-shell" { crate::terminal::gentle_profiles::canonical_model(&m) } else { m }
+        });
         #[cfg(test)]
         let fixture = self.launch_fixture.lock().unwrap().clone();
         #[cfg(not(test))]
         let fixture = None;
-        let catalog = fixture.or_else(|| launch_models::for_program(program));
+        let catalog = match fixture {
+            Some(v) if v.is_empty() => None,
+            Some(v) => Some(v),
+            None => launch_models::for_program(program),
+        };
         let catalog_available = catalog.is_some();
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
@@ -113,22 +119,27 @@ impl Aether {
     pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         let epoch = self.launch_epoch();
-        let (mut request, mut danger, levels) = {
+        let (mut request, mut danger, chosen_model, inferred_effort, levels) = {
             let slot = self.pending.lock().unwrap();
             let Some(Pending::Selection(s)) = slot.as_ref() else { return Err(STALE.into()) };
             if s.view.id != id || s.expires_at < crate::collector::now_ms() { return Err(STALE.into()); }
-            let choice = s.catalog.iter().find(|c| c.id == model).ok_or("El modelo no está disponible para este agente.")?;
-            (s.request.clone(), s.danger.clone(), choice.efforts.clone())
+            let (lookup, inferred) = if s.view.program == "gentle-shell" {
+                crate::terminal::gentle_profiles::normalize_bridge_model(model, None)
+            } else {
+                (model.to_owned(), None)
+            };
+            let choice = s.catalog.iter().find(|c| c.id == model || c.id == lookup).ok_or("El modelo no está disponible para este agente.")?;
+            (s.request.clone(), s.danger.clone(), choice.id.clone(), inferred, choice.efforts.clone())
         };
         let (program, options) = request.options();
-        let mut effort = options.effort.clone();
+        let mut effort = options.effort.clone().or(inferred_effort);
         let profile = options.profile.as_deref();
         self.check_profile(profile)?;
         effort = effort.or_else(|| self.selected_profile(options).and_then(|p| p.orchestrator_thinking));
         if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
-        let launch = launch::validate(program, model, effort.as_deref().unwrap_or_default(), profile.unwrap_or_default())?;
+        let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.unwrap_or_default())?;
         let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task } => {
                 raw.launch = launch;

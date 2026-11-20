@@ -573,16 +573,28 @@ pub fn validate_effort(effort: &str) -> Result<&str, TermError> {
 /// `options` with the orchestrator model and thinking of its Gentle Shell profile filled in where the caller chose none. Only
 /// Gentle Shell has profiles; the result still goes through `validate_model`/`validate_effort`, so a bad file cannot inject argv.
 fn with_profile(id: &str, options: &LaunchOptions, env: &dyn Fn(&str) -> Option<String>) -> Result<LaunchOptions, TermError> {
-    let Some(name) = options.profile.as_deref() else { return Ok(options.clone()) };
-    if id != PROGRAM_GENTLE_SHELL {
+    if id == PROGRAM_GENTLE_SHELL {
+        let mut out = options.clone();
+        if let Some(name) = out.profile.as_deref() {
+            let canonical = super::gentle_profiles::canonical_name(name);
+            let (model, thinking) = super::gentle_profiles::orchestrator(env, canonical)?;
+            out.model = out.model.or(Some(model));
+            out.effort = out.effort.or(thinking);
+            out.profile = Some(canonical.to_owned());
+        }
+        if let Some(model) = out.model.as_deref() {
+            let (norm_model, norm_effort) = super::gentle_profiles::normalize_bridge_model(model, out.effort.as_deref());
+            out.model = Some(norm_model);
+            if out.effort.is_none() {
+                out.effort = norm_effort;
+            }
+        }
+        return Ok(out);
+    }
+    if options.profile.is_some() {
         return Err(TermError::launch_unsupported());
     }
-    let (model, thinking) = super::gentle_profiles::orchestrator(env, name)?;
-    Ok(LaunchOptions {
-        model: options.model.clone().or(Some(model)),
-        effort: options.effort.clone().or(thinking),
-        profile: options.profile.clone(),
-    })
+    Ok(options.clone())
 }
 
 /// The flags that carry `options` for program `id`. A program that cannot take one of them refuses instead of ignoring it, so a
