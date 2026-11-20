@@ -10,8 +10,9 @@ TTFT improvement. The oversized-builder fixture shrinks 32.8%; the first-turn
 fixture does not shrink.
 
 Worktree: `C:/Users/diego/aether-perf`; branch: `perf/context-cache-optimization`;
-baseline: `b3b3fde`. References below are to the updated tree unless marked
-**baseline**. The original worktree's uncommitted changes are excluded.
+baseline: `b3b3fde`. References and measurements below describe audit commit
+`0ef8379`, not later `main` changes, unless marked **baseline**. The original
+worktree's uncommitted changes were excluded.
 
 ## 1. What is actually sent
 

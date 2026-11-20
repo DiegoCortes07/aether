@@ -66,7 +66,16 @@ The baseline/current differential also passes nine cases: each of `say`,
 stderr and exit codes match. Native activity tests pass (3); UI tests pass
 (756 passed, 12 skipped). The broad Rust suite is not green: baseline 3851/51/15
 passed/failed/ignored, candidate 3856/51/15. See the feature logbook for the
-failure comparison and the separate observer-timeout baseline check.
+failure comparison. Traces reproduced the observer timeout on both base and
+candidate: its initial query could precede server readiness; the next ten-second
+poll then raced the test deadline. A test-only Status readiness barrier fixes that
+fixture (3.02 seconds alone, also passes in the full suite). Production polling,
+test deadlines and assertions are unchanged. The last full-suite run instead
+reported 50 baseline failures plus a build-ID/source digest mismatch. That digest
+check passes after refreshing the test artifact (build script contents unchanged).
+No post-refresh full-suite total is claimed; global-green verification remains
+blocked by the pre-existing baseline failures. Desktop invocation and real
+provider latency/cache improvements have not been measured.
 
 ## What to improve next
 
