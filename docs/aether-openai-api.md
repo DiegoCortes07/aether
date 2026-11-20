@@ -1,6 +1,6 @@
 # Direct OpenAI transport (T6)
 
-`openai-api` is an opt-in Chat Completions engine billed to your OpenAI API key, not to your Codex session. Set `AETHER_OPENAI_MODEL` and `OPENAI_API_KEY` in AETHER's process environment, then select `openai-api` in the desktop or with `/provider openai-api`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
+`openai-api` is an opt-in Chat Completions engine billed to your OpenAI API key, not to your Codex session. Save your key in Windows Credential Manager with `/key openai` or in the desktop settings drawer (or set `OPENAI_API_KEY` in the process environment as fallback), then select `openai-api` in the desktop or with `/provider openai-api`. Default model is `gpt-6.1-sol`; change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
 ## Request and reply
 

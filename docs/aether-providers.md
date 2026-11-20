@@ -6,14 +6,14 @@ starts a login and never calls an API of its own for them. `auto` still chooses 
 
 ## Direct APIs (opt-in)
 
-Configure the model and key in AETHER's process environment before starting it, then select the API engine in desktop settings or with `/provider <id>` in the TUI. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
+Save your API key in Windows Credential Manager (via `/key anthropic`, `/key openai`, or the desktop settings drawer — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. Select the API engine in desktop settings or with `/provider <id>` in the TUI. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
 
-| Engine ID | Required model variable | Required key variable |
-| --- | --- | --- |
-| [`anthropic-api`](aether-anthropic-api.md) | `AETHER_ANTHROPIC_MODEL` | `ANTHROPIC_API_KEY` |
-| [`openai-api`](aether-openai-api.md) | `AETHER_OPENAI_MODEL` | `OPENAI_API_KEY` |
+| Engine ID | Default model & effort | Credential store account (env fallback) | Optional initial model env |
+| --- | --- | --- | --- |
+| [`anthropic-api`](aether-anthropic-api.md) | `claude-sonnet-5-5` (`high`) | `aether-radar` / `anthropic-api-key` (`ANTHROPIC_API_KEY`) | `AETHER_ANTHROPIC_MODEL` |
+| [`openai-api`](aether-openai-api.md) | `gpt-6.1-sol` (`low`) | `aether-radar` / `openai-api-key` (`OPENAI_API_KEY`) | `AETHER_OPENAI_MODEL` |
 
-Use a model supported by the selected API and key. AETHER accepts model IDs up to 64 ASCII characters (letters, digits, `.`, `_`, `-`, `/`, `:`; no leading `-`) and does not probe the API, infer a default, or list remote models. `/model` shows the configured ID; model changes require a restart. `/effort` is unsupported. Agent-launch catalogs are unchanged.
+`/model` and `/effort` select models and reasoning effort live from the verified Claude and OpenAI catalogs and persist your choice in AETHER's engine settings (applied on the next turn without restarting). Agent-launch catalogs are unchanged.
 
 - **Fallback:** If enabled, AETHER can fall back to ready DeepSeek or otherwise AGY and reports the hop. That target stays fixed throughout the turn; if it fails on a later step, AETHER does not switch again. It never substitutes Claude Code, Codex, or the other direct API. Disable fallback if you want the turn to go only to the selected provider.
 - **Local retention:** AETHER saves the explicit engine ID, not the key or API model, in provider settings. API-selected chat turns do not add transcript entries or show provisional streaming text, even on fallback. `/compact` is refused in API mode. `/prompt guardar` refuses a message handled in API mode even after switching providers; a new legacy turn can be saved. Existing history remains unchanged and can still be sent as context. The usage log holds counts and elapsed time grouped by provider/model; intentional tool actions keep their existing confirmation and audit rules. Remote retention is governed by the API provider.

@@ -2365,9 +2365,6 @@ where
                 if let Some(panel) = panel.as_mut() { act_launch_picker(&action, &mut picker, panel); }
             }
             Action::ModalChoose => choose_in_picker(&mut picker, &mut state, panel.as_mut()),
-            Action::Command(text) if text.trim() == "model" && panel.as_ref().is_some_and(Panel::has_direct_api_model) => {
-                if let Some(panel) = panel.as_mut() { panel.run_command(&text); }
-            }
             // `/provider` and legacy `/model` without arguments open the same two-step picker.
             Action::Command(text) if matches!(text.trim(), "provider" | "model") => {
                 state.modal = Some(Modal::Provider);
@@ -2395,8 +2392,8 @@ where
             }
             // The buffer goes straight from the key machine into the panel and is wiped there; it is in no `Action`.
             Action::SecretSubmit => {
-                if let (Some(secret), Some(panel)) = (state.take_secret(), panel.as_mut()) {
-                    if panel.set_deepseek_key(secret) {
+                if let (Some((target, secret)), Some(panel)) = (state.take_secret_with_target(), panel.as_mut()) {
+                    if panel.set_api_key(target, secret) && target == keys::SecretTarget::DeepSeek {
                         key_saved();
                     }
                 }
@@ -3044,8 +3041,6 @@ fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [sho
 /// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
 const PLACEHOLDER: &str = "escribe a AETHER";
 const PROMPT: &str = "❯ ";
-/// What the bar says while it takes the DeepSeek key (T10b): the characters are drawn as bullets.
-const SECRET_PROMPT: &str = "clave de DeepSeek (oculta) ❯ ";
 /// The Ctrl+R history search (terminal-manager S6): its prompt, and what it says when nothing matches the query.
 const SEARCH_PROMPT: &str = "historial ❯ ";
 /// The radar filter (terminal-manager S8) while it is typed.
@@ -3142,10 +3137,12 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     }    if let Some(secret) = &state.secret {
         // The secret entry (T10b): what the bar asks for, then one bullet per character, never the characters.
         let width = |s: &str| u16::try_from(Line::from(s).width()).unwrap_or(u16::MAX);
+        let target_label = state.secret_target.map_or("DeepSeek", keys::SecretTarget::label);
+        let prompt = format!("clave de {target_label} (oculta) ❯ ");
         let bullets = secret.bullets();
-        let before = width(SECRET_PROMPT).saturating_add(width(&bullets));
+        let before = width(&prompt).saturating_add(width(&bullets));
         let scroll = (before + 1).saturating_sub(area.width);
-        let line = Line::from(vec![Span::styled(SECRET_PROMPT, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(bullets, Style::new().fg(theme::TEXT))]);
+        let line = Line::from(vec![Span::styled(prompt, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(bullets, Style::new().fg(theme::TEXT))]);
         frame.render_widget(Paragraph::new(line).scroll((0, scroll)), area);
         if area.width > 0 {
             frame.set_cursor_position((area.x + before - scroll, area.y));

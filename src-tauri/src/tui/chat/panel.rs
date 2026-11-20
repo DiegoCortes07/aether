@@ -113,12 +113,10 @@ const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
-const KEY_USAGE: &str = "Solo se puede guardar la clave de DeepSeek: /key deepseek";
-const KEY_SAVED: &str = "Clave de DeepSeek guardada.";
+const KEY_USAGE: &str = "Uso: /key deepseek | /key anthropic | /key openai";
 const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
 const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
 const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no se guardó nada.";
-const KEY_AUDIT_CLOSE: &str = "Clave de DeepSeek guardada, pero no se pudo cerrar su registro de auditoría.";
 const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
 const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue como contexto de AETHER.";
 const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear.";
@@ -481,7 +479,6 @@ impl Panel {
 
     fn choose_provider_model(&self, engine: &str, model: &str) -> Result<String, String> {
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
-        if let Some(api) = crate::assistant::api::Engine::from_id(engine) { return Err(api.model_help().into()); }
         let (info, saved) = backend.assistant.set_engine_and_model(engine, model, crate::collector::now_ms()).map_err(|_| PAIR_NOT_SAVED.to_owned())?;
         if info.engine != engine || backend.assistant.engine_model(engine) != saved {
             return Err(PAIR_NOT_SAVED.to_owned());
@@ -823,12 +820,6 @@ impl Panel {
         let assistant = &backend.assistant;
         let info = assistant.engine_info();
         let engine = info.effective;
-        if let Some(api) = crate::assistant::api::Engine::from_id(engine) {
-            if !arg.trim().is_empty() { return api.model_help().into(); }
-            let model = assistant.engine_model(engine);
-            let model = if model.is_empty() { "sin configurar" } else { &model };
-            return format!("Modelo de {engine}: {model}. {}", api.model_help());
-        }
         let valid = models::listing(engine);
         let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
         let arg = arg.trim();
@@ -859,7 +850,6 @@ impl Panel {
         let assistant = &backend.assistant;
         let info = assistant.engine_info();
         let engine = info.effective;
-        if crate::assistant::api::Engine::from_id(engine).is_some() { return crate::assistant::api::EFFORT_UNSUPPORTED.into(); }
         let model = assistant.engine_model(engine);
         let model = models::canonical(engine, &model);
         let name = models::display_name(engine, model).unwrap_or(model);
@@ -1078,34 +1068,54 @@ impl Panel {
         self.refresh_engine_view();
     }
 
-    /// Submit of the secret entry (T10b, S9–S11): checks the format, writes through the credential store and audits it as
-    /// `deepseek_key` (payload `set`, never the key or its length): `pending` before, `ok` or `error` after. The note says what
-    /// happened in the same redraw and success is shown only after the write. The buffer is wiped before returning.
-    /// True when the key now sits in the store (even if its audit row could not be closed), so the caller refreshes the balance.
-    pub(in crate::tui) fn set_deepseek_key(&mut self, mut secret: Secret) -> bool {
-        let (note, stored) = self.store_key(&secret);
+    /// Submit of the secret entry: checks the format, writes through the credential store and audits it
+    /// (`deepseek_key` / `anthropic_key` / `openai_key`, payload `set`, never the key or its length): `pending` before,
+    /// `ok` or `error` after. The note says what happened in the same redraw and success is shown only after the write.
+    /// The buffer is wiped before returning.
+    pub(in crate::tui) fn set_api_key(&mut self, target: crate::tui::keys::SecretTarget, mut secret: Secret) -> bool {
+        let (note, stored) = self.store_key_for(target, &secret);
         self.note = Some(note);
         secret.wipe();
         self.refresh_engine_view();
         stored
     }
 
-    fn store_key(&self, secret: &Secret) -> (String, bool) {
-        let (Some(keys), Some(backend)) = (self.keys.as_ref(), self._backend.as_ref()) else { return (NO_KEY_CHAT.to_owned(), false) };
+    #[cfg(test)]
+    pub(in crate::tui) fn set_deepseek_key(&mut self, secret: Secret) -> bool {
+        self.set_api_key(crate::tui::keys::SecretTarget::DeepSeek, secret)
+    }
+
+    fn store_key_for(&self, target: crate::tui::keys::SecretTarget, secret: &Secret) -> (String, bool) {
+        use crate::tui::keys::SecretTarget;
+        let Some(backend) = self._backend.as_ref() else { return (NO_KEY_CHAT.to_owned(), false) };
         let Some(memory) = backend.assistant.memory() else { return (NO_KEY_CHAT.to_owned(), false) };
+        let (action_kind, label) = match target {
+            SecretTarget::DeepSeek => (KEY_ACTION, "DeepSeek"),
+            SecretTarget::Anthropic => (crate::assistant::api::Engine::Anthropic.audit_kind(), "Anthropic"),
+            SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind(), "OpenAI"),
+        };
+        if target == SecretTarget::DeepSeek && self.keys.is_none() {
+            return (NO_KEY_CHAT.to_owned(), false);
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let audit = |status: &str| AuditEntry {
-            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: KEY_ACTION.into(), target_session: None,
+            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: action_kind.into(), target_session: None,
             payload: "set".into(), approved_by_user: true, execution_status: status.into(),
         };
         if memory.audit_insert(&audit("pending")).is_err() {
             return (KEY_AUDIT_OPEN.to_owned(), false);
         }
-        let outcome = deepseek_balance::validate_key(secret.expose()).map_err(|_| KEY_REJECTED).and_then(|_| keys.set_key(secret.expose()).map_err(|_| KEY_NOT_SAVED));
+        let outcome = deepseek_balance::validate_key(secret.expose())
+            .map_err(|_| KEY_REJECTED)
+            .and_then(|validated| match target {
+                SecretTarget::DeepSeek => self.keys.as_ref().ok_or(KEY_NOT_SAVED)?.set_key(&validated).map_err(|_| KEY_NOT_SAVED),
+                SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(|_| KEY_NOT_SAVED),
+                SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(|_| KEY_NOT_SAVED),
+            });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {
-            (Ok(()), Ok(())) => (KEY_SAVED.to_owned(), true),
-            (Ok(()), Err(_)) => (KEY_AUDIT_CLOSE.to_owned(), true),
+            (Ok(()), Ok(())) => (format!("Clave de {label} guardada."), true),
+            (Ok(()), Err(_)) => (format!("Clave de {label} guardada, pero no se pudo cerrar su registro de auditoría."), true),
             (Err(note), _) => (note.to_owned(), false),
         }
     }
@@ -1631,7 +1641,12 @@ fn theme_note(arg: &str) -> String {
 /// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.
 #[cfg(not(test))]
 fn default_store() -> Box<dyn KeyStore> {
-    Box::new(deepseek_balance::OsKeyStore)
+    Box::new(deepseek_balance::OsKeyStore::deepseek())
+}
+
+#[cfg(not(test))]
+fn api_store(engine: crate::assistant::api::Engine) -> Box<dyn KeyStore> {
+    Box::new(engine.os_key_store())
 }
 
 #[cfg(test)]
@@ -1643,6 +1658,11 @@ fn default_store() -> Box<dyn KeyStore> {
         fn clear(&self) -> Result<(), String> { Ok(()) }
     }
     Box::new(Refuse)
+}
+
+#[cfg(test)]
+fn api_store(_engine: crate::assistant::api::Engine) -> Box<dyn KeyStore> {
+    default_store()
 }
 
 impl Drop for Panel {

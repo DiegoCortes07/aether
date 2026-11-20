@@ -13,6 +13,7 @@ const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub struct AnthropicApiProvider {
     key: KeySource,
     model: String,
+    effort: Option<String>,
     rules_prefix: Arc<str>,
     #[cfg(test)]
     test_endpoint: Option<String>,
@@ -21,7 +22,7 @@ pub struct AnthropicApiProvider {
 impl AnthropicApiProvider {
     pub fn new(key: KeySource, model: &str, rules_prefix: &str) -> Result<Self, AssistantError> {
         if !valid_model(model) { return Err(AssistantError::new("invalid", "Se requiere un modelo válido para la API de Anthropic")); }
-        Ok(Self { key, model: model.to_owned(), rules_prefix: rules_prefix.into(), #[cfg(test)] test_endpoint: None })
+        Ok(Self { key, model: model.to_owned(), effort: None, rules_prefix: rules_prefix.into(), #[cfg(test)] test_endpoint: None })
     }
 
     #[cfg(test)]
@@ -48,6 +49,9 @@ impl AnthropicApiProvider {
             "messages": [{"role": "user", "content": rest.unwrap_or(prompt)}]});
         if rest.is_some() {
             body["system"] = json!([{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]);
+        }
+        if let Some(effort) = self.effort.as_deref() {
+            body["output_config"] = json!({"effort": effort});
         }
         body
     }
@@ -104,8 +108,18 @@ fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Res
 impl Provider for AnthropicApiProvider {
     fn name(&self) -> &'static str { "anthropic-api" }
     fn model(&self) -> String { self.model.clone() }
+    fn effort(&self) -> Option<String> { self.effort.clone() }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
-        valid_model(model).then(|| Arc::new(Self { model: model.into(), ..self.clone() }) as Arc<dyn Provider>)
+        let model = crate::assistant::models::canonical("anthropic-api", model);
+        if !valid_model(model) { return None; }
+        let effort = self.effort.as_deref()
+            .and_then(|e| crate::assistant::models::find_effort("anthropic-api", model, e))
+            .map(str::to_owned);
+        Some(Arc::new(Self { model: model.into(), effort, ..self.clone() }) as Arc<dyn Provider>)
+    }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let level = crate::assistant::models::find_effort("anthropic-api", &self.model, effort)?;
+        Some(Arc::new(Self { effort: Some(level.to_owned()), ..self.clone() }) as Arc<dyn Provider>)
     }
     fn readiness(&self) -> Result<(), String> { self.stored_key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {

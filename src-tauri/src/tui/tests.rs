@@ -2329,7 +2329,7 @@ fn escaping_the_secret_entry_in_the_loop_stores_nothing() {
 fn key_with_another_name_is_refused_in_the_note() {
     let store = Arc::new(FakeStore::default());
     let (_dir, _db, panel) = key_chat(&store);
-    let frame = run_chat(panel, command("key openai"));
+    let frame = run_chat(panel, command("key unknown"));
     assert!(aether_note(&frame).contains("/key deepseek"), "{frame}");
     assert_eq!(store.saved(), None);
 }
@@ -2758,7 +2758,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda la clave de DeepSeek", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
+const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda API key (DeepSeek/Anthropic/OpenAI)", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
 
 /// The rows inside the command popup of `text` (a 24-row screen), between its top border and the one right above the
 /// input row.

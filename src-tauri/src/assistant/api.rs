@@ -1,28 +1,58 @@
-//! Explicit direct-API engine IDs and process-only configuration. Not a model catalog.
-use super::{AssistantError, Provider};
+//! Explicit direct-API engine IDs, OS credential storage, and configuration.
+use super::{models, AssistantError, Provider};
 use crate::assistant_deepseek::KeySource;
+use crate::deepseek_balance::{KeyStore, OsKeyStore};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Engine { Anthropic, OpenAi }
 
 pub(crate) const ENGINES: [Engine; 2] = [Engine::Anthropic, Engine::OpenAi];
-pub(crate) const EFFORT_UNSUPPORTED: &str = "Este proveedor API no admite /effort; no se cambió nada.";
 
 impl Engine {
     pub(crate) fn from_id(id: &str) -> Option<Self> {
         ENGINES.into_iter().find(|e| e.id() == id)
     }
 
+    pub(crate) fn from_key_target(target: &str) -> Option<Self> {
+        if target.eq_ignore_ascii_case("anthropic") || target.eq_ignore_ascii_case("anthropic-api") || target.eq_ignore_ascii_case("claude") {
+            Some(Self::Anthropic)
+        } else if target.eq_ignore_ascii_case("openai") || target.eq_ignore_ascii_case("openai-api") {
+            Some(Self::OpenAi)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn id(self) -> &'static str {
         match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api" }
     }
 
-    pub(crate) fn model_help(self) -> &'static str {
-        match self {
-            Self::Anthropic => "Modelo de solo lectura: configura AETHER_ANTHROPIC_MODEL y reinicia AETHER.",
-            Self::OpenAi => "Modelo de solo lectura: configura AETHER_OPENAI_MODEL y reinicia AETHER.",
-        }
+    pub(crate) fn key_account(self) -> &'static str {
+        match self { Self::Anthropic => "anthropic-api-key", Self::OpenAi => "openai-api-key" }
+    }
+
+    pub(crate) fn key_env(self) -> &'static str {
+        match self { Self::Anthropic => "ANTHROPIC_API_KEY", Self::OpenAi => "OPENAI_API_KEY" }
+    }
+
+    pub(crate) fn model_env(self) -> &'static str {
+        match self { Self::Anthropic => "AETHER_ANTHROPIC_MODEL", Self::OpenAi => "AETHER_OPENAI_MODEL" }
+    }
+
+    pub(crate) fn audit_kind(self) -> &'static str {
+        match self { Self::Anthropic => "anthropic_key", Self::OpenAi => "openai_key" }
+    }
+
+    pub(crate) fn default_model(self) -> &'static str {
+        models::default_model(self.id()).unwrap_or(match self {
+            Self::Anthropic => "claude-sonnet-5-5",
+            Self::OpenAi => "gpt-6.1-sol",
+        })
+    }
+
+    pub(crate) fn os_key_store(self) -> OsKeyStore {
+        OsKeyStore::new(self.key_account())
     }
 
     pub(crate) fn model_required(self) -> &'static str {
@@ -34,19 +64,35 @@ impl Engine {
 
     pub(crate) fn key_required(self) -> &'static str {
         match self {
-            Self::Anthropic => "Configura ANTHROPIC_API_KEY.",
-            Self::OpenAi => "Configura OPENAI_API_KEY.",
+            Self::Anthropic => "Sin API key de Anthropic. Usa /key anthropic o los ajustes.",
+            Self::OpenAi => "Sin API key de OpenAI. Usa /key openai o los ajustes.",
         }
     }
 
-    /// The model is frozen at assembly; the key is only read inside the provider's closure.
+    /// Configures a direct API engine using the given reader (tests or env-only assembly).
     pub(crate) fn configure(self, read: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Result<Arc<dyn Provider>, AssistantError> {
-        let (model_env, key_env) = match self {
-            Self::Anthropic => ("AETHER_ANTHROPIC_MODEL", "ANTHROPIC_API_KEY"),
-            Self::OpenAi => ("AETHER_OPENAI_MODEL", "OPENAI_API_KEY"),
-        };
-        let model = read(model_env).ok_or_else(|| AssistantError::new("api_config", self.model_required()))?;
+        let model_env = self.model_env();
+        let key_env = self.key_env();
+        let model = read(model_env).unwrap_or_else(|| self.default_model().to_owned());
         let key: KeySource = Arc::new(move || read(key_env));
+        match self {
+            Self::Anthropic => Ok(Arc::new(crate::assistant_anthropic_api::AnthropicApiProvider::new(key, &model, crate::aether::stable_prompt_prefix())?)),
+            Self::OpenAi => Ok(Arc::new(crate::assistant_openai_api::OpenAiApiProvider::new(key, &model)?)),
+        }
+    }
+
+    /// Configures a direct API engine for production: reads the API key live from Windows Credential Manager
+    /// first, falling back to the process environment variable if no OS credential is saved.
+    pub(crate) fn configure_system(self) -> Result<Arc<dyn Provider>, AssistantError> {
+        let model = std::env::var(self.model_env())
+            .ok()
+            .filter(|m| super::valid_model(m))
+            .unwrap_or_else(|| self.default_model().to_owned());
+        let key_env = self.key_env();
+        let store = self.os_key_store();
+        let key: KeySource = Arc::new(move || {
+            store.get().ok().flatten().or_else(|| std::env::var(key_env).ok())
+        });
         match self {
             Self::Anthropic => Ok(Arc::new(crate::assistant_anthropic_api::AnthropicApiProvider::new(key, &model, crate::aether::stable_prompt_prefix())?)),
             Self::OpenAi => Ok(Arc::new(crate::assistant_openai_api::OpenAiApiProvider::new(key, &model)?)),

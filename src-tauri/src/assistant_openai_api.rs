@@ -12,6 +12,7 @@ const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 pub struct OpenAiApiProvider {
     key: KeySource,
     model: String,
+    effort: Option<String>,
     #[cfg(test)]
     endpoint: String,
 }
@@ -19,7 +20,7 @@ pub struct OpenAiApiProvider {
 impl OpenAiApiProvider {
     pub fn new(key: KeySource, model: &str) -> Result<Self, AssistantError> {
         if !valid_model(model) { return Err(AssistantError::new("invalid", "Configura un modelo válido para la API de OpenAI")); }
-        Ok(Self { key, model: model.into(), #[cfg(test)] endpoint: ENDPOINT.into() })
+        Ok(Self { key, model: model.into(), effort: None, #[cfg(test)] endpoint: ENDPOINT.into() })
     }
 
     fn key(&self) -> Option<String> {
@@ -38,8 +39,12 @@ impl OpenAiApiProvider {
         check()?;
         if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
         let key = self.key().ok_or_else(|| fail("no_key"))?;
-        let body = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192}).to_string();
+        let mut body_json = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
+            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192});
+        if let Some(effort) = self.effort.as_deref() {
+            body_json["reasoning_effort"] = json!(effort);
+        }
+        let body = body_json.to_string();
         #[cfg(not(test))]
         let endpoint = ENDPOINT;
         #[cfg(test)]
@@ -86,9 +91,18 @@ impl OpenAiApiProvider {
 impl Provider for OpenAiApiProvider {
     fn name(&self) -> &'static str { "openai-api" }
     fn model(&self) -> String { self.model.clone() }
+    fn effort(&self) -> Option<String> { self.effort.clone() }
     fn readiness(&self) -> Result<(), String> { self.key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
-        valid_model(model).then(|| Arc::new(Self { model: model.into(), ..self.clone() }) as Arc<dyn Provider>)
+        if !valid_model(model) { return None; }
+        let effort = self.effort.as_deref()
+            .and_then(|e| crate::assistant::models::find_effort("openai-api", model, e))
+            .map(str::to_owned);
+        Some(Arc::new(Self { model: model.into(), effort, ..self.clone() }) as Arc<dyn Provider>)
+    }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let level = crate::assistant::models::find_effort("openai-api", &self.model, effort)?;
+        Some(Arc::new(Self { effort: Some(level.to_owned()), ..self.clone() }) as Arc<dyn Provider>)
     }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
         self.complete(prompt, stop, limits, None)

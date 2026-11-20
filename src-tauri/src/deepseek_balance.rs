@@ -40,27 +40,35 @@ pub trait KeyStore: Send + Sync {
 }
 
 #[cfg(windows)]
-pub struct OsKeyStore;
+pub struct OsKeyStore {
+    account: &'static str,
+}
 #[cfg(windows)]
 impl OsKeyStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(SERVICE, ACCOUNT).map_err(|_| "credential store unavailable".to_owned())
+    pub const fn new(account: &'static str) -> Self { Self { account } }
+    pub const fn deepseek() -> Self { Self::new(ACCOUNT) }
+    fn entry(&self) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(SERVICE, self.account).map_err(|_| "credential store unavailable".to_owned())
     }
+}
+#[cfg(windows)]
+impl Default for OsKeyStore {
+    fn default() -> Self { Self::deepseek() }
 }
 #[cfg(windows)]
 impl KeyStore for OsKeyStore {
     fn get(&self) -> Result<Option<String>, String> {
-        match Self::entry()?.get_password() {
+        match self.entry()?.get_password() {
             Ok(k) => Ok(Some(k)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err("credential store unavailable".into()),
         }
     }
     fn set(&self, key: &str) -> Result<(), String> {
-        Self::entry()?.set_password(key).map_err(|_| "could not save the key".to_owned())
+        self.entry()?.set_password(key).map_err(|_| "could not save the key".to_owned())
     }
     fn clear(&self) -> Result<(), String> {
-        match Self::entry()?.delete_credential() {
+        match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err("could not remove the key".into()),
         }
@@ -69,7 +77,18 @@ impl KeyStore for OsKeyStore {
 
 /// Other platforms have no credential store wired in: refuse rather than keep a secret in plain text.
 #[cfg(not(windows))]
-pub struct OsKeyStore;
+pub struct OsKeyStore {
+    _account: &'static str,
+}
+#[cfg(not(windows))]
+impl OsKeyStore {
+    pub const fn new(account: &'static str) -> Self { Self { _account: account } }
+    pub const fn deepseek() -> Self { Self::new(ACCOUNT) }
+}
+#[cfg(not(windows))]
+impl Default for OsKeyStore {
+    fn default() -> Self { Self::deepseek() }
+}
 #[cfg(not(windows))]
 impl KeyStore for OsKeyStore {
     fn get(&self) -> Result<Option<String>, String> { Ok(None) }
@@ -150,7 +169,7 @@ impl Service {
     }
 
     pub fn system() -> Self {
-        Self::new(Box::new(OsKeyStore), BASE)
+        Self::new(Box::new(OsKeyStore::deepseek()), BASE)
     }
 
     /// The saved key, for the one other place that sends it to DeepSeek (AETHER's own model turns). It never leaves Rust.

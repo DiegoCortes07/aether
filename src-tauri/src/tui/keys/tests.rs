@@ -731,7 +731,12 @@ fn escape_cancels_and_wipes_the_secret() {
 
 #[test]
 fn other_key_names_are_refused_before_any_text_is_kept() {
-    for line in ["/key openai", "/key", "/key deepseek extra", "/key sk-abc12345"] {
+    for line in ["/key anthropic", "/key openai", "/key claude", "/key anthropic-api", "/key openai-api"] {
+        let mut s = typing();
+        assert_eq!(enter_key(&mut s, line), Action::SecretStart, "{line:?}");
+        assert!(s.secret.is_some() && s.input.is_empty());
+    }
+    for line in ["/key gemini", "/key", "/key deepseek extra", "/key sk-abc12345"] {
         let mut s = typing();
         assert_eq!(enter_key(&mut s, line), Action::KeyRefused, "{line:?}");
         assert!(s.secret.is_none() && s.input.is_empty());
@@ -815,7 +820,7 @@ fn no_match_and_no_slash_mean_no_popup() {
 
 #[test]
 fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
-    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
+    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek|anthropic|openai"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
         match slashing(line).preview() {
             Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
             other => panic!("{line:?}: {other:?}"),

@@ -38,21 +38,29 @@ fn direct_api_selection_is_explicit_and_an_unconfigured_engine_cannot_dispatch()
     let backend = Backend::new(input, callbacks());
     let a = &backend.assistant;
     assert_eq!(a.engine_order(None), ["agy"]);
-    for engine in ["anthropic-api", "openai-api"] {
+    for (engine, default_model, default_effort) in [
+        ("anthropic-api", "claude-sonnet-5-5", Some("high")),
+        ("openai-api", "gpt-6.1-sol", Some("low")),
+    ] {
         assert_eq!(a.set_engine(engine, false, 1).unwrap().effective, engine);
         let (reply, used) = a.complete_engine("synthetic prompt", &AtomicBool::new(false), None);
         assert_eq!(used.engine, engine);
         assert_eq!(reply.unwrap_err().code, "api_config");
-        assert_eq!(a.engine_effort(engine), None);
+        assert_eq!(a.engine_model(engine), default_model);
+        assert_eq!(a.engine_effort(engine).as_deref(), default_effort);
         let before = (memory.engine_models(), memory.engine_efforts(), memory.audit_list(100));
         for model in ["", "--unsafe", "some-other-model"] {
-            assert!(a.set_model(engine, model, 2).unwrap_err().contains("AETHER_"));
+            assert!(a.set_model(engine, model, 2).is_err());
             assert!(a.set_engine_and_model(engine, model, 2).is_err());
         }
-        assert!(a.clear_model(engine, 2).is_err());
-        assert!(a.set_effort(engine, "high", 2).is_err());
-        assert!(a.clear_effort(engine, 2).is_err());
+        assert!(a.set_effort(engine, "not-an-effort", 2).is_err());
         assert_eq!((memory.engine_models(), memory.engine_efforts(), memory.audit_list(100)), before);
+        // Valid catalog model and effort can be saved and cleared.
+        assert_eq!(a.set_model(engine, default_model, 3).unwrap(), default_model);
+        assert!(a.set_effort(engine, "high", 4).is_ok());
+        assert_eq!(a.engine_effort(engine).as_deref(), Some("high"));
+        assert!(a.clear_effort(engine, 5).is_ok());
+        assert!(a.clear_model(engine, 6).is_ok());
     }
     assert!(legacy.0.lock().unwrap().is_empty());
 }
@@ -89,8 +97,11 @@ fn direct_api_configuration_checks_only_explicit_model_and_live_key_without_expo
         (api::Engine::Anthropic, "AETHER_ANTHROPIC_MODEL", "ANTHROPIC_API_KEY"),
         (api::Engine::OpenAi, "AETHER_OPENAI_MODEL", "OPENAI_API_KEY"),
     ] {
-        for model in [None, Some(""), Some("--bad"), Some("unsafe\nvalue")] {
-            assert!(engine.configure(move |v| (v == model_env).then_some(model).flatten().map(str::to_owned)).is_err());
+        // Missing model env falls back to the engine's catalog default; invalid explicit models are rejected.
+        let default_provider = engine.configure(|_| None).unwrap();
+        assert_eq!(default_provider.model(), engine.default_model());
+        for model in ["", "--bad", "unsafe\nvalue"] {
+            assert!(engine.configure(move |v| (v == model_env).then(|| model.to_owned())).is_err());
         }
         let key = Arc::new(Mutex::new(None::<String>));
         let read_key = key.clone();

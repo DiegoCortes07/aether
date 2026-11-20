@@ -109,17 +109,38 @@ const OPENAI: [Model; 11] = [
     efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
 ];
 
+const OPENAI_API: [Model; 10] = [
+    efforts(model("gpt-6.1-sol", "GPT-6.1-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6.2-sol", "GPT-6.2-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6.2-astra", "GPT-6.2-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6-astra", "GPT-6-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-6.1-terra", "GPT-6.1 Terra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-6-sol", "GPT-6-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-6-luna", "GPT-6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
+    efforts(model("gpt-5.6-sol", "GPT-5.6-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
+    efforts(model("gpt-5.6-terra", "GPT-5.6-Terra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
+    efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
+];
+
 /// Names accepted besides the listed ones (typed, or read from a stored row) but never offered: Claude Code's `--model` aliases
 /// that T3 stored before the full names were listed.
-const ALIASES: [(&str, &str, &str); 3] = [("claude", "sonnet", "claude-sonnet-5-5"), ("claude", "opus", "claude-opus-5-5"), ("claude", "fable", "claude-fable-5-2")];
+const ALIASES: [(&str, &str, &str); 6] = [
+    ("claude", "sonnet", "claude-sonnet-5-5"),
+    ("claude", "opus", "claude-opus-5-5"),
+    ("claude", "fable", "claude-fable-5-2"),
+    ("anthropic-api", "sonnet", "claude-sonnet-5-5"),
+    ("anthropic-api", "opus", "claude-opus-5-5"),
+    ("anthropic-api", "fable", "claude-fable-5-2"),
+];
 
 /// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
 pub fn models_for(engine: &str) -> &'static [Model] {
     match engine {
         "deepseek" => &DEEPSEEK,
         "agy" => &AGY,
-        "claude" => &CLAUDE,
+        "claude" | "anthropic-api" => &CLAUDE,
         "openai" => &OPENAI,
+        "openai-api" => &OPENAI_API,
         _ => &[],
     }
 }

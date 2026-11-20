@@ -39,7 +39,11 @@
   const RES_HINT = 'Con la ventana cerrada, Aether sigue en la bandeja del sistema para vigilar tus agentes. Para salir del todo, usa «Salir» en el menú de la bandeja.';
   const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY', claude: 'Claude Code', openai: 'OpenAI (Codex)',
     'anthropic-api': 'Anthropic API', 'openai-api': 'OpenAI API' };
-  const API_CONFIG = { 'anthropic-api': 'AETHER_ANTHROPIC_MODEL y ANTHROPIC_API_KEY', 'openai-api': 'AETHER_OPENAI_MODEL y OPENAI_API_KEY' };
+  const API_CONFIG = { 'anthropic-api': 'API key de Anthropic (/key anthropic o abajo)', 'openai-api': 'API key de OpenAI (/key openai o abajo)' };
+  const DIRECT_API_KEYS = [
+    ['anthropic', 'API key de Anthropic (Claude)', 'sk-ant-…', 'Se guarda en el Administrador de credenciales de Windows y solo se envía a api.anthropic.com.'],
+    ['openai', 'API key de OpenAI', 'sk-proj-…', 'Se guarda en el Administrador de credenciales de Windows y solo se envía a api.openai.com.'],
+  ];
   const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
   const engineName = (id) => ENGINE_NAME[id] || '';
   /** One sentence for an answer that came from the other engine; empty when it did not. */
@@ -59,7 +63,7 @@
     const api = Object.hasOwn(API_CONFIG, i.engine) ? API_CONFIG[i.engine] : '';
     if (api) {
       const fallback = i.fallback ? `Respaldo: ${i.deepseekReady ? 'DeepSeek' : 'AGY'}.` : 'Sin respaldo.';
-      return `Motor elegido: ${now}. Configura ${api} en el entorno de AETHER. ${fallback}`;
+      return `Motor elegido: ${now}. Requiere ${api}. ${fallback}`;
     }
     return now ? `Ahora responde: ${now}.` : '';
   }
@@ -222,13 +226,32 @@
       u.dsStatus = el('small', 'ae-hint ae-ds-status'); u.dsStatus.setAttribute('aria-live', 'polite');
       ds.append(u.dsKey, u.dsSave, u.dsClear, u.dsStatus);
 
+      const apiKeys = el('div', 'ae-set');
+      apiKeys.append(el('h3', '', 'Claves de API directa (Anthropic y OpenAI)'));
+      u.apiKeyUi = {};
+      for (const [provider, title, placeholder, hint] of DIRECT_API_KEYS) {
+        const row = el('div', 'ae-api-key-row');
+        const input = el('input', `ae-api-key ae-api-key-${provider}`);
+        input.type = 'password';
+        input.setAttribute('autocomplete', 'off'); input.setAttribute('spellcheck', 'false');
+        input.setAttribute('aria-label', title); input.setAttribute('placeholder', placeholder);
+        const save = el('button', 'btn', 'Guardar clave'); save.type = 'button';
+        const clear = el('button', 'btn', 'Quitar clave'); clear.type = 'button'; clear.disabled = true;
+        const status = el('small', 'ae-hint'); status.setAttribute('aria-live', 'polite');
+        u.apiKeyUi[provider] = { input, save, clear, status, has: false };
+        save.addEventListener('click', () => saveApiKey(provider));
+        clear.addEventListener('click', () => clearApiKey(provider));
+        row.append(el('strong', '', title), el('small', 'ae-hint', hint), input, save, clear, status);
+        apiKeys.append(row);
+      }
+
       const vp = el('div', 'ae-set');
       vp.append(el('h3', '', 'Verificación por proyecto'), el('small', 'ae-hint', VP_HINT));
       u.vpList = el('div', 'ae-vp-list');
       u.vpStatus = el('small', 'ae-hint ae-vp-status'); u.vpStatus.setAttribute('aria-live', 'polite');
       vp.append(u.vpList, u.vpStatus);
 
-      u.node.append(auto, eng, res, notif, util, ds, vp, u.notes, log, mem);
+      u.node.append(auto, eng, res, notif, util, ds, apiKeys, vp, u.notes, log, mem);
       s.built = true;
     }
 
@@ -425,6 +448,37 @@
       u.dsClear.disabled = true;
       try { await call('deepseek_key_clear'); dsHas = false; renderDs(''); loadEngine(); }
       catch (e) { u.dsClear.disabled = !dsHas; u.dsStatus.textContent = 'No se pudo quitar la clave: ' + (str(e && e.message || e) || 'error'); }
+    }
+
+    // ---- Direct API keys (Anthropic / OpenAI): handed to Rust once and wiped from the field right away -----
+    function renderApiKey(provider, extra) {
+      const slot = u.apiKeyUi[provider];
+      if (!slot) return;
+      slot.status.textContent = `${slot.has ? 'Clave guardada.' : 'Sin clave guardada.'}${extra ? ` ${extra}` : ''}`;
+      slot.clear.disabled = !slot.has;
+    }
+    async function loadApiKeys() {
+      for (const [provider] of DIRECT_API_KEYS) {
+        const slot = u.apiKeyUi[provider];
+        try { slot.has = !!(await call('api_key_status', { provider })); renderApiKey(provider, ''); }
+        catch (_) { slot.status.textContent = 'No disponible en esta versión.'; slot.save.disabled = true; slot.clear.disabled = true; }
+      }
+    }
+    async function saveApiKey(provider) {
+      const slot = u.apiKeyUi[provider];
+      const key = slot.input.value.trim();
+      slot.input.value = '';
+      if (!key) { slot.status.textContent = 'Pega tu clave de API antes de guardar.'; return; }
+      slot.save.disabled = true;
+      try { await call('api_key_set', { provider, key }); slot.has = true; renderApiKey(provider, ''); loadEngine(); }
+      catch (e) { slot.status.textContent = 'No se guardó la clave: ' + (str(e && e.message || e) || 'error'); }
+      slot.save.disabled = false;
+    }
+    async function clearApiKey(provider) {
+      const slot = u.apiKeyUi[provider];
+      slot.clear.disabled = true;
+      try { await call('api_key_clear', { provider }); slot.has = false; renderApiKey(provider, ''); loadEngine(); }
+      catch (e) { slot.clear.disabled = !slot.has; slot.status.textContent = 'No se pudo quitar la clave: ' + (str(e && e.message || e) || 'error'); }
     }
 
     // ---- autonomy ------------------------------------------------------------------------------------------
@@ -716,7 +770,7 @@
         if (!s.built) build();
         const open = typeof on === 'boolean' ? on : u.node.hidden;
         u.node.hidden = !open;
-        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadDigestCoverage(); loadLedger(); }
+        if (open) { loadAutonomy(); loadMemProjects(); u.vpStatus.textContent = ''; loadVerify(); renderNotes(); refreshAudit(); loadDsKey(); loadApiKeys(); loadEngine(); loadResidency(); loadNotify(); loadCoverage(); loadDigestCoverage(); loadLedger(); }
         return open;
       },
       refreshNotes: renderNotes,
