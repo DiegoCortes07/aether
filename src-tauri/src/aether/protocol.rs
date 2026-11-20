@@ -21,6 +21,11 @@ impl Call {
     pub fn text(&self, key: &str) -> String {
         self.args.get(key).and_then(|v| v.as_str()).map(|s| s.trim().to_owned()).unwrap_or_default()
     }
+
+    /// A flag argument: true only for a literal JSON `true` (a string, a number or null is not a yes).
+    pub fn flag(&self, key: &str) -> bool {
+        self.args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
 }
 
 /// A reply that is not the JSON we asked for is still something the model wanted to say.
@@ -30,6 +35,63 @@ pub fn parse_reply(response: &str) -> Reply {
         Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() => r,
         _ => Reply { say: response.trim().to_owned(), calls: vec![] },
     }
+}
+
+/// Completed model answers are retained up to the default provider budget, not the short chat excerpt.
+/// Preserve ordinary multiline text without interpreting terminal cursor or editing commands.
+pub(super) fn final_answer(text: &str) -> String {
+    const NOTICE: &str = "\n[Respuesta recortada: supera el límite del historial de AETHER.]";
+    let limit = crate::assistant::Limits::default().output_bytes;
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut chars = text.trim().chars();
+    while let Some(c) = chars.next() {
+        let escape = match c {
+            '\x1b' => chars.next(),
+            '\u{009b}' => Some('['),
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => Some(']'),
+            _ => {
+                let c = if c == '\t' { ' ' } else { c };
+                if c == '\n' || !c.is_control() {
+                    if out.len() + c.len_utf8() > limit {
+                        let mut end = limit - NOTICE.len();
+                        while !out.is_char_boundary(end) { end -= 1; }
+                        out.truncate(end);
+                        out.truncate(out.trim_end().len());
+                        out.push_str(NOTICE);
+                        return out;
+                    }
+                    out.push(c);
+                }
+                continue;
+            }
+        };
+        match escape {
+            Some('[') => { chars.by_ref().find(|c| matches!(c, '\x40'..='\x7e')); }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                let mut esc = false;
+                for c in chars.by_ref() {
+                    if matches!(c, '\x07' | '\u{009c}') || (esc && c == '\\') { break; }
+                    esc = c == '\x1b';
+                }
+            }
+            Some('\x20'..='\x2f') => { chars.by_ref().find(|c| !matches!(c, '\x20'..='\x2f')); }
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn final_answer_keeps_multiline_text_bounded_and_terminal_safe() {
+    assert_eq!(final_answer("  \x1b[31mSTART\x1b[0m\r\n  a\tb\x08\u{009d}hidden\u{009c}\x1b]also hidden\x1b\\!\nEND  "),
+        "START\n  a b!\nEND");
+    let limit = crate::assistant::Limits::default().output_bytes;
+    let exact = "é".repeat(limit / 2);
+    assert!(final_answer(&exact) == exact);
+    let clipped = final_answer(&(exact + "ß"));
+    assert!(clipped.len() <= limit);
+    assert!(clipped.ends_with("[Respuesta recortada: supera el límite del historial de AETHER.]"));
 }
 
 /// How the user answered a question AETHER asked.

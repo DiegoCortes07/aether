@@ -36,18 +36,19 @@ impl Aether {
             else { format!("el perfil «{}» no existe en Gentle Shell; guardados: {}", clean(name, 60), saved.iter().take(12).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) })
     }
 
-    /// `message_agent`: the user's words typed into an agent's terminal. The agent is a `t-` ref, a terminal id or a
-    /// mission's id or slug. The confirmation rules are those of every `term_write`.
+    /// `message_agent`: a prepared instruction or literal answer for a live agent. The agent is a `t-` ref,
+    /// a terminal id or a mission's id or slug. The confirmation rules are those of every `term_write`.
     pub(in crate::aether) fn message_agent(&self, call: &Call) -> ToolOutcome { self.message_agent_with(call, false) }
 
-    /// `message_agent`; `always_ask` retains the model/proposal confirmation path. Typed commands first try the
-    /// separately guarded `local_instruction` path in `direct`, not the model's autonomy switches.
+    /// Typed commands first try the separately guarded `local_instruction` path. Mediated proposals always show
+    /// the rendered message for confirmation: adding section labels must not turn a short permission answer into
+    /// automatic input.
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
         self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
             payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
-        }, None, vec![], always_ask)
+        }, None, vec![], always_ask || call.args.get("instruction").is_some())
     }
 
     /// A typed instruction is already authorized, but only in a canonical saved workspace, to an observed agent that

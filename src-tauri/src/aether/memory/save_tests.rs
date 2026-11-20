@@ -59,10 +59,12 @@ fn memory_save_chat_shows_full_snapshot_and_never_runs_from_model_or_automatic_m
 }
 
 #[test]
-fn memory_save_preserves_ordinary_chat_output_cap() {
-    let reply = json!({"say":"x".repeat(3000)}).to_string();
-    let r = rig(&[&reply], none()); r.aether.say("hola").unwrap();
-    assert_eq!(r.says(), vec!["x".repeat(2000)]);
+fn memory_save_preserves_long_ordinary_chat_output() {
+    let full = "x".repeat(3000);
+    let reply = json!({"say":full}).to_string();
+    let r = rig(&[&reply], none());
+    assert_eq!(r.aether.say("hola").unwrap().reply, full);
+    assert_eq!(r.says(), vec![full]);
 }
 
 #[test]

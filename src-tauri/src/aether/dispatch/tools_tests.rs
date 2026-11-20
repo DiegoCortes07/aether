@@ -140,6 +140,128 @@ fn call(tool: &str, args: serde_json::Value) -> String {
 }
 const DONE: &str = r#"{"say":"Listo."}"#;
 
+fn chat_profiles(r: &Rig) {
+    r.aether.set_profile_source(Arc::new(|| vec![
+        crate::terminal::gentle_profiles::ProfileInfo {
+            name: "codex-only".into(), orchestrator_model: Some("openai/gpt-6-astra".into()),
+            orchestrator_thinking: None, worker_model: None, active: false,
+        },
+    ]));
+}
+
+#[test]
+fn chat_profile_fidelity_inserts_omitted_profile_into_the_confirmed_launch() {
+    let r = rig();
+    chat_profiles(&r);
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
+    let question = r.aether.say("Crea un agente de gentle shell con profile codex-only, sin tarea").unwrap().reply;
+    assert!(question.contains("perfil codex-only"), "{question}");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let launches = r.host.launches.lock().unwrap();
+    assert_eq!(*launches, [format!("gentle-shell {} None/None/Some(\"codex-only\")", r.repo())]);
+    assert!(r.host.log.lock().unwrap().is_empty(), "no input to the new terminal");
+}
+
+#[test]
+fn chat_profile_fidelity_refuses_unknown_before_dispatch_and_refuses_substitution() {
+    let r = rig();
+    chat_profiles(&r);
+    r.model(&[call("start_agent", serde_json::json!({"program": "gentle-shell", "folder": r.repo(), "no_task": true})), DONE.into()]);
+    let error = r.aether.say("Crea un agente de gentle shell con perfil ‘unknown’, sin tarea").unwrap().reply;
+    assert!(error.contains("unknown") && error.contains("no existe"), "{error}");
+    assert_eq!(r.script.replies.lock().unwrap().len(), 2, "the provider was never reached");
+    r.model(&[call("start_agent", serde_json::json!({"program":"gentle-shell", "profile":"different", "folder": r.repo(), "no_task": true})), DONE.into()]);
+    r.aether.say("Crea un agente de gentle shell con perfil codex-only, sin tarea").unwrap();
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary } if tool == "start_agent" && summary.contains("codex-only"))));
+    assert!(r.aether.pending.lock().unwrap().is_none());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn chat_correction_binds_quoted_program_and_profile() {
+    for user in [
+        "Crea un agente de «Gentle Shell» con profile codex-only",
+        "Crea un agente de \"Gentle Shell\" con profile 'codex-only'",
+    ] {
+        let r = rig();
+        chat_profiles(&r);
+        r.model(&[call("start_agent", serde_json::json!({"program":"gentle-shell", "folder":r.repo(), "task":"Revisa los fallos"}))]);
+        let question = r.aether.say(user).unwrap().reply;
+        assert!(question.contains("perfil codex-only"), "{user}: {question}");
+        assert!(r.host.spawned.lock().unwrap().is_empty());
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+        assert_eq!(*r.host.launches.lock().unwrap(), [format!("gentle-shell {} None/None/Some(\"codex-only\")", r.repo())]);
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn chat_correction_keeps_the_explicit_profile_after_a_task_question() {
+    let r = rig();
+    chat_profiles(&r);
+    r.model(&[call("start_agent", serde_json::json!({"program":"gentle-shell", "folder":r.repo()}))]);
+    let question = r.aether.say("crea un agente de gentle shell con profile codex-only").unwrap().reply;
+    assert_eq!(question, "¿Qué tarea quieres que haga el agente?");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    r.model(&[call("start_agent", serde_json::json!({"program":"gentle-shell", "folder":r.repo(), "task":"Revisa los fallos"}))]);
+    let confirmation = r.aether.say("Revisa los fallos").unwrap().reply;
+    assert!(confirmation.contains("perfil codex-only") && confirmation.contains("Revisa los fallos"), "{confirmation}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("gentle-shell {} None/None/Some(\"codex-only\")", r.repo())]);
+    r.aether.stop_all();
+}
+
+#[test]
+fn chat_correction_rejects_legacy_relay_but_preserves_a_short_answer() {
+    let r = rig();
+    let mut session = gentle_shell(&r, 5000);
+    session.program = "claude".into();
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+    let script = |text| call("message_agent", serde_json::json!({"target": format!("t-{id}"), "text":text}));
+    for raw in ["Oye, dile que vuelva a mirar los fallos", "Vuelve a mirar los fallos"] {
+        r.model(&[script(raw), DONE.into()]);
+        let reply = r.aether.say("Oye Aether, dile al agente que vuelva a mirar los fallos, por favor.").unwrap().reply;
+        assert_eq!(reply, "Listo.", "raw relay must not reach a write proposal: {raw}");
+        assert!(r.host.log.lock().unwrap().is_empty());
+    }
+    r.model(&[script("sí")]);
+    let question = r.aether.say("Dile que sí").unwrap().reply;
+    assert!(question.contains("«sí»"), "{question}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("{id}:sí"), format!("{id}:\r")]);
+}
+
+#[test]
+fn chat_mediation_refines_followups_to_the_same_active_agent_and_preserves_quotes() {
+    let r = rig();
+    let mut session = gentle_shell(&r, 5000);
+    session.program = "claude".into();
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+    let target = format!("t-{id}");
+    let script = |instruction| call("message_agent", serde_json::json!({"target": target, "instruction": instruction}));
+    r.model(&[script(serde_json::json!({"objective":"Compara los fallos con el informe anterior", "context":"Segunda revisión del informe", "constraints":"No edites archivos", "format":"Lista de diferencias"}))]);
+    let first = r.aether.say("Oye, dile al agente que mire otra vez lo de los fallos, compare con lo anterior y no toque archivos; que nos liste lo distinto").unwrap().reply;
+    assert!(first.contains("Compara los fallos"), "{first}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    r.model(&[script(serde_json::json!({"verbatim":"Conserva  DOS espacios."}))]);
+    let second = r.aether.say("Dile literalmente: «Conserva  DOS espacios.»").unwrap().reply;
+    assert!(second.contains("Conserva DOS espacios."), "{second}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let log = r.host.log.lock().unwrap();
+    assert_eq!(*log, [
+        format!("{id}:Objetivo: Compara los fallos con el informe anterior | Contexto: Segunda revisión del informe | Restricciones: No edites archivos | Entrega: Lista de diferencias"),
+        format!("{id}:\r"),
+        format!("{id}:Conserva  DOS espacios."),
+        format!("{id}:\r"),
+    ]);
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
 fn wait_for(cond: impl Fn() -> bool) -> bool {
     for _ in 0..600 { if cond() { return true; } std::thread::sleep(Duration::from_millis(15)); }
     false
@@ -883,6 +1005,65 @@ fn a_task_supplied_after_clarification_uses_the_normal_confirmation_and_delivery
 }
 
 #[test]
+fn an_explicit_no_task_start_asks_every_time_and_opens_the_agent_idle_without_typing_anything() {
+    let r = rig();
+    // Even with every autonomy switch on, a launch with no task is never alone: the user says yes first.
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() }, 3).unwrap();
+    r.model(&[call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo(), "no_task": true}))]);
+    let q = r.aether.say("solo créalo, yo le envío la tarea").unwrap().reply;
+    assert!(q.starts_with("Para esto necesito tu OK: voy a iniciar claude en ") && q.contains("sin tarea"), "{q}");
+    assert!(r.host.spawned.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty(), "asking starts nothing");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    // The new agent is quiet, so a task would be typed within a few polls: none is, and no delivery row exists.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", r.repo())], "started, and nothing typed into it");
+    let audit = r.memory.audit_list(100);
+    assert!(audit.iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
+    assert!(!audit.iter().any(|e| e.action_kind == "aether_task"), "no task, so no delivery row");
+}
+
+#[test]
+fn no_task_needs_the_explicit_flag_and_never_comes_with_a_task() {
+    for tool in ["start_agent", "dispatch_mission"] {
+        let r = rig();
+        let base = serde_json::json!({"program": "claude", "folder": r.repo(), "repo": r.repo()});
+        // Anything but a literal `true` is not an explicit request: the task question stays.
+        for flag in [serde_json::json!(false), serde_json::json!("true"), serde_json::json!(1), serde_json::Value::Null] {
+            let mut args = base.clone();
+            args["no_task"] = flag.clone();
+            assert_eq!(outcome(&r, tool, args), "¿Qué tarea quieres que haga el agente?", "{tool}, {flag}");
+        }
+        // A task and no_task contradict each other: refused, nothing pending.
+        let mut args = base.clone();
+        args["no_task"] = true.into();
+        args["task"] = "arregla el parser".into();
+        let text = result(r.aether.run_tool(&Call { tool: tool.into(), args }, 4_000));
+        assert!(text.starts_with("refused:") && text.contains("no_task"), "{tool}: {text}");
+        assert!(r.aether.question_expires().is_none());
+        assert!(r.host.spawned.lock().unwrap().is_empty() && r.host.log.lock().unwrap().is_empty());
+        assert!(!r.t.root.join("proj-worktrees").exists());
+    }
+}
+
+#[test]
+fn an_explicit_no_task_mission_asks_first_then_creates_the_worktree_and_agent_without_a_task() {
+    let r = rig();
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() }, 3).unwrap();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "no_task": true, "slug": "vacia"}))]);
+    let q = r.aether.say("crea el worktree y el agente, yo le envío la tarea").unwrap().reply;
+    let worktree = r.t.root.join("proj-worktrees").join("vacia");
+    assert!(q.starts_with("Para esto necesito tu OK: voy a crear un worktree aislado en ") && q.contains("sin tarea"), "{q}");
+    assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty(), "asking creates nothing");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("sin tarea") && !done.contains("queda pendiente"), "{done}");
+    assert!(worktree.join("README.md").is_file());
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy())], "started, and nothing typed into it");
+    assert!(!r.memory.audit_list(100).iter().any(|e| e.action_kind == "aether_task"));
+}
+
+#[test]
 fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
     let r = rig();
     // A folder where a terminal of the host already runs is startable.
@@ -922,6 +1103,25 @@ fn start_agent_with_a_saved_profile_asks_naming_it() {
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert_eq!(r.host.launches.lock().unwrap().len(), 1);
     assert!(r.host.launches.lock().unwrap()[0].ends_with("None/None/Some(\"opus-sonnet-deepseek\")"));
+}
+
+#[test]
+fn an_explicit_no_task_gentle_shell_start_keeps_the_profile_the_user_named() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
+    let saved = |name: &str| crate::terminal::gentle_profiles::ProfileInfo { name: name.into(), orchestrator_model: Some("openai-codex/gpt-6-astra".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: false };
+    r.aether.set_profile_source(Arc::new(move || vec![saved("codex-only"), saved("claude-only")]));
+    r.model(&[call("start_agent", serde_json::json!({"program": "gentle-shell", "folder": r.repo(), "profile": "codex-only", "no_task": true}))]);
+    let q = r.aether.say("crea un agente de gentle shell con el profile codex-only, sin tarea").unwrap().reply;
+    assert!(q.contains("iniciar gentle-shell con perfil codex-only en ") && q.contains("sin tarea"), "{q}");
+    assert!(r.host.launches.lock().unwrap().is_empty(), "asking starts nothing");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(r.host.launches.lock().unwrap().len(), 1);
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("None/None/Some(\"codex-only\")"));
+    // The same request without the explicit no-task still asks for the task, and an unsaved profile is refused with the saved ones.
+    assert_eq!(outcome(&r, "start_agent", serde_json::json!({"program": "gentle-shell", "folder": r.repo(), "profile": "codex-only"})), "¿Qué tarea quieres que haga el agente?");
+    let refused = outcome(&r, "start_agent", serde_json::json!({"program": "gentle-shell", "folder": r.repo(), "profile": "nope", "no_task": true}));
+    assert!(refused.starts_with("refused:") && refused.contains("codex-only"), "{refused}");
 }
 
 #[test]
@@ -1041,11 +1241,11 @@ fn an_agent_is_answered_by_terminal_id_ref_mission_slug_or_mission_id() {
     let mission_id = r.aether.missions.lock().unwrap()[0].request.id.clone();
     for (n, target) in [id.clone(), format!("t-{id}"), "charla".to_owned(), mission_id].into_iter().enumerate() {
         let words = format!("cambia el color {n}");
-        let q = ask(&r, "message_agent", serde_json::json!({"target": target, "text": words}));
+        let q = ask(&r, "message_agent", serde_json::json!({"target": target, "instruction": {"objective": words}}));
         assert!(q.starts_with("Para esto necesito tu OK: voy a escribir en ") && q.contains(&words), "{target}: {q}");
         assert!(r.host.log.lock().unwrap().is_empty(), "supervised: nothing is typed before the yes");
         assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."), "{target}");
-        assert_eq!(*r.host.log.lock().unwrap(), vec![format!("{id}:{words}"), format!("{id}:\r")], "{target}");
+        assert_eq!(*r.host.log.lock().unwrap(), vec![format!("{id}:Objetivo: {words}"), format!("{id}:\r")], "{target}");
         r.host.log.lock().unwrap().clear();
     }
 }
@@ -1107,11 +1307,11 @@ fn native_host_owned_agent_receives_chat_message_without_feed_after_confirmation
         &Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
     assert_eq!(listing["rows"][0]["canReceiveText"], true);
     assert!(listing["rows"][0]["linkedSession"].is_null(), "launch ownership is not fabricated telemetry");
-    let q = ask(&r, "message_agent", serde_json::json!({"target": "native", "text": "hola"}));
+    let q = ask(&r, "message_agent", serde_json::json!({"target": "native", "instruction": {"objective":"Revisa el informe"}}));
     assert!(q.starts_with("Para esto necesito tu OK:"), "{q}");
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
-    assert_eq!(*r.host.log.lock().unwrap(), ["native:hola", "native:\r"]);
+    assert_eq!(*r.host.log.lock().unwrap(), ["native:Objetivo: Revisa el informe", "native:\r"]);
     assert_eq!(r.host.sessions.lock().unwrap().as_ref().unwrap(), &vec![session]);
 }
 
