@@ -9,6 +9,7 @@ pub mod assistant_claude;
 pub mod assistant_codex;
 pub mod assistant_deepseek;
 pub mod assistant_opencode;
+pub mod assistant_anthropic_api;
 pub mod agy_session;
 pub mod agy_watcher;
 pub mod native_transcript;
