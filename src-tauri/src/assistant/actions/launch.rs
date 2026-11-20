@@ -89,9 +89,11 @@ pub fn validate(program: &str, model: &str, effort: &str, profile: &str) -> Resu
         if program != GENTLE_SHELL {
             return Err(format!("Los perfiles solo existen en Gentle Shell: con {name} elige un modelo, o inicia Gentle Shell con ese perfil."));
         }
-        gentle_profiles::validate_name(profile).map_err(|_| format!("El nombre de perfil «{}» no es válido: solo letras, dígitos, punto, guion y guion bajo.", clean(profile, 60)))?;
-        Some(profile.to_owned())
+        let canonical = gentle_profiles::canonical_name(profile);
+        gentle_profiles::validate_name(canonical).map_err(|_| format!("El nombre de perfil «{}» no es válido: solo letras, dígitos, punto, guion y guion bajo.", clean(profile, 60)))?;
+        Some(canonical.to_owned())
     };
+    let mut inferred_effort: Option<String> = None;
     let model = if model.is_empty() { None } else {
         match engine {
             Some(engine) => {
@@ -99,11 +101,24 @@ pub fn validate(program: &str, model: &str, effort: &str, profile: &str) -> Resu
                 // Codex's "default" is no `-m` at all.
                 (!(engine == "openai" && full == "default")).then(|| full.to_owned())
             }
-            None => Some(protocol::validate_model(model)
-                .map_err(|_| format!("«{}» no es un nombre de modelo válido: usa letras, dígitos y . _ : / @ + - (sin empezar por - ni .).", clean(model, 60)))?.to_owned()),
+            None => {
+                let validated = protocol::validate_model(model)
+                    .map_err(|_| format!("«{}» no es un nombre de modelo válido: usa letras, dígitos y . _ : / @ + - (sin empezar por - ni .).", clean(model, 60)))?;
+                if program == GENTLE_SHELL {
+                    let (norm_model, norm_effort) = gentle_profiles::normalize_bridge_model(validated, (!effort.is_empty()).then_some(effort));
+                    if effort.is_empty() { inferred_effort = norm_effort; }
+                    Some(norm_model)
+                } else {
+                    Some(validated.to_owned())
+                }
+            }
         }
     };
-    let effort = if effort.is_empty() { None } else { Some(check_effort(program, engine, model.as_deref(), &effort.to_ascii_lowercase())?) };
+    let effort_input = if !effort.is_empty() { Some(effort.to_ascii_lowercase()) } else { inferred_effort };
+    let effort = match effort_input {
+        Some(e) => Some(check_effort(program, engine, model.as_deref(), &e)?),
+        None => None,
+    };
     Ok(LaunchOptions { model, effort, profile })
 }
 

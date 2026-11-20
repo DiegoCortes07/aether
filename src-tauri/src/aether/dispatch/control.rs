@@ -30,8 +30,9 @@ impl Aether {
     /// A profile that is not saved is refused naming the ones that are, before the user is asked anything.
     pub(in crate::aether) fn check_profile(&self, name: Option<&str>) -> Result<(), String> {
         let Some(name) = name else { return Ok(()) };
+        let canonical = crate::terminal::gentle_profiles::canonical_name(name);
         let saved = self.profiles();
-        if saved.iter().any(|p| p.name == name) { return Ok(()); }
+        if saved.iter().any(|p| p.name == canonical || p.name == name) { return Ok(()); }
         Err(if saved.is_empty() { format!("el perfil «{}» no existe: no hay perfiles de Gentle Shell guardados; inicia Gentle Shell sin perfil", clean(name, 60)) }
             else { format!("el perfil «{}» no existe en Gentle Shell; guardados: {}", clean(name, 60), saved.iter().take(12).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) })
     }

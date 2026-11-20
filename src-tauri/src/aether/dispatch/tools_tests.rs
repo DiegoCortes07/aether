@@ -296,6 +296,7 @@ fn launch_selection_gentle_catalog_unavailable_never_uses_profile_as_fallback() 
     let r = rig();
     chat_profiles(&r);
     r.aether.enable_launch_selection();
+    *r.aether.launch_fixture.lock().unwrap() = Some(Vec::new());
     r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
     r.aether.say("Crea un agente de gentle shell con profile codex-only, sin tarea").unwrap();
     let view = r.aether.launch_selection().unwrap();
@@ -303,6 +304,25 @@ fn launch_selection_gentle_catalog_unavailable_never_uses_profile_as_fallback() 
     assert_eq!(r.aether.choose_launch_model(&view.id, "openai/gpt-6-astra").unwrap_err(), "El modelo no está disponible para este agente.");
     assert!(r.aether.launch_approval().is_none());
     assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_selection_gentle_offers_antigravity_bridge_gemini_and_accepts_hybrid_profile_aliases() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.aether.set_profile_source(Arc::new(crate::terminal::gentle_profiles::preset_profiles));
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
+    r.aether.say("Crea un agente de gentle shell dentro de aether, quiero que este con el profile de solo gemini, sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(view.catalog_available);
+    assert!(view.models.contains(&"antigravity/gemini-4-neon".to_string()));
+    assert_eq!(view.preferred.as_deref(), Some("antigravity/gemini-4-neon"));
+    r.aether.choose_launch_model(&view.id, "antigravity-bridge/gemini-4-neon").unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(
+        *r.host.launches.lock().unwrap(),
+        [format!("gentle-shell {} Some(\"antigravity/gemini-4-neon\")/Some(\"high\")/Some(\"solo-gemini\")", r.repo())]
+    );
 }
 
 #[test]
