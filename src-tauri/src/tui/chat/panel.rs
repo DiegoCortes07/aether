@@ -164,6 +164,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    /// The characters of a message the engine reads now (`aether::user_chars`): a longer one is cut there, and the chat
+    /// says so when it is sent. Reads the engine settings: called on the UI thread. `None`: the engine never cuts.
+    fn message_chars(&self) -> Option<usize> { None }
     /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
     /// The default engine has no tools to limit.
     fn set_plan_mode(&self, _on: bool) {}
@@ -193,6 +196,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
 impl Engine for aether::Aether {
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
+    }
+    fn message_chars(&self) -> Option<usize> {
+        Some(aether::Aether::message_chars(self))
     }
     fn cancel(&self) {
         let _ = self.cancel_turn();
@@ -1235,6 +1241,9 @@ impl Panel {
     fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
+        // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
+        let length = text.chars().count();
+        let cut = engine.message_chars().filter(|max| length > *max);
         let (said, scope) = (text.to_owned(), session.map(str::to_owned));
         if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
             return false;
@@ -1251,6 +1260,9 @@ impl Panel {
         }
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
+        if let Some(max) = cut {
+            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
+        }
         true
     }
 

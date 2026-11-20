@@ -2902,6 +2902,24 @@ the real key over.
 
 ## Chat behaviour: queue, cards, tool in use, status bar, plan mode (terminal-manager T5a; S14)
 
+**Long and multi-line messages (fix-paste-and-terminal-keys).** AETHER used to keep the first 2,000 characters of a
+message without saying so, and the prompt flattened it to one line (`assistant::clean`): a pasted text reached the model
+cut and with no line breaks. Now:
+
+- A message of more than one line goes to the model in a `<message>` block that keeps its lines
+  (`aether::user_section`): masked as before (`redact`), every other control character but the tab dropped, its
+  closing tag escaped. A message of one line is the same `User:` line as before.
+- How much of a message AETHER reads depends on the engine's input budget (`aether::user_chars`, the user's choice): up
+  to 12,000 characters (`USER_CHARS_LARGE`) with DeepSeek (256 KiB), 2,000 (`USER_CHARS`) with agy, Claude Code and Codex
+  (64 KiB; the rules alone are about 33 KB). The same limit applies to the user's turns in the history, so an accepted
+  long request still reaches the next turn whole. A full DeepSeek prompt at these sizes stays under its budget
+  (`the_message_limit_follows_the_engines_input_budget_and_a_full_large_prompt_still_fits_it`).
+- A longer message is cut there, never silently: the chat's note says «Tu mensaje tiene N caracteres; con este motor
+  AETHER lee hasta M: recibió los primeros M.» (`Engine::message_chars`, read when the message is sent). `/context`
+  says the current limit.
+- The chat draws a long message of the user's from its beginning, at most 4,000 characters, then «… +N caracteres
+  más» (`last::sanitize_head`); AETHER's own long text still keeps its end. What is sent is the whole message.
+
 **Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
 queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
 any accepted message). Chips are expanded when the line is queued, so the queue holds exactly what will be sent, with

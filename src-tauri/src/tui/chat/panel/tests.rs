@@ -31,6 +31,8 @@ struct Fake {
     question: Mutex<Option<u64>>,
     /// Every plan mode the panel told it, in order.
     plans: Mutex<Vec<bool>>,
+    /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
+    message_chars: Mutex<Option<usize>>,
 }
 
 impl Engine for Fake {
@@ -52,6 +54,9 @@ impl Engine for Fake {
             let _ = self.release.send(Err("turno cancelado".into()));
         }
     }
+    fn message_chars(&self) -> Option<usize> {
+        *self.message_chars.lock().unwrap()
+    }
     /// Like `Aether::question_expires`: an expired question is no longer answerable.
     fn question_expires(&self) -> Option<u64> {
         let now = crate::collector::now_ms();
@@ -65,7 +70,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -131,7 +136,7 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -2547,4 +2552,20 @@ fn a_finished_card_with_no_project_says_only_who_and_a_long_name_wraps() {
     assert!(all.contains("✔ Gentle Shell"), "{all}");
     assert!(all.contains("fila del panel"), "the whole name is there, wrapped: {all}");
     assert!(!all.contains("proyecto"), "{all}");
+}
+
+#[test]
+fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
+    // fix-paste-and-terminal-keys: AETHER kept the first 2,000 characters of a long paste and said nothing of it.
+    let (fake, _tx, mut panel) = fixture(vec![], false);
+    *fake.message_chars.lock().unwrap() = Some(10);
+    assert_eq!(panel.submit_scoped("abcdefghij", None), Submit::Sent);
+    assert_eq!(panel.note(), None, "a message the engine reads whole says nothing");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.submit_scoped(&"x".repeat(25), None), Submit::Sent);
+    assert_eq!(panel.note(), Some("Tu mensaje tiene 25 caracteres; con este motor AETHER lee hasta 10: recibió los primeros 10."));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(fake.said.lock().unwrap().last().map(String::len), Some(25), "the panel sends it whole; the engine cuts it");
 }

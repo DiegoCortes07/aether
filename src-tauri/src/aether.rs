@@ -50,8 +50,17 @@ const MAX_CALLS_PER_STEP: usize = 3;
 /// Turns of the conversation each prompt carries (the newest), and the characters each keeps (`build_prompt`).
 pub(crate) const HISTORY_TURNS: usize = 12;
 pub(crate) const TURN_CHARS: usize = 800;
-/// Characters of the user's message a prompt carries.
+/// Characters of the user's message a prompt carries, and a stored turn keeps, with an engine of the default 64 KiB input
+/// budget: about what fits beside RULES (≈33 KB), the world, the tool results and twelve turns of history.
 pub(crate) const USER_CHARS: usize = 2_000;
+/// The same with an engine whose budget is DeepSeek's 256 KiB or more: a long pasted text goes whole up to here
+/// (fix-paste-and-terminal-keys; the user chose a limit by engine). A full prompt at this size stays under that budget.
+pub(crate) const USER_CHARS_LARGE: usize = 12_000;
+
+/// The characters of the user's message an engine with an input budget of `input_bytes` reads.
+pub(crate) fn user_chars(input_bytes: usize) -> usize {
+    if input_bytes >= crate::assistant::engine::DEEPSEEK_INPUT_BYTES { USER_CHARS_LARGE } else { USER_CHARS }
+}
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
 /// What the card of a typed start with no task adds after what it does.
@@ -411,20 +420,41 @@ pub fn default_root() -> String {
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
-/// One step's prompt.
+/// One step's prompt, with an engine of the default budget (`USER_CHARS`).
 pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool) -> String {
-    // A user request already admitted at USER_CHARS must survive a follow-up turn intact.
+    build_prompt_with(world, history, user, results, last_step, USER_CHARS)
+}
+
+/// One step's prompt, the user's message and the user turns of its history kept up to `user_chars` characters
+/// (`user_chars` of the engine's budget).
+pub(crate) fn build_prompt_with(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize) -> String {
+    // A user request already admitted at the engine's limit must survive a follow-up turn intact.
     // Assistant/tool summaries keep their smaller bound; history is still limited to HISTORY_TURNS.
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
     let hist: String = recent.iter().map(|(role, text)| {
-        let limit = if role == "user" { USER_CHARS } else { TURN_CHARS };
+        let limit = if role == "user" { user_chars } else { TURN_CHARS };
         format!("{}: {}\n", clean(role, 32), clean(text, limit))
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
-        "{INFERENCE_MARKER}\n{RULES}\n<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
-        block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
+        "{INFERENCE_MARKER}\n{RULES}\n<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\n{}{tail}",
+        block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), user_section(user, user_chars),
     )
+}
+
+/// The user's message, the prompt's last section. A message of one line is the `User:` line it always was (`clean`). One
+/// of more lines goes in a `<message>` block that keeps them (fix-paste-and-terminal-keys: a pasted text reached the model
+/// on one line): masked as `clean` masks (`redact`), every other control character but the tab dropped, its closing tag
+/// escaped (`block`), cut at `max` characters as `clean` cuts.
+fn user_section(user: &str, max: usize) -> String {
+    let text = user.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if !text.contains('\n') {
+        return format!("User: {}\n", clean(text, max));
+    }
+    let kept: String = crate::assistant::redact(text).chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect();
+    let kept = if kept.chars().count() <= max { kept } else { format!("{}…", kept.chars().take(max.saturating_sub(1)).collect::<String>()) };
+    format!("User:\n<message>\n{}\n</message>\n", block(&kept, "message"))
 }
 
 fn what_it_does(p: &Proposal, label: &str) -> String {
@@ -579,6 +609,10 @@ impl Aether {
     /// Latest backend turn timing, without prompt or response content.
     pub fn latency(&self) -> Option<latency::TurnLatency> { self.latency.snapshot() }
 
+    /// The characters of a message the engine of the next turn reads (`user_chars` of its input budget); `say_scoped`
+    /// keeps that many.
+    pub fn message_chars(&self) -> usize { user_chars(self.assistant.engine_snapshot().input_limit(None)) }
+
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
@@ -661,9 +695,10 @@ impl Aether {
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
-        let user: String = user.chars().take(USER_CHARS).collect();
-        self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
+        // What the turn's engine reads of it (`user_chars`): the TUI says so when a message is longer.
+        let user: String = user.chars().take(user_chars(engine.input_limit(None))).collect();
+        self.stop.store(false, Ordering::SeqCst);
         let memory = self.assistant.memory();
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let key = self.conversation_key();
@@ -812,13 +847,13 @@ impl Aether {
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
                 if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
-                    let prompt = format!("{}{plan}", build_prompt(&world, history, user, &text, last));
+                    let prompt = format!("{}{plan}", build_prompt_with(&world, history, user, &text, last, user_chars(limit)));
                     if prompt.len() <= limit || results.is_empty() { break prompt; }
                 }
                 results.remove(0);
                 omitted = true;
             };
-            let base = build_prompt(&world, history, user, notice, true).len() + plan.len();
+            let base = build_prompt_with(&world, history, user, notice, true, user_chars(limit)).len() + plan.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);

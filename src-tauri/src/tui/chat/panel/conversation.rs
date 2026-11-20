@@ -151,8 +151,10 @@ impl Panel {
         match engine.conversation() {
             Ok(c) => {
                 lines.push(format!("Conversación: {} · {} turnos guardados", label(&c), c.turns));
+                // What the engine reads of a message of the user's, now and in the history (`aether::user_chars`).
+                let chars = engine.message_chars().unwrap_or(USER_CHARS);
                 lines.push(format!(
-                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (como máximo {HISTORY_TURNS}, cada uno recortado a {TURN_CHARS} caracteres), tu mensaje (hasta {USER_CHARS} caracteres) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (como máximo {HISTORY_TURNS}; los tuyos hasta {chars} caracteres, los de AETHER hasta {TURN_CHARS}), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
                     c.turns.min(HISTORY_TURNS),
                 ));
             }
