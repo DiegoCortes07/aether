@@ -65,7 +65,7 @@ impl Aether {
         #[cfg(test)]
         let fixture = self.launch_fixture.lock().unwrap().clone();
         #[cfg(not(test))]
-        let fixture = None;
+        let fixture: Option<Vec<launch_models::Choice>> = None;
         let catalog = match fixture {
             Some(v) if v.is_empty() => None,
             Some(v) => Some(v),
