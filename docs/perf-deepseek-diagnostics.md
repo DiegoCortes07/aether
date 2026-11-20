@@ -10,8 +10,8 @@ The desktop spend snapshot now includes diagnostics for the latest accepted dire
 | --- | --- |
 | `requestBodyBytes` | Bytes of the serialized JSON string passed to HTTP, including JSON escapes and the request envelope. Excludes headers and TLS. |
 | `promptBytes` | UTF-8 bytes of the prompt before JSON serialization. Neither byte count is a tokenizer measurement. |
-| `elapsedMs` | Client-observed milliseconds from before the HTTP operation to after reading the full response body. Includes client/connection work; excludes prompt serialization and answer parsing. Not TTFT. |
-| `ttftMs` | `null`: the non-streaming client does not observe the first generated token. |
+| `elapsedMs` | Client-observed milliseconds for the request through completion on the HTTP worker, including connection, reading and decoding. SSE completes at `[DONE]`, not when the socket closes. Excludes prompt serialization. Not TTFT. |
+| `ttftMs` | `null`: the API does not provide a first-token timestamp. For client-observed first content and first readable event, use `aether_latency`. |
 | `usage.inputTokens`, `usage.outputTokens` | DeepSeek's `prompt_tokens` and `completion_tokens`, if reported. |
 | `usage.cacheReadTokens`, `usage.cacheMissTokens` | DeepSeek's `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`, if reported. |
 | `usage.cacheCreationTokens` | `null`: a cache miss is not a cache write count. |
@@ -19,6 +19,10 @@ The desktop spend snapshot now includes diagnostics for the latest accepted dire
 For any future display, label the sample **Last accepted request** and the timer **Full response time**. Render `null` or an absent field as `—` (unavailable) and preserve a reported `0` as `0`. Do not apply the cumulative accounting fallbacks to the sample or infer cache writes or TTFT. The desktop card still reads `calls` and `estUsd` (`ui/app.js:1396–1427`); TUI `/cost` still uses the original per-model totals (`src-tauri/src/tui/commands/conversation.rs:88–105`). Neither display is changed here.
 
 The sample rides the same capped, in-memory 4,000-row spend log. Only accepted responses enter it. For historical compatibility, an accepted response without usage counts as a call but contributes zero to the missing totals; rejected, oversized, or malformed responses do not update spend. No prompt text, response text, or credentials are stored in the diagnostics.
+
+## Streaming in chat
+
+Aether chat requests `stream: true` and `stream_options.include_usage`. The client reads SSE events incrementally and forwards only `delta.content` to the existing `SayStreamExtractor`. JSON framing, reasoning and tool arguments do not go directly to the UI. Safe text can arrive before the answer is complete; only a `stop` followed by `[DONE]` completes the provider call. Errors, native tool attempts and cancellations do not become accepted provider responses. The final assembled answer still goes through Aether's normal JSON parsing, DSML retry and history handling. A provisional prefix already displayed before a later failure is not a completed answer. Legacy buffered `Provider::run` and public request helpers remain non-streaming.
 
 ## Cache controls by transport
 

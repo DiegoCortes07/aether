@@ -1,6 +1,6 @@
 //! DeepSeek API provider: the engine AETHER can think with instead of (or before) AGY.
 //!
-//! One non-streaming `POST /chat/completions` per model turn, with the user's own key (the one the balance
+//! One `POST /chat/completions` per call (SSE for Aether chat, buffered for `run`), with the user's key (the one the balance
 //! client already keeps in the Windows Credential Manager). The request never carries `tools`, and a native
 //! tool attempt invalidates the completion even if it carries text. Errors are short fixed
 //! Spanish sentences; nothing the server sends back is shown, and the key never appears in any of them.
@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod sse;
 
 pub const MODEL: &str = "deepseek-flash";
 /// Non-thinking completions can include long explanations inside their JSON envelope.
@@ -209,7 +211,12 @@ fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage),
         _ => return Err(invalid()),
     }
     let content = message["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
-    let n = |k: &str| v["usage"][k].as_u64();
+    let (usage, reported) = parse_usage(&v["usage"]);
+    Ok((content.to_owned(), usage, reported))
+}
+
+fn parse_usage(value: &Value) -> (Usage, ReportedUsage) {
+    let n = |k: &str| value[k].as_u64();
     let reported = ReportedUsage {
         input_tokens: n("prompt_tokens"),
         output_tokens: n("completion_tokens"),
@@ -222,7 +229,7 @@ fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage),
         (None, None) => Usage { cache_hit: 0, cache_miss: reported.input_tokens.unwrap_or(0), output },
         (hit, miss) => Usage { cache_hit: hit.unwrap_or(0), cache_miss: miss.unwrap_or(0), output },
     };
-    Ok((content.to_owned(), usage, reported))
+    (usage, reported)
 }
 
 /// A fixed sentence per failure; the server's own text is never passed on.
@@ -237,20 +244,15 @@ pub fn status_error(status: u16) -> AssistantError {
 }
 
 /// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
-fn post(url: &str, key: &str, body: &str, timeout: Duration, cap: u64) -> Result<String, AssistantError> {
-    use std::io::Read;
+fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).user_agent("aether-radar").build();
     let sent = agent.post(url)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
+        .set("Accept", accept)
         .send_string(body);
     match sent {
-        Ok(resp) if resp.status() == 200 => {
-            let mut text = String::new();
-            let read = resp.into_reader().take(cap + 1).read_to_string(&mut text);
-            if read.is_err() || text.len() as u64 > cap { Err(invalid()) } else { Ok(text) }
-        }
+        Ok(resp) if resp.status() == 200 => Ok(resp),
         Ok(resp) => Err(status_error(resp.status())),
         Err(ureq::Error::Status(code, _)) => Err(status_error(code)),
         Err(ureq::Error::Transport(t)) => {
@@ -268,6 +270,14 @@ fn post(url: &str, key: &str, body: &str, timeout: Duration, cap: u64) -> Result
             }
         }
     }
+}
+
+fn post(url: &str, key: &str, body: &str, timeout: Duration, cap: u64) -> Result<String, AssistantError> {
+    use std::io::Read;
+    let resp = send_request(url, key, body, timeout, "application/json")?;
+    let mut text = String::new();
+    resp.into_reader().take(cap.saturating_add(1)).read_to_string(&mut text).map_err(|_| invalid())?;
+    if text.len() as u64 > cap { Err(invalid()) } else { Ok(text) }
 }
 
 impl Provider for DeepseekProvider {
@@ -294,6 +304,19 @@ impl Provider for DeepseekProvider {
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, None)
+    }
+
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, Some(delta))
+    }
+}
+
+type Answer = (String, Usage, ReportedUsage);
+enum Update { Content(String), Finished(Result<(Answer, u64), AssistantError>) }
+
+impl DeepseekProvider {
+    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         let cancelled = || fail("cancelled", "Cancelado");
         if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
         let Some(key) = self.stored_key() else { return Err(fail("no_key", "No hay una clave de DeepSeek guardada")) };
@@ -301,34 +324,50 @@ impl Provider for DeepseekProvider {
         if !crate::deepseek_balance::allowed(&self.base) { return Err(invalid()); }
 
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
-        let body = request_body_with(&self.model, self.effort.as_deref(), prompt).to_string();
+        let streaming = delta.is_some();
+        let mut body = request_body_with(&self.model, self.effort.as_deref(), prompt);
+        if streaming {
+            body["stream"] = true.into();
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let body = body.to_string();
         let request_body_bytes = body.len();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = post(&url, &key, &body, timeout, cap);
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let _ = tx.send(result.map(|text| (text, elapsed_ms)));
+            let result = (|| {
+                if streaming {
+                    let resp = send_request(&url, &key, &body, timeout, "text/event-stream")?;
+                    return sse::consume(resp.into_reader(), cap, |chunk| tx.send(Update::Content(chunk)).map_err(|_| cancelled()));
+                }
+                parse_answer_with_usage(&post(&url, &key, &body, timeout, cap)?)
+            })();
+            let _ = tx.send(Update::Finished(result.map(|answer| (answer, started.elapsed().as_millis() as u64))));
         });
         // Wait in short slices so a cancel is noticed at once; the request thread ends by itself at the timeout.
         let started = Instant::now();
-        let (text, elapsed_ms) = loop {
+        let ((response, usage, reported_usage), elapsed_ms) = loop {
             if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(done) => break done?,
+                Ok(update) => {
+                    if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
+                    match update {
+                        Update::Content(text) => if let Some(callback) = &mut delta { callback(&text); },
+                        Update::Finished(done) => break done?,
+                    }
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if started.elapsed() > timeout + Duration::from_secs(2) { return Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo")); }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network", "No se pudo conectar con DeepSeek")),
             }
         };
-        let (response, usage, reported_usage) = parse_answer_with_usage(&text)?;
         let diagnostics = RequestDiagnostics {
             request_body_bytes,
             prompt_bytes: prompt.len(),
             elapsed_ms,
-            ttft_ms: None, // This non-streaming request never observes individual tokens.
+            ttft_ms: None, // Content fragments are not provider token timestamps; see Aether::latency.
             usage: reported_usage,
         };
         self.spend.record(&self.model, crate::deepseek_balance::now_ms(), usage, Some(diagnostics));
@@ -340,6 +379,8 @@ impl Provider for DeepseekProvider {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    mod sse { include!("assistant_deepseek/sse_tests.rs"); }
 
     const KEY: &str = "sk-test-0123456789abcdef";
     const PROMPT: &str = "Reply with ONE JSON object: {\"say\":\"hola\"}\nUser: ¿cómo vamos?";

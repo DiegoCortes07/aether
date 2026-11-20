@@ -31,7 +31,7 @@ records; their prompt byte count includes the reminder when it fits.
 subsequent JSON parsing, tool execution or answer quality.
 
 **Unknown is not zero.** A callback can genuinely arrive within the first measured
-millisecond (`0`). Buffered providers, including current DeepSeek, leave chunk
+millisecond (`0`). Buffered providers leave chunk
 measurements `null`; their final `Say` still produces a visible-event milestone.
 JSON framing can arrive before `SayStreamExtractor` emits any readable text.
 Neither callback time nor event emission is a provider-reported first-token time.
@@ -81,8 +81,7 @@ provider latency/cache improvements have not been measured.
 
 1. Collect real turn samples for the selected engine; separate provider waiting,
    extraction delay and multiple tool rounds. No numeric improvement is asserted here.
-2. If first-visible latency is dominated by buffered DeepSeek completion, add SSE
-   streaming with bounded parsing, cancellation, usage accounting and tool guards.
+2. DeepSeek chat now uses native SSE (see [transport diagnostics](perf-deepseek-diagnostics.md)); compare its first content and first readable event rather than assuming a speedup.
 3. If input processing dominates, separate verified stable roots/rules from dynamic
    world evidence at typed boundaries; do not parse rendered text or trim safeguards.
 4. Consider ACP session reuse only with evidence and tests for tool isolation and
