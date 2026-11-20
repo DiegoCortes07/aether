@@ -411,6 +411,12 @@ pub fn default_root() -> String {
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
+/// The exact trusted prefix of a regular AETHER prompt, including both line breaks.
+pub(crate) fn stable_prompt_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| format!("{INFERENCE_MARKER}\n{RULES}\n"))
+}
+
 /// One step's prompt.
 pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool) -> String {
     // A user request already admitted at USER_CHARS must survive a follow-up turn intact.
@@ -422,8 +428,8 @@ pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, resul
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
-        "{INFERENCE_MARKER}\n{RULES}\n<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
-        block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
+        "{}<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
+        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
     )
 }
 

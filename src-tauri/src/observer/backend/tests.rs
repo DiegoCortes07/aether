@@ -30,6 +30,83 @@ fn callbacks() -> Callbacks {
 }
 
 #[test]
+fn direct_api_selection_is_explicit_and_an_unconfigured_engine_cannot_dispatch() {
+    let legacy = Arc::new(FakeProvider::default());
+    let mut input = inputs(legacy.clone());
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    input.memory = Some(memory.clone());
+    let backend = Backend::new(input, callbacks());
+    let a = &backend.assistant;
+    assert_eq!(a.engine_order(None), ["agy"]);
+    for engine in ["anthropic-api", "openai-api"] {
+        assert_eq!(a.set_engine(engine, false, 1).unwrap().effective, engine);
+        let (reply, used) = a.complete_engine("synthetic prompt", &AtomicBool::new(false), None);
+        assert_eq!(used.engine, engine);
+        assert_eq!(reply.unwrap_err().code, "api_config");
+        assert_eq!(a.engine_effort(engine), None);
+        let before = (memory.engine_models(), memory.engine_efforts(), memory.audit_list(100));
+        for model in ["", "--unsafe", "some-other-model"] {
+            assert!(a.set_model(engine, model, 2).unwrap_err().contains("AETHER_"));
+            assert!(a.set_engine_and_model(engine, model, 2).is_err());
+        }
+        assert!(a.clear_model(engine, 2).is_err());
+        assert!(a.set_effort(engine, "high", 2).is_err());
+        assert!(a.clear_effort(engine, 2).is_err());
+        assert_eq!((memory.engine_models(), memory.engine_efforts(), memory.audit_list(100)), before);
+    }
+    assert!(legacy.0.lock().unwrap().is_empty());
+}
+
+
+#[test]
+fn direct_api_configuration_checks_only_explicit_model_and_live_key_without_exposing_values() {
+    const KEY: &str = "synthetic-billing-key-never-expose";
+    for (engine, model_env, key_env) in [
+        (api::Engine::Anthropic, "AETHER_ANTHROPIC_MODEL", "ANTHROPIC_API_KEY"),
+        (api::Engine::OpenAi, "AETHER_OPENAI_MODEL", "OPENAI_API_KEY"),
+    ] {
+        for model in [None, Some(""), Some("--bad"), Some("unsafe\nvalue")] {
+            assert!(engine.configure(move |v| (v == model_env).then_some(model).flatten().map(str::to_owned)).is_err());
+        }
+        let key = Arc::new(Mutex::new(None::<String>));
+        let read_key = key.clone();
+        let provider = engine.configure(move |name| match name {
+            _ if name == model_env => Some("explicit-model-1".into()),
+            _ if name == key_env => read_key.lock().unwrap().clone(),
+            _ => panic!("unexpected environment variable"),
+        }).unwrap();
+        let mut input = inputs(Arc::new(FakeProvider::default()));
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        input.memory = Some(memory.clone());
+        let usage = input.spend.usage_log();
+        let b = Backend::new_with_apis(input, callbacks(), [(engine, provider)]);
+        let a = &b.assistant;
+        assert_eq!(a.engine_model(engine.id()), "explicit-model-1");
+        assert_eq!(a.engine_order(None), ["agy"]);
+        assert_eq!(a.set_engine(engine.id(), false, 1).unwrap().effective, engine.id());
+        for invalid_key in [None, Some(""), Some("synthetic\r\ninjection")] {
+            *key.lock().unwrap() = invalid_key.map(str::to_owned);
+            let caps = a.engine_capabilities();
+            let cap = caps.iter().find(|c| c.engine == engine.id()).unwrap();
+            assert_eq!((cap.ready, cap.reason), (Some(false), Some(engine.key_required())));
+            let error = a.complete_engine("synthetic prompt", &AtomicBool::new(false), None).0.unwrap_err();
+            assert_eq!(error.code, "no_key");
+            assert!(!serde_json::to_string(&error).unwrap().contains("synthetic"));
+            assert!(usage.by_provider(0).is_empty());
+        }
+        *key.lock().unwrap() = Some(KEY.into());
+        let caps = a.engine_capabilities();
+        assert_eq!(caps.iter().find(|c| c.engine == engine.id()).unwrap().ready, Some(true));
+        let json = serde_json::to_string(&(a.engine_info(), caps, memory.audit_list(100))).unwrap();
+        assert!(!json.contains(KEY) && !json.contains("explicit-model-1"));
+        a.set_engine("auto", true, 2).unwrap();
+        assert_eq!(a.engine_order(None), ["agy"]);
+        assert_eq!(a.complete_engine("synthetic prompt", &AtomicBool::new(false), Some(engine.id())).0.unwrap_err().code, "unsupported");
+    }
+}
+
+
+#[test]
 fn shared_memory_engine_quota_and_event_delivery_use_existing_aether_path() {
     let provider = Arc::new(FakeProvider::default());
     let mut input = inputs(provider.clone());

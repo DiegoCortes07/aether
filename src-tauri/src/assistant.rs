@@ -10,6 +10,7 @@ pub mod lookups;
 pub mod engine;
 pub mod models;
 pub mod usage;
+pub(crate) mod api;
 pub(crate) mod availability;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
@@ -1058,6 +1059,7 @@ pub struct Assistant {
     /// The Claude Code and Codex CLI engines (T4), when the client wired them in. A client that does not (tests, tools) has none.
     claude: Mutex<Option<Arc<dyn Provider>>>,
     openai: Mutex<Option<Arc<dyn Provider>>>,
+    direct_api: Mutex<HashMap<api::Engine, Arc<dyn Provider>>>,
 }
 
 /// Returns the plain-text tail of the Radar-hosted terminal linked to a session id, if there is one.
@@ -1068,7 +1070,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), direct_api: Mutex::new(HashMap::new()) }
     }
 
     /// Wires the terminal host in; until then a requested terminal tail reads as "not attached".

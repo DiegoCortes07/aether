@@ -3449,8 +3449,11 @@ fn the_start_of_every_prompt_is_the_same_so_a_cache_can_reuse_it() {
     // Whatever changes between turns (the world, the talk, the results, the question) comes after the fixed instructions.
     let a = build_prompt("WORLD ONE", &[("user".into(), "hola".into())], "¿cómo vamos?", "", false);
     let b = build_prompt("otro mundo", &[], "otra pregunta", "resultado", true);
-    let fixed = format!("{INFERENCE_MARKER}\n{RULES}\n<history>\n");
-    assert!(a.starts_with(&fixed) && b.starts_with(&fixed));
+    let prefix = format!("{INFERENCE_MARKER}\n{RULES}\n");
+    assert_eq!(stable_prompt_prefix().as_bytes(), prefix.as_bytes());
+    let fixed = format!("{prefix}<history>\n");
+    assert_eq!(a, format!("{fixed}user: hola\n</history>\n<world>\nWORLD ONE\n</world>\n<tool_results>\n</tool_results>\nUser: ¿cómo vamos?\n"));
+    assert_eq!(b, format!("{fixed}</history>\n<world>\notro mundo\n</world>\n<tool_results>\nresultado</tool_results>\nUser: otra pregunta\nThese are all the tool steps you get. Reply now with \"say\" and no calls.\n"));
     assert!(fixed.len() > 1500, "the shared start is the whole rules text, not a stub: {}", fixed.len());
 }
 

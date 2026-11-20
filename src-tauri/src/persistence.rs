@@ -238,7 +238,10 @@ impl Default for EngineSettings {
 }
 
 impl EngineSettings {
-    pub fn is_valid(&self) -> bool { matches!(self.engine.as_str(), "auto" | "claude" | "openai" | "deepseek" | "agy") }
+    pub fn is_valid(&self) -> bool {
+        matches!(self.engine.as_str(), "auto" | "claude" | "openai" | "deepseek" | "agy")
+            || crate::assistant::api::Engine::from_id(&self.engine).is_some()
+    }
 }
 
 /// Whether AETHER stays resident in the background: closing the window hides it to the tray instead of quitting
