@@ -18,7 +18,7 @@ pub(super) fn approval(title: &str, what: &str, danger: &[String]) -> bool {
 }
 
 pub(super) fn question(previous: Option<&Entry>, text: &str, is_final: bool) -> bool {
-    let Some(Entry::Confirm { title, what, danger }) = previous else { return false };
+    let Some(Entry::Confirm { title, what, danger, .. }) = previous else { return false };
     is_final && approval(title, what, danger)
         && text == format!("Para esto necesito tu OK: voy a {what}. ¿Lo hago? (responde sí o no)")
 }

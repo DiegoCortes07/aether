@@ -12,7 +12,9 @@
 //! name in neutral text on the pill colour with no glyph, followed by «falló» in ruby only when it failed
 //! (tui-constelacion S6; the event carries no duration and the summary is not shown). A confirmation is a banner
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
-//! it. Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
+//! it; when the engine says its parts apart (chat-prompts-y-estado S1) what will be done, the prompt that will be sent
+//! and the agent's data are blocks of their own, and the question AETHER says next, which repeats the card, is not
+//! drawn (`Log::asked`). Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
 //! names a `✧ AETHER` label per answer, and the mark alone does that job without repeating the word. Events that carry
 //! no conversation (`State`, `OutsideRead`, plain `Engine`) change nothing here; `State` is the panel's. Every span
 //! carries an explicit colour on the night background and the text area is cleared of stars before it is drawn.
@@ -53,7 +55,7 @@ use super::last;
 use super::theme;
 use super::universe::{self, NIGHT};
 use ratatui::buffer::Buffer;
-use crate::aether::AetherEvent;
+use crate::aether::{AetherEvent, ConfirmPart, PartKind};
 use crate::assistant::policy::MAX_PHRASE;
 use crate::persistence::AetherTurn;
 use ratatui::layout::Rect;
@@ -91,6 +93,8 @@ pub(super) const CHIP_BG: Color = Color::Rgb(28, 33, 62);
 pub(super) const STRONG: Color = Color::Rgb(255, 214, 140);
 /// Inline code: a brighter cyan than a fenced block's text, on its chip.
 pub(super) const INLINE_CODE: Color = Color::Rgb(137, 221, 255);
+/// The prompt a confirmation will send to an agent: a surface of its own inside the card, tinted with AETHER's colour.
+pub(super) const PROMPT_BG: Color = Color::Rgb(27, 26, 52);
 /// A string and a number inside a fenced block.
 pub(super) const CODE_STRING: Color = Color::Rgb(158, 230, 180);
 pub(super) const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
@@ -162,11 +166,17 @@ pub(super) enum Entry {
     User(String),
     Aether { text: String, is_final: bool },
     Tool { tool: String, ok: bool },
-    Confirm { title: String, what: String, danger: Vec<String> },
+    /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
+    /// the engine gave only `what`, which is then all the card says.
+    Confirm { title: String, what: String, danger: Vec<String>, parts: Vec<ConfirmPart> },
     Notice(String),
     /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
     /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
     Done { who: String, project: String },
+    /// A root session closed its turn but only paused: it waits for `what` («espera 2 subagentes», a process in the
+    /// background) and goes on by itself (chat-prompts-y-estado S3, S4). One quiet row, apart from `Done`'s card, so a
+    /// pause never reads as a finished task. Never sent to the model nor stored with the conversation.
+    Paused { who: String, project: String, what: String },
     Error(String),
     /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
     /// never stored with the conversation and never sent to the model.
@@ -185,6 +195,10 @@ pub(super) struct Log {
     draft: Option<last::ReplyText>,
     /// How the newest `Confirm` entry is answered (S14); a new card starts at `Card::Ask`.
     card: Card,
+    /// What AETHER says next for the newest card (`AetherEvent::Confirm::question`): that `Say` repeats the card, so it
+    /// is not drawn (chat-prompts-y-estado S2). Forgotten once anything else is said or the card is no longer the
+    /// newest entry.
+    asked: Option<String>,
 }
 
 impl Log {
@@ -261,13 +275,34 @@ impl Log {
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
-            Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
+            Entry::Confirm { title, what, danger, parts } => Entry::Confirm {
+                title: clean(title),
+                what: clean(what),
+                danger: danger.into_iter().map(clean).collect(),
+                parts: parts.into_iter().map(|p| ConfirmPart { kind: p.kind, label: clean(p.label).replace('\n', " "), text: clean(p.text) }).collect(),
+            },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
+            Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
         self.push_clean(entry);
+    }
+
+    /// A root session paused (`Entry::Paused`). While the newest entry is already the pause of that session its row is
+    /// rewritten: an agent that pauses again and again is one row that says what it waits for now, not a column of them.
+    pub(super) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
+        self.push(Entry::Paused { who: who.to_owned(), project: project.to_owned(), what: what.to_owned() });
+        let newest = self.entries.len() - 1;
+        let Some(before) = newest.checked_sub(1) else { return };
+        let same = match (&self.entries[before], &self.entries[newest]) {
+            (Entry::Paused { who: a, project: b, .. }, Entry::Paused { who: c, project: d, .. }) => a == c && b == d,
+            _ => false,
+        };
+        if same {
+            self.entries.remove(before);
+        }
     }
 
     fn push_clean(&mut self, entry: Entry) {
@@ -312,7 +347,12 @@ impl Log {
                 }
             }
             AetherEvent::Say { text, is_final } => {
-                self.drop_draft();
+                let draft = self.drop_draft();
+                if *is_final {
+                    // The question of the card just above says the card again: the card is enough (S2).
+                    let repeats = self.asked.take().is_some_and(|asked| asked == *text);
+                    if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) { return draft; }
+                }
                 let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
                 if memory_confirmation::question(self.entries.back(), text, *is_final) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
@@ -322,18 +362,20 @@ impl Log {
                 self.drop_draft();
                 self.push(Entry::Tool { tool: tool.clone(), ok: *ok });
             }
-            AetherEvent::Confirm { title, what, danger, .. } => {
+            AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
                 // until the panel knows the engine holds it.
                 self.card = Card::Ask;
-                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone() };
+                self.asked = (!question.is_empty()).then(|| question.clone());
+                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone() };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
             AetherEvent::Cleared => {
                 self.draft = None;
+                self.asked = None;
                 self.entries.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
@@ -767,13 +809,22 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// follows it). It says what will be done, why it is dangerous and how to answer; the exact phrase a dangerous one
 /// needs is drawn as a badge. How it says to answer follows `card` (S14): the words, its keys, that it expired, or
 /// nothing once it was answered.
-fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card: Card) -> Vec<Line<'static>> {
+///
+/// When the engine said the card apart (`parts`, chat-prompts-y-estado S1b) each part is a block of its own instead of
+/// one paragraph: what will be done as plain words, the prompt that will be sent on a surface of its own behind a
+/// lavender bar and under who receives it, the agent's data as quoted rows under what they are; a blank row sets each
+/// quoted block apart.
+fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
     let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("⚠ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
-    rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
+    if parts.is_empty() {
+        rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
+    } else {
+        rows.extend(part_rows(parts, room, on));
+    }
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, on.fg(theme::RUBY).add_modifier(Modifier::BOLD))]));
     let answer = match (card, danger.is_empty()) {
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
@@ -793,6 +844,8 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card:
             None => vec![Span::styled(row, bold)],
         });
     }
+    // A quoted block that closes the card needs no blank row after it.
+    while rows.last().is_some_and(Vec::is_empty) { rows.pop(); }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
     let mut lines = Vec::new();
     if !danger.is_empty() {
@@ -806,6 +859,33 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], inner: usize, card:
         lines.push(Line::from(spans));
     }
     lines
+}
+
+/// The parts of a card as rows `room` cells wide, on the card's own style `on` (an empty row is a blank one). An action
+/// is plain words. A prompt and the agent's data are quoted blocks: a blank row, the label, then every row behind a bar;
+/// the prompt on `PROMPT_BG`, so the text that leaves for an agent is the one block that looks like no other.
+fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    for part in parts {
+        if part.kind == PartKind::Action {
+            rows.extend(last::wrap(&part.text, room).into_iter().map(|l| vec![Span::styled(l, on)]));
+            continue;
+        }
+        let (bar, label, ink) = match part.kind {
+            PartKind::Prompt => (Span::styled("▎ ", on.fg(LAVENDER).bg(PROMPT_BG)), on.fg(LAVENDER), on.bg(PROMPT_BG)),
+            _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(MUTED), on.fg(theme::NEUTRAL)),
+        };
+        // One blank row before the block and one after it; two blocks in a row share theirs.
+        if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
+        rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label.add_modifier(Modifier::BOLD))]));
+        let text_room = room.saturating_sub(bar.width()).max(1);
+        for row in part.text.split('\n').flat_map(|line| if line.is_empty() { vec![String::new()] } else { last::wrap(line, text_room) }) {
+            let pad = " ".repeat(text_room.saturating_sub(cells(&row)));
+            rows.push(vec![bar.clone(), Span::styled(row, ink), Span::styled(pad, ink)]);
+        }
+        rows.push(Vec::new());
+    }
+    rows
 }
 
 /// The card of a root session that finished its task: a gold bar on every row, the check and who finished in bold, the
@@ -827,6 +907,28 @@ fn done_lines(who: &str, project: &str, inner: usize) -> Vec<Line<'static>> {
         spans.extend(row);
         spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
         Line::from(spans)
+    }).collect()
+}
+
+/// What heads the row of a paused session: two bars, the pause sign every player uses, one cell wide everywhere.
+const PAUSED_MARK: &str = "‖ ";
+
+/// The row of a root session that only paused: its mark and who in the neutral tone of a status, then what it waits
+/// for and its project in the muted tone of a notice. No bar, no background and none of the finished card's gold: it
+/// is a state that passes, not news to act on.
+fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<'static>> {
+    let head = format!("{PAUSED_MARK}{who} en pausa");
+    let mut tail = String::new();
+    for part in [what.to_owned(), if project.is_empty() { String::new() } else { format!("proyecto {project}") }] {
+        if !part.is_empty() { tail.push_str(" · "); tail.push_str(&part); }
+    }
+    // The head keeps its tone on the rows it reaches; what follows it is muted.
+    let mut left = head.chars().count();
+    last::wrap(&format!("{head}{tail}"), inner).into_iter().map(|row| {
+        let cut = row.char_indices().nth(left).map_or(row.len(), |(at, _)| at);
+        left = left.saturating_sub(row.chars().count() + 1);
+        let (lead, rest) = row.split_at(cut);
+        Line::from(vec![margin(), Span::styled(lead.to_owned(), base().fg(theme::NEUTRAL)), Span::styled(rest.to_owned(), base().fg(MUTED))])
     }).collect()
 }
 
@@ -861,9 +963,10 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
             }
             vec![Line::from(spans)]
         }
-        Entry::Confirm { title, what, danger } => confirm_lines(title, what, danger, inner, card),
+        Entry::Confirm { title, what, danger, parts } => confirm_lines(title, what, danger, parts, inner, card),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Done { who, project } => done_lines(who, project, inner),
+        Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.

@@ -51,6 +51,8 @@ fn approve_shows_the_agents_screen_and_presses_enter_only_after_the_yes() {
     r.run("approve build");
     let entries = r.entries();
     assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("pulsar Enter en ") && what.contains("│ compilando") && what.contains("│ listo"))), "{entries:?}");
+    // chat-prompts-y-estado S1b: the screen is a part of its own, its lines as the agent drew them.
+    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { parts, .. } if parts.iter().any(|p| p.kind == crate::aether::PartKind::Data && p.text.ends_with("compilando\nlisto")))), "{entries:?}");
     assert!(r.panel.asking());
     assert!(r.writes().is_empty() && r.audit("term_key").is_empty(), "nothing pressed or audited before the yes");
     r.say("sí");

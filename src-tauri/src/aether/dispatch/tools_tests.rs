@@ -348,6 +348,11 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     assert!(!r.t.root.join("proj-worktrees").exists());
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains(task) && what.contains("gpt-6.2-astra")));
+    // chat-prompts-y-estado S1a: the plan and the task are also said apart, the task under who receives it.
+    let AetherEvent::Confirm { parts, .. } = r.aether.launch_approval().unwrap().card else { unreachable!() };
+    let [plan, sent] = parts.as_slice() else { panic!("{parts:?}") };
+    assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("crear un worktree aislado en ") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
+    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == task && sent.label.starts_with("Tarea para "), "{sent:?}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(r.t.root.join("proj-worktrees").exists());
     assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"gpt-6.2-astra\")/None/None"));

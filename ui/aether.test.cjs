@@ -231,7 +231,8 @@ test('a question gets quick Sí/No shortcuts that just type the answer; a danger
   const t = view();
   await t.mount();
   t.v.onEvent({ type: 'confirm', title: 'Mensaje', what: 'escribir en gentle-shell: «pasa los tests»', danger: [], expiresAt: 1 });
-  assert.equal(t.all('ae-confirm')[0].textContent, '¿escribir en gentle-shell: «pasa los tests»?');
+  assert.equal(t.v.state().thread.at(-1).text, '¿escribir en gentle-shell: «pasa los tests»?');
+  assert.equal(t.q('ae-cf-action').textContent, 'escribir en gentle-shell: «pasa los tests»', 'drawn as a card that says what it would do');
   const chips = t.all('ae-chip');
   assert.deepEqual(chips.map(c => c.textContent), ['Sí', 'No']);
   fire(chips[0], 'click'); await settle();
@@ -239,8 +240,9 @@ test('a question gets quick Sí/No shortcuts that just type the answer; a danger
   assert.equal(t.q('ae-quick').hidden, true);
   t.v.onEvent({ type: 'confirm', title: 'Peligro', what: 'git push --force', danger: ['red'], expiresAt: 1 });
   assert.equal(t.q('ae-quick').hidden, true, 'no shortcut for something that needs the exact phrase');
-  assert.equal(t.all('ae-confirm-danger').length, 1);
-  assert.match(t.all('ae-confirm-danger')[0].textContent, /^⚠ git push --force/);
+  assert.equal(t.all('ae-cf').filter(c => c.dataset.tone === 'danger').length, 1);
+  assert.equal(t.v.state().thread.at(-1).text, '⚠ git push --force');
+  assert.equal(t.all('ae-cf-action').at(-1).textContent, 'git push --force');
 });
 
 test('a failed turn is reported and unlocks the bar; "Parar todo" stops it and says so', async () => {

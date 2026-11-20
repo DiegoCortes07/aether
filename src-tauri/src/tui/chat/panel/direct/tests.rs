@@ -151,7 +151,10 @@ fn send_shows_the_card_and_types_only_after_the_users_yes_without_the_model() {
     r.run("send build corre los tests");
     let entries = r.entries();
     assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { what, .. } if what.contains("corre los tests"))), "{entries:?}");
-    assert!(entries.iter().any(|e| matches!(e, Entry::Aether { text, .. } if text.starts_with("Para esto necesito tu OK"))), "{entries:?}");
+    // chat-prompts-y-estado S1b, S2: the card says the text it sends apart, and the question AETHER says after the
+    // card, which repeats it, is not drawn again.
+    assert!(entries.iter().any(|e| matches!(e, Entry::Confirm { parts, .. } if parts.iter().any(|p| p.kind == crate::aether::PartKind::Prompt && p.text == "corre los tests"))), "{entries:?}");
+    assert!(!entries.iter().any(|e| matches!(e, Entry::Aether { text, .. } if text.starts_with("Para esto necesito tu OK"))), "{entries:?}");
     assert!(r.panel.asking(), "the question waits for the user's answer");
     assert!(r.writes().is_empty() && r.audit("term_write").is_empty(), "nothing typed, nothing audited before the yes");
     r.say("sí");

@@ -204,7 +204,7 @@ fn chat() -> Panel {
     for event in [
         AetherEvent::Tool { tool: "git branch --merged".into(), ok: true, summary: String::new() },
         AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: String::new() },
-        AetherEvent::Confirm { title: "Borrar la rama feat/old".into(), what: "git branch -D feat/old".into(), danger: vec!["no se puede deshacer".into()], expires_at: 0 },
+        AetherEvent::Confirm { title: "Borrar la rama feat/old".into(), what: "git branch -D feat/old".into(), danger: vec!["no se puede deshacer".into()], parts: vec![], question: String::new(), expires_at: 0 },
     ] {
         tx.send(event).unwrap();
     }

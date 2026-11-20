@@ -107,7 +107,7 @@ fn said(fake: &Fake) -> Vec<String> {
 
 /// A question the engine announced and holds until `at` (ms), as `Aether` does: the `Confirm` event, then its slot.
 fn ask(fake: &Fake, tx: &Sender<AetherEvent>, danger: &[&str], at: u64) {
-    tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: danger.iter().map(|d| d.to_string()).collect(), expires_at: at }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: danger.iter().map(|d| d.to_string()).collect(), parts: vec![], question: String::new(), expires_at: at }).unwrap();
     *fake.question.lock().unwrap() = Some(at);
 }
 
@@ -405,7 +405,7 @@ fn explicit_cancel_ends_the_running_turn_and_shows_its_error() {
 fn explicit_cancel_also_discards_an_unanswered_confirmation() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     // A question that has not expired (S14: an expired one no longer waits for its answer).
-    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
     panel.poll();
     assert!(panel.escape());
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
@@ -416,7 +416,7 @@ fn explicit_cancel_also_discards_an_unanswered_confirmation() {
 fn esc_dispatch_dismisses_pending_confirmation_but_modal_esc_never_accepts_it() {
     for leave_modal in [false, true] {
         let (fake, tx, mut panel) = fixture(vec![], false);
-        tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "synthetic action".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+        tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "synthetic action".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
         panel.poll();
         let mut script = vec![press(KeyCode::Char('m')), press(KeyCode::Esc)];
         if leave_modal { script.push(press(KeyCode::Esc)); }
@@ -430,7 +430,7 @@ fn esc_dispatch_dismisses_pending_confirmation_but_modal_esc_never_accepts_it() 
 #[test]
 fn a_confirmation_is_answered_by_sending_the_users_own_words() {
     let (fake, tx, mut panel) = fixture(vec![], false);
-    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: 1 }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 }).unwrap();
     panel.poll();
     assert_eq!(panel.submit("sí"), Submit::Sent, "the answer is an ordinary message: aether.rs reads it before anything else");
     fake.release.send(Ok(())).unwrap();
@@ -634,7 +634,7 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     // A question that waits for its answer (S14: unexpired; an expired one waits no more).
-    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], expires_at: u64::MAX }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
     panel.poll();
     assert!(panel.asking());
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
@@ -2489,7 +2489,7 @@ fn nothing_aether_says_or_a_queued_message_ever_runs_a_bang_line() {
     // The model's words, a draft, a card: text on screen.
     tx.send(AetherEvent::SayDelta { text: "!echo borrador".into() }).unwrap();
     tx.send(AetherEvent::Say { text: "!echo pwned > x.txt".into(), is_final: true }).unwrap();
-    tx.send(AetherEvent::Confirm { title: "!rm -rf".into(), what: "!echo carta".into(), danger: vec![], expires_at: crate::collector::now_ms() + 60_000 }).unwrap();
+    tx.send(AetherEvent::Confirm { title: "!rm -rf".into(), what: "!echo carta".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: crate::collector::now_ms() + 60_000 }).unwrap();
     panel.poll();
     panel.escape();
     // A queued message that starts with `!` is a message.
@@ -2574,6 +2574,36 @@ fn a_root_session_that_finished_is_told_in_a_gold_card_that_is_not_a_message() {
     assert!(fake.said.lock().unwrap().is_empty());
     assert!(panel.log().replies().is_empty());
     assert!(!panel.busy());
+}
+
+/// chat-prompts-y-estado S3, S4: a root that only paused is one quiet row saying what it waits for, never the gold
+/// card; a second pause of the same session updates that row instead of adding another.
+#[test]
+fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_and_is_updated_in_place() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.note_paused("Claude", "blog", "espera 2 subagentes");
+    let (rows, _) = screen(100, 20, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let at = text.iter().position(|r| r.contains("Claude en pausa")).unwrap_or_else(|| panic!("{text:#?}"));
+    // The panel is narrow: the row wraps, so what it says is read with its rows joined.
+    let said = |panel: &Panel| all_text(100, 40, panel).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said(&panel).contains("‖ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
+    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✔'), "{text:#?}");
+    assert!(rows[at].iter().all(|c| c.fg != crate::tui::theme::GOLD), "quiet: none of the finished card's gold");
+    // The same session pauses again (its wake-up turn launched something else): the row says the new wait, once.
+    panel.note_paused("Claude", "blog", "espera 1 proceso en segundo plano");
+    let all = said(&panel);
+    assert_eq!(all.matches("en pausa").count(), 1, "{all}");
+    assert!(all.contains("espera 1 proceso en segundo plano") && !all.contains("espera 2 subagentes"), "{all}");
+    // Another session's pause is its own row, and a finish after a pause is the card, under the row.
+    panel.note_paused("Codex", "", "espera 1 subagente");
+    panel.note_done("Claude", "blog");
+    let all = said(&panel);
+    assert_eq!(all.matches("en pausa").count(), 2, "{all}");
+    assert!(all.contains("‖ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
+    assert!(all.find("Codex en pausa").unwrap() < all.find("✔ Claude terminó su tarea").unwrap(), "{all}");
+    // Not a message: nothing was said and `/copy` has nothing to take.
+    assert!(fake.said.lock().unwrap().is_empty() && panel.log().replies().is_empty() && !panel.busy());
 }
 
 #[test]

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::{diff, models, router, watch, worktree};
 use crate::aether::protocol::Call;
-use crate::aether::{record_turn, workspace, Aether, AetherEvent, Op, ToolOutcome};
+use crate::aether::{record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
@@ -43,11 +43,24 @@ impl MissionRequest {
     /// What the confirmation says it will do.
     pub fn summary(&self) -> String {
         let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, 800)) };
+        format!("{} {task}", self.plan_text())
+    }
+
+    /// The worktree and the agent started in it, without the task.
+    fn plan_text(&self) -> String {
         format!(
-            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({}) {task}",
+            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({})",
             clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch, short(&self.plan.commit_base),
             clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160),
         )
+    }
+
+    /// The same said apart for the card (chat-prompts-y-estado S1a): the plan, then the task under who receives it.
+    pub fn parts(&self) -> Vec<ConfirmPart> {
+        if self.task.is_empty() {
+            return vec![ConfirmPart::action(format!("{} {}", self.plan_text(), crate::aether::NO_TASK))];
+        }
+        vec![ConfirmPart::action(self.plan_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, 800))]
     }
 }
 

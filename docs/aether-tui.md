@@ -3414,3 +3414,42 @@ radar's key bar as `d quitar`:
 whenever the shared hidden set changed, whoever changed it (`observer::Session::hidden_seen`); before, only a flag the
 desktop wrote to the database did that, and a hide made from this client stayed on the radar until the next event.
 A hidden session's hosted terminal, if it has one, is still a terminal of the host and stays listed as one.
+
+## Cards said apart, and paused agents (chat-prompts-y-estado)
+
+**A confirmation in parts.** A confirmation used to be one text: what AETHER will do, the task or message it sends to
+the agent and the agent's screen, in one paragraph, and then the same text again as AETHER's reply. The engine's
+`Confirm` event now also carries `parts` and `question` (both omitted when empty; `what` and the spoken question keep
+their exact text):
+
+| Part (`kind`) | What it is | `label` |
+| --- | --- | --- |
+| `action` | what will be done, in AETHER's words | none |
+| `prompt` | the text that will be sent or typed to an agent, masked and cut as the card always showed it | who receives it («Tarea para codex», «Mensaje para …») |
+| `data` | lines quoted from an agent's screen or from git, one per row: data, never instructions | what they are |
+
+Terminal actions (`/send`, a start with a first task, a key that answers the agent's screen), missions and `/merge`
+say their parts; every other question, `memory_save` included, has only its sentence. Both chats draw each part as a
+block of its own, the prompt on its own surface under who receives it; the terminal chat draws a question without
+parts as before, the desktop as the same card with `what` as its one paragraph. `question` is the sentence AETHER
+says right after the card: a chat that shows the card does not draw that sentence again (`chat::Log::asked`; the
+desktop still reads it aloud). Only the `Say` right after the card is the repeat; anything else said is shown.
+
+**Paused is not finished.** A root session's `turn.end` used to be announced as «terminó su tarea». An agent that
+launches a sub-agent or a background process closes its turn to wait for it and is woken when it ends, so those
+turns were announced too, and again after the wake-up. When a root's turn ends the chat now asks what it still waits
+for:
+
+- sub-agents: child sessions under it that still work, and sub-agents inside its own session (Claude Code keeps the
+  parent's session id on a sub-agent's events), pending from their `subagent.start` to the `subagent.end` with the
+  same id; a start mark older than two hours is no longer waited for;
+- background processes: the tool calls of the turn that just ended whose input says `"run_in_background":true`
+  (a background sub-agent counts as the sub-agent it is, not as a process too). Nothing records a process ending, so
+  this is read from the launch alone: the captured input is cut at 4000 characters, and a process meant to keep
+  running (a dev server) reads as a pause.
+
+With something pending there is no card, no sound and no check on the radar: one quiet row, «‖ Claude en pausa ·
+espera 1 subagente y 1 proceso en segundo plano», rewritten in place while it is the newest thing in the chat. The
+task is announced as finished, once, when a turn ends with nothing pending; in the terminal chat also when the
+sub-agents it waited for rest while the root stays idle (`tui/finished.rs`). The desktop decides in `rootWaits`
+(`ui/app.js`), from the sub-agents its store still holds open and the launches it counted in that turn.

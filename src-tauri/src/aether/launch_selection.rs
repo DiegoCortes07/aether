@@ -129,7 +129,7 @@ impl Aether {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
         let launch = launch::validate(program, model, effort.as_deref().unwrap_or_default(), profile.unwrap_or_default())?;
-        let (pending, title, what, expires_at) = match &mut request {
+        let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task } => {
                 raw.launch = launch;
                 let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
@@ -139,7 +139,8 @@ impl Aether {
                 for risk in gate { if !danger.contains(&risk) { danger.push(risk); } }
                 let title = clean(&proposal.title, 120);
                 let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK));
-                (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, expires_at)
+                let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[]);
+                (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, parts, expires_at)
             }
             Request::Mission(m) => {
                 m.launch = launch;
@@ -148,7 +149,8 @@ impl Aether {
                 let what = format!("{}{}", op_summary(&op), op_details(&op));
                 let expires_at = crate::collector::now_ms() + QUESTION_MS;
                 let title = op.kind().into();
-                (Pending::Op { op, danger: danger.clone(), expires_at }, title, what, expires_at)
+                let parts = op_parts(&op);
+                (Pending::Op { op, danger: danger.clone(), expires_at }, title, what, parts, expires_at)
             }
         };
         let mut slot = self.pending.lock().unwrap();
@@ -157,7 +159,8 @@ impl Aether {
             if let Pending::Action { token, .. } = pending { self.assistant.withdraw_unshown_action(&token); }
             return Err(STALE.into());
         }
-        let card = AetherEvent::Confirm { title, what, danger: danger.clone(), expires_at };
+        // No `question`: this card is published by the screen once the picker closes, with nothing said after it.
+        let card = AetherEvent::Confirm { title, what, danger: danger.clone(), parts, question: String::new(), expires_at };
         *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card }), Box::new(pending)));
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
