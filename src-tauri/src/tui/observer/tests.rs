@@ -2,7 +2,7 @@ use super::*;
 use crate::model::{Agent, AgentEvent, Kind};
 use crate::observer::api::{HostFacts, HostStatus};
 use crate::observer::cli::label;
-use crate::observer::mirror::Status;
+use crate::observer::mirror::{query, Query, Status};
 use crate::observer::ownership::Ownership;
 use crate::observer::server::serve;
 use crate::observer::startup::{LaunchFailure, LaunchResult};
@@ -673,6 +673,12 @@ fn an_observer_without_a_feed_leaves_the_sessions_coverage_empty() {
     std::thread::scope(|s| {
         let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None }, &stop));
         let _guard = StopOnDrop(&stop);
+        // A missed first usage poll waits ten seconds, racing the facts assertion's deadline.
+        // Synchronize with the real server, without changing either production or test timeouts.
+        wait_until("test observer ready", || matches!(
+            query(&label(&root), Query::Status, Duration::from_millis(500)),
+            Ok(crate::observer::api::Response::Status { .. })
+        ));
         let mut session = start(&root, |_| LaunchResult::Running);
         wait_until("facts, so Status was answered", || !view_json(&session)["observer"].is_null());
         assert!(session.chat_feed().lock().unwrap().is_empty(), "absent is unknown, never an invented stream");
