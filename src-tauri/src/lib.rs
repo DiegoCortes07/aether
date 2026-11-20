@@ -286,6 +286,12 @@ fn aether_engine_get(state: tauri::State<AppState>) -> assistant::engine::Engine
     state.assistant.engine_info()
 }
 
+/// Latest backend chat timing only; no prompt, response, credential or project content.
+#[tauri::command]
+fn aether_latency(state: tauri::State<AppState>) -> Option<aether::latency::TurnLatency> {
+    state.aether.latency()
+}
+
 /// Chooses the engine ("auto", "deepseek" or "agy") and the fallback; the change is audited.
 #[tauri::command]
 fn aether_engine_set(state: tauri::State<AppState>, engine: String, fallback: bool) -> Result<assistant::engine::EngineInfo, String> {
@@ -1094,6 +1100,7 @@ pub fn run() {
             observer_stop,
             get_deepseek_usage,
             aether_engine_get,
+            aether_latency,
             aether_engine_set,
             deepseek_key_status,
             deepseek_key_set,

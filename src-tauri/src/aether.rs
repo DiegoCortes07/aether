@@ -181,6 +181,7 @@ mod response;
 mod projects;
 mod snapshot;
 mod context;
+pub mod latency;
 #[cfg(test)]
 mod context_tests;
 mod project_state;
@@ -211,6 +212,7 @@ pub struct Aether {
     pending: Mutex<Option<Pending>>,
     /// The engine the user was last told about, so a change (or a hop) is announced and a steady engine is not.
     last_engine: Mutex<Option<&'static str>>,
+    latency: latency::State,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`), for good: only a
@@ -514,7 +516,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -553,7 +555,12 @@ impl Aether {
         self.conversation.lock().unwrap().as_ref().map(|b| b.current.clone())
     }
 
-    fn emit(&self, e: AetherEvent) { (self.sink)(&e); }
+    fn emit(&self, e: AetherEvent) {
+        if matches!(&e, AetherEvent::Say { text, .. } | AetherEvent::SayDelta { text } if !text.trim().is_empty()) {
+            self.latency.observe(false);
+        }
+        (self.sink)(&e);
+    }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak(&self, text: &str, is_final: bool) {
@@ -568,6 +575,9 @@ impl Aether {
         if let Some(m) = self.assistant.memory() { let _ = record_turn(&m, self.conversation_key().as_ref(), "aether", &text, crate::collector::now_ms()); }
         self.emit(AetherEvent::Say { text, is_final });
     }
+
+    /// Latest backend turn timing, without prompt or response content.
+    pub fn latency(&self) -> Option<latency::TurnLatency> { self.latency.snapshot() }
 
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
@@ -650,6 +660,7 @@ impl Aether {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
+        let _latency = self.latency.start();
         let user: String = user.chars().take(USER_CHARS).collect();
         self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
@@ -810,12 +821,7 @@ impl Aether {
             let base = build_prompt(&world, history, user, notice, true).len() + plan.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
-            let mut extractor = protocol::SayStreamExtractor::new();
-            let (mut attempt, mut used) = engine.complete_streaming(&prompt, &self.stop, sticky, &mut |chunk| {
-                extractor.push(chunk, &mut |text| {
-                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                });
-            });
+            let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
             let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
@@ -826,12 +832,7 @@ impl Aether {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                let mut retry_extractor = protocol::SayStreamExtractor::new();
-                (attempt, used) = engine.complete_streaming(&again, &self.stop, Some(used.engine), &mut |chunk| {
-                    retry_extractor.push(chunk, &mut |text| {
-                        self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                    });
-                });
+                (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));

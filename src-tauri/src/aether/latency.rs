@@ -1,0 +1,111 @@
+//! Backend milestones only; neither tokenization nor frontend paint is observable here.
+use serde::Serialize;
+use std::{sync::Mutex, thread::ThreadId, time::Instant};
+use super::{Aether, AetherEvent, AssistantError, MAX_STEPS};
+use crate::assistant::{ProviderReply, engine::{EngineSnapshot, EngineUse}};
+
+fn elapsed(start: Instant) -> u64 { start.elapsed().as_millis() as u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLatency {
+    pub in_progress: bool,
+    pub elapsed_ms: u64,
+    pub first_chunk_ms: Option<u64>,
+    pub first_visible_event_ms: Option<u64>,
+    pub call_chains: Vec<CallChain>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallChain {
+    pub step: usize,
+    pub retry: bool,
+    pub prompt_bytes: usize,
+    pub elapsed_ms: u64,
+    pub first_chunk_ms: Option<u64>,
+    pub engine: &'static str,
+    pub fell_back_from: Option<&'static str>,
+    pub provider_error: Option<&'static str>,
+}
+
+struct Active {
+    started: Instant,
+    owner: ThreadId,
+    timing: TurnLatency,
+}
+
+#[derive(Default)]
+pub(super) struct State(Mutex<Option<Active>>);
+pub(super) struct TurnGuard<'a>(&'a State);
+
+impl State {
+    pub(super) fn start(&self) -> TurnGuard<'_> {
+        *self.0.lock().unwrap() = Some(Active {
+            started: Instant::now(),
+            owner: std::thread::current().id(),
+            timing: TurnLatency { in_progress: true, elapsed_ms: 0, first_chunk_ms: None,
+                first_visible_event_ms: None, call_chains: Vec::new() },
+        });
+        TurnGuard(self)
+    }
+
+    pub(super) fn snapshot(&self) -> Option<TurnLatency> {
+        let slot = self.0.lock().unwrap();
+        let active = slot.as_ref()?;
+        let mut timing = active.timing.clone();
+        if timing.in_progress { timing.elapsed_ms = elapsed(active.started); }
+        Some(timing)
+    }
+
+    pub(super) fn observe(&self, chunk: bool) {
+        let mut slot = self.0.lock().unwrap();
+        let Some(active) = slot.as_mut() else { return };
+        // A background notification belongs to another operation, not to this chat turn.
+        if !active.timing.in_progress || active.owner != std::thread::current().id() { return; }
+        let ms = elapsed(active.started);
+        let first = if chunk { &mut active.timing.first_chunk_ms } else { &mut active.timing.first_visible_event_ms };
+        first.get_or_insert(ms);
+    }
+
+    fn record(&self, chain: CallChain) {
+        if let Some(active) = self.0.lock().unwrap().as_mut() {
+            if active.timing.in_progress && active.timing.call_chains.len() < MAX_STEPS * 2 {
+                active.timing.call_chains.push(chain);
+            }
+        }
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.0.0.lock().unwrap().as_mut() {
+            active.timing.elapsed_ms = elapsed(active.started);
+            active.timing.in_progress = false;
+        }
+    }
+}
+
+impl Aether {
+    /// Measure an engine chain (including its optional fallback), without changing its callbacks.
+    pub(super) fn measured_call(&self, engine: &EngineSnapshot, prompt: &str,
+        sticky: Option<&'static str>, step: usize, retry: bool,
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        let mut extractor = super::protocol::SayStreamExtractor::new();
+        let started = Instant::now();
+        let mut first_chunk_ms = None;
+        let (result, used) = engine.complete_streaming(prompt, &self.stop, sticky, &mut |chunk| {
+            if !chunk.is_empty() && first_chunk_ms.is_none() {
+                first_chunk_ms = Some(elapsed(started));
+                self.latency.observe(true);
+            }
+            extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
+        });
+        self.latency.record(CallChain {
+            step, retry, prompt_bytes: prompt.len(), elapsed_ms: elapsed(started), first_chunk_ms,
+            engine: used.engine, fell_back_from: used.fell_back_from,
+            provider_error: result.as_ref().err().map(|error| error.code),
+        });
+        (result, used)
+    }
+}

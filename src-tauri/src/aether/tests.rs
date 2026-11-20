@@ -1,4 +1,5 @@
 use super::*;
+mod latency_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};

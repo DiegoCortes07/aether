@@ -1,5 +1,7 @@
 # Aether chat: context, cache eligibility and latency audit
 
+Follow-up from merged main: [backend chat latency observations](perf-chat-latency.md).
+
 Aether already bounded history and most tool output. Its static instructions were
 already deterministic. This change strengthens the **final prompt boundary**,
 places retained history before volatile world state, and exposes truthful
