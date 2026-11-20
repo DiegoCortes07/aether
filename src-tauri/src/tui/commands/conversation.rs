@@ -80,28 +80,28 @@ impl Conv {
     }
 }
 
-/// `/cost`: what this process spent, per provider, and the quota the providers report. `deepseek` is the spend log's
-/// split per model since this TUI started (`SpendLog::by_model`: only models that answered); `engine` the line of the
-/// provider that answers now; `quota` the brief AETHER's world reads (its first line is the model's header and is not
-/// shown). DeepSeek's total comes first and each model's row under it, every cost an upper bound. Nothing is invented:
-/// a provider that reports nothing is said to, and DeepSeek without calls says it has none.
-pub(crate) fn cost_text(deepseek: &[(String, crate::assistant_deepseek::AetherSpend)], engine: &str, quota: Option<&str>) -> (String, String) {
+/// `/cost`: unified process usage, separate DeepSeek peak-rate estimates, and known quota.
+pub(crate) fn cost_text(deepseek: &[(String, crate::assistant_deepseek::AetherSpend)], providers: &[crate::assistant::usage::ProviderUsage], engine: &str, quota: Option<&str>) -> (String, String) {
     use crate::assistant_deepseek::AetherSpend;
     let spent = |s: &AetherSpend| {
         let calls = if s.calls == 1 { "1 llamada".to_owned() } else { format!("{} llamadas", s.calls) };
-        format!("{calls} · {} tokens de entrada ({} en caché) · {} de salida · ≈ {:.4} US$ como máximo", s.input, s.cache_hit, s.output, s.est_usd)
+        format!("{calls} · ≈ {:.4} US$ como máximo", s.est_usd)
     };
     let total = deepseek.iter().fold(AetherSpend::default(), |t, (_, s)| AetherSpend {
-        calls: t.calls + s.calls, input: t.input + s.input, output: t.output + s.output, cache_hit: t.cache_hit + s.cache_hit, est_usd: t.est_usd + s.est_usd,
+        calls: t.calls + s.calls, est_usd: t.est_usd + s.est_usd, ..AetherSpend::default()
     });
     let mut lines = vec!["Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).".to_owned()];
     if total.calls == 0 {
         lines.push("DeepSeek: ninguna llamada en este proceso todavía.".to_owned());
     } else {
-        lines.push(format!("DeepSeek (todos sus modelos juntos): {} (a precios de hora punta)", spent(&total)));
+        lines.push(format!("DeepSeek (coste estimado, todos sus modelos): {} (a precios de hora punta)", spent(&total)));
         lines.extend(deepseek.iter().filter(|(_, s)| s.calls > 0).map(|(model, s)| format!("  {}: {}", crate::assistant::clean(model, 60), spent(s))));
     }
-    lines.push("AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).".to_owned());
+    if providers.is_empty() {
+        lines.push("Uso por proveedor: sin datos en este proceso.".to_owned());
+    } else {
+        lines.extend(providers.iter().map(|p| format!("{} ({}): {}", provider_label(&p.provider), crate::assistant::clean(&p.model, 60), usage_line(&p.totals))));
+    }
     lines.push(format!("Responde ahora: {}", engine.strip_prefix("Proveedor: ").unwrap_or(engine)));
     match quota.map(|q| q.lines().skip(1).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>()).filter(|l| !l.is_empty()) {
         Some(rows) => {
@@ -111,6 +111,41 @@ pub(crate) fn cost_text(deepseek: &[(String, crate::assistant_deepseek::AetherSp
         None => lines.push("Cuota: sin datos en este proceso.".to_owned()),
     }
     ("Consumo de este proceso".to_owned(), lines.join("\n"))
+}
+
+fn provider_label(name: &str) -> &str {
+    match name { "agy" => "AGY", "claude" => "Claude", "openai" => "OpenAI", "deepseek" => "DeepSeek", other => other }
+}
+
+/// One provider's unified usage in words. A count the provider did not report is said to be missing (never shown as 0), and a sum that
+/// only some calls could contribute to says how many did. The elapsed time is AETHER's own measurement, not the provider's.
+fn usage_line(t: &crate::assistant::usage::UsageTotals) -> String {
+    let calls = if t.calls == 1 { "1 llamada".to_owned() } else { format!("{} llamadas", t.calls) };
+    let u = &t.usage;
+    let c = &t.coverage;
+    let field = |label: &str, value: Option<u64>, covered, unit: &str| {
+        let mut text = match value {
+            Some(n) => format!("{label}: {n}{unit}"),
+            None if covered > 0 => format!("{label}: desbordado"),
+            None => format!("{label}: sin datos"),
+        };
+        if covered > 0 && covered < t.calls {
+            text.push_str(&format!(" (parcial: {covered}/{})", t.calls));
+        }
+        text
+    };
+    let mut parts = vec![calls,
+        field("entrada", u.input, c.input_tokens, ""),
+        field("salida", u.output, c.output_tokens, ""),
+        field("leídos de caché", u.cache_read, c.cache_read_tokens, ""),
+        field("escritos en caché", u.cache_write, c.cache_creation_tokens, ""),
+        field("sin caché", u.cache_miss, c.cache_miss_tokens, ""),
+        field("tiempo total", u.elapsed_ms, c.elapsed_ms, " ms"),
+    ];
+    if let Some(percent) = t.cache_hit_percent() {
+        parts.push(format!("tasa de caché: {percent:.0} % ({}/{} pares válidos)", t.cache_hit_calls, t.calls));
+    }
+    parts.join(" · ")
 }
 
 /// The content of the last fenced code block of `text` (`/copy código`, and `Y` in the radar, terminal-manager S5): the

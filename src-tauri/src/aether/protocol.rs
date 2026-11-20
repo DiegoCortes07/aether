@@ -218,6 +218,8 @@ impl SayStreamExtractor {
                 SayState::Start => {
                     let trimmed = self.buf.trim_start();
                     if trimmed.is_empty() { return; }
+                    // A chunk boundary can split the opening fence. Don't commit to plain text yet.
+                    if matches!(trimmed, "`" | "``") { return; }
                     if trimmed.starts_with("```") {
                         if let Some(nl) = trimmed.find('\n') {
                             self.buf = trimmed[nl + 1..].to_owned();
@@ -325,6 +327,17 @@ mod tests {
     fn streams_json_say_across_chunk_and_escape_boundaries_without_leaking_calls() {
         let chunks = ["```json\n", "{\"sa", "y\": \"Ho", "la\\nmundo\\u0021 \\\"ok\\\"\"", ", \"calls\":[{\"tool\":\"x\"}]}"];
         assert_eq!(collect(&chunks), "Hola\nmundo! \"ok\"");
+    }
+
+    #[test]
+    fn split_opening_json_fence_keeps_calls_out_of_the_draft() {
+        let envelope = r#"{"say":"Hola","calls":[{"tool":"example","args":{"note":"not for draft"}}]}"#;
+        for (first, rest) in [("`", "``"), ("``", "`")] {
+            let tail = format!("{rest}json\n{envelope}\n```");
+            assert_eq!(parse_reply(&format!("{first}{tail}")).say, "Hola");
+            assert_eq!(collect(&[first, &tail]), "Hola");
+        }
+        assert_eq!(collect(&["`", "literal`"]), "`literal`");
     }
 
     #[test]

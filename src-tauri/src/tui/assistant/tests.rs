@@ -14,7 +14,7 @@ impl Provider for Seq {
         self.prompts.lock().unwrap().push(prompt.to_owned());
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "seq".into() })
+        Ok(ProviderReply { response: r, model: "seq".into(), usage: None })
     }
 }
 
@@ -566,7 +566,7 @@ fn a_provider_chosen_in_the_chat_is_saved_audited_and_reported_and_a_refusal_cha
         assert_eq!(audited(&db), 1, "{refused:?} writes no audit row");
         assert!(panel.note().is_some_and(|n| n != note), "{refused:?} is answered, never shown as applied");
     }
-    assert!(panel.note().unwrap().contains("deepseek|auto|agy|claude|openai"), "usage names every valid choice");
+    assert!(panel.note().unwrap().contains("auto | deepseek | agy | claude | openai | anthropic-api | openai-api"), "usage names every valid choice");
     for chosen in ["openai", "CLAUDE"] {
         let before = audited(&db);
         panel.set_provider(chosen);

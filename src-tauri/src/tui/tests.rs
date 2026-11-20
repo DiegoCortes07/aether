@@ -2202,7 +2202,7 @@ impl crate::assistant::Provider for Silent {
     fn model(&self) -> String { "silent".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into(), usage: None })
     }
 }
 
@@ -2366,7 +2366,7 @@ impl crate::assistant::Provider for Held {
         while !self.0.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into(), usage: None })
     }
 }
 
@@ -2787,7 +2787,7 @@ fn an_unknown_word_draws_no_popup_and_the_line_stays_a_normal_one() {
 #[test]
 fn a_complete_word_shows_its_usage_in_one_row_and_a_command_without_arguments_shows_nothing() {
     let text = typed_screen(80, 24, "/provider ");
-    assert!(text.contains("Comandos") && text.contains("/provider <deepseek|auto|agy|claude|openai>"), "{text}");
+    assert!(text.contains("Comandos") && text.contains("/provider <motor>"), "{text}");
     assert!(!text.contains(ABOUTS[1]), "one row only:\n{text}");
     assert!(typed_screen(80, 24, "/model ").contains("/model <nombre>"), "T3: /model takes a name now");
 }
@@ -2836,7 +2836,7 @@ fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
     events.extend([press(KeyCode::Tab), ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(text.lines().last().map(input_part).unwrap().contains("/provider "), "{text}");
-    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "the usage takes the list's place:\n{text}");
+    assert!(text.contains("/provider <motor>"), "the usage takes the list's place:\n{text}");
 }
 
 #[test]
@@ -2859,7 +2859,7 @@ fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
 {text}");
     assert!(text.lines().last().map(input_part).unwrap().contains("/provider "), "the line was completed:
 {text}");
-    assert!(text.contains("/provider <deepseek|auto|agy|claude|openai>"), "and the hint row follows:
+    assert!(text.contains("/provider <motor>"), "and the hint row follows:
 {text}");
 }
 
@@ -3203,7 +3203,7 @@ impl crate::assistant::Provider for CountingReadiness {
     fn model(&self) -> String { "counting".into() }
     fn readiness(&self) -> Result<(), String> { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) }
     fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into(), usage: None })
     }
 }
 
@@ -3549,7 +3549,9 @@ fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
 #[test]
 fn the_help_note_lists_effort_next_to_model() {
     let text = bare_chat_screen(command("zzz"));
-    assert!(text.contains("/model <nombre>") && text.contains("/effort <nivel>"), "{text}");
+    let model = text.find("/model").expect("model command is visible");
+    let effort = text.find("/effort <nivel>").expect("effort command and argument are visible");
+    assert!(model < effort && text[model..effort].contains("<nombre>"), "model argument may wrap but must precede effort: {text}");
 }
 
 // ---- T6 (S2, S6): bare `/effort` opens a picker modal, the text forms stay -----------------------------------------
@@ -5232,7 +5234,7 @@ mod terminal_management {
         fn readiness(&self) -> Result<(), String> { Ok(()) }
         fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into(), usage: None })
         }
     }
 
@@ -5760,6 +5762,81 @@ fn prompt_guardar_saves_the_last_line_of_the_input_history_and_prompt_name_puts_
     let (frame, said) = rooted_run(&root.0, typed_line("/prompt saludo"));
     assert!(said.is_empty(), "nothing is sent: {said:?}");
     assert!(frame.lines().last().map(input_part).unwrap().contains("❯ hola mundo"), "the prompt is in the input: {frame}");
+}
+
+#[test]
+fn direct_api_prompt_policy_preserves_saved_shell_lines() {
+    for after_api in [false, true] {
+        let (root, db, panel) = key_chat(&Arc::new(FakeStore::default()));
+        let runner = Arc::new(LoopShell { calls: Default::default(), hold: false });
+        let panel = panel.with_shell(runner.clone(), shell::TIMEOUT);
+        let mut script = vec![None, Some(press(KeyCode::Char('i'))), None];
+        if after_api {
+            script.extend(typed_line("/provider openai-api"));
+            script.extend(typed_line("private synthetic input"));
+        }
+        script.extend(typed_bang("echo fixture"));
+        script.extend(typed_line("/prompt guardar local"));
+        script.extend([None, Some(scripted_quit())]);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        run_loop_chat(&mut terminal, slow_scripted(script), || None, |_| None,
+            Some(panel), || {}, || {}).unwrap();
+        assert_eq!(std::fs::read_to_string(root.0.join("prompts/local.md")).unwrap(), "!echo fixture");
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert_eq!(stored_turns(&db), (0, 0));
+    }
+}
+
+#[test]
+fn direct_api_prompt_save_cannot_be_enabled_by_switching_to_agy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Observed(Arc<AtomicUsize>);
+    impl crate::assistant::Provider for Observed {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "silent".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, prompt: &str, stop: &std::sync::atomic::AtomicBool, limits: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            crate::assistant::Provider::run(&Silent, prompt, stop, limits)
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (root, db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Observed(calls.clone())));
+    // Each next phase waits for actual dispatch, after the turn's origin receipt is set.
+    // Fixed sleeps can race a queued turn under the full parallel suite.
+    let mut phases: Vec<std::collections::VecDeque<Option<Event>>> = vec![
+        [vec![Some(press(KeyCode::Char('i'))), None], typed_line("/provider openai-api"), typed_line("private fixture message")].concat().into(),
+        [typed_line("/provider agy"), typed_line("/prompt guardar privado"), typed_line("fresh legacy fixture message")].concat().into(),
+        [typed_line("/prompt guardar publico"), vec![Some(scripted_quit())]].concat().into(),
+    ];
+    let mut phase = 0;
+    let mut empty = false;
+    let started = std::time::Instant::now();
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    run_loop_chat(&mut terminal, |wait: Duration| {
+        assert!(started.elapsed() < Duration::from_secs(15), "synthetic turn did not dispatch: phase={phase}, calls={}", calls.load(Ordering::SeqCst));
+        // Match scripted(): look-ahead reads must not consume the next keyboard burst.
+        if empty && wait.is_zero() { return Ok(None); }
+        if phases[phase].is_empty() && phase < 2 {
+            if calls.load(Ordering::SeqCst) < phase + 1 {
+                empty = true;
+                std::thread::yield_now();
+                return Ok(None);
+            }
+            phase += 1;
+        }
+        let event = phases[phase].pop_front().unwrap_or(None);
+        empty = event.is_none();
+        Ok(event)
+    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let prompts = root.0.join("prompts");
+    assert!(!prompts.join("privado.md").exists());
+    assert_eq!(std::fs::read_to_string(prompts.join("publico.md")).unwrap(), "fresh legacy fixture message");
+    let memory = crate::persistence::Memory::open(&db).unwrap();
+    assert_eq!(memory.audit_list(100).iter().map(|entry| entry.action_kind.as_str()).collect::<Vec<_>>(), ["engine_settings", "engine_settings"]);
+    let turns = memory.conversation_turns("tui", 20);
+    assert!(!turns.iter().any(|turn| turn.text.contains("private fixture message")));
+    assert!(turns.iter().any(|turn| turn.text == "fresh legacy fixture message"));
 }
 
 #[test]

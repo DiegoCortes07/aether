@@ -24,7 +24,7 @@ impl Provider for Script {
     fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "script".into() })
+        Ok(ProviderReply { response: r, model: "script".into(), usage: None })
     }
 }
 
@@ -116,7 +116,9 @@ impl Rig {
 
 fn rig() -> Rig { rig_with_project_root(false) }
 
-fn rig_with_project_root(project_root: bool) -> Rig {
+fn rig_with_project_root(project_root: bool) -> Rig { rig_with_sink(project_root, |_| {}) }
+
+fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Sync + 'static) -> Rig {
     let t = temp_repo();
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
     let store = Arc::new(EventStore::new(100));
@@ -130,7 +132,7 @@ fn rig_with_project_root(project_root: bool) -> Rig {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
-    let aether = Aether::with(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), Arc::new(workspace::SystemRunner), Duration::from_millis(3_000));
+    let aether = Aether::with(assistant, monitor, Arc::new(move |e: &AetherEvent| { observe(e); sink.lock().unwrap().push(e.clone()); }), Arc::new(workspace::SystemRunner), Duration::from_millis(3_000));
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 400, max_ms: 60_000 };
     Rig { aether, host, memory, events, script, t, store }
 }
@@ -147,6 +149,208 @@ fn chat_profiles(r: &Rig) {
             orchestrator_thinking: None, worker_model: None, active: false,
         },
     ]));
+}
+
+#[test]
+fn launch_selection_requires_choice_and_then_a_separate_approval() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
+    let reply = r.aether.say("Crea un agente Claude sin tarea").unwrap().reply;
+    assert_eq!(reply, "Elige el modelo del agente antes de confirmar su inicio.");
+    assert!(r.aether.say("sí").unwrap().reply.contains("Elige el modelo"));
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    let view = r.aether.launch_selection().unwrap();
+    assert!(view.models.iter().any(|m| m == "claude-opus-5-5"));
+    assert_eq!(r.aether.choose_launch_model(&view.id, "gpt-6.2-astra").unwrap_err(), "El modelo no está disponible para este agente.");
+    assert!(r.memory.audit_list(20).iter().all(|a| a.action_kind != "term_spawn"));
+    assert!(r.host.launches.lock().unwrap().is_empty());
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert!(r.aether.choose_launch_model(&view.id, "claude-opus-5-5").is_err());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains("claude-opus-5-5") && what.contains(crate::aether::NO_TASK)));
+    r.model(&[DONE.into()]);
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    r.aether.say("sí").unwrap();
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_handoff_esc_cancels_agent_approval() { cancel_launch_handoff("start_agent"); }
+
+#[test]
+fn launch_handoff_esc_cancels_mission_approval() { cancel_launch_handoff("dispatch_mission"); }
+
+fn cancel_launch_handoff(tool: &str) {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call(tool, serde_json::json!({"folder": r.repo(), "repo": r.repo(), "program": "claude", "no_task": true}))]);
+    r.aether.say("Crea un agente Claude sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert!(r.aether.question_expires().is_some());
+    assert!(r.aether.cancel_launch_selection(&view.id), "Esc on the still visible picker must withdraw the derived approval");
+    assert!(r.aether.question_expires().is_none());
+    r.model(&[DONE.into()]);
+    assert_eq!(r.aether.say("sí").unwrap().reply, "Listo.");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    assert!(r.memory.audit_list(20).iter().all(|a| !a.approved_by_user || !matches!(a.action_kind.as_str(), "term_spawn" | "aether_dispatch_mission")));
+}
+
+#[test]
+fn launch_handoff_through_tui_keys_and_mock_spawn() {
+    for cancel in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+        r.aether.enable_launch_selection();
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "opus", "no_task": true}))]);
+        crate::tui::test_launch_handoff(r.aether.clone(), rx, cancel);
+        let expected = format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo());
+        if cancel {
+            assert!(r.host.launches.lock().unwrap().is_empty());
+            assert!(r.aether.launch_approval().is_none());
+        } else {
+            assert_eq!(*r.host.launches.lock().unwrap(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let r = rig_with_sink(false, move |event| {
+        let _ = tx.send(event.clone());
+        if matches!(event, AetherEvent::State { state: "esperando" }) {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+    });
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "no_task": true})), DONE.into()]);
+    crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release);
+    assert_eq!(r.says().last().map(String::as_str), Some("Listo."), "queued sí reached the model, not the approval");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    assert!(r.memory.audit_list(20).iter().all(|a| !matches!(a.action_kind.as_str(), "term_spawn" | "aether_dispatch_mission")));
+}
+
+#[test]
+fn launch_handoff_sink_is_called_without_the_pending_lock() {
+    let handle = Arc::new(Mutex::new(None::<std::sync::Weak<Aether>>));
+    let weak = handle.clone();
+    let seen = Arc::new(AtomicBool::new(false));
+    let observed = seen.clone();
+    let r = rig_with_sink(false, move |event| {
+        if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::State { state: "esperando" }) {
+            let a = weak.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+            assert!(a.pending.try_lock().is_ok(), "event sink cannot inspect pending state");
+            assert!(a.question_expires().is_some());
+            if let Some(approval) = a.launch_approval() {
+                assert!(a.cancel_launch_selection(&approval.id));
+            }
+            observed.store(true, Ordering::SeqCst);
+        }
+    });
+    *handle.lock().unwrap() = Some(Arc::downgrade(&r.aether));
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
+    r.aether.say("Crea un agente Claude sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert!(seen.load(Ordering::SeqCst));
+    assert!(r.aether.launch_approval().is_none());
+    assert!(r.aether.question_expires().is_none());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_selection_cancellation_reset_and_plan_mode_invalidate_the_request() {
+    for action in ["esc", "cancel", "reset", "plan", "switch", "expire"] {
+        let r = rig();
+        r.aether.enable_launch_selection();
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
+        r.aether.say("Crea un agente Claude sin tarea").unwrap();
+        let id = r.aether.launch_selection().unwrap().id;
+        match action {
+            "esc" => assert!(r.aether.cancel_launch_selection(&id)),
+            "cancel" => assert_eq!(r.aether.cancel_turn(), "pending"),
+            "reset" => r.aether.forget(),
+            "switch" => { r.aether.bind_last_conversation("launch-fixture"); r.aether.new_conversation().unwrap(); }
+            "expire" => { if let Some(crate::aether::Pending::Selection(s)) = r.aether.pending.lock().unwrap().as_mut() { s.expires_at = 0; } }
+            _ => r.aether.set_plan_mode(true),
+        }
+        assert!(r.aether.launch_selection().is_none());
+        assert_eq!(r.aether.choose_launch_model(&id, "claude-opus-5-5").unwrap_err(), "La solicitud de inicio ya no está pendiente.");
+        assert!(r.host.spawned.lock().unwrap().is_empty());
+        assert!(r.memory.audit_list(20).iter().all(|a| a.action_kind != "term_spawn"));
+    }
+}
+
+#[test]
+fn launch_selection_gentle_catalog_unavailable_never_uses_profile_as_fallback() {
+    let r = rig();
+    chat_profiles(&r);
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
+    r.aether.say("Crea un agente de gentle shell con profile codex-only, sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(!view.catalog_available && view.models.is_empty() && view.preferred.is_none());
+    assert_eq!(r.aether.choose_launch_model(&view.id, "openai/gpt-6-astra").unwrap_err(), "El modelo no está disponible para este agente.");
+    assert!(r.aether.launch_approval().is_none());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_selection_gentle_uses_profile_only_for_preselection_and_effort() {
+    use crate::terminal::launch_models::Choice;
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.aether.set_profile_source(Arc::new(|| vec![crate::terminal::gentle_profiles::ProfileInfo {
+        name: "codex-only".into(), orchestrator_model: Some("openai/gpt-6-astra".into()),
+        orchestrator_thinking: Some("high".into()), worker_model: Some("worker/private".into()), active: false,
+    }]));
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![
+        Choice { id: "openai/gpt-6-astra".into(), efforts: Some(vec!["high"]) },
+        Choice { id: "other/alternate".into(), efforts: Some(vec!["high"]) },
+        Choice { id: "other/plain".into(), efforts: None },
+        Choice { id: "other/low-only".into(), efforts: Some(vec!["low"]) },
+    ]);
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "no_task": true}))]);
+    r.aether.say("Crea un agente de gentle shell con profile codex-only, sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert_eq!(view.preferred.as_deref(), Some("openai/gpt-6-astra"));
+    assert_eq!(view.models, ["openai/gpt-6-astra", "other/alternate", "other/plain", "other/low-only"]);
+    for model in ["other/plain", "other/low-only"] {
+        assert_eq!(r.aether.choose_launch_model(&view.id, model).unwrap_err(), "El catálogo no confirma que ese modelo admita el esfuerzo solicitado.");
+    }
+    assert!(r.memory.audit_list(20).iter().all(|a| a.action_kind != "term_spawn"));
+    r.aether.choose_launch_model(&view.id, "other/alternate").unwrap();
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("gentle-shell {} Some(\"other/alternate\")/Some(\"high\")/Some(\"codex-only\")", r.repo())]);
+}
+
+#[test]
+fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_approval() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let task = "Revisa la documentación";
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "slug": "picker", "task": task}))]);
+    r.aether.say(task).unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    r.aether.choose_launch_model(&view.id, "gpt-6.2-astra").unwrap();
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains(task) && what.contains("gpt-6.2-astra")));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(r.t.root.join("proj-worktrees").exists());
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"gpt-6.2-astra\")/None/None"));
 }
 
 #[test]

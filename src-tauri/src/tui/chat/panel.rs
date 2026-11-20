@@ -67,7 +67,7 @@ use crate::aether::conversation::Conversation;
 use crate::observer::backend::Backend;
 use crate::persistence::AetherTurn;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,7 @@ const ENGINE_VIEW_EVERY: Duration = Duration::from_secs(5);
 struct EngineView {
     label: Option<String>,
     choices: Vec<&'static str>,
+    direct_api: bool,
     /// The levels the hint row of `/effort ` lists: the active model's, then `default`; empty when it has none.
     efforts: Vec<&'static str>,
     at: Instant,
@@ -109,7 +110,6 @@ const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
 const EFFORT_USAGE: &str = "uso: /effort <nivel> (o /effort default)";
 const EFFORT_NOT_SAVED: &str = "No se pudo guardar el esfuerzo; no se cambió nada.";
 const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
-const PROVIDER_USAGE: &str = "Uso: /provider <deepseek|auto|agy|claude|openai>";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
@@ -152,6 +152,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// One whole turn; the error is the text to show.
     /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
+    fn say_with_origin(&self, text: &str, session: Option<&str>, _prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
+        self.say(text, session)
+    }
     fn cancel(&self);
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
@@ -164,6 +167,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
+    fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
+    fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<(), String> { Err(NO_DIRECT.into()) }
+    fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
     /// The default engine has no tools to limit.
     fn set_plan_mode(&self, _on: bool) {}
@@ -194,6 +201,9 @@ impl Engine for aether::Aether {
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
     }
+    fn say_with_origin(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
+        self.say_scoped_with_origin(text, false, session, prompt_save).map(drop).map_err(|e| e.message)
+    }
     fn cancel(&self) {
         let _ = self.cancel_turn();
     }
@@ -212,6 +222,10 @@ impl Engine for aether::Aether {
     fn question_expires(&self) -> Option<u64> {
         aether::Aether::question_expires(self)
     }
+    fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
+    fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
+    fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { aether::Aether::choose_launch_model(self, id, model) }
+    fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
         aether::Aether::set_plan_mode(self, on)
     }
@@ -317,6 +331,7 @@ pub(in crate::tui) struct Activity {
 struct Queued {
     text: String,
     session: Option<String>,
+    prompt_save: Option<Arc<OnceLock<bool>>>,
 }
 
 /// The newest question a `Confirm` announced (S14): whether it is dangerous and when it expires (ms since the epoch).
@@ -373,6 +388,8 @@ pub(in crate::tui) struct Panel {
     /// The last message the user sent in the current conversation (`/retry`), never an answer to a question; forgotten
     /// when the conversation changes.
     last_submitted: Option<String>,
+    /// One receipt for the newest accepted input-history line. Queued lines start with no eligibility.
+    last_input_origin: Option<Arc<OnceLock<bool>>>,
     /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
     exports: Option<std::path::PathBuf>,
     /// The spend log the DeepSeek provider of this chat writes to (`/cost`); `None` without a chat.
@@ -383,6 +400,7 @@ pub(in crate::tui) struct Panel {
     queue: VecDeque<Queued>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    scoped_approval: Option<String>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
@@ -397,7 +415,7 @@ pub(in crate::tui) struct Panel {
 }
 
 impl EngineView {
-    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), at: Instant::now() } }
+    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), direct_api: false, at: Instant::now() } }
 }
 
 impl Panel {
@@ -424,7 +442,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -457,6 +475,7 @@ impl Panel {
 
     fn choose_provider_model(&self, engine: &str, model: &str) -> Result<String, String> {
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
+        if let Some(api) = crate::assistant::api::Engine::from_id(engine) { return Err(api.model_help().into()); }
         let (info, saved) = backend.assistant.set_engine_and_model(engine, model, crate::collector::now_ms()).map_err(|_| PAIR_NOT_SAVED.to_owned())?;
         if info.engine != engine || backend.assistant.engine_model(engine) != saved {
             return Err(PAIR_NOT_SAVED.to_owned());
@@ -599,7 +618,8 @@ impl Panel {
             return;
         }
         self.note = None;
-        self.print(commands::direct::help_text());
+        let (title, body) = commands::direct::help_text();
+        self.print((title, format!("{body}\n\n{}\n{}", commands::PROVIDER_USAGE, commands::API_HELP)));
     }
 
     /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
@@ -797,6 +817,12 @@ impl Panel {
         let assistant = &backend.assistant;
         let info = assistant.engine_info();
         let engine = info.effective;
+        if let Some(api) = crate::assistant::api::Engine::from_id(engine) {
+            if !arg.trim().is_empty() { return api.model_help().into(); }
+            let model = assistant.engine_model(engine);
+            let model = if model.is_empty() { "sin configurar" } else { &model };
+            return format!("Modelo de {engine}: {model}. {}", api.model_help());
+        }
         let valid = models::listing(engine);
         let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
         let arg = arg.trim();
@@ -827,6 +853,7 @@ impl Panel {
         let assistant = &backend.assistant;
         let info = assistant.engine_info();
         let engine = info.effective;
+        if crate::assistant::api::Engine::from_id(engine).is_some() { return crate::assistant::api::EFFORT_UNSUPPORTED.into(); }
         let model = assistant.engine_model(engine);
         let model = models::canonical(engine, &model);
         let name = models::display_name(engine, model).unwrap_or(model);
@@ -880,6 +907,8 @@ impl Panel {
         self.view_cache.label.clone()
     }
 
+    pub(in crate::tui) fn has_direct_api_model(&self) -> bool { self.view_cache.direct_api }
+
     /// The models the active provider accepts (the hint row of `/model `); empty without a chat. Cached like the label.
     pub(in crate::tui) fn model_choices(&self) -> Vec<&'static str> {
         self.view_cache.choices.clone()
@@ -917,7 +946,8 @@ impl Panel {
             Some(backend) => {
                 let info = backend.assistant.engine_info();
                 let model = backend.assistant.engine_model(info.effective);
-                let model = models::canonical(info.effective, &model);
+                let direct_api = crate::assistant::api::Engine::from_id(info.effective).is_some();
+                let model = if direct_api && model.is_empty() { "sin configurar" } else { models::canonical(info.effective, &model) };
                 let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
                 let mut efforts = models::efforts_for(info.effective, model);
                 // AGY's level is the end of its id, which the label already shows.
@@ -929,7 +959,7 @@ impl Panel {
                     Some(effort) => format!("{engine} · {model} · {effort}"),
                     None => format!("{engine} · {model}"),
                 };
-                EngineView { label: Some(label), choices: models::names(info.effective), efforts, at: Instant::now() }
+                EngineView { label: Some(label), choices: models::names(info.effective), efforts, direct_api, at: Instant::now() }
             }
             None => EngineView::empty(),
         };
@@ -957,9 +987,9 @@ impl Panel {
 
     fn choose_provider(&self, name: &str) -> Result<String, String> {
         let name = name.trim().to_ascii_lowercase();
-        match name.as_str() {
-            "deepseek" | "auto" | "agy" | "claude" | "openai" => {}
-            _ => return Err(PROVIDER_USAGE.to_owned()),
+        let api = crate::assistant::api::Engine::from_id(&name);
+        if api.is_none() && !matches!(name.as_str(), "deepseek" | "auto" | "agy" | "claude" | "openai") {
+            return Err(format!("Uso: {}", commands::PROVIDER_USAGE));
         }
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
         let fallback = backend.assistant.engine_settings().fallback;
@@ -968,6 +998,12 @@ impl Panel {
             return Err(PROVIDER_NOT_SAVED.to_owned());
         }
         let key = if name == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
+        if let Some(api) = api {
+            let model = backend.assistant.engine_model(api.id());
+            let model = if model.is_empty() { "sin configurar" } else { &model };
+            let fallback = if !info.fallback { "sin respaldo" } else if info.deepseek_ready { "respaldo: DeepSeek" } else { "respaldo: AGY" };
+            return Ok(format!("Proveedor: {} (facturación por clave API) · modelo: {model} · {fallback}", api.id()));
+        }
         Ok(format!("Proveedor: {} · responde: {}{key}", info.engine, info.effective))
     }
 
@@ -981,6 +1017,7 @@ impl Panel {
 
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
+        chat.backend.aether.enable_launch_selection();
         Self::open_with_keys(chat, default_store())
     }
 
@@ -995,6 +1032,23 @@ impl Panel {
         panel.refresh_engine_view();
         panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
         panel
+    }
+
+    pub(in crate::tui) fn launch_selection(&self) -> Option<aether::LaunchSelection> {
+        self.engine.as_ref()?.launch_selection()
+    }
+
+    pub(in crate::tui) fn choose_launch_model(&mut self, id: &str, model: &str) {
+        if self.turn.is_some() { return; }
+        let Some(engine) = self.engine.clone() else { return };
+        let (id, model) = (id.to_owned(), model.to_owned());
+        self.start(engine, STATE_HEARD, move |engine| Ok(Finished { note: engine.choose_launch_model(&id, &model).err(), ..Finished::default() }));
+    }
+
+    pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {
+        if self.engine.as_ref().is_some_and(|e| e.cancel_launch_selection(id)) {
+            self.tell("Inicio cancelado. No hice nada.".into());
+        }
     }
 
     /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
@@ -1054,7 +1108,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1216,6 +1270,23 @@ impl Panel {
     /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one. While a
     /// turn runs the message is queued with that row (S14) and sent by `poll` once the turns before it end.
     pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
+        self.submit_with_origin(text, session, None)
+    }
+
+    /// Plain input accepted by the key machine gets a unique receipt, even for duplicate lines.
+    pub(in crate::tui) fn submit_input(&mut self, text: &str, session: Option<&str>) -> Submit {
+        let origin = Arc::new(OnceLock::new());
+        let submitted = self.submit_with_origin(text, session, Some(origin.clone()));
+        if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
+        submitted
+    }
+
+    /// A successfully submitted shell line is local input, never an API submission.
+    pub(in crate::tui) fn accepted_shell_input(&mut self) {
+        self.last_input_origin = Some(Arc::new(OnceLock::from(true)));
+    }
+
+    fn submit_with_origin(&mut self, text: &str, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -1224,19 +1295,19 @@ impl Panel {
             return Submit::Empty;
         }
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned) });
+            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save });
             return Submit::Queued;
         }
-        if self.send_now(engine, text, session) { Submit::Sent } else { Submit::Unavailable }
+        if self.send_now(engine, text, session, prompt_save) { Submit::Sent } else { Submit::Unavailable }
     }
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
-    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>) -> bool {
+    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
         let (said, scope) = (text.to_owned(), session.map(str::to_owned));
-        if !self.start(engine, STATE_HEARD, move |engine| engine.say(&said, scope.as_deref()).map(|()| Finished::default())) {
+        if !self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default())) {
             return false;
         }
         self.asking = false;
@@ -1262,7 +1333,7 @@ impl Panel {
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
-        self.send_now(engine, &next.text, next.session.as_deref());
+        self.send_now(engine, &next.text, next.session.as_deref(), next.prompt_save);
         true
     }
 
@@ -1302,6 +1373,26 @@ impl Panel {
             }
             _ => Question::None,
         }
+    }
+
+    fn sync_launch_approval(&mut self) -> bool {
+        let approval = self.engine.as_ref().and_then(|e| e.launch_approval());
+        if let Some(approval) = approval {
+            // Publish a new card only once the choice worker has joined and the picker can close.
+            if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
+            if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
+                self.scoped_approval = Some(approval.id);
+                self.asking = true;
+                self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
+                return self.log.apply(&approval.card);
+            }
+        } else if self.scoped_approval.take().is_some() {
+            let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
+            self.asking = false;
+            self.question = None;
+            return self.log.set_card(if expired { Card::Expired } else { Card::Closed });
+        }
+        false
     }
 
     /// The newest card follows the engine's question once no turn runs (S14): open while the engine holds it (and then
@@ -1369,6 +1460,7 @@ impl Panel {
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
+        changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
@@ -1432,9 +1524,11 @@ impl Panel {
                             changed |= self.using.take().is_some();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
+                            self.scoped_approval = None;
                             self.asking = true;
                             self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
+                            self.scoped_approval = None;
                             self.asking = false;
                             self.question = None;
                         }

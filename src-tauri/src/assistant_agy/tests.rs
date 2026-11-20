@@ -1,4 +1,5 @@
 use super::*;
+use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -13,14 +14,40 @@ fn stream(lines: &[String]) -> Vec<u8> { lines.join("\n").into_bytes() }
 #[test]
 fn a_success_needs_the_restricted_agent_a_final_answer_and_no_tool_step() {
     let ok = stream(&[init(AGENT_NAME), step("user_input"), step("agent_response"), result("SUCCESS", "  answer  ")]);
-    assert_eq!(parse_stream(&ok).unwrap(), ProviderReply { response: "answer".into(), model: "m-1".into() });
+    assert_eq!(parse_stream(&ok).unwrap(), ProviderReply { response: "answer".into(), model: "m-1".into(), usage: None });
+}
+
+fn usage_cases() -> [(Value, Option<crate::assistant::usage::Usage>); 5] {
+    use crate::assistant::usage::Usage;
+    use serde_json::json;
+    [
+        (json!({"usage":{"inputTokens":20,"outputTokens":3,"cachedReadTokens":12,"cachedWriteTokens":5,"thoughtTokens":2,"totalTokens":25}}),
+            Some(Usage { output: Some(3), cache_read: Some(12), cache_write: Some(5), ..Usage::default() })),
+        (json!({"usage":{"inputTokens":0,"outputTokens":0,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":0}}),
+            Some(Usage { output: Some(0), cache_read: Some(0), cache_write: Some(0), ..Usage::default() })),
+        (json!({"usage":{"cachedReadTokens":5,"totalTokens":12}}), Some(Usage { cache_read: Some(5), ..Usage::default() })),
+        (json!({"usage":[]}), None),
+        (json!({}), None),
+    ]
+}
+
+#[test]
+fn ndjson_result_usage_preserves_zeros_and_unknowns() {
+    let cases = usage_cases();
+    let actual = cases.each_ref().map(|(fields, _)| {
+        let mut event: Value = serde_json::from_str(&result("SUCCESS", "answer")).unwrap();
+        event["result"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        parse_stream(&stream(&[init(AGENT_NAME), line(event)])).unwrap().usage
+    });
+    assert_eq!(actual, cases.map(|(_, expected)| expected));
 }
 
 #[test]
 fn the_initial_tool_catalogue_is_not_tool_use_but_a_real_tool_step_is_even_with_a_success_result() {
     // The init event above lists tools; it was accepted. A step with a tool is rejected whatever follows.
     for kind in [step("tool"), line(serde_json::json!({"event":"step_update","step_update":{"step_type":"agent_response","tool_name":"read_file"}}))] {
-        let bad = stream(&[init(AGENT_NAME), kind, result("SUCCESS", "leaked")]);
+        let with_usage = line(serde_json::json!({"event":"result","result":{"status":"SUCCESS","response":"leaked","usage":{"inputTokens":1}}}));
+        let bad = stream(&[init(AGENT_NAME), kind, with_usage]);
         assert_eq!(parse_stream(&bad).unwrap_err().code, "tool_use");
     }
 }
@@ -76,15 +103,16 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// A node script standing in for `agy acp`: speaks line-delimited JSON-RPC on stdin/stdout.
-/// `on_prompt` receives `(msg, send, { argv, sid, model })` and runs when `session/prompt` arrives.
-fn fake_acp(on_prompt: &str) -> (AgyProvider, PathBuf) {
+/// `on_prompt` runs when `session/prompt` arrives, with that session's model and in-memory prompt history.
+pub(crate) fn fake_acp(on_prompt: &str) -> (AgyProvider, PathBuf) {
     let dir = scratch("fake-acp");
     let script = dir.join("fake-acp.js");
     let src = format!(r#"
 const rl = require('readline').createInterface({{ input: process.stdin, crlfDelay: Infinity }});
 const argv = process.argv.slice(2);
 const send = (v) => process.stdout.write(JSON.stringify(v) + '\n');
-let model = null;
+const generation = require('crypto').randomUUID();
+const sessions = new Map();
 let initCount = 0;
 let seq = 0;
 rl.on('line', (line) => {{
@@ -94,16 +122,21 @@ rl.on('line', (line) => {{
     initCount++;
     send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1 }} }});
   }} else if (msg.method === 'session/new') {{
-    seq++;
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'sid-' + seq }} }});
+    const sid = generation + ':' + ++seq;
+    sessions.set(sid, {{ prompts: [] }});
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: sid }} }});
   }} else if (msg.method === 'session/set_model') {{
-    model = msg.params.modelId;
+    sessions.get(msg.params.sessionId).model = msg.params.modelId;
     send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
   }} else if (msg.method === 'session/close') {{
     send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
   }} else if (msg.method === 'session/prompt') {{
     const sid = msg.params.sessionId;
     const text = msg.params.prompt[0].text;
+    const {{ prompts, model }} = sessions.get(sid);
+    prompts.push(text);
+    const emitChunk = (value) => send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: sid, update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: value }} }} }} }});
+    const complete = (extra = {{}}) => send({{ jsonrpc: '2.0', id: msg.id, result: {{ stopReason: 'end_turn', ...extra }} }});
     {on_prompt}
   }}
 }});
@@ -115,21 +148,121 @@ rl.on('line', (line) => {{
 
 fn limits() -> Limits { Limits { input_bytes: 10_000, output_bytes: 100_000, timeout: Duration::from_secs(10) } }
 
+// Declared before the provider so the worker has been dropped even when an assertion panics.
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn acp_prompt_result_usage_accepts_direct_and_metadata_objects() {
+    use serde_json::json;
+    let (provider, dir) = fake_acp("emitChunk('answer'); complete(JSON.parse(text));");
+    let _cleanup = Cleanup(dir);
+    let p = provider;
+    let cases = usage_cases();
+    let actual = cases.each_ref().map(|(fields, _)| {
+        [fields.clone(), json!({"usage":{},"_meta":fields}), json!({"usage":{"inputTokens":8,"thoughtTokens":2},"_meta":fields})].map(|extra| {
+            p.run(&extra.to_string(), &AtomicBool::new(false), &limits()).unwrap().usage
+        })
+    });
+    assert_eq!(actual, cases.map(|(_, expected)| [expected; 3]));
+}
+
+const ISOLATION_FAKE: &str = r#"
+  const state = JSON.stringify({ generation, initCount, sid, model, prompts, sessionCount: sessions.size });
+  if (text === 'oversize') {
+    emitChunk('x'.repeat(60000));
+  } else {
+    emitChunk(state);
+    if (text !== 'cancel' && text !== 'timeout') complete();
+  }
+"#;
+
+fn isolation_state(p: &dyn Provider, prompt: &str) -> Value {
+    let reply = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
+    serde_json::from_str(&reply.response).unwrap()
+}
+
+fn assert_fresh_worker(before: &Value, after: &Value, prompt: &str) {
+    assert_ne!(after["generation"], before["generation"], "the failed turn's process was replaced");
+    assert_eq!(after["initCount"], 1);
+    assert_eq!(after["sessionCount"], 1);
+    assert_eq!(after["prompts"], serde_json::json!([prompt]));
+}
+
+#[test]
+fn cancellation_during_a_prompt_does_not_leak_into_the_next_session() {
+    let (provider, dir) = fake_acp(ISOLATION_FAKE);
+    let _cleanup = Cleanup(dir);
+    let p = provider;
+    let stop = AtomicBool::new(false);
+    let mut cancelled: Value = Value::Null;
+    let err = p.run_streaming("cancel", &stop, &limits(), &mut |delta| {
+        // The fake has appended the prompt to the session and is withholding its response.
+        cancelled = serde_json::from_str(delta).unwrap();
+        stop.store(true, Ordering::SeqCst);
+    }).unwrap_err();
+    assert_eq!(err.code, "cancelled");
+    assert_eq!(cancelled["prompts"], serde_json::json!(["cancel"]));
+    let next = isolation_state(&p, "after cancel");
+    assert_ne!(next["sid"], cancelled["sid"]);
+    assert_fresh_worker(&cancelled, &next, "after cancel");
+}
+
+#[test]
+fn switching_models_sets_the_model_on_every_new_session_of_the_same_worker() {
+    let (provider, dir) = fake_acp(ISOLATION_FAKE);
+    let _cleanup = Cleanup(dir);
+    let p = provider;
+    let chosen = p.with_model("gemini-3.8-flash-low").unwrap();
+    let first = isolation_state(&p, "first turn");
+    assert_eq!(first["model"], "test-model");
+    let mut previous_sid = first["sid"].clone();
+    for (provider, model) in [(&*chosen, "gemini-3.8-flash-low"), (&p, "test-model"), (&*chosen, "gemini-3.8-flash-low"), (&p, "test-model")] {
+        let state = isolation_state(provider, "next turn");
+        assert_eq!(state["generation"], first["generation"]);
+        assert_eq!(state["initCount"], 1);
+        assert_ne!(state["sid"], previous_sid);
+        assert_eq!(state["model"], model, "session/set_model must target this turn's session");
+        assert_eq!(state["prompts"], serde_json::json!(["next turn"]));
+        previous_sid = state["sid"].clone();
+    }
+}
+
+#[test]
+fn timeout_and_oversize_restart_with_one_initialize_and_no_session_state() {
+    let (provider, dir) = fake_acp(ISOLATION_FAKE);
+    let _cleanup = Cleanup(dir);
+    let p = provider;
+    let before = isolation_state(&p, "before timeout");
+    let slow = Limits { timeout: Duration::from_millis(400), ..limits() };
+    assert_eq!(p.run("timeout", &AtomicBool::new(false), &slow).unwrap_err().code, "timeout");
+    let after_timeout = isolation_state(&p, "after timeout");
+    assert_fresh_worker(&before, &after_timeout, "after timeout");
+
+    let small = Limits { output_bytes: 50_000, ..limits() };
+    assert_eq!(p.run("oversize", &AtomicBool::new(false), &small).unwrap_err().code, "oversize");
+    let after_oversize = isolation_state(&p, "after oversize");
+    assert_fresh_worker(&after_timeout, &after_oversize, "after oversize");
+}
+
 #[test]
 fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fixed_args() {
-    std::env::set_var("GEMINI_API_KEY", "synthetic-not-a-key");
-    let (p, dir) = fake_acp(r#"
-      const payload = JSON.stringify({ pid: process.pid, initCount, sid, argv, text, model, key: process.env.GEMINI_API_KEY || null, cwd: process.cwd() });
-      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: payload } } } });
-      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
-    "#);
+    const AUTH: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"];
+    if !in_synthetic_cli_parent(AUTH) { return; }
+    let env = cli_env_presence_js(AUTH);
+    let (provider, dir) = fake_acp(&format!(r#"
+      emitChunk(JSON.stringify({{ pid: process.pid, initCount, sid, argv, text, model, env: {env}, cwd: process.cwd() }}));
+      complete();
+    "#));
+    let _cleanup = Cleanup(dir);
+    let p = provider;
     let prompt = "line one \"quoted\" & | > echo hacked\nsecond line with 日本語";
     let r1 = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
-    std::env::remove_var("GEMINI_API_KEY");
     let s1: Value = serde_json::from_str(&r1.response).unwrap();
     assert_eq!(s1["text"], prompt);
     assert_eq!(s1["model"], "test-model");
-    assert_eq!(s1["key"], Value::Null, "an API key in the environment must not switch AGY to another credential");
     let argv: Vec<&str> = s1["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"]);
     assert!(std::fs::canonicalize(s1["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
@@ -146,9 +279,8 @@ fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fix
     assert_ne!(s2["sid"], s1["sid"], "each turn gets a fresh isolated session");
     assert_eq!(s2["model"], "gemini-3.8-flash-low");
     assert_eq!(r2.model, "gemini-3.8-flash-low");
-    drop(p);
-    drop(chosen);
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(s1["env"], s2["env"], "warm worker keeps the scrubbed environment");
+    assert_cli_env(&s1["env"], AUTH);
 }
 
 #[test]
@@ -156,7 +288,7 @@ fn tool_calls_server_requests_empty_answers_and_errors_are_rejected() {
     let (p, dir) = fake_acp(r#"
       if (text === 'tool-update') {
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', title: 'read_file' } } });
-        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        complete({ usage: { inputTokens: 1 } });
       } else if (text === 'server-req') {
         send({ jsonrpc: '2.0', id: 99, method: 'fs/read_text_file', params: { path: 'secret' } });
       } else if (text === 'empty') {

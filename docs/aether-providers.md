@@ -1,10 +1,28 @@
-# AETHER providers: Claude Code and Codex (T4; S12, S13)
+# AETHER providers: CLI sessions and direct APIs
 
 `ClaudeProvider` (`src-tauri/src/assistant_claude.rs`, engine `claude`) and `OpenAiProvider` (`src-tauri/src/assistant_codex.rs`,
 engine `openai`) answer AETHER's turns through the user's own installed CLIs and sessions. Radar never reads a credential, never
-starts a login and never calls an API of its own for them.
+starts a login and never calls an API of its own for them. `auto` still chooses DeepSeek when configured, otherwise AGY.
 
-## The contract
+## Direct APIs (opt-in)
+
+Configure the model and key in AETHER's process environment before starting it, then select the API engine in desktop settings or with `/provider <id>` in the TUI. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
+
+| Engine ID | Required model variable | Required key variable |
+| --- | --- | --- |
+| [`anthropic-api`](aether-anthropic-api.md) | `AETHER_ANTHROPIC_MODEL` | `ANTHROPIC_API_KEY` |
+| [`openai-api`](aether-openai-api.md) | `AETHER_OPENAI_MODEL` | `OPENAI_API_KEY` |
+
+Use a model supported by the selected API and key. AETHER accepts model IDs up to 64 ASCII characters (letters, digits, `.`, `_`, `-`, `/`, `:`; no leading `-`) and does not probe the API, infer a default, or list remote models. `/model` shows the configured ID; model changes require a restart. `/effort` is unsupported. Agent-launch catalogs are unchanged.
+
+- **Fallback:** If enabled, AETHER can fall back to ready DeepSeek or otherwise AGY and reports the hop. That target stays fixed throughout the turn; if it fails on a later step, AETHER does not switch again. It never substitutes Claude Code, Codex, or the other direct API. Disable fallback if you want the turn to go only to the selected provider.
+- **Local retention:** AETHER saves the explicit engine ID, not the key or API model, in provider settings. API-selected chat turns do not add transcript entries or show provisional streaming text, even on fallback. `/compact` is refused in API mode. `/prompt guardar` refuses a message handled in API mode even after switching providers; a new legacy turn can be saved. Existing history remains unchanged and can still be sent as context. The usage log holds counts and elapsed time grouped by provider/model; intentional tool actions keep their existing confirmation and audit rules. Remote retention is governed by the API provider.
+
+## CLI contract
+
+**Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
+
+**Terminal hosts require the updated binary.** The updated launcher also removes both keys from the detached host environment, and the updated host removes them again before each PTY child starts. Already-running older hosts are not upgraded in place: reopening Radar may reconnect to one, and it may still pass inherited keys to new terminals. Let active sessions finish, close connected clients, allow the old host to exit when idle, then launch from the updated binary. The current handshake does not enforce this host-build change; do not assume reopening the window applies it. These tests validate environment construction, not a live ConPTY session or an upgrade of running hosts.
 
 1. **Answer only.** The turn must not run a tool. Each CLI is started with every flag its `--help` offers to remove tools, MCP,
    hooks, plugins and persistence (below).
@@ -53,7 +71,7 @@ read)». That would stop the user's own login (the session T2 checks) from worki
 is checked afterwards instead.
 
 **Environment scrub.** Removed before the spawn, because each would switch the credential, billing, endpoint or model of the user's
-login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`,
+login: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`,
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`,
 `ANTHROPIC_VERTEX_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SIMPLE`. `CLAUDE_CONFIG_DIR` is kept (where the session lives).
 
@@ -129,6 +147,20 @@ is disabled (if it does not, the turn fails with a fixed error and nothing runs)
 real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
+
+## Usage and turn isolation
+
+Usage records successful, non-cancelled provider calls before AETHER validates the chat envelope. It keeps counts and time by configured model, never prompt text, answer text, or credentials. Unknown counts stay unknown; an explicit zero stays zero.
+
+| Provider | Counts used by Radar |
+| --- | --- |
+| DeepSeek | Whole prompt, output, cache hits and misses when known. A miss is not a cache write. |
+| Claude Code | Whole input requires uncached input, cache reads, and cache writes. Misses require uncached input plus writes. Output, reads, and writes are retained independently. |
+| Codex | Input already includes cached tokens. Radar reads input, cached input, and output and derives misses only from a valid pair. |
+| AGY/ACP | Output, cached reads, and cached writes when reported. Radar leaves whole input and misses unknown because the inclusion of cached tokens in `inputTokens` is not established. |
+| OpenCode | Radar reads no token counts from its stream. |
+
+Claude and Codex stay ephemeral (`--no-session-persistence` and `--ephemeral`); Radar does not resume their sessions. AGY reuses the warm `agy acp` process, not the ACP session. Each turn opens a fresh session and sets its own model. `/reset` starts fresh AETHER history without restarting a healthy worker; cancellation, timeout, or oversized output replaces the worker.
 
 ## Live checks (real turn, the user's own session; ignored by default)
 

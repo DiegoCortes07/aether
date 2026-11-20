@@ -1,0 +1,256 @@
+//! Optional direct OpenAI Chat Completions transport. The caller still owns the AETHER protocol and metering.
+use crate::assistant::{usage::Usage, valid_model, AssistantError, Limits, Provider, ProviderReply};
+use crate::assistant_deepseek::KeySource;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, BufReader, Read};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+use std::time::{Duration, Instant};
+
+const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+
+#[derive(Clone)]
+pub struct OpenAiApiProvider {
+    key: KeySource,
+    model: String,
+    #[cfg(test)]
+    endpoint: String,
+}
+
+impl OpenAiApiProvider {
+    pub fn new(key: KeySource, model: &str) -> Result<Self, AssistantError> {
+        if !valid_model(model) { return Err(AssistantError::new("invalid", "Configura un modelo válido para la API de OpenAI")); }
+        Ok(Self { key, model: model.into(), #[cfg(test)] endpoint: ENDPOINT.into() })
+    }
+
+    fn key(&self) -> Option<String> {
+        let key = (self.key)()?;
+        let key = key.trim();
+        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).then(|| key.to_owned())
+    }
+
+    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
+        let started = Instant::now();
+        let check = || {
+            if stop.load(Ordering::SeqCst) { return Err(fail("cancelled")); }
+            let left = limits.timeout.saturating_sub(started.elapsed());
+            if left.is_zero() { Err(fail("timeout")) } else { Ok(left) }
+        };
+        check()?;
+        if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
+        let key = self.key().ok_or_else(|| fail("no_key"))?;
+        let body = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
+            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192}).to_string();
+        #[cfg(not(test))]
+        let endpoint = ENDPOINT;
+        #[cfg(test)]
+        let endpoint = self.endpoint.clone();
+        let (cap, timeout, streaming) = (limits.output_bytes, limits.timeout, delta.is_some());
+        let (tx, rx) = mpsc::sync_channel(4);
+        check()?;
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _abandon_on_exit = AbandonOnExit(abandoned.clone());
+        std::thread::Builder::new().spawn(move || {
+            let result = (|| {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() { return Err(fail("timeout")); }
+                let resp = post(endpoint.as_ref(), &key, &body, left, &abandoned)?;
+                consume(resp.into_reader(), cap, &abandoned, |text| {
+                    if streaming { tx.send(Update::Delta(text.to_owned())).map_err(|_| fail("cancelled"))?; }
+                    Ok(())
+                })
+            })();
+            let _ = tx.send(Update::Done(result)); // Receiver may have gone away on cancellation or deadline.
+        }).map_err(|_| fail("network"))?;
+        // Exiting marks this call abandoned and drops its receiver, but does not interrupt blocked I/O.
+        loop {
+            let wait = check()?.min(Duration::from_millis(50));
+            match rx.recv_timeout(wait) {
+                Ok(update) => {
+                    check()?;
+                    match update {
+                        Update::Delta(text) => if let Some(callback) = &mut delta { callback(&text); },
+                        Update::Done(result) => {
+                            let (response, usage) = result?;
+                            return Ok(ProviderReply { response, model: self.model.clone(),
+                                usage: Some(usage.with_elapsed(started.elapsed().as_millis() as u64)) });
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network")),
+            }
+        }
+    }
+}
+
+impl Provider for OpenAiApiProvider {
+    fn name(&self) -> &'static str { "openai-api" }
+    fn model(&self) -> String { self.model.clone() }
+    fn readiness(&self) -> Result<(), String> { self.key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        valid_model(model).then(|| Arc::new(Self { model: model.into(), ..self.clone() }) as Arc<dyn Provider>)
+    }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, None)
+    }
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, Some(delta))
+    }
+}
+
+struct AbandonOnExit(Arc<AtomicBool>);
+impl Drop for AbandonOnExit {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+type Answer = (String, Usage);
+enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
+
+fn fail(code: &'static str) -> AssistantError {
+    AssistantError::new(code, match code {
+        "cancelled" => "Cancelado",
+        "no_key" => "No hay una clave para la API de OpenAI",
+        "unauthorized" => "OpenAI rechazó la clave",
+        "rate_limited" => "OpenAI pidió esperar: hay demasiadas peticiones",
+        "server" => "OpenAI no está disponible ahora",
+        "network" => "No se pudo conectar con OpenAI",
+        "timeout" => "OpenAI no respondió dentro del límite de tiempo",
+        "oversize" => "La petición o respuesta de OpenAI supera el límite de tamaño",
+        "tool_use" => "OpenAI intentó usar una herramienta nativa; se descartó la respuesta",
+        "truncated" => "OpenAI no completó la respuesta",
+        _ => "OpenAI devolvió una respuesta que no se pudo usar",
+    })
+}
+
+fn io_code(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+        io::ErrorKind::UnexpectedEof => "truncated",
+        _ => "network",
+    }
+}
+
+fn check_abandoned(abandoned: &AtomicBool) -> Result<(), AssistantError> {
+    if abandoned.load(Ordering::SeqCst) { Err(fail("cancelled")) } else { Ok(()) }
+}
+
+fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &AtomicBool) -> Result<ureq::Response, AssistantError> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).build();
+    let request = agent.post(endpoint).set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json").set("Accept", "text/event-stream");
+    check_abandoned(abandoned)?;
+    let sent = request.send_string(body);
+    let status = match sent {
+        Ok(resp) if resp.status() == 200 => return Ok(resp),
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(status, _)) => status,
+        Err(ureq::Error::Transport(err)) => {
+            let mut cause = std::error::Error::source(&err);
+            while let Some(e) = cause {
+                if let Some(io) = e.downcast_ref::<io::Error>() { return Err(fail(io_code(io))); }
+                cause = e.source();
+            }
+            return Err(fail("network"));
+        }
+    };
+    Err(fail(match status { 401 | 403 => "unauthorized", 429 => "rate_limited", 500..=599 => "server", _ => "invalid" }))
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abandoned: &AtomicBool) -> Result<(), AssistantError> {
+    line.clear();
+    loop {
+        check_abandoned(abandoned)?;
+        let available = reader.fill_buf();
+        check_abandoned(abandoned)?;
+        let available = available.map_err(|e| fail(io_code(&e)))?;
+        if available.is_empty() { return Ok(()); }
+        let end = available.iter().position(|&b| b == b'\n');
+        let n = end.map_or(available.len(), |i| i + 1);
+        if n > bound.saturating_sub(line.len()) { return Err(fail("oversize")); }
+        line.extend_from_slice(&available[..n]);
+        reader.consume(n);
+        if end.is_some() { return Ok(()); }
+    }
+}
+
+fn consume(reader: impl Read, cap: usize, abandoned: &AtomicBool, mut emit: impl FnMut(&str) -> Result<(), AssistantError>) -> Result<Answer, AssistantError> {
+    // Include SSE/JSON overhead without letting comments, long lines or multi-line frames bypass the budget.
+    let mut wire_left = cap.saturating_mul(32).saturating_add(64 * 1024);
+    let frame_cap = cap.saturating_mul(8).saturating_add(64 * 1024);
+    let mut reader = BufReader::new(reader);
+    let (mut line, mut frame, mut text) = (Vec::new(), String::new(), String::new());
+    let (mut stopped, mut terminal, mut usage) = (false, false, Usage::default());
+    let invalid = || fail("invalid");
+    loop {
+        read_line(&mut reader, &mut line, wire_left.min(frame_cap), abandoned)?;
+        if line.is_empty() {
+            // This is the end of the HTTP response body, not necessarily the end of the connection.
+            return if terminal { Ok((text, usage)) } else { Err(fail("truncated")) };
+        }
+        if line.last() != Some(&b'\n') { return Err(if terminal { invalid() } else { fail("truncated") }); }
+        wire_left -= line.len();
+        let line = std::str::from_utf8(&line).map_err(|_| invalid())?.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line.is_empty() {
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if field == "event" && value == "error" { return Err(invalid()); }
+            if field == "data" {
+                if terminal { return Err(invalid()); } // Includes duplicate DONE and native tool suffixes.
+                if frame.len().saturating_add(value.len()).saturating_add(1) > frame_cap { return Err(fail("oversize")); }
+                frame.push_str(value);
+                frame.push('\n');
+            }
+            continue;
+        }
+        if frame.is_empty() { continue; }
+        if frame.trim() == "[DONE]" {
+            if !stopped || text.trim().is_empty() { return Err(invalid()); }
+            terminal = true;
+            frame.clear();
+            continue;
+        }
+        let event: Value = serde_json::from_str(&frame).map_err(|_| invalid())?;
+        frame.clear();
+        if !event["error"].is_null() || event["type"] == "error" { return Err(invalid()); }
+        let counts = &event["usage"];
+        if counts.is_object() {
+            usage = Usage {
+                input: counts["prompt_tokens"].as_u64(),
+                output: counts["completion_tokens"].as_u64(),
+                cache_read: counts["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                ..Usage::default()
+            }.with_derived_miss();
+        } else if !counts.is_null() { return Err(invalid()); }
+        let choices = event["choices"].as_array().ok_or_else(invalid)?;
+        if choices.is_empty() && stopped && counts.is_object() { continue; }
+        let [choice] = choices.as_slice() else { return Err(invalid()); };
+        let delta = &choice["delta"];
+        let finish = choice.get("finish_reason").ok_or_else(invalid)?;
+        // Check native attempts even after a stop, before DONE.
+        if matches!(finish.as_str(), Some("tool_calls" | "function_call")) || !delta["function_call"].is_null()
+            || (!delta["tool_calls"].is_null() && !delta["tool_calls"].as_array().is_some_and(Vec::is_empty)) {
+            return Err(fail("tool_use"));
+        }
+        if !delta["refusal"].is_null() && delta["refusal"].as_str() != Some("") { return Err(invalid()); }
+        if stopped || choice["index"].as_u64() != Some(0) || !delta.is_object() { return Err(invalid()); }
+        match finish.as_str() {
+            Some("stop") => stopped = true,
+            Some("length") => return Err(fail("truncated")),
+            None if finish.is_null() => {},
+            _ => return Err(invalid()),
+        }
+        if !delta["content"].is_null() {
+            let content = delta["content"].as_str().ok_or_else(invalid)?;
+            if content.len() > cap.saturating_sub(text.len()) { return Err(fail("oversize")); }
+            if !content.is_empty() {
+                check_abandoned(abandoned)?;
+                text.push_str(content);
+                emit(content)?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

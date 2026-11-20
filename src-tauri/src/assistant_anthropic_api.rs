@@ -1,0 +1,178 @@
+//! Optional direct Anthropic Messages provider.
+use crate::assistant::{usage::Usage, valid_model, AssistantError, Limits, Provider, ProviderReply};
+use crate::assistant_deepseek::KeySource;
+use serde_json::{json, Value};
+use std::io::{self, ErrorKind};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+use std::time::{Duration, Instant};
+
+mod sse;
+const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
+
+#[derive(Clone)]
+pub struct AnthropicApiProvider {
+    key: KeySource,
+    model: String,
+    rules_prefix: Arc<str>,
+    #[cfg(test)]
+    test_endpoint: Option<String>,
+}
+
+impl AnthropicApiProvider {
+    pub fn new(key: KeySource, model: &str, rules_prefix: &str) -> Result<Self, AssistantError> {
+        if !valid_model(model) { return Err(AssistantError::new("invalid", "Se requiere un modelo válido para la API de Anthropic")); }
+        Ok(Self { key, model: model.to_owned(), rules_prefix: rules_prefix.into(), #[cfg(test)] test_endpoint: None })
+    }
+
+    #[cfg(test)]
+    fn loopback(mut self, addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        self.test_endpoint = Some(format!("http://{addr}/v1/messages"));
+        self
+    }
+
+    fn endpoint(&self) -> &str {
+        #[cfg(test)]
+        if let Some(url) = &self.test_endpoint { return url; }
+        ENDPOINT
+    }
+
+    fn stored_key(&self) -> Option<String> {
+        (self.key)().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_graphic()))
+    }
+
+    fn body(&self, prompt: &str) -> Value {
+        let prefix = self.rules_prefix.as_ref();
+        let rest = (!prefix.is_empty()).then(|| prompt.strip_prefix(prefix)).flatten();
+        let mut body = json!({"model": self.model, "max_tokens": 8192, "stream": true,
+            "messages": [{"role": "user", "content": rest.unwrap_or(prompt)}]});
+        if rest.is_some() {
+            body["system"] = json!([{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]);
+        }
+        body
+    }
+}
+
+fn fail(code: &'static str) -> AssistantError {
+    AssistantError::new(code, match code {
+        "cancelled" => "Cancelado",
+        "no_key" => "No hay una clave de Anthropic válida configurada",
+        "unauthorized" => "Anthropic rechazó la clave",
+        "rate_limited" => "Anthropic pidió esperar: hay demasiadas peticiones",
+        "server" => "Anthropic no está disponible ahora",
+        "network" => "Se interrumpió la conexión con Anthropic",
+        "timeout" => "Anthropic no respondió dentro del límite de tiempo",
+        "oversize" => "La petición o respuesta supera el límite de Anthropic",
+        "tool_use" => "Anthropic intentó usar una herramienta nativa; se descartó la respuesta",
+        "truncated" => "Anthropic no completó la respuesta",
+        _ => "Anthropic no devolvió una respuesta válida",
+    })
+}
+
+fn io_error(err: io::Error) -> AssistantError {
+    fail(match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => "timeout",
+        ErrorKind::UnexpectedEof => "truncated",
+        _ => "network",
+    })
+}
+
+fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).user_agent("aether-radar").build();
+    let status = |code| fail(match code {
+        401 | 403 => "unauthorized", 429 => "rate_limited", 500..=599 => "server", _ => "invalid",
+    });
+    match agent.post(url).set("x-api-key", key).set("anthropic-version", "2023-06-01")
+        .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
+    {
+        Ok(r) if r.status() == 200 => Ok(r),
+        Ok(r) => Err(status(r.status())),
+        Err(ureq::Error::Status(code, _)) => Err(status(code)),
+        Err(ureq::Error::Transport(t)) => {
+            let mut cause = std::error::Error::source(&t);
+            while let Some(e) = cause {
+                if e.downcast_ref::<io::Error>().is_some_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)) {
+                    return Err(fail("timeout"));
+                }
+                cause = e.source();
+            }
+            Err(fail("network"))
+        }
+    }
+}
+
+impl Provider for AnthropicApiProvider {
+    fn name(&self) -> &'static str { "anthropic-api" }
+    fn model(&self) -> String { self.model.clone() }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        valid_model(model).then(|| Arc::new(Self { model: model.into(), ..self.clone() }) as Arc<dyn Provider>)
+    }
+    fn readiness(&self) -> Result<(), String> { self.stored_key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, None)
+    }
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, stop, limits, Some(delta))
+    }
+}
+
+struct Abandon(Arc<AtomicBool>);
+impl Drop for Abandon {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+enum Update { Text(String), Done(Result<(String, Usage), AssistantError>) }
+
+impl AnthropicApiProvider {
+    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
+        let started = Instant::now();
+        let (timeout, cap) = (limits.timeout, limits.output_bytes);
+        let check = move |flag: &AtomicBool| {
+            if flag.load(Ordering::SeqCst) { Err(fail("cancelled")) }
+            else if started.elapsed() >= timeout { Err(fail("timeout")) }
+            else { Ok(()) }
+        };
+        check(stop)?;
+        if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
+        let key = self.stored_key().ok_or_else(|| fail("no_key"))?;
+        let body = self.body(prompt).to_string();
+        let url = self.endpoint().to_owned();
+        let preview = delta.is_some();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let abandon = Abandon(Arc::new(AtomicBool::new(false)));
+        let worker_flag = abandon.0.clone();
+        check(stop)?;
+        std::thread::Builder::new().spawn(move || {
+            let check = || check(&worker_flag);
+            let result = (|| {
+                check()?;
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() { return Err(fail("timeout")); }
+                let response = send(&url, &key, &body, remaining)?;
+                let (text, usage) = sse::consume(response.into_reader(), cap, check, |chunk| {
+                    if preview { tx.send(Update::Text(chunk.to_owned())).map_err(|_| fail("cancelled"))?; }
+                    Ok(())
+                })?;
+                Ok((text, usage.with_elapsed(started.elapsed().as_millis() as u64)))
+            })();
+            let _ = tx.send(Update::Done(result));
+        }).map_err(|_| fail("network"))?;
+        loop {
+            check(stop)?;
+            let wait = timeout.saturating_sub(started.elapsed()).min(Duration::from_millis(25));
+            let update = rx.recv_timeout(wait);
+            check(stop)?;
+            match update {
+                Ok(Update::Text(text)) => if let Some(cb) = &mut delta { cb(&text); },
+                Ok(Update::Done(done)) => {
+                    let (response, usage) = done?;
+                    return Ok(ProviderReply { response, model: self.model.clone(), usage: Some(usage) });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

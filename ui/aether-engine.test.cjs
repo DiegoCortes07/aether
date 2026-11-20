@@ -77,10 +77,17 @@ test('opening the drawer reads the engine and shows the choice, the fallback and
   assert.match(t.s.node.textContent, /Motor de AETHER/);
 });
 
-test('the selector offers auto, DeepSeek, AGY, Claude and OpenAI, and says where project content goes', async () => {
+test('the selector preserves the five legacy choices and adds two explicit key-billed APIs', async () => {
   const t = settings();
   await t.open();
-  assert.deepEqual(t.pick().children.map((o) => o.value), ['auto', 'deepseek', 'agy', 'claude', 'openai']);
+  const options = t.pick().children;
+  assert.deepEqual(options.map((o) => o.value), ['auto', 'deepseek', 'agy', 'claude', 'openai', 'anthropic-api', 'openai-api']);
+  for (const option of options.slice(5)) assert.match(option.textContent, /facturación por clave API/);
+  assert.equal(t.named('aether_engine_set').length, 0, 'opening never selects an API');
+  t.pick().value = 'openai-api';
+  fire(t.pick(), 'change');
+  await settle();
+  assert.deepEqual(t.named('aether_engine_set')[0].args, { engine: 'openai-api', fallback: true });
   assert.match(t.s.node.textContent, /se envía al motor que elijas/);
 });
 

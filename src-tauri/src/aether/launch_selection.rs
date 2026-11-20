@@ -1,0 +1,176 @@
+//! A TUI selection is not an approval. It holds no executable action token.
+use super::*;
+use crate::assistant::actions::IssuedProposal;
+use crate::terminal::{launch_models, protocol::LaunchOptions};
+
+pub(super) const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
+const STALE: &str = "La solicitud de inicio ya no está pendiente.";
+
+#[derive(Clone, Debug)]
+pub(crate) struct View {
+    pub id: String,
+    pub program: String,
+    pub models: Vec<String>,
+    pub preferred: Option<String>,
+    pub catalog_available: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Approval {
+    pub id: String,
+    pub card: AetherEvent,
+}
+
+#[derive(Clone)]
+pub(super) enum Request {
+    Agent { raw: RawProposal, then: Option<Followup>, no_task: bool },
+    Mission(Box<dispatch::tools::MissionRequest>),
+}
+
+impl Request {
+    fn options(&self) -> (&str, &LaunchOptions) {
+        match self {
+            Self::Agent { raw, .. } => (&raw.payload, &raw.launch),
+            Self::Mission(m) => (&m.program, &m.launch),
+        }
+    }
+}
+
+pub(super) struct Selection {
+    view: View,
+    catalog: Vec<launch_models::Choice>,
+    request: Request,
+    pub danger: Vec<String>,
+    pub expires_at: u64,
+}
+
+impl Aether {
+    pub(crate) fn enable_launch_selection(&self) { self.select_launch_model.store(true, Ordering::SeqCst); }
+
+    fn selected_profile(&self, options: &LaunchOptions) -> Option<crate::terminal::gentle_profiles::ProfileInfo> {
+        let name = options.profile.as_deref()?;
+        self.profiles().into_iter().find(|p| p.name == name)
+    }
+
+    pub(super) fn launch_epoch(&self) -> (u64, u64) {
+        (self.epoch.load(Ordering::SeqCst), self.launch_reset.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn stage_launch(&self, request: Request, danger: Vec<String>, epoch: (u64, u64)) -> ToolOutcome {
+        let (program, options) = request.options();
+        let profile = self.selected_profile(options);
+        let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model));
+        #[cfg(test)]
+        let fixture = self.launch_fixture.lock().unwrap().clone();
+        #[cfg(not(test))]
+        let fixture = None;
+        let catalog = fixture.or_else(|| launch_models::for_program(program));
+        let catalog_available = catalog.is_some();
+        let catalog = catalog.unwrap_or_default();
+        let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
+        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available };
+        let mut slot = self.pending.lock().unwrap();
+        if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
+            return ToolOutcome::Result(STALE.into());
+        }
+        let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
+        drop(slot);
+        if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
+        ToolOutcome::Ask(CHOOSE.into())
+    }
+
+    pub(crate) fn launch_selection(&self) -> Option<View> {
+        let slot = self.pending.lock().unwrap();
+        match slot.as_ref()? {
+            Pending::Selection(s) if s.expires_at >= crate::collector::now_ms() => Some(s.view.clone()),
+            _ => None,
+        }
+    }
+
+    /// The TUI pulls the card from the live slot, not from a queue that can outlive the request.
+    pub(crate) fn launch_approval(&self) -> Option<Approval> {
+        let slot = self.pending.lock().unwrap();
+        match slot.as_ref()? {
+            Pending::LaunchApproval(approval, inner) if inner.expires_at() >= crate::collector::now_ms() => Some((**approval).clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_launch_selection(&self, id: &str) -> bool {
+        let mut slot = self.pending.lock().unwrap();
+        let matches = match slot.as_ref() {
+            Some(Pending::Selection(s)) => s.view.id == id,
+            Some(Pending::LaunchApproval(a, _)) => a.id == id,
+            _ => false,
+        };
+        if !matches { return false; }
+        let taken = slot.take();
+        drop(slot);
+        if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
+        true
+    }
+
+    pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> {
+        let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
+        let epoch = self.launch_epoch();
+        let (mut request, mut danger, levels) = {
+            let slot = self.pending.lock().unwrap();
+            let Some(Pending::Selection(s)) = slot.as_ref() else { return Err(STALE.into()) };
+            if s.view.id != id || s.expires_at < crate::collector::now_ms() { return Err(STALE.into()); }
+            let choice = s.catalog.iter().find(|c| c.id == model).ok_or("El modelo no está disponible para este agente.")?;
+            (s.request.clone(), s.danger.clone(), choice.efforts.clone())
+        };
+        let (program, options) = request.options();
+        let mut effort = options.effort.clone();
+        let profile = options.profile.as_deref();
+        self.check_profile(profile)?;
+        effort = effort.or_else(|| self.selected_profile(options).and_then(|p| p.orchestrator_thinking));
+        if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
+            return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
+        }
+        let launch = launch::validate(program, model, effort.as_deref().unwrap_or_default(), profile.unwrap_or_default())?;
+        let (pending, title, what, expires_at) = match &mut request {
+            Request::Agent { raw, then, no_task } => {
+                raw.launch = launch;
+                let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
+                let Some(IssuedProposal { token, proposal, target_label, danger: gate, expires_at, .. }) = proposal else {
+                    return Err(rejected.unwrap_or_else(|| "No se pudo validar el inicio.".into()));
+                };
+                for risk in gate { if !danger.contains(&risk) { danger.push(risk); } }
+                let title = clean(&proposal.title, 120);
+                let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK));
+                (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, expires_at)
+            }
+            Request::Mission(m) => {
+                m.launch = launch;
+                self.mission_repo_allowed(&m.plan.repo)?;
+                let op = Op::Dispatch(m.clone());
+                let what = format!("{}{}", op_summary(&op), op_details(&op));
+                let expires_at = crate::collector::now_ms() + QUESTION_MS;
+                let title = op.kind().into();
+                (Pending::Op { op, danger: danger.clone(), expires_at }, title, what, expires_at)
+            }
+        };
+        let mut slot = self.pending.lock().unwrap();
+        if self.launch_epoch() != epoch || self.plan_mode() || !matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.view.id == id && s.expires_at >= crate::collector::now_ms()) {
+            drop(slot);
+            if let Pending::Action { token, .. } = pending { self.assistant.withdraw_unshown_action(&token); }
+            return Err(STALE.into());
+        }
+        let card = AetherEvent::Confirm { title, what, danger: danger.clone(), expires_at };
+        *slot = Some(Pending::LaunchApproval(Box::new(Approval { id: id.into(), card }), Box::new(pending)));
+        drop(slot);
+        // A progress notification only. A queued notification cannot publish or restore a card.
+        self.state(if danger.is_empty() { "esperando" } else { "peligro" });
+        Ok(())
+    }
+}
+
+pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>) -> String {
+    let what = what_it_does(proposal, target);
+    match (then, note) {
+        (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)),
+        (None, Some(note)) => format!("{what} {note}"),
+        _ => what,
+    }
+}

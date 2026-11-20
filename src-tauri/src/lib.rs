@@ -9,6 +9,8 @@ pub mod assistant_claude;
 pub mod assistant_codex;
 pub mod assistant_deepseek;
 pub mod assistant_opencode;
+pub mod assistant_anthropic_api;
+pub mod assistant_openai_api;
 pub mod agy_session;
 pub mod agy_watcher;
 pub mod native_transcript;
@@ -277,13 +279,23 @@ fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
 /// runs off the main thread.
 #[tauri::command(async)]
 fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Report {
-    deepseek_usage::Report { spend: state.deepseek_usage.since(since_ms), aether: state.aether_spend.snapshot(since_ms) }
+    deepseek_usage::Report {
+        spend: state.deepseek_usage.since(since_ms),
+        aether: state.aether_spend.snapshot(since_ms),
+        providers: state.aether_spend.usage_log().by_provider(since_ms),
+    }
 }
 
 /// Which engine AETHER thinks with, whether it may fall back, and who answers right now.
 #[tauri::command]
 fn aether_engine_get(state: tauri::State<AppState>) -> assistant::engine::EngineInfo {
     state.assistant.engine_info()
+}
+
+/// Latest backend chat timing only; no prompt, response, credential or project content.
+#[tauri::command]
+fn aether_latency(state: tauri::State<AppState>) -> Option<aether::latency::TurnLatency> {
+    state.aether.latency()
 }
 
 /// Chooses the engine ("auto", "deepseek" or "agy") and the fallback; the change is audited.
@@ -1094,6 +1106,7 @@ pub fn run() {
             observer_stop,
             get_deepseek_usage,
             aether_engine_get,
+            aether_latency,
             aether_engine_set,
             deepseek_key_status,
             deepseek_key_set,

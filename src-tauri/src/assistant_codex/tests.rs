@@ -1,4 +1,5 @@
 use super::*;
+use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
 use crate::assistant::availability::{tests::Tmp, tests_host, Host, CLI_MISSING, NO_SESSION};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -20,7 +21,32 @@ fn stream(lines: &[String]) -> Vec<u8> { lines.join("\n").into_bytes() }
 #[test]
 fn a_completed_turn_with_only_messages_and_reasoning_is_the_answer() {
     let ok = stream(&[started(), line(serde_json::json!({"type":"turn.started"})), item("reasoning", serde_json::json!({"text":"thinking"})), message("first"), message("  final answer  "), done()]);
-    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into() });
+    use crate::assistant::usage::Usage;
+    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into(), usage: Some(Usage { input: Some(1), output: Some(1), ..Usage::default() }) });
+}
+
+#[test]
+fn last_completed_usage_object_preserves_cached_input_and_unknowns() {
+    use crate::assistant::usage::Usage;
+    use serde_json::json;
+    let no_usage = line(json!({"type":"turn.completed"}));
+    let non_object = line(json!({"type":"turn.completed","usage":[]}));
+    let completed = |usage: Value| line(json!({"type":"turn.completed","usage":usage}));
+    let cases = [
+        (vec![done(), completed(json!({"input_tokens":20,"cached_input_tokens":12,"output_tokens":3,"reasoning_output_tokens":2})), no_usage.clone(), non_object.clone()],
+            Some(Usage { input: Some(20), output: Some(3), cache_read: Some(12), cache_miss: Some(8), ..Usage::default() })),
+        (vec![completed(json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}))],
+            Some(Usage { input: Some(0), output: Some(0), cache_read: Some(0), cache_miss: Some(0), ..Usage::default() })),
+        (vec![done(), completed(json!({"cached_input_tokens":5}))],
+            Some(Usage { cache_read: Some(5), ..Usage::default() })),
+        (vec![no_usage, non_object], None),
+    ];
+    let actual = cases.each_ref().map(|(events, _)| {
+        let mut lines = vec![started(), message("answer")];
+        lines.extend_from_slice(events);
+        parse_stream(&stream(&lines), "default").unwrap().usage
+    });
+    assert_eq!(actual, cases.map(|(_, expected)| expected));
 }
 
 #[test]
@@ -115,11 +141,13 @@ fn expected_argv(workspace: &str, model: Option<&str>) -> Vec<String> {
 
 #[test]
 fn the_prompt_travels_on_stdin_every_isolation_flag_is_present_and_it_runs_in_the_empty_workspace() {
-    for k in ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"] { std::env::set_var(k, "synthetic-not-a-key"); }
-    let (p, dir) = fake("reply(JSON.stringify({argv,input,key:process.env.OPENAI_API_KEY||null,codexKey:process.env.CODEX_API_KEY||null,url:process.env.OPENAI_BASE_URL||null,cwd:process.cwd(),entries:require('fs').readdirSync('.')}));");
+    const AUTH: &[&str] = &["CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
+    if !in_synthetic_cli_parent(AUTH) { return; }
+    let env = cli_env_presence_js(AUTH);
+    let (p, dir) = fake(&format!("reply(JSON.stringify({{argv,input,env:{env},cwd:process.cwd(),entries:require('fs').readdirSync('.')}}));"));
+    let _cleanup = Tmp(dir);
     let prompt = "line one \"quoted\" & | > echo hacked\nsecond line with 日本語";
     let reply = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
-    for k in ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"] { std::env::remove_var(k); }
     let seen: Value = serde_json::from_str(&reply.response).unwrap();
     assert_eq!(seen["input"], prompt, "the whole prompt is on stdin");
     let argv: Vec<String> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
@@ -127,10 +155,9 @@ fn the_prompt_travels_on_stdin_every_isolation_flag_is_present_and_it_runs_in_th
     assert!(std::fs::canonicalize(&workspace).unwrap().ends_with("workspace"));
     assert_eq!(argv, expected_argv(&workspace, None), "the default model passes no -m");
     assert!(!seen["argv"].to_string().contains("hacked"), "no prompt text in the command line");
-    for k in ["key", "codexKey", "url"] { assert_eq!(seen[k], Value::Null, "{k} must not reach the CLI: it would switch the credential, the billing or the endpoint"); }
     assert_eq!(std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(&workspace).unwrap(), "-C and the working directory are the same empty folder");
     assert_eq!(seen["entries"], serde_json::json!([]));
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_cli_env(&seen["env"], AUTH);
 }
 
 #[test]

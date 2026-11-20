@@ -75,7 +75,7 @@ impl Panel {
             self.note = Some("Sin chat no hay consumo que mostrar.".to_owned());
             return;
         };
-        let text = cost_text(&spend.by_model(0), &self.engine_line(), Some(&quota()));
+        let text = cost_text(&spend.by_model(0), &spend.usage_log().by_provider(0), &self.engine_line(), Some(&quota()));
         self.note = None;
         self.print(text);
     }

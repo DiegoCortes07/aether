@@ -25,7 +25,7 @@ impl Provider for Script {
         while self.hold.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "script".into() })
+        Ok(ProviderReply { response: r, model: "script".into(), usage: None })
     }
 }
 
@@ -203,6 +203,51 @@ fn reset_clears_the_screen_starts_a_new_conversation_and_deletes_nothing() {
     let stored = r.memory().conversation_turns(&new, 10).into_iter().map(|t| t.text).collect::<Vec<_>>();
     assert_eq!(stored, ["otra cosa", "Hola."]);
     assert_eq!(r.memory().conversation_turns("tui", 10).len(), 2, "the old conversation is untouched");
+}
+
+#[test]
+fn public_reset_keeps_the_agy_worker_but_starts_a_fresh_session_and_history() {
+    use serde_json::Value;
+    let (provider, dir) = crate::assistant_agy::fake_acp(r#"
+      const history = text.split('<history>\n')[1]?.split('</history>')[0];
+      const state = { generation, initCount, sid, promptCount: prompts.length,
+        first: text.includes('first-fixture-marker'), second: text.includes('second-fixture-marker'),
+        emptyHistory: history === '' };
+      emitChunk(JSON.stringify({say: JSON.stringify(state), calls: []}));
+      complete();
+    "#);
+    // Use the rig's shutdown/cleanup even if an assertion fails; only the fake AGY answers.
+    let db = dir.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let parts = assistant::Parts { store: Arc::new(EventStore::new(32)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
+        primary: Arc::new(provider), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+    }, Arc::new(NoHost)).ok().unwrap();
+    let spend = chat.spend.clone();
+    let model = Arc::new(Script { replies: Mutex::default(), prompts: Mutex::default(), hold: AtomicBool::new(false) });
+    let mut r = Rig { panel: Panel::open(chat), model, db, dir, spend };
+    let read = |r: &Rig, id: &str| {
+        let turns = r.memory().conversation_turns(id, 10);
+        assert_eq!(turns.len(), 2);
+        serde_json::from_str::<Value>(&turns[1].text).unwrap()
+    };
+    let old = r.current();
+    r.say("first-fixture-marker");
+    let first = read(&r, &old);
+    r.run("reset");
+    let new = r.current();
+    assert_ne!(old, new);
+    r.say("second-fixture-marker");
+    let second = read(&r, &new);
+    assert_eq!(first["first"], true);
+    assert_eq!(first["initCount"], 1);
+    assert_eq!(second["generation"], first["generation"]);
+    assert_eq!(second["initCount"], 1);
+    assert_ne!(second["sid"], first["sid"]);
+    assert_eq!(second["promptCount"], 1);
+    assert_eq!(second["second"], true);
+    assert_eq!(second["first"], false);
+    assert_eq!(second["emptyHistory"], true);
 }
 
 #[test]
@@ -428,7 +473,7 @@ fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inv
     assert_eq!(lines[..3], [
         "Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).",
         "DeepSeek: ninguna llamada en este proceso todavía.",
-        "AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).",
+        "Uso por proveedor: sin datos en este proceso.",
     ], "no spend is shown as none, not as zeros");
     assert!(lines[3].starts_with("Responde ahora: auto (responde agy) · modelo: "), "{body}");
     assert_eq!(lines[4], "Cuota (lo que informan los proveedores; sin datos no es cero):");
@@ -442,9 +487,9 @@ fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inv
     r.run("usage");
     let (title, usage) = r.last_output();
     assert_eq!(title, "Consumo de este proceso", "/usage is the same command");
-    assert_eq!(usage.lines().nth(1), Some("DeepSeek (todos sus modelos juntos): 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo (a precios de hora punta)"));
-    assert_eq!(usage.lines().nth(2), Some("  deepseek-flash: 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo"));
-    assert_eq!(usage.lines().nth(3), Some("AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar)."));
+    assert_eq!(usage.lines().nth(1), Some("DeepSeek (coste estimado, todos sus modelos): 2 llamadas · ≈ 0.0016 US$ como máximo (a precios de hora punta)"));
+    assert_eq!(usage.lines().nth(2), Some("  deepseek-flash: 2 llamadas · ≈ 0.0016 US$ como máximo"));
+    assert_eq!(usage.lines().nth(3), Some("Uso por proveedor: sin datos en este proceso."));
     r.run("cost");
     assert_eq!(r.last_output().1, usage);
     // A second model gets its own row, priced at its own rates; the total is both.
@@ -452,10 +497,10 @@ fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inv
     r.run("cost");
     let body = r.last_output().1;
     assert_eq!(body.lines().skip(1).take(4).collect::<Vec<_>>(), [
-        "DeepSeek (todos sus modelos juntos): 3 llamadas · 5000 tokens de entrada (1800 en caché) · 650 de salida · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
-        "  deepseek-flash: 2 llamadas · 4000 tokens de entrada (1000 en caché) · 600 de salida · ≈ 0.0016 US$ como máximo",
-        "  deepseek-v4-pro: 1 llamada · 1000 tokens de entrada (800 en caché) · 50 de salida · ≈ 0.0005 US$ como máximo",
-        "AGY, Claude y OpenAI: sin datos en este proceso (no informan tokens ni coste a Radar).",
+        "DeepSeek (coste estimado, todos sus modelos): 3 llamadas · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
+        "  deepseek-flash: 2 llamadas · ≈ 0.0016 US$ como máximo",
+        "  deepseek-v4-pro: 1 llamada · ≈ 0.0005 US$ como máximo",
+        "Uso por proveedor: sin datos en este proceso.",
     ], "{body}");
     assert_eq!(r.prompts().len(), 0, "no model call, no request");
 }

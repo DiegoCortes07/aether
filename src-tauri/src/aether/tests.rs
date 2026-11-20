@@ -1,4 +1,5 @@
 use super::*;
+mod latency_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -26,7 +27,7 @@ impl Provider for Seq {
         self.prompts.lock().unwrap().push(prompt.to_owned());
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "seq".into() })
+        Ok(ProviderReply { response: r, model: "seq".into(), usage: None })
     }
 }
 
@@ -83,7 +84,7 @@ impl Provider for Halt {
         self.started.store(true, Ordering::SeqCst);
         while !self.release.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
         if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "detenido")); }
-        Ok(ProviderReply { response: r#"{"say":"Hola."}"#.into(), model: "halt".into() })
+        Ok(ProviderReply { response: r#"{"say":"Hola."}"#.into(), model: "halt".into(), usage: None })
     }
 }
 
@@ -3025,7 +3026,7 @@ impl Provider for Flaky {
         if self.runs.fetch_add(1, Ordering::SeqCst) < self.fail {
             return Err(AssistantError::new(self.code, "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
         }
-        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "flaky".into() })
+        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "flaky".into(), usage: None })
     }
 }
 fn flaky_rig(p: &Arc<Flaky>) -> Rig {
@@ -3283,7 +3284,7 @@ impl Provider for PausedNative {
             self.release.lock().unwrap().recv().unwrap();
             return Err(AssistantError::new("tool_use", "sin herramientas nativas"));
         }
-        Ok(ProviderReply { response: r#"{"say":"old retry"}"#.into(), model: self.model() })
+        Ok(ProviderReply { response: r#"{"say":"old retry"}"#.into(), model: self.model(), usage: None })
     }
 }
 
@@ -3407,6 +3408,59 @@ fn after_a_hop_the_rest_of_the_turn_stays_on_the_engine_that_answered_and_the_ne
     assert_eq!(engine_events(&r).len(), 2, "the hop was announced, and so was the return");
 }
 
+struct RejectedApiDraft;
+impl Provider for RejectedApiDraft {
+    fn name(&self) -> &'static str { "openai-api" }
+    fn model(&self) -> String { "draft-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        Err(AssistantError::new("truncated", "respuesta incompleta"))
+    }
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        delta(r#"{"say":"UNSAFE UNVALIDATED DRAFT","calls":[]}"#);
+        self.run(prompt, stop, limits)
+    }
+}
+
+#[test]
+fn direct_api_fallback_does_not_publish_rejected_drafts() {
+    let r = rig(&[r#"{"say":"Accepted fallback."}"#], none());
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(RejectedApiDraft));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    assert_eq!(r.aether.say("private fixture").unwrap().reply, "Accepted fallback.");
+    assert_eq!(r.says(), ["Accepted fallback."]);
+    assert!(!r.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::SayDelta { .. })));
+    assert!(r.aether.history().is_empty());
+    assert_eq!(r.prompts().len(), 1);
+}
+
+#[test]
+fn direct_api_sticky_fallback_never_hops_to_a_third_provider() {
+    struct DeepSeekStep(AtomicU64);
+    impl Provider for DeepSeekStep {
+        fn name(&self) -> &'static str { "deepseek" }
+        fn model(&self) -> String { "fixture".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(ProviderReply { response: call("list_workspaces", "{}"), model: self.model(), usage: None }),
+                _ => Err(AssistantError::new("network", "falló DeepSeek")),
+            }
+        }
+    }
+    let ds = Arc::new(DeepSeekStep(AtomicU64::new(0)));
+    let r = rig(&[r#"{"say":"AGY must not answer"}"#], none());
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(RejectedApiDraft));
+    r.aether.assistant.set_deepseek(ds.clone());
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("falló DeepSeek"), "{reply}");
+    assert_eq!(ds.0.load(Ordering::SeqCst), 2);
+    assert!(r.prompts().is_empty());
+    assert_eq!(engine_events(&r), [AetherEvent::Engine { engine: "deepseek", fell_back_from: Some("openai-api"), reason: Some("respuesta incompleta".into()) }]);
+    assert!(r.aether.history().is_empty());
+}
+
 #[test]
 fn when_both_engines_fail_the_answer_still_says_why_and_what_is_visible() {
     let ds = Flaky::new(9, "network");
@@ -3448,8 +3502,11 @@ fn the_start_of_every_prompt_is_the_same_so_a_cache_can_reuse_it() {
     // Whatever changes between turns (the world, the talk, the results, the question) comes after the fixed instructions.
     let a = build_prompt("WORLD ONE", &[("user".into(), "hola".into())], "¿cómo vamos?", "", false);
     let b = build_prompt("otro mundo", &[], "otra pregunta", "resultado", true);
-    let fixed = format!("{INFERENCE_MARKER}\n{RULES}\n<history>\n");
-    assert!(a.starts_with(&fixed) && b.starts_with(&fixed));
+    let prefix = format!("{INFERENCE_MARKER}\n{RULES}\n");
+    assert_eq!(stable_prompt_prefix().as_bytes(), prefix.as_bytes());
+    let fixed = format!("{prefix}<history>\n");
+    assert_eq!(a, format!("{fixed}user: hola\n</history>\n<world>\nWORLD ONE\n</world>\n<tool_results>\n</tool_results>\nUser: ¿cómo vamos?\n"));
+    assert_eq!(b, format!("{fixed}</history>\n<world>\notro mundo\n</world>\n<tool_results>\nresultado</tool_results>\nUser: otra pregunta\nThese are all the tool steps you get. Reply now with \"say\" and no calls.\n"));
     assert!(fixed.len() > 1500, "the shared start is the whole rules text, not a stub: {}", fixed.len());
 }
 

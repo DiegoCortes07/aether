@@ -157,7 +157,12 @@ enum LaunchAuthorization { Proposal, Typed }
 struct Followup { task: String, /// Delivered without the user's yes in this chat (so the autonomy switches still apply when it goes out).
     automatic: bool }
 
+mod launch_selection;
+pub(crate) use launch_selection::{Approval as LaunchApproval, View as LaunchSelection};
+
 enum Pending {
+    Selection(Box<launch_selection::Selection>),
+    LaunchApproval(Box<LaunchApproval>, Box<Pending>),
     /// A terminal action waiting for the user's yes; the registry holds its single-use token.
     Action { token: String, proposal: Proposal, danger: Vec<String>, expires_at: u64, then: Option<Followup> },
     /// One of AETHER's own operations.
@@ -167,9 +172,16 @@ enum Pending {
 impl Pending {
     /// Whether a spoken yes may answer it: only plain terminal actions and new projects, never what widens
     /// where AETHER can act, touches GitHub, or merges or discards a mission.
-    fn voice_ok(&self) -> bool { match self { Pending::Action { .. } => true, Pending::Op { op, .. } => matches!(op, Op::CreateProject { .. }) } }
-    fn danger(&self) -> &[String] { match self { Pending::Action { danger, .. } | Pending::Op { danger, .. } => danger } }
-    fn expires_at(&self) -> u64 { match self { Pending::Action { expires_at, .. } | Pending::Op { expires_at, .. } => *expires_at } }
+    fn voice_ok(&self) -> bool { match self { Pending::Action { .. } => true, Pending::Op { op, .. } => matches!(op, Op::CreateProject { .. }), Pending::Selection(_) => false, Pending::LaunchApproval(_, inner) => inner.voice_ok() } }
+    fn danger(&self) -> &[String] { match self { Pending::Action { danger, .. } | Pending::Op { danger, .. } => danger, Pending::Selection(s) => &s.danger, Pending::LaunchApproval(_, inner) => inner.danger() } }
+    fn expires_at(&self) -> u64 { match self { Pending::Action { expires_at, .. } | Pending::Op { expires_at, .. } => *expires_at, Pending::Selection(s) => s.expires_at, Pending::LaunchApproval(_, inner) => inner.expires_at() } }
+    fn action_token(&self) -> Option<&str> {
+        match self {
+            Pending::Action { token, .. } => Some(token),
+            Pending::LaunchApproval(_, inner) => inner.action_token(),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +193,7 @@ mod response;
 mod projects;
 mod snapshot;
 mod context;
+pub mod latency;
 #[cfg(test)]
 mod context_tests;
 mod project_state;
@@ -209,8 +222,13 @@ pub struct Aether {
     creates: Mutex<Vec<u64>>,
     turn: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    select_launch_model: AtomicBool,
+    launch_reset: AtomicU64,
+    #[cfg(test)]
+    launch_fixture: Mutex<Option<Vec<crate::terminal::launch_models::Choice>>>,
     /// The engine the user was last told about, so a change (or a hop) is announced and a steady engine is not.
     last_engine: Mutex<Option<&'static str>>,
+    latency: latency::State,
     /// Provider-reported quota text; `None` until the host wires its stores.
     quota: Mutex<Option<Arc<dyn Fn() -> String + Send + Sync>>>,
     /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`), for good: only a
@@ -409,6 +427,12 @@ pub fn default_root() -> String {
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
+/// The exact trusted prefix of a regular AETHER prompt, including both line breaks.
+pub(crate) fn stable_prompt_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| format!("{INFERENCE_MARKER}\n{RULES}\n"))
+}
+
 /// One step's prompt.
 pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool) -> String {
     // A user request already admitted at USER_CHARS must survive a follow-up turn intact.
@@ -420,8 +444,8 @@ pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, resul
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
-        "{INFERENCE_MARKER}\n{RULES}\n<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
-        block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
+        "{}<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
+        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
     )
 }
 
@@ -514,7 +538,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), last_engine: Mutex::new(None), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -553,14 +577,24 @@ impl Aether {
         self.conversation.lock().unwrap().as_ref().map(|b| b.current.clone())
     }
 
-    fn emit(&self, e: AetherEvent) { (self.sink)(&e); }
+    fn emit(&self, e: AetherEvent) {
+        if matches!(&e, AetherEvent::Say { text, .. } | AetherEvent::SayDelta { text } if !text.trim().is_empty()) {
+            self.latency.observe(false);
+        }
+        (self.sink)(&e);
+    }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
-    fn speak(&self, text: &str, is_final: bool) {
+    fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
         // A save approval must display every approved byte, not the ordinary short speech excerpt.
         let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
-        self.publish_say(text, is_final);
+        self.publish_turn_say(text, is_final, save_transcript);
+    }
+
+    fn publish_turn_say(&self, text: String, is_final: bool, save_transcript: bool) {
+        if save_transcript { self.publish_say(text, is_final); }
+        else if !text.is_empty() { self.emit(AetherEvent::Say { text, is_final }); }
     }
 
     fn publish_say(&self, text: String, is_final: bool) {
@@ -569,12 +603,16 @@ impl Aether {
         self.emit(AetherEvent::Say { text, is_final });
     }
 
+    /// Latest backend turn timing, without prompt or response content.
+    pub fn latency(&self) -> Option<latency::TurnLatency> { self.latency.snapshot() }
+
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
 
     /// "Olvida lo que hablamos": drops the conversation and any pending question.
     pub fn forget(&self) {
+        self.launch_reset.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.emit(AetherEvent::Cleared);
@@ -588,6 +626,7 @@ impl Aether {
     pub fn set_plan_mode(&self, on: bool) {
         self.plan.store(on, Ordering::SeqCst);
         if on {
+            self.launch_reset.fetch_add(1, Ordering::SeqCst);
             self.drop_pending();
         }
     }
@@ -632,7 +671,7 @@ impl Aether {
     /// Takes the open question out of the slot, if there is one, and invalidates a terminal action's token.
     fn take_pending(&self) -> Option<Pending> {
         let taken = self.pending.lock().unwrap().take();
-        if let Some(Pending::Action { token, .. }) = &taken { self.assistant.reject_action(token); }
+        if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         taken
     }
 
@@ -647,9 +686,15 @@ impl Aether {
 
     /// A selected Hilo card is context data, never a replacement for the user's own confirmation.
     pub fn say_scoped(&self, text: &str, voice: bool, session_id: Option<&str>) -> Result<TurnOutcome, AssistantError> {
+        self.say_scoped_with_origin(text, voice, session_id, None)
+    }
+
+    /// Reports the frozen turn's prompt-save policy to the TUI without changing the public reply.
+    pub(crate) fn say_scoped_with_origin(&self, text: &str, voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
+        let _latency = self.latency.start();
         let user: String = user.chars().take(USER_CHARS).collect();
         self.stop.store(false, Ordering::SeqCst);
         let engine = self.assistant.engine_snapshot();
@@ -658,16 +703,21 @@ impl Aether {
         let key = self.conversation_key();
         let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
             .into_iter().map(|t| (t.role, t.text)).collect();
-        if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
+        // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
+        let save_transcript = !engine.is_direct_api();
+        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
+        if save_transcript {
+            if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
+        }
         self.state("escuchando");
-        let reply = match self.answer_pending(&user, voice) {
+        let reply = match self.answer_pending(&user, voice, save_transcript) {
             Some(r) => r,
             None => match profile_intent::for_turn(text, &history).and_then(|profile| {
                 self.check_profile(profile.as_deref())?;
                 Ok(profile)
             }) {
                 Ok(profile) => self.think(&user, &history, session_id, &engine, profile.as_deref())?,
-                Err(why) => self.finish(&why),
+                Err(why) => self.finish_turn(&why, save_transcript),
             },
         };
         self.state("reposo");
@@ -675,12 +725,17 @@ impl Aether {
     }
 
     /// If a question is pending, the user's own words answer it. `None` = not an answer, carry on.
-    fn answer_pending(&self, user: &str, voice: bool) -> Option<String> {
+    fn answer_pending(&self, user: &str, voice: bool, save_transcript: bool) -> Option<String> {
         let now = crate::collector::now_ms();
         let mut slot = self.pending.lock().unwrap();
         let pending = slot.take()?;
         let answer = parse_answer(user);
         let reply = match answer {
+            Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
+                *slot = Some(pending);
+                drop(slot);
+                launch_selection::CHOOSE.into()
+            }
             Answer::Yes | Answer::Phrase if voice && (!pending.danger().is_empty() || !pending.voice_ok()) => {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
@@ -701,12 +756,12 @@ impl Aether {
             }
             Answer::Other => {
                 drop(slot);
-                if let Pending::Action { token, .. } = &pending { self.assistant.reject_action(token); }
+                if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 return None;
             }
             Answer::No => {
                 drop(slot);
-                if let Pending::Action { token, .. } = &pending { self.assistant.reject_action(token); }
+                if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 "Cancelado. No hice nada.".to_owned()
             }
             Answer::Yes if !pending.danger().is_empty() => {
@@ -723,17 +778,20 @@ impl Aether {
                 self.run_pending(pending, confirmation, now)
             }
         };
-        self.speak(&reply, true);
+        self.speak_turn(&reply, true, save_transcript);
         Some(reply)
     }
 
     fn run_pending(&self, pending: Pending, confirmation: Option<&str>, now: u64) -> String {
         if now > pending.expires_at() {
-            if let Pending::Action { token, .. } = &pending { self.assistant.reject_action(token); }
+            if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
             return "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.".to_owned();
         }
+        if let Pending::LaunchApproval(_, inner) = pending { return self.run_pending(*inner, confirmation, now); }
         self.state("actuando");
         match pending {
+            Pending::LaunchApproval(..) => unreachable!(),
+            Pending::Selection(_) => launch_selection::CHOOSE.into(),
             Pending::Action { token, proposal, then, .. } => match self.assistant.execute_action(&token, &proposal, confirmation) {
                 Ok(out) => {
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
@@ -777,6 +835,8 @@ impl Aether {
     }
 
     fn think(&self, user: &str, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>) -> Result<String, AssistantError> {
+        let save_transcript = !engine.is_direct_api();
+        let finish = |text: &str| self.finish_turn(text, save_transcript);
         let mut results: Vec<String> = Vec::new();
         let mut sources = response::Sources::default();
         let mut omitted = false;
@@ -789,7 +849,7 @@ impl Aether {
         let events = self.assistant.events();
         let world = format!("{}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
         for step in 1..=MAX_STEPS {
-            if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
+            if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
             self.state("pensando");
             let last = synthesis_only || step == MAX_STEPS;
             let limit = engine.input_limit(sticky);
@@ -810,12 +870,7 @@ impl Aether {
             let base = build_prompt(&world, history, user, notice, true).len() + plan.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
-            let mut extractor = protocol::SayStreamExtractor::new();
-            let (mut attempt, mut used) = engine.complete_streaming(&prompt, &self.stop, sticky, &mut |chunk| {
-                extractor.push(chunk, &mut |text| {
-                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                });
-            });
+            let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
             let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
@@ -826,12 +881,7 @@ impl Aether {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                let mut retry_extractor = protocol::SayStreamExtractor::new();
-                (attempt, used) = engine.complete_streaming(&again, &self.stop, Some(used.engine), &mut |chunk| {
-                    retry_extractor.push(chunk, &mut |text| {
-                        self.emit(AetherEvent::SayDelta { text: text.to_owned() });
-                    });
-                });
+                (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
@@ -841,7 +891,7 @@ impl Aether {
             if attempt.is_ok() { sticky = Some(used.engine); }
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
-                Err(e) if e.code == "cancelled" => return Ok(self.finish("Me detuve.")),
+                Err(e) if e.code == "cancelled" => return Ok(finish("Me detuve.")),
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
                     let why = match e.code {
@@ -850,7 +900,7 @@ impl Aether {
                         _ => e.message,
                     };
                     let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
-                    return Ok(self.finish(&sources.finish(&msg, omitted)));
+                    return Ok(finish(&sources.finish(&msg, omitted)));
                 }
             };
             if reply.calls.is_empty() || last {
@@ -860,13 +910,16 @@ impl Aether {
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let text = protocol::final_answer(&sources.finish(&said, omitted));
                 self.state("hablando");
-                self.publish_say(text.clone(), true);
+                self.publish_turn_say(text.clone(), true, save_transcript);
                 return Ok(text);
             }
-            if !reply.say.trim().is_empty() { last_say = reply.say.clone(); self.speak(&reply.say, false); }
+            if !reply.say.trim().is_empty() {
+                last_say = reply.say.clone();
+                if save_transcript { self.speak_turn(&reply.say, false, true); }
+            }
             let mut new_calls = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
-                if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
+                if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
                 if reads.already_read(call) { continue; }
                 new_calls = true;
                 // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
@@ -891,7 +944,7 @@ impl Aether {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
-                    ToolOutcome::Ask(question) => return Ok(self.finish(&question)),
+                    ToolOutcome::Ask(question) => return Ok(finish(&question)),
                 }
             }
             if !new_calls {
@@ -899,7 +952,7 @@ impl Aether {
                 synthesis_only = true;
             }
         }
-        Ok(self.finish("No llegué a una conclusión."))
+        Ok(finish("No llegué a una conclusión."))
     }
 
     /// Tells the screen which engine answered when it changed, or whenever it was a hop (with the reason).
@@ -912,9 +965,11 @@ impl Aether {
         }
     }
 
-    fn finish(&self, text: &str) -> String {
+    fn finish(&self, text: &str) -> String { self.finish_turn(text, true) }
+
+    fn finish_turn(&self, text: &str, save_transcript: bool) -> String {
         self.state("hablando");
-        self.speak(text, true);
+        self.speak_turn(text, true, save_transcript);
         text.to_owned()
     }
 
@@ -1370,6 +1425,7 @@ impl Aether {
     /// confirmation. Model calls and an explicitly empty task still get the task question (`first_task`).
     fn start_agent_with(&self, call: &Call, authorization: LaunchAuthorization) -> ToolOutcome {
         let always_ask = authorization == LaunchAuthorization::Typed;
+        let epoch = self.launch_epoch();
         let explicit = match self.explicit_no_task("start_agent", call) { Ok(explicit) => explicit, Err(refused) => return refused };
         let without_task = explicit || (always_ask && call.args.get("task").is_none());
         let (task, danger, confirm_only) = if without_task {
@@ -1397,6 +1453,11 @@ impl Aether {
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
         };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.
+        if authorization == LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
+            let p = match self.assistant.check_launch(&raw) { Ok(p) => p, Err(e) => return self.refuse("start_agent", &e.message) };
+            let raw = RawProposal { payload: p.payload, target_session: p.target_session, launch: p.launch, ..raw };
+            return self.stage_launch(launch_selection::Request::Agent { raw, then: task.map(|task| Followup { task, automatic: false }), no_task: without_task }, danger, epoch);
+        }
         let typed_safe = authorization == LaunchAuthorization::Typed && danger.is_empty() && !explicit
             && (without_task || policy::is_task_text(&call.text("task")))
             && self.saved_local_folder(&call.text("folder"));
@@ -1434,14 +1495,9 @@ impl Aether {
         if let Some(p) = pending {
             // Replace any older question; only one is open at a time.
             self.drop_pending();
-            let what = what_it_does(&p.proposal, &p.target_label);
             let mut danger = p.danger.clone();
             danger.extend(extra_danger);
-            let what = match (&then, note) {
-                (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)),
-                (None, Some(note)) => format!("{what} {note}"),
-                (None, None) => what,
-            };
+            let what = launch_selection::launch_summary(&p.proposal, &p.target_label, then.as_ref(), note);
             let question = self.ask_text(&what, &danger);
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));

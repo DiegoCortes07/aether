@@ -33,7 +33,7 @@ impl Provider for Counting {
         self.0.fetch_add(1, Ordering::SeqCst);
         self.1.lock().unwrap().push(prompt.to_owned());
         let response = self.2.lock().unwrap().pop_front().unwrap_or_else(|| r#"{"say":"respuesta del modelo"}"#.into());
-        Ok(ProviderReply { response, model: "counting".into() })
+        Ok(ProviderReply { response, model: "counting".into(), usage: None })
     }
 }
 

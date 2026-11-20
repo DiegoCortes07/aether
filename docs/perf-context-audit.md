@@ -1,5 +1,7 @@
 # Aether chat: context, cache eligibility and latency audit
 
+Follow-up from merged main: [backend chat latency observations](perf-chat-latency.md).
+
 Aether already bounded history and most tool output. Its static instructions were
 already deterministic. This change strengthens the **final prompt boundary**,
 places retained history before volatile world state, and exposes truthful
@@ -8,8 +10,9 @@ TTFT improvement. The oversized-builder fixture shrinks 32.8%; the first-turn
 fixture does not shrink.
 
 Worktree: `C:/Users/diego/aether-perf`; branch: `perf/context-cache-optimization`;
-baseline: `b3b3fde`. References below are to the updated tree unless marked
-**baseline**. The original worktree's uncommitted changes are excluded.
+baseline: `b3b3fde`. References and measurements below describe audit commit
+`0ef8379`, not later `main` changes, unless marked **baseline**. The original
+worktree's uncommitted changes were excluded.
 
 ## 1. What is actually sent
 

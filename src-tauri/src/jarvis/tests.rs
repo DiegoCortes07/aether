@@ -14,7 +14,7 @@ impl Provider for Canned {
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, assistant::AssistantError> {
         self.prompts.lock().unwrap().push(prompt.to_owned());
-        self.reply.lock().unwrap().clone().map(|response| ProviderReply { response, model: "canned".into() })
+        self.reply.lock().unwrap().clone().map(|response| ProviderReply { response, model: "canned".into(), usage: None })
     }
 }
 

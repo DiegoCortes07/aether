@@ -16,7 +16,7 @@ impl Provider for Canned {
         if self.fail.load(Ordering::SeqCst) { return Err(AssistantError::new("network", "sin red hacia el proveedor")); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "canned".into() })
+        Ok(ProviderReply { response: r, model: "canned".into(), usage: None })
     }
 }
 
@@ -63,6 +63,19 @@ fn rig(replies: &[&str]) -> Rig { rig_on(Arc::new(Memory::open_in_memory().unwra
 fn ask(aether: &Aether) {
     let expires_at = crate::collector::now_ms() + 60_000;
     *aether.pending.lock().unwrap() = Some(Pending::Op { op: Op::AddRoot { path: "C:/nuevo".into() }, danger: vec![], expires_at });
+}
+
+#[test]
+fn direct_api_compact_refuses_without_call_or_mutation() {
+    for engine in ["anthropic-api", "openai-api"] {
+        let r = rig(&[r#"{"say":"existing answer"}"#]);
+        r.aether.say("existing question").unwrap();
+        r.aether.assistant.set_api(crate::assistant::api::Engine::from_id(engine).unwrap(), r.model.clone());
+        r.aether.assistant.set_engine(engine, true, 1).unwrap();
+        let before = (r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts());
+        assert_eq!(r.aether.compact_conversation().unwrap_err(), "/compact no está disponible con proveedores API: sus respuestas no se guardan.");
+        assert_eq!((r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts()), before);
+    }
 }
 
 #[test]

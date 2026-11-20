@@ -1,0 +1,17 @@
+# Direct Anthropic Messages (optional)
+
+`anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Set `AETHER_ANTHROPIC_MODEL` and `ANTHROPIC_API_KEY` in AETHER's process environment, then select `anthropic-api` in the desktop or with `/provider anthropic-api`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
+
+## Request and cache boundary
+
+- Each call makes one streaming POST to `https://api.anthropic.com/v1/messages`, with redirects disabled. The [Messages API](https://platform.claude.com/docs/en/api/messages/create) takes `x-api-key` and `anthropic-version: 2023-06-01`.
+- Only an exact match of the configured, nonempty trusted RULES prefix puts that prefix in an ephemeral-cache system block. The remaining bytes become one user message unchanged. Other prompts go entirely in the user message; XML delimiters and history text never select system content.
+- This is an immutable cacheable prefix plus stateless dynamic snapshot assembly. Append construction never edits input history bytes. Cache hits are not guaranteed across requests, especially when history is pruned or changes. This is not persistent session reuse. The transport does not retain prompts or responses between calls or persist any prompts, responses, or keys.
+
+## Completion and accounting
+
+The request lists no native tools. `say`/`calls` are still enforced by the existing prompt and caller. Streaming text is a preview, not an accepted reply: the transport requires a complete text response, `end_turn`, one `message_stop`, and the end of the HTTP response body. Blank lines and SSE comments may follow `message_stop`, but another data event invalidates the reply. The same byte budget and deadline apply through the end of the body. A native tool attempt or an incomplete stream discards the reply and its usage. Errors expose neither response bodies nor transport diagnostics. Cancellation rejects the turn and abandons its private channel; it cannot immediately interrupt a blocked socket, which is bounded by the request timeout.
+
+[Anthropic's message type](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message.py) defines total input as `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. Total input is unknown unless all three are known; cache misses are uncached input plus cache writes when both are known. [Anthropic's stream accumulator](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/streaming/_messages.py) treats `message_delta` usage as cumulative: non-null fields replace earlier values, not add to them. Missing or null fields leave earlier counts unchanged; a field never reported as a number stays unknown. An explicit zero replaces the prior count. The reply carries usage and elapsed time; the transport does not write a spend row.
+
+Verify from `src-tauri` with `cargo test --locked --lib assistant_anthropic_api`. Fixtures use loopback and synthetic credentials, never the live API.

@@ -76,6 +76,16 @@ fn env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path) -> CommandBuilder {
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    // A host started with credentials in its environment must not pass them to PTY children.
+    cmd.env_remove("ANTHROPIC_API_KEY");
+    cmd.env_remove("OPENAI_API_KEY");
+    cmd
+}
+
 fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -526,10 +536,7 @@ impl Host {
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|_| TermError::spawn_failed())?;
-        let mut cmd = CommandBuilder::from_argv(program.argv.clone());
-        cmd.cwd(&cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
+        let cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
         // Capture before the child can emit its first hook: fast-start telemetry must not predate its host.
         let started_ms = now_ms();
         let mut child = pair.slave.spawn_command(cmd).map_err(|_| TermError::spawn_failed())?;
@@ -735,6 +742,49 @@ fn prune_exited(sessions: &mut Vec<Arc<Session>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    fn assert_pty_removes_keys(anthropic: &str, openai: &str) {
+        let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
+        cmd.env(anthropic, "synthetic");
+        cmd.env(openai, "synthetic");
+        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            assert!(cmd.get_env(key) == Some(OsStr::new("synthetic")), "fixture missing {key}");
+        }
+        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"));
+        for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", anthropic, openai] {
+            assert!(cmd.get_env(key).is_none(), "{key} present");
+        }
+    }
+
+    #[test]
+    fn pty_command_excludes_direct_provider_keys() {
+        assert_pty_removes_keys("ANTHROPIC_API_KEY", "OPENAI_API_KEY");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pty_command_excludes_mixed_case_direct_provider_keys_on_windows() {
+        assert_pty_removes_keys("Anthropic_Api_Key", "openai_API_KEY");
+    }
+
+    #[test]
+    fn pty_command_keeps_other_environment_and_terminal_overrides() {
+        let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
+        cmd.env("AETHER_TEST_PTY_SENTINEL", "keep");
+        cmd.env("ANTHROPIC_API_KEY_FILE", "keep");
+        cmd.env("TERM", "old-term");
+        cmd.env("COLORTERM", "old-color");
+        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"));
+        for (key, expected) in [
+            ("AETHER_TEST_PTY_SENTINEL", "keep"),
+            ("ANTHROPIC_API_KEY_FILE", "keep"),
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+        ] {
+            assert!(cmd.get_env(key) == Some(OsStr::new(expected)), "unexpected {key}");
+        }
+    }
 
     #[test]
     fn lock_name_depends_on_the_directory_but_not_its_case() {

@@ -714,7 +714,7 @@ impl Provider for Canned {
     fn model(&self) -> String { "canned".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
-        Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into() })
+        Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into(), usage: None })
     }
 }
 
@@ -1201,6 +1201,38 @@ fn real_panel() -> (Dir, std::path::PathBuf, Panel) {
 fn stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, usize) {
     let m = Memory::open(db).unwrap();
     (m.engine_models(), m.audit_list(100).iter().filter(|e| e.action_kind == "engine_settings").count())
+}
+
+#[test]
+fn direct_api_commands_show_read_only_model_without_authorizing_a_cli_edit() {
+    let (_dir, db, mut panel) = real_panel();
+    assert!(!panel.has_direct_api_model());
+    for (api, expected_env) in [("anthropic-api", "AETHER_ANTHROPIC_MODEL"), ("openai-api", "AETHER_OPENAI_MODEL")] {
+        assert!(panel.set_provider(api));
+        assert!(panel.has_direct_api_model());
+        assert!(panel.note().unwrap().contains("facturación por clave API"));
+        let before = stored(&db);
+        panel.run_command("model");
+        assert!(panel.note().unwrap().contains("sin configurar"));
+        let engine = crate::assistant::api::Engine::from_id(api).unwrap();
+        let provider = engine.configure(move |name| (name == expected_env).then(|| "configured-api-fixture".into())).unwrap();
+        panel._backend.as_ref().unwrap().assistant.set_api(engine, provider);
+        panel.run_command("model");
+        assert!(panel.note().unwrap().contains("configured-api-fixture"));
+        assert!(panel.model_choices().is_empty());
+        for input in ["model default", "model --secret-fixture"] {
+            panel.run_command(input);
+            assert!(panel.note().unwrap().contains(expected_env));
+            assert!(!panel.note().unwrap().contains("--secret-fixture"));
+        }
+        panel.run_command("effort high");
+        assert!(panel.note().unwrap().contains("no admite /effort"));
+        assert!(panel.effort_picker().is_none());
+        assert_eq!(stored(&db), before);
+    }
+    assert!(panel.set_provider("openai"));
+    assert!(!panel.has_direct_api_model());
+    assert!(!panel.model_choices().is_empty());
 }
 
 #[test]
