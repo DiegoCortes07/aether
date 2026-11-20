@@ -155,7 +155,7 @@ fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
         assert!(screen.contains("anthropic-api: cobro por clave API") && screen.contains("AETHER_ANTHROPIC_MODEL"), "{screen}");
         assert!(screen.contains("❯ openai-api (actual): cobro por clave API · Disponible"), "{screen}");
     }
-    assert!(!p.open_models("openai-api", Some("explicit-fixture")), "no invented API inventory");
+    assert!(p.open_models("openai-api", Some("gpt-6.1-sol")), "direct API exposes its verified model catalog");
 }
 
 #[test]

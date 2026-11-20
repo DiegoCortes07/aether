@@ -320,6 +320,32 @@ fn deepseek_key_clear(state: tauri::State<AppState>) -> Result<(), String> {
     state.deepseek_balance.clear_key()
 }
 
+/// Whether a direct API key (`anthropic` / `openai`) is stored in Windows Credential Manager or process env.
+/// The key itself is never returned to the window.
+#[tauri::command]
+fn api_key_status(provider: String) -> Result<bool, String> {
+    let engine = assistant::api::Engine::from_key_target(&provider).ok_or_else(|| "Proveedor desconocido".to_owned())?;
+    let store = engine.os_key_store();
+    let in_store = matches!(deepseek_balance::KeyStore::get(&store), Ok(Some(_)));
+    let in_env = std::env::var(engine.key_env()).ok().is_some_and(|v| !v.trim().is_empty());
+    Ok(in_store || in_env)
+}
+
+#[tauri::command]
+fn api_key_set(provider: String, key: String) -> Result<(), String> {
+    let engine = assistant::api::Engine::from_key_target(&provider).ok_or_else(|| "Proveedor desconocido".to_owned())?;
+    let validated = deepseek_balance::validate_key(&key)?;
+    let store = engine.os_key_store();
+    deepseek_balance::KeyStore::set(&store, &validated)
+}
+
+#[tauri::command]
+fn api_key_clear(provider: String) -> Result<(), String> {
+    let engine = assistant::api::Engine::from_key_target(&provider).ok_or_else(|| "Proveedor desconocido".to_owned())?;
+    let store = engine.os_key_store();
+    deepseek_balance::KeyStore::clear(&store)
+}
+
 /// Remaining DeepSeek balance. `refresh` skips the short cache (a click, not the background poll).
 #[tauri::command(async)]
 fn get_deepseek_balance(state: tauri::State<AppState>, refresh: bool) -> deepseek_balance::Report {
@@ -1111,6 +1137,9 @@ pub fn run() {
             deepseek_key_status,
             deepseek_key_set,
             deepseek_key_clear,
+            api_key_status,
+            api_key_set,
+            api_key_clear,
             get_deepseek_balance,
             file_diff,
             open_in_editor,

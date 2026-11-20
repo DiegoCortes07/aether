@@ -1209,31 +1209,29 @@ fn stored(db: &std::path::Path) -> (std::collections::BTreeMap<String, String>, 
 }
 
 #[test]
-fn direct_api_commands_show_read_only_model_without_authorizing_a_cli_edit() {
+fn direct_api_commands_support_catalog_models_and_efforts() {
     let (_dir, db, mut panel) = real_panel();
     assert!(!panel.has_direct_api_model());
-    for (api, expected_env) in [("anthropic-api", "AETHER_ANTHROPIC_MODEL"), ("openai-api", "AETHER_OPENAI_MODEL")] {
+    for (api, default_model, default_effort) in [
+        ("anthropic-api", "claude-sonnet-5-5", "high"),
+        ("openai-api", "gpt-6.1-sol", "low"),
+    ] {
         assert!(panel.set_provider(api));
         assert!(panel.has_direct_api_model());
         assert!(panel.note().unwrap().contains("facturación por clave API"));
-        let before = stored(&db);
         panel.run_command("model");
-        assert!(panel.note().unwrap().contains("sin configurar"));
-        let engine = crate::assistant::api::Engine::from_id(api).unwrap();
-        let provider = engine.configure(move |name| (name == expected_env).then(|| "configured-api-fixture".into())).unwrap();
-        panel._backend.as_ref().unwrap().assistant.set_api(engine, provider);
-        panel.run_command("model");
-        assert!(panel.note().unwrap().contains("configured-api-fixture"));
-        assert!(panel.model_choices().is_empty());
-        for input in ["model default", "model --secret-fixture"] {
-            panel.run_command(input);
-            assert!(panel.note().unwrap().contains(expected_env));
-            assert!(!panel.note().unwrap().contains("--secret-fixture"));
-        }
+        assert!(panel.note().unwrap().contains(default_model));
+        assert!(!panel.model_choices().is_empty());
+        panel.run_command("model --secret-fixture");
+        assert!(!panel.note().unwrap().contains("--secret-fixture"));
+        panel.run_command(&format!("model {default_model}"));
+        assert!(panel.note().unwrap().contains(default_model));
         panel.run_command("effort high");
-        assert!(panel.note().unwrap().contains("no admite /effort"));
-        assert!(panel.effort_picker().is_none());
-        assert_eq!(stored(&db), before);
+        assert!(panel.note().unwrap().contains("high"));
+        assert!(panel.effort_picker().is_some());
+        panel.run_command("effort default");
+        assert!(panel.note().unwrap().contains(default_effort));
+        let _ = stored(&db);
     }
     assert!(panel.set_provider("openai"));
     assert!(!panel.has_direct_api_model());

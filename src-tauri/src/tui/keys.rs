@@ -371,6 +371,36 @@ pub(crate) enum Action {
     None,
 }
 
+/// Target of `/key <provider>` secret entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretTarget {
+    DeepSeek,
+    Anthropic,
+    OpenAi,
+}
+
+impl SecretTarget {
+    pub(crate) fn from_arg(arg: &str) -> Option<Self> {
+        if arg.eq_ignore_ascii_case("deepseek") {
+            Some(Self::DeepSeek)
+        } else if arg.eq_ignore_ascii_case("anthropic") || arg.eq_ignore_ascii_case("anthropic-api") || arg.eq_ignore_ascii_case("claude") {
+            Some(Self::Anthropic)
+        } else if arg.eq_ignore_ascii_case("openai") || arg.eq_ignore_ascii_case("openai-api") {
+            Some(Self::OpenAi)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Anthropic => "Anthropic",
+            Self::OpenAi => "OpenAI",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) focus: Focus,
@@ -381,9 +411,10 @@ pub(crate) struct State {
     /// The key that opened command mode (`/` or `:`), shown in front of the input.
     pub(crate) command_prefix: char,
     pub(crate) modal: Option<Modal>,
-    /// The secret entry of `/key deepseek` (T10b): while it is `Some`, typed characters and pastes go here and
+    /// The secret entry of `/key deepseek|anthropic|openai`: while it is `Some`, typed characters and pastes go here and
     /// nowhere else. Its `Debug` is redacted.
     pub(crate) secret: Option<Secret>,
+    pub(crate) secret_target: Option<SecretTarget>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
     /// Accepted plain messages only; run-local, bounded, never persisted.
@@ -1294,6 +1325,7 @@ impl State {
             }
             KeyCode::Esc => {
                 self.secret = None; // dropping it wipes it
+                self.secret_target = None;
                 self.focus = Focus::Navigation;
                 Action::LeaveInput
             }
@@ -1303,12 +1335,20 @@ impl State {
 
     /// Hands the secret buffer over and ends the entry (the buffer is the caller's to wipe; dropping it does).
     pub(crate) fn take_secret(&mut self) -> Option<Secret> {
+        self.secret_target = None;
         self.secret.take()
+    }
+
+    /// Hands both the target provider and the secret buffer over, ending the entry.
+    pub(crate) fn take_secret_with_target(&mut self) -> Option<(SecretTarget, Secret)> {
+        let target = self.secret_target.take().unwrap_or(SecretTarget::DeepSeek);
+        self.secret.take().map(|secret| (target, secret))
     }
 
     /// Leaves the secret entry without a submit, wiping the buffer.
     pub(crate) fn cancel_secret(&mut self) {
         self.secret = None;
+        self.secret_target = None;
     }
 
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
@@ -1843,8 +1883,9 @@ impl State {
         let word = words.next();
         if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {
             let name = words.next();
-            return if name.is_some_and(|n| n.eq_ignore_ascii_case("deepseek")) && words.next().is_none() {
+            return if let Some(target) = name.and_then(SecretTarget::from_arg).filter(|_| words.next().is_none()) {
                 self.secret = Some(Secret::default());
+                self.secret_target = Some(target);
                 Action::SecretStart
             } else {
                 Action::KeyRefused

@@ -1,6 +1,6 @@
 # Direct Anthropic Messages (optional)
 
-`anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Set `AETHER_ANTHROPIC_MODEL` and `ANTHROPIC_API_KEY` in AETHER's process environment, then select `anthropic-api` in the desktop or with `/provider anthropic-api`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
+`anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Save your key in Windows Credential Manager with `/key anthropic` or in the desktop settings drawer (or set `ANTHROPIC_API_KEY` in the process environment as fallback), then select `anthropic-api` in the desktop or with `/provider anthropic-api`. Default model is `claude-sonnet-5-5` (default effort `high`); change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
 ## Request and cache boundary
 
