@@ -22,11 +22,12 @@ Tests: `cargo test --lib tui::`, `cargo test --lib -- aether:: assistant::` (src
 ## Tasks
 
 - [x] T1 (S1a, S1b, S1c) keystroke paste grace, pane one-write/paste, raw-view batching, pane paste `\r`. Route: inline.
-- [x] T2 (S2) Ctrl+1–9 jump; help table, hint bar, docs. Route: inline.
+  Commit `78ee28f` (with T2).
+- [x] T2 (S2) Ctrl+1–9 jump; help table, hint bar, docs. Route: inline. Commit `78ee28f`.
 - [x] T3 (S1d) engine: `<message>` block, `user_chars` by budget, TUI note, `/context`, user bubble keeps its start.
-  Route: inline. Risk: item 2 (the message now takes a new path through `redact`).
-- [x] T4 (S3) real Windows Terminal validation, isolated data roots and host. Route: inline.
-- [ ] T5 independent verifier over the whole diff (Risk items 2 and 3).
+  Route: inline. Risk: item 2 (the message now takes a new path through `redact`). Commit `4b5e102`.
+- [x] T4 (S3) real Windows Terminal validation (data root and observer were NOT isolated, see L9). Route: inline.
+- [x] T5 independent verifier over the whole diff (Risk items 2 and 3): one blocker (B1), fixed in `5d91576`.
 
 ## Log
 
@@ -54,7 +55,23 @@ Tests: `cargo test --lib tui::`, `cargo test --lib -- aether:: assistant::` (src
   attached pane switched it (t-a1791bbb → t-e99d7b91); a 2,014-character line and 150 `rem` lines pasted into the pane
   arrived whole with no queue note. Not tried in a real terminal: a child that enables `?2004` (Claude Code).
 - L7 incident: during L6 a chip left in the input was sent with `/new` by mistake: one turn with probe text went to the
-  agy engine of the isolated instance and was answered (isolated history only). That answer exposed S1d.
+  agy engine of the probe instance and was answered; it is stored in the user's real history (see L9). That answer
+  exposed S1d.
 - L8 scope: recognising a paste typed while the radar holds the keys (its first letters act as shortcuts) was built and
   reverted: every radar key would read ahead, and the loop tests' sources hand over the next key on any read (87 tests
   failed). Documented as a known limit in docs/aether-tui.md.
+- L9 incident: APPDATA/LOCALAPPDATA did not isolate the probe TUI. The data root is a Windows known folder, so the probe
+  used the user's real radar_memory.db (the L7 turn is in the real `tui` conversation) and, at start, replaced the user's
+  shared observer with one built from this branch (still running as agent-radar-observer-ddd932b1a3be, env pointing at
+  the scratchpad). Restarting the user's own Aether puts its observer back. Only the terminal host was isolated
+  (AGENT_RADAR_TERMINAL_DIR). A `taskkill /T` on the probe TUI reached two codegraph node processes through a reused
+  parent PID; they were gone afterwards (not proven whether by it).
+- L10 final verifier: S1a, S1b, S2 pass; S1c pass at unit level; S3 pass at test level; S1d failed on the fallback path
+  (B1: after a DeepSeek→agy hop, steps 2+ rebuilt the message at 2,000 with no note). Masking in the new block matches
+  `clean` on 14 secret shapes; one-line prompts and history are byte-identical to the baseline. Correction `5d91576`:
+  the limit is fixed per turn (RED `a_turn_that_falls_back_to_a_64_kib_engine_keeps_the_message_it_admitted_in_every_step`
+  then GREEN), and PASTE_GRACE 50→20 ms (under the ~33 ms key repeat; advisory 1, a held key chaining into one paste).
+  After: `tui::` 1247/5 (same 5), `aether::`+`assistant::` 916/45 (same 45; two others flaked once under load and pass
+  alone). Open advisories: a real Enter within 20 ms after a 2-key burst can become a line break; `block()` escapes only
+  the exact lowercase `</message`; history user turns stay one line; a burst over 64 KiB into a pane is refused whole;
+  with several 12,000-character pastes in history the agy fallback can exceed 64 KiB and be refused.
