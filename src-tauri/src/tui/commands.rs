@@ -51,9 +51,13 @@ pub(crate) const KEY: &str = "key";
 /// The word that, alone, opens the help window in the key machine (`keys::State::command`), as `?` and F1 do.
 pub(crate) const KEYS: &str = "keys";
 
+/// Full help and execution help; keep the popup descriptions short.
+pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api";
+pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). /model muestra el modelo configurado; /effort no está disponible. /prompt guardar no guarda mensajes de API directa.";
+
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
 pub(crate) const COMMANDS: [Command; 50] = [
-    Command { name: "provider", usage: "/provider <deepseek|auto|agy|claude|openai>", about: "abre el selector de proveedor", takes_args: true },
+    Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek", about: "guarda la clave de DeepSeek", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },

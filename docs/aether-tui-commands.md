@@ -22,7 +22,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 
 | Usage | What it does | Asks for confirmation |
 |-------|--------------|-----------------------|
-| `/provider <deepseek\|auto\|agy\|claude\|openai>` | Saves AETHER's provider; bare, opens the provider and model picker | No |
+| `/provider <id>` | Saves AETHER's provider. Bare, opens the picker. IDs: `auto`, `agy`, `deepseek`, `claude`, `openai`, `anthropic-api`, `openai-api` | No |
 | `/key deepseek` | Saves the DeepSeek key in the OS credential store (typed in a hidden entry) | No |
 | `/login openai` | Says how to sign in to Codex (`codex login`); starts nothing | No |
 | `/model <nombre>` | Saves the model of the active provider; bare, opens the picker | No |
@@ -57,7 +57,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
 | `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
 | `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. Says what it deleted | No (it says what went) |
-| `/compact` | Asks the model (one call, with your provider and model) for a summary of the current conversation, then goes on in a new conversation whose first turn is that summary. The old one stays stored | No |
+| `/compact` | Summarizes the current conversation into a new one and keeps the old one. Refused with a direct API engine because API turns are not saved | No |
 | `/export [archivo]` | Writes the current conversation (every stored turn, with a header: title, id, date, provider and model, turns) as Markdown to a new file and says its absolute path. Default: `aether-<título-o-id>-<fecha>.md` in the `exports` folder of Aether's data folder | No |
 | `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
 | `/retry` | Sends your last message of this conversation again, as a new turn; never an answer you gave to a question («sí», «no», the dangerous-action phrase) | No |

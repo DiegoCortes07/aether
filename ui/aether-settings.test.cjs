@@ -83,6 +83,27 @@ function start({ handlers = {}, notes = [], onMemoryCleared } = {}) {
   };
 }
 
+test('direct API choices identify key billing and save only the explicit engine ID', async () => {
+  const app = start({ handlers: {
+    aether_engine_get: () => ({ engine: 'auto', effective: 'agy', fallback: true, deepseekReady: false }),
+    aether_engine_set: ({ engine, fallback }) => ({ engine, effective: engine, fallback, deepseekReady: false }),
+  } });
+  await app.open();
+  const pick = app.node.find('ae-engine-pick');
+  assert.equal(pick.value, 'auto');
+  assert.equal(app.named('aether_engine_set').length, 0);
+  for (const engine of ['anthropic-api', 'openai-api']) {
+    assert.match(pick.all().find((n) => n.value === engine)?.textContent || '', /facturación por clave API/i);
+    pick.value = engine;
+    fire(pick, 'change');
+    await settle();
+    assert.deepEqual(app.named('aether_engine_set').at(-1).args, { engine, fallback: true });
+    assert.match(app.node.textContent, /Respaldo: AGY/);
+  }
+  assert.match(pick.all().find((n) => n.value === 'openai').textContent, /sesión de Codex/);
+  assert.match(pick.all().find((n) => n.value === 'claude').textContent, /sesión de Claude/);
+});
+
 test('the drawer starts closed and loads the saved switches only when opened', async () => {
   const app = start();
   assert.equal(app.node.hidden, true);

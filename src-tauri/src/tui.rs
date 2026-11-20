@@ -2315,7 +2315,10 @@ where
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose => choose_in_picker(&mut picker, &mut state, panel.as_mut()),
-            // `/provider` and `/model` without arguments (or after `:`) open the same two-step picker; with arguments the panel answers.
+            Action::Command(text) if text.trim() == "model" && panel.as_ref().is_some_and(Panel::has_direct_api_model) => {
+                if let Some(panel) = panel.as_mut() { panel.run_command(&text); }
+            }
+            // `/provider` and legacy `/model` without arguments open the same two-step picker.
             Action::Command(text) if matches!(text.trim(), "provider" | "model") => {
                 state.modal = Some(Modal::Provider);
                 open_picker(&mut picker, panel.as_ref());
@@ -2398,7 +2401,7 @@ where
             }
         }
         if let Action::Submit(text) = &action {
-            match panel.as_mut().map(|p| p.submit_scoped(text, board.selected_session())) {
+            match panel.as_mut().map(|p| p.submit_input(text, board.selected_session())) {
                 Some(Submit::Sent | Submit::Queued) => state.accepted_message(text),
                 Some(Submit::Empty) | None => {},
                 // The line comes back as it was typed, chips included.
@@ -2410,7 +2413,11 @@ where
         // not run comes back into the input, as typed.
         if let Action::Shell(line) = &action {
             let folder = board.selected_folder().map(std::path::PathBuf::from).unwrap_or_else(aether_folder);
-            if panel.as_mut().is_some_and(|panel| panel.run_shell(line, &folder)) {
+            if panel.as_mut().is_some_and(|panel| {
+                let accepted = panel.run_shell(line, &folder);
+                if accepted { panel.accepted_shell_input(); }
+                accepted
+            }) {
                 state.accepted_shell();
             } else {
                 state.restore_submitted("");

@@ -527,7 +527,7 @@ fn outside_the_popup_the_clicks_keep_their_meaning_and_a_usage_hint_is_not_click
     assert_eq!(act_over(&state, 80, 24, click(2, 23)), Action::FocusInput, "the input row is below the popup");
     let hint = typed("/provider ");
     let rows = preview_frame(&hint, 80, 24);
-    let (x, y) = find(&rows, "/provider <deepseek|auto|agy|claude|openai>");
+    let (x, y) = find(&rows, "/provider <motor>");
     assert_eq!(act_over(&hint, 80, 24, click(x, y)), Action::None);
     assert!(hint.preview().is_some());
 }

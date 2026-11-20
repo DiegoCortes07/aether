@@ -109,6 +109,27 @@ fn assert_only_inside(rows: &[String], area: Rect) {
 }
 
 #[test]
+fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
+    let mut caps = capabilities(None);
+    caps.extend([
+        cap("anthropic-api", true, Some(false), Some("Configura AETHER_ANTHROPIC_MODEL.")),
+        cap("openai-api", true, Some(true), None),
+    ]);
+    let mut p = Picker::new(&caps, Some("openai-api"));
+    p.pick(6);
+    for (w, h) in [(80, 24), (139, 40), (180, 50)] {
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let screen = rows.join("\n");
+        assert!(screen.contains("claude: sesión CLI") && screen.contains("openai: sesión CLI"), "{screen}");
+        assert!(screen.contains("anthropic-api: cobro por clave API") && screen.contains("AETHER_ANTHROPIC_MODEL"), "{screen}");
+        assert!(screen.contains("❯ openai-api (actual): cobro por clave API · Disponible"), "{screen}");
+    }
+    assert!(!p.open_models("openai-api", Some("explicit-fixture")), "no invented API inventory");
+}
+
+
+#[test]
 fn it_fits_inside_the_body_at_80x24_and_40x12() {
     for (w, h) in [(80, 24), (40, 12), (20, 6)] {
         for chose in [false, true] {

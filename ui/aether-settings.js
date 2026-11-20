@@ -32,10 +32,14 @@
     ['agy', 'AGY'],
     ['claude', 'Claude Code (tu sesión de Claude; solo responde, sin herramientas)'],
     ['openai', 'OpenAI (tu sesión de Codex; solo lectura, sin herramientas)'],
+    ['anthropic-api', 'Anthropic API (facturación por clave API)'],
+    ['openai-api', 'OpenAI API (facturación por clave API)'],
   ];
   const NOTIFY_HINT = 'Aether te avisa con una notificación del sistema cuando un agente te necesita y no estás mirando la ventana. El texto es solo el agente, el nombre de la carpeta y una frase fija; nunca comandos ni rutas. Como cualquier aviso del sistema, puede verse en la pantalla bloqueada y quedar en el centro de notificaciones. Se calla si la silencias desde la bandeja.';
   const RES_HINT = 'Con la ventana cerrada, Aether sigue en la bandeja del sistema para vigilar tus agentes. Para salir del todo, usa «Salir» en el menú de la bandeja.';
-  const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY', claude: 'Claude Code', openai: 'OpenAI (Codex)' };
+  const ENGINE_NAME = { deepseek: 'DeepSeek', agy: 'AGY', claude: 'Claude Code', openai: 'OpenAI (Codex)',
+    'anthropic-api': 'Anthropic API', 'openai-api': 'OpenAI API' };
+  const API_CONFIG = { 'anthropic-api': 'AETHER_ANTHROPIC_MODEL y ANTHROPIC_API_KEY', 'openai-api': 'AETHER_OPENAI_MODEL y OPENAI_API_KEY' };
   const ENGINE_HINT = 'Lo que AETHER lee de tus proyectos y terminales se envía al motor que elijas, para que pueda responderte. Con el respaldo activo, si el motor falla se prueba con el otro una sola vez y AETHER te lo dice.';
   const engineName = (id) => ENGINE_NAME[id] || '';
   /** One sentence for an answer that came from the other engine; empty when it did not. */
@@ -51,6 +55,11 @@
     const now = engineName(i.effective);
     if (i.engine === 'deepseek' && !i.deepseekReady) {
       return i.fallback ? 'DeepSeek no tiene clave guardada: responde AGY como respaldo.' : 'DeepSeek no tiene clave guardada y el respaldo está apagado: AETHER no podrá responder.';
+    }
+    const api = Object.hasOwn(API_CONFIG, i.engine) ? API_CONFIG[i.engine] : '';
+    if (api) {
+      const fallback = i.fallback ? `Respaldo: ${i.deepseekReady ? 'DeepSeek' : 'AGY'}.` : 'Sin respaldo.';
+      return `Motor elegido: ${now}. Configura ${api} en el entorno de AETHER. ${fallback}`;
     }
     return now ? `Ahora responde: ${now}.` : '';
   }

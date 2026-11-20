@@ -26,7 +26,7 @@ use ratatui::Frame;
 mod tests;
 
 pub(super) const SELECTION_UNKNOWN: &str = "Selección actual: no disponible en la terminal";
-pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <deepseek|auto|agy|claude|openai>";
+pub(super) const CHOOSE_LATER: &str = "Enter elige · /provider <motor>";
 pub(super) const TITLE: &str = "Proveedor";
 /// The keys of step 2, in its bottom border.
 pub(super) const MODELS_HINT: &str = "Enter guarda · Esc vuelve";
@@ -267,7 +267,12 @@ impl Picker {
         let r = &self.rows[i];
         let gutter = if i == self.cursor { CURSOR } else { "  " };
         let mark = if self.current.as_deref() == Some(r.label) { " (actual)" } else { "" };
-        format!("{gutter}{}{mark}: {}", r.label, r.word)
+        let transport = match r.label {
+            "claude" | "openai" => "sesión CLI · ",
+            "anthropic-api" | "openai-api" => "cobro por clave API · ",
+            _ => "",
+        };
+        format!("{gutter}{}{mark}: {transport}{}", r.label, r.word)
     }
 }
 
