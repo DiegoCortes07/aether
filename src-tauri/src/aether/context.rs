@@ -4,6 +4,24 @@ use crate::model::{Agent, AgentEvent, Kind};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
+pub(super) const TOOL_RESULTS_BYTES: usize = MAX_CALLS_PER_STEP * TOOL_RESULT_BYTES;
+const TOOL_CLIP: &str = "\n[tool output truncated: middle omitted]\n";
+
+/// Limit the rendered bytes (after delimiter escaping), keeping more room for recent evidence.
+/// Both callers leave room for the marker. LF and tabs preserve multiline/indented output.
+pub(super) fn tool_text(text: &str, max: usize) -> String {
+    let mut text = text.to_owned();
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    // Removing controls can join a closing tag; escape only after normalization.
+    let text = block(&text, "tool_results");
+    if text.len() <= max { return text; }
+    let available = max - TOOL_CLIP.len();
+    let head = text.floor_char_boundary(available / 4);
+    let tail = text.ceil_char_boundary(text.len() - (available - head));
+    format!("{}{TOOL_CLIP}{}", &text[..head], &text[tail..])
+}
+
 fn event_source(event: &AgentEvent) -> Option<Source> {
     match event.source.as_deref() {
         Some("gentle-shell" | "pi") => Some(Source::Pi),
