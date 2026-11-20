@@ -4,7 +4,7 @@
 //! the detail and AETHER side by side below it (T15b, S21, S22), stacked vertically below that. While the input writes to
 //! AETHER the chat layout takes over (`layout_for`): the conversation gets a column of the whole body.
 
-use ratatui::layout::Rect;
+use ratatui::{layout::Rect, style::Style, text::{Line, Span}};
 
 #[cfg(test)]
 mod tests;
@@ -208,6 +208,48 @@ pub(crate) fn attached(area: Rect, input_rows: u16, zoom: bool) -> Option<Attach
         aether: Rect::new(x, by + top, width, rest - rows),
         input: Rect::new(x, by + bh - rows, width, rows),
     })
+}
+
+/// Wrap one logical line without consuming spaces or styles (the composer needs a cell for every
+/// cursor position). Each row reports its starting cell in the original line. Prefer a break
+/// at whitespace, falling back to grapheme boundaries for a word wider than the viewport.
+pub(super) fn wrap_editable(line: &Line<'_>, width: usize) -> Vec<(usize, Line<'static>)> {
+    let width = width.max(1);
+    let glyphs: Vec<_> = line.styled_graphemes(Style::default()).map(|g| {
+        let cells = Span::raw(g.symbol).width();
+        (g, cells)
+    }).collect();
+    let (mut start, mut offset) = (0, 0);
+    let mut rows = Vec::new();
+    while start < glyphs.len() {
+        let (mut end, mut used, mut boundary, mut text) = (start, 0, None, false);
+        while let Some((g, cells)) = glyphs.get(end) {
+            if end > start && used + cells > width {
+                if let Some((at, before)) = boundary { (end, used) = (at, before); }
+                break;
+            }
+            used += cells;
+            end += 1;
+            if g.symbol.chars().all(char::is_whitespace) {
+                if text { boundary = Some((end, used)); }
+            } else {
+                text = true;
+            }
+        }
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (g, _) in &glyphs[start..end] {
+            if let Some(span) = spans.last_mut().filter(|span| span.style == g.style) {
+                span.content.to_mut().push_str(g.symbol);
+            } else {
+                spans.push(Span::styled(g.symbol.to_owned(), g.style));
+            }
+        }
+        rows.push((offset, Line::from(spans)));
+        offset += used;
+        start = end;
+    }
+    if rows.is_empty() { rows.push((0, Line::default())); }
+    rows
 }
 
 /// Most suggestions the command preview draws.

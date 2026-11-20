@@ -402,3 +402,19 @@ test('the chips are drawn again every time the view is built, not only the first
   await t.mount();
   assert.equal(t.chips()[0].textContent, 'Resumir esta sesión', 'and it still follows the scope after a third visit');
 });
+
+test('the composer keeps modified Enter and IME local and sends the full multiline draft', async () => {
+  const t = view();
+  await t.mount();
+  const input = t.q('ae-input');
+  assert.equal(input.tag, 'textarea');
+  input.value = `first line\n${'wide'.repeat(90)}\nlast line`;
+  const draft = input.value;
+  for (const extra of [{ shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true }]) {
+    fire(input, 'keydown', { key: 'Enter', preventDefault() { assert.fail('not the send key'); }, ...extra });
+    assert.equal(input.value, draft);
+  }
+  fire(input, 'keydown', { key: 'Enter' });
+  assert.equal(input.value, '');
+  assert.equal(t.q('ae-msg').textContent, draft);
+});

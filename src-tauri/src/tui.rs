@@ -1823,7 +1823,7 @@ where
                 }
                 // The frame in the active theme (terminal-manager S12), after everything is drawn and before it is sent;
                 // an attached terminal's pane keeps the program's own colours.
-                let raw = body.and_then(|zoom| layout::attached(frame.area(), input_rows(state), zoom)).map_or(Rect::default(), |l| l.pane);
+                let raw = body.and_then(|zoom| layout::attached(frame.area(), input_rows(state, frame.area(), Some(zoom)), zoom)).map_or(Rect::default(), |l| l.pane);
                 theme::repaint(frame.buffer_mut(), raw);
             })
             .map_err(io::Error::other)?;
@@ -2091,7 +2091,7 @@ where
                 let action = match action {
                     Action::Window(win) => {
                         let size = terminal.size().map_err(io::Error::other)?;
-                        if board.window(win, detail_size_with(Rect::new(0, 0, size.width, size.height), chatting(&state), input_rows(&state))) { action } else { Action::None }
+                        if board.window(win, detail_size_with(Rect::new(0, 0, size.width, size.height), chatting(&state), input_rows(&state, Rect::new(0, 0, size.width, size.height), None))) { action } else { Action::None }
                     }
                     other => other,
                 };
@@ -2174,7 +2174,7 @@ where
                     }
                 }
                 let preview = state.preview();
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state) };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
                 let now = crate::collector::now_ms();
                 let action = match mouse::act_with(&view, screen, event) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
@@ -2608,7 +2608,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
     // No room for the layout: the view is not drawn, so its terminal is not resized either (it fits once there is room).
-    let Some(l) = layout::attached(area, input_rows(state), view.zoom) else {
+    let Some(l) = layout::attached(area, input_rows(state, area, Some(view.zoom)), view.zoom) else {
         frame.render_widget(Paragraph::new(terminal_view::TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
         return;
     };
@@ -2701,11 +2701,22 @@ fn chatting(state: &State) -> bool {
 /// The rows of the input bar (terminal-manager S2): one per line of the draft while it is typed into, bounded by the
 /// layout (`layout::INPUT_MAX_ROWS`). Navigation, a modal, the secret entry, the history search and an armed quit keep
 /// one row.
-fn input_rows(state: &State) -> u16 {
-    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() || state.find_query().is_some() || state.quit_hint().is_some() {
+fn input_rows(state: &State, area: Rect, attached: Option<bool>) -> u16 {
+    if state.focus != Focus::Input || state.modal.is_some() || state.secret.is_some() || state.search_view().is_some() || state.find_query().is_some() || state.quit_hint().is_some() || attached == Some(true) {
         return 1;
     }
-    u16::try_from(state.input_lines()).unwrap_or(u16::MAX)
+    if !wraps_draft(state) { return u16::try_from(state.input_lines()).unwrap_or(u16::MAX); }
+    let width = match attached {
+        Some(zoom) => layout::attached(area, 1, zoom).map_or(0, |l| l.input.width),
+        None => match layout::layout_with(area, chatting(state), 1) {
+            Screen::Panels(p) => p.input.width,
+            Screen::TooSmall(_) => 0,
+        },
+    };
+    let width = width.saturating_sub(mode(state).width() as u16 + 1);
+    if width == 0 { return 1; }
+    let (rows, _, _) = wrapped_draft(state, width, Span::raw(PROMPT), Style::default());
+    rows.len().min(usize::from(layout::INPUT_MAX_ROWS)) as u16
 }
 
 /// The screen of `area` for what `state` shows: the layout the frame is drawn with and every click is tested against.
@@ -2716,9 +2727,10 @@ fn screen_for(area: Rect, state: &State) -> Screen {
 /// `screen_for` with a hosted terminal attached (`attached` is whether it is zoomed, terminal-manager S9): the attached
 /// layout as `Panels` (no radar, quota panel or detail on screen), the frame and every click going through it alike.
 fn screen_of(area: Rect, state: &State, attached: Option<bool>) -> Screen {
+    let rows = input_rows(state, area, attached);
     match attached {
-        Some(zoom) => layout::attached(area, input_rows(state), zoom).map_or(Screen::TooSmall(area), |l| Screen::Panels(l.panels())),
-        None => layout::layout_with(area, chatting(state), input_rows(state)),
+        Some(zoom) => layout::attached(area, rows, zoom).map_or(Screen::TooSmall(area), |l| Screen::Panels(l.panels())),
+        None => layout::layout_with(area, chatting(state), rows),
     }
 }
 
@@ -3053,9 +3065,19 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         }
         return;
     }
-    // One row per line of the draft (terminal-manager S2), the later ones indented under the prompt; the rows scroll so
-    // the cursor's line is on screen and the columns so its cell is.
     let text_style = Style::new().fg(if typing { theme::TEXT } else { theme::MUTED });
+    if wraps_draft(state) && area.width > 0 && area.height > 0 {
+        let (lines, row, col) = wrapped_draft(state, area.width, prompt, text_style);
+        let height = usize::from(area.height);
+        let top = (row + 1).saturating_sub(height);
+        let visible: Vec<_> = lines.into_iter().skip(top).take(height).collect();
+        let used = visible.first().map_or(0, |line| spans_width(&line.spans));
+        frame.render_widget(Paragraph::new(visible), area);
+        render_bar_right(frame, area, used, bar);
+        frame.set_cursor_position((area.x + col.min(area.width - 1), area.y + (row - top) as u16));
+        return;
+    }
+    // Commands and parked drafts keep their existing viewport and key behavior.
     let indent = Span::raw(" ".repeat(usize::from(spans_width(std::slice::from_ref(&prompt)))));
     let row = state.input[..state.cursor].matches('\n').count();
     let line_start = state.input[..state.cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -3080,6 +3102,37 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         let y = u16::try_from(row).unwrap_or(u16::MAX).saturating_sub(scroll_y);
         frame.set_cursor_position((area.x + before - scroll_x, area.y + y.min(area.height.saturating_sub(1))));
     }
+}
+
+/// Chat prose wraps; a slash or shell command keeps the command editor's existing viewport.
+fn wraps_draft(state: &State) -> bool {
+    chatting(state) && !state.input.starts_with(['/', keys::SHELL_BANG])
+}
+
+/// Shared by the height calculation and the renderer. Reserve a cell for the caret, including at
+/// the end of an exactly full row. The same styled runs account for chip labels and expanded tabs.
+fn wrapped_draft(state: &State, width: u16, prompt: Span<'static>, style: Style) -> (Vec<Line<'static>>, usize, u16) {
+    let inset = prompt.width();
+    let room = usize::from(width).saturating_sub(inset + 1);
+    let indent = Span::raw(" ".repeat(inset));
+    let mut cursor = (0, 0);
+    let mut at = 0;
+    let mut lines = Vec::new();
+    for text in state.input.split('\n') {
+        let caret = (at..=at + text.len()).contains(&state.cursor).then(|| {
+            usize::from(spans_width(&input_spans(state, &text[..state.cursor - at], style)))
+        });
+        let line = Line::from(input_spans(state, text, style));
+        for (offset, mut line) in layout::wrap_editable(&line, room) {
+            if let Some(caret) = caret.filter(|&caret| caret >= offset) {
+                cursor = (lines.len(), (inset + caret - offset).min(usize::from(width.saturating_sub(1))) as u16);
+            }
+            line.spans.insert(0, if lines.is_empty() { prompt.clone() } else { indent.clone() });
+            lines.push(line);
+        }
+        at += text.len() + 1;
+    }
+    (lines, cursor.0, cursor.1)
 }
 
 /// Cells a run of spans takes.

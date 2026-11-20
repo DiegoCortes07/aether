@@ -37,30 +37,58 @@ fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll
     let scrolled = plain(&window(&log, 100, 12, 90)).join("\n");
     assert!(scrolled.contains("summary"));
     assert!(!rendered.contains("private-save-secret"));
-    // A later ordinary answer cannot inherit the approval's larger display budget.
+    // Final ordinary replies have their own full-response budget.
     let unrelated = format!("UNRELATED_HEAD{}UNRELATED_TAIL", "x".repeat(6500));
     log.apply(&say(&unrelated, true));
-    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&unrelated), is_final: true }));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: unrelated, is_final: true }));
 }
 
 #[test]
-fn memory_save_approval_does_not_expand_unrelated_chat_or_confirmation_caps() {
+fn full_final_replies_do_not_expand_unrelated_confirmation_caps() {
     let text = format!("ORDINARY_HEAD{}ORDINARY_TAIL", "x".repeat(6500));
     let mut log = Log::default();
     log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], expires_at: 1 });
     log.apply(&say(&text, true));
     assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
         Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![] },
-        Entry::Aether { text: last::sanitize(&text), is_final: true },
+        Entry::Aether { text: text.clone(), is_final: true },
     ]);
     assert_eq!(last::sanitize(&text).chars().count(), last::MAX_CHARS);
     assert!(!last::sanitize(&text).contains("ORDINARY_HEAD"));
     assert!(last::sanitize(&text).ends_with("ORDINARY_TAIL"));
-    // A title alone is not a validated save proposal; neither it nor the next answer gets an exemption.
+    // A title alone is not a validated save proposal; only the answer uses the reply budget.
     log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: text.clone(), danger: vec![], expires_at: 1 });
     log.apply(&say(&text, true));
-    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: last::sanitize(&text), is_final: true }));
+    assert_eq!(log.entries().last(), Some(&Entry::Aether { text: text.clone(), is_final: true }));
     assert!(matches!(log.entries().nth(2), Some(Entry::Confirm { what, .. }) if what == &last::sanitize(&text)));
+}
+
+#[test]
+fn long_aether_reply_survives_stream_render_final_history_and_copy() {
+    use super::panel::{Engine, Request};
+    use std::sync::{mpsc, Arc};
+    struct Fake;
+    impl Engine for Fake {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn cancel(&self) {}
+    }
+    let body = "ordinary response line\n".repeat(200);
+    let full = format!("START_REPLY\n{body}END_REPLY");
+    let mut log = Log::default();
+    for text in ["START_REPLY\n", &body, "END_REPLY"] {
+        log.apply(&AetherEvent::SayDelta { text: text.into() });
+    }
+    assert!(matches!(log.entries().last(), Some(Entry::Aether { text, is_final: false }) if text == &full));
+    let streamed = plain(&rows(&log, 100, 300)).join("\n");
+    assert!(streamed.contains("START_REPLY") && streamed.contains("END_REPLY"), "stream lost a boundary marker");
+    log.apply(&say(&full, true));
+    let rendered = plain(&rows(&log, 100, 300)).join("\n");
+    assert!(rendered.contains("START_REPLY") && rendered.contains("END_REPLY"), "final render lost a boundary marker");
+    assert!(log.replies() == [full.as_str()], "final reply no longer matches the delivered text");
+    let (_tx, rx) = mpsc::channel();
+    let mut panel = Panel::new(Arc::new(Fake), rx).seeded(&[turn("aether", &full)]);
+    panel.run_command("copy");
+    assert!(panel.take_requests().into_iter().any(|r| matches!(r, Request::Copy(text) if text == full)), "restored /copy payload must be exact");
 }
 
 fn turn(role: &str, text: &str) -> AetherTurn {
@@ -160,6 +188,17 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
     assert!(aether.style.add_modifier.contains(Modifier::BOLD));
     // S25: the name is the panel title alone, so the answers carry the mark and never the word.
     assert!(!text.iter().any(|l| l.contains("AETHER")), "{text:?}");
+}
+
+#[test]
+fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words() {
+    let log = Log::from_history(&[turn("user", "steps:\n  check   output\n\n  abcdefghijklmnopqrstuvwxyz\ndone")]);
+    let lines = rows(&log, 22, 16);
+    let text = plain(&lines);
+    assert!(text.iter().any(|l| l.starts_with("      check   output")), "{text:?}");
+    assert!(text.iter().all(|l| cells(l) <= 22), "{text:?}");
+    assert!(text.iter().any(|l| l.trim() == "done"), "{text:?}");
+    assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
 }
 
 #[test]

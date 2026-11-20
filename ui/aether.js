@@ -1013,10 +1013,14 @@
         ui.console.append(conHead, ui.conAsk, ui.conBody, ui.conNew, conFoot);
         s.con = newConsoleState(); s.scopeSig = '';
         ui.quick = el('div', 'ae-quick'); ui.quick.hidden = true;
-        ui.input = el('input', 'ae-input'); ui.input.type = 'text'; ui.input.autocomplete = 'off';
+        ui.input = el('textarea', 'ae-input'); ui.input.rows = 2; ui.input.autocomplete = 'off';
         ui.input.setAttribute('aria-label', 'Habla con AETHER'); ui.input.placeholder = 'Dime qué necesitas…';
         // While the microphone is on, Enter ends the listening: the words are sent as heard (as voice), never as typed.
-        ui.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { if (e.preventDefault) e.preventDefault(); if (s.listening) stopListening(); else send(); } });
+        ui.input.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+          e.preventDefault?.();
+          if (s.listening) stopListening(); else send();
+        });
         ui.mic = button('btn ae-mic', '🎙'); ui.mic.disabled = !voiceOK;
         ui.mic.setAttribute('title', voiceOK ? 'Pulsar para hablar: mantén pulsado, o toca para empezar y toca de nuevo para terminar' : 'Tu ventana no ofrece reconocimiento de voz aquí. Puedes escribir.');
         ui.mic.setAttribute('aria-label', voiceOK ? 'Pulsar para hablar' : 'Voz no disponible');

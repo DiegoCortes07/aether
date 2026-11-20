@@ -231,7 +231,10 @@ impl Attached {
             self.prefix = false;
         }
         let pane = &mut self.panes[index];
-        let modes = pane.term().modes();
+        let (modes, alternate) = {
+            let term = pane.term();
+            (term.modes(), term.parser.screen().alternate_screen())
+        };
         if modes.mouse != 0 {
             let local = MouseEvent { column: event.column - inner.x, row: event.row - inner.y, ..event };
             let bytes = modes.mouse_input(local);
@@ -240,6 +243,23 @@ impl Attached {
                 return Pointer::Redraw;
             }
             return if moved { Pointer::Redraw } else { Pointer::Taken };
+        }
+        // The alternate buffer has no parser scrollback: the application owns its viewport. For a plain wheel
+        // notch give it the equivalent paging key through the same encoder and queue as keyboard input.
+        if alternate && event.modifiers.is_empty() && !self.history_mode {
+            let page = match event.kind {
+                MouseEventKind::ScrollUp => Some(KeyCode::PageUp),
+                MouseEventKind::ScrollDown => Some(KeyCode::PageDown),
+                _ => None,
+            };
+            if let Some(key) = page {
+                let bytes = modes.input(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))).unwrap_or_default();
+                if let Err(note) = pane.send(bytes) {
+                    self.hint = Some(note.into());
+                    return Pointer::Redraw;
+                }
+                return Pointer::Taken;
+            }
         }
         let history = pane.history();
         match event.kind {

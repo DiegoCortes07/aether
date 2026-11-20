@@ -202,12 +202,14 @@ fn command_mode_shows_a_colon_prefix() {
 }
 
 #[test]
-fn long_input_scrolls_so_the_cursor_stays_on_screen() {
+fn long_input_wraps_so_the_cursor_stays_on_screen() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('i')));
     state.paste(&"x".repeat(200));
     let mut t = drawn(40, 10, &state);
-    assert_eq!(t.get_cursor_position().unwrap(), Position::new(39, 9));
+    assert_eq!(t.get_cursor_position().unwrap(), Position::new(36, 9));
+    assert!(screen(&t).lines().filter(|line| line.contains("xxxxxxxx")).count() > 1,
+        "the draft must occupy multiple visible rows, not scroll horizontally");
 }
 
 #[test]
