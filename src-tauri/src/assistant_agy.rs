@@ -1,7 +1,7 @@
 //! AGY provider for the project assistant.
 //!
-//! Runs a persistent `agy acp` stdio server through a custom agent that has no tools at all
-//! (`tools: []`, `excludeDefaultComponents`), so "no tools" is enforced by the CLI, not by a prompt.
+//! Runs a persistent `agy acp` stdio server with a restricted agent (`tools: []`,
+//! `excludeDefaultComponents`). The client refuses native requests and discards turns with native tool activity.
 //! Radar never touches credentials: `agy` answers with the user's own session.
 //!
 //! Each turn creates a fresh isolated ACP session (`session/new` -> `session/set_model` ->
@@ -108,6 +108,23 @@ fn provider_error(raw: &str) -> AssistantError {
     AssistantError::new("provider", msg)
 }
 
+fn tool_use() -> AssistantError {
+    AssistantError::new("tool_use", "AGY intentó usar una herramienta nativa; se descartó la respuesta")
+}
+
+fn early_finish(reason: &str) -> AssistantError {
+    match reason.to_ascii_lowercase().as_str() {
+        "tool_use" | "tool_call" | "tool_calls" | "function_call" => tool_use(),
+        "length" | "max_tokens" | "max_turn_requests" => AssistantError::new(
+            "truncated", "AGY alcanzó su límite de generación antes de completar la respuesta",
+        ),
+        _ => {
+            let clean: String = reason.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+            AssistantError::new("provider", format!("AGY se detuvo antes de tiempo ({clean})"))
+        }
+    }
+}
+
 /// Checks the whole NDJSON stream of one run. Pure, so every failure shape is unit-tested.
 pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     let mut confirmed = false;
@@ -123,7 +140,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
             Some("step_update") => {
                 let s = &v["step_update"];
                 if s["step_type"].as_str() == Some("tool") || s.get("tool_name").is_some() || s.get("tool_info").is_some() {
-                    return Err(AssistantError::new("tool_use", "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
+                    return Err(tool_use());
                 }
             }
             Some("result") => result = Some(v["result"].clone()),
@@ -135,7 +152,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     }
     let Some(result) = result else { return Err(AssistantError::new("provider", "AGY terminó sin un resultado final")) };
     if let Some(reason) = result["finished_reason"].as_str() {
-        return Err(AssistantError::new("provider", format!("AGY se detuvo antes de tiempo ({})", reason.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect::<String>())));
+        return Err(early_finish(reason));
     }
     if result["status"].as_str() != Some("SUCCESS") {
         return Err(provider_error(result["error"].as_str().unwrap_or("")));
@@ -192,6 +209,12 @@ impl AcpWorker {
         }
     }
 
+    fn cancel_session(&mut self, session_id: Option<&str>) {
+        if let Some(sid) = session_id {
+            self.send_notify("session/cancel", serde_json::json!({"sessionId": sid}));
+        }
+    }
+
     fn wait_response(
         &mut self,
         target_id: u64,
@@ -205,9 +228,7 @@ impl AcpWorker {
     ) -> Result<Value, (AssistantError, bool)> {
         loop {
             if stop.load(Ordering::SeqCst) {
-                if let Some(sid) = session_id {
-                    self.send_notify("session/cancel", serde_json::json!({"sessionId": sid}));
-                }
+                self.cancel_session(session_id);
                 return Err((AssistantError::new("cancelled", "Cancelado"), false));
             }
             if start.elapsed() >= limits.timeout {
@@ -223,17 +244,19 @@ impl AcpWorker {
                 return Err((AssistantError::new("oversize", "AGY produjo más salida que el límite configurado"), false));
             }
             let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-            // Any server-to-client request (e.g. fs/*, terminal/*, permission) means tool/capability use.
+            // No server-to-client request is supported; never perform it or return a tool result.
             if v.get("method").is_some() && v.get("id").is_some() {
-                return Err((AssistantError::new("tool_use", "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"), false));
+                self.cancel_session(session_id);
+                return Err((tool_use(), false));
             }
             if v["method"].as_str() == Some("session/update") {
                 let update = &v["params"]["update"];
                 match update["sessionUpdate"].as_str() {
                     Some("tool_call") | Some("tool_call_update") => {
-                        return Err((AssistantError::new("tool_use", "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"), false));
+                        self.cancel_session(session_id);
+                        return Err((tool_use(), false));
                     }
-                    Some("agent_message_chunk") => {
+                    Some("agent_message_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
                         if update["content"]["type"].as_str() == Some("text") {
                             if let (Some(buf), Some(text)) = (response_buf.as_deref_mut(), update["content"]["text"].as_str()) {
                                 buf.push_str(text);
@@ -281,17 +304,21 @@ impl AcpWorker {
         let mut text = String::new();
         let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}))?;
         let prompt_resp = self.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_delta), stop, limits, start, &mut used)?;
-        let close_ok = self.close_session(&sid, stop, limits, &mut used);
-
-        if let Some(err) = prompt_resp.get("error") {
-            return Err((provider_error(err["message"].as_str().unwrap_or("")), close_ok));
-        }
-        if let Some(reason) = prompt_resp["result"]["stopReason"].as_str() {
-            if reason != "end_turn" {
-                let clean: String = reason.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
-                return Err((AssistantError::new("provider", format!("AGY se detuvo antes de tiempo ({clean})")), close_ok));
+        let finish = if let Some(err) = prompt_resp.get("error") {
+            Err(provider_error(err["message"].as_str().unwrap_or("")))
+        } else {
+            match prompt_resp["result"]["stopReason"].as_str() {
+                Some("end_turn") => Ok(()),
+                Some(reason) => Err(early_finish(reason)),
+                None => Err(AssistantError::new("invalid_response", "AGY no confirmó el final de la respuesta")),
             }
+        };
+        if matches!(&finish, Err(e) if e.code == "tool_use") {
+            self.cancel_session(Some(&sid));
+            return Err((tool_use(), false));
         }
+        let close_ok = self.close_session(&sid, stop, limits, &mut used);
+        finish.map_err(|e| (e, close_ok))?;
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err((AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta"), close_ok));
@@ -356,4 +383,7 @@ impl Provider for AgyProvider {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    include!("assistant_agy/tests.rs");
+    include!("assistant_agy_tests.rs");
+}

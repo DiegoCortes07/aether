@@ -54,8 +54,11 @@ impl AssistantError {
 /// Configurable bounds for one provider run.
 #[derive(Debug, Clone)]
 pub struct Limits { pub input_bytes: usize, pub output_bytes: usize, pub timeout: Duration }
+
+// Leave room for the framing overhead of many small ACP text updates, as well as the reply itself.
+const DEFAULT_OUTPUT_KB: u64 = 2048;
 impl Default for Limits {
-    fn default() -> Self { Self { input_bytes: 64 * 1024, output_bytes: 1024 * 1024, timeout: Duration::from_secs(120) } }
+    fn default() -> Self { Self { input_bytes: 64 * 1024, output_bytes: DEFAULT_OUTPUT_KB as usize * 1024, timeout: Duration::from_secs(120) } }
 }
 impl Limits {
     /// Defaults, adjustable (within sane ranges) with AGENT_RADAR_ASSISTANT_{INPUT_KB,OUTPUT_KB,TIMEOUT_SECS}.
@@ -65,7 +68,7 @@ impl Limits {
         };
         Self {
             input_bytes: get("AGENT_RADAR_ASSISTANT_INPUT_KB", 4, 512, 64) as usize * 1024,
-            output_bytes: get("AGENT_RADAR_ASSISTANT_OUTPUT_KB", 16, 4096, 1024) as usize * 1024,
+            output_bytes: get("AGENT_RADAR_ASSISTANT_OUTPUT_KB", 16, 4096, DEFAULT_OUTPUT_KB) as usize * 1024,
             timeout: Duration::from_secs(get("AGENT_RADAR_ASSISTANT_TIMEOUT_SECS", 10, 600, 120)),
         }
     }
