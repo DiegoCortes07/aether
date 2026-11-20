@@ -42,10 +42,11 @@ pub(crate) struct MissionRequest {
 impl MissionRequest {
     /// What the confirmation says it will do.
     pub fn summary(&self) -> String {
+        let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, 800)) };
         format!(
-            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({}) con la tarea «{}»",
+            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({}) {task}",
             clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch, short(&self.plan.commit_base),
-            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160), clean(&self.task, 800),
+            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160),
         )
     }
 }
@@ -159,9 +160,15 @@ impl Aether {
     pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
 
-        let (task, danger) = match self.first_task(TOOL, &call.text("task")) {
-            Ok((task, danger, _)) => (task, danger),
-            Err(refused) => return refused,
+        // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
+        let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
+        let (task, danger) = if explicit {
+            (String::new(), Vec::new())
+        } else {
+            match self.first_task(TOOL, &call.text("task")) {
+                Ok((task, danger, _)) => (task, danger),
+                Err(refused) => return refused,
+            }
         };
         let repo = std::path::PathBuf::from(call.text("repo"));
         if let Err(why) = self.mission_repo_allowed(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
@@ -190,7 +197,7 @@ impl Aether {
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
         });
-        let routine = danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
+        let routine = !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
         let op = Op::Dispatch(Box::new(request));
@@ -236,6 +243,13 @@ impl Aether {
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         let delivered = Arc::new(AtomicBool::new(false));
         self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
+        // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
+        if m.task.is_empty() {
+            return Ok(format!(
+                "Creé el worktree {} (rama {}) y lancé {}{} allí {}. No le escribí nada: la tarea se la envías tú; tu árbol y tus terminales no se tocan.",
+                m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch), crate::aether::NO_TASK,
+            ));
+        }
         self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
             "Creé el worktree {} (rama {}) y lancé {}{} allí. El perfil indicado es el solicitado, no prueba de enlace o ejecución. La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",

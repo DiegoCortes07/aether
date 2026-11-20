@@ -77,39 +77,78 @@ pub(super) fn sanitize(text: &str) -> String {
 /// Same terminal cleaning, with an explicit bound for validated memory-save approval entries only.
 pub(super) fn sanitize_bounded(text: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_chars * 4));
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.next() {
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&char::from(92u8)).is_some()) {
-                            break;
-                        }
-                    }
-                }
-                Some(c) if ('\x20'..='\x2f').contains(&c) => {
-                    while chars.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
-                    chars.next();
-                }
-                _ => {}
-            },
-            '\n' => out.push('\n'),
-            '\t' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
+    let mut cleaner = TerminalText::default();
+    out.extend(text.chars().filter_map(|c| cleaner.push(c)));
     let total = out.chars().count();
     let kept = if total > max_chars { out.chars().skip(total - max_chars).collect() } else { out };
     kept.trim().to_owned()
+}
+
+/// Terminal escape filtering stays in sync across streamed chunks, including a split OSC terminator.
+#[derive(Debug, Default)]
+enum TerminalText {
+    #[default]
+    Plain,
+    Escape,
+    Intermediate,
+    Csi,
+    String,
+    StringEscape,
+}
+
+impl TerminalText {
+    fn push(&mut self, c: char) -> Option<char> {
+        use TerminalText::*;
+        *self = match (&*self, c) {
+            (Plain, '\x1b') => Escape,
+            (Plain, '\t') => return Some(' '),
+            (Plain, c) => return (c == '\n' || !c.is_control()).then_some(c),
+            (Escape, '[') => Csi,
+            (Escape, ']' | 'P' | 'X' | '^' | '_') => String,
+            (Escape | Intermediate, '\x20'..='\x2f') => Intermediate,
+            (Csi, '\x40'..='\x7e') | (String | StringEscape, '\x07') | (StringEscape, '\\') => Plain,
+            (Csi, _) => Csi,
+            (String | StringEscape, '\x1b') => StringEscape,
+            (String | StringEscape, _) => String,
+            _ => Plain,
+        };
+        None
+    }
+}
+
+/// The assistant's default output byte allowance (2 MiB). Kept separate from the short radar/detail excerpts.
+pub(super) const REPLY_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const REPLY_LIMIT_NOTICE: &str = "[Respuesta recortada: supera el límite de 2 MiB del historial del TUI.]";
+
+/// Adds only new text to the live reply, without losing spacing or re-sanitizing the growing prefix.
+#[derive(Debug, Default)]
+pub(super) struct ReplyText {
+    cleaner: TerminalText,
+    clipped: bool,
+}
+
+impl ReplyText {
+    pub(super) fn append(&mut self, out: &mut String, text: &str) {
+        if self.clipped { return; }
+        for c in text.chars().filter_map(|c| self.cleaner.push(c)) {
+            if out.is_empty() && c.is_whitespace() { continue; }
+            if out.len() + c.len_utf8() > REPLY_BYTES {
+                out.truncate(out.trim_end().len());
+                out.push('\n');
+                out.push_str(REPLY_LIMIT_NOTICE);
+                self.clipped = true;
+                return;
+            }
+            out.push(c);
+        }
+    }
+}
+
+pub(super) fn sanitize_reply(text: &str) -> String {
+    let mut clean = String::new();
+    ReplyText::default().append(&mut clean, text);
+    clean.truncate(clean.trim_end().len());
+    clean
 }
 
 /// The head and the body: `hace N min` (the radar's age words; with a sub-agent's actor before the age), then the text,

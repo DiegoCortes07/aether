@@ -92,6 +92,31 @@ fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
     rig_with(seq.clone() as Arc<dyn Provider>, seq, settings)
 }
 
+#[test]
+fn long_model_reply_survives_final_event_and_persistence() {
+    let mut expected = String::from("START_REPLY\n");
+    for n in 1..=250 {
+        expected.push_str(&format!("Response line {n}: explicación con detalles y contexto.\n"));
+    }
+    expected.push_str("END_REPLY");
+    let response = serde_json::json!({"say": &expected, "calls": []}).to_string();
+    let r = rig(&[&response], none());
+    let returned = r.aether.say("Dame una explicación detallada").unwrap().reply;
+    let finals: Vec<_> = r.events.lock().unwrap().iter().filter_map(|event| match event {
+        AetherEvent::Say { text, is_final: true } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    let stored: Vec<_> = r.aether.history().into_iter().filter(|turn| turn.role == "aether")
+        .map(|turn| turn.text).collect();
+    assert_eq!(
+        (returned == expected, finals == [expected.as_str()], stored == [expected.as_str()]),
+        (true, true, true),
+        "exact return, final event and stored turn (expected {} bytes, got event {:?} and stored {:?})",
+        expected.len(), finals.iter().map(String::len).collect::<Vec<_>>(),
+        stored.iter().map(String::len).collect::<Vec<_>>(),
+    );
+}
+
 /// The same rig with any provider, so one test can keep the model call open while it cancels.
 fn rig_with(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: AutonomySettings) -> Rig { rig_events(provider, seq, settings, |_, _| {}) }
 
@@ -1349,7 +1374,13 @@ fn first_request_preserves_automatic_action_budget() {
 fn none() -> AutonomySettings { AutonomySettings::default() }
 
 fn msg_call(text: &str) -> String {
-    format!(r#"{{"say":"","calls":[{{"tool":"message_agent","args":{{"target":"t-gs1","text":"{text}"}}}}]}}"#)
+    let mut args = serde_json::json!({"target": "t-gs1"});
+    if text == "continúa" {
+        args["text"] = text.into(); // Short direct answer, not a delegation.
+    } else {
+        args["instruction"] = serde_json::json!({"objective": text});
+    }
+    serde_json::json!({"say":"", "calls":[{"tool":"message_agent", "args":args}]}).to_string()
 }
 
 #[test]
@@ -1948,14 +1979,14 @@ fn an_action_that_needs_a_yes_asks_in_the_chat_and_only_the_users_yes_runs_it() 
     let r = rig(&[&msg_call("pasa los tests")], none());
     let out = r.aether.say("dile a Claude que pase los tests").unwrap();
     assert!(out.reply.starts_with("Para esto necesito tu OK: voy a escribir en gentle-shell"), "{}", out.reply);
-    assert!(out.reply.contains("«pasa los tests»") && out.reply.ends_with("(responde sí o no)"));
+    assert!(out.reply.contains("«Objetivo: pasa los tests»") && out.reply.ends_with("(responde sí o no)"));
     assert!(r.host.log.lock().unwrap().is_empty(), "asking runs nothing");
     assert_eq!(r.prompts().len(), 1, "the question is Radar's, not another model call");
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { danger, .. } if danger.is_empty())));
     assert!(r.states().contains(&"esperando"));
     let done = r.aether.say("sí").unwrap();
     assert!(done.reply.starts_with("Hecho."), "{}", done.reply);
-    assert_eq!(*r.host.log.lock().unwrap(), vec!["gs1:pasa los tests".to_string(), "gs1:\r".to_string()]);
+    assert_eq!(*r.host.log.lock().unwrap(), vec!["gs1:Objetivo: pasa los tests".to_string(), "gs1:\r".to_string()]);
     assert_eq!(r.prompts().len(), 1, "a yes never goes through the model");
     let audit = r.memory.audit_list(5);
     assert!(audit.iter().any(|a| a.action_kind == "term_write" && a.approved_by_user && a.execution_status == "ok"));
@@ -2598,7 +2629,7 @@ fn the_first_instruction_is_cleaned_shown_in_full_and_never_a_shell_escape_or_a_
 fn an_outgoing_message_cannot_carry_the_marker_that_hides_a_session_from_radar() {
     let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
     let b = build(vec![], on);
-    *b.seq.replies.lock().unwrap() = VecDeque::from([format!(r#"{{"say":"","calls":[{{"tool":"message_agent","args":{{"target":"t-gs1","text":"[agent-radar-assistant-inference] hola"}}}}]}}"#), DONE.into()]);
+    *b.seq.replies.lock().unwrap() = VecDeque::from([msg_call("[agent-radar-assistant-inference] hola"), DONE.into()]);
     b.aether.say("dile algo").unwrap();
     assert!(b.seq.prompts.lock().unwrap()[1].contains("refused:"));
     assert!(b.host.log.lock().unwrap().is_empty());

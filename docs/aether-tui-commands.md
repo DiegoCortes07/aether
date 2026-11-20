@@ -4,6 +4,12 @@ Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `
 
 Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
 
+## Chat drafts and terminal history
+
+- Chat drafts wrap at the available width and grow to six rows when there is room. Longer drafts scroll vertically to keep the cursor in view. Shift+Enter, Alt+Enter, or Ctrl+J inserts a line break; Enter sends. Large pastes still show as chips and expand when sent. User messages in the conversation keep their line breaks and indentation within the display limit.
+- Over the cells of an attached terminal, the wheel scrolls local history in the normal screen. A child that requests mouse reports still receives them. In an alternate screen without mouse reporting, a plain wheel sends Page Up or Page Down to the application, which owns that screen and may implement its own paging.
+- Live and final replies retain up to 2 MiB of terminal-safe UTF-8 text. Above that, the TUI keeps the beginning and appends a truncation warning. The on-screen log evicts its oldest entries once retained replies exceed 16 MiB; stored history is not changed. `/copy` takes the retained reply, subject to the terminal or system clipboard's own limits.
+
 ## Contextual suggestions
 
 - `/theme ` lists themes and marks the active one («tema activo»).
@@ -74,7 +80,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 - What they print lands in the conversation as a block with a title. It is shown, not stored with the conversation, and never sent to the model.
 - A write (`/send`, `/stop`, `/new`, `/mission`) shows the same confirmation card the model's request would, and runs only after you answer «sí»; «no» cancels it. A dangerous text needs the exact phrase, as always. The question expires after a minute. It always asks, even when AETHER's autonomy switches would let it act alone.
 - One question waits at a time. While one waits, a typed write (`/send`, `/stop`, `/new`, `/mission`, `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/forget`) is refused at once with «Hay una pregunta pendiente: responde sí o no primero.», so it never replaces the question on screen; the read-only commands still run.
-- `/new` without a task opens the agent without one: the card says «sin tarea», and after «sí» the agent starts (same programs, model, effort and profile rules, same audit row) and nothing is typed into it. Only a typed `/new` can do that: AETHER's own `start_agent` still asks for the task first (`docs/aether-dispatch.md`, "A task is required before launch").
+- `/new` without a task opens the agent without one: the card says «sin tarea», and after «sí» the agent starts (same programs, model, effort and profile rules, same audit row) and nothing is typed into it. AETHER's own `start_agent` and `dispatch_mission` do that only when you explicitly ask for no task («solo créalo, yo le envío la tarea»), always after your «sí»; otherwise they still ask for the task first (`docs/aether-dispatch.md`, "A task is required before launch").
 - `/new` (and the `n` picker) starts in any existing folder given by its full path: a project the radar saw, one outside every working root, a folder you type. It asks first like every typed write; where you do not already work (no Radar terminal started there, not inside a root, or a root itself) even AETHER's own start asks first (`docs/aether-dispatch.md`, "Where an agent may start").
 - Every gate and audit row is the tools' own: the working roots, the allowlisted programs, the owner check of a terminal, the `!` refusal, the audit log written before anything runs.
 

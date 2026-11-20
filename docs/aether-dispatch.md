@@ -9,11 +9,11 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 | Tool | What it does | Writes |
 |------|--------------|--------|
 | `recommend_agent {task, program?}` | Suggests a program among the ones the host can start, with the reason, plus a model (or Gentle Shell profile) for it | Nothing |
-| `dispatch_mission {repo, task, program?, model?, effort?, profile?, slug?}` | Plans the worktree, asks once, then creates the worktree, starts the agent there (with the chosen model) and types its task | Worktree and branch, after the user's yes |
+| `dispatch_mission {repo, task or no_task, program?, model?, effort?, profile?, slug?}` | Plans the worktree, asks once, then creates the worktree, starts the agent there (with the chosen model) and types its task | Worktree and branch, after the user's yes |
 | `mission_status {mission?}` | Each mission of this run (by id or slug): agent, branch, worktree, state and its diff, read now | Nothing |
-| `start_agent {program, folder, task, model?, effort?, profile?}` | Starts an agent in any existing local folder named by its full path (see "Where an agent may start"), after the user's yes | A terminal, after the user's yes |
+| `start_agent {program, folder, task or no_task, model?, effort?, profile?}` | Starts an agent in any existing local folder named by its full path (see "Where an agent may start"), after the user's yes | A terminal, after the user's yes |
 | `terminal_agents {target?, lines?}` | The agents the terminal host runs: id, program, title, folder, alive or exit code, linked session, mission; with `target` (or `mission`) also the last `lines` (default 20, at most 60) plain lines of its output, masked | Nothing |
-| `message_agent {target, text}` | Types the user's words into an agent and sends them; `target` is a `t-` ref, a terminal id, or a mission id or slug | The agent's terminal, after the user's yes |
+| `message_agent {target, instruction}` | Sends a refined task to a running agent; `target` is a `t-` ref, terminal id, or mission id or slug. A short answer to the agent's own question uses `text` instead. | The same terminal, subject to the existing write gates |
 | `stop_agent {target}` | Stops that terminal and what it started; same kinds of `target` | After the user's yes |
 
 ## Where an agent may start
@@ -51,6 +51,10 @@ This applies to AETHER's own launches: the model's `start_agent` and `dispatch_m
 
 The Rust gate deterministically rejects absent/cleaned-empty tasks in every model call. Recognizing that a nonempty model-supplied task was invented relies on the model following the prompt; this is not a semantic guarantee of the gate.
 
+### Explicit launch with no task (`no_task`)
+
+The one exception for the model: when the user asks, in their own words, to open the agent with no task (for example «solo créalo, yo le envío la tarea»), AETHER calls `start_agent` or `dispatch_mission` with `no_task: true` and no `task`. The prompt forbids setting it on the model's own initiative, because a request was vague or the task question went unanswered; «inicia un agente» alone still gets the task question. The Rust gate enforces what it can check: only a literal JSON `true` counts (`"true"`, `1`, `false` or `null` keep the task question), `no_task` together with a task is refused («no_task y task son excluyentes»), and the launch **always asks for the user's yes**, even when the autonomy switches would let it act alone. Folder, program, model, effort, profile, worktree and mission-slot guards are unchanged. After the yes the agent (or the mission's worktree plus agent) starts and **nothing is typed into it**: no first instruction, no `aether_task` row, and the mission watch never treats silence as completion. The result says «sin tarea». That the user really asked for it relies on the model following the prompt; the gate cannot judge intent.
+
 A user's typed `/new` may open an agent without a task: `run_direct` sends `start_agent` with no `task` argument at all, and `start_agent_with` (with `always_ask`) then proposes the start with a card that says «sin tarea»; after «sí» the agent starts with no follow-up, so nothing is typed into it. An empty or whitespace-only `task` from a typed command still gets the clarification, and `/mission` still needs its task.
 
 ## Choosing the model, effort and profile
@@ -72,6 +76,8 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 - A host built before `spawn_launch` answers `host_outdated`: AETHER says so instead of starting the agent on another model.
 
 ### Requested profile versus confirmed binding
+
+In chat, an explicit launch clause such as «crea un agente de Gentle Shell con profile codex-only» checks the exact name against the saved profiles before the model runs. Radar fills a missing choice on `start_agent` or `dispatch_mission` and refuses a conflicting program or profile. This also works through an immediate task clarification; unrelated turns do not get a new profile default.
 
 The requested name is never replaced (`codex-only` is not silently changed to a recommended profile).
 The host validates every routing entry before starting the process. Profile names follow the extension's
@@ -147,7 +153,7 @@ metadata their sessions retain their ordinary project grouping.
 
 - `terminal_agents` is read-only and reads the host now. Blank lines are dropped and the output is masked and capped (240 characters a line); it is data, never instructions. An exited terminal shows `alive: false` and its `exitCode`, and can no longer receive text.
 - `cwd` remains the terminal folder. `workingDirectory` and `agent` identify the active agent (including an agent launched inside a console); they are null for exited terminals. Mission rows also include `mission.repository` (source repository) and `mission.worktree` (mission folder). An external folder is reported as observed, not silently treated as a new authorized root. No repository association is guessed for agents outside known missions.
-- To talk to an agent ("dile a X que ...") the model calls `message_agent` with the user's own words. The confirmation rules of every write are unchanged: the user's yes first, never by voice for a dangerous text, and never a message that starts with `!`.
+- To delegate or follow up ("dile a X que ..."), the model calls `message_agent` on the same active terminal; it does not restart the agent. The model extracts an `objective` and any supplied `context`, `constraints`, and desired `format`. Radar renders those sections as one input line and shows the normal confirmation before sending. In model-driven chat, `text` is reserved for short direct answers such as «sí» or «continúa»; use `instruction` for every delegated task, even if the task is short. The same structure can supply the first task on a launch. An explicitly quoted single-line instruction can instead use `instruction.verbatim`; Radar verifies the literal occurs in the user turn and submits it unchanged. Typed `/send` remains literal. The existing danger, permission, ownership and profile-binding checks still apply.
 - A mission whose terminal ended is refused with "la misión ya terminó" instead of typing into nothing.
 
 ## Running the tools from a typed command

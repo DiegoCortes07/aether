@@ -462,3 +462,34 @@ fn z_zooms_the_pane_and_again_brings_the_chat_back() {
     assert_eq!(prefixed(&mut view, key_of('z'), &sessions), Outcome::Redraw);
     assert!(!view.zoom);
 }
+
+#[test]
+fn reliability_wheel_over_alt_screen_delegates_to_the_child_without_stealing_mouse_reports() {
+    let sessions = vec![session("t1", "gentle-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"\x1b[?1049hready")]);
+    let mut view = drawn_view(&host, &sessions, "ready");
+    assert_eq!(view.current().history(), 0, "alternate buffer has no local history");
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 5, 4)), Pointer::Taken);
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollDown, 5, 4)), Pointer::Taken);
+    let pages = vec![b"\x1b[5~".to_vec(), b"\x1b[6~".to_vec()];
+    assert!(host.wait(|h| h.writes() == pages), "child scroll keys: {:?}", host.writes());
+    // A synthetic child interprets the received keys and emits a replacement alternate-screen page.
+    for (key, marker) in host.writes().into_iter().zip(["older fixture page", "newer fixture page"]) {
+        let page: &[u8] = match key.as_slice() {
+            b"\x1b[5~" => b"\x1b[2J\x1b[Holder fixture page",
+            b"\x1b[6~" => b"\x1b[2J\x1b[Hnewer fixture page",
+            other => panic!("unexpected paging bytes: {other:?}"),
+        };
+        host.output("t1", page);
+        assert!(host.wait(|_| view.current().term().parser.screen().contents().contains(marker)));
+        let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+        assert!(rows[2].contains(marker), "wheel response is visible in the pane: {rows:?}");
+    }
+    assert!(matches!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4)), Pointer::Select(_)));
+    host.output("t1", b"\x1b[?1000;1006h");
+    assert!(host.wait(|_| view.current().term().modes().mouse != 0));
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 5, 4)), Pointer::Taken);
+    let mut forwarded = pages;
+    forwarded.push(b"\x1b[<64;5;3M".to_vec());
+    assert!(host.wait(|h| h.writes() == forwarded), "native reporting takes priority: {:?}", host.writes());
+}

@@ -317,3 +317,31 @@ fn the_chat_beside_an_attached_terminal_gets_more_than_the_quota_panels_width() 
         assert_eq!(a.pane.width + a.aether.width, w, "{w}: the pane keeps the rest");
     }
 }
+
+#[test]
+fn reliability_wrapped_paste_renders_and_keeps_the_cursor_visible() {
+    use crate::tui::{keys::{Action, Focus, State}, render_board_chat, screen_for, Picker};
+    use ratatui::{backend::{Backend, TestBackend}, Terminal};
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    let draft = format!("start words {}\nfinish", "x".repeat(145));
+    assert_eq!(state.paste(&draft), Action::Redraw);
+    assert_eq!(state.text(), draft);
+    let mut terminal = Terminal::new(TestBackend::new(32, 24)).unwrap();
+    let body = Rect::new(0, 0, 32, 24);
+    let Screen::Panels(p) = screen_for(body, &state) else { panic!("no panels") };
+    assert_eq!(p.input.height, INPUT_MAX_ROWS);
+    terminal.draw(|frame| render_board_chat(frame, &state, None, None, &Picker::default(), None)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert!(p.input.contains(cursor));
+    let buf = terminal.backend().buffer();
+    let row = |y| (0..32).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    assert!(row(cursor.y).contains("finish"));
+    assert!(row(cursor.y - 1).contains("xxxx"));
+    assert!(!row(p.input.y).contains("start"), "overflow follows the cursor");
+    state.cursor = 0;
+    terminal.draw(|frame| render_board_chat(frame, &state, None, None, &Picker::default(), None)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!(cursor.y, p.input.y);
+    assert_eq!(terminal.backend().buffer()[cursor].symbol(), "s");
+}

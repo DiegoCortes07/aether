@@ -84,6 +84,30 @@ fn a_long_message_keeps_its_end_up_to_the_cap() {
 }
 
 #[test]
+fn reply_limit_retains_a_utf8_prefix_and_marks_overflow_once() {
+    let exact = format!("HEAD{}END", "é".repeat((REPLY_BYTES - 8) / 2)).replace("HEAD", "HEAD!");
+    assert_eq!(exact.len(), REPLY_BYTES);
+    assert!(sanitize_reply(&exact) == exact);
+    let overflow = format!("{exact}éLOST_TAIL");
+    let clipped = sanitize_reply(&overflow);
+    assert!(clipped.strip_suffix(REPLY_LIMIT_NOTICE).and_then(|text| text.strip_suffix('\n')) == Some(exact.as_str()));
+    let mut streamed = String::new();
+    let mut filter = ReplyText::default();
+    for chunk in [exact.as_str(), "é", "LOST_TAIL"] { filter.append(&mut streamed, chunk); }
+    assert!(streamed == clipped);
+}
+
+#[test]
+fn reply_filter_keeps_newlines_and_ignores_escapes_split_across_deltas() {
+    let mut text = String::new();
+    let mut cleaner = ReplyText::default();
+    for chunk in ["one\n", "\x1b]0;hid", "den\x1b", "\\  two\x1b[", "31m!"] {
+        cleaner.append(&mut text, chunk);
+    }
+    assert_eq!(text, "one\n  two!");
+}
+
+#[test]
 fn the_found_text_is_already_sanitized() {
     let events = vec![msg("s", 1_000, Some("\x1b[1mhola\x1b[0m\x07"))];
     assert_eq!(found(&events, "s").unwrap().2.as_deref(), Some("hola"));

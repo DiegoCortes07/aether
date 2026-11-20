@@ -1,0 +1,53 @@
+#[test]
+fn acp_rejects_native_attempts_but_preserves_aether_envelopes() {
+    let envelope = r#"{"say":"","calls":[{"tool":"session_read","args":{"sessionId":"fixture"}}]}"#;
+    let (p, dir) = fake_acp(r#"
+      const chunk = (sessionId, value) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } } } });
+      if (text === 'unknown-native') {
+        send({ jsonrpc: '2.0', method: 'nonexistent/run', id: 97, params: {} });
+      } else if (text === 'tool-update') {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'absent' } } });
+      }
+      chunk('another-session', 'not part of this reply');
+      chunk(sid, text);
+      const stopReason = text === 'native-finish' ? 'tool_calls' : text === 'missing-finish' ? undefined : 'end_turn';
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason } });
+    "#);
+    let stop = AtomicBool::new(false);
+    for prompt in ["unknown-native", "tool-update", "native-finish"] {
+        assert_eq!(p.run(prompt, &stop, &limits()).unwrap_err().code, "tool_use", "{prompt}");
+    }
+    assert_eq!(p.run("missing-finish", &stop, &limits()).unwrap_err().code, "invalid_response");
+    let mut streamed = String::new();
+    let result = p.run_streaming(envelope, &stop, &limits(), &mut |s| streamed.push_str(s)).unwrap();
+    assert_eq!(result.response, envelope);
+    assert_eq!(streamed, envelope);
+    drop(p);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn acp_accepts_a_long_complete_stream_but_not_a_truncated_finish() {
+    let (p, dir) = fake_acp(r#"
+      const chunk = (value) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } } } });
+      if (text === 'long') {
+        for (let i = 0; i < 7000; i++) chunk('a'.repeat(32));
+        chunk(' final sentence.');
+      } else {
+        chunk('{"say":"partial","calls":[]}');
+      }
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: text === 'long' ? 'end_turn' : text } });
+    "#);
+    let stop = AtomicBool::new(false);
+    for reason in ["max_tokens", "max_turn_requests"] {
+        assert_eq!(p.run(reason, &stop, &limits()).unwrap_err().code, "truncated");
+    }
+    let old_cap = Limits { output_bytes: 1024 * 1024, ..Limits::default() };
+    assert_eq!(p.run("long", &stop, &old_cap).unwrap_err().code, "oversize");
+    let mut streamed = String::new();
+    let reply = p.run_streaming("long", &stop, &Limits::default(), &mut |s| streamed.push_str(s)).unwrap();
+    assert_eq!(reply.response, format!("{} final sentence.", "a".repeat(7000 * 32)));
+    assert_eq!(streamed, reply.response);
+    drop(p);
+    std::fs::remove_dir_all(dir).unwrap();
+}

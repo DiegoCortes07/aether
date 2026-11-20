@@ -24,7 +24,7 @@ mod work;
 mod mission;
 
 /// A model that a command must never reach: every call is counted.
-struct Counting(AtomicUsize, Mutex<Vec<String>>);
+struct Counting(AtomicUsize, Mutex<Vec<String>>, Mutex<std::collections::VecDeque<String>>);
 impl Provider for Counting {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "counting".into() }
@@ -32,7 +32,8 @@ impl Provider for Counting {
     fn run(&self, prompt: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         self.1.lock().unwrap().push(prompt.to_owned());
-        Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+        let response = self.2.lock().unwrap().pop_front().unwrap_or_else(|| r#"{"say":"respuesta del modelo"}"#.into());
+        Ok(ProviderReply { response, model: "counting".into() })
     }
 }
 
@@ -108,7 +109,7 @@ fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
 fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     let t = temp_repo();
     let repo = t.repo.to_string_lossy().into_owned();
-    let model = Arc::new(Counting(AtomicUsize::new(0), Mutex::new(vec![])));
+    let model = Arc::new(Counting(AtomicUsize::new(0), Mutex::new(vec![]), Mutex::default()));
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), model.clone() as Arc<dyn Provider>, None, Limits::default()));
     let host = Arc::new(Host {
@@ -126,6 +127,79 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_millis(1_500));
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
+}
+
+#[test]
+fn session_read_repeats_do_not_dispatch_and_no_progress_forces_one_synthesis() {
+    use serde_json::{json, Value};
+    let r = rig();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = reads.clone();
+    *r.aether.retained_get.lock().unwrap() = Some(Arc::new(move |uri| {
+        seen.lock().unwrap().push(uri.to_owned());
+        Ok(if uri.starts_with("/api/session?") {
+            json!({"data":[{"id":"ses_one","title":"synthetic"}],"cursor":{"next":null}})
+        } else {
+            json!({"data":[{"id":"msg_one","type":"user","text":"one two three four five"}],"cursor":{"next":null}})
+        })
+    }));
+    let read = |session: &str, cursor: Value, size: usize| json!({"tool":"session_read","args":{
+        "source":"opencode","sessionId":session,"cursor":cursor,"pageChars":size
+    }});
+    let initial = read("ses_one", Value::Null, 8);
+    let page = r.aether.session_tool_budget(&serde_json::from_value(initial.clone()).unwrap(), 2000).unwrap();
+    let next = serde_json::from_str::<Value>(&page).unwrap()["next"].clone();
+    assert!(next.is_object());
+    reads.lock().unwrap().clear();
+    let resized = read("opencode:ses_one", Value::Null, 300);
+    let list = json!({"tool":"session_list","args":{"source":"opencode","limit":1}});
+    r.model.2.lock().unwrap().extend([
+        json!({"calls":[initial]}).to_string(),
+        json!({"calls":[resized, read("ses_one", next, 300), list]}).to_string(),
+        json!({"calls":[resized]}).to_string(),
+        json!({"say":"Síntesis de la evidencia.","calls":[list]}).to_string(),
+    ]);
+
+    let reply = r.aether.say("Examine this retained session").unwrap().reply;
+    assert!(reply.starts_with("Síntesis de la evidencia."), "{reply}");
+    assert_eq!(r.model_calls(), 4);
+    assert_eq!(*reads.lock().unwrap(), [
+        "/api/session/ses_one/message?limit=1&order=asc",
+        "/api/session/ses_one/message?limit=1&order=asc",
+        "/api/session?limit=1",
+    ]);
+    let prompts = r.model.1.lock().unwrap();
+    assert!(!prompts[2].contains("These are all the tool steps you get"));
+    assert!(prompts[3].contains("These are all the tool steps you get"));
+    assert!(prompts[3].contains("two three four five"));
+}
+
+#[test]
+fn invalid_session_read_does_not_block_its_corrected_page() {
+    use serde_json::json;
+    let r = rig();
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.t.root.clone()]);
+    let evidence = "fixture evidence from the corrected read";
+    std::fs::write(r.t.root.join("fixture.jsonl"), format!("{}\n{}\n",
+        json!({"type":"session","id":"fixture"}),
+        json!({"type":"message","id":"entry","message":{"role":"user","content":evidence}}),
+    )).unwrap();
+    let read = |tail| json!({"calls":[{"tool":"session_read","args":{"sessionId":"fixture","tail":tail}}]}).to_string();
+    r.model.2.lock().unwrap().extend([
+        read(json!("false")), read(json!(false)), json!({"say":"Leí la sesión."}).to_string(),
+    ]);
+    let reply = r.aether.say("Examine this fixture session").unwrap().reply;
+    assert!(reply.starts_with("Leí la sesión."), "{reply}");
+    assert_eq!(r.model_calls(), 3);
+    let events = r.events.lock().unwrap();
+    let outcomes: Vec<_> = events.iter().filter_map(|event| match event {
+        AetherEvent::Tool { tool, ok, .. } if tool == "session_read" => Some(*ok),
+        _ => None,
+    }).collect();
+    assert_eq!(outcomes, [false, true], "invalid validation then one actual read");
+    let prompts = r.model.1.lock().unwrap();
+    assert!(prompts[1].contains("invalid tail"));
+    assert!(prompts[2].contains(evidence), "corrected read must reach the model");
 }
 
 /// What the terminal host's `tail` gave for a Gentle Shell 4.8.0 that had finished starting and never got its task
@@ -271,6 +345,19 @@ fn a_ready_gentle_shell_does_not_bypass_permission_ownership_or_cancellation() {
         assert!(r.audit("aether_task").is_empty(), "{block}");
         assert_eq!(r.audit("term_spawn"), [(true, "ok".into())]);
     }
+}
+
+#[test]
+fn the_prompt_allows_no_task_only_on_an_explicit_request_and_keeps_asking_otherwise() {
+    let prompt = crate::aether::build_prompt("", &[], "solo créalo, yo le envío la tarea", "", false);
+    // The default is untouched: a vague request still gets the task question.
+    assert!(prompt.contains("the user must supply a concrete task") && prompt.contains("¿Qué tarea quieres que haga el agente?"));
+    // The exception is narrow, explicit, never invented, and the confirmation stays.
+    for rule in ["explicit request in the user's own words", "\"no_task\": true", "Never set no_task on your own initiative", "never invent or suggest a task", "never treat the launch itself as the task", "it always asks for a yes"] {
+        assert!(prompt.contains(rule), "{rule}");
+    }
+    // Both launch tools document the argument.
+    assert_eq!(prompt.matches("\"no_task\":\"optional true").count(), 2);
 }
 
 #[test]

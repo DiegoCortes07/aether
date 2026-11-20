@@ -1,8 +1,8 @@
 //! DeepSeek API provider: the engine AETHER can think with instead of (or before) AGY.
 //!
 //! One non-streaming `POST /chat/completions` per model turn, with the user's own key (the one the balance
-//! client already keeps in the Windows Credential Manager). The request never carries `tools`: a plain
-//! completion cannot run anything, so "the model has no tools" holds by construction. Errors are short fixed
+//! client already keeps in the Windows Credential Manager). The request never carries `tools`, and a native
+//! tool attempt invalidates the completion even if it carries text. Errors are short fixed
 //! Spanish sentences; nothing the server sends back is shown, and the key never appears in any of them.
 
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MODEL: &str = "deepseek-flash";
-/// Replies are short JSON objects; this only has to be "reasonable" so JSON mode is not cut midway.
-const MAX_TOKENS: u32 = 4096;
+/// Non-thinking completions can include long explanations inside their JSON envelope.
+const MAX_TOKENS: u32 = 8192;
 const SPEND_ROWS: usize = 4000;
 
 /// Where the key comes from (the credential store in the app, a closure in tests).
@@ -165,7 +165,7 @@ pub fn request_body_for(model: &str, prompt: &str) -> Value { request_body_with(
 /// `request_body_for` with the reasoning `effort` chosen with `/effort`. No effort, or `none`, is the body above: thinking off and no
 /// `reasoning_effort`. `low`, `high` and `max` turn thinking on and send the level (the API takes only `reasoning_effort` with it).
 /// The reasoning counts toward `max_tokens`, so with thinking on the cap is left out and the API default applies (64K, 128K for `max`,
-/// https://api-docs.deepseek.com/api/create-chat-completion, read 2026-11-14): AETHER's own 4096 would cut the answer off.
+/// https://api-docs.deepseek.com/api/create-chat-completion, read 2026-11-14).
 pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Value {
     let mut body = json!({
         "model": model,
@@ -193,7 +193,22 @@ pub fn parse_answer(body: &str) -> Result<(String, Usage), AssistantError> {
 
 fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage), AssistantError> {
     let v: Value = serde_json::from_str(body).map_err(|_| invalid())?;
-    let content = v["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
+    let choice = &v["choices"][0];
+    let message = &choice["message"];
+    let finish = choice["finish_reason"].as_str();
+    let tool_calls = &message["tool_calls"];
+    if matches!(finish, Some("tool_calls" | "function_call"))
+        || (!tool_calls.is_null() && !tool_calls.as_array().is_some_and(Vec::is_empty))
+        || !message["function_call"].is_null()
+    {
+        return Err(fail("tool_use", "DeepSeek intentó usar una herramienta nativa; se descartó la respuesta"));
+    }
+    match finish {
+        Some("stop") => {}
+        Some("length") => return Err(fail("truncated", "DeepSeek alcanzó su límite de generación antes de completar la respuesta")),
+        _ => return Err(invalid()),
+    }
+    let content = message["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
     let n = |k: &str| v["usage"][k].as_u64();
     let reported = ReportedUsage {
         input_tokens: n("prompt_tokens"),
@@ -405,7 +420,7 @@ mod tests {
     fn diagnostics_count_the_exact_unchanged_wire_body_and_measure_the_full_response() {
         // Frozen pre-diagnostics body: includes non-ASCII UTF-8, escaped quotes and a newline.
         let expected = concat!(
-            r#"{"max_tokens":4096,"messages":[{"content":"Reply with ONE JSON object: {\"say\":\"hola\"}\nUser: ¿cómo vamos?","role":"user"}],"#,
+            r#"{"max_tokens":8192,"messages":[{"content":"Reply with ONE JSON object: {\"say\":\"hola\"}\nUser: ¿cómo vamos?","role":"user"}],"#,
             r#""model":"deepseek-flash","response_format":{"type":"json_object"},"stream":false,"thinking":{"type":"disabled"}}"#,
         );
         assert_eq!(request_body(PROMPT).to_string(), expected);
@@ -444,7 +459,7 @@ mod tests {
             (Some(json!({"prompt_tokens": 500, "completion_tokens": 7})),
              [Some(500), Some(7), None, None], (500, 7, 0)),
         ] {
-            let mut reply = json!({"choices": [{"message": {"content": "ok"}}]});
+            let mut reply = json!({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]});
             if let Some(usage) = usage { reply["usage"] = usage; }
             let server = serve(200, vec![], reply.to_string(), 0);
             let (p, spend) = provider(&server);
@@ -566,6 +581,47 @@ mod tests {
     }
 
     #[test]
+    fn native_calls_are_refused_even_alongside_a_valid_aether_envelope() {
+        let envelope = r#"{"say":"","calls":[{"tool":"session_read","args":{"sessionId":"fixture"}}]}"#;
+        for (field, value, finish) in [
+            ("tool_calls", json!([{"type":"function","function":{"name":"nonexistent","arguments":"{}"}}]), "stop"),
+            ("function_call", json!({"name":"nonexistent","arguments":"{}"}), "stop"),
+            ("tool_calls", json!([]), "tool_calls"),
+        ] {
+            let mut raw: Value = serde_json::from_str(&answer(envelope)).unwrap();
+            raw["choices"][0]["message"][field] = value;
+            raw["choices"][0]["finish_reason"] = json!(finish);
+            let s = serve(200, vec![], raw.to_string(), 0);
+            let (p, spend) = provider(&s);
+            assert_eq!(run(&p, PROMPT).unwrap_err().code, "tool_use");
+            assert_eq!(s.hits.load(Ordering::SeqCst), 1);
+            assert_eq!(spend.since(0).calls, 0);
+        }
+        let s = serve(200, vec![], answer(envelope), 0);
+        let (p, _) = provider(&s);
+        assert_eq!(run(&p, PROMPT).unwrap().response, envelope);
+    }
+
+    #[test]
+    fn long_completion_fits_the_larger_token_budget_but_length_is_not_success() {
+        let complete = json!({"say": format!("{}Final sentence.", "word ".repeat(6000)), "calls": []}).to_string();
+        let mut raw: Value = serde_json::from_str(&answer(&complete)).unwrap();
+        raw["usage"]["completion_tokens"] = json!(6010);
+        let s = serve(200, vec![], raw.to_string(), 0);
+        let (p, spend) = provider(&s);
+        assert_eq!(run(&p, PROMPT).unwrap().response, complete);
+        assert_eq!(spend.since(0).output, 6010);
+        let sent: Value = serde_json::from_str(&s.seen.lock().unwrap()[0].3).unwrap();
+        assert_eq!(sent["max_tokens"], 8192);
+
+        raw["choices"][0]["finish_reason"] = json!("length");
+        let s = serve(200, vec![], raw.to_string(), 0);
+        let (p, spend) = provider(&s);
+        assert_eq!(run(&p, PROMPT).unwrap_err().code, "truncated");
+        assert_eq!(spend.since(0).calls, 0);
+    }
+
+    #[test]
     fn blank_or_missing_content_is_an_error_not_an_empty_answer() {
         for body in [answer("   "), answer(""), r#"{"choices":[]}"#.to_owned(), r#"{"choices":[{"message":{}}]}"#.to_owned(), "not json".to_owned(), "{}".to_owned()] {
             let e = parse_answer(&body).unwrap_err();
@@ -588,9 +644,9 @@ mod tests {
 
     #[test]
     fn usage_without_the_cache_split_counts_the_whole_prompt_as_a_miss() {
-        let (_, u) = parse_answer(&json!({"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":500,"completion_tokens":7}}).to_string()).unwrap();
+        let (_, u) = parse_answer(&json!({"choices":[{"finish_reason":"stop","message":{"content":"{}"}}],"usage":{"prompt_tokens":500,"completion_tokens":7}}).to_string()).unwrap();
         assert_eq!(u, Usage { cache_hit: 0, cache_miss: 500, output: 7 });
-        let (_, none) = parse_answer(&json!({"choices":[{"message":{"content":"{}"}}]}).to_string()).unwrap();
+        let (_, none) = parse_answer(&json!({"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}).to_string()).unwrap();
         assert_eq!(none, Usage::default());
     }
 

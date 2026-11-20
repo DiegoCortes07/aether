@@ -181,8 +181,8 @@ pub(super) struct Log {
     entries: VecDeque<Entry>,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
-    /// True while the last entry is an in-progress `SayDelta` draft awaiting `Say`.
-    draft: bool,
+    /// The terminal text filter for a `SayDelta` draft awaiting `Say`.
+    draft: Option<last::ReplyText>,
     /// How the newest `Confirm` entry is answered (S14); a new card starts at `Card::Ask`.
     card: Card,
 }
@@ -238,7 +238,7 @@ impl Log {
         let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. })).collect();
         self.entries.extend(tail);
-        self.draft = false;
+        self.draft = None;
         true
     }
 
@@ -246,7 +246,7 @@ impl Log {
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
-        self.draft = false;
+        self.draft = None;
     }
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
@@ -258,7 +258,8 @@ impl Log {
         let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
             Entry::User(t) => Entry::User(clean(t)),
-            Entry::Aether { text, is_final } => Entry::Aether { text: clean(say_text(&text)), is_final },
+            Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
+            Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
             Entry::Confirm { title, what, danger } => Entry::Confirm { title: clean(title), what: clean(what), danger: danger.into_iter().map(clean).collect() },
             Entry::Notice(t) => Entry::Notice(clean(t)),
@@ -266,16 +267,27 @@ impl Log {
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
+        self.push_clean(entry);
+    }
+
+    fn push_clean(&mut self, entry: Entry) {
         self.entries.push_back(entry);
         self.pushed += 1;
-        while self.entries.len() > MAX_ENTRIES {
-            self.entries.pop_front();
+        self.trim();
+    }
+
+    /// Bound aggregate answer storage as well as each reply. Keep the newest entries whole.
+    fn trim(&mut self) {
+        const ANSWER_BUDGET: usize = 8 * last::REPLY_BYTES;
+        let bytes = |entry: &Entry| match entry { Entry::Aether { text, .. } => text.len(), _ => 0 };
+        let mut total = self.entries.iter().map(bytes).sum::<usize>();
+        while self.entries.len() > MAX_ENTRIES || total > ANSWER_BUDGET {
+            if let Some(entry) = self.entries.pop_front() { total -= bytes(&entry); }
         }
     }
 
     fn drop_draft(&mut self) -> bool {
-        if !self.draft { return false; }
-        self.draft = false;
+        if self.draft.take().is_none() { return false; }
         if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) {
             self.entries.pop_back();
             self.pushed = self.pushed.saturating_sub(1);
@@ -288,16 +300,16 @@ impl Log {
         match event {
             AetherEvent::SayDelta { text } => {
                 if text.is_empty() { return false; }
-                if self.draft {
-                    if let Some(Entry::Aether { text: cur, is_final: false }) = self.entries.back_mut() {
-                        let next = format!("{cur}{text}");
-                        *cur = last::sanitize_bounded(&next, last::MAX_CHARS);
-                        return true;
-                    }
-                    self.draft = false;
+                if let (Some(draft), Some(Entry::Aether { text: cur, is_final: false })) = (self.draft.as_mut(), self.entries.back_mut()) {
+                    draft.append(cur, text);
+                    self.trim();
+                } else {
+                    let mut draft = last::ReplyText::default();
+                    let mut clean = String::new();
+                    draft.append(&mut clean, text);
+                    self.push_clean(Entry::Aether { text: clean, is_final: false });
+                    self.draft = Some(draft);
                 }
-                self.push(Entry::Aether { text: text.clone(), is_final: false });
-                self.draft = true;
             }
             AetherEvent::Say { text, is_final } => {
                 self.drop_draft();
@@ -321,7 +333,7 @@ impl Log {
                 } else { self.push(entry); }
             },
             AetherEvent::Cleared => {
-                self.draft = false;
+                self.draft = None;
                 self.entries.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
@@ -453,9 +465,15 @@ fn user_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
         pad(3 + cells(USER_LABEL)),
     ];
     let mut lines = vec![Line::from(label)];
-    for row in last::wrap(text, inner.saturating_sub(4).max(1)) {
-        let used = 3 + cells(&row);
-        lines.push(Line::from(vec![margin(), Span::styled(format!("   {row}"), block), pad(used)]));
+    for logical in text.split('\n').filter(|_| !text.is_empty()) {
+        let logical = Line::from(Span::styled(logical, block));
+        for (_, row) in super::layout::wrap_editable(&logical, inner.saturating_sub(4).max(1)) {
+            let used = 3 + row.width();
+            let mut spans = vec![margin(), Span::styled("   ", block)];
+            spans.extend(row.spans);
+            spans.push(pad(used));
+            lines.push(Line::from(spans));
+        }
     }
     lines
 }
