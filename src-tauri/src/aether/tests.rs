@@ -3408,6 +3408,59 @@ fn after_a_hop_the_rest_of_the_turn_stays_on_the_engine_that_answered_and_the_ne
     assert_eq!(engine_events(&r).len(), 2, "the hop was announced, and so was the return");
 }
 
+struct RejectedApiDraft;
+impl Provider for RejectedApiDraft {
+    fn name(&self) -> &'static str { "openai-api" }
+    fn model(&self) -> String { "draft-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        Err(AssistantError::new("truncated", "respuesta incompleta"))
+    }
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        delta(r#"{"say":"UNSAFE UNVALIDATED DRAFT","calls":[]}"#);
+        self.run(prompt, stop, limits)
+    }
+}
+
+#[test]
+fn direct_api_fallback_does_not_publish_rejected_drafts() {
+    let r = rig(&[r#"{"say":"Accepted fallback."}"#], none());
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(RejectedApiDraft));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    assert_eq!(r.aether.say("private fixture").unwrap().reply, "Accepted fallback.");
+    assert_eq!(r.says(), ["Accepted fallback."]);
+    assert!(!r.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::SayDelta { .. })));
+    assert!(r.aether.history().is_empty());
+    assert_eq!(r.prompts().len(), 1);
+}
+
+#[test]
+fn direct_api_sticky_fallback_never_hops_to_a_third_provider() {
+    struct DeepSeekStep(AtomicU64);
+    impl Provider for DeepSeekStep {
+        fn name(&self) -> &'static str { "deepseek" }
+        fn model(&self) -> String { "fixture".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(ProviderReply { response: call("list_workspaces", "{}"), model: self.model(), usage: None }),
+                _ => Err(AssistantError::new("network", "falló DeepSeek")),
+            }
+        }
+    }
+    let ds = Arc::new(DeepSeekStep(AtomicU64::new(0)));
+    let r = rig(&[r#"{"say":"AGY must not answer"}"#], none());
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(RejectedApiDraft));
+    r.aether.assistant.set_deepseek(ds.clone());
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("falló DeepSeek"), "{reply}");
+    assert_eq!(ds.0.load(Ordering::SeqCst), 2);
+    assert!(r.prompts().is_empty());
+    assert_eq!(engine_events(&r), [AetherEvent::Engine { engine: "deepseek", fell_back_from: Some("openai-api"), reason: Some("respuesta incompleta".into()) }]);
+    assert!(r.aether.history().is_empty());
+}
+
 #[test]
 fn when_both_engines_fail_the_answer_still_says_why_and_what_is_visible() {
     let ds = Flaky::new(9, "network");

@@ -1,10 +1,28 @@
-# AETHER providers: Claude Code and Codex (T4; S12, S13)
+# AETHER providers: CLI sessions and direct APIs
 
 `ClaudeProvider` (`src-tauri/src/assistant_claude.rs`, engine `claude`) and `OpenAiProvider` (`src-tauri/src/assistant_codex.rs`,
 engine `openai`) answer AETHER's turns through the user's own installed CLIs and sessions. Radar never reads a credential, never
-starts a login and never calls an API of its own for them.
+starts a login and never calls an API of its own for them. `auto` still chooses DeepSeek when configured, otherwise AGY.
 
-## The contract
+## Direct APIs (opt-in)
+
+Configure the model and key in AETHER's process environment before starting it, then select the API engine in desktop settings or with `/provider <id>` in the TUI. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
+
+| Engine ID | Required model variable | Required key variable |
+| --- | --- | --- |
+| [`anthropic-api`](aether-anthropic-api.md) | `AETHER_ANTHROPIC_MODEL` | `ANTHROPIC_API_KEY` |
+| [`openai-api`](aether-openai-api.md) | `AETHER_OPENAI_MODEL` | `OPENAI_API_KEY` |
+
+Use a model supported by the selected API and key. AETHER accepts model IDs up to 64 ASCII characters (letters, digits, `.`, `_`, `-`, `/`, `:`; no leading `-`) and does not probe the API, infer a default, or list remote models. `/model` shows the configured ID; model changes require a restart. `/effort` is unsupported. Agent-launch catalogs are unchanged.
+
+- **Fallback:** If enabled, AETHER can fall back to ready DeepSeek or otherwise AGY and reports the hop. That target stays fixed throughout the turn; if it fails on a later step, AETHER does not switch again. It never substitutes Claude Code, Codex, or the other direct API. Disable fallback if you want the turn to go only to the selected provider.
+- **Local retention:** AETHER saves the explicit engine ID, not the key or API model, in provider settings. API-selected chat turns do not add transcript entries or show provisional streaming text, even on fallback. `/compact` is refused in API mode. `/prompt guardar` refuses a message handled in API mode even after switching providers; a new legacy turn can be saved. Existing history remains unchanged and can still be sent as context. The usage log holds counts and elapsed time grouped by provider/model; intentional tool actions keep their existing confirmation and audit rules. Remote retention is governed by the API provider.
+
+## CLI contract
+
+**Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
+
+**Terminal hosts require the updated binary.** The updated launcher also removes both keys from the detached host environment, and the updated host removes them again before each PTY child starts. Already-running older hosts are not upgraded in place: reopening Radar may reconnect to one, and it may still pass inherited keys to new terminals. Let active sessions finish, close connected clients, allow the old host to exit when idle, then launch from the updated binary. The current handshake does not enforce this host-build change; do not assume reopening the window applies it. These tests validate environment construction, not a live ConPTY session or an upgrade of running hosts.
 
 1. **Answer only.** The turn must not run a tool. Each CLI is started with every flag its `--help` offers to remove tools, MCP,
    hooks, plugins and persistence (below).
@@ -23,12 +41,6 @@ starts a login and never calls an API of its own for them.
    Reasons: «CLI no encontrada.» / «Sin sesión.». Nothing is spawned or written.
 7. **Not in `auto`.** `auto` keeps resolving to ready DeepSeek, otherwise AGY. Claude/OpenAI run only when chosen (`/provider`, the
    picker or the desktop selector: `ui/aether-settings.js` lists both, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
-
-## Child API-key isolation
-
-**Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
-
-**Terminal hosts require the updated binary.** The updated launcher also removes both keys from the detached host environment, and the updated host removes them again before each PTY child starts. Already-running older hosts are not upgraded in place: reopening Radar may reconnect to one, and it may still pass inherited keys to new terminals. Let active sessions finish, close connected clients, allow the old host to exit when idle, then launch from the updated binary. The current handshake does not enforce this host-build change; do not assume reopening the window applies it. These tests validate environment construction, not a live ConPTY session or an upgrade of running hosts.
 
 ## Claude Code (`claude` 2.1.323)
 

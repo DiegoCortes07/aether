@@ -57,6 +57,30 @@ fn direct_api_selection_is_explicit_and_an_unconfigured_engine_cannot_dispatch()
     assert!(legacy.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn direct_api_fallback_uses_only_the_legacy_auto_target_and_does_not_save_a_transcript() {
+    let agy = Arc::new(FakeProvider::default());
+    let cli = Arc::new(FakeProvider::default());
+    let mut input = inputs(agy.clone());
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    input.memory = Some(memory.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let delivered = events.clone();
+    let b = Backend::new(input, Callbacks { event: Arc::new(move |e| delivered.lock().unwrap().push(e.clone())), ..callbacks() });
+    b.assistant.set_claude(cli.clone());
+    b.assistant.set_openai(cli.clone());
+    for id in ["anthropic-api", "openai-api"] {
+        b.assistant.set_engine(id, true, 1).unwrap();
+        assert_eq!(b.assistant.engine_order(None), [id, "agy"]);
+        assert_eq!(b.aether.say("synthetic private fallback question").unwrap().reply, "fixture answer");
+        assert!(events.lock().unwrap().iter().any(|event| matches!(event, aether::AetherEvent::Engine {
+            engine: "agy", fell_back_from: Some(from), reason: Some(_),
+        } if *from == id)));
+    }
+    assert_eq!(agy.0.lock().unwrap().len(), 2);
+    assert!(cli.0.lock().unwrap().is_empty());
+    assert!(memory.aether_turns(100).is_empty());
+}
 
 #[test]
 fn direct_api_configuration_checks_only_explicit_model_and_live_key_without_exposing_values() {
@@ -105,6 +129,53 @@ fn direct_api_configuration_checks_only_explicit_model_and_live_key_without_expo
     }
 }
 
+#[test]
+fn direct_api_routes_only_the_selected_engine_and_meters_only_once_without_transcript() {
+    struct Api(api::Engine);
+    impl assistant::Provider for Api {
+        fn name(&self) -> &'static str { self.0.id() }
+        fn model(&self) -> String { format!("{}-fixture", self.name()) }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, prompt: &str, _: &AtomicBool, _: &assistant::Limits) -> Result<ProviderReply, AssistantError> {
+            assert!(prompt.starts_with(aether::stable_prompt_prefix()));
+            assert!(prompt.contains("synthetic private question"));
+            Ok(ProviderReply { response: format!("{{\"say\":\"synthetic private reply from {}\"}}", self.name()), model: self.model(),
+                usage: Some(assistant::usage::Usage { input: Some(19), output: Some(4), cache_read: Some(0), ..Default::default() }) })
+        }
+    }
+    let legacy = Arc::new(FakeProvider::default());
+    let mut input = inputs(legacy.clone());
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    input.memory = Some(memory.clone());
+    let usage = input.spend.usage_log();
+    let b = Backend::new_with_apis(input, callbacks(), api::ENGINES.map(|e| (e, Arc::new(Api(e)) as Arc<dyn assistant::Provider>)));
+    let a = &b.assistant;
+    a.set_claude(legacy.clone());
+    a.set_openai(legacy.clone());
+    a.set_model("claude", "opus", 1).unwrap();
+    a.set_model("openai", "default", 1).unwrap();
+    a.set_effort("openai", "high", 1).unwrap();
+    for id in ["auto", "claude", "openai"] {
+        a.set_engine(id, true, 1).unwrap();
+        assert_eq!(a.complete_engine("legacy", &AtomicBool::new(false), None).1.engine, if id == "auto" { "agy" } else { id });
+    }
+    let saved = (memory.engine_models(), memory.engine_efforts());
+    for (i, engine) in api::ENGINES.into_iter().enumerate() {
+        a.set_engine(engine.id(), true, 2).unwrap();
+        let reply = b.aether.say("synthetic private question").unwrap();
+        assert!(reply.reply.ends_with(engine.id()));
+        assert!(memory.aether_turns(100).is_empty());
+        assert_eq!(a.engine_effort(engine.id()), None);
+        assert_eq!(a.engine_model(engine.id()), format!("{}-fixture", engine.id()));
+        assert_eq!((memory.engine_models(), memory.engine_efforts()), saved);
+        let rows = usage.by_provider(0);
+        let row = rows.iter().find(|row| row.provider == engine.id()).unwrap();
+        assert_eq!((&row.model, row.totals.calls, row.totals.usage.input, row.totals.usage.cache_read), (&a.engine_model(engine.id()), 1, Some(19), Some(0)));
+        assert_eq!(rows.iter().filter(|row| api::Engine::from_id(&row.provider).is_some()).count(), i + 1);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("synthetic private"));
+    }
+    assert_eq!(legacy.0.lock().unwrap().len(), 3, "API success never reaches a legacy provider");
+}
 
 #[test]
 fn shared_memory_engine_quota_and_event_delivery_use_existing_aether_path() {

@@ -175,12 +175,15 @@ impl Aether {
     pub fn compact_conversation(&self) -> Result<Compacted, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
+        let engine = self.assistant.engine_snapshot();
+        if engine.is_direct_api() {
+            return Err("/compact no está disponible con proveedores API: sus respuestas no se guardan.".into());
+        }
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
         let turns = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_TURNS_KEPT);
         if !turns.iter().any(|t| t.role == "user") { return Err(NOTHING_TO_COMPACT.to_owned()); }
         let old = self.current_conversation()?;
-        let engine = self.assistant.engine_snapshot();
         let prompt = compact_prompt(&turns, engine.input_limit(None));
         self.stop.store(false, Ordering::SeqCst);
         self.state("pensando");

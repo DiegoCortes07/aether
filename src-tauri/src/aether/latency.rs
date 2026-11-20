@@ -99,7 +99,10 @@ impl Aether {
                 first_chunk_ms = Some(elapsed(started));
                 self.latency.observe(true);
             }
-            extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
+            // API-selected turns show only validated speech, including when a legacy fallback streams.
+            if !engine.is_direct_api() {
+                extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
+            }
         });
         self.latency.record(CallChain {
             step, retry, prompt_bytes: prompt.len(), elapsed_ms: elapsed(started), first_chunk_ms,

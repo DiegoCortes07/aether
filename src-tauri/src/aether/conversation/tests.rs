@@ -66,6 +66,19 @@ fn ask(aether: &Aether) {
 }
 
 #[test]
+fn direct_api_compact_refuses_without_call_or_mutation() {
+    for engine in ["anthropic-api", "openai-api"] {
+        let r = rig(&[r#"{"say":"existing answer"}"#]);
+        r.aether.say("existing question").unwrap();
+        r.aether.assistant.set_api(crate::assistant::api::Engine::from_id(engine).unwrap(), r.model.clone());
+        r.aether.assistant.set_engine(engine, true, 1).unwrap();
+        let before = (r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts());
+        assert_eq!(r.aether.compact_conversation().unwrap_err(), "/compact no está disponible con proveedores API: sus respuestas no se guardan.");
+        assert_eq!((r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts()), before);
+    }
+}
+
+#[test]
 fn a_fresh_database_starts_on_tui_and_a_restart_goes_on_with_the_conversation_opened_last() {
     let r = rig(&[r#"{"say":"Hola."}"#]);
     assert_eq!(r.aether.conversation_id().as_deref(), Some("tui"));

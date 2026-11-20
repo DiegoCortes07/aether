@@ -569,11 +569,16 @@ impl Aether {
     }
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
-    fn speak(&self, text: &str, is_final: bool) {
+    fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
         // A save approval must display every approved byte, not the ordinary short speech excerpt.
         let save_confirmation = matches!(&*self.pending.lock().unwrap(), Some(Pending::Op { op: Op::MemorySave { .. }, .. }));
         let text: String = text.trim().chars().take(if save_confirmation { 45_000 } else { 2_000 }).collect();
-        self.publish_say(text, is_final);
+        self.publish_turn_say(text, is_final, save_transcript);
+    }
+
+    fn publish_turn_say(&self, text: String, is_final: bool, save_transcript: bool) {
+        if save_transcript { self.publish_say(text, is_final); }
+        else if !text.is_empty() { self.emit(AetherEvent::Say { text, is_final }); }
     }
 
     fn publish_say(&self, text: String, is_final: bool) {
@@ -663,6 +668,11 @@ impl Aether {
 
     /// A selected Hilo card is context data, never a replacement for the user's own confirmation.
     pub fn say_scoped(&self, text: &str, voice: bool, session_id: Option<&str>) -> Result<TurnOutcome, AssistantError> {
+        self.say_scoped_with_origin(text, voice, session_id, None)
+    }
+
+    /// Reports the frozen turn's prompt-save policy to the TUI without changing the public reply.
+    pub(crate) fn say_scoped_with_origin(&self, text: &str, voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
@@ -675,16 +685,21 @@ impl Aether {
         let key = self.conversation_key();
         let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
             .into_iter().map(|t| (t.role, t.text)).collect();
-        if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
+        // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
+        let save_transcript = !engine.is_direct_api();
+        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
+        if save_transcript {
+            if let Some(m) = &memory { let _ = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms()); }
+        }
         self.state("escuchando");
-        let reply = match self.answer_pending(&user, voice) {
+        let reply = match self.answer_pending(&user, voice, save_transcript) {
             Some(r) => r,
             None => match profile_intent::for_turn(text, &history).and_then(|profile| {
                 self.check_profile(profile.as_deref())?;
                 Ok(profile)
             }) {
                 Ok(profile) => self.think(&user, &history, session_id, &engine, profile.as_deref())?,
-                Err(why) => self.finish(&why),
+                Err(why) => self.finish_turn(&why, save_transcript),
             },
         };
         self.state("reposo");
@@ -692,7 +707,7 @@ impl Aether {
     }
 
     /// If a question is pending, the user's own words answer it. `None` = not an answer, carry on.
-    fn answer_pending(&self, user: &str, voice: bool) -> Option<String> {
+    fn answer_pending(&self, user: &str, voice: bool, save_transcript: bool) -> Option<String> {
         let now = crate::collector::now_ms();
         let mut slot = self.pending.lock().unwrap();
         let pending = slot.take()?;
@@ -740,7 +755,7 @@ impl Aether {
                 self.run_pending(pending, confirmation, now)
             }
         };
-        self.speak(&reply, true);
+        self.speak_turn(&reply, true, save_transcript);
         Some(reply)
     }
 
@@ -794,6 +809,8 @@ impl Aether {
     }
 
     fn think(&self, user: &str, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>) -> Result<String, AssistantError> {
+        let save_transcript = !engine.is_direct_api();
+        let finish = |text: &str| self.finish_turn(text, save_transcript);
         let mut results: Vec<String> = Vec::new();
         let mut sources = response::Sources::default();
         let mut omitted = false;
@@ -806,7 +823,7 @@ impl Aether {
         let events = self.assistant.events();
         let world = format!("{}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
         for step in 1..=MAX_STEPS {
-            if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
+            if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
             self.state("pensando");
             let last = synthesis_only || step == MAX_STEPS;
             let limit = engine.input_limit(sticky);
@@ -848,7 +865,7 @@ impl Aether {
             if attempt.is_ok() { sticky = Some(used.engine); }
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
-                Err(e) if e.code == "cancelled" => return Ok(self.finish("Me detuve.")),
+                Err(e) if e.code == "cancelled" => return Ok(finish("Me detuve.")),
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
                     let why = match e.code {
@@ -857,7 +874,7 @@ impl Aether {
                         _ => e.message,
                     };
                     let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
-                    return Ok(self.finish(&sources.finish(&msg, omitted)));
+                    return Ok(finish(&sources.finish(&msg, omitted)));
                 }
             };
             if reply.calls.is_empty() || last {
@@ -867,13 +884,16 @@ impl Aether {
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let text = protocol::final_answer(&sources.finish(&said, omitted));
                 self.state("hablando");
-                self.publish_say(text.clone(), true);
+                self.publish_turn_say(text.clone(), true, save_transcript);
                 return Ok(text);
             }
-            if !reply.say.trim().is_empty() { last_say = reply.say.clone(); self.speak(&reply.say, false); }
+            if !reply.say.trim().is_empty() {
+                last_say = reply.say.clone();
+                if save_transcript { self.speak_turn(&reply.say, false, true); }
+            }
             let mut new_calls = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
-                if self.stop.load(Ordering::SeqCst) { return Ok(self.finish("Me detuve.")); }
+                if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
                 if reads.already_read(call) { continue; }
                 new_calls = true;
                 // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
@@ -898,7 +918,7 @@ impl Aether {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
-                    ToolOutcome::Ask(question) => return Ok(self.finish(&question)),
+                    ToolOutcome::Ask(question) => return Ok(finish(&question)),
                 }
             }
             if !new_calls {
@@ -906,7 +926,7 @@ impl Aether {
                 synthesis_only = true;
             }
         }
-        Ok(self.finish("No llegué a una conclusión."))
+        Ok(finish("No llegué a una conclusión."))
     }
 
     /// Tells the screen which engine answered when it changed, or whenever it was a hop (with the reason).
@@ -919,9 +939,11 @@ impl Aether {
         }
     }
 
-    fn finish(&self, text: &str) -> String {
+    fn finish(&self, text: &str) -> String { self.finish_turn(text, true) }
+
+    fn finish_turn(&self, text: &str, save_transcript: bool) -> String {
         self.state("hablando");
-        self.speak(text, true);
+        self.speak_turn(text, true, save_transcript);
         text.to_owned()
     }
 
