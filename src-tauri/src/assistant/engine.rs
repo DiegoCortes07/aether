@@ -123,7 +123,6 @@ impl Assistant {
     /// kept. Applies from the next turn (a turn's snapshot is frozen). Returns the table's spelling of the model. A model that
     /// is not one of that engine's, or an engine without a model list (`auto` included), changes nothing.
     pub fn set_model(&self, engine: &str, model: &str, now: u64) -> Result<String, String> {
-        if let Some(api) = api::Engine::from_id(engine) { return Err(api.model_help().into()); }
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
         let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
@@ -134,7 +133,6 @@ impl Assistant {
     /// Saves the engine and its model together (the `/model` picker, T9): one audited, atomic write; returns what the engine now
     /// resolves to and the table's spelling of the model. A model that is not one of the engine's, or `auto`, changes nothing.
     pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(EngineInfo, String), String> {
-        if let Some(api) = api::Engine::from_id(engine) { return Err(api.model_help().into()); }
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
         let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
@@ -144,7 +142,6 @@ impl Assistant {
 
     /// Forgets the model saved for `engine` (`/model default`): audited, from the next turn the provider's own model applies again.
     pub fn clear_model(&self, engine: &str, now: u64) -> Result<(), String> {
-        if let Some(api) = api::Engine::from_id(engine) { return Err(api.model_help().into()); }
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         memory.clear_engine_model(engine, now)
     }
@@ -154,7 +151,6 @@ impl Assistant {
     /// spelling of the effort and the model now saved. AGY carries its effort in its model id, so there the sibling id is saved as
     /// the model. An effort the model lacks, or an engine without models (`auto` included), changes nothing.
     pub fn set_effort(&self, engine: &str, effort: &str, now: u64) -> Result<(String, String), String> {
-        if api::Engine::from_id(engine).is_some() { return Err(api::EFFORT_UNSUPPORTED.into()); }
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
         let model = self.engine_model(engine);
@@ -171,7 +167,6 @@ impl Assistant {
     /// Forgets the effort saved for `engine` (`/effort default`): audited, from the next turn the model's own default applies
     /// again. AGY has none to forget (its effort is its model id), so it refuses and changes nothing.
     pub fn clear_effort(&self, engine: &str, now: u64) -> Result<(), String> {
-        if api::Engine::from_id(engine).is_some() { return Err(api::EFFORT_UNSUPPORTED.into()); }
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
         if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
         if models::effort_is_in_model(engine) { return Err("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort".into()); }
@@ -180,7 +175,6 @@ impl Assistant {
 
     /// The effort `engine` uses on its next turn: the saved one, else its model's default (for AGY, the suffix of the model id).
     pub fn engine_effort(&self, engine: &str) -> Option<String> {
-        if api::Engine::from_id(engine).is_some() { return None; }
         if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_efforts().remove(engine)) { return Some(saved); }
         models::default_effort(engine, &self.engine_model(engine)).map(str::to_owned)
     }
@@ -188,16 +182,13 @@ impl Assistant {
     /// The model `engine` answers with on its next turn: the saved one, else the one its provider has (AGY's own default,
     /// `AGENT_RADAR_ASSISTANT_MODEL` included), else the table's default.
     pub fn engine_model(&self, engine: &str) -> String {
-        if let Some(api) = api::Engine::from_id(engine) {
-            return self.api_provider(api).map(|p| p.model()).unwrap_or_default();
-        }
         if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_models().remove(engine)) { return saved; }
         let provider = match engine {
             "deepseek" => self.deepseek.lock().unwrap().clone(),
             "agy" => Some(self.primary.clone()),
             "claude" => self.claude.lock().unwrap().clone(),
             "openai" => self.openai.lock().unwrap().clone(),
-            _ => None,
+            other => api::Engine::from_id(other).and_then(|api| self.api_provider(api)),
         };
         provider.map(|p| p.model()).or_else(|| models::default_model(engine).map(str::to_owned)).unwrap_or_default()
     }
@@ -257,8 +248,7 @@ impl Assistant {
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
         let claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
         let openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
-        // Direct API models come from the process config only, never the saved CLI model/effort maps.
-        let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e)));
+        let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone() }
     }

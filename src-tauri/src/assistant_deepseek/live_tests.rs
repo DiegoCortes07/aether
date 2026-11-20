@@ -116,7 +116,7 @@ fn live_deepseek_smoke() {
         println!("live_deepseek_smoke skipped: AETHER_LIVE_DEEPSEEK!=1");
         return;
     }
-    let Some(key) = Service::new(Box::new(OsKeyStore), BASE).stored_key() else {
+    let Some(key) = Service::new(Box::new(OsKeyStore::deepseek()), BASE).stored_key() else {
         println!("no key stored");
         panic!("live smoke needs a stored DeepSeek key");
     };

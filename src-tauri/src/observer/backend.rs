@@ -38,7 +38,7 @@ impl Backend {
     pub fn new(input: Inputs, callbacks: Callbacks) -> Self {
         #[cfg(not(test))]
         let apis = api::ENGINES.into_iter().filter_map(|engine| {
-            engine.configure(|name| std::env::var(name).ok()).ok().map(|p| (engine, p))
+            engine.configure_system().ok().map(|p| (engine, p))
         });
         #[cfg(test)]
         let apis = std::iter::empty();
