@@ -74,6 +74,21 @@ pub(super) fn sanitize(text: &str) -> String {
     sanitize_bounded(text, MAX_CHARS)
 }
 
+/// The same cleaning for a message of the user's, which keeps its beginning instead: at most `max_chars` characters, then
+/// a line that says how many more it had (fix-paste-and-terminal-keys: a long paste showed only its end, as if its start
+/// had been lost). What is sent is the whole message; this is only what the chat draws.
+pub(super) fn sanitize_head(text: &str, max_chars: usize) -> String {
+    let mut cleaner = TerminalText::default();
+    let out: String = text.chars().filter_map(|c| cleaner.push(c)).collect();
+    let out = out.trim();
+    let total = out.chars().count();
+    if total <= max_chars {
+        return out.to_owned();
+    }
+    let head: String = out.chars().take(max_chars).collect();
+    format!("{}\n… +{} caracteres más", head.trim_end(), total - max_chars)
+}
+
 /// Same terminal cleaning, with an explicit bound for validated memory-save approval entries only.
 pub(super) fn sanitize_bounded(text: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_chars * 4));

@@ -126,6 +126,31 @@ fn native_boundary_normal_screen_restore_and_output_chunk_limit() {
 }
 
 #[test]
+fn the_raw_view_sends_a_paste_typed_as_keys_in_one_write_and_stops_at_what_cannot_join_it() {
+    use crossterm::event::{KeyEvent, KeyModifiers as M};
+    let press = |code| Event::Key(KeyEvent::new(code, M::NONE));
+    let release = |code| Event::Key(KeyEvent::new_with_kind(code, M::NONE, KeyEventKind::Release));
+    let view = NativeView::default();
+    let step = |first: Event, rest: Vec<Event>| {
+        let mut rest = std::collections::VecDeque::from(rest);
+        let step = raw_step(&view, first, || Ok(rest.pop_front())).unwrap();
+        (step, rest.len())
+    };
+    // One key at a time a paste overflowed the view's queue (8) and separated the terminal.
+    let paste = vec![release(KeyCode::Char('a')), press(KeyCode::Char('b')), press(KeyCode::Enter), press(KeyCode::Char('c')), Event::Resize(80, 24), press(KeyCode::Char('d'))];
+    assert_eq!(step(press(KeyCode::Char('a')), paste), (Raw::Send(Some(Command::Input(b"ab\rc".to_vec())), Some(Event::Resize(80, 24))), 1), "the resize waits its turn, the `d` is not read");
+    assert_eq!(step(Event::Resize(80, 24), vec![press(KeyCode::Char('d'))]), (Raw::Send(Some(Command::Resize(80, 24)), None), 1));
+    // Ctrl+] ends the batch: the keys before it are sent, then it separates the view.
+    let detach = Event::Key(KeyEvent::new(KeyCode::Char(']'), M::CONTROL));
+    assert_eq!(step(press(KeyCode::Char('x')), vec![detach.clone()]), (Raw::Send(Some(Command::Input(b"x".to_vec())), Some(detach.clone())), 0));
+    assert_eq!(step(detach, vec![]), (Raw::End(DETACHED.into()), 0));
+    // A release alone sends nothing; past `LIMIT` the batch stops and the rest goes next.
+    assert_eq!(step(release(KeyCode::Char('a')), vec![]), (Raw::Send(None, None), 0));
+    let big = Event::Paste("x".repeat(LIMIT));
+    assert_eq!(step(press(KeyCode::Char('y')), vec![big.clone()]), (Raw::Send(Some(Command::Input(b"y".to_vec())), Some(big)), 0));
+}
+
+#[test]
 fn attached_input_owns_ctrl_c_detach_and_normal_terminal_keys() {
     use crossterm::event::{KeyEvent, KeyModifiers as M};
     let key = |code, mods| Event::Key(KeyEvent::new(code, mods));

@@ -257,7 +257,7 @@ impl Log {
     fn push_bounded(&mut self, entry: Entry, max_chars: usize) {
         let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
-            Entry::User(t) => Entry::User(clean(t)),
+            Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },

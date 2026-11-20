@@ -96,8 +96,11 @@
 //!    hands it after every key (`State::filter_query`); the key machine only edits the text. In the input, command mode
 //!    and the secret entry `f` is text (rule 5).
 //!
-//! 17. Quick jumps (terminal-manager S8): Alt+1 … Alt+9 (Alt alone: Ctrl+Alt is AltGr typing) are `Action::Jump(n)` in
-//!    navigation and input focus alike, never under a modal or in the secret entry: the board selects the n-th hosted
+//! 17. Quick jumps (terminal-manager S8): Ctrl+1 … Ctrl+9 (Ctrl alone: Ctrl+Alt is AltGr typing, and Windows Terminal
+//!    keeps Ctrl+Shift+N for its own new tabs) are `Action::Jump(n)` in navigation and input focus alike, never under a
+//!    modal or in the secret entry. They replace Alt+1 … Alt+9, which did not work for the user; Shift+N cannot be one,
+//!    since a terminal reports it as the layout's symbol (`!`, `"`, `/` …), typed text and other shortcuts. Alt+N is a
+//!    plain key again (an attached child gets it). The board selects the n-th hosted
 //!    terminal of the radar and the loop switches an attached pane to it. In navigation `>` and `<` (plain keys on the
 //!    Spanish layout, where `[` and `]` need AltGr) are `Action::CycleTerminal`: the next or the previous hosted terminal,
 //!    wrapping. Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so those are not used.
@@ -335,7 +338,7 @@ pub(crate) enum Action {
     CloseHelp,
     /// Mouse: a wheel notch over the help window scrolls it (the loop applies it with `State::scroll_help`).
     HelpWheel(Dir),
-    /// Alt+1 … Alt+9 (rule 17): select the n-th hosted terminal of the radar (from 1); an attached pane switches to it.
+    /// Ctrl+1 … Ctrl+9 (rule 17): select the n-th hosted terminal of the radar (from 1); an attached pane switches to it.
     Jump(usize),
     /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
     CycleTerminal(Dir),
@@ -482,10 +485,10 @@ pub(crate) fn is_help_key(key: KeyEvent) -> bool {
     key.code == KeyCode::F(1) && key.kind == KeyEventKind::Press && plain(key.modifiers)
 }
 
-/// Alt+1 … Alt+9 (rule 17), pressed: the terminal it jumps to, from 1. Alt alone: Ctrl+Alt is AltGr, which types.
+/// Ctrl+1 … Ctrl+9 (rule 17), pressed: the terminal it jumps to, from 1. Ctrl alone: Ctrl+Alt is AltGr, which types.
 pub(crate) fn jump_key(key: KeyEvent) -> Option<usize> {
     match key.code {
-        KeyCode::Char(digit @ '1'..='9') if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::ALT => Some(digit as usize - '0' as usize),
+        KeyCode::Char(digit @ '1'..='9') if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::CONTROL => Some(digit as usize - '0' as usize),
         _ => None,
     }
 }
@@ -1031,7 +1034,7 @@ impl State {
         if is_help_key(key) {
             return self.open_help();
         }
-        // Alt+1 … Alt+9 jump to a hosted terminal from navigation and the input alike (rule 17).
+        // Ctrl+1 … Ctrl+9 jump to a hosted terminal from navigation and the input alike (rule 17).
         if let Some(n) = jump_key(key).filter(|_| self.secret.is_none()) {
             return Action::Jump(n);
         }

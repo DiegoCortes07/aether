@@ -338,6 +338,24 @@ impl Attached {
         }
     }
 
+    /// The keys of a paste the terminal typed (keys rule 11) while the pane has the focus, in one write. A paste of more
+    /// than one line is pasted (`paste`), as a terminal pastes it; one line goes as the bytes its keys send, so a program
+    /// that reads keys as commands (an editor) still gets keys.
+    pub(crate) fn typed(&mut self, text: &str) -> Outcome {
+        if text.contains('\n') {
+            return self.paste(text);
+        }
+        let had_hint = self.hint.take().is_some();
+        let snapped = std::mem::take(&mut self.panes[self.focused].scroll) > 0;
+        let sent = self.deliver(text.as_bytes().to_vec());
+        if sent == Outcome::None && (had_hint || snapped) { Outcome::Redraw } else { sent }
+    }
+
+    /// Whether the next key is the child's typing: no `Ctrl+B` command, history mode or search waits for it.
+    pub(crate) fn takes_paste_keys(&self) -> bool {
+        !self.prefix && !self.history_mode && self.search.is_none()
+    }
+
     /// Queues `bytes` for the focused child, or says why not.
     fn deliver(&mut self, bytes: Vec<u8>) -> Outcome {
         let pane = &self.panes[self.focused];

@@ -607,3 +607,16 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
         assert!(lines.iter().all(|l| l.width() <= width));
     }
 }
+
+#[test]
+fn a_long_message_of_the_users_keeps_its_beginning_and_says_how_much_more_it_had() {
+    // fix-paste-and-terminal-keys: a long pasted message showed only its end, as if its start had been lost.
+    let mut log = Log::default();
+    log.push(Entry::User(format!("INICIO{}", "x".repeat(last::MAX_CHARS + 494))));
+    let Some(Entry::User(kept)) = log.entries().next() else { panic!("no user entry") };
+    assert!(kept.starts_with("INICIOxxx"), "{}", &kept[..20]);
+    assert!(kept.ends_with("\n… +500 caracteres más"), "{}", &kept[kept.len() - 40..]);
+    // AETHER's own long text still keeps its end (the newest words).
+    log.apply(&say(&format!("{}FIN", "y".repeat(last::MAX_CHARS + 10)), false));
+    assert!(matches!(log.entries().last(), Some(Entry::Aether { text, .. }) if text.ends_with("FIN")));
+}

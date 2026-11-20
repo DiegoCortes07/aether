@@ -219,6 +219,8 @@ fn a_snapshot_replays_into_a_fresh_screen_and_resets_the_child_modes() {
     let modes = term.modes();
     assert_eq!((modes.mouse, modes.sgr, modes.application_cursor), (0, false, false));
     assert_eq!(term.paste("x"), b"x");
+    // Its line breaks are the Enter a terminal sends for them, whatever the clipboard had.
+    assert_eq!(term.paste("a\r\nb\nc\r"), b"a\rb\rc\r");
     assert_eq!(term.parser.callbacks().title, None);
     assert_eq!(term.parser.screen().size(), (NonZeroU16::new(2).unwrap(), NonZeroU16::new(10).unwrap()), "the size is kept");
 }

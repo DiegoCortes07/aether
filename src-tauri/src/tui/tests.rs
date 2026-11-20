@@ -3831,20 +3831,32 @@ fn release(code: KeyCode) -> Event {
 /// An event source over a script where `None` is the moment the input queue is empty (an idle tick, or the end of a
 /// burst of queued events). The queue stays empty for every zero-wait read after it, as a real one does until the loop
 /// waits again: a look ahead (`keystroke_paste`) that finds it empty leaves the loop the same empty queue to draw on.
+/// A `None` is a pause: it outlasts a paste's wait for more (`PASTE_GRACE`), as a person's next key does. A `gap()` is
+/// the moment Windows Terminal leaves the queue empty inside a paste: that wait reads the event after it.
 /// Keys are handed over as they are (a Ctrl+C is the real key, terminal-manager S7); a loop that waits for more after the
 /// script ends panics instead of hanging.
 fn scripted(script: Vec<Option<Event>>) -> impl FnMut(Duration) -> io::Result<Option<Event>> {
     let mut queue: VecDeque<Option<Event>> = script.into();
-    let mut empty = false;
+    // The last read found nothing, and that nothing is a pause rather than a gap.
+    let (mut empty, mut pause) = (false, false);
     move |wait: Duration| {
-        if empty && wait.is_zero() {
+        if empty && (wait.is_zero() || (pause && wait == PASTE_GRACE)) {
             return Ok(None);
         }
         assert!(!queue.is_empty() || wait.is_zero(), "the loop waited past the end of the script without quitting");
-        let event = queue.pop_front().flatten();
+        let item = queue.pop_front().flatten();
+        let gap = item == gap();
+        let event = item.filter(|_| !gap);
         empty = event.is_none();
+        pause = empty && !gap;
         Ok(event)
     }
+}
+
+/// In a `scripted` script: the queue empty for a moment inside a paste, shorter than `PASTE_GRACE` (an event the loop
+/// never sees: `scripted` hands over nothing for it).
+fn gap() -> Option<Event> {
+    Some(Event::Resize(0, 0))
 }
 
 /// Runs the loop over a `scripted` script and returns the last frame and how many frames were drawn.
@@ -3888,6 +3900,88 @@ fn an_enter_with_nothing_typed_behind_it_still_sends_the_line() {
         let (frame, _) = burst_run(script);
         assert!(!frame.lines().last().map(input_part).unwrap().contains("hola"), "the line was sent and the input is empty again:\n{frame}");
     }
+}
+
+/// A line of a paste as Windows Terminal types it: its keys, its Enter, then a moment with nothing queued.
+fn pasted_line(text: &str) -> Vec<Option<Event>> {
+    [typed(text), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter)), gap()]].concat()
+}
+
+#[test]
+fn a_paste_with_the_queue_empty_after_each_line_stays_one_paste_and_sends_nothing() {
+    // Measured in Windows Terminal: a 10.8 KB paste arrived as keys over 1.5 s, the queue empty for a moment (1 ms at
+    // most) right after every line's Enter. That moment ended the paste there and its Enter sent the first line.
+    let script = [vec![Some(press(KeyCode::Char('i'))), None], pasted_line("linea uno"), typed("linea dos"), vec![None]].concat();
+    let (frame, _) = burst_run(script);
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[28].contains("❯ linea uno") && rows[29].contains("  linea dos") && !rows[29].contains('❯'), "both lines wait in the input:\n{frame}");
+}
+
+/// The pane attached on the hosted terminal showing `snapshot`; once it shows it, the loop reads `script` as `scripted`
+/// hands it over, a run of keys on zero-wait reads included (a paste Windows Terminal types). Returns the host.
+fn attached_burst_run(snapshot: &[u8], script: Vec<Option<Event>>) -> terminal_view::FakeHost {
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", snapshot)]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let mut opened = false;
+    let mut rest = scripted([script, vec![None, Some(scripted_quit())]].concat());
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(10), "stuck: {:?}", host.ops());
+        if !std::mem::replace(&mut opened, true) {
+            return Ok(Some(press(KeyCode::Char('o'))));
+        }
+        // The client hands the snapshot to the pane before the attach's reply, and the worker lists again only after
+        // that reply: a second `list` proves the pane shows it and takes keys.
+        if host.count("list") < 2 {
+            std::thread::sleep(wait.min(Duration::from_millis(5)));
+            return Ok(None);
+        }
+        let event = rest(wait)?;
+        // The pane's worker writes on its own thread: the quit waits until the host has seen no new write for a while.
+        if event.as_ref() == Some(&scripted_quit()) {
+            let mut seen = host.writes().len();
+            loop {
+                std::thread::sleep(Duration::from_millis(60));
+                let now = host.writes().len();
+                if std::mem::replace(&mut seen, now) == now {
+                    break;
+                }
+            }
+        }
+        Ok(event)
+    };
+    let (_events, rx) = std::sync::mpsc::channel();
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+    host
+}
+
+#[test]
+fn a_multi_line_paste_typed_into_an_attached_terminal_reaches_the_child_as_one_paste_its_enters_included() {
+    // One key at a time, every Enter of the paste reached the child: a hosted agent sent the first line on its own.
+    let script = [pasted_line("linea uno"), pasted_line("linea dos")].concat();
+    let host = attached_burst_run(b"prompt> \x1b[?2004h", script.clone());
+    assert_eq!(host.writes(), vec![b"\x1b[200~linea uno\rlinea dos\r\x1b[201~".to_vec()], "one write, bracketed as the child asked");
+    // A child that never asked for bracketed paste gets it unbracketed, still in one write, as a terminal pastes it.
+    let host = attached_burst_run(b"prompt> ", script);
+    assert_eq!(host.writes(), vec![b"linea uno\rlinea dos\r".to_vec()]);
+}
+
+#[test]
+fn a_long_one_line_paste_typed_into_an_attached_terminal_is_one_write_and_its_last_enter_stays_a_key() {
+    // 320 keys one at a time overflowed the pane's queue (64), and the keys past it were refused.
+    let text = "palabra ".repeat(40);
+    let script = [typed(&text), vec![Some(press(KeyCode::Enter)), Some(release(KeyCode::Enter))]].concat();
+    let host = attached_burst_run(b"prompt> \x1b[?2004h", script);
+    assert_eq!(host.writes(), vec![text.as_bytes().to_vec(), b"\r".to_vec()], "the text as typed, unbracketed, then the Enter it ended with");
+}
+
+#[test]
+fn keys_queued_in_an_attached_terminals_history_mode_move_through_it_and_never_reach_the_child() {
+    let script = [vec![Some(ctrl('b')), None, Some(press(KeyCode::Char('['))), None], typed("kkjjq"), vec![None]].concat();
+    let host = attached_burst_run(b"prompt> \x1b[?2004h", script);
+    assert!(host.writes().is_empty(), "{:?}", host.writes());
 }
 
 // ---------- tui-five-adjustments S5: select, copy and paste inside the app ----------
@@ -5076,16 +5170,18 @@ mod radar_management {
 }
 
 /// terminal-manager S8 and S10 with a terminal attached: F1 opens the help over the pane and its keys stay out of the
-/// child; Alt+2 switches the pane to the second hosted terminal, whose snapshot it then shows; the next key goes there.
+/// child; Ctrl+2 (keys rule 17) switches the pane to the second hosted terminal, whose snapshot it then shows; the next
+/// key goes there, and Alt+1, the old jump, is the child's now.
 #[test]
-fn alt_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_child() {
+fn ctrl_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_child() {
     let host = terminal_view::FakeHost::start(vec![hosted("first-id"), hosted("second-id")], &[("first-id", b"primera-pantalla\r\n"), ("second-id", b"segunda-pantalla\r\n")]);
     let mut board = Board::default();
     board.sync_hosted(vec![hosted("first-id"), hosted("second-id")], crate::collector::now_ms());
     assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("first-id"));
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     let started = std::time::Instant::now();
-    let alt2 = Event::Key(key(KeyCode::Char('2'), KeyModifiers::ALT, KeyEventKind::Press));
+    let ctrl2 = Event::Key(key(KeyCode::Char('2'), KeyModifiers::CONTROL, KeyEventKind::Press));
+    let alt1 = Event::Key(key(KeyCode::Char('1'), KeyModifiers::ALT, KeyEventKind::Press));
     let (mut step, mut quiet) = (0, 0);
     let source = |wait: Duration| -> io::Result<Option<Event>> {
         assert!(started.elapsed() < Duration::from_secs(10), "stuck at step {step}: {:?}", host.ops());
@@ -5100,9 +5196,10 @@ fn alt_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_c
             1 if ready && host.count("list") >= 2 => Some(press(KeyCode::F(1))),
             2 if ready => Some(press(KeyCode::Char('x'))),
             3 if ready => Some(press(KeyCode::Esc)),
-            4 if ready => Some(alt2.clone()),
+            4 if ready => Some(ctrl2.clone()),
             5 if ready && host.count("attach") == 2 && host.count("list") >= 4 => Some(press(KeyCode::Char('y'))),
-            6 if ready && host.writes() == vec![b"y".to_vec()] => Some(scripted_quit()),
+            6 if ready && host.writes() == vec![b"y".to_vec()] => Some(alt1.clone()),
+            7 if ready && host.writes().len() == 2 => Some(scripted_quit()),
             _ => return Ok(None),
         };
         step += 1;
@@ -5113,8 +5210,8 @@ fn alt_and_a_number_switches_the_attached_pane_and_f1_reaches_the_help_not_the_c
     run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
     let frame = screen(&terminal);
     assert!(frame.contains("segunda-pantalla") && !frame.contains("primera-pantalla"), "the pane shows the second terminal\n{frame}");
-    assert_eq!(host.writes(), vec![b"y".to_vec()], "F1, the `x` under the help and its Esc never reached a child: {:?}", host.writes());
-    assert_eq!(host.count("attach"), 2, "{:?}", host.ops());
+    assert_eq!(host.writes(), vec![b"y".to_vec(), b"\x1b1".to_vec()], "F1, the `x` under the help and its Esc never reached a child: {:?}", host.writes());
+    assert_eq!(host.count("attach"), 2, "Alt+1 switched nothing: {:?}", host.ops());
     assert!(host.count("detach") >= 1 && host.only_views(), "the first one was detached, never stopped: {:?}", host.ops());
 }
 
@@ -5815,8 +5912,8 @@ fn direct_api_prompt_save_cannot_be_enabled_by_switching_to_agy() {
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
     run_loop_chat(&mut terminal, |wait: Duration| {
         assert!(started.elapsed() < Duration::from_secs(15), "synthetic turn did not dispatch: phase={phase}, calls={}", calls.load(Ordering::SeqCst));
-        // Match scripted(): look-ahead reads must not consume the next keyboard burst.
-        if empty && wait.is_zero() { return Ok(None); }
+        // Match scripted(): look-ahead and paste-grace reads must not consume the next keyboard burst.
+        if empty && (wait.is_zero() || wait == PASTE_GRACE) { return Ok(None); }
         if phases[phase].is_empty() && phase < 2 {
             if calls.load(Ordering::SeqCst) < phase + 1 {
                 empty = true;

@@ -4802,3 +4802,57 @@ fn turning_plan_mode_on_withdraws_a_question_that_still_waits_so_a_later_yes_run
     r.aether.set_plan_mode(false);
     assert!(r.aether.question_expires().is_some());
 }
+
+/// A DeepSeek-sized engine that records each prompt and answers with one plain message.
+#[derive(Default)]
+struct LongRecorder { prompts: Mutex<Vec<String>> }
+impl Provider for LongRecorder {
+    fn name(&self) -> &'static str { "deepseek" }
+    fn model(&self) -> String { "recorder".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        Ok(ProviderReply { response: r#"{"say":"recibido"}"#.into(), model: self.model(), usage: None })
+    }
+}
+
+#[test]
+fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_first_2000_characters() {
+    // fix-paste-and-terminal-keys: a 150-line paste reached the model as its first 2,000 characters on one line, unsaid.
+    let text = (1..=150).map(|i| format!("Linea {i:03}: el veloz murcielago hindu comia feliz cardillo y kiwi, fin.")).collect::<Vec<_>>().join("\n");
+    assert!(text.chars().count() > USER_CHARS && text.chars().count() <= USER_CHARS_LARGE);
+    let r = rig(&[], none());
+    let deepseek = Arc::new(LongRecorder::default());
+    r.aether.assistant.set_deepseek(deepseek.clone());
+    r.aether.assistant.set_engine("deepseek", false, 1).unwrap();
+    assert_eq!(r.aether.say(&text).unwrap().reply, "recibido");
+    assert!(deepseek.prompts.lock().unwrap()[0].ends_with(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept");
+    let stored = recent_turns(&r.memory, r.aether.conversation_key().as_ref(), 4);
+    assert_eq!(stored.iter().find(|t| t.role == "user").map(|t| t.text.as_str()), Some(text.as_str()), "the stored turn is the whole text");
+    // The next turn still carries it whole in its history (7ea0405: an accepted request survives a follow-up turn).
+    r.aether.say("¿y la última línea?").unwrap();
+    assert!(deepseek.prompts.lock().unwrap()[1].contains("Linea 150: el veloz"), "the follow-up turn's history keeps the end");
+    // An engine of the default 64 KiB budget gets the first 2,000 characters, its lines kept.
+    let r = rig(&[r#"{"say":"recibido"}"#], none());
+    r.aether.say(&text).unwrap();
+    let head: String = text.chars().take(USER_CHARS).collect();
+    assert!(r.prompts()[0].ends_with(&format!("User:\n<message>\n{}\n</message>\n", head.trim_end())), "{}", r.prompts()[0].len());
+}
+
+#[test]
+fn a_turn_that_falls_back_to_a_64_kib_engine_keeps_the_message_it_admitted_in_every_step() {
+    // Final verifier B1: the limit was measured again at every step with the engine that answered, so after DeepSeek
+    // failed over to agy the second step carried 2,000 characters of a message the TUI said was read whole.
+    let text = (1..=60).map(|i| format!("Linea {i:02}: un texto pegado que el turno entero tiene que ver completo.")).collect::<Vec<_>>().join("\n");
+    assert!(text.chars().count() > USER_CHARS && text.chars().count() <= USER_CHARS_LARGE);
+    let r = rig(&[r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#, r#"{"say":"hecho"}"#], none());
+    r.aether.assistant.set_deepseek(Flaky::new(99, "network"));
+    r.aether.assistant.set_engine("deepseek", true, 1).unwrap();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "the TUI is told DeepSeek's limit");
+    assert!(r.aether.say(&text).unwrap().reply.starts_with("hecho"));
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "two steps on agy after the hop");
+    for prompt in &prompts {
+        assert!(prompt.ends_with(&format!("User:\n<message>\n{text}\n</message>\n")) || prompt.contains(&format!("User:\n<message>\n{text}\n</message>\n")), "every step carries the whole message");
+    }
+}

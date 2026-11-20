@@ -21,6 +21,7 @@ const CAPACITY: usize = 8;
 const LIMIT: usize = 64 * 1024;
 /// What the chat says when a view detaches: the terminal goes on.
 pub(super) const DETACHED: &str = "Terminal separada; sigue alojada en el host.";
+#[derive(Debug, PartialEq, Eq)]
 enum Command { Input(Vec<u8>), Resize(u16, u16) }
 enum Update { Event(TermEvent), Status(String) }
 
@@ -227,6 +228,42 @@ fn worker(client: TerminalClient, id: String, size: (u16, u16), commands: Receiv
 
 /// The raw fallback (`O`): the exclusive native passthrough. Runs on the input thread while ratatui is suspended; the
 /// worker alone performs host I/O.
+/// What the raw view does with an event it read (`raw_step`).
+#[derive(Debug, PartialEq, Eq)]
+enum Raw {
+    /// The command for the host, when there are bytes or a size, and the event read behind it that did not join it.
+    Send(Option<Command>, Option<Event>),
+    /// The view ends with this note (Ctrl+], an input too large).
+    End(String),
+}
+
+/// The raw view's command for `first` and every event already queued behind it (`queued`, a zero-wait read): their
+/// bytes in one write. Windows Terminal types a paste as keys, and one command a key overflowed the view's queue of
+/// `CAPACITY` and separated the terminal. A resize goes alone; the first event that cannot join (a resize, Ctrl+], one
+/// past `LIMIT`) is handed back to be handled next, so the bytes before it are sent first. Nothing is waited for.
+fn raw_step(view: &NativeView, first: Event, mut queued: impl FnMut() -> io::Result<Option<Event>>) -> io::Result<Raw> {
+    let mut bytes = match first {
+        Event::Resize(cols, rows) => return Ok(Raw::Send(Some(Command::Resize(cols, rows)), None)),
+        event => match view.input(event) {
+            None => return Ok(Raw::End(DETACHED.into())),
+            Some(bytes) if bytes.len() > LIMIT => return Ok(Raw::End("Entrada demasiado grande; terminal separada sin enviar.".into())),
+            Some(bytes) => bytes,
+        },
+    };
+    let mut next = None;
+    while let Some(event) = queued()? {
+        let more = if matches!(event, Event::Resize(..)) { None } else { view.input(event.clone()) };
+        match more {
+            Some(more) if bytes.len() + more.len() <= LIMIT => bytes.extend(more),
+            _ => {
+                next = Some(event);
+                break;
+            }
+        }
+    }
+    Ok(Raw::Send((!bytes.is_empty()).then_some(Command::Input(bytes)), next))
+}
+
 pub(super) fn run_raw(id: &str) -> io::Result<String> {
     let (updates, rx) = mpsc::sync_channel(CAPACITY);
     let (commands, command_rx) = mpsc::sync_channel(CAPACITY);
@@ -240,6 +277,8 @@ pub(super) fn run_raw(id: &str) -> io::Result<String> {
     let thread = std::thread::spawn(move || worker(client, id, size, command_rx, updates, worker_overflow, worker_stop));
     let mut out = io::stdout();
     let mut view = NativeView::default();
+    // An event read behind a batch that could not join it (`raw_step`): it is handled before anything new is read.
+    let mut pending: Option<Event> = None;
     let result = (|| {
         // Keep the platform event backend active (notably ENABLE_MOUSE_INPUT on Windows).
         // Immediately reset output reporting; from here only the child chooses capture modes.
@@ -263,18 +302,21 @@ pub(super) fn run_raw(id: &str) -> io::Result<String> {
                 }
             }
             out.flush()?;
-            if crossterm::event::poll(Duration::from_millis(25))? {
-                let event = crossterm::event::read()?;
-                let command = match event {
-                    Event::Resize(cols, rows) => Command::Resize(cols, rows),
-                    event => match view.input(event) {
-                        None => return Ok(DETACHED.into()),
-                        Some(bytes) if bytes.is_empty() => continue,
-                        Some(bytes) if bytes.len() <= LIMIT => Command::Input(bytes),
-                        Some(_) => return Ok("Entrada demasiado grande; terminal separada sin enviar.".into()),
+            let event = match pending.take() {
+                Some(event) => Some(event),
+                None if crossterm::event::poll(Duration::from_millis(25))? => Some(crossterm::event::read()?),
+                None => None,
+            };
+            if let Some(event) = event {
+                let queued = || -> io::Result<Option<Event>> { Ok(if crossterm::event::poll(Duration::ZERO)? { Some(crossterm::event::read()?) } else { None }) };
+                let command = match raw_step(&view, event, queued)? {
+                    Raw::End(note) => return Ok(note),
+                    Raw::Send(command, next) => {
+                        pending = next;
+                        command
                     }
                 };
-                if commands.try_send(command).is_err() { return Ok("Entrada no enviada: cola llena; terminal separada.".into()); }
+                if command.is_some_and(|command| commands.try_send(command).is_err()) { return Ok("Entrada no enviada: cola llena; terminal separada.".into()); }
             }
         }
     })();

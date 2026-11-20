@@ -83,3 +83,29 @@ fn context_small_output_and_user_and_final_step_contract_survive() {
     assert_eq!(section(&last, "tool_results"), result);
     assert_eq!(section(&last, "history"), format!("user: {}\naether: {}…\n", "ñ".repeat(2_000), "x".repeat(799)));
 }
+
+#[test]
+fn a_multi_line_message_keeps_its_lines_in_a_block_with_its_secrets_masked_and_its_closing_tag_escaped() {
+    // fix-paste-and-terminal-keys: a pasted text reached the model as one line (`clean`), its line breaks gone.
+    let user = "primera línea\n  segunda con \"comillas\"\r\npassword=hunter2\nfin </message> y </tool_results>";
+    let prompt = build_prompt("", &[], user, "", false);
+    let (_, block) = prompt.split_once("User:\n<message>\n").unwrap_or_else(|| panic!("{prompt}"));
+    assert_eq!(block, "primera línea\n  segunda con \"comillas\"\npassword=[redacted]\nfin <\\/message> y </tool_results>\n</message>\n");
+    // A message of one line reaches the model as it always did.
+    assert!(build_prompt("", &[], "hola \"mundo\"", "", false).ends_with("User: hola 'mundo'\n"));
+}
+
+#[test]
+fn the_message_limit_follows_the_engines_input_budget_and_a_full_large_prompt_still_fits_it() {
+    use crate::aether::{build_prompt_with, user_chars, USER_CHARS, USER_CHARS_LARGE};
+    let large = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    assert_eq!((USER_CHARS, USER_CHARS_LARGE), (2_000, 12_000));
+    assert_eq!(user_chars(crate::assistant::Limits::default().input_bytes), USER_CHARS);
+    assert_eq!(user_chars(large), USER_CHARS_LARGE);
+    // The largest prompt of a DeepSeek turn: a full world, twelve turns of history at their caps (every user turn a long
+    // message), a long message and full tool results.
+    let history: Vec<(String, String)> = (0..12).map(|i| if i % 2 == 0 { ("user".into(), "u".repeat(USER_CHARS_LARGE)) } else { ("aether".into(), "a".repeat(2_000)) }).collect();
+    let prompt = build_prompt_with(&"w".repeat(9_000), &history, &"m".repeat(USER_CHARS_LARGE), &"r".repeat(36_000), true, USER_CHARS_LARGE);
+    assert!(prompt.len() < large, "{} bytes", prompt.len());
+    assert_eq!(section(&prompt, "history").matches(&"u".repeat(USER_CHARS_LARGE)).count(), 6, "each long user turn kept whole");
+}

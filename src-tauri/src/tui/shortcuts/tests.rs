@@ -109,12 +109,12 @@ fn no_row_is_repeated_and_every_row_says_something() {
 #[test]
 fn the_radar_filter_and_the_quick_jumps_are_in_the_table() {
     // terminal-manager S8.
-    assert!(listed("f", RADAR) && listed("Esc", RADAR) && listed("> / <", RADAR) && listed("Alt+1 – 9", GLOBAL));
+    assert!(listed("f", RADAR) && listed("Esc", RADAR) && listed("> / <", RADAR) && listed("Ctrl+1 – 9", GLOBAL));
     for keys in ["letras", "Backspace", "↑ / ↓", "Enter", "Esc / Ctrl+C"] {
         assert!(listed(keys, FILTRO), "{keys} is missing from «{FILTRO}»");
     }
     let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
-    assert!(words(BAR_TERMINAL).contains(&"Alt+1–9 saltar".to_owned()));
+    assert!(words(BAR_TERMINAL).contains(&"Ctrl+1–9 saltar".to_owned()));
     assert_eq!(words(BAR_FILTRO), ["Enter mantener", "Esc borrar", "↑ ↓ mover"]);
     assert_eq!(words(BAR_FILTRADO)[..2], ["Esc quitar", "f filtro"]);
 }
