@@ -1859,7 +1859,7 @@ where
         // from the pane anyway (`terminal_view::input` sends nothing for it).
         // Alt+1 … Alt+9 jump to another hosted terminal from the pane too (S8): the loop takes them, the child never does.
         let global_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key) || keys::jump_key(*key).is_some());
-        let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal) && state.modal.is_none() && !global_key;
+        let terminal_keys = terminal_keys_allowed(&state, attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal), global_key);
         // The terminal attached in a pane is the one the user looks at: it is never unread (S8).
         board.watch(attached.as_ref().map(|view| view.current().id.as_str()));
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
@@ -1946,6 +1946,7 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     say_finished(panel, board.take_finished());
                     panel.poll();
+                    sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
@@ -1990,6 +1991,7 @@ where
                     say_finished(panel, board.take_finished());
                     let polled = panel.poll();
                     chat = panel.animate() || polled;
+                    chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
@@ -2314,6 +2316,9 @@ where
             Action::ModalMove(dir) => picker.step(*dir),
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
+            Action::ModalChoose | Action::ModalClose if picker.launch_id().is_some() => {
+                if let Some(panel) = panel.as_mut() { act_launch_picker(&action, &mut picker, panel); }
+            }
             Action::ModalChoose => choose_in_picker(&mut picker, &mut state, panel.as_mut()),
             Action::Command(text) if text.trim() == "model" && panel.as_ref().is_some_and(Panel::has_direct_api_model) => {
                 if let Some(panel) = panel.as_mut() { panel.run_command(&text); }
@@ -2446,6 +2451,53 @@ where
             _ => dirty = true,
         }
     }
+}
+
+#[cfg(test)]
+#[path = "tui/launch_model/tests.rs"]
+mod launch_model_tests;
+#[cfg(test)]
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff};
+
+fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
+    attached_focused && state.modal.is_none() && !global_key
+}
+
+fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
+    let Some(id) = picker.launch_id() else { return };
+    match action {
+        Action::ModalChoose => {
+            if let Some(model) = picker.launch_model() { panel.choose_launch_model(id, model); }
+        }
+        Action::ModalClose => {
+            panel.cancel_launch_selection(id);
+            *picker = Picker::default();
+        }
+        _ => {}
+    }
+}
+
+fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
+    let selection = panel.launch_selection();
+    if let Some(open) = picker.launch_id() {
+        // The worker can store the approval before it finishes; keep Esc with the picker until join.
+        if panel.busy() { return false; }
+        if selection.as_ref().is_none_or(|s| s.id != open) {
+            state.close_modal();
+            *picker = Picker::default();
+            return true;
+        }
+        if panel.note().is_some() && picker.len() != 0 {
+            picker.answered(panel.note());
+        }
+    } else if room && state.modal.is_none() && state.secret.is_none() && !panel.busy() {
+        if let Some(selection) = selection {
+            *picker = Picker::for_launch(selection);
+            state.modal = Some(Modal::Provider);
+            return true;
+        }
+    }
+    false
 }
 
 /// Enter in the picker (T9, S17). Step 2: saves the provider AND the model together (one audited change), closes the picker and

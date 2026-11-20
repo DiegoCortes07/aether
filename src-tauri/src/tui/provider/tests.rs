@@ -109,6 +109,36 @@ fn assert_only_inside(rows: &[String], area: Rect) {
 }
 
 #[test]
+fn launch_picker_renders_the_request_without_a_provider_save_action() {
+    for (w, h) in [(80, 24), (180, 50)] {
+        for (catalog_available, models) in [(false, vec![]), (true, vec![]), (true, vec!["a/first".into(), "b/second".into(), format!("b/{}", "long".repeat(23))])] {
+            let empty = models.is_empty();
+            let mut p = Picker::for_launch(crate::aether::LaunchSelection {
+                id: "fixture".into(), program: "gentle-shell".into(), models,
+                preferred: (!empty).then(|| "b/second".into()), catalog_available,
+            });
+            let (rows, body, area) = drawn(w, h, &p);
+            assert!(area.x >= body.x && area.y >= body.y && area.right() <= body.right() && area.bottom() <= body.bottom());
+            assert_only_inside(&rows, area);
+            let text = rows.join("\n");
+            assert!(text.contains("Modelo de inicio · Gentle Shell") && text.contains("Esc cancela"));
+            assert!(!text.contains("Enter guarda"));
+            if empty {
+                assert!(text.contains(if catalog_available { "No hay modelos disponibles" } else { "Catálogo no disponible" }));
+                assert_eq!(p.launch_model(), None);
+            } else {
+                assert!(text.contains("b/second (solicitado)") && text.contains("Enter elige"));
+                assert_eq!(p.launch_model(), Some("b/second"));
+                p.step(Dir::Up);
+                assert_eq!(p.launch_model(), Some("a/first"));
+            }
+            assert_eq!(p.cursor_model(), None);
+            assert!(!p.back());
+        }
+    }
+}
+
+#[test]
 fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
     let mut caps = capabilities(None);
     caps.extend([
@@ -127,7 +157,6 @@ fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
     }
     assert!(!p.open_models("openai-api", Some("explicit-fixture")), "no invented API inventory");
 }
-
 
 #[test]
 fn it_fits_inside_the_body_at_80x24_and_40x12() {

@@ -200,6 +200,46 @@ fn cancel_launch_handoff(tool: &str) {
 }
 
 #[test]
+fn launch_handoff_through_tui_keys_and_mock_spawn() {
+    for cancel in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+        r.aether.enable_launch_selection();
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "opus", "no_task": true}))]);
+        crate::tui::test_launch_handoff(r.aether.clone(), rx, cancel);
+        let expected = format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo());
+        if cancel {
+            assert!(r.host.launches.lock().unwrap().is_empty());
+            assert!(r.aether.launch_approval().is_none());
+        } else {
+            assert_eq!(*r.host.launches.lock().unwrap(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let r = rig_with_sink(false, move |event| {
+        let _ = tx.send(event.clone());
+        if matches!(event, AetherEvent::State { state: "esperando" }) {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+    });
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "no_task": true})), DONE.into()]);
+    crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release);
+    assert_eq!(r.says().last().map(String::as_str), Some("Listo."), "queued sí reached the model, not the approval");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    assert!(r.memory.audit_list(20).iter().all(|a| !matches!(a.action_kind.as_str(), "term_spawn" | "aether_dispatch_mission")));
+}
+
+#[test]
 fn launch_handoff_sink_is_called_without_the_pending_lock() {
     let handle = Arc::new(Mutex::new(None::<std::sync::Weak<Aether>>));
     let weak = handle.clone();

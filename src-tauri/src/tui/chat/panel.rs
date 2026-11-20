@@ -167,6 +167,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_folder(&self, _row: &str) -> Option<String> { None }
     /// When the open question expires (ms), if one is open (`/status`). Reads one slot.
     fn question_expires(&self) -> Option<u64> { None }
+    fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
+    fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
+    fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<(), String> { Err(NO_DIRECT.into()) }
+    fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
     /// The default engine has no tools to limit.
     fn set_plan_mode(&self, _on: bool) {}
@@ -218,6 +222,10 @@ impl Engine for aether::Aether {
     fn question_expires(&self) -> Option<u64> {
         aether::Aether::question_expires(self)
     }
+    fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
+    fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
+    fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { aether::Aether::choose_launch_model(self, id, model) }
+    fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
         aether::Aether::set_plan_mode(self, on)
     }
@@ -392,6 +400,7 @@ pub(in crate::tui) struct Panel {
     queue: VecDeque<Queued>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    scoped_approval: Option<String>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
@@ -433,7 +442,7 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1008,6 +1017,7 @@ impl Panel {
 
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
+        chat.backend.aether.enable_launch_selection();
         Self::open_with_keys(chat, default_store())
     }
 
@@ -1022,6 +1032,23 @@ impl Panel {
         panel.refresh_engine_view();
         panel.keys = Some(deepseek_balance::Service::new(store, deepseek_balance::BASE));
         panel
+    }
+
+    pub(in crate::tui) fn launch_selection(&self) -> Option<aether::LaunchSelection> {
+        self.engine.as_ref()?.launch_selection()
+    }
+
+    pub(in crate::tui) fn choose_launch_model(&mut self, id: &str, model: &str) {
+        if self.turn.is_some() { return; }
+        let Some(engine) = self.engine.clone() else { return };
+        let (id, model) = (id.to_owned(), model.to_owned());
+        self.start(engine, STATE_HEARD, move |engine| Ok(Finished { note: engine.choose_launch_model(&id, &model).err(), ..Finished::default() }));
+    }
+
+    pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {
+        if self.engine.as_ref().is_some_and(|e| e.cancel_launch_selection(id)) {
+            self.tell("Inicio cancelado. No hice nada.".into());
+        }
     }
 
     /// Whether a key can be saved here: there is a chat with its database (for the audit row) and a store.
@@ -1081,7 +1108,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1348,6 +1375,26 @@ impl Panel {
         }
     }
 
+    fn sync_launch_approval(&mut self) -> bool {
+        let approval = self.engine.as_ref().and_then(|e| e.launch_approval());
+        if let Some(approval) = approval {
+            // Publish a new card only once the choice worker has joined and the picker can close.
+            if self.busy() || self.scoped_approval.as_ref() == Some(&approval.id) { return false; }
+            if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
+                self.scoped_approval = Some(approval.id);
+                self.asking = true;
+                self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
+                return self.log.apply(&approval.card);
+            }
+        } else if self.scoped_approval.take().is_some() {
+            let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
+            self.asking = false;
+            self.question = None;
+            return self.log.set_card(if expired { Card::Expired } else { Card::Closed });
+        }
+        false
+    }
+
     /// The newest card follows the engine's question once no turn runs (S14): open while the engine holds it (and then
     /// `asking` too), expired past its time (nothing answers it, `asking` ends), closed once answered or cancelled. An
     /// engine that does not say (a fake) leaves a card nobody answered as it was. While a turn runs nothing is decided:
@@ -1413,6 +1460,7 @@ impl Panel {
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let mut changed = self.poll_events();
+        changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
@@ -1476,9 +1524,11 @@ impl Panel {
                             changed |= self.using.take().is_some();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
+                            self.scoped_approval = None;
                             self.asking = true;
                             self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
+                            self.scoped_approval = None;
                             self.asking = false;
                             self.question = None;
                         }

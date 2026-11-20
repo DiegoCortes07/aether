@@ -15,7 +15,7 @@ use crate::assistant::engine::{capabilities, EngineCapability};
 use super::tree::CURSOR;
 use crate::assistant::models;
 use ratatui::buffer::Buffer;
-use std::cell::Cell;
+use std::{borrow::Cow, cell::Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -51,8 +51,8 @@ pub(super) struct Row {
 /// One model of step 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelRow {
-    name: &'static str,
-    display: &'static str,
+    name: Cow<'static, str>,
+    display: Cow<'static, str>,
     /// The first model of the table: what the provider uses when none is saved.
     default: bool,
 }
@@ -70,6 +70,7 @@ struct ModelStep {
     /// `Some` when this step is the effort modal (T6): its title. The rows are then the levels of one model (`name` is the level,
     /// or `default`), not models: the same frame, window, cursor and click mapping, with its own title, keys and row text.
     effort: Option<String>,
+    launch: Option<(String, String)>,
 }
 
 /// What the modal shows and where its cursor is. `chose` only makes the fixed footer appear.
@@ -115,14 +116,38 @@ impl Picker {
         }
         let in_model = models::effort_is_in_model(engine);
         let default = default.filter(|_| !in_model);
-        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { name: l, display: l, default: default == Some(*l) }).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { name: (*l).into(), display: (*l).into(), default: default == Some(*l) }).collect();
         if !in_model {
-            rows.push(ModelRow { name: DEFAULT_ROW, display: DEFAULT_ROW, default: false });
+            rows.push(ModelRow { name: DEFAULT_ROW.into(), display: DEFAULT_ROW.into(), default: false });
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title) };
+        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title), launch: None };
         Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step) })
+    }
+
+    pub(super) fn for_launch(view: crate::aether::LaunchSelection) -> Self {
+        let label = crate::assistant::actions::launch::label(&view.program);
+        let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
+        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { display: id.clone().into(), name: id.into(), default: false }).collect();
+        let cursor = view.preferred.as_deref().and_then(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
+        let notice = if !view.catalog_available {
+            Some("Catálogo no disponible para este agente.".into())
+        } else {
+            rows.is_empty().then(|| "No hay modelos disponibles para este agente.".into())
+        };
+        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), effort: None,
+            launch: Some((view.id, format!("Modelo de inicio · {label}"))) };
+        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step) }
+    }
+
+    pub(super) fn launch_id(&self) -> Option<&str> {
+        Some(&self.models.as_ref()?.launch.as_ref()?.0)
+    }
+
+    pub(super) fn launch_model(&self) -> Option<&str> {
+        let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
+        Some(step.rows.get(step.cursor)?.name.as_ref())
     }
 
     /// Rows of the step that is open.
@@ -146,31 +171,31 @@ impl Picker {
 
     /// Whether step 2 of the `/model` picker is open (the effort modal is not a step: Esc closes it).
     pub(super) fn in_models(&self) -> bool {
-        self.models.as_ref().is_some_and(|m| m.effort.is_none())
+        self.models.as_ref().is_some_and(|m| m.effort.is_none() && m.launch.is_none())
     }
 
     /// The engine and the model under the cursor of step 2.
-    pub(super) fn cursor_model(&self) -> Option<(&'static str, &'static str)> {
-        let step = self.models.as_ref().filter(|m| m.effort.is_none())?;
-        step.rows.get(step.cursor).map(|m| (step.engine, m.name))
+    pub(super) fn cursor_model(&self) -> Option<(&'static str, &str)> {
+        let step = self.models.as_ref().filter(|m| m.effort.is_none() && m.launch.is_none())?;
+        step.rows.get(step.cursor).map(|m| (step.engine, m.name.as_ref()))
     }
 
     /// The level under the cursor of the effort modal (`default` for its last row); `None` in any other picker.
-    pub(super) fn cursor_effort(&self) -> Option<&'static str> {
+    pub(super) fn cursor_effort(&self) -> Option<&str> {
         let step = self.models.as_ref().filter(|m| m.effort.is_some())?;
-        step.rows.get(step.cursor).map(|m| m.name)
+        step.rows.get(step.cursor).map(|m| m.name.as_ref())
     }
 
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
     /// False, and nothing changes, for an engine without models (`auto`).
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
-        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { name: m.name, display: m.display, default: i == 0 }).collect();
+        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { name: m.name.into(), display: m.display.into(), default: i == 0 }).collect();
         if rows.is_empty() {
             return false;
         }
         let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
         let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: None });
+        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: None, launch: None });
         self.chose = false;
         self.notice = None;
         true
@@ -178,7 +203,7 @@ impl Picker {
 
     /// Esc in step 2: back to step 1 (cursor on the provider that was opened, nothing saved). False in step 1: the caller closes.
     pub(super) fn back(&mut self) -> bool {
-        if self.models.as_ref().is_some_and(|m| m.effort.is_some()) {
+        if self.models.as_ref().is_some_and(|m| m.effort.is_some() || m.launch.is_some()) {
             return false;
         }
         let was = self.models.take().is_some();
@@ -257,7 +282,11 @@ impl Picker {
             let m = &step.rows[i];
             let gutter = if i == step.cursor { CURSOR } else { "  " };
             let default = if m.default { " (predeterminado)" } else { "" };
-            let mark = if step.saved.as_deref() == Some(m.name) { " (actual)" } else { "" };
+            if step.launch.is_some() {
+                let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (solicitado)" } else { "" };
+                return format!("{gutter}{}{mark}", m.display);
+            }
+            let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (actual)" } else { "" };
             if step.effort.is_some() {
                 let about = if m.name == DEFAULT_ROW { " (vuelve al predeterminado del modelo)" } else { "" };
                 return format!("{gutter}{}{about}{default}{mark}", m.display);
@@ -361,10 +390,12 @@ fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
     if below > 0 {
         parts.push(format!("▼ {below} más"));
     }
-    parts.push(if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT }.to_owned());
+    parts.push(if step.launch.is_some() {
+        if step.rows.is_empty() { "Esc cancela" } else { "Enter elige · Esc cancela" }
+    } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT }.to_owned());
     // The rows of the effort modal are the efforts themselves: there is no list to add.
-    if let Some(row) = step.rows.get(step.cursor).filter(|_| step.effort.is_none()) {
-        let efforts = efforts_text(step.engine, row.name);
+    if let Some(row) = step.rows.get(step.cursor).filter(|_| step.effort.is_none() && step.launch.is_none()) {
+        let efforts = efforts_text(step.engine, row.name.as_ref());
         if !efforts.is_empty() {
             parts.push(efforts);
         }
@@ -374,17 +405,18 @@ fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
 
 /// The widest the border of step 2 gets for any cursor and window, so the modal does not change width while the cursor moves.
 fn widest_border(step: &ModelStep) -> usize {
+    if step.launch.is_some() { return "Enter elige · Esc cancela".chars().count(); }
     if step.effort.is_some() {
         return EFFORT_HINT.chars().count();
     }
-    let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name).chars().count()).max().unwrap_or(0);
+    let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name.as_ref()).chars().count()).max().unwrap_or(0);
     MODELS_HINT.chars().count() + if efforts > 0 { 3 + efforts } else { 0 }
 }
 
 /// The title of the modal's frame: the step 1 word, the name of the provider whose models step 2 lists, or the effort modal's own.
 fn title(picker: &Picker) -> String {
     match picker.models.as_ref() {
-        Some(step) => step.effort.clone().unwrap_or_else(|| step.engine.to_owned()),
+        Some(step) => step.launch.as_ref().map(|(_, title)| title.clone()).or_else(|| step.effort.clone()).unwrap_or_else(|| step.engine.to_owned()),
         None => TITLE.to_owned(),
     }
 }
