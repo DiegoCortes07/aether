@@ -178,6 +178,8 @@ mod response;
 mod projects;
 mod snapshot;
 mod context;
+#[cfg(test)]
+mod context_tests;
 mod project_state;
 mod visibility;
 #[cfg(test)]
@@ -395,14 +397,15 @@ fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!
 pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool) -> String {
     // A user request already admitted at USER_CHARS must survive a follow-up turn intact.
     // Assistant/tool summaries keep their smaller bound; history is still limited to HISTORY_TURNS.
-    let hist: String = history.iter().map(|(role, text)| {
+    let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    let hist: String = recent.iter().map(|(role, text)| {
         let limit = if role == "user" { USER_CHARS } else { TURN_CHARS };
-        format!("{role}: {}\n", clean(text, limit))
+        format!("{}: {}\n", clean(role, 32), clean(text, limit))
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
-        "{INFERENCE_MARKER}\n{RULES}\n<world>\n{}\n</world>\n<history>\n{}</history>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
-        block(world, "world"), block(&hist, "history"), block(results, "tool_results"), clean(user, USER_CHARS),
+        "{INFERENCE_MARKER}\n{RULES}\n<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\nUser: {}\n{tail}",
+        block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), clean(user, USER_CHARS),
     )
 }
 
@@ -767,14 +770,18 @@ impl Aether {
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
             let prompt = loop {
                 let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
-                let prompt = format!("{}{plan}", build_prompt(&world, history, user, &text, last));
-                if prompt.len() <= limit || results.is_empty() { break prompt; }
+                // Keep complete recent envelopes ahead of older ones. The public builder's
+                // head/tail fallback also accepts arbitrary text with no envelope boundaries.
+                if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
+                    let prompt = format!("{}{plan}", build_prompt(&world, history, user, &text, last));
+                    if prompt.len() <= limit || results.is_empty() { break prompt; }
+                }
                 results.remove(0);
                 omitted = true;
             };
             let base = build_prompt(&world, history, user, notice, true).len() + plan.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
-            let per_result = per_result.min(12_000);
+            let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let mut extractor = protocol::SayStreamExtractor::new();
             let (mut attempt, mut used) = engine.complete_streaming(&prompt, &self.stop, sticky, &mut |chunk| {
                 extractor.push(chunk, &mut |text| {
@@ -824,7 +831,7 @@ impl Aether {
                 match outcome {
                     ToolOutcome::Result(text) => {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
-                        results.push(envelope);
+                        results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
                     ToolOutcome::Ask(question) => return Ok(self.finish(&question)),
                 }

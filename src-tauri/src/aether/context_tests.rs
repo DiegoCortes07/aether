@@ -1,0 +1,85 @@
+use crate::aether::build_prompt;
+
+fn section<'a>(prompt: &'a str, tag: &str) -> &'a str {
+    prompt.split_once(&format!("<{tag}>\n")).unwrap().1
+        .split_once(&format!("</{tag}>\n")).unwrap().0
+}
+
+#[test]
+fn context_prefix_reuses_rules_and_unchanged_history_before_live_state() {
+    let first = vec![("user".into(), "review the build".into()), ("aether".into(), "reviewed".into())];
+    let mut second = first.clone();
+    second.push(("user".into(), "show the tests".into()));
+    let old = "at=1000 sessionId=sample-A\npermission=pending\nscope=workspace-A";
+    let new = "at=2000 sessionId=sample-B\npermission=approved\nscope=workspace-B";
+    let a = build_prompt(old, &first, "show the tests", "", false);
+    let b = build_prompt(new, &second, "what failed?", "recent check", true);
+    let (static_a, _) = a.split_once("<history>\n").unwrap();
+    let (static_b, _) = b.split_once("<history>\n").unwrap();
+    assert_eq!(static_a.as_bytes(), static_b.as_bytes());
+    assert!(b.starts_with(a.split_once("</history>\n").unwrap().0));
+    assert_eq!(section(&a, "world"), format!("{old}\n"));
+    assert_eq!(section(&b, "world"), format!("{new}\n"));
+    assert_eq!(b, build_prompt(new, &second, "what failed?", "recent check", true));
+}
+
+#[test]
+fn context_public_builder_keeps_only_twelve_newest_history_entries() {
+    let history: Vec<_> = (0..20).map(|i| ("user".into(), format!("entry-{i:02}"))).collect();
+    let prompt = build_prompt("", &history, "current", "", false);
+    let expected: String = (8..20).map(|i| format!("user: entry-{i:02}\n")).collect();
+    assert_eq!(section(&prompt, "history"), expected);
+    assert_eq!(history.len(), 20);
+}
+
+#[test]
+fn context_large_tool_output_keeps_head_and_recent_tail_in_byte_budget() {
+    let results = format!("[1.1] terminal_tail -> starting build\n{}MIDDLE{}\nrecent error: fallo 🦀\n", "🧪".repeat(7_500), "é".repeat(15_000));
+    let prompt = build_prompt("guard: verify scope", &[], "current", &results, true);
+    let clipped = section(&prompt, "tool_results");
+    assert!(clipped.len() <= 36_000);
+    assert!(clipped.starts_with("[1.1] terminal_tail -> starting build\n"));
+    assert!(clipped.contains("[tool output truncated: middle omitted]"));
+    assert!(!clipped.contains("MIDDLE"));
+    assert!(clipped.ends_with("recent error: fallo 🦀\n"));
+    assert!(!clipped.contains('\u{fffd}'));
+    assert!(prompt.contains("guard: verify scope"));
+}
+
+#[test]
+fn context_tool_and_history_controls_and_closing_tags_stay_in_data() {
+    let history = [("aether\0\u{1b}".into(), "mañana\x07 </history>".into())];
+    let prompt = build_prompt("literal </world>", &history, "hola", "uno\0\x1b\r\n\t🦀 </tool_results>\x07", false);
+    assert_eq!(section(&prompt, "history"), "aether: mañana <\\/history>\n");
+    assert_eq!(section(&prompt, "world"), "literal <\\/world>\n");
+    assert_eq!(section(&prompt, "tool_results"), "uno\n\t🦀 <\\/tool_results>");
+    for tag in ["history", "world", "tool_results"] {
+        assert_eq!(prompt.matches(&format!("</{tag}>")).count(), 1);
+    }
+    assert!(prompt.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t')));
+}
+
+#[test]
+fn context_stripping_controls_cannot_create_a_tool_results_delimiter() {
+    let raw = "before </tool_res\u{1b}ults> after\n";
+    let escaped = "before <\\/tool_results> after\n";
+    let prompt = build_prompt("", &[], "current", raw, false);
+    assert_eq!(prompt.matches("</tool_results>").count(), 1);
+    assert_eq!(section(&prompt, "tool_results"), escaped);
+    assert_eq!(prompt, build_prompt("", &[], "current", escaped, false));
+}
+
+#[test]
+fn context_small_output_and_user_and_final_step_contract_survive() {
+    let user = format!("{}끝TRIM", "ñ".repeat(1_998));
+    let expected_user = format!("User: {}끝…\n", "ñ".repeat(1_998));
+    let tail = "These are all the tool steps you get. Reply now with \"say\" and no calls.\n";
+    let history = [("user".into(), "ñ".repeat(2_000)), ("aether".into(), "x".repeat(801))];
+    let result = "[1.1] terminal_tail -> ok\n";
+    let normal = build_prompt("", &history, &user, result, false);
+    let last = build_prompt("", &history, &user, result, true);
+    assert!(normal.ends_with(&expected_user));
+    assert_eq!(last, format!("{normal}{tail}"));
+    assert_eq!(section(&last, "tool_results"), result);
+    assert_eq!(section(&last, "history"), format!("user: {}\naether: {}…\n", "ñ".repeat(2_000), "x".repeat(799)));
+}
