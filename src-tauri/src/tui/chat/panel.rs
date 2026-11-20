@@ -1366,6 +1366,13 @@ impl Panel {
         self.rendered.take();
     }
 
+    /// A root session closed its turn to wait for something (`finished`, chat-prompts-y-estado S4): one quiet row
+    /// saying what (`what`: «espera 2 subagentes»), never the card of a finished task. Not a message either.
+    pub(in crate::tui) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
+        self.log.note_paused(who, project, what);
+        self.rendered.take();
+    }
+
     /// The queue waits for the answer to a question, not for a turn (S14).
     pub(in crate::tui) fn queue_paused(&self) -> bool {
         self.turn.is_none() && !self.queue.is_empty() && self.question_waits()

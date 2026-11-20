@@ -173,6 +173,10 @@ pub(super) enum Entry {
     /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
     /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
     Done { who: String, project: String },
+    /// A root session closed its turn but only paused: it waits for `what` («espera 2 subagentes», a process in the
+    /// background) and goes on by itself (chat-prompts-y-estado S3, S4). One quiet row, apart from `Done`'s card, so a
+    /// pause never reads as a finished task. Never sent to the model nor stored with the conversation.
+    Paused { who: String, project: String, what: String },
     Error(String),
     /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
     /// never stored with the conversation and never sent to the model.
@@ -279,10 +283,26 @@ impl Log {
             },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
+            Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
         };
         self.push_clean(entry);
+    }
+
+    /// A root session paused (`Entry::Paused`). While the newest entry is already the pause of that session its row is
+    /// rewritten: an agent that pauses again and again is one row that says what it waits for now, not a column of them.
+    pub(super) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
+        self.push(Entry::Paused { who: who.to_owned(), project: project.to_owned(), what: what.to_owned() });
+        let newest = self.entries.len() - 1;
+        let Some(before) = newest.checked_sub(1) else { return };
+        let same = match (&self.entries[before], &self.entries[newest]) {
+            (Entry::Paused { who: a, project: b, .. }, Entry::Paused { who: c, project: d, .. }) => a == c && b == d,
+            _ => false,
+        };
+        if same {
+            self.entries.remove(before);
+        }
     }
 
     fn push_clean(&mut self, entry: Entry) {
@@ -890,6 +910,28 @@ fn done_lines(who: &str, project: &str, inner: usize) -> Vec<Line<'static>> {
     }).collect()
 }
 
+/// What heads the row of a paused session: two bars, the pause sign every player uses, one cell wide everywhere.
+const PAUSED_MARK: &str = "‖ ";
+
+/// The row of a root session that only paused: its mark and who in the neutral tone of a status, then what it waits
+/// for and its project in the muted tone of a notice. No bar, no background and none of the finished card's gold: it
+/// is a state that passes, not news to act on.
+fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<'static>> {
+    let head = format!("{PAUSED_MARK}{who} en pausa");
+    let mut tail = String::new();
+    for part in [what.to_owned(), if project.is_empty() { String::new() } else { format!("proyecto {project}") }] {
+        if !part.is_empty() { tail.push_str(" · "); tail.push_str(&part); }
+    }
+    // The head keeps its tone on the rows it reaches; what follows it is muted.
+    let mut left = head.chars().count();
+    last::wrap(&format!("{head}{tail}"), inner).into_iter().map(|row| {
+        let cut = row.char_indices().nth(left).map_or(row.len(), |(at, _)| at);
+        left = left.saturating_sub(row.chars().count() + 1);
+        let (lead, rest) = row.split_at(cut);
+        Line::from(vec![margin(), Span::styled(lead.to_owned(), base().fg(theme::NEUTRAL)), Span::styled(rest.to_owned(), base().fg(MUTED))])
+    }).collect()
+}
+
 /// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered.
 fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
@@ -924,6 +966,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
         Entry::Confirm { title, what, danger, parts } => confirm_lines(title, what, danger, parts, inner, card),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Done { who, project } => done_lines(who, project, inner),
+        Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.

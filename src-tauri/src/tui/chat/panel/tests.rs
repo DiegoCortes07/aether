@@ -2576,6 +2576,36 @@ fn a_root_session_that_finished_is_told_in_a_gold_card_that_is_not_a_message() {
     assert!(!panel.busy());
 }
 
+/// chat-prompts-y-estado S3, S4: a root that only paused is one quiet row saying what it waits for, never the gold
+/// card; a second pause of the same session updates that row instead of adding another.
+#[test]
+fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_and_is_updated_in_place() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.note_paused("Claude", "blog", "espera 2 subagentes");
+    let (rows, _) = screen(100, 20, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let at = text.iter().position(|r| r.contains("Claude en pausa")).unwrap_or_else(|| panic!("{text:#?}"));
+    // The panel is narrow: the row wraps, so what it says is read with its rows joined.
+    let said = |panel: &Panel| all_text(100, 40, panel).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said(&panel).contains("‖ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
+    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✔'), "{text:#?}");
+    assert!(rows[at].iter().all(|c| c.fg != crate::tui::theme::GOLD), "quiet: none of the finished card's gold");
+    // The same session pauses again (its wake-up turn launched something else): the row says the new wait, once.
+    panel.note_paused("Claude", "blog", "espera 1 proceso en segundo plano");
+    let all = said(&panel);
+    assert_eq!(all.matches("en pausa").count(), 1, "{all}");
+    assert!(all.contains("espera 1 proceso en segundo plano") && !all.contains("espera 2 subagentes"), "{all}");
+    // Another session's pause is its own row, and a finish after a pause is the card, under the row.
+    panel.note_paused("Codex", "", "espera 1 subagente");
+    panel.note_done("Claude", "blog");
+    let all = said(&panel);
+    assert_eq!(all.matches("en pausa").count(), 2, "{all}");
+    assert!(all.contains("‖ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
+    assert!(all.find("Codex en pausa").unwrap() < all.find("✔ Claude terminó su tarea").unwrap(), "{all}");
+    // Not a message: nothing was said and `/copy` has nothing to take.
+    assert!(fake.said.lock().unwrap().is_empty() && panel.log().replies().is_empty() && !panel.busy());
+}
+
 #[test]
 fn a_finished_card_with_no_project_says_only_who_and_a_long_name_wraps() {
     let (_, _, mut panel) = fixture(vec![], false);

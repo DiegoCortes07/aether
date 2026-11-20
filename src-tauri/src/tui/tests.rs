@@ -500,6 +500,45 @@ mod board_tests {
         vec![b, a, t]
     }
 
+    /// chat-prompts-y-estado S4: a root that closes its turn while the sub-agent it launched still works, or after
+    /// launching a process in the background, is reported as paused and not marked; it is reported finished, once, when
+    /// the turn that follows ends with nothing pending.
+    #[test]
+    fn a_root_session_whose_turn_ends_while_it_waits_for_a_sub_agent_or_a_process_is_paused_and_finishes_after_its_wake_up() {
+        let done = |board: &Board| board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None });
+        let mut events = sessions_at(NOW);
+        let mut board = Board::default();
+        board.sync(Some(feed(events.clone(), 1, Coverage::Live)), NOW);
+        // alpha launches a sub-agent and a build in the background, then closes its turn to wait for them.
+        let mut launch = ev("alpha", Kind::ToolStart, NOW + 100);
+        launch.tool = Some("Bash".into());
+        launch.text = Some(r#"{"command":"cargo build","run_in_background":true}"#.into());
+        let mut start = ev("alpha", Kind::SubagentStart, NOW + 200);
+        start.call_id = Some("agent-k1".into());
+        events.extend([launch, start, ev("alpha", Kind::TurnEnd, NOW + 1_000)]);
+        board.sync(Some(feed(events.clone(), 2, Coverage::Live)), NOW + 1_000);
+        let news = board.take_finished();
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].waits, finished::Waits { subagents: 1, processes: 1 });
+        assert_eq!(news[0].waits.words(), "espera 1 subagente y 1 proceso en segundo plano");
+        assert_eq!(done(&board), Some(false), "paused wears no check");
+        // The sub-agent works on (its events carry the root's session) and ends; the root wakes up and ends its turn.
+        let mut inside = ev("alpha", Kind::ToolStart, NOW + 2_000);
+        inside.actor_id = Some("k1".into());
+        let mut end = ev("alpha", Kind::SubagentEnd, NOW + 3_000);
+        end.call_id = Some("k1".into());
+        events.extend([inside, end]);
+        board.sync(Some(feed(events.clone(), 3, Coverage::Live)), NOW + 3_000);
+        assert!(board.take_finished().is_empty(), "the sub-agent ending is not the root finishing");
+        events.push(ev("alpha", Kind::TurnEnd, NOW + 4_000));
+        board.sync(Some(feed(events, 4, Coverage::Live)), NOW + 4_000);
+        let news = board.take_finished();
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert!(!news[0].waits.any(), "nothing pending: finished");
+        assert_eq!(done(&board), Some(true));
+        assert!(board.take_finished().is_empty(), "said once");
+    }
+
     #[test]
     fn a_root_session_whose_turn_ends_is_marked_on_the_radar_and_reported_once_but_a_session_already_idle_is_not() {
         let mut working = sessions_at(NOW);
