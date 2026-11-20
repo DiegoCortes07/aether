@@ -24,9 +24,9 @@ const ARGS: [&str; 15] = [
     "--permission-mode", "dontAsk", "--permission-prompts", "none",
 ];
 
-/// Variables that would switch the credential, the billing, the endpoint or the model of the user's own login.
-const SCRUBBED_ENV: [&str; 12] = [
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
+/// Keep direct-API keys in the parent and preserve the CLI's login, billing, endpoint and model.
+const SCRUBBED_ENV: [&str; 13] = [
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE",
 ];
@@ -161,4 +161,4 @@ impl Provider for ClaudeProvider {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

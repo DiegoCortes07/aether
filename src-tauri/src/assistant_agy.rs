@@ -188,7 +188,8 @@ impl AcpWorker {
             .args(["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"])
             .current_dir(workspace)
             // Keep the user's own AGY session: a stray API key must not silently switch the billing.
-            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("AGY_ADC_AUTH");
+            .env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY").env_remove("AGY_ADC_AUTH")
+            .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY");
         let child = PersistentChild::spawn(cmd).map_err(|e| match e {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY"),

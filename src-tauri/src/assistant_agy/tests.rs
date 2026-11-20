@@ -1,4 +1,5 @@
 use super::*;
+use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -248,19 +249,20 @@ fn timeout_and_oversize_restart_with_one_initialize_and_no_session_state() {
 
 #[test]
 fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fixed_args() {
-    std::env::set_var("GEMINI_API_KEY", "synthetic-not-a-key");
-    let (p, dir) = fake_acp(r#"
-      const payload = JSON.stringify({ pid: process.pid, initCount, sid, argv, text, model, key: process.env.GEMINI_API_KEY || null, cwd: process.cwd() });
-      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: payload } } } });
-      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
-    "#);
+    const AUTH: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"];
+    if !in_synthetic_cli_parent(AUTH) { return; }
+    let env = cli_env_presence_js(AUTH);
+    let (provider, dir) = fake_acp(&format!(r#"
+      emitChunk(JSON.stringify({{ pid: process.pid, initCount, sid, argv, text, model, env: {env}, cwd: process.cwd() }}));
+      complete();
+    "#));
+    let _cleanup = Cleanup(dir);
+    let p = provider;
     let prompt = "line one \"quoted\" & | > echo hacked\nsecond line with 日本語";
     let r1 = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
-    std::env::remove_var("GEMINI_API_KEY");
     let s1: Value = serde_json::from_str(&r1.response).unwrap();
     assert_eq!(s1["text"], prompt);
     assert_eq!(s1["model"], "test-model");
-    assert_eq!(s1["key"], Value::Null, "an API key in the environment must not switch AGY to another credential");
     let argv: Vec<&str> = s1["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"]);
     assert!(std::fs::canonicalize(s1["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
@@ -277,9 +279,8 @@ fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fix
     assert_ne!(s2["sid"], s1["sid"], "each turn gets a fresh isolated session");
     assert_eq!(s2["model"], "gemini-3.8-flash-low");
     assert_eq!(r2.model, "gemini-3.8-flash-low");
-    drop(p);
-    drop(chosen);
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(s1["env"], s2["env"], "warm worker keeps the scrubbed environment");
+    assert_cli_env(&s1["env"], AUTH);
 }
 
 #[test]

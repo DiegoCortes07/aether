@@ -101,25 +101,88 @@ const EXPECTED_ARGV: [&str; 17] = [
     "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", "test-model",
 ];
 
+// Shared only by the four inference subprocess fixtures. Re-exec just the calling
+// test so all injected environment variables belong to an isolated test parent.
+const DIRECT_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+const SENTINEL: &str = "OPENAI_AETHER_TEST_SENTINEL"; // catches prefix-wide removal too
+const SYNTHETIC: &str = "aether-synthetic-not-a-key";
+
+fn env_names<'a>(provider_scrubs: &'a [&'static str]) -> impl Iterator<Item = &'static str> + 'a {
+    DIRECT_KEYS.into_iter().chain(provider_scrubs.iter().copied()).chain([SENTINEL])
+}
+
+pub(crate) fn in_synthetic_cli_parent(provider_scrubs: &[&'static str]) -> bool {
+    const MARKER: &str = "AETHER_TEST_INFERENCE_CHILD_ENV";
+    let thread = std::thread::current();
+    let test = thread.name().expect("libtest runs this fixture on a named thread");
+    if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        for name in env_names(provider_scrubs) {
+            assert!(std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new(SYNTHETIC)), "missing synthetic injection: {name}");
+        }
+        return true;
+    }
+    let case_modes: &[bool] = if cfg!(windows) { &[false, true] } else { &[false] };
+    for &mixed_case in case_modes {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test, "--format", "pretty", "--color", "never"]).env(MARKER, test);
+        for name in env_names(provider_scrubs) {
+            let name = if mixed_case && name == DIRECT_KEYS[0] { "Anthropic_Api_Key" }
+                else if mixed_case && name == DIRECT_KEYS[1] { "OpenAI_Api_Key" } else { name };
+            cmd.env(name, SYNTHETIC);
+        }
+        let out = cmd.output().unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && report.contains("test result: ok. 1 passed"),
+            "synthetic parent ({test}, mixed_case={mixed_case}) exited {}:\n{report}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    }
+    false
+}
+
+pub(crate) fn cli_env_presence_js(provider_scrubs: &[&'static str]) -> String {
+    let names = serde_json::json!(env_names(provider_scrubs).collect::<Vec<_>>());
+    format!("Object.fromEntries({names}.map(name => [name, process.env[name] !== undefined]))")
+}
+
+pub(crate) fn assert_cli_env(seen: &Value, provider_scrubs: &[&'static str]) {
+    use crate::assistant::api::Engine;
+    for (engine, name) in [Engine::Anthropic, Engine::OpenAi].into_iter().zip(DIRECT_KEYS) {
+        // Inspect only our synthetic parent injection. Give the actual direct
+        // KeySource a fake lookup, never the application's credential reader.
+        let retained = std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new(SYNTHETIC));
+        let api = engine.configure(move |requested| match requested {
+            "AETHER_ANTHROPIC_MODEL" | "AETHER_OPENAI_MODEL" => Some("synthetic-model".into()),
+            key if key == name && retained => Some(SYNTHETIC.into()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(api.readiness(), Ok(()), "{name} remains available to its parent direct API");
+    }
+    let expected: Value = env_names(provider_scrubs).map(|name| (name.to_owned(), Value::Bool(name == SENTINEL)))
+        .collect::<serde_json::Map<_, _>>().into();
+    assert_eq!(*seen, expected, "only the unrelated sentinel must reach the CLI");
+}
+
 #[test]
 fn the_prompt_travels_on_stdin_every_isolation_flag_is_present_and_it_runs_in_the_empty_workspace() {
-    std::env::set_var("ANTHROPIC_API_KEY", "synthetic-not-a-key");
-    std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
-    std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1");
-    let (p, dir) = fake("ok(JSON.stringify({argv,input,key:process.env.ANTHROPIC_API_KEY||null,url:process.env.ANTHROPIC_BASE_URL||null,bedrock:process.env.CLAUDE_CODE_USE_BEDROCK||null,cwd:process.cwd(),entries:require('fs').readdirSync('.')}));");
+    const AUTH: &[&str] = &[
+        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE",
+    ];
+    if !in_synthetic_cli_parent(AUTH) { return; }
+    let env = cli_env_presence_js(AUTH);
+    let (p, dir) = fake(&format!("ok(JSON.stringify({{argv,input,env:{env},cwd:process.cwd(),entries:require('fs').readdirSync('.')}}));"));
+    let _cleanup = Tmp(dir);
     let prompt = "line one \"quoted\" & | > echo hacked\nsecond line with 日本語";
     let reply = p.run(prompt, &AtomicBool::new(false), &limits()).unwrap();
-    for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK"] { std::env::remove_var(k); }
     let seen: Value = serde_json::from_str(&reply.response).unwrap();
     assert_eq!(seen["input"], prompt, "the whole prompt is on stdin");
     let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(argv, EXPECTED_ARGV);
     assert!(!seen["argv"].to_string().contains("hacked"), "no prompt text in the command line");
-    for k in ["key", "url", "bedrock"] { assert_eq!(seen[k], Value::Null, "{k} must not reach the CLI: it would switch the credential, the billing or the endpoint"); }
     assert!(std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
     assert_eq!(seen["entries"], serde_json::json!([]), "the workspace is empty: no project to read");
     assert_eq!(reply.model, "test-model");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert_cli_env(&seen["env"], AUTH);
 }
 
 #[test]

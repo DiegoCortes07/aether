@@ -24,6 +24,10 @@ starts a login and never calls an API of its own for them.
 7. **Not in `auto`.** `auto` keeps resolving to ready DeepSeek, otherwise AGY. Claude/OpenAI run only when chosen (`/provider`, the
    picker or the desktop selector: `ui/aether-settings.js` lists both, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
 
+## Child API-key isolation
+
+**Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
+
 ## Claude Code (`claude` 2.1.323)
 
 ```
@@ -53,7 +57,7 @@ read)». That would stop the user's own login (the session T2 checks) from worki
 is checked afterwards instead.
 
 **Environment scrub.** Removed before the spawn, because each would switch the credential, billing, endpoint or model of the user's
-login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`,
+login: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_CUSTOM_HEADERS`,
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`,
 `ANTHROPIC_VERTEX_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_SIMPLE`. `CLAUDE_CONFIG_DIR` is kept (where the session lives).
 

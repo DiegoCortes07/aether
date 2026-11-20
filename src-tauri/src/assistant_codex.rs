@@ -24,7 +24,7 @@ pub const DISABLED_FEATURES: [&str; 15] = [
 ];
 
 /// Variables that would switch the credential, the billing or the endpoint of the user's own login (`CODEX_HOME` is kept: it is where that login lives).
-const SCRUBBED_ENV: [&str; 6] = ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
+const SCRUBBED_ENV: [&str; 7] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
 
 pub struct OpenAiProvider {
     program: PathBuf,
