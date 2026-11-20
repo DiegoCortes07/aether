@@ -1778,8 +1778,9 @@ where
 const PANE_TICK: Duration = Duration::from_millis(30);
 
 /// How long a paste typed as keys may leave the queue empty before it is over (`keystroke_paste`): Windows Terminal
-/// pauses after each line's Enter, 1 ms at most where it was measured.
-const PASTE_GRACE: Duration = Duration::from_millis(50);
+/// pauses after each line's Enter, 1 ms at most where it was measured. It stays under Windows' fastest key repeat
+/// (about 33 ms, reported as presses): a held key never chains its repeats into one endless paste (final verifier).
+const PASTE_GRACE: Duration = Duration::from_millis(20);
 
 /// `run_loop_chat` from `board` (the tests start with hosted terminals on it), attaching terminals of `host`.
 #[allow(clippy::too_many_arguments)]

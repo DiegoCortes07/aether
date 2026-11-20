@@ -2785,7 +2785,7 @@ same rule. (This replaces `text_follows`, which typed such an Enter as a space.)
 Windows Terminal types a long paste a line at a time: measured with a 10.8 KB, 150-line paste, the keys took 1.5 s to
 arrive and the queue was empty for a moment (1 ms at most) right after every line's Enter. That moment used to end the
 paste there, and its Enter sent the first line on its own. From the paste's second key on, `keystroke_paste` now waits
-up to `PASTE_GRACE` (50 ms) on an empty queue before it ends the paste; a key typed alone is never waited on. The very
+up to `PASTE_GRACE` (20 ms, under the ~33 ms of a held key's repeat) on an empty queue before it ends the paste; a key typed alone is never waited on. The very
 first key of a paste can still arrive alone and be typed before the chip: the text is the same.
 
 Known limit: with the radar holding the keys (navigation focus), a paste typed as keys is not recognised. Its first
@@ -2912,7 +2912,9 @@ cut and with no line breaks. Now:
 - How much of a message AETHER reads depends on the engine's input budget (`aether::user_chars`, the user's choice): up
   to 12,000 characters (`USER_CHARS_LARGE`) with DeepSeek (256 KiB), 2,000 (`USER_CHARS`) with agy, Claude Code and Codex
   (64 KiB; the rules alone are about 33 KB). The same limit applies to the user's turns in the history, so an accepted
-  long request still reaches the next turn whole. A full DeepSeek prompt at these sizes stays under its budget
+  long request still reaches the next turn whole (in the history it is one line, as before). The limit is fixed when
+  the turn starts: when DeepSeek fails over to agy mid-turn, every step still carries what was admitted, and a prompt
+  that no longer fits is refused by the engine, never cut. A full DeepSeek prompt at these sizes stays under its budget
   (`the_message_limit_follows_the_engines_input_budget_and_a_full_large_prompt_still_fits_it`).
 - A longer message is cut there, never silently: the chat's note says «Tu mensaje tiene N caracteres; con este motor
   AETHER lee hasta M: recibió los primeros M.» (`Engine::message_chars`, read when the message is sent). `/context`

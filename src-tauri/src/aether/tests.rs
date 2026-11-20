@@ -4782,3 +4782,21 @@ fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_f
     let head: String = text.chars().take(USER_CHARS).collect();
     assert!(r.prompts()[0].ends_with(&format!("User:\n<message>\n{}\n</message>\n", head.trim_end())), "{}", r.prompts()[0].len());
 }
+
+#[test]
+fn a_turn_that_falls_back_to_a_64_kib_engine_keeps_the_message_it_admitted_in_every_step() {
+    // Final verifier B1: the limit was measured again at every step with the engine that answered, so after DeepSeek
+    // failed over to agy the second step carried 2,000 characters of a message the TUI said was read whole.
+    let text = (1..=60).map(|i| format!("Linea {i:02}: un texto pegado que el turno entero tiene que ver completo.")).collect::<Vec<_>>().join("\n");
+    assert!(text.chars().count() > USER_CHARS && text.chars().count() <= USER_CHARS_LARGE);
+    let r = rig(&[r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#, r#"{"say":"hecho"}"#], none());
+    r.aether.assistant.set_deepseek(Flaky::new(99, "network"));
+    r.aether.assistant.set_engine("deepseek", true, 1).unwrap();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "the TUI is told DeepSeek's limit");
+    assert!(r.aether.say(&text).unwrap().reply.starts_with("hecho"));
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "two steps on agy after the hop");
+    for prompt in &prompts {
+        assert!(prompt.ends_with(&format!("User:\n<message>\n{text}\n</message>\n")) || prompt.contains(&format!("User:\n<message>\n{text}\n</message>\n")), "every step carries the whole message");
+    }
+}
