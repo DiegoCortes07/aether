@@ -175,6 +175,9 @@ impl Aether {
             if let Err(why) = self.check_profile(Some(&name)) {
                 return self.refuse(PROFILES, &why);
             }
+            if let Some(m) = self.assistant.memory() {
+                let _ = m.set_selected_gentle_profile(Some(&name));
+            }
         }
         let rows: Vec<Value> = self.profiles().iter().map(|p| json!({
             "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,

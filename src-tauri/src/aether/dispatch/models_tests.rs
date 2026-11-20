@@ -82,3 +82,31 @@ fn design_and_exploration_words_change_the_role_otherwise_the_kind_decides() {
     assert_eq!(role("documenta el README", Kind::Docs), Role::Docs);
     assert_eq!(role("arregla el CSS", Kind::Frontend), Role::Code(Kind::Frontend));
 }
+
+#[test]
+fn gentle_shell_derives_across_gemini_profiles_when_provider_quota_is_low() {
+    use super::models::advise_with_quota;
+    use crate::aether::quota::QuotaRemaining;
+    let presets = crate::terminal::gentle_profiles::preset_profiles();
+
+    // 1. All providers healthy -> claude-gemini for code/design
+    let healthy = QuotaRemaining { claude: Some(80.0), codex: Some(80.0), agy: Some(90.0), deepseek: Some(90.0) };
+    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &healthy);
+    assert_eq!(pick.profile.as_deref(), Some("claude-gemini"));
+
+    // 2. Claude exhausted (5% left) -> derives to openai-gemini
+    let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
+    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude);
+    assert_eq!(pick.profile.as_deref(), Some("openai-gemini"));
+    assert!(pick.reason.contains("cuota"), "{}", pick.reason);
+
+    // 3. Claude (5%) and OpenAI (8%) both exhausted -> derives to deepseek-gemini
+    let no_claude_or_openai = QuotaRemaining { claude: Some(5.0), codex: Some(8.0), agy: Some(85.0), deepseek: Some(80.0) };
+    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude_or_openai);
+    assert_eq!(pick.profile.as_deref(), Some("deepseek-gemini"));
+
+    // 4. Claude, OpenAI, and DeepSeek exhausted -> derives to solo-gemini
+    let only_gemini = QuotaRemaining { claude: Some(4.0), codex: Some(6.0), agy: Some(88.0), deepseek: Some(3.0) };
+    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &only_gemini);
+    assert_eq!(pick.profile.as_deref(), Some("solo-gemini"));
+}

@@ -68,7 +68,10 @@ impl Backend {
         aether.set_quota_source(callbacks.quota);
         // The real, read-only Engram reader for the desktop and the TUI alike; unit tests keep the tools unavailable.
         #[cfg(not(test))]
-        aether.set_memory_client(Arc::new(crate::engram::Engram::new()));
+        {
+            aether.set_memory_client(Arc::new(crate::engram::Engram::new()));
+            let _ = aether.profiles();
+        }
         Self { assistant, jarvis, aether }
     }
 

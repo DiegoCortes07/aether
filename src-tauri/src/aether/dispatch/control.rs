@@ -9,10 +9,11 @@ use crate::assistant::clean;
 use crate::terminal::gentle_profiles::ProfileInfo;
 use crate::terminal::protocol::SessionInfo;
 
-/// The saved Gentle Shell profiles of this machine (read-only). Tests start with none, so no real file is read.
-pub(in crate::aether) fn system_profiles() -> Vec<ProfileInfo> {
+/// The saved Gentle Shell profiles of this machine (read-only), merged with built-in multi-provider Gemini presets.
+/// Tests start with none, so no real file is read unless configured or seeded in memory.
+pub(crate) fn system_profiles() -> Vec<ProfileInfo> {
     #[cfg(test)] { Vec::new() }
-    #[cfg(not(test))] { crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()) }
+    #[cfg(not(test))] { crate::terminal::gentle_profiles::list_with_presets(&|key| std::env::var(key).ok()) }
 }
 
 /// Terminals listed in one answer (alive ones first, then the newest).
@@ -22,7 +23,29 @@ const MAX_LINES: usize = 60;
 const LINE_CHARS: usize = 240;
 
 impl Aether {
-    pub(in crate::aether) fn profiles(&self) -> Vec<ProfileInfo> { let source = self.profile_source.lock().unwrap().clone(); source() }
+    pub(crate) fn profiles(&self) -> Vec<ProfileInfo> {
+        let source = self.profile_source.lock().unwrap().clone();
+        let live = source();
+        let remembered = self.assistant.memory().map(|m| m.remembered_gentle_profiles()).unwrap_or_default();
+        let mut out = live.clone();
+        for p in remembered {
+            let canonical = crate::terminal::gentle_profiles::canonical_name(&p.name);
+            if !out.iter().any(|existing| existing.name == canonical || existing.name == p.name) {
+                out.push(p);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        if !live.is_empty() {
+            if let Some(m) = self.assistant.memory() {
+                let _ = m.remember_gentle_profiles(&out);
+            }
+        }
+        out
+    }
+
+    pub(in crate::aether) fn quota_remaining(&self) -> crate::aether::quota::QuotaRemaining {
+        crate::aether::quota::remaining_from_brief(&self.quota_text())
+    }
 
     #[cfg(test)]
     pub(crate) fn set_profile_source(&self, source: std::sync::Arc<dyn Fn() -> Vec<ProfileInfo> + Send + Sync>) { *self.profile_source.lock().unwrap() = source; }

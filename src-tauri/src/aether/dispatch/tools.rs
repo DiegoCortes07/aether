@@ -134,20 +134,26 @@ impl Aether {
             match router::choose(&named, &task, &programs) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) }
         };
         let profiles = self.profiles();
-        let advice = models::advise(&r.program, models::role(&task, r.kind), &profiles);
+        let quota = self.quota_remaining();
+        let advice = models::advise_with_quota(&r.program, models::role(&task, r.kind), &profiles, &quota);
         let engine = launch::engine_for(&r.program);
         let efforts: Vec<&str> = match (engine, &advice.model) { (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m), _ => Vec::new() };
+        let valid_models = if r.program == "gentle-shell" {
+            crate::terminal::launch_models::gentle_shell_names().to_vec()
+        } else {
+            engine.map(crate::assistant::models::names).unwrap_or_default()
+        };
         let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) });
         ToolOutcome::Result(serde_json::json!({
             "state": "recommendation", "program": r.program, "label": r.label, "kind": format!("{:?}", r.kind).to_lowercase(),
             "reason": r.reason, "fallback": r.fallback,
             "model": advice.model, "profile": advice.profile, "modelReason": advice.reason, "efforts": efforts,
-            "validModels": engine.map(crate::assistant::models::names).unwrap_or_default(),
+            "validModels": valid_models,
             "profiles": if r.program == "gentle-shell" { profiles.iter().map(|p| serde_json::json!({
                 "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
             })).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile)",
+            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile)",
         }).to_string())
     }
 

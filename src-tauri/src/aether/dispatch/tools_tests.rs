@@ -1665,3 +1665,30 @@ fn a_dangerous_mission_task_needs_the_exact_typed_phrase() {
     assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Creé el worktree"));
     assert!(worktree.is_dir());
 }
+
+#[test]
+fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_quota() {
+    let r = rig();
+    r.memory.seed_gentle_profiles().unwrap();
+    assert_eq!(r.aether.profiles().len(), 4);
+    let rec = |task: &str| -> serde_json::Value {
+        serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
+    };
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 75.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let healthy = rec("implementa el parser con TDD");
+    assert_eq!(healthy["profile"], "claude-gemini");
+    assert!(healthy["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-4-neon"));
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 4.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let low_claude = rec("implementa el parser con TDD");
+    assert_eq!(low_claude["profile"], "openai-gemini");
+    assert!(low_claude["modelReason"].as_str().unwrap().contains("falta de cuota en Claude"), "{}", low_claude["modelReason"]);
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 3.0%\n- Codex: ventana 5h resta 5.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
+    let low_claude_and_openai = rec("implementa el parser con TDD");
+    assert_eq!(low_claude_and_openai["profile"], "deepseek-gemini");
+
+    r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 2.0%\n- Codex: ventana 5h resta 4.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $0.00\n".into()));
+    let only_gemini = rec("implementa el parser con TDD");
+    assert_eq!(only_gemini["profile"], "solo-gemini");
+}
