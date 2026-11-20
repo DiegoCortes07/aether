@@ -84,6 +84,7 @@ fn sweep(dir: &Path, now_ms: u64) {
 
 /// Leaves the handoff for `session_id`: `{"profile": <name>, "createdMs": <now_ms>}`. Both names are validated first.
 pub fn write_handoff_at(env: Env, session_id: &str, profile: &str, now_ms: u64) -> Result<PathBuf, TermError> {
+    let profile = super::gentle_profiles::canonical_name(profile);
     super::gentle_profiles::validate_name(profile).map_err(|_| TermError::extension_unavailable())?;
     let path = handoff_path(env, session_id)?;
     if let Some(dir) = path.parent() {
@@ -130,6 +131,7 @@ impl ProfileBinding {
     /// Called before spawn, preserving the exact routing snapshot against changes during startup.
     pub fn prepare(env: Env, launch_id: &str, session_id: &str, profile: &str, now_ms: u64) -> Result<Self, TermError> {
         session_file_name(launch_id)?;
+        let profile = super::gentle_profiles::canonical_name(profile);
         let routing = super::gentle_profiles::routing(env, profile)?;
         let handoff = handoff_path(env, session_id)?;
         let status_path = handoff.with_file_name(format!("{session_id}.ack.json"));

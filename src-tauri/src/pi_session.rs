@@ -25,7 +25,7 @@ pub fn agent_for_provider(provider: &str) -> Option<Agent> {
     match provider {
         "openai-codex" | "openai" => Some(Agent::Codex),
         "claude-bridge" | "anthropic" => Some(Agent::Claude),
-        "google" | "google-antigravity" | "gemini" => Some(Agent::Agy),
+        "antigravity" | "antigravity-bridge" | "google" | "google-antigravity" | "gemini" => Some(Agent::Agy),
         "deepseek" => Some(Agent::Deepseek),
         _ => None,
     }
@@ -551,6 +551,10 @@ mod tests {
         assert_eq!(agent_for_provider("openai-codex"), Some(Agent::Codex));
         assert_eq!(agent_for_provider("claude-bridge"), Some(Agent::Claude));
         assert_eq!(agent_for_provider("google"), Some(Agent::Agy));
+        assert_eq!(agent_for_provider("antigravity"), Some(Agent::Agy));
+        assert_eq!(agent_for_provider("antigravity-bridge"), Some(Agent::Agy));
+        assert_eq!(agent_for_model("antigravity/gemini-4-neon"), Some(Agent::Agy));
+        assert_eq!(agent_for_model("antigravity-bridge/gemini-4-neon"), Some(Agent::Agy));
         assert_eq!(agent_for_provider("something-new"), None);
     }
 
