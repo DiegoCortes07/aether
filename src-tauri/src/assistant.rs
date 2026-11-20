@@ -9,6 +9,7 @@ pub mod policy;
 pub mod lookups;
 pub mod engine;
 pub mod models;
+pub mod usage;
 pub(crate) mod availability;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
