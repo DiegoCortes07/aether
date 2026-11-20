@@ -5,6 +5,8 @@
 //! the CLI lists turned off. Then the event stream is checked: the turn is accepted only when it holds messages and reasoning and
 //! nothing else, otherwise the answer is discarded (fail closed). Residual risk, documented in docs/aether-providers.md: Codex has
 //! no flag that removes its read tools, so a read may already have happened by the time Radar discards the answer.
+//! `--ephemeral` keeps each turn independent of any prior prompt or model selection.
+use crate::assistant::usage::Usage;
 use crate::assistant::{provider_workspace, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process;
 use serde_json::Value;
@@ -69,13 +71,17 @@ fn provider_error(raw: &str) -> AssistantError {
 /// and the answer is discarded even if the turn completed.
 pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, AssistantError> {
     let mut answer: Option<String> = None;
+    let mut usage = None;
     let (mut completed, mut failed, mut errored, mut any) = (false, None::<String>, false, false);
     for line in String::from_utf8_lossy(bytes).lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         any = true;
         match v["type"].as_str() {
             Some("thread.started" | "turn.started" | "error") => {}
-            Some("turn.completed") => completed = true,
+            Some("turn.completed") => {
+                completed = true;
+                if let Some(reported) = parse_usage(&v["usage"]) { usage = Some(reported); }
+            }
             Some("turn.failed") => failed = Some(v["error"]["message"].as_str().unwrap_or("").to_owned()),
             Some(kind @ ("item.started" | "item.updated" | "item.completed")) => {
                 let item = &v["item"];
@@ -99,7 +105,19 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
     // that completed with an answer is not a failed turn; an error item with no answer is still the error, never an empty reply.
     if errored && response.is_empty() { return Err(AssistantError::new("provider", "Codex informó un error")); }
     if response.is_empty() { return Err(AssistantError::new("invalid_response", "Codex terminó sin dar una respuesta")); }
-    Ok(ProviderReply { response, model: model.to_owned(), usage: None })
+    Ok(ProviderReply { response, model: model.to_owned(), usage })
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let fields = value.as_object()?;
+    let count = |key| fields.get(key).and_then(Value::as_u64);
+    // Codex's input_tokens already includes cached_input_tokens.
+    Some(Usage {
+        input: count("input_tokens"),
+        output: count("output_tokens"),
+        cache_read: count("cached_input_tokens"),
+        ..Usage::default()
+    }.with_derived_miss())
 }
 
 impl Provider for OpenAiProvider {

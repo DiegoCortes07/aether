@@ -130,6 +130,20 @@ real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
 
+## Usage and turn isolation
+
+Usage records successful, non-cancelled provider calls before AETHER validates the chat envelope. It keeps counts and time by configured model, never prompt text, answer text, or credentials. Unknown counts stay unknown; an explicit zero stays zero.
+
+| Provider | Counts used by Radar |
+| --- | --- |
+| DeepSeek | Whole prompt, output, cache hits and misses when known. A miss is not a cache write. |
+| Claude Code | Whole input requires uncached input, cache reads, and cache writes. Misses require uncached input plus writes. Output, reads, and writes are retained independently. |
+| Codex | Input already includes cached tokens. Radar reads input, cached input, and output and derives misses only from a valid pair. |
+| AGY/ACP | Output, cached reads, and cached writes when reported. Radar leaves whole input and misses unknown because the inclusion of cached tokens in `inputTokens` is not established. |
+| OpenCode | Radar reads no token counts from its stream. |
+
+Claude and Codex stay ephemeral (`--no-session-persistence` and `--ephemeral`); Radar does not resume their sessions. AGY reuses the warm `agy acp` process, not the ACP session. Each turn opens a fresh session and sets its own model. `/reset` starts fresh AETHER history without restarting a healthy worker; cancellation, timeout, or oversized output replaces the worker.
+
 ## Live checks (real turn, the user's own session; ignored by default)
 
 ```

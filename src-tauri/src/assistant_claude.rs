@@ -3,9 +3,11 @@
 //! The installed `claude` CLI answers one turn with the user's own session. "Answer only" is enforced by the CLI's own
 //! flags, each one printed by `claude --help` (2.1.323), and then checked on the way out: the turn is accepted only when
 //! its output proves one turn with no tool use, otherwise the answer is discarded (fail closed). See docs/aether-providers.md.
+//! `--no-session-persistence` keeps each turn independent of any prior prompt or model selection.
 //!
 //! `--bare` is deliberately NOT used: its help says OAuth and keychain are never read under it, which would stop the
 //! user's own login from working. `--safe-mode` (all customizations off, auth untouched) and `--restricted` replace it.
+use crate::assistant::usage::Usage;
 use crate::assistant::{provider_workspace, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process;
 use serde_json::Value;
@@ -99,7 +101,18 @@ pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, Assi
         Some(m) if m.len() == 1 => m.keys().next().cloned().unwrap_or_else(|| requested.to_owned()),
         _ => requested.to_owned(),
     };
-    Ok(ProviderReply { response, model, usage: None })
+    Ok(ProviderReply { response, model, usage: parse_usage(&result["usage"]) })
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let fields = value.as_object()?;
+    let count = |key| fields.get(key).and_then(Value::as_u64);
+    let cache_read = count("cache_read_input_tokens");
+    let cache_write = count("cache_creation_input_tokens");
+    // Anthropic's input_tokens excludes both cache reads and cache writes.
+    let cache_miss = count("input_tokens").and_then(|uncached| uncached.checked_add(cache_write?));
+    let input = cache_miss.and_then(|miss| miss.checked_add(cache_read?));
+    Some(Usage { input, output: count("output_tokens"), cache_read, cache_write, cache_miss, elapsed_ms: None })
 }
 
 impl Provider for ClaudeProvider {

@@ -20,7 +20,32 @@ fn stream(lines: &[String]) -> Vec<u8> { lines.join("\n").into_bytes() }
 #[test]
 fn a_completed_turn_with_only_messages_and_reasoning_is_the_answer() {
     let ok = stream(&[started(), line(serde_json::json!({"type":"turn.started"})), item("reasoning", serde_json::json!({"text":"thinking"})), message("first"), message("  final answer  "), done()]);
-    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into(), usage: None });
+    use crate::assistant::usage::Usage;
+    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into(), usage: Some(Usage { input: Some(1), output: Some(1), ..Usage::default() }) });
+}
+
+#[test]
+fn last_completed_usage_object_preserves_cached_input_and_unknowns() {
+    use crate::assistant::usage::Usage;
+    use serde_json::json;
+    let no_usage = line(json!({"type":"turn.completed"}));
+    let non_object = line(json!({"type":"turn.completed","usage":[]}));
+    let completed = |usage: Value| line(json!({"type":"turn.completed","usage":usage}));
+    let cases = [
+        (vec![done(), completed(json!({"input_tokens":20,"cached_input_tokens":12,"output_tokens":3,"reasoning_output_tokens":2})), no_usage.clone(), non_object.clone()],
+            Some(Usage { input: Some(20), output: Some(3), cache_read: Some(12), cache_miss: Some(8), ..Usage::default() })),
+        (vec![completed(json!({"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}))],
+            Some(Usage { input: Some(0), output: Some(0), cache_read: Some(0), cache_miss: Some(0), ..Usage::default() })),
+        (vec![done(), completed(json!({"cached_input_tokens":5}))],
+            Some(Usage { cache_read: Some(5), ..Usage::default() })),
+        (vec![no_usage, non_object], None),
+    ];
+    let actual = cases.each_ref().map(|(events, _)| {
+        let mut lines = vec![started(), message("answer")];
+        lines.extend_from_slice(events);
+        parse_stream(&stream(&lines), "default").unwrap().usage
+    });
+    assert_eq!(actual, cases.map(|(_, expected)| expected));
 }
 
 #[test]

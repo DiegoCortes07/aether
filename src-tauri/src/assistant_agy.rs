@@ -7,6 +7,7 @@
 //! Each turn creates a fresh isolated ACP session (`session/new` -> `session/set_model` ->
 //! `session/prompt` -> `session/close`) on the warm process, avoiding the ~3-4s cold start of
 //! spawning `agy.exe` on every message while preventing cross-turn context accumulation.
+use crate::assistant::usage::Usage;
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process::{Failure, PersistentChild};
 use serde_json::Value;
@@ -159,7 +160,20 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     }
     let response = result["response"].as_str().unwrap_or("").trim().to_owned();
     if response.is_empty() { return Err(AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta")); }
-    Ok(ProviderReply { response, model, usage: None })
+    Ok(ProviderReply { response, model, usage: parse_usage(&result["usage"]) })
+}
+
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let fields = value.as_object()?;
+    let count = |key| fields.get(key).and_then(Value::as_u64);
+    // ACP has not established whether inputTokens includes cached tokens; do not normalize it or infer a miss.
+    let usage = Usage {
+        output: count("outputTokens"),
+        cache_read: count("cachedReadTokens"),
+        cache_write: count("cachedWriteTokens"),
+        ..Usage::default()
+    };
+    usage.reports_tokens().then_some(usage)
 }
 
 struct AcpWorker {
@@ -326,7 +340,9 @@ impl AcpWorker {
         if !close_ok {
             return Err((AssistantError::new("provider", "AGY terminó con un error"), false));
         }
-        Ok(ProviderReply { response: trimmed.to_owned(), model: model.to_owned(), usage: None })
+        let result = &prompt_resp["result"];
+        let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
+        Ok(ProviderReply { response: trimmed.to_owned(), model: model.to_owned(), usage })
     }
 
     fn close_session(&mut self, sid: &str, stop: &AtomicBool, limits: &Limits, used: &mut usize) -> bool {
@@ -381,6 +397,9 @@ impl Provider for AgyProvider {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::fake_acp;
 
 #[cfg(test)]
 mod tests {

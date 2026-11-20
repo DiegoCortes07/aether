@@ -118,6 +118,7 @@ impl Provider for OpenCodeProvider {
             .args(["run", "--standalone", "--agent", AGENT_NAME, "--model", &self.model, "--format", "json"])
             .current_dir(&self.workspace);
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
+            // The OpenCode stream carries no usage that Radar reads.
             Ok(out) => parse_stream(&out.bytes).map(|response| ProviderReply { response, model: self.model.clone(), usage: None }),
             Err(Failure::Stopped) => Err(AssistantError::new("cancelled", "Cancelado")),
             Err(Failure::Timeout) => Err(AssistantError::new("timeout", "OpenCode no respondió dentro del límite de tiempo")),
@@ -170,7 +171,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent-radar-oc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-opencode.js");
-        std::fs::write(&script, "let i='';process.stdin.on('data',d=>i+=d);process.stdin.on('end',()=>{const a=process.argv.slice(2);console.log(JSON.stringify({type:'text',part:{type:'text',text:JSON.stringify({a,i,cwd:process.cwd()})}}));console.log(JSON.stringify({type:'step_finish',part:{reason:'stop'}}));});").unwrap();
+        std::fs::write(&script, "let i='';process.stdin.on('data',d=>i+=d);process.stdin.on('end',()=>{const a=process.argv.slice(2);console.log(JSON.stringify({type:'text',part:{type:'text',text:JSON.stringify({a,i,cwd:process.cwd()})}}));console.log(JSON.stringify({type:'step_finish',part:{reason:'stop',tokens:{input:5,output:1,cache:{read:0,write:0}}}}));});").unwrap();
         let p = OpenCodeProvider::with("node", &[&script], &dir.join("w"), "prov/model");
         let limits = Limits { input_bytes: 10_000, output_bytes: 100_000, timeout: Duration::from_secs(10) };
         let prompt = "multi\nline & | > echo hacked \"quoted\"";
@@ -181,6 +182,7 @@ mod tests {
         assert!(std::fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap().ends_with("w"));
         assert_eq!(std::fs::read_to_string(dir.join("w").join("opencode.jsonc")).unwrap(), CONFIG);
         assert_eq!(reply.model, "prov/model");
+        assert_eq!(reply.usage, None, "Radar does not read OpenCode's stream token metadata");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

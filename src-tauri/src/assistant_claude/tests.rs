@@ -22,11 +22,33 @@ fn a_one_turn_result_is_the_answer_and_names_the_model_the_cli_used() {
 }
 
 #[test]
+fn result_usage_counts_the_whole_prompt_and_preserves_unknowns() {
+    use crate::assistant::usage::Usage;
+    use serde_json::json;
+    let cases = [
+        (json!({"usage":{"input_tokens":8,"output_tokens":3,"cache_read_input_tokens":12,"cache_creation_input_tokens":5}}),
+            Some(Usage { input: Some(25), output: Some(3), cache_read: Some(12), cache_write: Some(5), cache_miss: Some(13), elapsed_ms: None })),
+        (json!({"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}),
+            Some(Usage { input: Some(0), output: Some(0), cache_read: Some(0), cache_write: Some(0), cache_miss: Some(0), elapsed_ms: None })),
+        (json!({"usage":{"input_tokens":2,"cache_read_input_tokens":3}}),
+            Some(Usage { cache_read: Some(3), ..Usage::default() })),
+        (json!({"usage":{"input_tokens":2,"cache_creation_input_tokens":3}}),
+            Some(Usage { cache_write: Some(3), cache_miss: Some(5), ..Usage::default() })),
+        (json!({"usage":{"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}),
+            Some(Usage { cache_read: Some(3), cache_write: Some(2), ..Usage::default() })),
+        (json!({"usage":null}), None),
+        (json!({}), None),
+    ];
+    let actual = cases.each_ref().map(|(fields, _)| parse_output(result_json(fields.clone()).as_bytes(), "sonnet").unwrap().usage);
+    assert_eq!(actual, cases.map(|(_, expected)| expected));
+}
+
+#[test]
 fn any_sign_of_tool_use_discards_the_answer_with_a_fixed_error() {
     let cases = [
         result_json(serde_json::json!({"num_turns": 2})),
         result_json(serde_json::json!({"permission_denials": [{"tool_name":"Bash","tool_input":{"command":"echo SECRET"}}]})),
-        format!("[{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{{}}}}]}}}},{}]", result_json(serde_json::json!({}))),
+        format!("[{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{{}}}}]}}}},{}]", result_json(serde_json::json!({"usage":{"input_tokens":1}}))),
         format!("[{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"file text\"}}]}}}},{}]", result_json(serde_json::json!({}))),
     ];
     for out in cases {

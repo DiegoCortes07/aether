@@ -206,6 +206,51 @@ fn reset_clears_the_screen_starts_a_new_conversation_and_deletes_nothing() {
 }
 
 #[test]
+fn public_reset_keeps_the_agy_worker_but_starts_a_fresh_session_and_history() {
+    use serde_json::Value;
+    let (provider, dir) = crate::assistant_agy::fake_acp(r#"
+      const history = text.split('<history>\n')[1]?.split('</history>')[0];
+      const state = { generation, initCount, sid, promptCount: prompts.length,
+        first: text.includes('first-fixture-marker'), second: text.includes('second-fixture-marker'),
+        emptyHistory: history === '' };
+      emitChunk(JSON.stringify({say: JSON.stringify(state), calls: []}));
+      complete();
+    "#);
+    // Use the rig's shutdown/cleanup even if an assertion fails; only the fake AGY answers.
+    let db = dir.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let parts = assistant::Parts { store: Arc::new(EventStore::new(32)), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
+    let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
+        primary: Arc::new(provider), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+    }, Arc::new(NoHost)).ok().unwrap();
+    let spend = chat.spend.clone();
+    let model = Arc::new(Script { replies: Mutex::default(), prompts: Mutex::default(), hold: AtomicBool::new(false) });
+    let mut r = Rig { panel: Panel::open(chat), model, db, dir, spend };
+    let read = |r: &Rig, id: &str| {
+        let turns = r.memory().conversation_turns(id, 10);
+        assert_eq!(turns.len(), 2);
+        serde_json::from_str::<Value>(&turns[1].text).unwrap()
+    };
+    let old = r.current();
+    r.say("first-fixture-marker");
+    let first = read(&r, &old);
+    r.run("reset");
+    let new = r.current();
+    assert_ne!(old, new);
+    r.say("second-fixture-marker");
+    let second = read(&r, &new);
+    assert_eq!(first["first"], true);
+    assert_eq!(first["initCount"], 1);
+    assert_eq!(second["generation"], first["generation"]);
+    assert_eq!(second["initCount"], 1);
+    assert_ne!(second["sid"], first["sid"]);
+    assert_eq!(second["promptCount"], 1);
+    assert_eq!(second["second"], true);
+    assert_eq!(second["first"], false);
+    assert_eq!(second["emptyHistory"], true);
+}
+
+#[test]
 fn conversation_commands_are_refused_while_a_turn_runs_and_change_nothing() {
     let mut r = rig(&[r#"{"say":"Hola."}"#]);
     r.model.hold.store(true, Ordering::SeqCst);
