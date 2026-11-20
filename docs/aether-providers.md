@@ -28,6 +28,8 @@ starts a login and never calls an API of its own for them.
 
 **Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
 
+**Terminal hosts require the updated binary.** The updated launcher also removes both keys from the detached host environment, and the updated host removes them again before each PTY child starts. Already-running older hosts are not upgraded in place: reopening Radar may reconnect to one, and it may still pass inherited keys to new terminals. Let active sessions finish, close connected clients, allow the old host to exit when idle, then launch from the updated binary. The current handshake does not enforce this host-build change; do not assume reopening the window applies it. These tests validate environment construction, not a live ConPTY session or an upgrade of running hosts.
+
 ## Claude Code (`claude` 2.1.323)
 
 ```

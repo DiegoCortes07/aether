@@ -510,7 +510,12 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
         }
     }
     remove_stale_copies(&bin, &name);
-    let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !k.starts_with('=')).collect();
+    let env = detached_host_env(cfg, std::env::vars());
+    win::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+}
+
+fn detached_host_env(cfg: &ClientConfig, inherited: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut env: Vec<_> = inherited.filter(|(k, _)| !k.starts_with('=')).collect();
     let mut set = |k: &str, v: &str| {
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(k));
         env.push((k.to_string(), v.to_string()));
@@ -519,7 +524,12 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
         set(k, v);
     }
     set(super::ENV_DIR, &cfg.base_dir.to_string_lossy());
-    win::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+    // Direct API credentials stay in the app. Drop inherited and explicit copies
+    // from the environment block before CreateProcessW starts the detached host.
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("ANTHROPIC_API_KEY") && !key.eq_ignore_ascii_case("OPENAI_API_KEY")
+    });
+    env
 }
 
 /// Older host copies are deleted when no host runs from them (a running one stays locked).
@@ -536,6 +546,47 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_host_environment_excludes_direct_provider_keys() {
+        let pairs = |entries: &[(&str, &str)]| -> Vec<(String, String)> {
+            entries.iter().map(|&(key, value)| (key.into(), value.into())).collect()
+        };
+        let cfg = ClientConfig {
+            exe: PathBuf::from("unused.exe"),
+            base_dir: PathBuf::from("terminal-test-dir"),
+            host_env: pairs(&[
+                ("Anthropic_Api_Key", "synthetic-explicit"),
+                ("OPENAI_API_KEY", "synthetic-explicit"),
+                ("AETHER_TEST_OVERRIDE", "explicit"),
+                ("AETHER_TEST_EXPLICIT", "keep"),
+                (super::super::ENV_DIR, "ignored"),
+            ]),
+        };
+        let inherited = pairs(&[
+            ("ANTHROPIC_API_KEY", "synthetic-inherited"),
+            ("openai_api_key", "synthetic-inherited"),
+            ("aether_test_override", "inherited"),
+            ("AETHER_TEST_INHERITED", "keep"),
+            ("OPENAI_API_KEY_FILE", "keep"),
+        ]);
+        for explicit in [Vec::new(), cfg.host_env.clone()] {
+            let cfg = ClientConfig { host_env: explicit, ..cfg.clone() };
+            let env = detached_host_env(&cfg, inherited.clone().into_iter());
+            for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+                assert!(!env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)), "{key} present");
+            }
+            let has = |key: &str, value: &str| env.iter().any(|(name, actual)| name == key && actual == value);
+            assert!(has("AETHER_TEST_INHERITED", "keep"));
+            assert!(has("OPENAI_API_KEY_FILE", "keep"));
+            assert!(has(super::super::ENV_DIR, "terminal-test-dir"));
+            if !cfg.host_env.is_empty() {
+                assert!(has("AETHER_TEST_EXPLICIT", "keep"));
+                assert!(has("AETHER_TEST_OVERRIDE", "explicit"));
+                assert!(!env.iter().any(|(name, _)| name == "aether_test_override"));
+            }
+        }
+    }
 
     #[test]
     fn probe_requires_authenticated_matching_hello_and_times_out() {
