@@ -1804,6 +1804,32 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-done-open:hover { background: rgba(139, 92, 246, 0.22); }
 @media (prefers-reduced-motion: no-preference) { .ae-done { animation: ae-done-in 0.5s steps(6); } }
 @keyframes ae-done-in { from { opacity: 0; transform: translateY(8px); } }
+/* a root agent that only paused (it waits for sub-agents or a background process): one muted status line under the same
+   left edge as the done card, never a card. The pause mark is drawn here; the words carry the meaning. */
+.ae-paused { align-self: stretch; display: flex; align-items: baseline; gap: 8px; padding: 2px 4px 2px 16px; font: 11.5px/1.5 var(--ae-code); color: var(--ae-dim); overflow-wrap: anywhere; }
+.ae-paused-gl { flex: none; align-self: flex-start; margin-top: 4px; box-sizing: border-box; width: 8px; height: 10px; border: solid var(--hue, var(--ae-wait)); border-width: 0 3px; opacity: 0.8; }
+.ae-paused-text { flex: 1; min-width: 0; }
+.ae-paused-who { color: var(--ae-ink); font-weight: 600; }
+/* a confirmation: what AETHER will do, the text it will send in a block of its own, what it quotes and how to answer.
+   One tone per card: the amber of a question or the red of a danger (which the card also says in words). */
+.ae-cf { --tone: var(--ae-wait); align-self: stretch; display: flex; flex-direction: column; gap: 12px; padding: 12px 14px 12px 16px; background: color-mix(in srgb, var(--tone) 8%, rgba(30, 22, 62, 0.94)); border: 1px solid color-mix(in srgb, var(--tone) 50%, transparent); clip-path: var(--notch-4); box-shadow: inset 4px 0 0 var(--tone); color: #f4f1ff; overflow-wrap: anywhere; }
+.ae-cf[data-tone="danger"] { --tone: var(--ae-bad); }
+.ae-cf-head { display: flex; align-items: center; gap: 10px; }
+.ae-cf-gl { flex: none; display: grid; place-items: center; width: 24px; height: 24px; background: var(--tone); color: #2a1c00; font: 700 14px var(--ae-code); clip-path: var(--notch-2); }
+.ae-cf-title { flex: 1; min-width: 0; font: 700 14px/1.35 var(--sans, system-ui, sans-serif); letter-spacing: -0.01em; }
+.ae-cf-action { margin: 0; font: 14px/1.55 var(--sans, system-ui, sans-serif); white-space: pre-wrap; }
+.ae-cf-block { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ae-cf-label { font: 600 11.5px/1.5 var(--ae-code); color: var(--ae-dim); }
+.ae-cf-prompt, .ae-cf-data { margin: 0; overflow-y: auto; font: 13px/1.55 var(--ae-code); white-space: pre-wrap; clip-path: var(--notch-2); scrollbar-width: thin; scrollbar-color: rgba(160, 140, 255, 0.35) transparent; }
+.ae-cf-prompt { max-height: 240px; padding: 10px 12px; background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: inset 2px 0 0 var(--tone); user-select: text; }
+.ae-cf-data { max-height: 168px; padding: 8px 12px; background: rgba(16, 9, 38, 0.8); border: 1px solid var(--ae-line); color: var(--ae-ink); }
+.ae-cf-row { min-height: 1.55em; }
+.ae-cf-prompt:focus-visible, .ae-cf-data:focus-visible { outline: 2px solid var(--aether-soft); outline-offset: -2px; }
+.ae-cf-danger { display: flex; flex-direction: column; gap: 4px; }
+.ae-cf-danger > .ae-cf-label { color: var(--tone); font-weight: 700; }
+.ae-cf-reasons { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font: 14px/1.5 var(--sans, system-ui, sans-serif); }
+.ae-cf-how { margin: 0; padding-top: 10px; border-top: 1px dashed var(--ae-line); font: 11.5px/1.6 var(--ae-code); color: var(--ae-dim); }
+.ae-cf-phrase { padding: 0 4px; background: rgba(255, 255, 255, 0.08); color: #f4f1ff; font: 700 1em var(--ae-code); }
 /* steps, notes and tool lines are quiet asides, not bubbles */
 .ae-msg.ae-note, .ae-msg.ae-tool, .ae-msg.ae-tool-bad { display: block; max-width: 100%; border-radius: 8px; box-shadow: none; border: 0; }
 .ae-msg.ae-note::before, .ae-msg.ae-tool::before, .ae-msg.ae-tool-bad::before { display: none; }
@@ -1811,8 +1837,6 @@ body[data-view="aether"] #view { padding: 0; }
 .ae-msg.ae-tool, .ae-msg.ae-tool-bad { font: 12px var(--ae-code); color: var(--ae-ok); background: transparent; padding: 1px 4px; }
 .ae-msg.ae-tool-bad { color: #ff9e98; }
 .ae-turn > .ae-msg.ae-tool-bad { background: rgba(255, 107, 107, 0.1); border-left: 2px solid var(--ae-bad); padding: 5px 10px; }
-.ae-msg.ae-confirm { background: rgba(240, 180, 76, 0.16); border: 1px solid rgba(240, 180, 76, 0.5); }
-.ae-msg.ae-confirm-danger { background: rgba(255, 107, 107, 0.16); border: 1px solid rgba(255, 107, 107, 0.6); }
 .ae-msg.ae-alert { background: rgba(255, 184, 77, 0.12); border: 1px solid rgba(255, 184, 77, 0.4); }
 
 /* the composer, at the foot of the chat: scope note, quick answers, the prompt and the chips (the class stays .ae-dock) */

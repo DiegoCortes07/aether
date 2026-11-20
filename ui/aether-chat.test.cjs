@@ -46,11 +46,11 @@ const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((r) =
 const el = (tag, cls, text) => { const n = new Node(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
 const S = (over = {}) => ({ id: 'a', sessionId: 'sa', label: 'alpha', agent: 'claude', hue: '#e57', source: '', state: 'idle', project: 'alpha', parent: null, ...over });
 
-function view({ sessions = [], alerts = [], handlers = {} } = {}) {
+function view({ sessions = [], alerts = [], handlers = {}, speech } = {}) {
   const calls = [];
   const live = { sessions, alerts };
   const tauri = { core: { invoke: async (name, args) => { calls.push({ name, args }); const h = handlers[name]; return h ? h(args) : undefined; } } };
-  const deps = { el, tauri, getSessions: () => live.sessions, getAlerts: () => live.alerts, reducedMotion: () => true, now: () => 5000, raf() {}, visible: () => true, colors: (h) => h };
+  const deps = { speech, el, tauri, getSessions: () => live.sessions, getAlerts: () => live.alerts, reducedMotion: () => true, now: () => 5000, raf() {}, visible: () => true, colors: (h) => h };
   const v = AetherUI.create(deps);
   const root = new Node();
   const all = (cls) => walk(root).filter((x) => (x.className || '').split(' ').includes(cls));
@@ -417,4 +417,86 @@ test('the composer keeps modified Enter and IME local and sends the full multili
   fire(input, 'keydown', { key: 'Enter' });
   assert.equal(input.value, '');
   assert.equal(t.q('ae-msg').textContent, draft);
+});
+
+// ---- a confirmation as a card: what it will do, the text it will send, the quoted data and how to answer ---------
+const OK_QUESTION = 'Para esto necesito tu OK: voy a abrir codex en blog y pasarle esta tarea: «Revisa el login.». ¿Lo hago? (responde sí o no)';
+const DANGER_QUESTION = '⚠ Esto es peligroso (reescribe main): voy a fusionar la misión en main. Para autorizarlo escribe exactamente AUTORIZO PELIGRO; o «no» para cancelar.';
+
+test('a confirmation draws the action, the prompt with who receives it and the quoted data as separate blocks', async () => {
+  const t = view();
+  await t.mount();
+  const prompt = 'Revisa el login.\n<b>No</b> toques la base de datos.';
+  t.v.onEvent({
+    type: 'confirm', title: 'Lanzar agente', what: `abrir codex en blog y pasarle esta tarea: «${prompt}»`, danger: [],
+    parts: [
+      { kind: 'action', text: 'abrir codex en blog' },
+      { kind: 'prompt', label: 'Tarea para codex', text: prompt },
+      { kind: 'data', label: 'Pantalla de codex', text: '› listo\n$ git status' },
+    ],
+  });
+  const card = t.q('ae-cf');
+  assert.equal(card.tag, 'article');
+  assert.equal(card.dataset.tone, 'ask');
+  assert.match(card.attrs['aria-label'], /confirmación: Lanzar agente/);
+  assert.equal(t.q('ae-cf-title').textContent, 'Lanzar agente');
+  assert.deepEqual(t.all('ae-cf-action').map((n) => n.textContent), ['abrir codex en blog'], 'the action is a paragraph of its own');
+  assert.deepEqual(t.all('ae-cf-block').map((b) => [b.dataset.kind, b.querySelector('.ae-cf-label').textContent]), [['prompt', 'Tarea para codex'], ['data', 'Pantalla de codex']]);
+  assert.equal(t.q('ae-cf-prompt').textContent, prompt, 'the prompt is literal text, with its line breaks');
+  assert.equal(t.q('ae-cf-prompt').attrs['aria-label'], 'Tarea para codex');
+  assert.deepEqual(t.all('ae-cf-row').map((n) => n.textContent), ['› listo', '$ git status'], 'quoted data: one row per line');
+  assert.equal(t.all('ae-cf-danger').length, 0);
+  assert.equal(t.q('ae-cf-how').textContent, 'Responde sí o no.');
+
+  t.v.onEvent({ type: 'confirm', title: 'Fusionar', what: 'fusionar la misión en main', danger: ['reescribe main'], parts: [{ kind: 'action', text: 'fusionar la misión en main' }], question: DANGER_QUESTION });
+  const danger = t.all('ae-cf')[1];
+  assert.equal(danger.dataset.tone, 'danger');
+  assert.match(danger.attrs['aria-label'], /peligroso: Fusionar/);
+  assert.equal(danger.querySelector('.ae-cf-danger').textContent, 'Peligroreescribe main', 'the reasons, under a label in words');
+  assert.equal(danger.querySelector('.ae-cf-how').textContent, 'Para autorizarlo escribe exactamente AUTORIZO PELIGRO; o «no» para cancelar.');
+  assert.equal(danger.querySelector('.ae-cf-phrase').textContent, 'AUTORIZO PELIGRO');
+  assert.equal(walk(danger).filter((n) => n.tag === 'button').length, 0, 'nothing on a dangerous card can approve it');
+});
+
+test('the question AETHER says right after its card is shown once, and is still read aloud', async () => {
+  const spoken = [];
+  class Recognition { constructor() { Recognition.last = this; } start() {} stop() { if (this.onend) this.onend(); } }
+  class Utterance { constructor(text) { this.text = text; } }
+  const t = view({ speech: { Recognition, synth: { cancel() {}, speak: (u) => spoken.push(u) }, Utterance, lang: 'es-ES' } });
+  await t.mount();
+  fire(t.q('ae-mic'), 'pointerdown'); // a spoken turn: its final answer is read aloud
+  Recognition.last.onresult({ resultIndex: 0, results: [Object.assign([{ transcript: 'lanza codex en blog' }], { isFinal: true })] });
+  Recognition.last.stop();
+  await settle();
+  t.v.onEvent({ type: 'confirm', title: 'Lanzar agente', what: 'abrir codex en blog', danger: [], question: OK_QUESTION });
+  t.v.onEvent({ type: 'say', text: 'Voy a necesitar tu permiso.', final: false });
+  t.v.onEvent({ type: 'say', text: OK_QUESTION, final: true });
+  assert.equal(t.all('ae-cf').length, 1);
+  assert.equal(t.all('ae-ans').length, 0, 'the card already says it: no second copy as the reply');
+  assert.deepEqual(t.v.state().thread.map((m) => m.kind), ['', 'confirm', 'note']);
+  assert.deepEqual(spoken.map((u) => u.text), [OK_QUESTION.replace(/[«»]/g, ' ')], 'folded in the chat, not in the voice');
+  assert.equal(AetherUI.exchanges(t.v.state().thread).at(-1).status, '?', 'the turn still reads as waiting for an answer');
+});
+
+test('a say that is not the question of the card is shown as before, and the fold does not outlive its question', async () => {
+  const t = view();
+  await t.mount();
+  const answers = () => t.all('ae-ans-lead').map((n) => n.textContent);
+  t.v.onEvent({ type: 'confirm', what: 'abrir codex en blog', danger: [], question: OK_QUESTION });
+  t.v.onEvent({ type: 'say', text: 'No pude preguntarlo: la terminal ya no existe.', final: true });
+  assert.deepEqual(answers(), ['No pude preguntarlo: la terminal ya no existe.']);
+  t.v.onEvent({ type: 'say', text: OK_QUESTION, final: true });
+  assert.equal(answers().length, 2, 'another final text ended the fold');
+
+  t.v.onEvent({ type: 'confirm', what: 'abrir codex en blog', danger: [], question: OK_QUESTION });
+  const input = t.q('ae-input');
+  input.value = 'no';
+  fire(input, 'keydown', { key: 'Enter' }); await settle();
+  t.v.onEvent({ type: 'say', text: OK_QUESTION, final: true });
+  assert.equal(answers().length, 3, 'a new message of the user ended it');
+
+  t.v.onEvent({ type: 'confirm', what: 'abrir codex en blog', danger: [], question: OK_QUESTION });
+  t.v.onEvent({ type: 'cleared' });
+  t.v.onEvent({ type: 'say', text: OK_QUESTION, final: true });
+  assert.deepEqual(answers(), [OK_QUESTION], 'and so did forgetting the conversation');
 });

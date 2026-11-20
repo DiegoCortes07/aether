@@ -143,7 +143,58 @@ test('the scene keeps what taskDone marked across refreshes and drops it when th
   assert.equal(t.v.state().scene.bodies[0].doneAt, undefined, 'working again: no longer "done"');
 });
 
+test('a root agent that only paused gets one quiet status row, rewritten in place: no card, no radar mark, never the reply', async () => {
+  const t = view({ sessions: [S()] });
+  await t.mount();
+  t.v.taskPaused({ sessionId: 'sa', subagents: 2, processes: 0 });
+  const row = t.q('ae-paused');
+  assert.notEqual(row.tag, 'article', 'a status line, not a card');
+  assert.equal(t.q('ae-paused-text').textContent, 'alpha en pausa · espera 2 subagentes');
+  assert.equal(t.q('ae-paused-gl').attrs['aria-hidden'], 'true', 'the pause mark is decoration: the words say it');
+  assert.equal(t.all('ae-done').length, 0);
+  assert.equal(t.v.state().scene.bodies[0].doneAt, undefined, 'the radar does not mark it as finished');
+  const first = t.v.state().thread.at(-1);
+  assert.deepEqual([first.role, first.kind, first.text], ['aether', 'paused', 'alpha en pausa · espera 2 subagentes']);
+
+  t.v.taskPaused({ sessionId: 'sa', subagents: 1, processes: 2 });
+  assert.equal(t.all('ae-paused').length, 1, 'the same row, updated');
+  assert.equal(t.v.state().thread.length, 1);
+  assert.equal(t.q('ae-paused-text').textContent, 'alpha en pausa · espera 1 subagente y 2 procesos en segundo plano');
+  t.v.taskPaused({ sessionId: 'sa', subagents: 0, processes: 1 });
+  assert.equal(t.q('ae-paused-text').textContent, 'alpha en pausa · espera 1 proceso en segundo plano');
+  assert.equal(t.v.state().thread.at(-1).text, 'alpha en pausa · espera 1 proceso en segundo plano');
+  t.v.taskPaused({ sessionId: 'nobody', subagents: 1, processes: 0 });
+  assert.equal(t.v.state().thread.length, 1, 'a session the radar does not show gets no row');
+
+  const [turn] = AetherUI.exchanges([{ id: 1, role: 'user', text: 'hola' }, { id: 2, role: 'aether', text: 'alpha en pausa', kind: 'paused' }]);
+  assert.deepEqual([turn.reply, turn.status, turn.parts.length, turn.steps], ['', '…', 1, 0], 'news in the thread, not the answer of the turn');
+});
+
 // ---- 4: a question that expires, and a question answered from anywhere --------------------------------------
+test('a confirmation without parts or question keeps its thread message, its Sí/No row and its expiry', async () => {
+  const t = view();
+  await t.mount();
+  t.v.onEvent({ type: 'confirm', what: 'borrar la carpeta', danger: [], expiresAt: Date.now() + 60000 });
+  const asked = t.v.state().thread.at(-1);
+  assert.deepEqual([asked.role, asked.kind, asked.text], ['aether', 'confirm', '¿borrar la carpeta?']);
+  assert.deepEqual(t.all('ae-cf-action').map((n) => n.textContent), ['borrar la carpeta'], 'the card says what it would do, in one paragraph');
+  assert.equal(t.all('ae-cf-block').length, 0);
+  assert.equal(t.q('ae-quick').hidden, false);
+  assert.deepEqual(t.all('ae-chip').map((c) => c.textContent), ['Sí', 'No']);
+  assert.equal(t.v.state().confirming, true);
+  assert.equal(t.timers.filter((x) => x.fn && x.ms > 0 && x.ms <= 60000).length, 1, 'one timer for its expiry');
+  t.v.onEvent({ type: 'say', text: 'Para esto necesito tu OK: voy a borrar la carpeta. ¿Lo hago? (responde sí o no)', final: true });
+  assert.equal(t.all('ae-ans').length, 1, 'without a question on the event, what AETHER says next is shown');
+
+  const d = view();
+  await d.mount();
+  d.v.onEvent({ type: 'confirm', what: 'git push --force', danger: ['red'] });
+  const dangerous = d.v.state().thread.at(-1);
+  assert.deepEqual([dangerous.kind, dangerous.text], ['confirm-danger', '⚠ git push --force']);
+  assert.equal(d.q('ae-quick').hidden, true, 'no Sí for something dangerous');
+  assert.equal(d.timers.filter((x) => x.fn).length, 0, 'no deadline given, no timer');
+});
+
 test('a question stops asking when Rust lets it expire', async () => {
   const t = view();
   await t.mount();

@@ -30,7 +30,14 @@ class Node {
 async function start({ view = 'aether', answered = true } = {}) {
   const ids = Object.fromEntries(['view', 'usage', 'usage-pop', 'theme', 'pause', 'clear', 'collector'].map(id => [id, new Node()]));
   const listeners = new Map(); const timers = new Map(); let timerId = 0;
-  const seen = { answers: [], done: [] };
+  const seen = { answers: [], done: [], paused: [], sounds: [] };
+  // The chime, heard: every sound played is recorded as the notes it would play (the "done" one opens on an E5).
+  class AudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
+    createBiquadFilter() { seen.sounds.push([]); return { frequency: {}, connect() {} }; }
+    createOscillator() { return { frequency: { setValueAtTime: (hz) => seen.sounds.at(-1).push(hz) }, connect() {}, start() {}, stop() {} }; }
+    createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }; }
+  }
   const document = {
     body: new Node(), documentElement: new Node(), getElementById: id => ids[id],
     createElement: tag => new Node(tag), createTextNode: text => { const n = new Node(); n.textContent = text; return n; },
@@ -40,6 +47,7 @@ async function start({ view = 'aether', answered = true } = {}) {
   const fakeView = {
     mount() {}, update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {},
     taskDone(info) { seen.done.push(info); },
+    taskPaused(info) { seen.paused.push(info); },
     answer(text) { seen.answers.push(text); return answered; },
   };
   const tauri = {
@@ -47,7 +55,7 @@ async function start({ view = 'aether', answered = true } = {}) {
     core: { invoke: async name => (name === 'get_usage' || name === 'get_recent' ? [] : name === 'get_claude_usage_status' ? { state: 'available', lastReceivedMs: 1700000000000 } : '') },
   };
   vm.runInNewContext(readFileSync('ui/app.js', 'utf8'), {
-    document, window: { __TAURI__: tauri, AetherUI: { create: () => fakeView } }, location: { hash: '' }, console,
+    document, window: { __TAURI__: tauri, AetherUI: { create: () => fakeView } }, location: { hash: '' }, console, AudioContext,
     localStorage: { getItem: key => (key === 'view' ? view : null), setItem() {} },
     matchMedia: () => ({ matches: false }),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
@@ -62,6 +70,7 @@ async function start({ view = 'aether', answered = true } = {}) {
   const button = cls => bar() && bar().querySelector(`.${cls}`);
   return {
     document, ids, seen, tick, flush, bar, button, timers,
+    doneChimes: () => seen.sounds.filter((notes) => notes[0] === 659.25).length,
     away: () => { document.body.dataset.view = 'thread'; },
     emit(name, payload) { assert.ok(listeners.has(name), `subscribed to ${name}`); listeners.get(name)({ payload }); },
   };
@@ -173,4 +182,63 @@ test('a live turn.end of a root agent tells the AETHER view; a sub-agent, a repl
   assert.deepEqual(app.seen.done, [], 'none of those is a root agent finishing live');
   app.emit('agent-event', live());
   assert.equal(JSON.stringify(app.seen.done), '[{"sessionId":"root-1"}]'); // JSON: the app runs in another vm realm
+});
+
+// ---- paused is not finished: a root that stops while something it launched still works ----------------------------
+const said = (list) => JSON.stringify(list); // JSON: the app runs in another vm realm
+
+test('a root turn.end while a sub-agent it launched still works is a pause; once nothing is left the task is finished', async () => {
+  const app = await start();
+  app.emit('agent-event', live({ kind: 'prompt', text: 'revisa el login' }));
+  app.emit('agent-event', live({ kind: 'subagent.start', tool: 'Explore', callId: 'agent-k1' }));
+  app.emit('agent-event', live()); // the root stops; its background sub-agent goes on
+  assert.equal(said(app.seen.paused), '[{"sessionId":"root-1","subagents":1,"processes":0}]');
+  assert.equal(said(app.seen.done), '[]', 'not announced as finished');
+  assert.equal(app.doneChimes(), 0, 'and no "done" sound');
+  app.emit('agent-event', live({ kind: 'subagent.end', tool: 'Explore', callId: 'agent-k1' }));
+  app.emit('agent-event', live()); // the turn that woke up for its result ends with nothing pending
+  assert.equal(said(app.seen.done), '[{"sessionId":"root-1"}]');
+  assert.equal(app.doneChimes(), 1);
+  assert.equal(app.seen.paused.length, 1);
+
+  // an agent whose sub-agents are sessions of their own: the child still at work pauses its parent
+  const shell = (over) => live({ source: 'gentle-shell', sessionId: 'gs-root', ...over });
+  app.emit('agent-event', shell({ kind: 'prompt', text: 'reparte el trabajo' }));
+  app.emit('agent-event', shell({ kind: 'prompt', text: 'tu parte', sessionId: 'gs-child', parentSessionId: 'gs-root' }));
+  app.emit('agent-event', shell());
+  assert.equal(said(app.seen.paused.slice(1)), '[{"sessionId":"gs-root","subagents":1,"processes":0}]');
+  assert.equal(app.seen.done.length, 1, 'the parent is not finished while its child works');
+});
+
+test('a root turn.end after launching a background process in that turn is a pause; the next turn starts the count again', async () => {
+  const app = await start();
+  app.emit('agent-event', live({ kind: 'prompt', text: 'levanta el servidor' }));
+  app.emit('agent-event', live({ kind: 'tool.start', tool: 'Bash', callId: 'c1', text: '{"command":"npm run dev","run_in_background":true}' }));
+  app.emit('agent-event', live({ kind: 'tool.end', tool: 'Bash', callId: 'c1' }));
+  app.emit('agent-event', live());
+  assert.equal(said(app.seen.paused), '[{"sessionId":"root-1","subagents":0,"processes":1}]');
+  assert.equal(said(app.seen.done), '[]');
+  assert.equal(app.doneChimes(), 0);
+  // the next turn launches nothing of its own (a sub-agent's launch is not the root's): it is a finished task
+  app.emit('agent-event', live({ kind: 'tool.start', tool: 'Bash', callId: 'c2', text: '{"command":"ls","run_in_background":false}' }));
+  app.emit('agent-event', live({ kind: 'tool.end', tool: 'Bash', callId: 'c2' }));
+  app.emit('agent-event', live({ kind: 'tool.start', tool: 'Bash', callId: 'c3', actor: 'Explore', actorId: 'kid', text: '{"command":"sleep 99","run_in_background":true}' }));
+  app.emit('agent-event', live({ kind: 'tool.end', tool: 'Bash', callId: 'c3', actor: 'Explore', actorId: 'kid' }));
+  app.emit('agent-event', live());
+  assert.equal(said(app.seen.done), '[{"sessionId":"root-1"}]');
+  assert.equal(app.doneChimes(), 1);
+  assert.equal(app.seen.paused.length, 1);
+});
+
+test('a root turn.end with nothing pending still sounds "done" and tells the AETHER view exactly once', async () => {
+  const app = await start();
+  app.emit('agent-event', live({ kind: 'prompt', text: 'hola' }));
+  app.emit('agent-event', live({ kind: 'tool.start', tool: 'Bash', callId: 'c1', text: '{"command":"npm test"}' }));
+  app.emit('agent-event', live({ kind: 'tool.end', tool: 'Bash', callId: 'c1' }));
+  app.emit('agent-event', live({ kind: 'subagent.start', tool: 'Explore', callId: 'agent-k1' }));
+  app.emit('agent-event', live({ kind: 'subagent.end', tool: 'Explore', callId: 'agent-k1' }));
+  app.emit('agent-event', live());
+  assert.equal(said(app.seen.done), '[{"sessionId":"root-1"}]');
+  assert.equal(app.doneChimes(), 1);
+  assert.equal(said(app.seen.paused), '[]');
 });

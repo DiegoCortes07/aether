@@ -34,8 +34,8 @@
         if (last && last.type === 'steps') last.items.push(m); else cur.parts.push({ type: 'steps', items: [m] });
         cur.steps++;
         if (m.kind === 'tool-bad') cur.failed++;
-      } else if (m.kind === 'done') {
-        // A root agent finished on its own: news in the thread, never the answer to the user's turn.
+      } else if (m.kind === 'done' || m.kind === 'paused') {
+        // A root agent finished (or only paused) on its own: news in the thread, never the answer to the user's turn.
         cur.parts.push({ type: 'msg', m });
       } else {
         cur.parts.push({ type: 'msg', m });
@@ -122,6 +122,34 @@
     return out;
   }
 
+  // ---- a confirmation read as a card: its parts apart, and how it is answered ------------------------------------------
+  const PART_KINDS = new Set(['action', 'prompt', 'data']);
+  // How the engine closes the question of something dangerous. Anchored at the end, where only the engine writes: the
+  // text of a task or of an agent's screen, quoted earlier in the same sentence, can never pass for the phrase.
+  const PHRASE_ASKED = /Para autorizarlo escribe exactamente ([^.;«»\n]{1,60}); o «no» para cancelar\.$/;
+
+  /**
+   * What the card of a `confirm` event shows, without touching the DOM. `parts` come apart from the engine (the action,
+   * the text that will be sent with who receives it, lines quoted from a screen or from git); an event without them is
+   * one action paragraph, its `what`. `fold` is the sentence AETHER says right after the card and the card already
+   * covers: empty when there is none, or when it holds the phrase to type and the card could not read it from there.
+   * -> { title, dangerous, reasons: [text], parts: [{ kind: 'action' | 'prompt' | 'data', label, text }], phrase, fold }
+   */
+  function confirmCard(e) {
+    const str = (v) => (typeof v === 'string' ? v : '');
+    const dangerous = Array.isArray(e.danger) && e.danger.length > 0;
+    const given = (Array.isArray(e.parts) ? e.parts : [])
+      .filter((p) => p && typeof p === 'object' && str(p.text))
+      .map((p) => ({ kind: PART_KINDS.has(p.kind) ? p.kind : 'action', label: str(p.label), text: p.text }));
+    const question = str(e.question);
+    const phrase = dangerous ? (PHRASE_ASKED.exec(question) || [])[1] || '' : '';
+    return {
+      title: str(e.title), dangerous, reasons: dangerous ? e.danger.map(str).filter(Boolean) : [],
+      parts: given.length ? given : [{ kind: 'action', label: '', text: str(e.what) }],
+      phrase, fold: dangerous && !phrase ? '' : question,
+    };
+  }
+
   /**
    * The chips under the input: what a copilot would offer next. Pure: the same scene gives the same chips, the
    * most pressing first, never more than five. `state` = { summary: buildScene().summary, session: selected card }.
@@ -172,6 +200,7 @@
       raw: new Map(), con: newConsoleState(),
       done: new Map(), // body id -> scene seconds when a root agent finished a task (the radar's badge)
       confirmTimer: null,
+      asked: '', // the sentence the open card already says: AETHER's next text is that same question, not shown twice
     };
     const later = deps.setTimeout || ((fn, ms) => setTimeout(fn, ms));
     const unlater = deps.clearTimeout || ((id) => clearTimeout(id));
@@ -179,9 +208,14 @@
     const ripple = () => { s.ripples.push((now() - s.started) / 1000); while (s.ripples.length > 4) s.ripples.shift(); };
     const button = (cls, text, onClick) => { const b = el('button', cls, text); b.type = 'button'; if (onClick) b.addEventListener('click', onClick); return b; };
 
-    /** opts.reply: a notice that answers the user (an error, a stop) and must not fold away with the steps. */
+    /**
+     * opts.reply: a notice that answers the user (an error, a stop) and must not fold away with the steps.
+     * opts.done / opts.paused / opts.confirm: what the card or row of that kind of message draws, kept beside its text.
+     */
     function addMessage(role, text, kind, opts) {
-      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply), at: now(), ...(opts && opts.done ? { done: opts.done } : {}) });
+      const drawn = {};
+      for (const key of ['done', 'paused', 'confirm']) if (opts && opts[key]) drawn[key] = opts[key];
+      s.thread.push({ id: ++s.seq, role, text, kind: kind || '', reply: !!(opts && opts.reply), at: now(), ...drawn });
       while (s.thread.length > 80) s.thread.shift();
       renderThread(role === 'user');
     }
@@ -254,6 +288,79 @@
       return card;
     }
 
+    /** A root agent that only paused: one muted line, never a card; the pause mark takes the agent's own colour. */
+    function pausedNode(m) {
+      const p = m.paused;
+      const row = el('div', 'ae-paused');
+      const hue = (s.raw.get(p.bodyId) || {}).hue;
+      if (hue && row.style && row.style.setProperty) row.style.setProperty('--hue', colors(hue));
+      const glyph = el('span', 'ae-paused-gl');
+      glyph.setAttribute('aria-hidden', 'true');
+      const text = el('span', 'ae-paused-text');
+      text.append(el('strong', 'ae-paused-who', p.label), p.status);
+      row.append(glyph, text);
+      if (m.at) row.append(el('time', 'ae-ans-time', clock(m.at)));
+      return row;
+    }
+
+    /** A text AETHER will send (to whom, above it) or lines it quotes: a labelled block of its own, scrolling inside when long. */
+    function quoteNode(p) {
+      const prompt = p.kind === 'prompt';
+      const label = p.label || (prompt ? 'Texto que se enviará' : 'Datos citados');
+      const box = el('figure', 'ae-cf-block');
+      box.dataset.kind = p.kind;
+      const body = prompt ? el('blockquote', 'ae-cf-prompt', p.text) : el('div', 'ae-cf-data');
+      if (!prompt) body.append(...p.text.replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\n').map((line) => el('div', 'ae-cf-row', line)));
+      body.tabIndex = 0; // a long text scrolls inside its block, so the keyboard has to reach it
+      body.setAttribute('role', 'group');
+      body.setAttribute('aria-label', label);
+      box.append(el('figcaption', 'ae-cf-label', label), body);
+      return box;
+    }
+
+    /**
+     * A confirmation as a card: what AETHER will do, each text it will send and each thing it quotes in a block of its
+     * own, why it is dangerous, and how to answer. Approving stays the user's typed words: the card has no control.
+     */
+    function confirmNode(m) {
+      const c = m.confirm;
+      const title = c.title || (c.dangerous ? 'Acción peligrosa' : 'Confirmación');
+      const card = el('article', 'ae-cf');
+      card.dataset.tone = c.dangerous ? 'danger' : 'ask';
+      card.setAttribute('aria-label', `${c.dangerous ? 'AETHER pide autorización para algo peligroso' : 'AETHER pide confirmación'}: ${title}`);
+      const glyph = el('span', 'ae-cf-gl', c.dangerous ? '!' : '?');
+      glyph.setAttribute('aria-hidden', 'true');
+      const head = el('div', 'ae-cf-head');
+      head.append(glyph, el('strong', 'ae-cf-title', title));
+      if (m.at) head.append(el('time', 'ae-ans-time', clock(m.at)));
+      card.append(head);
+      for (const p of c.parts) {
+        if (p.kind !== 'action') card.append(quoteNode(p));
+        else if (p.text) card.append(el('p', 'ae-cf-action', p.text));
+      }
+      if (c.dangerous) {
+        const why = el('div', 'ae-cf-danger');
+        why.append(el('span', 'ae-cf-label', 'Peligro'));
+        if (c.reasons.length) { const list = el('ul', 'ae-cf-reasons'); list.append(...c.reasons.map((r) => el('li', '', r))); why.append(list); }
+        card.append(why);
+      }
+      const how = el('p', 'ae-cf-how');
+      if (!c.dangerous) how.textContent = 'Responde sí o no.';
+      else if (c.phrase) how.append('Para autorizarlo escribe exactamente ', el('code', 'ae-cf-phrase', c.phrase), '; o «no» para cancelar.');
+      else how.textContent = 'Para autorizarlo escribe exactamente la frase que AETHER te pide; o «no» para cancelar.';
+      card.append(how);
+      return card;
+    }
+
+    /** One message of a turn, drawn by what it is: an answer, a finished or paused agent, a confirmation, or a plain line. */
+    function partNode(m, turn) {
+      if (m.role === 'aether' && !m.kind) return answerNode(m, turn);
+      if (m.kind === 'done' && m.done) return doneNode(m);
+      if (m.kind === 'paused' && m.paused) return pausedNode(m);
+      if (m.confirm) return confirmNode(m);
+      return msgNode(m);
+    }
+
     /** The one card a busy turn shows instead of its intermediate text: how far it got and the latest tool line. */
     function pendingNode(x) {
       const card = el('div', 'ae-pending-turn');
@@ -285,7 +392,7 @@
         const outside = s.outsideReads.get(x.key) || 0;
         if (outside) d.append(el('span', 'ae-outside-read', `leyó ${plural(outside, 'archivo', 'archivos')} fuera de tus proyectos`));
         x.parts.forEach((p, k) => {
-          if (p.type === 'msg') { d.append(p.m.role === 'aether' && !p.m.kind ? answerNode(p.m, x.key) : p.m.kind === 'done' && p.m.done ? doneNode(p.m) : msgNode(p.m)); return; }
+          if (p.type === 'msg') { d.append(partNode(p.m, x.key)); return; }
           const stepsId = `${x.key}:${k}`;
           const st = el('details', 'ae-steps');
           st.open = s.openSteps.get(stepsId) === true; // folded unless the user opened it: nothing moves while AETHER works
@@ -355,11 +462,16 @@
         }
       }
       else if (e.type === 'say') {
-        if (s.thread.at(-1)?.draft) s.thread.pop();
+        const drafted = !!s.thread.at(-1)?.draft;
+        if (drafted) s.thread.pop();
         const text = String(e.text || '');
         if (!text) return;
+        // The question of the open card, word for word: the card already says it, so it is not written again as the reply.
+        const repeated = !!s.asked && text === s.asked;
+        if (repeated || e.final) s.asked = ''; // said, or the turn ended on something else
         // Only the final text is the answer; anything said on the way is a step, folded, never drawn as the reply.
-        addMessage('aether', text, e.final ? '' : 'note');
+        if (!repeated) addMessage('aether', text, e.final ? '' : 'note');
+        else if (drafted) renderThread(false);
         if (e.final) speak(text);
       } else if (e.type === 'tool') {
         addMessage('aether', `${e.ok ? '✓' : '✕'} ${String(e.summary || e.tool || '')}`, e.ok ? 'tool' : 'tool-bad');
@@ -375,13 +487,16 @@
         const danger = Array.isArray(e.danger) && e.danger.length;
         s.confirming = true;
         renderChips();
-        addMessage('aether', danger ? `⚠ ${e.what}` : `¿${e.what}?`, danger ? 'confirm-danger' : 'confirm');
+        const card = confirmCard(e);
+        s.asked = card.fold;
+        addMessage('aether', danger ? `⚠ ${e.what}` : `¿${e.what}?`, danger ? 'confirm-danger' : 'confirm', { confirm: card });
         if (!danger) renderQuick();
         armExpiry(e.expiresAt);
       } else if (e.type === 'engine') {
         onEngine(e);
       } else if (e.type === 'cleared') {
         endConfirm();
+        s.asked = '';
         s.thread = []; s.openSteps.clear(); renderThread();
       }
     }
@@ -462,6 +577,7 @@
       if (ui.input) ui.input.value = '';
       if (ui.quick) { ui.quick.hidden = true; ui.quick.replaceChildren(); }
       endConfirm();
+      s.asked = ''; // a new turn: whatever AETHER says now is not the question of an older card
       setBusy(true);
       addMessage('user', value);
       setEntity('escuchando');
@@ -813,17 +929,42 @@
       }
     }
 
+    /** The root body of the scene that `info.sessionId` names, or null: what the app shell's news about an agent points at. */
+    function rootBody(info) {
+      const sessionId = info && typeof info.sessionId === 'string' ? info.sessionId : '';
+      if (!sessionId) return null;
+      // The view may be on another screen, with the scene of the last time it was drawn: read the sessions as they are now.
+      syncScene();
+      return s.scene.bodies.find((b) => (s.raw.get(b.id) || {}).sessionId === sessionId) || null;
+    }
+
+    /**
+     * Called by the app shell when a root agent ends a turn live while it still waits for sub-agents or for a background
+     * process it launched (`{ sessionId, subagents, processes }`): it is not finished, so there is no card and no radar
+     * mark, only one quiet status row, rewritten in place while it is still the newest thing in the thread.
+     */
+    function taskPaused(info) {
+      const body = rootBody(info);
+      if (!body) return;
+      const count = (v) => (Number.isSafeInteger(v) && v > 0 ? v : 0);
+      const subs = count(info.subagents), procs = count(info.processes);
+      const waits = [subs ? plural(subs, 'subagente', 'subagentes') : '', procs ? `${plural(procs, 'proceso', 'procesos')} en segundo plano` : ''].filter(Boolean).join(' y ');
+      const paused = { bodyId: body.id, label: body.label, status: ` en pausa${waits ? ` · espera ${waits}` : ''}` };
+      const text = paused.label + paused.status;
+      const last = s.thread.at(-1);
+      if (last && last.kind === 'paused' && last.paused && last.paused.bodyId === body.id) {
+        Object.assign(last, { text, paused, at: now() });
+        renderThread(false);
+      } else addMessage('aether', text, 'paused', { paused });
+    }
+
     /**
      * Called by the app shell when a root agent (never a sub-agent) ends a turn live. Marks it on the radar and says so in
      * the chat with a card of its own, so it is not lost among the plain lines. A session the radar does not show as a
      * root body is ignored: nothing to point at.
      */
     function taskDone(info) {
-      const sessionId = info && typeof info.sessionId === 'string' ? info.sessionId : '';
-      if (!sessionId) return;
-      // The view may be on another screen, with the scene of the last time it was drawn: read the sessions as they are now.
-      syncScene();
-      const body = s.scene.bodies.find((b) => (s.raw.get(b.id) || {}).sessionId === sessionId);
+      const body = rootBody(info);
       if (!body) return;
       s.done.set(body.id, (now() - s.started) / 1000);
       body.doneAt = s.done.get(body.id);
@@ -1083,6 +1224,8 @@
       answer(text) { return s.busy ? false : send(String(text || '')); }, // false: not sent (a turn is running), so the question stays open
       /** A root agent ended a task: `{ sessionId }`. A card in the chat and a badge on the radar. */
       taskDone,
+      /** A root agent stopped but still waits: `{ sessionId, subagents, processes }`. One quiet status row in the chat. */
+      taskPaused,
       /** A note from AETHER about an alert arrived: the drawer shows it, and the thread says so once. */
       refreshNotes() { if (ui.settings) ui.settings.refreshNotes(); },
       tick() { if (!s.mounted || !visible()) return; if (still()) frame(); },

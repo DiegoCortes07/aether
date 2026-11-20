@@ -2483,7 +2483,7 @@
     speech: { Recognition: window.SpeechRecognition || window.webkitSpeechRecognition || null, synth: window.speechSynthesis || null, Utterance: window.SpeechSynthesisUtterance || null, lang: 'es-ES' },
   }) : {
     mount(r) { r.replaceChildren(el('p', 'col-empty', 'AETHER necesita la aplicación de escritorio.')); },
-    update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {}, taskDone() {}, answer() { return false; },
+    update() {}, tick() {}, onEvent() {}, ask() {}, refreshNotes() {}, taskDone() {}, taskPaused() {}, answer() { return false; },
   };
   views.aether = aetherView;
   // ===== the pending bar: the open question, fixed above the composer ==========================
@@ -3020,6 +3020,49 @@
     };
   })();
 
+  // ---- paused or finished: what the end of a root agent's turn means ------------------------------------------------
+  // A root agent also "stops" while a sub-agent or a background process it launched keeps working, and stops again when
+  // that wakes it up: neither is a finished task. Sub-agents are read from the store. A background process leaves no
+  // record but the input of the tool.start that launched it, so those are counted per root session, one turn at a time.
+  const BG_LAUNCH = /"run_in_background"\s*:\s*true/;
+  const SUBAGENT_TOOLS = new Set(['Agent', 'Task']); // launching one in the background starts a sub-agent: the store counts it
+  const MAX_BG_SESSIONS = 64, MAX_BG_CALLS = 32;
+  const bgLaunches = new Map(); // root session -> call ids it launched in the background in the turn in progress
+
+  /**
+   * Feeds the count with a live event of a root agent. The end of its turn (or of the session, or a failed turn) takes the
+   * entry away and answers how many background processes that turn launched; anything else answers 0.
+   */
+  function noteLaunch(ev) {
+    const key = JSON.stringify([ev.agent, ev.source || '', ev.sessionId]);
+    if (ev.kind === 'turn.end' || ev.kind === 'session.end' || ev.kind === 'error') {
+      const n = bgLaunches.get(key)?.size || 0;
+      bgLaunches.delete(key);
+      return n;
+    }
+    if (ev.kind !== 'tool.start' || SUBAGENT_TOOLS.has(ev.tool) || typeof ev.text !== 'string' || !BG_LAUNCH.test(ev.text)) return 0;
+    const calls = bgLaunches.get(key) || new Set();
+    bgLaunches.delete(key); // back in as the newest: the oldest session is the one dropped when there are too many
+    bgLaunches.set(key, calls);
+    if (calls.size < MAX_BG_CALLS) calls.add(ev.callId || ev.id);
+    while (bgLaunches.size > MAX_BG_SESSIONS) bgLaunches.delete(bgLaunches.keys().next().value);
+    return 0;
+  }
+
+  /**
+   * Pure: what a root agent still waits for when its turn ends. `open` are the feed items of its agent still running,
+   * `sessions` every known session as { parentSessionId, state }, `launches` the background processes of that turn.
+   * The same sub-agent can show both ways (its start on the root and a session of its own), so those two are not added.
+   * -> { subagents, processes, paused }
+   */
+  function rootWaits({ sessionId, open, sessions, launches }) {
+    const started = open.filter((it) => it.tool === 'subagent' && it.status === 'pending' && it.sid === sessionId).length;
+    const children = sessions.filter((c) => c.parentSessionId === sessionId && (c.state === 'active' || c.state === 'waiting')).length;
+    const subagents = Math.max(started, children);
+    const processes = launches > 0 ? launches : 0;
+    return { subagents, processes, paused: subagents + processes > 0 };
+  }
+
   /** Live events only. Attention beats everything: it also sounds while the view is paused. */
   let attentionAt = 0; // when the last "needs you" sound played; 0 when nothing waits
   function notifyLive(ev, pausedNow) {
@@ -3027,9 +3070,17 @@
     const ts = typeof ev.ts === 'number' ? (ev.ts < 1e11 ? ev.ts * 1000 : ev.ts) : Date.now();
     if (Date.now() - ts > 60000) return; // minutes old: a replay, not news
     if (ev.kind === 'permission.request') { chime.play('attention'); attentionAt = Date.now(); return; }
-    if (pausedNow || ev.actor || ev.actorId || ev.parentSessionId) return; // sub-agents and paused views stay quiet
-    if (ev.kind === 'turn.end') { chime.play('done'); aetherView.taskDone({ sessionId: ev.sessionId }); }
-    else if (ev.kind === 'error') chime.play('fail');
+    if (ev.actor || ev.actorId || ev.parentSessionId) return; // sub-agents stay quiet
+    const launches = noteLaunch(ev); // also while the view is paused: the agent's turn goes on all the same
+    if (pausedNow) return; // a paused view stays quiet
+    if (ev.kind === 'turn.end') {
+      const waits = rootWaits({
+        sessionId: ev.sessionId, launches, open: [...(store.get(ev.agent)?.open.values() || [])],
+        sessions: [...store.values()].flatMap((a) => [...a.sessions.values()]).filter((c) => c.parentSessionId).map((c) => ({ parentSessionId: c.parentSessionId, state: effectiveState(c) })),
+      });
+      if (waits.paused) aetherView.taskPaused({ sessionId: ev.sessionId, subagents: waits.subagents, processes: waits.processes });
+      else { chime.play('done'); aetherView.taskDone({ sessionId: ev.sessionId }); }
+    } else if (ev.kind === 'error') chime.play('fail');
   }
   const pendingAsks = () => [...store.values()].reduce((n, a) => n + a.perms.filter((p) => !p.resolved).length, 0);
   const baseTitle = document.title || 'Aether';
@@ -3063,7 +3114,7 @@
       a.sessions.clear(); a.total = 0; a.feed = []; a.open.clear(); a.perms = []; a.stats = newStats(); a.replay = null;
     }
     seen.clear(); buffered = []; firstTs = null; usageHist.clear();
-    bfOpen.clear(); bfTurn.clear(); sessionHistory.reset();
+    bfOpen.clear(); bfTurn.clear(); bgLaunches.clear(); sessionHistory.reset();
     views[current]?.mount($('view'));
   }
 
