@@ -16,7 +16,7 @@ impl Provider for Canned {
         if self.fail.load(Ordering::SeqCst) { return Err(AssistantError::new("network", "sin red hacia el proveedor")); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "canned".into() })
+        Ok(ProviderReply { response: r, model: "canned".into(), usage: None })
     }
 }
 

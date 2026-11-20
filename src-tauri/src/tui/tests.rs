@@ -2202,7 +2202,7 @@ impl crate::assistant::Provider for Silent {
     fn model(&self) -> String { "silent".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "silent".into(), usage: None })
     }
 }
 
@@ -2366,7 +2366,7 @@ impl crate::assistant::Provider for Held {
         while !self.0.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "held".into(), usage: None })
     }
 }
 
@@ -3203,7 +3203,7 @@ impl crate::assistant::Provider for CountingReadiness {
     fn model(&self) -> String { "counting".into() }
     fn readiness(&self) -> Result<(), String> { self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(()) }
     fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
-        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into() })
+        Ok(crate::assistant::ProviderReply { response: r#"{"say":"ok"}"#.into(), model: "counting".into(), usage: None })
     }
 }
 
@@ -5232,7 +5232,7 @@ mod terminal_management {
         fn readiness(&self) -> Result<(), String> { Ok(()) }
         fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+            Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into(), usage: None })
         }
     }
 

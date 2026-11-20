@@ -57,6 +57,7 @@ fn snapshot()->Vec<(PathBuf,u64,Vec<u8>)> {
     }
     let mut out=vec![];walk(&root().join("sources"),&mut out);out
 }
+// Current-tree compatibility: this mock reports no usage. The previously verified hash refers to the historical revision.
 struct Mock { replies:Mutex<VecDeque<String>>,prompts:Mutex<Vec<String>> }
 impl Provider for Mock {
     fn name(&self)->&'static str{"synthetic"} fn model(&self)->String{"canned".into()}
@@ -64,7 +65,7 @@ impl Provider for Mock {
     fn run(&self,p:&str,_:&AtomicBool,l:&Limits)->Result<ProviderReply,AssistantError>{
         assert!(p.len()<=l.input_bytes);assert_eq!(p.matches("</tool_results>").count(),1);
         self.prompts.lock().unwrap().push(p.into());
-        Ok(ProviderReply{response:self.replies.lock().unwrap().pop_front().expect("exactly two canned replies"),model:"canned".into()})
+        Ok(ProviderReply{response:self.replies.lock().unwrap().pop_front().expect("exactly two canned replies"),model:"canned".into(),usage:None})
     }
 }
 // Production public path: Assistant::complete -> Aether::say -> default source store -> NEXT prompt.

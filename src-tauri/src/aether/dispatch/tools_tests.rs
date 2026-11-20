@@ -24,7 +24,7 @@ impl Provider for Script {
     fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "script".into() })
+        Ok(ProviderReply { response: r, model: "script".into(), usage: None })
     }
 }
 

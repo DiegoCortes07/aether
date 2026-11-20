@@ -30,6 +30,12 @@ fn sse_wire_preserves_json_usage_and_content_only() {
     assert_eq!(spend.since(0).input, 9);
     assert_eq!(spend.since(0).output, 4);
     assert_eq!(spend.snapshot(0).last_request.unwrap().request_body_bytes, seen[0].3.len());
+    let rows = spend.usage_log().by_provider(0);
+    assert_eq!(rows.len(), 1);
+    let totals = &rows[0].totals;
+    assert_eq!((rows[0].provider.as_str(), rows[0].model.as_str(), totals.calls, totals.usage),
+        ("deepseek", p.model().as_str(), 1, reply.usage.unwrap()));
+    assert_eq!((totals.usage.input, totals.usage.cache_read), (Some(9), None));
 }
 
 #[test]
@@ -51,6 +57,7 @@ fn sse_invalid_tool_truncated_or_unfinished_stream_never_commits_spend() {
         let err = p.run_streaming(PROMPT,&AtomicBool::new(false),&limits(),&mut |s| chunks.push_str(s)).unwrap_err();
         assert_eq!((err.code,chunks.as_str()),(code,delivered));
         assert_eq!(spend.since(0).calls,0);
+        assert!(spend.usage_log().by_provider(0).is_empty());
     }
 }
 

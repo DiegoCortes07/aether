@@ -52,7 +52,7 @@ impl Provider for Streaming {
         assert_eq!(aether.say("busy request").unwrap_err().code, "busy");
         assert!(aether.latency().unwrap().first_chunk_ms.is_some());
         delta(r#""visible reply"}"#);
-        Ok(ProviderReply { response: r#"{"say":"visible reply"}"#.into(), model: "fixture".into() })
+        Ok(ProviderReply { response: r#"{"say":"visible reply"}"#.into(), model: "fixture".into(), usage: None })
     }
 }
 
@@ -110,7 +110,7 @@ impl Provider for Retrying {
         if self.calls.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
             Err(AssistantError::new("tool_use", "not stored"))
         } else {
-            Ok(ProviderReply { response: r#"{"calls":[{"tool":"unknown_fixture_tool","args":{}}]}"#.into(), model: "fixture".into() })
+            Ok(ProviderReply { response: r#"{"calls":[{"tool":"unknown_fixture_tool","args":{}}]}"#.into(), model: "fixture".into(), usage: None })
         }
     }
 }

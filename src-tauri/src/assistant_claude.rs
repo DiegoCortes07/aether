@@ -99,7 +99,7 @@ pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, Assi
         Some(m) if m.len() == 1 => m.keys().next().cloned().unwrap_or_else(|| requested.to_owned()),
         _ => requested.to_owned(),
     };
-    Ok(ProviderReply { response, model })
+    Ok(ProviderReply { response, model, usage: None })
 }
 
 impl Provider for ClaudeProvider {

@@ -36,16 +36,19 @@ pub(crate) struct Backend {
 
 impl Backend {
     pub fn new(input: Inputs, callbacks: Callbacks) -> Self {
+        // Every engine but DeepSeek (which records its own priced spend) is metered into the usage log that rides on the shared spend log.
+        let usage_log = input.spend.usage_log();
+        let meter = |p: Arc<dyn assistant::Provider>| assistant::usage::Metered::wrap(p, usage_log.clone());
         let assistant = Arc::new(assistant::Assistant::new(
-            input.store, input.primary, input.fallback, input.limits,
+            input.store, meter(input.primary), input.fallback.map(&meter), input.limits,
         ));
         if let Some(memory) = input.memory { assistant.set_memory(memory); }
         assistant.set_deepseek(Arc::new(DeepseekProvider::new(input.key_reader, input.spend)));
         // The Claude Code and Codex CLI engines (T4), for the desktop and the TUI alike. Unit tests never wire them: a test must not find a real CLI.
         #[cfg(not(test))]
         {
-            assistant.set_claude(Arc::new(crate::assistant_claude::ClaudeProvider::detect()));
-            assistant.set_openai(Arc::new(crate::assistant_codex::OpenAiProvider::detect()));
+            assistant.set_claude(meter(Arc::new(crate::assistant_claude::ClaudeProvider::detect())));
+            assistant.set_openai(meter(Arc::new(crate::assistant_codex::OpenAiProvider::detect())));
         }
         let jarvis = jarvis::Jarvis::new(assistant.clone(), callbacks.note);
         let _ = input.jarvis_slot.set(jarvis.clone());

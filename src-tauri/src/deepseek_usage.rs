@@ -54,6 +54,10 @@ pub struct Report {
     #[serde(flatten)]
     pub spend: Spend,
     pub aether: crate::assistant_deepseek::SpendSnapshot,
+    /// Unified usage of successful provider calls in this process and time window, including DeepSeek, grouped by provider
+    /// and configured model. `coverage` gives contributing calls per field; a null sum means no data (zero coverage) or
+    /// overflow (positive coverage). Legacy spend and diagnostics above are unchanged.
+    pub providers: Vec<crate::assistant::usage::ProviderUsage>,
 }
 
 pub struct Reader {
@@ -271,12 +275,13 @@ mod tests {
         let d = Dir::new();
         let log = crate::assistant_deepseek::SpendLog::new();
         log.add(5_000, crate::assistant_deepseek::Usage { cache_hit: 100, cache_miss: 50, output: 10 });
-        let report = Report { spend: d.reader().since(T0), aether: log.snapshot(0) };
+        let report = Report { spend: d.reader().since(T0), aether: log.snapshot(0), providers: log.usage_log().by_provider(0) };
         let v = serde_json::to_value(&report).unwrap();
-        for k in ["sinceMs", "calls", "costUsd", "cacheHitPercent", "aether"] { assert!(v.get(k).is_some(), "missing {k}"); }
+        for k in ["sinceMs", "calls", "costUsd", "cacheHitPercent", "aether", "providers"] { assert!(v.get(k).is_some(), "missing {k}"); }
         let mut aether = v["aether"].as_object().unwrap().clone();
         assert_eq!(aether.remove("lastRequest"), Some(Value::Null), "legacy log rows have no diagnostics");
         assert_eq!(Value::Object(aether), serde_json::to_value(log.since(0)).unwrap());
+        assert_eq!(v["providers"], serde_json::json!([]), "legacy-only spend is not provider usage");
         assert_eq!(v["aether"]["calls"], 1);
         assert_eq!(v["aether"]["input"], 150);
         assert_eq!(v["aether"]["output"], 10);

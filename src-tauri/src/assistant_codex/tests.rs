@@ -20,7 +20,7 @@ fn stream(lines: &[String]) -> Vec<u8> { lines.join("\n").into_bytes() }
 #[test]
 fn a_completed_turn_with_only_messages_and_reasoning_is_the_answer() {
     let ok = stream(&[started(), line(serde_json::json!({"type":"turn.started"})), item("reasoning", serde_json::json!({"text":"thinking"})), message("first"), message("  final answer  "), done()]);
-    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into() });
+    assert_eq!(parse_stream(&ok, "default").unwrap(), ProviderReply { response: "final answer".into(), model: "default".into(), usage: None });
 }
 
 #[test]

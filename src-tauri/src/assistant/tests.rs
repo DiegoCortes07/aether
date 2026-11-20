@@ -323,7 +323,7 @@ impl Provider for Fake {
             while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
             return Err(AssistantError::new("cancelled", "Cancelled"));
         }
-        self.reply.lock().unwrap().clone().map(|response| ProviderReply { response, model: self.model.into() })
+        self.reply.lock().unwrap().clone().map(|response| ProviderReply { response, model: self.model.into(), usage: None })
     }
 }
 
@@ -913,7 +913,7 @@ impl Provider for Seq {
         // The last reply repeats once the queue runs out.
         let mut queue = self.replies.lock().unwrap();
         let r = if queue.len() > 1 { queue.pop_front().unwrap() } else { queue.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "seq".into() })
+        Ok(ProviderReply { response: r, model: "seq".into(), usage: None })
     }
 }
 

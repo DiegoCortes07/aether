@@ -8,9 +8,12 @@
 //! provider that reports uncached input apart (Anthropic) is added up by its parser. Only counts live here: no prompt,
 //! no answer, no key and no provider text ever enters a row.
 
+use super::{Provider, ProviderReply};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Rows kept by one `UsageLog` (the oldest go first), like the DeepSeek spend log.
 const LOG_ROWS: usize = 4000;
@@ -152,9 +155,48 @@ impl UsageLog {
     }
 }
 
+/// Records successful, non-cancelled provider calls, before chat-envelope validation. Never wrap DeepSeek:
+/// it already records both its legacy spend and unified usage.
+pub struct Metered { inner: Arc<dyn Provider>, log: Arc<UsageLog> }
+
+impl Metered {
+    pub fn wrap(inner: Arc<dyn Provider>, log: Arc<UsageLog>) -> Arc<dyn Provider> { Arc::new(Self { inner, log }) }
+
+    fn account(&self, started: Instant, stop: &AtomicBool, reply: Result<ProviderReply, super::AssistantError>) -> Result<ProviderReply, super::AssistantError> {
+        reply.map(|mut reply| {
+            if stop.load(Ordering::SeqCst) { return reply; }
+            let usage = reply.usage.unwrap_or_default().with_elapsed(started.elapsed().as_millis() as u64);
+            self.log.record(self.inner.name(), &self.inner.model(), crate::deepseek_balance::now_ms(), usage);
+            reply.usage = Some(usage);
+            reply
+        })
+    }
+}
+
+impl Provider for Metered {
+    fn name(&self) -> &'static str { self.inner.name() }
+    fn model(&self) -> String { self.inner.model() }
+    fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
+    fn effort(&self) -> Option<String> { self.inner.effort() }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| Metered::wrap(p, self.log.clone())) }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| Metered::wrap(p, self.log.clone())) }
+
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &super::Limits) -> Result<ProviderReply, super::AssistantError> {
+        let started = Instant::now();
+        self.account(started, stop, self.inner.run(prompt, stop, limits))
+    }
+
+    fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &super::Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, super::AssistantError> {
+        let started = Instant::now();
+        self.account(started, stop, self.inner.run_streaming(prompt, stop, limits, on_delta))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::{AssistantError, Limits};
+    use std::sync::atomic::Ordering;
 
     fn usage(input: Option<u64>, output: Option<u64>, read: Option<u64>) -> Usage { Usage { input, output, cache_read: read, ..Usage::default() } }
 
@@ -244,4 +286,109 @@ mod tests {
         assert_eq!(log.by_provider(0).iter().map(|r| r.totals.calls).sum::<u64>(), LOG_ROWS as u64);
     }
 
+    struct Canned { model: String, reply: Option<ProviderReply> }
+    impl Provider for Canned {
+        fn name(&self) -> &'static str { "canned" }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Canned { model: model.into(), reply: self.reply.clone().map(|r| ProviderReply { model: model.into(), ..r }) }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            self.reply.clone().ok_or_else(|| AssistantError::new("provider", "falló"))
+        }
+    }
+
+    fn reply(usage: Option<Usage>) -> ProviderReply { ProviderReply { response: "{\"say\":\"x\"}".into(), model: "m".into(), usage } }
+
+    #[test]
+    fn a_metered_provider_counts_successful_calls_with_their_usage_and_measured_time() {
+        let log = Arc::new(UsageLog::default());
+        let stop = AtomicBool::new(false);
+        let p = Metered::wrap(Arc::new(Canned { model: "m".into(), reply: Some(reply(Some(usage(Some(10), Some(2), Some(4))))) }), log.clone());
+        let got = p.run("p", &stop, &Limits::default()).unwrap();
+        assert_eq!(got.response, "{\"say\":\"x\"}");
+        assert!(got.usage.unwrap().elapsed_ms.is_some());
+        let rows = log.by_provider(0);
+        assert_eq!((rows[0].provider.as_str(), rows[0].totals.calls, rows[0].totals.usage.cache_read), ("canned", 1, Some(4)));
+        // `with_model` keeps the accounting: the new provider writes to the same log under its own model.
+        let other = p.with_model("m2").unwrap();
+        other.run("p", &stop, &Limits::default()).unwrap();
+        assert_eq!(log.by_provider(0).iter().map(|r| r.model.as_str()).collect::<Vec<_>>(), ["m", "m2"]);
+        assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    struct LateSuccess;
+    impl Provider for LateSuccess {
+        fn name(&self) -> &'static str { "late" }
+        fn model(&self) -> String { "configured".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, stop: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            stop.store(true, Ordering::SeqCst);
+            Ok(reply(None))
+        }
+    }
+
+    #[test]
+    fn late_success_is_forwarded_exactly_without_accounting() {
+        let log = Arc::new(UsageLog::default());
+        let provider = Metered::wrap(Arc::new(LateSuccess), log.clone());
+        let got = provider.run("fixture", &AtomicBool::new(false), &Limits::default()).unwrap();
+        assert_eq!((got, log.by_provider(0)), (reply(None), vec![]));
+    }
+
+    #[derive(Clone)]
+    struct StreamModel { model: String, effort: Option<String> }
+    impl Provider for StreamModel {
+        fn name(&self) -> &'static str { "fixture" }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Err("fixture offline".into()) }
+        fn effort(&self) -> Option<String> { self.effort.clone() }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { model: model.into(), ..self.clone() }))
+        }
+        fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+            Some(Arc::new(Self { effort: Some(effort.into()), ..self.clone() }))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            Err(AssistantError::new("provider", "non-streaming fixture failure"))
+        }
+        fn run_streaming(&self, _: &str, _: &AtomicBool, _: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+            on_delta("one");
+            on_delta("two");
+            Ok(ProviderReply { model: "untrusted reply model".into(), ..reply(None) })
+        }
+    }
+
+    #[test]
+    fn streaming_rebuilds_preserve_callbacks_and_count_once_under_the_configured_model() {
+        let log = Arc::new(UsageLog::default());
+        let p = Metered::wrap(Arc::new(StreamModel { model: "original".into(), effort: None }), log.clone());
+        let chosen = p.with_model("rebuilt").unwrap().with_effort("high").unwrap();
+        assert_eq!((p.model(), p.effort()), ("original".into(), None));
+        assert_eq!(chosen.effort().as_deref(), Some("high"));
+        assert_eq!(chosen.readiness(), Err("fixture offline".into()));
+        let stop = AtomicBool::new(false);
+        assert_eq!(chosen.run("fixture", &stop, &Limits::default()).unwrap_err().message, "non-streaming fixture failure");
+        assert!(log.by_provider(0).is_empty());
+        let mut chunks = Vec::new();
+        let result = chosen.run_streaming("fixture", &stop, &Limits::default(), &mut |s| chunks.push(s.to_owned())).unwrap();
+        assert_eq!(chunks, ["one", "two"]);
+        assert_eq!(result.model, "untrusted reply model");
+        assert!(result.usage.unwrap().elapsed_ms.is_some());
+        assert_eq!(log.by_provider(0).into_iter().map(|r| (r.model, r.totals.calls)).collect::<Vec<_>>(), [("rebuilt".into(), 1)]);
+    }
+
+    #[test]
+    fn a_failed_answer_is_not_counted_and_a_reply_without_usage_is_a_call_with_no_tokens() {
+        let log = Arc::new(UsageLog::default());
+        let stop = AtomicBool::new(false);
+        let failing = Metered::wrap(Arc::new(Canned { model: "m".into(), reply: None }), log.clone());
+        assert_eq!(failing.run("p", &stop, &Limits::default()).unwrap_err().code, "provider");
+        assert!(log.by_provider(0).is_empty());
+        let silent = Metered::wrap(Arc::new(Canned { model: "m".into(), reply: Some(reply(None)) }), log.clone());
+        silent.run("p", &stop, &Limits::default()).unwrap();
+        let rows = log.by_provider(0);
+        assert_eq!((rows[0].totals.calls, rows[0].totals.reported, rows[0].totals.usage.input), (1, 0, None));
+    }
 }

@@ -99,7 +99,7 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
     // that completed with an answer is not a failed turn; an error item with no answer is still the error, never an empty reply.
     if errored && response.is_empty() { return Err(AssistantError::new("provider", "Codex informó un error")); }
     if response.is_empty() { return Err(AssistantError::new("invalid_response", "Codex terminó sin dar una respuesta")); }
-    Ok(ProviderReply { response, model: model.to_owned() })
+    Ok(ProviderReply { response, model: model.to_owned(), usage: None })
 }
 
 impl Provider for OpenAiProvider {

@@ -27,7 +27,7 @@ impl Provider for Seq {
         self.prompts.lock().unwrap().push(prompt.to_owned());
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "seq".into() })
+        Ok(ProviderReply { response: r, model: "seq".into(), usage: None })
     }
 }
 
@@ -84,7 +84,7 @@ impl Provider for Halt {
         self.started.store(true, Ordering::SeqCst);
         while !self.release.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
         if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "detenido")); }
-        Ok(ProviderReply { response: r#"{"say":"Hola."}"#.into(), model: "halt".into() })
+        Ok(ProviderReply { response: r#"{"say":"Hola."}"#.into(), model: "halt".into(), usage: None })
     }
 }
 
@@ -3026,7 +3026,7 @@ impl Provider for Flaky {
         if self.runs.fetch_add(1, Ordering::SeqCst) < self.fail {
             return Err(AssistantError::new(self.code, "AGY ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
         }
-        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "flaky".into() })
+        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "flaky".into(), usage: None })
     }
 }
 fn flaky_rig(p: &Arc<Flaky>) -> Rig {
@@ -3284,7 +3284,7 @@ impl Provider for PausedNative {
             self.release.lock().unwrap().recv().unwrap();
             return Err(AssistantError::new("tool_use", "sin herramientas nativas"));
         }
-        Ok(ProviderReply { response: r#"{"say":"old retry"}"#.into(), model: self.model() })
+        Ok(ProviderReply { response: r#"{"say":"old retry"}"#.into(), model: self.model(), usage: None })
     }
 }
 

@@ -391,7 +391,7 @@ mod tests {
             self.limits.lock().unwrap().push(limits.input_bytes);
             if !self.ready { return Err(AssistantError::new("no_key", "No hay una clave de DeepSeek guardada")); }
             match self.script.lock().unwrap().pop_front().unwrap_or(Ok("{\"say\":\"ok\"}")) {
-                Ok(text) => Ok(ProviderReply { response: text.into(), model: self.name.into() }),
+                Ok(text) => Ok(ProviderReply { response: text.into(), model: self.name.into(), usage: None }),
                 Err((code, message)) => Err(AssistantError::new(code, message)),
             }
         }
@@ -882,7 +882,7 @@ mod tests {
         }
         fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
             self.used.lock().unwrap().push(self.model.clone());
-            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone(), usage: None })
         }
     }
     fn swap_rig(engine: &str) -> (Assistant, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
@@ -1042,7 +1042,7 @@ mod tests {
         }
         fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
             self.used.lock().unwrap().push((self.model.clone(), self.effort.clone()));
-            Ok(ProviderReply { response: OK.into(), model: self.model.clone() })
+            Ok(ProviderReply { response: OK.into(), model: self.model.clone(), usage: None })
         }
     }
     type Used = Arc<Mutex<Vec<(String, Option<String>)>>>;

@@ -24,7 +24,7 @@ impl Provider for Counting {
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into() })
+        Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into(), usage: None })
     }
 }
 

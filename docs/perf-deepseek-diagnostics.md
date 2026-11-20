@@ -1,6 +1,6 @@
 # Measure the request DeepSeek actually receives
 
-The desktop spend snapshot now includes diagnostics for the latest accepted direct DeepSeek request in the selected time window. They measure the exact JSON body and full HTTP response time without changing the request, the spend calculation, or the UI.
+Use `aether.lastRequest` for one DeepSeek request, or `providers` for usage totals across successful provider calls. Both respect the selected time window. Neither changes legacy spend or pricing.
 
 ## Read the snapshot
 
@@ -16,9 +16,20 @@ The desktop spend snapshot now includes diagnostics for the latest accepted dire
 | `usage.cacheReadTokens`, `usage.cacheMissTokens` | DeepSeek's `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens`, if reported. |
 | `usage.cacheCreationTokens` | `null`: a cache miss is not a cache write count. |
 
-For any future display, label the sample **Last accepted request** and the timer **Full response time**. Render `null` or an absent field as `—` (unavailable) and preserve a reported `0` as `0`. Do not apply the cumulative accounting fallbacks to the sample or infer cache writes or TTFT. The desktop card still reads `calls` and `estUsd` (`ui/app.js:1396–1427`); TUI `/cost` still uses the original per-model totals (`src-tauri/src/tui/commands/conversation.rs:88–105`). Neither display is changed here.
+Label this sample **Last successful provider request** and its timer **Full response time**. A `null` or absent field is unavailable; a reported `0` is zero. Do not apply legacy billing fallbacks to the sample or infer cache writes or TTFT. Provider success precedes AETHER's JSON/DSML validation.
 
-The sample rides the same capped, in-memory 4,000-row spend log. Only accepted responses enter it. For historical compatibility, an accepted response without usage counts as a call but contributes zero to the missing totals; rejected, oversized, or malformed responses do not update spend. No prompt text, response text, or credentials are stored in the diagnostics.
+## Read the provider totals
+
+The additive `providers` array groups this process's successful calls at or after `sinceMs` by provider and configured model, including DeepSeek. `elapsedMs` here is the **sum** of measured times, not the latest response time. Each of the six usage fields has a contributing-call count in `coverage`:
+
+| Coverage and value | Meaning |
+| --- | --- |
+| Coverage equals `calls`, numeric value | All calls contributed, including any reported zeroes. |
+| Positive coverage below `calls`, numeric value | Partial total; missing calls contribute nothing. |
+| Zero coverage, `null` | No data for the field. |
+| Positive coverage, `null` | The sum overflowed; no numeric total is shown. |
+
+`cacheHitCalls` counts valid input/read pairs. `/cost` divides only those paired token totals, shows the pair coverage, and lists DeepSeek's peak-rate monetary estimate separately. The legacy `aether` fields still use their original billing fallbacks; legacy-only spend entries do not create provider rows. Each log is capped at 4,000 rows in memory. Diagnostics and usage contain no prompts, answers, or credentials.
 
 ## Streaming in chat
 
@@ -31,6 +42,6 @@ Aether chat requests `stream: true` and `stream_options.include_usage`. The clie
 
 ## Review and reproduce locally
 
-1. Follow `src-tauri/src/assistant_deepseek.rs:289–318`: serialize once, count that exact string, measure the completed HTTP operation, and record only after parsing succeeds.
-2. Follow `src-tauri/src/lib.rs:279–280` into `src-tauri/src/assistant_deepseek.rs:111–124`: the wrapper retains the five legacy fields and adds `lastRequest` to the desktop response only.
+1. In `assistant_deepseek.rs`, follow `complete`: it counts the exact serialized request, measures the HTTP operation, and records spend and unified usage at the same timestamp after provider success.
+2. In `lib.rs`, follow `get_deepseek_usage`: it reads the legacy fields, the latest sample, and the additive provider totals with the same time cut.
 3. From `src-tauri`, run `cargo test --locked --lib assistant_deepseek::` and `cargo test --locked --lib deepseek_usage::`. A loopback fixture compares repeat transmissions to the frozen pre-change JSON body (including non-ASCII text and escaped characters), then compares their byte length to the snapshot. Other fixtures distinguish omitted usage from zero and verify rejected responses retain the previous snapshot. The live smoke is ignored; these tests do not establish live cache hit rates, representative production token counts, or a latency improvement.

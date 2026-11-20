@@ -159,7 +159,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     }
     let response = result["response"].as_str().unwrap_or("").trim().to_owned();
     if response.is_empty() { return Err(AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta")); }
-    Ok(ProviderReply { response, model })
+    Ok(ProviderReply { response, model, usage: None })
 }
 
 struct AcpWorker {
@@ -326,7 +326,7 @@ impl AcpWorker {
         if !close_ok {
             return Err((AssistantError::new("provider", "AGY terminó con un error"), false));
         }
-        Ok(ProviderReply { response: trimmed.to_owned(), model: model.to_owned() })
+        Ok(ProviderReply { response: trimmed.to_owned(), model: model.to_owned(), usage: None })
     }
 
     fn close_session(&mut self, sid: &str, stop: &AtomicBool, limits: &Limits, used: &mut usize) -> bool {

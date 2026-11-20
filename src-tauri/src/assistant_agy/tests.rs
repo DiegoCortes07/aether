@@ -13,7 +13,7 @@ fn stream(lines: &[String]) -> Vec<u8> { lines.join("\n").into_bytes() }
 #[test]
 fn a_success_needs_the_restricted_agent_a_final_answer_and_no_tool_step() {
     let ok = stream(&[init(AGENT_NAME), step("user_input"), step("agent_response"), result("SUCCESS", "  answer  ")]);
-    assert_eq!(parse_stream(&ok).unwrap(), ProviderReply { response: "answer".into(), model: "m-1".into() });
+    assert_eq!(parse_stream(&ok).unwrap(), ProviderReply { response: "answer".into(), model: "m-1".into(), usage: None });
 }
 
 #[test]

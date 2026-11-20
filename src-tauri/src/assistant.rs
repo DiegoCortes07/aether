@@ -971,7 +971,7 @@ pub fn validate_answer(response: &str, refs: &[RefInfo]) -> Result<Answer, Assis
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderReply { pub response: String, pub model: String }
+pub struct ProviderReply { pub response: String, pub model: String, pub usage: Option<usage::Usage> }
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;

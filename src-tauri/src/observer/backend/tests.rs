@@ -11,7 +11,7 @@ impl assistant::Provider for FakeProvider {
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, prompt: &str, _: &AtomicBool, _: &assistant::Limits) -> Result<ProviderReply, AssistantError> {
         self.0.lock().unwrap().push(prompt.into());
-        Ok(ProviderReply { response: r#"{"say":"fixture answer"}"#.into(), model: self.model() })
+        Ok(ProviderReply { response: r#"{"say":"fixture answer"}"#.into(), model: self.model(), usage: None })
     }
 }
 

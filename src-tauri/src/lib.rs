@@ -277,7 +277,11 @@ fn get_claude_usage_status(state: tauri::State<AppState>) -> ClaudeUsageStatus {
 /// runs off the main thread.
 #[tauri::command(async)]
 fn get_deepseek_usage(state: tauri::State<AppState>, since_ms: u64) -> deepseek_usage::Report {
-    deepseek_usage::Report { spend: state.deepseek_usage.since(since_ms), aether: state.aether_spend.snapshot(since_ms) }
+    deepseek_usage::Report {
+        spend: state.deepseek_usage.since(since_ms),
+        aether: state.aether_spend.snapshot(since_ms),
+        providers: state.aether_spend.usage_log().by_provider(since_ms),
+    }
 }
 
 /// Which engine AETHER thinks with, whether it may fall back, and who answers right now.

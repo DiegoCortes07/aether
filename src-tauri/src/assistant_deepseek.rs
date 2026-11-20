@@ -6,6 +6,7 @@
 //! Spanish sentences; nothing the server sends back is shown, and the key never appears in any of them.
 
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
+use crate::assistant::usage::Usage as Reported;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,18 +48,8 @@ struct RequestDiagnostics {
     prompt_bytes: usize,
     elapsed_ms: u64,
     ttft_ms: Option<u64>,
-    usage: ReportedUsage,
-}
-
-/// Only the provider's reported counts, without the legacy spend fallbacks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReportedUsage {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    cache_miss_tokens: Option<u64>,
-    cache_creation_tokens: Option<u64>,
+    /// Only the provider's reported counts (the unified `Usage`), without the legacy spend fallbacks.
+    usage: Reported,
 }
 
 struct SpendRow {
@@ -70,7 +61,7 @@ struct SpendRow {
 
 /// Every answer's usage with its time (bounded). Kept apart from the Gentle Shell sessions' spend.
 #[derive(Default)]
-pub struct SpendLog { rows: Mutex<Vec<SpendRow>> }
+pub struct SpendLog { rows: Mutex<Vec<SpendRow>>, usage: Arc<crate::assistant::usage::UsageLog> }
 
 /// Peak-hour prices of DeepSeek's pricing page (https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13), USD per
 /// million tokens: (cache hit, cache miss, output). Off-peak is half of that, so these are an upper bound. A model the table
@@ -84,6 +75,9 @@ fn peak_rates(model: &str) -> (f64, f64, f64) {
 
 impl SpendLog {
     pub fn new() -> Self { Self::default() }
+
+    /// Unified provider usage, including DeepSeek, shared by every client that uses this spend log.
+    pub fn usage_log(&self) -> Arc<crate::assistant::usage::UsageLog> { self.usage.clone() }
 
     /// One answer of the default model (`MODEL`).
     pub fn add(&self, ts: u64, usage: Usage) { self.add_for(MODEL, ts, usage); }
@@ -193,7 +187,7 @@ pub fn parse_answer(body: &str) -> Result<(String, Usage), AssistantError> {
     parse_answer_with_usage(body).map(|(content, usage, _)| (content, usage))
 }
 
-fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage), AssistantError> {
+fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, Reported), AssistantError> {
     let v: Value = serde_json::from_str(body).map_err(|_| invalid())?;
     let choice = &v["choices"][0];
     let message = &choice["message"];
@@ -215,18 +209,21 @@ fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage),
     Ok((content.to_owned(), usage, reported))
 }
 
-fn parse_usage(value: &Value) -> (Usage, ReportedUsage) {
+/// The provider's own counts as the unified `Reported` (what it did not say stays `None`) next to the billing split `Usage` the spend
+/// log prices, which falls back to zeros and to the whole prompt as a miss.
+fn parse_usage(value: &Value) -> (Usage, Reported) {
     let n = |k: &str| value[k].as_u64();
-    let reported = ReportedUsage {
-        input_tokens: n("prompt_tokens"),
-        output_tokens: n("completion_tokens"),
-        cache_read_tokens: n("prompt_cache_hit_tokens"),
-        cache_miss_tokens: n("prompt_cache_miss_tokens"),
-        cache_creation_tokens: None, // DeepSeek reports misses, not cache writes.
+    let reported = Reported {
+        input: n("prompt_tokens"),
+        output: n("completion_tokens"),
+        cache_read: n("prompt_cache_hit_tokens"),
+        cache_miss: n("prompt_cache_miss_tokens"),
+        cache_write: None, // DeepSeek reports misses, not cache writes.
+        elapsed_ms: None,
     };
-    let output = reported.output_tokens.unwrap_or(0);
-    let usage = match (reported.cache_read_tokens, reported.cache_miss_tokens) {
-        (None, None) => Usage { cache_hit: 0, cache_miss: reported.input_tokens.unwrap_or(0), output },
+    let output = reported.output.unwrap_or(0);
+    let usage = match (reported.cache_read, reported.cache_miss) {
+        (None, None) => Usage { cache_hit: 0, cache_miss: reported.input.unwrap_or(0), output },
         (hit, miss) => Usage { cache_hit: hit.unwrap_or(0), cache_miss: miss.unwrap_or(0), output },
     };
     (usage, reported)
@@ -312,7 +309,7 @@ impl Provider for DeepseekProvider {
     }
 }
 
-type Answer = (String, Usage, ReportedUsage);
+type Answer = (String, Usage, Reported);
 enum Update { Content(String), Finished(Result<(Answer, u64), AssistantError>) }
 
 impl DeepseekProvider {
@@ -368,10 +365,12 @@ impl DeepseekProvider {
             prompt_bytes: prompt.len(),
             elapsed_ms,
             ttft_ms: None, // Content fragments are not provider token timestamps; see Aether::latency.
-            usage: reported_usage,
+            usage: reported_usage.with_elapsed(elapsed_ms),
         };
-        self.spend.record(&self.model, crate::deepseek_balance::now_ms(), usage, Some(diagnostics));
-        Ok(ProviderReply { response, model: self.model.clone() })
+        let ts = crate::deepseek_balance::now_ms();
+        self.spend.record(&self.model, ts, usage, Some(diagnostics));
+        self.spend.usage.record(self.name(), &self.model, ts, diagnostics.usage);
+        Ok(ProviderReply { response, model: self.model.clone(), usage: Some(diagnostics.usage) })
     }
 }
 
@@ -484,7 +483,7 @@ mod tests {
         assert_eq!(last.get("ttftMs"), Some(&Value::Null));
         assert_eq!(last["usage"], json!({
             "inputTokens": 1000, "outputTokens": 50, "cacheReadTokens": 800,
-            "cacheMissTokens": 200, "cacheCreationTokens": null,
+            "cacheMissTokens": 200, "cacheCreationTokens": null, "elapsedMs": last["elapsedMs"],
         }));
         let empty_window = serde_json::to_value(spend.snapshot(u64::MAX)).unwrap();
         assert_eq!(empty_window.get("lastRequest"), Some(&Value::Null));
@@ -512,7 +511,7 @@ mod tests {
             assert_eq!(snapshot["lastRequest"]["usage"], json!({
                 "inputTokens": expected[0], "outputTokens": expected[1],
                 "cacheReadTokens": expected[2], "cacheMissTokens": expected[3],
-                "cacheCreationTokens": null,
+                "cacheCreationTokens": null, "elapsedMs": snapshot["lastRequest"]["elapsedMs"],
             }));
         }
     }

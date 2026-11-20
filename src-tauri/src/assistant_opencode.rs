@@ -118,7 +118,7 @@ impl Provider for OpenCodeProvider {
             .args(["run", "--standalone", "--agent", AGENT_NAME, "--model", &self.model, "--format", "json"])
             .current_dir(&self.workspace);
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
-            Ok(out) => parse_stream(&out.bytes).map(|response| ProviderReply { response, model: self.model.clone() }),
+            Ok(out) => parse_stream(&out.bytes).map(|response| ProviderReply { response, model: self.model.clone(), usage: None }),
             Err(Failure::Stopped) => Err(AssistantError::new("cancelled", "Cancelado")),
             Err(Failure::Timeout) => Err(AssistantError::new("timeout", "OpenCode no respondió dentro del límite de tiempo")),
             Err(Failure::Oversize) => Err(AssistantError::new("oversize", "OpenCode produjo más salida que el límite configurado")),

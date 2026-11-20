@@ -25,7 +25,7 @@ impl Provider for Script {
         while self.hold.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
-        Ok(ProviderReply { response: r, model: "script".into() })
+        Ok(ProviderReply { response: r, model: "script".into(), usage: None })
     }
 }
 

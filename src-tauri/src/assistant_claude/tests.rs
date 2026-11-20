@@ -14,7 +14,7 @@ fn result_json(extra: Value) -> String {
 
 #[test]
 fn a_one_turn_result_is_the_answer_and_names_the_model_the_cli_used() {
-    assert_eq!(parse_output(result_json(serde_json::json!({})).as_bytes(), "sonnet").unwrap(), ProviderReply { response: "answer".into(), model: "claude-sonnet-x".into() });
+    assert_eq!(parse_output(result_json(serde_json::json!({})).as_bytes(), "sonnet").unwrap(), ProviderReply { response: "answer".into(), model: "claude-sonnet-x".into(), usage: None });
     let bare = result_json(serde_json::json!({"modelUsage": null}));
     assert_eq!(parse_output(bare.as_bytes(), "sonnet").unwrap().model, "sonnet", "without usage the requested model is reported");
     let array = format!("[{{\"type\":\"system\",\"subtype\":\"init\"}},{}]", result_json(serde_json::json!({})));

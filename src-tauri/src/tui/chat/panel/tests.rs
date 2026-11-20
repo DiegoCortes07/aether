@@ -714,7 +714,7 @@ impl Provider for Canned {
     fn model(&self) -> String { "canned".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
-        Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into() })
+        Ok(ProviderReply { response: self.0.to_owned(), model: "canned".into(), usage: None })
     }
 }
 
