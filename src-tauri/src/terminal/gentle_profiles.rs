@@ -3,6 +3,7 @@
 //! orchestrator flags and a normalized whole-profile snapshot for the per-launch session binding.
 
 use super::protocol::TermError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ const NAME_MAX: usize = 64;
 /// The profile entry that holds the model Gentle Shell gives its workers.
 const WORKER_KEY: &str = "gentle-ai-worker";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileInfo {
     pub name: String,
     pub orchestrator_model: Option<String>,

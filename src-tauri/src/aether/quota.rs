@@ -107,6 +107,120 @@ fn span(ms: u64) -> String {
     }
 }
 
+/// Threshold at or below which a provider's remaining quota is considered low/exhausted (`falta cuota`).
+pub const LOW_QUOTA_PERCENT: f64 = 15.0;
+
+/// Minimum remaining quota percentage (`0.0..=100.0`) per provider, or `None` when no reading was reported (`sin datos`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct QuotaRemaining {
+    pub claude: Option<f64>,
+    pub codex: Option<f64>,
+    pub agy: Option<f64>,
+    pub deepseek: Option<f64>,
+}
+
+impl QuotaRemaining {
+    pub fn remaining(&self, agent: Agent) -> Option<f64> {
+        match agent {
+            Agent::Claude => self.claude,
+            Agent::Codex => self.codex,
+            Agent::Agy => self.agy,
+            Agent::Deepseek => self.deepseek,
+            Agent::Opencode => None,
+        }
+    }
+
+    /// True only when the provider reported an active limit at or below [`LOW_QUOTA_PERCENT`]; `sin datos` (`None`) is never exhausted.
+    pub fn is_exhausted(&self, agent: Agent) -> bool {
+        self.remaining(agent).is_some_and(|pct| pct <= LOW_QUOTA_PERCENT)
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.claude.is_some() || self.codex.is_some() || self.agy.is_some() || self.deepseek.is_some()
+    }
+}
+
+/// Computes remaining quota percentage per provider from live `PlanUsage` readings.
+pub fn remaining_from_usage(usage: &[PlanUsage], now: u64) -> QuotaRemaining {
+    let min_for = |agent: Agent| -> Option<f64> {
+        let u = usage.iter().find(|u| u.agent == agent)?;
+        u.windows
+            .iter()
+            .filter(|w| w.used_percent.is_finite())
+            .map(|w| {
+                if w.resets_at.is_some_and(|t| t <= now) {
+                    100.0
+                } else {
+                    (100.0 - w.used_percent).clamp(0.0, 100.0)
+                }
+            })
+            .reduce(f64::min)
+    };
+    QuotaRemaining {
+        claude: min_for(Agent::Claude),
+        codex: min_for(Agent::Codex),
+        agy: min_for(Agent::Agy),
+        deepseek: min_for(Agent::Deepseek),
+    }
+}
+
+/// Extracts [`QuotaRemaining`] from the rendered `brief` section (or custom quota text wired via `set_quota_source`).
+pub fn remaining_from_brief(text: &str) -> QuotaRemaining {
+    let mut out = QuotaRemaining::default();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        let Some((head, tail)) = trimmed.split_once(':') else { continue };
+        let prefix = head.split_once(" · ").map_or(head, |(p, _)| p).trim();
+        let slot = match prefix {
+            "Claude Code" | "Claude" => &mut out.claude,
+            "Codex" | "OpenAI" => &mut out.codex,
+            "Antigravity" | "Gemini" => &mut out.agy,
+            "DeepSeek" => &mut out.deepseek,
+            _ => continue,
+        };
+        if tail.contains("sin datos") {
+            continue;
+        }
+        if tail.contains("ventana reiniciada") {
+            *slot = Some(slot.map_or(100.0, |prev: f64| prev.min(100.0)));
+            continue;
+        }
+        if let Some(pct_str) = tail.trim().strip_suffix("usado").or_else(|| tail.contains("usado").then(|| tail.split("usado").next().unwrap_or(""))) {
+            if let Some(num_str) = pct_str.trim().strip_suffix('%') {
+                let token = num_str.split_whitespace().last().unwrap_or("");
+                if let Ok(used) = token.parse::<f64>() {
+                    if used.is_finite() {
+                        let rem = (100.0 - used).clamp(0.0, 100.0);
+                        *slot = Some(slot.map_or(rem, |prev: f64| prev.min(rem)));
+                    }
+                }
+            }
+            continue;
+        }
+        for segment in tail.split(';') {
+            let seg = segment.trim();
+            if let Some(after_resta) = seg.split("resta ").nth(1) {
+                let num_token = after_resta.split('%').next().unwrap_or("").trim();
+                if let Ok(rem) = num_token.parse::<f64>() {
+                    if rem.is_finite() {
+                        let clamped = rem.clamp(0.0, 100.0);
+                        *slot = Some(slot.map_or(clamped, |prev: f64| prev.min(clamped)));
+                    }
+                }
+            } else if let Some(after_dollar) = seg.split('$').nth(1) {
+                let num_token: String = after_dollar.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                if let Ok(balance) = num_token.parse::<f64>() {
+                    if balance.is_finite() {
+                        let rem = if balance > 0.0 { 100.0 } else { 0.0 };
+                        *slot = Some(slot.map_or(rem, |prev: f64| prev.min(rem)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +285,26 @@ mod tests {
         let text = brief(&[u], &ClaudeUsageStatus::default(), &Report::default(), 2_000);
         assert!(text.chars().count() <= 1_200, "bounded section");
         assert!(text.contains("w7") && !text.contains("w8 "), "at most eight windows per agent");
+    }
+
+    #[test]
+    fn remaining_quota_is_extracted_from_usage_and_brief_without_treating_sin_datos_as_zero() {
+        let usage = vec![
+            snapshot(Agent::Claude, vec![UsageWindow { label: "5 hours".into(), used_percent: 94.0, window_mins: Some(300), resets_at: Some(90_000) }], 1_000, "Claude OAuth"),
+            snapshot(Agent::Codex, vec![UsageWindow { label: "5 hours".into(), used_percent: 20.0, window_mins: Some(300), resets_at: Some(90_000) }], 1_000, "Codex app-server"),
+            snapshot(Agent::Agy, vec![UsageWindow { label: "Gemini 4 Neon · weekly".into(), used_percent: 12.0, window_mins: Some(10_080), resets_at: Some(90_000) }], 1_000, "Antigravity /usage"),
+        ];
+        let direct = remaining_from_usage(&usage, 10_000);
+        assert_eq!(direct.claude, Some(6.0));
+        assert_eq!(direct.codex, Some(80.0));
+        assert_eq!(direct.agy, Some(88.0));
+        assert_eq!(direct.deepseek, None);
+        assert!(direct.is_exhausted(Agent::Claude));
+        assert!(!direct.is_exhausted(Agent::Codex));
+        assert!(!direct.is_exhausted(Agent::Deepseek), "sin datos is never exhausted");
+
+        let rendered = brief(&usage, &ClaudeUsageStatus::default(), &Report::default(), 10_000);
+        let parsed = remaining_from_brief(&rendered);
+        assert_eq!(parsed, direct);
     }
 }
