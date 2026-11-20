@@ -327,7 +327,9 @@ fn the_model_step_lists_every_model_of_the_provider_with_its_name_and_id() {
             assert!(t.contains(m.display) && t.contains(m.name), "{engine}: {t}");
         }
     }
-    assert_eq!(models_step("agy", None).len(), 18);
+    assert_eq!(models_step("agy", None).len(), 23);
+    let neon = models_step("agy", Some("gemini-4-neon-high"));
+    assert_eq!(neon.cursor_model(), Some(("agy", "gemini-4-neon-high")));
 }
 
 #[test]
@@ -374,7 +376,7 @@ fn the_model_cursor_clamps_and_a_click_moves_it_in_range_only() {
     }
     assert_eq!(p.cursor_model().unwrap().1, "gpt-oss-120b-medium");
     assert!(p.pick(3) && p.cursor_model().unwrap().1 == "gemini-4-argon-low");
-    assert!(!p.pick(3) && !p.pick(18), "same row and past the end change nothing");
+    assert!(!p.pick(3) && !p.pick(23), "same row and past the end change nothing");
     assert_eq!(p.cursor_model().unwrap().1, "gemini-4-argon-low");
 }
 
@@ -391,7 +393,7 @@ fn the_step_is_titled_with_the_provider_and_the_providers_keep_their_title() {
 fn a_long_list_scrolls_and_the_cursor_row_is_always_drawn() {
     for (w, h) in [(80u16, 12u16), (60, 9), (40, 12)] {
         let mut p = models_step("agy", None);
-        for step in 0..18 {
+        for step in 0..23 {
             let (rows, body, area) = drawn(w, h, &p);
             let screen = rows.join("\n");
             assert!(rows.iter().any(|r| r.contains('❯')), "{w}x{h} step {step}: the cursor must be visible\n{screen}");
@@ -410,7 +412,7 @@ fn a_long_list_scrolls_and_the_cursor_row_is_always_drawn() {
 fn moving_up_keeps_the_window_still_until_the_cursor_leaves_it() {
     let mut p = models_step("agy", None);
     let (w, h) = (80, 12);
-    for _ in 0..17 {
+    for _ in 0..22 {
         p.step(Dir::Down);
     }
     drawn(w, h, &p);
@@ -423,14 +425,14 @@ fn moving_up_keeps_the_window_still_until_the_cursor_leaves_it() {
 #[test]
 fn a_click_row_maps_through_the_scroll_offset() {
     let mut p = models_step("agy", None);
-    for _ in 0..17 {
+    for _ in 0..22 {
         p.step(Dir::Down);
     }
     let (_, body, area) = drawn(80, 12, &p);
     let inner = theme::block("Proveedor").inner(area);
     let last_visual = inner.height - 1;
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + last_visual)), Some(17), "the bottom row is the last model");
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(inner.height)));
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + last_visual)), Some(22), "the bottom row is the last model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(23 - usize::from(inner.height)));
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x, area.y)), None, "the border is not a row");
     let _ = body;
 }
@@ -477,19 +479,19 @@ fn shown(rows: &[String], area: Rect, engine: &str) -> Vec<usize> {
 #[test]
 fn a_list_longer_than_the_window_counts_the_hidden_rows_above_and_below_while_scrolling() {
     let mut p = models_step("agy", None);
-    for step in 0..18 {
+    for step in 0..23 {
         let (rows, _, area) = drawn(100, 12, &p);
         let on = shown(&rows, area, "agy");
         let (first, last) = (on[0], *on.last().unwrap());
-        assert!(on.len() < 18 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
+        assert!(on.len() < 23 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
         let bottom = border(&rows, area);
         assert_eq!(bottom.contains('▲'), first > 0, "step {step}: {bottom}");
-        assert_eq!(bottom.contains('▼'), last < 17, "step {step}: {bottom}");
+        assert_eq!(bottom.contains('▼'), last < 22, "step {step}: {bottom}");
         if first > 0 {
             assert!(bottom.contains(&format!("▲ {first} más")), "step {step}: {bottom}");
         }
-        if last < 17 {
-            assert!(bottom.contains(&format!("▼ {} más", 17 - last)), "step {step}: {bottom}");
+        if last < 22 {
+            assert!(bottom.contains(&format!("▼ {} más", 22 - last)), "step {step}: {bottom}");
         }
         assert!(bottom.contains("Enter guarda · Esc vuelve"), "the hint stays: {bottom}");
         p.step(Dir::Down);
@@ -502,19 +504,19 @@ fn the_indicator_shows_the_first_window_and_the_last_one_exactly() {
     let (rows, _, area) = drawn(100, 12, &p);
     let fit = shown(&rows, area, "agy").len();
     let bottom = border(&rows, area);
-    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▲'), "{bottom}");
+    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 23 - fit)) && !bottom.contains('▲'), "{bottom}");
     let p = models_step("agy", Some("gpt-oss-120b-medium"));
     let (rows, _, area) = drawn(100, 12, &p);
     let bottom = border(&rows, area);
-    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▼'), "{bottom}");
+    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 23 - fit)) && !bottom.contains('▼'), "{bottom}");
 }
 
 #[test]
 fn nothing_is_counted_when_every_row_fits() {
     let mut p = models_step("agy", None);
-    for _ in 0..18 {
+    for _ in 0..23 {
         let (rows, _, area) = drawn(100, 40, &p);
-        assert_eq!(shown(&rows, area, "agy").len(), 18);
+        assert_eq!(shown(&rows, area, "agy").len(), 23);
         let bottom = border(&rows, area);
         assert!(!bottom.contains('▲') && !bottom.contains('▼') && !bottom.contains("más"), "{bottom}");
         assert!(bottom.contains("Enter guarda · Esc vuelve"), "{bottom}");

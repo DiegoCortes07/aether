@@ -30,7 +30,8 @@ fn the_tables_hold_the_whole_catalogue_of_each_provider_in_order() {
         "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
         "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high",
         "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
-        "gemini-pro-orchestrator-g1-pro",
+        "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+        "gemini-pro-orchestrator-g1-pro", "gemini-pro-orchestrator-neon",
         "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
         "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
         "gpt-oss-120b-medium",
@@ -201,17 +202,23 @@ fn deepseek_efforts_are_none_for_no_thinking_then_low_high_max_and_the_default_k
 #[test]
 fn agy_efforts_are_the_suffixes_its_ids_carry_and_the_effort_is_part_of_the_model() {
     assert_eq!(efforts_for("agy", "gemini-4-hydrogen-medium"), ["low", "medium", "high", "xhigh"]);
+    assert_eq!(efforts_for("agy", "gemini-4-neon-high"), ["low", "medium", "high", "xhigh"]);
+    assert_eq!(default_effort("agy", "gemini-4-neon-high"), Some("high"));
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-medium"), Some("medium"), "the effort the id already carries");
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-xhigh"), Some("xhigh"));
     assert_eq!(efforts_for("agy", "gemini-3.8-flash-low"), ["low", "medium", "high"]);
     assert_eq!(efforts_for("agy", "claude-opus-5-5-high"), ["low", "medium", "high"]);
     assert_eq!(efforts_for("agy", "gpt-oss-120b-medium"), ["medium"], "a family of one cannot change");
     assert!(efforts_for("agy", "gemini-pro-orchestrator-g1-pro").is_empty());
+    assert!(efforts_for("agy", "gemini-pro-orchestrator-neon").is_empty());
     assert_eq!(default_effort("agy", "gemini-pro-orchestrator-g1-pro"), None);
+    assert_eq!(default_effort("agy", "gemini-pro-orchestrator-neon"), None);
     assert_eq!(with_effort("agy", "gemini-4-hydrogen-low", "xhigh"), Some("gemini-4-hydrogen-xhigh"));
+    assert_eq!(with_effort("agy", "gemini-4-neon-low", "xhigh"), Some("gemini-4-neon-xhigh"));
     assert_eq!(with_effort("agy", "claude-sonnet-5-5-medium", "high"), Some("claude-sonnet-5-5-high"));
     assert_eq!(with_effort("agy", "gemini-3.8-flash-low", "xhigh"), None, "that family has no xhigh");
     assert_eq!(with_effort("agy", "gemini-pro-orchestrator-g1-pro", "high"), None);
+    assert_eq!(with_effort("agy", "gemini-pro-orchestrator-neon", "high"), None);
 }
 
 #[test]

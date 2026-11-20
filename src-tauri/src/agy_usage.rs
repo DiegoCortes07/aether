@@ -34,9 +34,9 @@ pub fn parse(output: &str, now_ms: u64) -> Option<PlanUsage> {
         let (window, mins) = if lower.contains("five hour") || lower.contains("5 hour") { ("5h", Some(300)) }
             else if lower.contains("weekly") || lower.contains("week") { ("weekly", Some(10_080)) }
             else { (name, None) };
-        // The most valuable model first, then the other Gemini models, then the rest.
+        // The most valuable models first, then the other Gemini models, then the rest.
         let g = group.to_ascii_lowercase();
-        let rank = if g.contains("argon") { 0 } else if g.contains("gemini") { 1 } else { 2 };
+        let rank = if g.contains("argon") || g.contains("neon") { 0 } else if g.contains("gemini") { 1 } else { 2 };
         rows.push((rank, UsageWindow {
             label: format!("{group} · {window}"),
             used_percent: 100.0 - remaining,
@@ -142,10 +142,11 @@ Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t83%\t2026-11-06T14:01:29Z\n";
     }
 
     #[test]
-    fn argon_comes_first_then_gemini_then_the_rest_keeping_source_order_inside_a_group() {
-        let labels: Vec<_> = parse(SAMPLE, 1).unwrap().windows.into_iter().map(|w| w.label).collect();
+    fn argon_and_neon_come_first_then_gemini_then_the_rest_keeping_source_order_inside_a_group() {
+        let sample = format!("{SAMPLE}Gemini 4 Neon\tGemini 4 Neon Weekly Limit\t91%\t2026-11-06T14:01:29Z\n");
+        let labels: Vec<_> = parse(&sample, 1).unwrap().windows.into_iter().map(|w| w.label).collect();
         assert_eq!(labels, vec![
-            "Gemini 4 Argon · weekly",
+            "Gemini 4 Argon · weekly", "Gemini 4 Neon · weekly",
             "Gemini Models · weekly", "Gemini Models · 5h",
             "Claude and GPT models · weekly", "Claude and GPT models · 5h",
         ]);
