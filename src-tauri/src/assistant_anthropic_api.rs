@@ -110,6 +110,7 @@ impl Provider for AnthropicApiProvider {
     fn model(&self) -> String { self.model.clone() }
     fn effort(&self) -> Option<String> { self.effort.clone() }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        let model = crate::assistant::models::canonical("anthropic-api", model);
         if !valid_model(model) { return None; }
         let effort = self.effort.as_deref()
             .and_then(|e| crate::assistant::models::find_effort("anthropic-api", model, e))

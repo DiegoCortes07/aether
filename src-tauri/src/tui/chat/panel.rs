@@ -1107,10 +1107,10 @@ impl Panel {
         }
         let outcome = deepseek_balance::validate_key(secret.expose())
             .map_err(|_| KEY_REJECTED)
-            .and_then(|_| match target {
-                SecretTarget::DeepSeek => self.keys.as_ref().ok_or(KEY_NOT_SAVED)?.set_key(secret.expose()).map_err(|_| KEY_NOT_SAVED),
-                SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(secret.expose()).map_err(|_| KEY_NOT_SAVED),
-                SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(secret.expose()).map_err(|_| KEY_NOT_SAVED),
+            .and_then(|validated| match target {
+                SecretTarget::DeepSeek => self.keys.as_ref().ok_or(KEY_NOT_SAVED)?.set_key(&validated).map_err(|_| KEY_NOT_SAVED),
+                SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(|_| KEY_NOT_SAVED),
+                SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(|_| KEY_NOT_SAVED),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {
