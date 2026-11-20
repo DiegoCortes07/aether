@@ -131,7 +131,9 @@ instead, described below: ratatui is suspended while it is open.
 
 The raw view replays the host's bounded ANSI scrollback, then passes live output
 to the native terminal full-screen (ratatui does not draw concurrently). Normal
-typing, arrows, paste and **Ctrl+C** go directly to the child. **Ctrl+]** returns
+typing, arrows, paste and **Ctrl+C** go directly to the child; the keys already
+queued behind one (a paste Windows Terminal types) go in the same write, since one
+write a key overflowed the view's queue of 8 and separated it. **Ctrl+]** returns
 to Radar without killing or stopping the process. Press **O** again to recover the
 same terminal's scrollback. The retained replay is a byte ring, not an unlimited
 screen archive; complex full-screen programs may redraw after resize. Reopening
@@ -2778,8 +2780,26 @@ arrives there. When a text key arrives with more text keys already queued behind
 (`keystroke_paste`) joins the whole run into one paste and hands it to the same chip rule; an Enter or a Tab inside the
 run is a line break or a tab of the paste, while one at its end, with nothing typed behind it, keeps its meaning (an
 Enter the user types still sends, a Tab still completes). Bracketed paste, Ctrl+V and the right click go through the
-same rule. (This replaces `text_follows`, which typed such an Enter as a space.) A paste that the terminal delivers in
-pieces with a pause between them can still arrive as two pastes.
+same rule. (This replaces `text_follows`, which typed such an Enter as a space.)
+
+Windows Terminal types a long paste a line at a time: measured with a 10.8 KB, 150-line paste, the keys took 1.5 s to
+arrive and the queue was empty for a moment (1 ms at most) right after every line's Enter. That moment used to end the
+paste there, and its Enter sent the first line on its own. From the paste's second key on, `keystroke_paste` now waits
+up to `PASTE_GRACE` (50 ms) on an empty queue before it ends the paste; a key typed alone is never waited on. The very
+first key of a paste can still arrive alone and be typed before the chip: the text is the same.
+
+Known limit: with the radar holding the keys (navigation focus), a paste typed as keys is not recognised. Its first
+letters arrive one at a time (measured: 1 ms apart) and act as the radar's shortcuts: «Linea…» lost its `L`, its `i`
+opened the input and AETHER got «nea…». Press `i` or click the chat before pasting, or paste with a right click, which
+focuses the input first. Recognising it on the radar means reading ahead of every radar key; the loop tests' event
+sources hand over the next key on any read, so that change needs those harnesses first.
+
+With a terminal attached and the keys on its pane, the same run of keys goes to the child in one write (one key at a
+time, a long paste overflowed the pane's queue of 64 and the keys past it were refused). A run of more than one line
+is pasted whole, as a terminal pastes it: bracketed when the child asked for it (`?2004`), its line breaks as `\r` and
+the breaks it ended with inside it, so a hosted agent gets the whole text and no Enter of it as the user's. A run on
+one line goes as the bytes its keys send (unbracketed, so an editor still reads keys as commands), and an Enter after
+it is still the key. A `Ctrl+B` command, the history mode and its search keep their keys one at a time.
 
 **Multiline input (S2).** Shift+Enter, Alt+Enter, Ctrl+J, and Enter right after a `\` (the backslash becomes the break)
 insert a line break; a plain Enter sends. The bar grows one row per line while it is typed into, up to 6 rows
@@ -2978,7 +2998,7 @@ key the help does not describe:
 
 | Context | Bar |
 |---|---|
-| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Alt+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
 | Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
 | Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
@@ -2989,7 +3009,7 @@ key the help does not describe:
 | Chat search (Ctrl+F) | `Enter` anterior · `Shift+Enter` siguiente · `Esc` cerrar |
 | Picker / its model step | `j k` mover · `Enter` elegir · `Esc` cerrar / volver |
 | Help window | `↑ ↓` desplazar · `PgUp PgDn` página · `Esc` cerrar |
-| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `Alt+1–9` saltar · `F1` ayuda |
+| Attached terminal | `Ctrl+B c` chat · `Ctrl+B ?` teclas · `Ctrl+]` volver · `Ctrl+1–9` saltar · `F1` ayuda |
 
 Where the row has nothing to type into (navigation with nothing typed, a modal, the help, an attached terminal) the bar
 takes the whole row after the badge; while a one-line draft is typed (or parked in navigation), and in the Ctrl+R
@@ -3020,11 +3040,15 @@ a row the filter shows (the nearest one, by the radar's selection rule). The tel
 radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
 key machine's query to the board after every key, and its Esc rule for a pending confirmation comes after the filter's.
 
-**Quick jumps (`keys.rs` rule 17).** Alt+1 … Alt+9 select the n-th hosted terminal in the radar's order (the order the
-radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never under a
-modal or in the secret entry. Alt alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish layout).
-With a terminal attached, Alt+N switches the pane to that terminal (the old one detaches, never stops; the zoom and
-which side has the keys are kept), and the loop takes Alt+N from the pane's focus too, so the child never gets it.
+**Quick jumps (`keys.rs` rule 17).** Ctrl+1 … Ctrl+9 select the n-th hosted terminal in the radar's order (the order
+the radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never
+under a modal or in the secret entry. Ctrl alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish
+layout), and Windows Terminal keeps Ctrl+Shift+N for its own new tabs. With a terminal attached, Ctrl+N switches the
+pane to that terminal (the old one detaches, never stops; the zoom and which side has the keys are kept), and the loop
+takes Ctrl+N from the pane's focus too; an attached child got nothing for Ctrl+digit before either. The jumps were
+Alt+1 … Alt+9, which did not work for the user; Alt+N is now a plain key (an attached child gets it). Shift+N cannot be
+a jump: a terminal reports it as the layout's symbol (`!`, `"`, `/` …), which is typed text and other shortcuts (`!`
+avisos, `/` comandos). Verified in Windows Terminal: Ctrl+1 arrives as `Ctrl` + `1`.
 Windows Terminal keeps Ctrl+Tab and Ctrl+Shift+Tab for its own tabs, so the fallback for the next and previous hosted
 terminal is `>` and `<` in navigation: on the Spanish layout `<` is a key of its own and `>` its Shift (plain keys for
 the key machine), while `[` and `]` need AltGr. They wrap; from a row that is not a terminal they go to the first (or
@@ -3314,7 +3338,7 @@ every session one row under it, in columns every row of the radar shares.
   lists puts the projects side by side (top to bottom, then left to right), and which list a project is in never
   depends on the selection.
 - The selected row has the `❯` cursor and the tinted band across the whole row; a click anywhere on a row selects it.
-  The keys, folding, the filter, `!`, Alt+N and the detail panel work on the same lines as before.
+  The keys, folding, the filter, `!`, Ctrl+N and the detail panel work on the same lines as before.
 - The panel sits on the canvas like the panels beside it: the night sky and its stars are AETHER's panel alone.
 - The help window's first section is «Leyenda del radar» (`legend.rs`), its samples drawn by `roster.rs` itself.
 

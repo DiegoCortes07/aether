@@ -170,9 +170,11 @@ impl Term {
         rows[first..end].join("\n")
     }
 
-    /// The bytes of a paste: bracketed when the child asked for it (`?2004`), as a terminal does.
+    /// The bytes of a paste: bracketed when the child asked for it (`?2004`), as a terminal does, and each line break the
+    /// Enter a terminal sends for it (`\r`), whatever the clipboard had (`\r\n`, `\n`).
     pub(super) fn paste(&self, text: &str) -> Vec<u8> {
-        let bytes = super::input(Event::Paste(text.to_owned())).unwrap_or_default();
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bytes = super::input(Event::Paste(text)).unwrap_or_default();
         if self.parser.screen().bracketed_paste() { [b"\x1b[200~".as_slice(), &bytes, b"\x1b[201~"].concat() } else { bytes }
     }
 

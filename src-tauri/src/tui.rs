@@ -557,7 +557,7 @@ impl Board {
             .collect()
     }
 
-    /// Alt+N (terminal-manager S8): the line of the n-th hosted terminal of the radar (from 1), when there is one.
+    /// Ctrl+N (terminal-manager S8): the line of the n-th hosted terminal of the radar (from 1), when there is one.
     fn jump_target(&self, n: usize) -> Option<String> {
         n.checked_sub(1).and_then(|at| self.hosted_order().into_iter().nth(at))
     }
@@ -1673,14 +1673,19 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
 /// Ctrl+V to itself), so the keys of a paste are already queued behind `first`, while a key the user types has nothing
 /// waiting behind it. Every text key queued right behind `first` (a zero-wait read) joins it into one paste; an Enter or
 /// a Tab is a line break or a tab of that paste only when more text follows it, so a trailing Enter still sends and a
-/// trailing Tab still completes. Releases are looked past. Returns the paste, or `None` when `first` stood alone; every
-/// event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
+/// trailing Tab still completes. Releases are looked past. Windows Terminal types a long paste a line at a time, the
+/// queue empty for a moment after each line's Enter (measured: at most 1 ms, over a 10.8 KB paste that took 1.5 s): from
+/// the paste's second key on, an empty queue is waited on for `PASTE_GRACE` before it ends the paste, so that moment
+/// neither splits it nor sends its line. A key typed alone is never waited on. Returns the paste, or `None` when `first`
+/// stood alone; every event read that is not part of the paste goes back to the front of `ahead`, in order, for the loop.
 fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMut(Duration) -> io::Result<Option<Event>>, ahead: &mut VecDeque<Event>) -> io::Result<Option<String>> {
     let mut text = String::new();
     // Keys taken into `text`, and the line breaks (with their events, read from the queue) not yet followed by text.
     let mut taken = 0;
     let mut pending = String::new();
     let mut held: Vec<Event> = Vec::new();
+    // The paste's keys read so far, `first` included.
+    let mut seen = 1;
     match keys::paste_key(first) {
         Some(keys::PasteKey::Text(c)) => {
             text.push(c);
@@ -1696,12 +1701,19 @@ fn keystroke_paste(first: crossterm::event::KeyEvent, next_event: &mut impl FnMu
             Some(event) => event,
             None => match next_event(Duration::ZERO)? {
                 Some(event) => event,
+                None if seen >= 2 => match next_event(PASTE_GRACE)? {
+                    Some(event) => event,
+                    None => break None,
+                },
                 None => break None,
             },
         };
         let Event::Key(key) = event else { break Some(event) };
         if key.kind == KeyEventKind::Release {
             continue;
+        }
+        if keys::paste_key(key).is_some() {
+            seen += 1;
         }
         match keys::paste_key(key) {
             Some(keys::PasteKey::Text(c)) => {
@@ -1764,6 +1776,10 @@ where
 /// How often the loop looks for new output of an attached terminal (terminal-manager S9) when no key comes: its frames
 /// are drawn as they arrive, not on the `TICK` that keeps the HUD and the radar current.
 const PANE_TICK: Duration = Duration::from_millis(30);
+
+/// How long a paste typed as keys may leave the queue empty before it is over (`keystroke_paste`): Windows Terminal
+/// pauses after each line's Enter, 1 ms at most where it was measured.
+const PASTE_GRACE: Duration = Duration::from_millis(50);
 
 /// `run_loop_chat` from `board` (the tests start with hosted terminals on it), attaching terminals of `host`.
 #[allow(clippy::too_many_arguments)]
@@ -1857,11 +1873,13 @@ where
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
         // from the pane anyway (`terminal_view::input` sends nothing for it).
-        // Alt+1 … Alt+9 jump to another hosted terminal from the pane too (S8): the loop takes them, the child never does.
+        // Ctrl+1 … Ctrl+9 jump to another hosted terminal from the pane too (S8): the loop takes them, the child never does.
         let global_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key) || keys::jump_key(*key).is_some());
         let terminal_keys = attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal) && state.modal.is_none() && !global_key;
         // The terminal attached in a pane is the one the user looks at: it is never unread (S8).
         board.watch(attached.as_ref().map(|view| view.current().id.as_str()));
+        // What the attached pane did with a paste (its keys, a right click), handled as the pane's action below.
+        let mut pasted = None;
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
@@ -1872,13 +1890,33 @@ where
                 }
                 None => Some(Event::Key(key)),
             },
+            // Typed into an attached pane (S9), they reach its child in one write: one key at a time a long paste
+            // overflowed the pane's queue, and each Enter of a multi-line one reached a hosted agent as the user's. A
+            // `Ctrl+B` command, the history mode and its search keep their keys.
+            Some(Event::Key(key)) if terminal_keys && attached.as_ref().is_some_and(terminal_view::Attached::takes_paste_keys) && keys::paste_key(key).is_some() => {
+                if let Some(mut text) = keystroke_paste(key, &mut next_event, &mut ahead)? {
+                    // A paste of more than one line is pasted whole, as a terminal pastes it: the line breaks it ended
+                    // with go inside it, never as Enters of their own.
+                    if text.contains('\n') {
+                        while let Some(Some(keys::PasteKey::Break(c))) = ahead.front().map(|event| if let Event::Key(key) = event { keys::paste_key(*key) } else { None }) {
+                            text.push(c);
+                            ahead.pop_front();
+                        }
+                    }
+                    let unselected = selection.take().is_some_and(|s| !s.is_empty());
+                    pasted = attached.as_mut().map(|view| match view.typed(&text) {
+                        terminal_view::Outcome::None if unselected => terminal_view::Outcome::Redraw,
+                        outcome => outcome,
+                    });
+                }
+                Some(Event::Key(key))
+            }
             other => other,
         };
         // The attached panes take the mouse events over their cells first (S9): a child that asked for the mouse gets
         // it, the wheel moves the pane's history, a left press anchors a selection bounded to the pane (read from the
         // frame, never bound to the chat's rows) and a right click pastes into the child. A modal, the command preview
         // drawn over the pane, and the drags and the release of a selection in progress stay the loop's.
-        let mut pasted = None;
         let pane_action = match (&event, attached.as_mut()) {
             (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() => {
                 let size = terminal.size().map_err(io::Error::other)?;
@@ -2112,11 +2150,11 @@ where
                 let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The radar filter the key machine holds (terminal-manager S8), before a Move walks what it left.
                 let filtered = board.set_filter(state.filter_query(), crate::collector::now_ms());
-                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Alt+N
+                // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Ctrl+N
                 // jumps from the input too (keys rule 17).
                 let jump = matches!(action, Action::Jump(_));
                 let moved = (state.focus == Focus::Navigation || jump) && state.modal.is_none() && board.act(&action, crate::collector::now_ms());
-                // An attached pane follows Alt+N to the terminal it selected, its zoom and its focus kept (S8).
+                // An attached pane follows Ctrl+N to the terminal it selected, its zoom and its focus kept (S8).
                 let switched = match (&action, attached.as_mut(), board.selected_terminal()) {
                     (Action::Jump(n), Some(view), Some(target)) if board.jump_target(*n).is_some() && view.current().id != target.id => {
                         let size = terminal.size().map_err(io::Error::other)?;
@@ -2134,7 +2172,7 @@ where
                     }
                     _ => false,
                 };
-                // `!`, Alt+N and `<`/`>` with nowhere to go change nothing, so nothing is redrawn (tui-constelacion S8).
+                // `!`, Ctrl+N and `<`/`>` with nowhere to go change nothing, so nothing is redrawn (tui-constelacion S8).
                 let action = if matches!(action, Action::NextAlert | Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
                 let action = if filtered && action == Action::None { Action::Redraw } else { action };
                 if unselected && action == Action::None { Action::Redraw } else { action }

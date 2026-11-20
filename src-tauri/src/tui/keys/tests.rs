@@ -1167,7 +1167,8 @@ fn the_digits_open_the_detail_windows_in_navigation_focus() {
         assert_eq!(with_window().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit} goes straight to another window when one is open");
     }
     assert_eq!(State::default().handle(ch('5')), Action::None, "there is no fifth window");
-    assert_eq!(State::default().handle(ev(K::Char('1'), M::CONTROL, Kind::Press)), Action::None, "a chord is not the key");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::ALT, Kind::Press)), Action::None, "a chord is not the key");
+    assert_eq!(State::default().handle(ev(K::Char('1'), M::CONTROL, Kind::Press)), Action::Jump(1), "Ctrl+1 is the jump of rule 17, not the window");
     assert_eq!(State::default().handle(ev(K::Char('1'), M::NONE, Kind::Repeat)), Action::None, "holding a digit does not open twice");
 }
 
@@ -2310,10 +2311,10 @@ fn enter_keeps_the_filter_esc_clears_it_and_the_arrows_move_the_selection() {
 }
 
 #[test]
-fn alt_and_a_digit_jumps_from_navigation_and_the_input_and_altgr_still_types() {
+fn ctrl_and_a_digit_jumps_from_navigation_and_the_input_and_altgr_still_types() {
     for n in 1..=9u8 {
         let digit = char::from(b'0' + n);
-        let k = ev(K::Char(digit), M::ALT, Kind::Press);
+        let k = ev(K::Char(digit), M::CONTROL, Kind::Press);
         assert_eq!(State::default().handle(k), Action::Jump(usize::from(n)), "{digit}");
         let mut s = typing();
         type_str(&mut s, "hola");
@@ -2321,23 +2322,31 @@ fn alt_and_a_digit_jumps_from_navigation_and_the_input_and_altgr_still_types() {
         assert_eq!((s.focus, s.input.as_str()), (Focus::Input, "hola"), "nothing typed");
         assert_eq!(filtering("ab").handle(k), Action::Jump(usize::from(n)), "{digit} from the filter");
     }
-    // Alt+0, a held or released Alt+1, and the modals and the secret entry: no jump.
-    for k in [ev(K::Char('0'), M::ALT, Kind::Press), ev(K::Char('1'), M::ALT, Kind::Repeat), ev(K::Char('1'), M::ALT, Kind::Release)] {
+    // Ctrl+0, a held or released Ctrl+1, and the modals and the secret entry: no jump.
+    for k in [ev(K::Char('0'), M::CONTROL, Kind::Press), ev(K::Char('1'), M::CONTROL, Kind::Repeat), ev(K::Char('1'), M::CONTROL, Kind::Release)] {
         assert_ne!(State::default().handle(k), Action::Jump(1), "{k:?}");
     }
-    let alt1 = ev(K::Char('1'), M::ALT, Kind::Press);
-    assert_eq!(with_modal().handle(alt1), Action::None);
-    assert_eq!(with_help().handle(alt1), Action::None);
+    let ctrl1 = ev(K::Char('1'), M::CONTROL, Kind::Press);
+    assert_eq!(with_modal().handle(ctrl1), Action::None);
+    assert_eq!(with_help().handle(ctrl1), Action::None);
     let mut secret = typing();
     enter_key(&mut secret, "/key deepseek");
-    assert_eq!(secret.handle(alt1), Action::None);
+    assert_eq!(secret.handle(ctrl1), Action::None);
     // AltGr (Ctrl+Alt) on a digit is a character of the layout: typed in the input, never a jump.
     let mut s = typing();
     assert_eq!(s.handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw);
     assert_eq!(s.input, "2");
     assert_eq!(State::default().handle(ev(K::Char('2'), M::CONTROL | M::ALT, Kind::Press)), Action::None);
-    assert_eq!(jump_key(alt1), Some(1));
-    assert_eq!(jump_key(ev(K::Char('1'), M::ALT | M::SHIFT, Kind::Press)), None);
+    assert_eq!(jump_key(ctrl1), Some(1));
+    // Ctrl+Shift+N is Windows Terminal's new tab; Alt+N, the old jump, and Shift+N (the layout's `!`, `"` …) are not it.
+    for k in [ev(K::Char('1'), M::CONTROL | M::SHIFT, Kind::Press), ev(K::Char('1'), M::ALT, Kind::Press), ev(K::Char('!'), M::SHIFT, Kind::Press)] {
+        assert_eq!(jump_key(k), None, "{k:?}");
+    }
+    let mut s = typing();
+    type_str(&mut s, "hola");
+    assert_eq!(s.handle(ev(K::Char('1'), M::ALT, Kind::Press)), Action::None, "Alt+1 jumps no more and types nothing");
+    assert_eq!(s.handle(ev(K::Char('!'), M::SHIFT, Kind::Press)), Action::Redraw, "Shift+1 still types its symbol");
+    assert_eq!(s.input, "hola!");
 }
 
 #[test]
