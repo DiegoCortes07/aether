@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MODEL: &str = "deepseek-flash";
 /// Replies are short JSON objects; this only has to be "reasonable" so JSON mode is not cut midway.
@@ -29,9 +29,46 @@ pub struct Usage { pub cache_hit: u64, pub cache_miss: u64, pub output: u64 }
 #[serde(rename_all = "camelCase")]
 pub struct AetherSpend { pub calls: u64, pub input: u64, pub output: u64, pub cache_hit: u64, pub est_usd: f64 }
 
+/// Desktop spend payload. The cumulative view remains flat for existing consumers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendSnapshot {
+    #[serde(flatten)]
+    totals: AetherSpend,
+    last_request: Option<RequestDiagnostics>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestDiagnostics {
+    request_body_bytes: usize,
+    prompt_bytes: usize,
+    elapsed_ms: u64,
+    ttft_ms: Option<u64>,
+    usage: ReportedUsage,
+}
+
+/// Only the provider's reported counts, without the legacy spend fallbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportedUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_miss_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+}
+
+struct SpendRow {
+    ts: u64,
+    model: String,
+    usage: Usage,
+    diagnostics: Option<RequestDiagnostics>,
+}
+
 /// Every answer's usage with its time (bounded). Kept apart from the Gentle Shell sessions' spend.
 #[derive(Default)]
-pub struct SpendLog { rows: Mutex<Vec<(u64, String, Usage)>> }
+pub struct SpendLog { rows: Mutex<Vec<SpendRow>> }
 
 /// Peak-hour prices of DeepSeek's pricing page (https://api-docs.deepseek.com/quick_start/pricing, checked 2026-11-13), USD per
 /// million tokens: (cache hit, cache miss, output). Off-peak is half of that, so these are an upper bound. A model the table
@@ -51,8 +88,12 @@ impl SpendLog {
 
     /// One answer of `model`, priced later with that model's own rates.
     pub fn add_for(&self, model: &str, ts: u64, usage: Usage) {
+        self.record(model, ts, usage, None);
+    }
+
+    fn record(&self, model: &str, ts: u64, usage: Usage, diagnostics: Option<RequestDiagnostics>) {
         let mut rows = self.rows.lock().unwrap();
-        rows.push((ts, model.to_owned(), usage));
+        rows.push(SpendRow { ts, model: model.to_owned(), usage, diagnostics });
         if rows.len() > SPEND_ROWS {
             let extra = rows.len() - SPEND_ROWS;
             rows.drain(..extra);
@@ -62,8 +103,24 @@ impl SpendLog {
     pub fn since(&self, since_ms: u64) -> AetherSpend {
         let rows = self.rows.lock().unwrap();
         let mut spend = AetherSpend::default();
-        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) { count_call(&mut spend, model, u); }
+        for row in rows.iter().filter(|row| row.ts >= since_ms) { count_call(&mut spend, &row.model, &row.usage); }
         spend
+    }
+
+    /// Same time window and totals as `since`, plus the latest measured, accepted request in it.
+    pub fn snapshot(&self, since_ms: u64) -> SpendSnapshot {
+        let rows = self.rows.lock().unwrap();
+        let mut totals = AetherSpend::default();
+        let mut latest: Option<(u64, RequestDiagnostics)> = None;
+        for row in rows.iter().filter(|row| row.ts >= since_ms) {
+            count_call(&mut totals, &row.model, &row.usage);
+            if let Some(diagnostics) = row.diagnostics {
+                if latest.is_none_or(|(ts, _)| row.ts >= ts) {
+                    latest = Some((row.ts, diagnostics));
+                }
+            }
+        }
+        SpendSnapshot { totals, last_request: latest.map(|(_, diagnostics)| diagnostics) }
     }
 
     /// `since`, one row per model that answered since then, by model name (read only). A model without calls has no
@@ -71,7 +128,7 @@ impl SpendLog {
     pub fn by_model(&self, since_ms: u64) -> Vec<(String, AetherSpend)> {
         let rows = self.rows.lock().unwrap();
         let mut per: std::collections::BTreeMap<&str, AetherSpend> = std::collections::BTreeMap::new();
-        for (_, model, u) in rows.iter().filter(|(ts, _, _)| *ts >= since_ms) { count_call(per.entry(model).or_default(), model, u); }
+        for row in rows.iter().filter(|row| row.ts >= since_ms) { count_call(per.entry(&row.model).or_default(), &row.model, &row.usage); }
         per.into_iter().map(|(model, spend)| (model.to_owned(), spend)).collect()
     }
 }
@@ -131,15 +188,26 @@ pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Val
 /// Reads an answer: the content, never the reasoning; blank content (JSON mode's way of saying "that was not
 /// JSON") is an error. Returns the text and the usage.
 pub fn parse_answer(body: &str) -> Result<(String, Usage), AssistantError> {
+    parse_answer_with_usage(body).map(|(content, usage, _)| (content, usage))
+}
+
+fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, ReportedUsage), AssistantError> {
     let v: Value = serde_json::from_str(body).map_err(|_| invalid())?;
     let content = v["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
     let n = |k: &str| v["usage"][k].as_u64();
-    let output = n("completion_tokens").unwrap_or(0);
-    let usage = match (n("prompt_cache_hit_tokens"), n("prompt_cache_miss_tokens")) {
-        (None, None) => Usage { cache_hit: 0, cache_miss: n("prompt_tokens").unwrap_or(0), output },
+    let reported = ReportedUsage {
+        input_tokens: n("prompt_tokens"),
+        output_tokens: n("completion_tokens"),
+        cache_read_tokens: n("prompt_cache_hit_tokens"),
+        cache_miss_tokens: n("prompt_cache_miss_tokens"),
+        cache_creation_tokens: None, // DeepSeek reports misses, not cache writes.
+    };
+    let output = reported.output_tokens.unwrap_or(0);
+    let usage = match (reported.cache_read_tokens, reported.cache_miss_tokens) {
+        (None, None) => Usage { cache_hit: 0, cache_miss: reported.input_tokens.unwrap_or(0), output },
         (hit, miss) => Usage { cache_hit: hit.unwrap_or(0), cache_miss: miss.unwrap_or(0), output },
     };
-    Ok((content.to_owned(), usage))
+    Ok((content.to_owned(), usage, reported))
 }
 
 /// A fixed sentence per failure; the server's own text is never passed on.
@@ -219,12 +287,18 @@ impl Provider for DeepseekProvider {
 
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let body = request_body_with(&self.model, self.effort.as_deref(), prompt).to_string();
+        let request_body_bytes = body.len();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let _ = tx.send(post(&url, &key, &body, timeout, cap)); });
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = post(&url, &key, &body, timeout, cap);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = tx.send(result.map(|text| (text, elapsed_ms)));
+        });
         // Wait in short slices so a cancel is noticed at once; the request thread ends by itself at the timeout.
-        let started = std::time::Instant::now();
-        let text = loop {
+        let started = Instant::now();
+        let (text, elapsed_ms) = loop {
             if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(done) => break done?,
@@ -234,8 +308,15 @@ impl Provider for DeepseekProvider {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network", "No se pudo conectar con DeepSeek")),
             }
         };
-        let (response, usage) = parse_answer(&text)?;
-        self.spend.add_for(&self.model, crate::deepseek_balance::now_ms(), usage);
+        let (response, usage, reported_usage) = parse_answer_with_usage(&text)?;
+        let diagnostics = RequestDiagnostics {
+            request_body_bytes,
+            prompt_bytes: prompt.len(),
+            elapsed_ms,
+            ttft_ms: None, // This non-streaming request never observes individual tokens.
+            usage: reported_usage,
+        };
+        self.spend.record(&self.model, crate::deepseek_balance::now_ms(), usage, Some(diagnostics));
         Ok(ProviderReply { response, model: self.model.clone() })
     }
 }
@@ -319,6 +400,83 @@ mod tests {
         assert!(request_body("¿cómo vamos?").get("tools").is_none());
     }
 
+
+    #[test]
+    fn diagnostics_count_the_exact_unchanged_wire_body_and_measure_the_full_response() {
+        // Frozen pre-diagnostics body: includes non-ASCII UTF-8, escaped quotes and a newline.
+        let expected = concat!(
+            r#"{"max_tokens":4096,"messages":[{"content":"Reply with ONE JSON object: {\"say\":\"hola\"}\nUser: ¿cómo vamos?","role":"user"}],"#,
+            r#""model":"deepseek-flash","response_format":{"type":"json_object"},"stream":false,"thinking":{"type":"disabled"}}"#,
+        );
+        assert_eq!(request_body(PROMPT).to_string(), expected);
+        let server = serve(200, vec![], answer(r#"  {"say":"hola"}  "#), 25);
+        let (p, spend) = provider(&server);
+        for _ in 0..2 {
+            assert_eq!(run(&p, PROMPT).unwrap().response, r#"{"say":"hola"}"#);
+        }
+        let seen = server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for (_, _, _, body) in seen.iter() {
+            assert_eq!(body.as_bytes(), expected.as_bytes());
+        }
+        let snapshot = serde_json::to_value(spend.snapshot(0)).unwrap();
+        assert_eq!(snapshot["calls"], 2);
+        let last = snapshot.get("lastRequest").expect("accepted request diagnostics");
+        assert_eq!(last["requestBodyBytes"], seen[1].3.len());
+        assert_eq!(last["promptBytes"], PROMPT.len());
+        assert!(last["elapsedMs"].as_u64().is_some_and(|ms| ms >= 25));
+        assert_eq!(last.get("ttftMs"), Some(&Value::Null));
+        assert_eq!(last["usage"], json!({
+            "inputTokens": 1000, "outputTokens": 50, "cacheReadTokens": 800,
+            "cacheMissTokens": 200, "cacheCreationTokens": null,
+        }));
+        let empty_window = serde_json::to_value(spend.snapshot(u64::MAX)).unwrap();
+        assert_eq!(empty_window.get("lastRequest"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn diagnostics_do_not_confuse_omitted_usage_with_explicit_zeros_or_legacy_fallbacks() {
+        for (usage, expected, legacy) in [
+            (None, [None, None, None, None], (0, 0, 0)),
+            (Some(json!({"prompt_tokens": 0, "completion_tokens": 0,
+                "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0})),
+             [Some(0), Some(0), Some(0), Some(0)], (0, 0, 0)),
+            (Some(json!({"prompt_tokens": 500, "completion_tokens": 7})),
+             [Some(500), Some(7), None, None], (500, 7, 0)),
+        ] {
+            let mut reply = json!({"choices": [{"message": {"content": "ok"}}]});
+            if let Some(usage) = usage { reply["usage"] = usage; }
+            let server = serve(200, vec![], reply.to_string(), 0);
+            let (p, spend) = provider(&server);
+            assert_eq!(run(&p, "hi").unwrap().response, "ok");
+            let totals = spend.since(0);
+            assert_eq!(totals.calls, 1);
+            assert_eq!((totals.input, totals.output, totals.cache_hit), legacy);
+            let snapshot = serde_json::to_value(spend.snapshot(0)).unwrap();
+            assert_eq!(snapshot["lastRequest"]["usage"], json!({
+                "inputTokens": expected[0], "outputTokens": expected[1],
+                "cacheReadTokens": expected[2], "cacheMissTokens": expected[3],
+                "cacheCreationTokens": null,
+            }));
+        }
+    }
+
+    #[test]
+    fn rejected_or_malformed_responses_never_replace_diagnostics_or_change_spend() {
+        let server = serve(200, vec![], answer("ok"), 0);
+        let (p, spend) = provider(&server);
+        run(&p, PROMPT).unwrap();
+        let before = serde_json::to_value(spend.snapshot(0)).unwrap();
+        assert!(before["lastRequest"].is_object());
+        for (status, response, code) in [(429, answer("no"), "rate_limited"),
+                                        (200, "not json".to_owned(), "invalid"),
+                                        (200, answer("   "), "invalid")] {
+            let rejected = serve(status, vec![], response, 0);
+            let p = DeepseekProvider::with_base(&rejected.base, key(), spend.clone());
+            assert_eq!(run(&p, "different prompt").unwrap_err().code, code);
+            assert_eq!(serde_json::to_value(spend.snapshot(0)).unwrap(), before);
+        }
+    }
 
     // ---- the model ---------------------------------------------------------------------------------------------
     #[test]
