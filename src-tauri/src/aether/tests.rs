@@ -1993,11 +1993,12 @@ fn the_instructions_keep_options_for_decisions_that_are_the_users() {
     for phrase in [
         "\"options\"", "at most 3 short labels", "the one you recommend first", "a decision that is genuinely theirs",
         "never for your own investigation steps", "The question itself stays in \"say\"",
-        // A bare yes or no is what answers Radar's own confirmations, so `Reply::choices` drops such a label.
-        "never a bare «sí» or «no»",
+        // A bare yes is the user's to say to Radar's own confirmations, so `protocol::offered` drops such a label.
+        "never a bare «sí» (Radar drops a label that only says yes)",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
     }
+    assert!(!RULES.contains("«sí» or «no»"), "a label that says no is offered: «Cancelar» is a fine last option");
 }
 
 #[test]

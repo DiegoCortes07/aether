@@ -27,19 +27,42 @@ fn labels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Strin
 
 impl Reply {
     /// What a final answer offers the user to choose from (chat-decision-selector S1b): at most `MAX_OPTIONS` labels in
-    /// the model's order (its recommendation first). None when the reply carries calls: only a final answer asks. A
-    /// label is the model's text, so it is cleaned like any other (no terminal escapes or control characters, one line,
-    /// `OPTION_CHARS` at most) and an empty one is dropped. A label the user's words would answer a confirmation with
-    /// («sí», «no», the max-permission phrase: `parse_answer`) is dropped too: choosing an option sends its label as
-    /// the user's message, and the model must never be able to write the user's yes.
+    /// the model's order (its recommendation first), as `offered` keeps them. None when the reply carries calls: only
+    /// a final answer asks.
     pub fn choices(&self) -> Vec<String> {
         if !self.calls.is_empty() { return Vec::new(); }
-        self.options.iter()
-            .map(|option| crate::assistant::clean(&final_answer(option), OPTION_CHARS))
-            .filter(|option| !option.is_empty() && parse_answer(option) == Answer::Other)
-            .take(MAX_OPTIONS)
-            .collect()
+        offered(&self.options)
     }
+}
+
+/// The labels of `options` a screen may offer as buttons: the one rule for the engine that sends them (`Reply::choices`)
+/// and for a chat that receives them (`AetherEvent::Options`).
+///
+/// Only the first `MAX_OPTIONS` of the list count, whatever is dropped among them: a later label never takes the place
+/// of a dropped one. A label is the model's text, so it is cleaned like any other (no terminal escapes or control
+/// characters, one line, `OPTION_CHARS` at most) and loses its invisible characters (`invisible`); an empty one is
+/// dropped. A label the user's words would say yes to a confirmation with («sí», «dale», the max-permission phrase:
+/// `parse_answer`) is dropped too: choosing an option sends its label as the user's message, and the model must never
+/// be able to write the user's yes. One that says no («Cancelar») is offered: a no authorizes nothing.
+pub fn offered(options: &[String]) -> Vec<String> {
+    options.iter()
+        .take(MAX_OPTIONS)
+        .map(|option| {
+            let visible: String = final_answer(option).chars().filter(|c| !invisible(*c)).collect();
+            crate::assistant::clean(&visible, OPTION_CHARS)
+        })
+        .filter(|option| !option.is_empty() && !matches!(parse_answer(option), Answer::Yes | Answer::Phrase))
+        .collect()
+}
+
+/// A character that shows nothing by itself and changes how its neighbours are drawn or ordered: the zero-width
+/// joiners and spaces, the direction marks and overrides, the variation selectors and the tag characters. With them a
+/// terminal may draw several characters as one glyph of a width nobody can count on (an emoji sequence), so a button's
+/// label never keeps them. A combining accent is not one of them: it is part of its letter.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -437,9 +460,10 @@ mod tests {
         let reply = parse_reply(r#"{"say":"¿Publico ya o espero a las pruebas?","options":["Publicar ahora","Esperar a las pruebas"]}"#);
         assert_eq!(reply.say, "¿Publico ya o espero a las pruebas?", "the question itself stays in say");
         assert_eq!(reply.choices(), ["Publicar ahora", "Esperar a las pruebas"], "in the model's order: its recommendation first");
-        // Beyond the third, and the empty ones, are ignored.
-        let many = parse_reply(r#"{"say":"elige","options":["uno","  ","dos","","tres","cuatro"]}"#);
+        // Beyond the third they are ignored, and so is an empty one.
+        let many = parse_reply(r#"{"say":"elige","options":["uno","dos","tres","cuatro"]}"#);
         assert_eq!(many.choices(), ["uno", "dos", "tres"]);
+        assert_eq!(parse_reply(r#"{"say":"elige","options":["uno","  ","tres"]}"#).choices(), ["uno", "tres"]);
         // A reply without `options`, with an empty list or with calls offers nothing.
         for none in [
             r#"{"say":"Hola"}"#,
@@ -455,11 +479,44 @@ mod tests {
 
     #[test]
     fn an_option_is_the_models_text_so_it_is_cleaned_bounded_and_never_an_answer_to_a_confirmation() {
-        let reply = parse_reply("{\"say\":\"elige\",\"options\":[\"\\u001b[31mrojo\\u001b[0m\\n y\\tverde\\u0007\",\"sí\",\"AUTORIZO PELIGRO\",\"No\",\"otra cosa\"]}");
-        assert_eq!(reply.choices(), ["rojo y verde", "otra cosa"], "no escapes, one line; a label that would answer a card is dropped");
+        let reply = parse_reply("{\"say\":\"elige\",\"options\":[\"\\u001b[31mrojo\\u001b[0m\\n y\\tverde\\u0007\",\"sí\",\"otra cosa\"]}");
+        assert_eq!(reply.choices(), ["rojo y verde", "otra cosa"], "no escapes, one line; a label that would say yes to a card is dropped");
         let long = format!(r#"{{"say":"elige","options":["{}"]}}"#, "palabra ".repeat(40));
         let label = &parse_reply(&long).choices()[0];
         assert!(label.chars().count() <= OPTION_CHARS && label.ends_with('…'), "{label}");
+    }
+
+    #[test]
+    fn only_the_first_three_labels_of_the_list_count_whatever_is_dropped_among_them() {
+        // S1b: «ignored … beyond the third». A fourth label never takes the place of one that was dropped.
+        let labels = |options: &[&str]| offered(&options.iter().map(|option| option.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels(&["sí", "uno", "dos", "tres"]), ["uno", "dos"]);
+        assert_eq!(labels(&["", "uno", "  ", "dos"]), ["uno"]);
+        assert_eq!(labels(&["uno", "AUTORIZO PELIGRO", "dos", "tres", "cuatro"]), ["uno", "dos"]);
+        assert!(labels(&["ok", "dale", "", "esta sí cuenta"]).is_empty(), "none of the first three can be offered");
+    }
+
+    #[test]
+    fn a_label_that_says_no_is_offered_and_one_that_says_yes_or_the_phrase_never_is() {
+        // A «no» authorizes nothing, and «Cancelar» is the natural last option; only a yes must be the user's own.
+        let labels = |options: &[&str]| offered(&options.iter().map(|option| option.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels(&["Publicar ahora", "Esperar", "Cancelar"]), ["Publicar ahora", "Esperar", "Cancelar"]);
+        assert_eq!(labels(&["No", "Nada", "Para"]), ["No", "Nada", "Para"]);
+        for yes in ["sí", "Sí.", "dale", "OK", "confirmo", "sí, hazlo", "AUTORIZO PELIGRO"] {
+            assert!(labels(&[yes]).is_empty(), "{yes} is the user's to say");
+            assert_ne!(parse_answer(yes), Answer::Other, "{yes}");
+        }
+        assert_eq!(labels(&["Sí, publícalo ya", "No, espera"]), ["Sí, publícalo ya", "No, espera"], "a label that says what it chooses is no bare yes");
+    }
+
+    #[test]
+    fn a_label_loses_its_invisible_characters_so_it_is_drawn_as_wide_as_it_reads() {
+        // Joiners and variation selectors make a terminal draw several characters as one glyph of a width nobody can
+        // count on; direction marks and zero-width spaces show nothing at all. A combining accent is a letter's own.
+        let labels = |options: &[&str]| offered(&options.iter().map(|option| option.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels(&["👨\u{200d}👩\u{200d}👧 Borrar", "⚠\u{fe0f} Revisar", "Si\u{301}, publi\u{301}calo"]), ["👨👩👧 Borrar", "⚠ Revisar", "Si\u{301}, publi\u{301}calo"]);
+        assert_eq!(labels(&["a\u{200b}b\u{202e}c\u{2060}d\u{feff}", "\u{200d}\u{fe0f}"]), ["abcd"], "and a label of nothing else is an empty one");
+        assert!(labels(&["s\u{200b}í", "d\u{200d}ale"]).is_empty(), "an invisible character never hides a yes");
     }
 
     #[test]

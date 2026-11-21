@@ -837,13 +837,62 @@ fn option_labels_are_cleaned_like_every_text_of_the_log_and_only_three_are_kept(
     let mut log = Log::default();
     log.apply(&say("elige", true));
     let long = "palabra ".repeat(40);
-    log.apply(&options(&["\u{1b}[31mrojo\u{1b}[0m\ny\tverde\u{7}", "", &long, "tres", "cuatro"]));
+    log.apply(&options(&["\u{1b}[31mrojo\u{1b}[0m\ny\tverde\u{7}", &long, "tres", "cuatro"]));
     let labels = log.open_options().expect("the options are open").to_vec();
     assert_eq!(labels.len(), 3, "{labels:?}");
-    assert_eq!((labels[0].as_str(), labels[2].as_str()), ("rojo y verde", "tres"), "no escapes, one line, the empty one dropped");
+    assert_eq!((labels[0].as_str(), labels[2].as_str()), ("rojo y verde", "tres"), "no escapes, one line, the fourth ignored");
     assert!(labels[1].chars().count() <= crate::aether::protocol::OPTION_CHARS && labels[1].ends_with('…'), "{:?}", labels[1]);
     for row in plain(&rows(&log, 60, 40)) {
         assert!(row.chars().count() <= 60 && !row.chars().any(char::is_control), "{row:?}");
+    }
+}
+
+#[test]
+fn the_chat_applies_the_engines_own_rule_to_the_labels_it_receives() {
+    // Defense in depth: whoever sent the event, a label that says yes is never a button, only the first three of
+    // the list count, and a label that says no is offered (`protocol::offered`, the one rule).
+    let mut log = Log::default();
+    log.apply(&say("elige", true));
+    assert!(log.apply(&options(&["Dale", "Conservar", "Cancelar", "Otra"])));
+    assert_eq!(log.open_options().map(<[String]>::to_vec), Some(vec!["Conservar".to_owned(), "Cancelar".to_owned()]));
+    assert!(!plain(&rows(&log, 100, 20)).join("\n").contains("Dale"));
+    // Nothing left to offer: nothing is drawn. Invisible characters are gone from what is shown and sent.
+    let mut log = Log::default();
+    log.apply(&say("elige", true));
+    assert!(!log.apply(&options(&["sí", "AUTORIZO PELIGRO", "", "esta no llega"])));
+    assert_eq!((log.entries().count(), log.open_options()), (1, None));
+    log.apply(&options(&["👨\u{200d}👩\u{200d}👧 Borrar", "⚠\u{fe0f} Revisar"]));
+    assert_eq!(log.open_options().map(<[String]>::to_vec), Some(vec!["👨👩👧 Borrar".to_owned(), "⚠ Revisar".to_owned()]));
+}
+
+#[test]
+fn options_that_arrive_while_a_card_is_open_are_never_an_open_selector() {
+    // One selector is open at a time: while Radar's own question waits, an answer's options take no key and no click.
+    let picks = |log: &Log| log.entries().filter_map(|e| if let Entry::Options { pick, .. } = e { Some(*pick) } else { None }).collect::<Vec<_>>();
+    for card in [Card::Ask, Card::Keys] {
+        let mut log = Log::default();
+        log.apply(&confirm(&[]));
+        log.set_card(card);
+        log.apply(&say("¿A o B?", true));
+        assert!(log.apply(&options(&["A", "B"])), "they are still shown, as what the answer offered");
+        assert_eq!((picks(&log), log.open_options()), (vec![Pick::Closed], None), "{card:?}");
+        let (lines, spots) = drawn(&log, 100);
+        assert!(spots.iter().all(|spot| spot.card) && spots.len() == if card == Card::Keys { 3 } else { 0 }, "{card:?}: only the card's buttons take a click: {spots:?}");
+        assert!(style_of(&lines, "A").fg == Some(MUTED) && style_of(&lines, "B").fg == Some(MUTED), "{card:?}: dim");
+        // Once the card is closed they stay closed: an answer to the card never reopens them.
+        log.set_card(Card::Closed);
+        assert_eq!((picks(&log), log.open_options()), (vec![Pick::Closed], None));
+    }
+    // No card waits (none at all, or one that was closed or expired): the options are open, as before.
+    for closed in [None, Some(Card::Closed), Some(Card::Expired)] {
+        let mut log = Log::default();
+        if let Some(card) = closed {
+            log.apply(&confirm(&[]));
+            log.set_card(card);
+        }
+        log.apply(&say("¿A o B?", true));
+        log.apply(&options(&["A", "B"]));
+        assert_eq!(picks(&log), [Pick::Open], "{closed:?}");
     }
 }
 

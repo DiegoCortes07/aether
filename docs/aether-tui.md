@@ -3012,13 +3012,25 @@ behind a planet of its own colour (`tui/chat/selector.rs`):
   optional `options` beside `say` (`aether::protocol::Reply`): `{"say":"…","options":["…","…"]}`, at most three short
   labels, the recommended one first. The instructions (`RULES`) keep it for «a decision that is genuinely theirs»,
   never for the model's own investigation steps; the question itself stays in `say`. `Reply::choices` is what reaches
-  a screen: nothing when the reply carries calls, each label cleaned like any text of the model's (no terminal
-  escapes or control characters, one line, 60 characters), the empty ones dropped, the first three kept, and a label
-  that would answer a confirmation («sí», «no», the max-permission phrase, as `parse_answer` reads them) dropped too
-  (the instructions ask for labels that say what they choose, never a bare «sí» or «no»).
+  a screen: nothing when the reply carries calls, else what `protocol::offered` keeps of the list (the table below).
   `Aether::think` sends them right after the final `Say` as `AetherEvent::Options { options }` (additive: the
   desktop's `ui/aether.js` ignores a type it does not know). They are never stored with the conversation and are not
   part of the returned reply. A reply without `options` is drawn exactly as before.
+
+**Which labels are offered** (`aether::protocol::offered`, one function for the engine that sends them and for the chat,
+which applies it again to whatever `Options` event it receives):
+
+| Rule | Why |
+| --- | --- |
+| only the first three of the list count, whatever is dropped among them | a fourth label never takes the place of a dropped one |
+| each is cleaned like any text of the model's: no terminal escapes or control characters, one line, 60 characters | it is drawn, and sent, as the user's message |
+| it loses its invisible characters: zero-width joiners and spaces, variation selectors, direction marks | a terminal draws an emoji sequence as one glyph of a width nobody can count on; a combining accent is kept, it is part of its letter |
+| an empty one is dropped | nothing to choose |
+| one that says yes to a confirmation is dropped: «sí», «dale», «ok»…, the max-permission phrase, as `parse_answer` reads them | choosing sends the label as the user's message, and the model must never write the user's yes; the instructions ask for labels that say what they choose |
+| one that says no («Cancelar», «No») is offered | a no authorizes nothing |
+
+Options that arrive while a confirmation card still waits are drawn closed (dim), and stay closed once the card is
+answered: one selector is open at a time, and the card's is the one that takes the keys and the clicks.
 
 **Choosing.** A choice is the `Submit` of a typed line (`keys::Choice`, then `Panel::submit_input`): there is one way
 to answer, and `parse_answer`, the dangerous-phrase rule, expiry, Esc, Ctrl+X and the voice rules are untouched.
@@ -3031,9 +3043,11 @@ to answer, and `parse_answer`, the dangerous-phrase rule, expiry, Esc, Ctrl+X an
 
 No key and no click ever authorizes a dangerous action: its phrase is typed by the user.
 
-- Keys (keys rule 25): with the input focused and EMPTY, `1`, `2` and `3` choose that button. A digit with no button,
-  or with text already typed, in command mode or with AltGr, is typed text as before. In navigation the digits keep
-  their detail windows: a key that sends a message is never taken from the radar. `y` and `n` still answer a card.
+- Keys (keys rule 25): with the input focused and EMPTY, `1`, `2` and `3` choose that button, when the last frame
+  showed it (at least one of its cells on screen: `Panel::choices_on_screen`): a digit chooses only what a click
+  could. A digit with no button, or whose button is scrolled out of view, or with text already typed, in command mode
+  or with AltGr, is typed text as before. In navigation the digits keep their detail windows: a key that sends a
+  message is never taken from the radar. `y` and `n` still answer a card, wherever the view is, as they always did.
 - Mouse (mouse rule 4, `mouse::act_choosing`): a left click on a button chooses it, whatever the focus, with a
   terminal attached too. The loop asks the chat for the cells the last frame drew each button on (`Panel::buttons`,
   from the same cached layout the selection uses); a click anywhere else in the chat focuses the input as before,
@@ -3066,7 +3080,11 @@ it, and every glyph is one cell wide with no emoji form.
 | under 3 | nothing is drawn |
 
 No row is wider than the chat's text width (an answer's options are also kept to the width prose is read at) and two
-buttons never share a cell; every row of a wrapped button is that button for a click.
+buttons never share a cell. The cells that choose a button are exactly the cells the frame shows it on: from its
+planet to the end of its label, and the words of its label on every row it wraps to; the blank cells between two
+buttons are no button. Whether the buttons fit, where a label wraps and which cells are a button's are counted with
+one measure, ratatui's own width of each grapheme (`selector::cells`), read off the very spans that are drawn, so a
+label of wide or joined glyphs never moves the cells of the buttons after it.
 
 ## Help window and key bar (terminal-manager T6a; S10)
 

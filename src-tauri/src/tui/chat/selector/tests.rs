@@ -159,3 +159,83 @@ fn an_answered_selector_keeps_its_chosen_button_lit_and_dims_the_others() {
     let card = theme::mix(NIGHT, theme::AMBER, 0.14);
     assert_eq!(span(&draw(&labels(&CARD), Pick::Chosen(0), 95, card).rows[1], "No").style.fg, Some(theme::NEUTRAL));
 }
+
+/// `drawn` as the chat draws it, a `Paragraph` of its rows, in a buffer a few cells wider than `room`.
+fn painted(drawn: &Drawn, room: usize) -> ratatui::buffer::Buffer {
+    use ratatui::widgets::Widget;
+    let area = ratatui::layout::Rect::new(0, 0, room as u16 + 4, drawn.rows.len() as u16);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let lines: Vec<ratatui::text::Line> = drawn.rows.iter().cloned().map(ratatui::text::Line::from).collect();
+    ratatui::widgets::Paragraph::new(lines).render(area, &mut buf);
+    buf
+}
+
+/// The cells of `buf` that show button `n`, read from the buffer alone: `buf` is the selector painted with that button
+/// chosen, so it is the only one whose planet, ring, cap and label are lit. From its first lit cell to the last cell
+/// of its last lit glyph, on every row it has one.
+fn shown(buf: &ratatui::buffer::Buffer, n: usize) -> Vec<(usize, usize)> {
+    use ratatui::buffer::CellWidth;
+    let colour = [theme::LAVENDER, theme::CYAN, RING][n];
+    let mut cells = Vec::new();
+    for y in 0..buf.area.height {
+        let lit: Vec<(u16, u16)> = (0..buf.area.width).filter_map(|x| {
+            let cell = &buf[(x, y)];
+            let bold = cell.modifier.contains(Modifier::BOLD);
+            let head = (cell.symbol() == "●" && cell.fg == colour) || (cell.symbol() == "─" && cell.fg == theme::mix(NIGHT, colour, 0.5)) || cell.bg == colour || (bold && cell.fg == colour);
+            let label = bold && cell.fg == theme::TEXT;
+            (head || label).then(|| (x, x + cell.symbol().cell_width().max(1) - 1))
+        }).collect();
+        if let (Some((first, _)), Some(last)) = (lit.first(), lit.iter().map(|(_, end)| *end).max()) {
+            cells.extend((*first..=last).map(|x| (usize::from(x), usize::from(y))));
+        }
+    }
+    cells
+}
+
+#[test]
+fn every_cell_that_shows_a_button_hits_it_and_no_other_cell_does_whatever_the_label_holds() {
+    // A label is the model's text: emoji joined by zero-width joiners, emoji made by a variation selector, wide CJK
+    // glyphs, letters with combining accents. Whatever cells the frame draws a button on are the cells that hit it.
+    use ratatui::buffer::CellWidth;
+    let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+    let sets = [
+        labels(&[&format!("{family}{family} Borrar todo"), "Conservar"]),
+        labels(&[&format!("{family} Uno"), "Dos", "Tres"]),
+        labels(&["⚠\u{fe0f} Revisar", "🛠\u{fe0f} Arreglar ahora", "1\u{fe0f}\u{20e3} Primero"]),
+        labels(&["保存して続ける", "キャンセル", "日本語のラベル"]),
+        labels(&["Si\u{301}, publi\u{301}calo", "Cafe\u{301} despue\u{301}s", "No"]),
+        labels(&["🏳\u{fe0f}\u{200d}🌈 Bandera", "👍🏽 Vale", "🇪🇸 España"]),
+        labels(&["⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}", "\u{200d}\u{fe0f}x"]),
+        labels(&CARD),
+    ];
+    for set in &sets {
+        for room in [140, 60, 31, 24, 17, 12, 9, 5, 3] {
+            let open = draw(set, Pick::Open, room, NIGHT);
+            let mut owner = std::collections::HashMap::new();
+            for n in 0..set.len() {
+                let lit = draw(set, Pick::Chosen(n), room, NIGHT);
+                assert_eq!(lit.hits, open.hits, "{set:?}, room {room}: lighting a button moves no cell");
+                let buf = painted(&lit, room);
+                for y in 0..buf.area.height {
+                    for x in 0..buf.area.width {
+                        let cell = &buf[(x, y)];
+                        let end = usize::from(x) + usize::from(cell.symbol().cell_width().max(1));
+                        assert!(cell.symbol() == " " || end <= room, "{set:?}, room {room}: {:?} at ({x}, {y}) is drawn past the room", cell.symbol());
+                    }
+                }
+                let cells = shown(&buf, n);
+                assert!(!cells.is_empty(), "{set:?}, room {room}: button {} is not drawn", n + 1);
+                for cell in cells {
+                    assert_eq!(owner.insert(cell, n), None, "{set:?}, room {room}: two buttons are drawn on {cell:?}");
+                }
+            }
+            for y in 0..open.rows.len() {
+                for x in 0..room + 4 {
+                    let hit: Vec<usize> = open.hits.iter().filter(|hit| hit.row == y && (hit.x..hit.x + hit.width).contains(&x)).map(|hit| hit.button).collect();
+                    let drawn: Vec<usize> = owner.get(&(x, y)).into_iter().copied().collect();
+                    assert_eq!(hit, drawn, "{set:?}, room {room}: cell ({x}, {y}) hits {hit:?} and shows {drawn:?}");
+                }
+            }
+        }
+    }
+}

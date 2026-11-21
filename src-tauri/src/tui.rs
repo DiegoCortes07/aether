@@ -2114,8 +2114,18 @@ where
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
                 // messages wait in the queue (keys rules 18, 19).
                 state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
-                // ...and what the digits of the chat's open selector choose (keys rule 25), read the same way.
-                state.choices = panel.as_ref().map_or_else(Vec::new, Panel::choices);
+                // ...and what the digits of the chat's open selector choose (keys rule 25), read the same way: each button
+                // the last frame showed, by the screen that frame was drawn with, as a click finds it.
+                state.choices = match panel.as_ref() {
+                    Some(panel) => {
+                        let size = terminal.size().map_err(io::Error::other)?;
+                        match screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)) {
+                            Screen::Panels(p) => panel.choices_on_screen(theme::block(AETHER_TITLE).inner(p.aether)),
+                            _ => Vec::new(),
+                        }
+                    }
+                    None => Vec::new(),
+                };
                 state.queued = panel.as_ref().map_or(0, Panel::queue_len);
                 state.now_ms = crate::collector::now_ms();
                 // ...and how far the help window it draws scrolls (keys rule 10).
