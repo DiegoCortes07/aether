@@ -78,7 +78,7 @@ types `]` there), with a modal or the secret entry keeping their keys.
 | After Ctrl+B | Does |
 |---|---|
 | `c` or Tab | the chat's input takes the keys (every input-editor key works there); **Ctrl+B** or **Esc** gives them back to the terminal, keeping the draft |
-| `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists them |
+| `n` / `p` | next / previous hosted terminal in this pane (tabs: the current one detaches, the other attaches); the tab strip above the pane lists the alive ones, numbered as Ctrl+N reaches them |
 | `%` | split: the next hosted terminal side by side; `o` or an arrow moves the focus between the two panes |
 | `x` | close the focused pane (it detaches); with one pane, the same as `d` |
 | `[` | history mode over the pane's own scrollback: PageUp/PageDown, ↑/↓, Home/End move; `/` searches back (Enter searches, Esc cancels) and `n` finds the next older match; `q` or Esc return to the live screen; nothing reaches the child meanwhile, except **Ctrl+C**: one press leaves the mode (a search too) for the live screen and is sent to the child |
@@ -3062,7 +3062,11 @@ key machine's query to the board after every key, and its Esc rule for a pending
 
 **Quick jumps (`keys.rs` rule 17).** Ctrl+1 … Ctrl+9 select the n-th hosted terminal in the radar's order (the order
 the radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never
-under a modal or in the secret entry. Ctrl alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish
+under a modal or in the secret entry. The terminals counted are the ones one can switch to (`Board::switchable`): alive,
+listed by the host (a hidden one is not) and by the radar (its filter, its active projects). An ended terminal keeps
+its row on the radar, so `d` can forget it, and takes no number. The same list, in the same order, is behind the tab
+strip of an open terminal, `<` / `>` and Ctrl+B `n` / `p` / `%`: tab N is where Ctrl+N goes and the numbers have no
+gaps. A terminal that ends while it is on screen keeps its tab, without a number, until it is detached. Ctrl alone: Ctrl+Alt is AltGr, which keeps typing (`@`, `#`, `|` on a Spanish
 layout), and Windows Terminal keeps Ctrl+Shift+N for its own new tabs. With a terminal attached, Ctrl+N switches the
 pane to that terminal (the old one detaches, never stops; the zoom and which side has the keys are kept), and the loop
 takes Ctrl+N from the pane's focus too; an attached child got nothing for Ctrl+digit before either. The jumps were

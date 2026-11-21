@@ -551,14 +551,24 @@ impl Board {
         true
     }
 
-    /// The hosted terminals in the radar's order (terminal-manager S8): the line ids of the rows that are a terminal of
-    /// the host, as the radar lists them with nothing folded (what the filter keeps).
+    /// The radar lines of the terminals one can switch to (`switchable`), in the same order: what Ctrl+N and `<` / `>`
+    /// walk (terminal-manager S8).
     fn hosted_order(&self) -> Vec<String> {
-        let hosted: HashSet<String> = self.hosted.iter().map(radar::host_row_id).collect();
+        self.switchable().iter().map(radar::host_row_id).collect()
+    }
+
+    /// The terminals one can switch to (chat-decision-selector S4), in the radar's order with nothing folded: the ones
+    /// the host lists (a hidden one never reaches `hosted`, one the host no longer vouches for is not in it), that are
+    /// alive, and that the radar lists (what its filter and its active projects keep). An ended terminal keeps its row
+    /// on the radar and is none of them. The one list behind every way to switch, so the number on a tab is the digit
+    /// of Ctrl+N that reaches it and neither has a gap (S5).
+    fn switchable(&self) -> Vec<crate::terminal::protocol::SessionInfo> {
+        let mut hosted: std::collections::HashMap<String, &crate::terminal::protocol::SessionInfo> =
+            self.hosted.iter().filter(|s| s.alive).map(|s| (radar::host_row_id(s), s)).collect();
         tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups)
             .into_iter()
-            .filter(|line| !line.is_header() && hosted.contains(line.id()))
-            .map(|line| line.id().to_owned())
+            .filter(|line| !line.is_header())
+            .filter_map(|line| hosted.remove(line.id()).cloned())
             .collect()
     }
 
@@ -2067,7 +2077,7 @@ where
             // A key for the attached terminal (S9): its bytes go to the child, Ctrl+C included; Ctrl+] detaches.
             Some(Event::Key(key)) if terminal_keys => {
                 let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
-                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.key(key, &board.hosted));
+                let outcome = attached.as_mut().map_or(terminal_view::Outcome::None, |view| view.key(key, &board.switchable()));
                 let action = attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut());
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
@@ -2734,7 +2744,8 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     render_hud(frame, hud, board.content().unwrap_or(&empty), panel, l.hud);
     // The names this computer gives the terminals (terminal-manager S8) go on the tabs and the status bar.
     view.aliases.clone_from(&board.aliases);
-    view.render(frame, l.pane, &board.hosted);
+    // The tabs number the terminals Ctrl+N reaches (chat-decision-selector S5).
+    view.render(frame, l.pane, &board.switchable());
     let chat = view.focus == terminal_view::Focus::Chat;
     if !l.aether.is_empty() {
         let halo = if chat && state.modal.is_none() { theme::Halo::Lavender } else { theme::Halo::Idle };

@@ -50,7 +50,7 @@ const fn row(keys: &'static str, context: &'static str, about: &'static str) -> 
 /// Every shortcut, grouped by context in the order a help screen lists them.
 pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("F1", GLOBAL, "abrir o cerrar esta ayuda (también escribiendo y con una terminal abierta)"),
-    row("Ctrl+1 – 9", GLOBAL, "seleccionar la terminal alojada N del radar; con una terminal abierta, cambiar el panel a ella"),
+    row("Ctrl+1 – 9", GLOBAL, "seleccionar la terminal alojada N: las vivas que lista el radar, numeradas sin huecos como sus pestañas; con una terminal abierta, cambiar el panel a ella"),
     row("q", RADAR, "salir"),
     row("o", RADAR, "abrir la terminal seleccionada en un panel"),
     row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo)"),

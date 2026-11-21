@@ -5153,6 +5153,30 @@ mod radar_management {
         assert!(board.hosted_order().is_empty() && !board.act(&Action::Jump(1), NOW));
     }
 
+    /// chat-decision-selector S4–S5: the terminals one can switch to are the alive ones the radar lists, numbered
+    /// without gaps; an ended one keeps its row on the radar (tui-remodel S4) and takes no number.
+    #[test]
+    fn an_ended_terminal_takes_no_number_so_the_jumps_and_the_steps_skip_it() {
+        let mut board = board_with(fleet(NOW));
+        let ended = crate::terminal::protocol::SessionInfo { alive: false, exit_code: Some(0), ..hosted("t2") };
+        board.sync_hosted(vec![hosted("t1"), ended, hosted("t3")], NOW);
+        let switchable: Vec<String> = board.switchable().into_iter().map(|s| s.id).collect();
+        assert_eq!(switchable, ["t1", "t3"], "the alive ones only, in the radar's order");
+        assert!(board.ids.iter().any(|id| id == "t-t2"), "the ended one is still a row of the radar: {:?}", board.ids);
+        assert!(board.act(&Action::Jump(2), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"), "Ctrl+2 is the second tab, not the ended terminal");
+        assert!(!board.act(&Action::Jump(3), NOW), "two terminals to switch to: there is no third");
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"), "`>` wraps over the alive ones");
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Up), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t3"));
+        // From the row of the ended terminal, `>` goes to the first one.
+        let ids = board.ids.clone();
+        board.selection.select_id("t-t2", &ids);
+        assert!(board.act(&Action::CycleTerminal(keys::Dir::Down), NOW));
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("t1"));
+    }
+
     #[test]
     fn a_session_whose_activity_moved_unseen_is_unread_until_it_is_selected() {
         let mut board = board_with(fleet(NOW));
@@ -5751,6 +5775,40 @@ mod terminal_management {
         run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
         let frame = screen(&terminal);
         assert!(frame.contains(" revisor · test-shell · fixture ") && frame.contains(" 1:revisor "), "{frame}");
+    }
+
+    /// chat-decision-selector S4–S5 in the loop: the tab strip of an open terminal numbers the terminals Ctrl+N reaches,
+    /// so an ended terminal between two alive ones is no tab and leaves no gap in the numbers.
+    #[test]
+    fn the_tab_strip_numbers_only_the_terminals_one_can_switch_to() {
+        let ended = crate::terminal::protocol::SessionInfo { alive: false, exit_code: Some(0), ..hosted("b") };
+        let sessions = vec![hosted("a"), ended, hosted("c")];
+        let host = terminal_view::FakeHost::start(sessions.clone(), &[("a", b"snapshot-line\r\n")]);
+        let aliases = [("a", "uno"), ("b", "dos"), ("c", "tres")].map(|(id, name)| (id.to_owned(), name.to_owned()));
+        let mut board = Board { aliases: settings::Aliases::from(aliases), ..Board::default() };
+        board.sync_hosted(sessions, crate::collector::now_ms());
+        assert_eq!(board.selected_terminal().map(|s| s.id.as_str()), Some("a"));
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let mut keys: VecDeque<Event> = vec![press(KeyCode::Char('o')), scripted_quit()].into();
+        let mut quiet = 0;
+        let source = |wait: Duration| -> io::Result<Option<Event>> {
+            if wait.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(5)));
+            quiet += 1;
+            let first = keys.front() == Some(&press(KeyCode::Char('o')));
+            if (first || host.count("list") >= 2) && quiet > 4 {
+                quiet = 0;
+                return Ok(keys.pop_front());
+            }
+            Ok(None)
+        };
+        let (_events, rx) = std::sync::mpsc::channel();
+        run_loop_hosted(&mut terminal, source, || None, |_| None, Some(Panel::new(std::sync::Arc::new(Quiet), rx)), || {}, || {}, board, host.config()).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains(" 1:uno ") && frame.contains(" 2:tres "), "{frame}");
+        assert!(!frame.contains(":dos "), "an ended terminal that is not on screen is no tab: {frame}");
     }
 }
 
