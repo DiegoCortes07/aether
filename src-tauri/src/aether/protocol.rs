@@ -7,6 +7,39 @@ pub struct Reply {
     /// Shown to the user (and spoken, later).
     pub say: String,
     pub calls: Vec<Call>,
+    /// The alternatives a final answer offers the user to choose from, as the model wrote them
+    /// (chat-decision-selector S1b). Never shown as they are: `choices` is what a screen may offer.
+    #[serde(deserialize_with = "labels")]
+    pub options: Vec<String>,
+}
+
+/// Most options a final answer may offer: a screen draws one button each, numbered from 1.
+pub const MAX_OPTIONS: usize = 3;
+/// Characters one option keeps: it is a button's label, not a paragraph.
+pub const OPTION_CHARS: usize = 60;
+
+/// `options` read leniently: the strings of an array. Anything else (not an array, an element that is not a string) is
+/// no option, never a reply that fails to parse and is then shown raw.
+fn labels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()).unwrap_or_default())
+}
+
+impl Reply {
+    /// What a final answer offers the user to choose from (chat-decision-selector S1b): at most `MAX_OPTIONS` labels in
+    /// the model's order (its recommendation first). None when the reply carries calls: only a final answer asks. A
+    /// label is the model's text, so it is cleaned like any other (no terminal escapes or control characters, one line,
+    /// `OPTION_CHARS` at most) and an empty one is dropped. A label the user's words would answer a confirmation with
+    /// («sí», «no», the max-permission phrase: `parse_answer`) is dropped too: choosing an option sends its label as
+    /// the user's message, and the model must never be able to write the user's yes.
+    pub fn choices(&self) -> Vec<String> {
+        if !self.calls.is_empty() { return Vec::new(); }
+        self.options.iter()
+            .map(|option| crate::assistant::clean(&final_answer(option), OPTION_CHARS))
+            .filter(|option| !option.is_empty() && parse_answer(option) == Answer::Other)
+            .take(MAX_OPTIONS)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -33,7 +66,7 @@ pub fn parse_reply(response: &str) -> Reply {
     let payload = crate::assistant::json_payload(response);
     match serde_json::from_str::<Reply>(payload) {
         Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() => r,
-        _ => Reply { say: response.trim().to_owned(), calls: vec![] },
+        _ => Reply { say: response.trim().to_owned(), ..Reply::default() },
     }
 }
 
@@ -45,7 +78,8 @@ const TOOL_TAGS: &[&str] = &["<tool_call>", "<function_calls>"];
 
 /// The model answered with a native tool call printed as text instead of the `{"say","calls"}` envelope: DSML markup
 /// anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
-/// any of these is still an answer (`parse_reply` keeps it).
+/// any of these is still an answer (`parse_reply` keeps it), and so is a broken object that starts with a key of the
+/// envelope itself (`say`, `calls`, or the `options` of a final answer).
 pub fn leaked_native_tools(response: &str) -> bool {
     if DSML_MARKERS.iter().any(|m| response.contains(m)) { return true; }
     let payload = crate::assistant::json_payload(response);
@@ -55,7 +89,7 @@ pub fn leaked_native_tools(response: &str) -> bool {
         return TOOL_TAGS.iter().any(|m| outside.contains(m));
     }
     if TOOL_TAGS.iter().any(|m| response.contains(m)) { return true; }
-    first_key(response).is_some_and(|key| key != "say" && key != "calls")
+    first_key(response).is_some_and(|key| !["say", "calls", "options"].contains(&key))
 }
 
 /// The first key of a reply that is a JSON object (after an optional ```json fence), if it is one.
@@ -395,6 +429,51 @@ mod tests {
     fn stream_drops_json_whose_root_key_is_not_say() {
         assert_eq!(collect(&["{\"folder\":\"C:/r\",\"fetch\":false}} <｜｜DSML｜｜ invoke"]), "");
         assert_eq!(collect(&["```json\n{\"args\":[\"log\"]}"]), "");
+    }
+
+    // chat-decision-selector S1b: the optional `options` of a final answer.
+    #[test]
+    fn a_final_answer_may_offer_up_to_three_options_and_a_reply_without_them_is_as_before() {
+        let reply = parse_reply(r#"{"say":"¿Publico ya o espero a las pruebas?","options":["Publicar ahora","Esperar a las pruebas"]}"#);
+        assert_eq!(reply.say, "¿Publico ya o espero a las pruebas?", "the question itself stays in say");
+        assert_eq!(reply.choices(), ["Publicar ahora", "Esperar a las pruebas"], "in the model's order: its recommendation first");
+        // Beyond the third, and the empty ones, are ignored.
+        let many = parse_reply(r#"{"say":"elige","options":["uno","  ","dos","","tres","cuatro"]}"#);
+        assert_eq!(many.choices(), ["uno", "dos", "tres"]);
+        // A reply without `options`, with an empty list or with calls offers nothing.
+        for none in [
+            r#"{"say":"Hola"}"#,
+            r#"{"say":"Hola","calls":[]}"#,
+            r#"{"say":"Hola","options":[]}"#,
+            r#"{"say":"miro","calls":[{"tool":"git_status","args":{}}],"options":["uno","dos"]}"#,
+            "Hola, sin sobre JSON.",
+        ] {
+            assert!(parse_reply(none).choices().is_empty(), "{none}");
+        }
+        assert_eq!(parse_reply(r#"{"say":"Hola","calls":[]}"#).say, "Hola");
+    }
+
+    #[test]
+    fn an_option_is_the_models_text_so_it_is_cleaned_bounded_and_never_an_answer_to_a_confirmation() {
+        let reply = parse_reply("{\"say\":\"elige\",\"options\":[\"\\u001b[31mrojo\\u001b[0m\\n y\\tverde\\u0007\",\"sí\",\"AUTORIZO PELIGRO\",\"No\",\"otra cosa\"]}");
+        assert_eq!(reply.choices(), ["rojo y verde", "otra cosa"], "no escapes, one line; a label that would answer a card is dropped");
+        let long = format!(r#"{{"say":"elige","options":["{}"]}}"#, "palabra ".repeat(40));
+        let label = &parse_reply(&long).choices()[0];
+        assert!(label.chars().count() <= OPTION_CHARS && label.ends_with('…'), "{label}");
+    }
+
+    #[test]
+    fn options_that_are_not_a_list_of_strings_are_ignored_and_the_answer_is_still_read() {
+        for odd in [r#"{"say":"Hola","options":"uno"}"#, r#"{"say":"Hola","options":{"a":1}}"#, r#"{"say":"Hola","options":null}"#] {
+            let reply = parse_reply(odd);
+            assert_eq!((reply.say.as_str(), reply.choices().len()), ("Hola", 0), "{odd}");
+        }
+        assert_eq!(parse_reply(r#"{"say":"Hola","options":["uno",2,null,"dos"]}"#).choices(), ["uno", "dos"]);
+        // The stream shows only the words, wherever `options` stands, and a cut envelope that starts with it is no leak.
+        assert_eq!(collect(&["{\"say\":\"¿A o B?\",", "\"options\":[\"A\",\"B\"]}"]), "¿A o B?");
+        assert_eq!(collect(&["{\"options\":[\"A\"],\"say\":\"¿A o B?\"}"]), "");
+        assert!(!leaked_native_tools(r#"{"options":["A","B"],"say":"¿A o B?"}"#));
+        assert!(!leaked_native_tools("{\"options\":[\"A\",\"B\"],\"say\":\"cortado"), "a cut envelope is not native tool markup");
     }
 
     #[test]

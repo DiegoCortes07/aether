@@ -88,6 +88,27 @@ fn star(x: u16, y: u16) -> Option<(&'static str, Color)> {
     Some((glyph, STAR_COLORS[((h / 10_000) % 3) as usize]))
 }
 
+/// A strip of sky one row high and `width` cells wide, for a block of text that draws its own stars (the chat's text
+/// area is cleared of them; chat-decision-selector S3): where each star goes, left to right, with its glyph and colour.
+/// A pure function of `width`, so the strip is the same on every redraw. One row has to read as sky by itself, so it is
+/// denser than the sky behind the panel (a star every four to eight cells) and its glyphs follow a fixed rhythm instead
+/// of chance: mostly `·`, some `⋆`, now and then one bright `✦`.
+pub(super) fn strip(width: usize) -> Vec<(usize, &'static str, Color)> {
+    const RHYTHM: [&str; 7] = ["·", "⋆", "·", "·", "✦", "·", "⋆"];
+    let seed = width as u16;
+    let mut stars = Vec::new();
+    let mut x = 1 + (mix(seed, 0) % 3) as usize;
+    while x < width {
+        let n = stars.len();
+        let hash = mix(seed, n as u16 + 1);
+        let glyph = RHYTHM[(n + usize::from(seed)) % RHYTHM.len()];
+        let colour = if glyph == "✦" { BRIGHT_STAR } else { STAR_COLORS[(hash % 3) as usize] };
+        stars.push((x, glyph, colour));
+        x += 4 + ((hash / 3) % 5) as usize;
+    }
+    stars
+}
+
 /// Night on every cell of `area` and the stars over it. Cells are identified by their offset in `area`, so the sky does not
 /// shift when the panel is resized.
 pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {

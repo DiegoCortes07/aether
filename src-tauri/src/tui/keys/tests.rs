@@ -2897,3 +2897,84 @@ fn y_and_n_answer_an_open_question_from_the_radar_too_and_keep_their_other_meani
     s.window = true;
     assert_ne!(s.handle(ch('y')), Action::Submit("sí".into()));
 }
+
+// ---------- chat-decision-selector S2a: the digits of the chat's open selector (rule 25) ----------
+
+/// The buttons of an ordinary card: «Sí», «No», «Otra respuesta».
+fn card_choices() -> Vec<Choice> {
+    vec![Choice::Send("sí".into()), Choice::Send("no".into()), Choice::Focus]
+}
+
+#[test]
+fn a_digit_on_an_empty_input_chooses_that_button_of_the_open_selector() {
+    for (digit, sent) in [('1', "sí"), ('2', "no")] {
+        let mut s = typing();
+        s.choices = card_choices();
+        assert_eq!(s.handle(ch(digit)), Action::Submit(sent.into()), "{digit}");
+        assert!(s.input.is_empty() && s.focus == Focus::Input, "{digit}: nothing was typed");
+    }
+    // «Otra respuesta» only keeps the input focused: nothing is sent and nothing is typed.
+    let mut s = typing();
+    s.choices = card_choices();
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    assert!(s.input.is_empty() && s.focus == Focus::Input);
+    // An option of the model's sends its label, word for word.
+    let mut s = typing();
+    s.choices = vec![Choice::Send("Publicar ahora".into()), Choice::Send("Esperar a las pruebas".into())];
+    assert_eq!(s.handle(ch('2')), Action::Submit("Esperar a las pruebas".into()));
+    // A dangerous card: `1` («Escribir la frase») never sends anything, `2` says «no».
+    let mut s = typing();
+    s.choices = vec![Choice::Focus, Choice::Send("no".into())];
+    assert_eq!(s.handle(ch('1')), Action::FocusInput);
+    assert!(s.input.is_empty(), "the phrase is typed by the user, never by a key");
+    assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
+}
+
+#[test]
+fn a_digit_with_no_button_or_with_text_typed_is_typed_text_as_before() {
+    // No button for it: a two-button selector leaves `3` alone, and `0` and `4` are never buttons.
+    let mut s = typing();
+    s.choices = vec![Choice::Focus, Choice::Send("no".into())];
+    for digit in ['3', '0', '4'] {
+        assert_eq!(s.handle(ch(digit)), Action::Redraw, "{digit}");
+    }
+    assert_eq!(s.input, "304");
+    // Text already typed: the digit joins it (rule 5).
+    let mut s = typing();
+    s.choices = card_choices();
+    type_str(&mut s, "opción ");
+    assert_eq!(s.handle(ch('1')), Action::Redraw);
+    assert_eq!(s.input, "opción 1");
+    // No selector open: digits are text, as always.
+    let mut s = typing();
+    type_str(&mut s, "123");
+    assert_eq!(s.input, "123");
+    // Command mode, AltGr and a held key never choose.
+    let mut s = State::default();
+    s.choices = card_choices();
+    assert_eq!(s.handle(ch('/')), Action::FocusInput);
+    assert_eq!(s.handle(ch('1')), Action::Redraw, "command mode: typed");
+    assert_eq!(s.input, "1");
+    let mut s = typing();
+    s.choices = card_choices();
+    assert_eq!(s.handle(ev(K::Char('1'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr types");
+    assert_eq!(s.input, "1");
+}
+
+#[test]
+fn with_a_selector_open_the_radar_keeps_its_digits_ctrl_digit_still_jumps_and_y_and_n_still_answer() {
+    // «a key that sends a message is never taken from the radar»: in navigation `1`–`4` and `0` are the detail windows.
+    for (digit, pane) in [('1', Pane::Subagents), ('2', Pane::Activity), ('3', Pane::Files), ('4', Pane::Message), ('0', Pane::Session)] {
+        let mut s = State::default();
+        s.choices = card_choices();
+        assert_eq!(s.handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit}");
+    }
+    // Ctrl+1 is the jump of rule 17 from the empty input too, and the card's own keys are what they were (rule 18).
+    let mut s = typing();
+    s.choices = card_choices();
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ev(K::Char('1'), M::CONTROL, Kind::Press)), Action::Jump(1));
+    assert_eq!(s.handle(ch('y')), Action::Submit("sí".into()));
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+    assert!(s.input.is_empty());
+}

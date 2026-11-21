@@ -2104,6 +2104,8 @@ where
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
                 // messages wait in the queue (keys rules 18, 19).
                 state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
+                // ...and what the digits of the chat's open selector choose (keys rule 25), read the same way.
+                state.choices = panel.as_ref().map_or_else(Vec::new, Panel::choices);
                 state.queued = panel.as_ref().map_or(0, Panel::queue_len);
                 state.now_ms = crate::collector::now_ms();
                 // ...and how far the help window it draws scrolls (keys rule 10).
@@ -2227,9 +2229,15 @@ where
                     }
                 }
                 let preview = state.preview();
+                // The buttons of the chat's open selector, where that frame drew them (chat-decision-selector S2b): a
+                // click on one chooses it whatever the focus, read from the engine now like the question's keys.
+                let buttons = match (screen, panel.as_ref()) {
+                    (Screen::Panels(p), Some(panel)) => panel.buttons(theme::block(AETHER_TITLE).inner(p.aether)),
+                    _ => Vec::new(),
+                };
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
                 let now = crate::collector::now_ms();
-                let action = match mouse::act_with(&view, screen, event) {
+                let action = match mouse::act_choosing(&view, screen, event, &buttons) {
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
                     Action::FocusInput if state.focus == Focus::Input => Action::None,
                     Action::FocusInput => {
