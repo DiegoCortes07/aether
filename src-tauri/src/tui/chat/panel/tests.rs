@@ -2803,7 +2803,10 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
     };
     assert_eq!(check(&panel, 120, 40), 2, "one row of buttons");
     assert!(check(&panel, 80, 30) >= 2);
-    // More conversation pushes the selector out of view: no cell of the screen is a button then.
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))], "on screen, each digit chooses its button");
+    // More conversation pushes the selector out of view: no cell of the screen is a button then, and no digit
+    // chooses one (a digit needs what a click needs: the button in the last frame).
     for i in 0..40 {
         tx.send(AetherEvent::Say { text: format!("línea {i}"), is_final: true }).unwrap();
     }
@@ -2812,7 +2815,42 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
     }
     let (_, inner) = screen(120, 40, &panel);
     assert_eq!((panel.choices().len(), panel.buttons(inner).len()), (2, 0), "still open, but not on screen");
-    // Scrolled back to it, its buttons are where it is drawn now.
+    assert_eq!(panel.choices_on_screen(inner), [None, None], "so its digits are text");
+    // Scrolled back to it, its buttons are where it is drawn now, and its digits choose again.
     panel.scroll(Scroll::Top);
     assert_eq!(check(&panel, 120, 40), 2);
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))]);
+    // One button of a narrow, stacked selector in view: only that one's digit chooses.
+    let (_, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Cuál?", &["Primera opción", "Segunda opción", "Tercera opción"]);
+    panel.poll();
+    let inner = Rect::new(0, 0, 30, 3);
+    let mut terminal = Terminal::new(TestBackend::new(30, 3)).unwrap();
+    terminal.draw(|f| crate::tui::chat::render(f, inner, &panel)).unwrap();
+    let last: String = (0..30).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_owned()).collect();
+    assert!(last.contains("3  Tercera opción"), "only the newest rows fit: {last:?}");
+    assert_eq!(panel.choices_on_screen(inner), [None, Some(sends("Segunda opción")), Some(sends("Tercera opción"))]);
+}
+
+#[test]
+fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
+    // One selector at a time: the card's buttons are the only ones, whatever the model offers meanwhile.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    offer(&tx, "¿A o B?", &["A", "B"]);
+    panel.poll();
+    let card = [sends("sí"), sends("no"), Choice::Focus];
+    assert_eq!((panel.choices(), picks(&panel)), (card.to_vec(), vec![Pick::Closed]));
+    let (rows, inner) = screen(120, 40, &panel);
+    let buttons = panel.buttons(inner);
+    assert_eq!(buttons.iter().map(|(_, choice)| choice.clone()).collect::<Vec<_>>(), card, "only the card's buttons are clickable");
+    assert!(rows.iter().any(|row| text_of(row).contains(CARD_BUTTONS)) && rows.iter().any(|row| text_of(row).contains("─●─  1  A   ─●─  2  B")));
+    // The card answered, the options stay closed.
+    assert_eq!(panel.submit("no"), Submit::Sent);
+    *fake.question.lock().unwrap() = None;
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((panel.choices(), picks(&panel)), (vec![], vec![Pick::Closed]));
 }

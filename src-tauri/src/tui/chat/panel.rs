@@ -22,7 +22,8 @@
 //! The selector (chat-decision-selector). What the buttons of the open selector do is decided here, never by the log
 //! (`choices`): a card's follow `question_keys`; the options of an answer are offered only while no turn runs and no
 //! question of Radar's waits, drawn or not, so a label the model wrote can never be what answers a confirmation.
-//! `buttons` gives the loop the cells the last frame drew them on. A choice arrives like a typed line (`submit_input`);
+//! `buttons` gives the loop the cells the last frame drew them on, and `choices_on_screen` what each digit chooses: only
+//! a button that frame showed, so a digit chooses what a click could. A choice arrives like a typed line (`submit_input`);
 //! `send_now` notes which button the words chose (`chosen_button`), so it stays lit, and every turn that starts
 //! (`start`) closes the options that still waited.
 //!
@@ -1449,7 +1450,7 @@ impl Panel {
     /// la frase» of a dangerous card, which no key and no click ever authorizes. The options of an answer send their
     /// label, and are offered only while no turn runs and no question of Radar's waits, drawn or not: a label is the
     /// model's text, and must never be what answers a confirmation.
-    pub(in crate::tui) fn choices(&self) -> Vec<Choice> {
+    fn choices(&self) -> Vec<Choice> {
         let send = |text: &str| Choice::Send(text.to_owned());
         match self.question_keys() {
             Question::Plain => return vec![send("sí"), send("no"), Choice::Focus],
@@ -1467,19 +1468,35 @@ impl Panel {
     /// is the inside of AETHER's block, as that frame drew it. A button on several rows has a rectangle for each.
     pub(in crate::tui) fn buttons(&self, inner: ratatui::layout::Rect) -> Vec<(ratatui::layout::Rect, Choice)> {
         let choices = self.choices();
+        self.buttons_on_screen(inner, &choices).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect()
+    }
+
+    /// The buttons of the selector `choices` belongs to that the last frame showed: which button (0 is the first) and
+    /// the cells of the screen it was drawn on, one rectangle per row of it in view. What a click and a digit both go
+    /// by. None when there is nothing to choose.
+    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, choices: &[Choice]) -> Vec<(usize, ratatui::layout::Rect)> {
         let Some(area) = self.transcript_area(inner).filter(|_| !choices.is_empty()) else { return Vec::new() };
         // Whose buttons the choices are: a card's and an answer's options are never mixed up.
         let card = self.question_keys() != Question::None;
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
         let spots = cache.as_ref().map_or(&[][..], |(_, _, spots)| spots.as_slice());
-        spots.iter().filter(|spot| spot.card == card).filter_map(|spot| {
+        spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
             let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
-            let cells = ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1);
-            Some((cells, choices.get(spot.button)?.clone()))
+            Some((spot.button, ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1)))
         }).collect()
+    }
+
+    /// What the digit of each button of the open selector chooses now (`keys` rule 25), the first one first: `choices`,
+    /// with `None` for a button the last frame did not show (scrolled out of view): a digit chooses only what a click
+    /// could, a button with at least one of its cells on screen. `inner` is the inside of AETHER's block, as that
+    /// frame drew it.
+    pub(in crate::tui) fn choices_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<Choice>> {
+        let choices = self.choices();
+        let shown = self.buttons_on_screen(inner, &choices);
+        choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 
     fn sync_launch_approval(&mut self) -> bool {

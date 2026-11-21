@@ -13,8 +13,14 @@
 //! ```
 //!
 //! Width. The buttons share one row when they fit in `room`; otherwise each takes rows of its own, its label wrapped
-//! under itself (`last::wrap`), and the head shrinks with the room: ringed planet, bare planet, the digit alone. No row
-//! is ever wider than `room` and two buttons never share a cell; under three cells nothing is drawn.
+//! under itself (`wrapped`, over `last::wrap`), and the head shrinks with the room: ringed planet, bare planet, the
+//! digit alone. No row is ever wider than `room` and two buttons never share a cell; under three cells nothing is drawn.
+//!
+//! One measure. A label is the model's text and may hold any glyph: emoji joined by zero-width joiners, wide CJK
+//! characters, combining accents. Whether the buttons fit, where a label wraps and which cells are a button's are all
+//! counted with `cells`, which is ratatui's own width of each grapheme, the one `Paragraph` draws the row with; a
+//! button's cells are read off the very spans that are drawn. So the cells that hit a button are the cells the frame
+//! shows it on, whatever its label and the labels before it hold.
 //!
 //! State (`Pick`). Open: every button lit. Chosen: that button stays lit, its cap filled and its label bold, and the
 //! others dim. Closed: all dim. Only an open selector takes a key or a click, which is the panel's to decide; the cells
@@ -25,6 +31,7 @@
 use crate::tui::last;
 use crate::tui::theme;
 use crate::tui::universe::{self, NIGHT};
+use ratatui::buffer::CellWidth;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -184,12 +191,60 @@ fn sky(width: usize, ground: Color) -> Vec<Span<'static>> {
     row
 }
 
+/// The cells ratatui draws `text` on when it is one span of a row: its graphemes, each as wide as ratatui itself
+/// measures it (`CellWidth`), a zero-width one drawing nothing. This is `Paragraph`'s own arithmetic, grapheme by
+/// grapheme, so it is the one measure of this module: what decides whether the buttons fit, where a label wraps and
+/// which cells are a button's. Adding the widths of the characters is not it: emoji joined by zero-width joiners or
+/// made by a variation selector are one glyph, narrower or wider than their characters add up to.
+fn cells(text: &str) -> usize {
+    Span::raw(text).styled_graphemes(Style::new()).map(|grapheme| usize::from(grapheme.symbol.cell_width())).sum()
+}
+
+/// The cells of the spans of `row`, as they are drawn.
+fn row_cells(row: &[Span<'static>]) -> usize {
+    row.iter().map(|span| cells(&span.content)).sum()
+}
+
+/// `label` as rows of at most `room` cells: the chat's own wrap (`last::wrap`, which counts character by character),
+/// and any row that is still drawn wider than `room` cut again glyph by glyph. A glyph wider than `room` is dropped,
+/// as `last::wrap` drops it. Rows that draw nothing are left out, but for one: a button always has its first row.
+fn wrapped(label: &str, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for piece in last::wrap(label, room) {
+        if cells(&piece) <= room {
+            rows.push(piece);
+            continue;
+        }
+        let (mut row, mut used) = (String::new(), 0);
+        let span = Span::raw(piece.as_str());
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let width = usize::from(grapheme.symbol.cell_width());
+            if width > room {
+                continue;
+            }
+            if used + width > room {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push_str(grapheme.symbol);
+            used += width;
+        }
+        rows.push(row);
+    }
+    rows.retain(|row| cells(row) > 0);
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
 /// The selector of `labels` (the first `MAX_BUTTONS`) for `room` cells, on `ground`: the night for an answer's
 /// options, a card's own tint inside a card.
+///
+/// A button's cells (`Hit`) are measured on the very spans that are drawn, with the measure that draws them (`cells`):
+/// from its planet (or its digit) to the last cell of its label on its first row, and the cells of its label on the
+/// rows it wraps to. The blank cells between two buttons, and those a wrapped label is indented by, are no button.
 pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground: Color) -> Drawn {
-    fn cells(text: &str) -> usize {
-        text.chars().map(last::cells).sum()
-    }
     let labels: Vec<&str> = labels.iter().take(MAX_BUTTONS).map(AsRef::as_ref).collect();
     let mut drawn = Drawn::default();
     if labels.is_empty() {
@@ -199,38 +254,46 @@ pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground:
     let inline = labels.iter().map(|label| Head::Ringed.width() + cells(label)).sum::<usize>() + GAP * (labels.len() - 1);
     let widest = if inline <= room {
         let mut row = Vec::new();
-        let mut x = 0;
         for (n, label) in labels.iter().enumerate() {
             let look = Look::of(n, pick, ground);
             if n > 0 {
                 row.push(Span::styled(" ".repeat(GAP), look.blank));
-                x += GAP;
             }
-            let width = Head::Ringed.width() + cells(label);
+            let x = row_cells(&row);
             row.extend(look.head(n, Head::Ringed));
             row.push(Span::styled(label.to_string(), look.label));
-            drawn.hits.push(Hit { row: 1, x, width, button: n });
-            x += width;
+            drawn.hits.push(Hit { row: 1, x, width: button_cells(row_cells(&row) - x, label), button: n });
         }
+        let width = row_cells(&row);
         drawn.rows.push(row);
-        x
+        width
     } else {
         // Rows of its own for each: the label wraps under itself, and every one of its rows is the button.
         let Some(head) = Head::stacked(room) else { return drawn };
         let mut widest = 0;
         for (n, label) in labels.iter().enumerate() {
             let look = Look::of(n, pick, ground);
-            for (i, piece) in last::wrap(label, room - head.width()).into_iter().enumerate() {
-                let width = head.width() + cells(&piece);
+            for (i, piece) in wrapped(label, room - head.width()).into_iter().enumerate() {
                 let mut row = if i == 0 { look.head(n, head) } else { vec![Span::styled(" ".repeat(head.width()), look.blank)] };
-                row.push(Span::styled(piece, look.label));
-                drawn.hits.push(Hit { row: drawn.rows.len() + 1, x: 0, width, button: n });
+                // The first row from its head, a row it wraps to from where its words start.
+                let x = if i == 0 { 0 } else { row_cells(&row) };
+                row.push(Span::styled(piece.clone(), look.label));
+                let width = button_cells(row_cells(&row) - x, &piece);
+                if width > 0 {
+                    drawn.hits.push(Hit { row: drawn.rows.len() + 1, x, width, button: n });
+                }
+                widest = widest.max(row_cells(&row));
                 drawn.rows.push(row);
-                widest = widest.max(width);
             }
         }
         widest
     };
     drawn.rows.insert(0, sky(widest.max(SKY_MIN).min(room), ground));
     drawn
+}
+
+/// The cells of a button on a row where its spans take `drawn` cells and end with `label`: all of them, but for the
+/// blank that would follow its head when the label draws nothing there (no glyph of it fits).
+fn button_cells(drawn: usize, label: &str) -> usize {
+    if cells(label) > 0 { drawn } else { drawn.saturating_sub(1) }
 }

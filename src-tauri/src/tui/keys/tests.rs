@@ -2901,8 +2901,8 @@ fn y_and_n_answer_an_open_question_from_the_radar_too_and_keep_their_other_meani
 // ---------- chat-decision-selector S2a: the digits of the chat's open selector (rule 25) ----------
 
 /// The buttons of an ordinary card: «Sí», «No», «Otra respuesta».
-fn card_choices() -> Vec<Choice> {
-    vec![Choice::Send("sí".into()), Choice::Send("no".into()), Choice::Focus]
+fn card_choices() -> Vec<Option<Choice>> {
+    vec![Some(Choice::Send("sí".into())), Some(Choice::Send("no".into())), Some(Choice::Focus)]
 }
 
 #[test]
@@ -2920,11 +2920,11 @@ fn a_digit_on_an_empty_input_chooses_that_button_of_the_open_selector() {
     assert!(s.input.is_empty() && s.focus == Focus::Input);
     // An option of the model's sends its label, word for word.
     let mut s = typing();
-    s.choices = vec![Choice::Send("Publicar ahora".into()), Choice::Send("Esperar a las pruebas".into())];
+    s.choices = vec![Some(Choice::Send("Publicar ahora".into())), Some(Choice::Send("Esperar a las pruebas".into()))];
     assert_eq!(s.handle(ch('2')), Action::Submit("Esperar a las pruebas".into()));
     // A dangerous card: `1` («Escribir la frase») never sends anything, `2` says «no».
     let mut s = typing();
-    s.choices = vec![Choice::Focus, Choice::Send("no".into())];
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
     assert_eq!(s.handle(ch('1')), Action::FocusInput);
     assert!(s.input.is_empty(), "the phrase is typed by the user, never by a key");
     assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
@@ -2934,7 +2934,7 @@ fn a_digit_on_an_empty_input_chooses_that_button_of_the_open_selector() {
 fn a_digit_with_no_button_or_with_text_typed_is_typed_text_as_before() {
     // No button for it: a two-button selector leaves `3` alone, and `0` and `4` are never buttons.
     let mut s = typing();
-    s.choices = vec![Choice::Focus, Choice::Send("no".into())];
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
     for digit in ['3', '0', '4'] {
         assert_eq!(s.handle(ch(digit)), Action::Redraw, "{digit}");
     }
@@ -2959,6 +2959,23 @@ fn a_digit_with_no_button_or_with_text_typed_is_typed_text_as_before() {
     s.choices = card_choices();
     assert_eq!(s.handle(ev(K::Char('1'), M::CONTROL | M::ALT, Kind::Press)), Action::Redraw, "AltGr types");
     assert_eq!(s.input, "1");
+}
+
+#[test]
+fn the_digit_of_a_button_that_is_not_on_screen_is_typed_text() {
+    // A digit chooses what a click could: a button the last frame showed (`None`: scrolled out of view).
+    let mut s = typing();
+    s.choices = vec![None, Some(Choice::Send("no".into())), None];
+    assert_eq!(s.handle(ch('1')), Action::Redraw);
+    assert_eq!(s.input, "1", "typed, nothing sent");
+    let mut s = typing();
+    s.choices = vec![None, Some(Choice::Send("no".into())), None];
+    assert_eq!(s.handle(ch('2')), Action::Submit("no".into()), "the one in view is still chosen");
+    // The card's own letters do not depend on the view (rule 18).
+    let mut s = typing();
+    s.choices = vec![None, None, None];
+    s.question = Question::Plain;
+    assert_eq!(s.handle(ch('y')), Action::Submit("sí".into()));
 }
 
 #[test]

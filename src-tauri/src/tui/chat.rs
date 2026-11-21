@@ -54,11 +54,12 @@
 //!   labels, drawn right under the answer they belong to. Choosing one sends its label as the user's next message.
 //!
 //! With the input focused and empty, `1`, `2` and `3` choose a button (`keys` rule 25); a left click on one chooses it
-//! whatever the focus (`mouse::act_choosing`, over `Panel::buttons`). Both are the `Submit` of a typed line, so there is
-//! one way to answer. Only the newest selector is ever open. It closes when it is answered (the chosen button stays
-//! lit and the others dim: `Entry::Confirm::answered`, `Pick::Chosen`), when the user sends anything else, when a new
-//! turn starts, on `/clear`, and, a card's, when its question expires or is cancelled; a closed one takes no key and
-//! no click.
+//! whatever the focus (`mouse::act_choosing`, over `Panel::buttons`). Both need the button on screen in the last frame
+//! (`Panel::choices_on_screen`), and both are the `Submit` of a typed line, so there is one way to answer. Only the
+//! newest selector is ever open, and options that arrive while a card of Radar's waits are shown closed. A selector
+//! closes when it is answered (the chosen button stays lit and the others dim: `Entry::Confirm::answered`,
+//! `Pick::Chosen`), when the user sends anything else, when a new turn starts, on `/clear`, and, a card's, when its
+//! question expires or is cancelled; a closed one takes no key and no click.
 //!
 //! The queue (S14). A message sent while a turn runs waits in the panel's queue and is drawn under the conversation as
 //! «en cola (N)», one row per message (its first line), until the turns before it end; `Panel` sends it then.
@@ -286,6 +287,11 @@ impl Log {
         std::mem::replace(answered, button) != button
     }
 
+    /// Whether a card of Radar's still waits for its answer: the newest one, asked with words or open with its keys.
+    fn card_waits(&self) -> bool {
+        matches!(self.card, Card::Ask | Card::Keys) && self.entries.iter().any(|e| matches!(e, Entry::Confirm { .. }))
+    }
+
     /// The labels of the options that still wait for the user (chat-decision-selector S1b), if any do: only the
     /// newest selector is ever open.
     pub(super) fn open_options(&self) -> Option<&[String]> {
@@ -343,11 +349,8 @@ impl Log {
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
-            // The model's words, like an answer's: cleaned, one line each, the empty ones dropped, three at most.
-            Entry::Options { labels, pick } => Entry::Options {
-                labels: labels.into_iter().map(|label| option_label(&label)).filter(|label| !label.is_empty()).take(selector::MAX_BUTTONS).collect(),
-                pick,
-            },
+            // The model's words: only what the engine's rule offers, cleaned like every text of the log.
+            Entry::Options { labels, pick } => Entry::Options { labels: option_labels(&labels), pick },
             Entry::Confirm { title, what, danger, parts, answered } => Entry::Confirm {
                 title: clean(title),
                 what: clean(what),
@@ -462,14 +465,17 @@ impl Log {
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
             AetherEvent::Options { options } => {
-                // What the answer just said leaves to the user (chat-decision-selector S1b). The labels are the model's
-                // words: cleaned, the empty ones dropped, three at most; with none left there is nothing to offer.
-                let labels: Vec<String> = options.iter().map(|label| option_label(label)).filter(|label| !label.is_empty()).take(selector::MAX_BUTTONS).collect();
+                // What the answer just said leaves to the user (chat-decision-selector S1b), by the engine's own rule
+                // (`option_labels`); with no label left there is nothing to offer.
+                let labels = option_labels(options);
                 if labels.is_empty() {
                     return false;
                 }
                 self.close_options(None);
-                self.push_clean(Entry::Options { labels, pick: Pick::Open });
+                // One selector is open at a time: while a card of Radar's waits, these are only shown, closed, and
+                // take no key and no click, now or once the card is answered.
+                let pick = if self.card_waits() { Pick::Closed } else { Pick::Open };
+                self.push_clean(Entry::Options { labels, pick });
             }
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
@@ -477,12 +483,20 @@ impl Log {
     }
 }
 
-/// The label of one option as a button shows it (and as choosing it sends it): the model's text cleaned like every text
-/// of the log (`last::sanitize`: no escape sequences, no control characters), on one line and cut with «…» at
-/// `protocol::OPTION_CHARS` characters. The engine already sends it so (`Reply::choices`); the screen does not rely on it.
-fn option_label(label: &str) -> String {
-    let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
-    super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
+/// The labels of an answer's options as buttons show them (and as choosing one sends it). Which ones are offered is
+/// the engine's own rule, applied again to whatever arrives (`protocol::offered`: the first three of the list, none
+/// that says yes to a confirmation, no invisible characters); each is then the model's text cleaned like every text of
+/// the log (`last::sanitize`: no escape sequences, no control characters), on one line and cut with «…» at
+/// `protocol::OPTION_CHARS` characters. The engine already sends them so (`Reply::choices`); the screen does not rely
+/// on it.
+fn option_labels(options: &[String]) -> Vec<String> {
+    crate::aether::protocol::offered(options).iter()
+        .map(|label| {
+            let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
+            super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
+        })
+        .filter(|label| !label.is_empty())
+        .collect()
 }
 
 /// The text AETHER shows for a stored or live answer. The provider is asked for `{"say":"…","calls":[…]}`; when its reply was
