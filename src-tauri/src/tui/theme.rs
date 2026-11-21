@@ -230,7 +230,8 @@ pub(super) fn divider() -> Span<'static> {
 /// Every colour the screen is drawn with on purpose, once each, named where it is drawn: the constants of this module,
 /// the chat's own (`chat.rs`: its code background, code text, chips, strong text, inline code, code strings and numbers
 /// and the three prose accents), and the night sky's (`universe.rs`: the night, two star colours, the bright star and
-/// the figure's heart, `RING`; its first star colour is `CALM` and the figure's letters are `FOCUS`, already in the table).
+/// the figure's heart and ring, `RING`; its first star colour is `CALM` and the figure's body and letters are `FOCUS`,
+/// already in the table).
 const SOURCE: [Color; 34] = {
     use super::{chat, universe};
     [
