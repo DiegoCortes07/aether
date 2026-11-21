@@ -2944,16 +2944,19 @@ question was answered, cancelled or expired.
 from the ENGINE's question (`Engine::question_expires`), never from what the panel remembers (the engine announces a
 question before it stores it, so nothing is decided while a turn runs):
 
-- Open, ordinary: «y sí · n no». In input focus with an EMPTY input, `y` sends «sí» and `n` sends «no», exactly
-  as typing the word and Enter would (keys rule 18; the loop reads `Panel::question_keys` before every key). With any
-  text typed, in command mode, with AltGr, or in navigation (where `y` copies the last reply), the letters are text.
-- Open, dangerous: «escribe la frase de confirmación AUTORIZO PELIGRO · n no». `y` is typed (the exact phrase
-  is what authorizes it), `n` still answers «no». A plain «sí» typed to it leaves the question open in the engine, and
-  the card opens again when that turn ends.
+- Open, ordinary: its selector, «1 Sí · 2 No · 3 Otra respuesta» (see «The decision selector in the chat» below; it
+  took the place of the hint «y sí · n no»). In input focus with an EMPTY input, `y` sends «sí» and `n` sends «no»,
+  exactly as typing the word and Enter would (keys rule 18; the loop reads `Panel::question_keys` before every key).
+  With any text typed, in command mode, with AltGr, or in navigation (where `y` copies the last reply), the letters are
+  text.
+- Open, dangerous: «escribe la frase de confirmación AUTORIZO PELIGRO», then its selector, «1 Escribir la frase · 2
+  No». `y` is typed (the exact phrase is what authorizes it), `n` still answers «no». A plain «sí» typed to it leaves
+  the question open in the engine, and the card opens again when that turn ends.
 - Expired (60 s): «la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres». No key answers it, the chat
   no longer says it waits for an answer (`asking` ends, so the state pill, `/clear` and typed writes agree), and the
   queue goes on.
-- Answered, cancelled (Esc, Ctrl+X) or replaced: the card keeps only what it asked. Older cards are always drawn so.
+- Answered with «sí», «no» or the phrase: the card keeps what it asked and its selector, the button of that answer lit
+  and the others dim. Cancelled (Esc, Ctrl+X), moved past or replaced: only what it asked.
 - An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
   «no»»), and its keys stay text.
 
@@ -2987,6 +2990,83 @@ mode»); the prompt tells the model so, so it answers with a plan. The user's ty
 `/mission`, …) are not limited and still ask for «sí». It is session-only state, never saved: the HUD shows «PLAN»,
 `/status` and `/context` read «Modo plan: activado (AETHER solo puede leer; tus comandos siguen funcionando)» or «Modo
 plan: desactivado».
+
+## The decision selector in the chat (`odd/tasks/chat-decision-selector.md` T1; S1–S3)
+
+What needs the user's decision is a selector inside the conversation: a block of the transcript that scrolls with it,
+never a floating window. It is a strip of sky and, under it, at most three buttons numbered from 1 without gaps, each
+behind a planet of its own colour (`tui/chat/selector.rs`):
+
+```text
+ ✧ La rama tiene 3 commits sin publicar y las pruebas siguen corriendo. ¿Qué prefieres?
+    ·     ✦   ·      ⋆      ·   ⋆    ·      ·   ✦     ·     ⋆   ·
+   ─●─  1  Esperar a las pruebas   ─●─  2  Publicar ahora   ─●─  3  Cancelar
+```
+
+**Two sources.**
+
+- An open confirmation card (`AetherEvent::Confirm`, `chat::Card::Keys`). The card keeps every word it had; the
+  selector stands where its keys' hint was. An ordinary card: `1` «Sí», `2` «No», `3` «Otra respuesta». A dangerous
+  card: `1` «Escribir la frase», `2` «No», under the row that still names the phrase.
+- A final answer of the model that asks the user to decide, or recommends alternatives. The reply envelope has an
+  optional `options` beside `say` (`aether::protocol::Reply`): `{"say":"…","options":["…","…"]}`, at most three short
+  labels, the recommended one first. The instructions (`RULES`) keep it for «a decision that is genuinely theirs»,
+  never for the model's own investigation steps; the question itself stays in `say`. `Reply::choices` is what reaches
+  a screen: nothing when the reply carries calls, each label cleaned like any text of the model's (no terminal
+  escapes or control characters, one line, 60 characters), the empty ones dropped, the first three kept, and a label
+  that would answer a confirmation («sí», «no», the max-permission phrase, as `parse_answer` reads them) dropped too
+  (the instructions ask for labels that say what they choose, never a bare «sí» or «no»).
+  `Aether::think` sends them right after the final `Say` as `AetherEvent::Options { options }` (additive: the
+  desktop's `ui/aether.js` ignores a type it does not know). They are never stored with the conversation and are not
+  part of the returned reply. A reply without `options` is drawn exactly as before.
+
+**Choosing.** A choice is the `Submit` of a typed line (`keys::Choice`, then `Panel::submit_input`): there is one way
+to answer, and `parse_answer`, the dangerous-phrase rule, expiry, Esc, Ctrl+X and the voice rules are untouched.
+
+| Button | What choosing it does |
+| --- | --- |
+| «Sí», «No» | sends «sí» or «no»: what `y` and `n` send, what typing the word and Enter sends |
+| an option of the model's | sends its label as the user's next message; it is drawn as what the user said |
+| «Otra respuesta», «Escribir la frase» | only gives the input the focus; nothing is sent or typed |
+
+No key and no click ever authorizes a dangerous action: its phrase is typed by the user.
+
+- Keys (keys rule 25): with the input focused and EMPTY, `1`, `2` and `3` choose that button. A digit with no button,
+  or with text already typed, in command mode or with AltGr, is typed text as before. In navigation the digits keep
+  their detail windows: a key that sends a message is never taken from the radar. `y` and `n` still answer a card.
+- Mouse (mouse rule 4, `mouse::act_choosing`): a left click on a button chooses it, whatever the focus, with a
+  terminal attached too. The loop asks the chat for the cells the last frame drew each button on (`Panel::buttons`,
+  from the same cached layout the selection uses); a click anywhere else in the chat focuses the input as before,
+  and a modal, the help window or the command preview over a button still take the click.
+
+What the buttons do is read from the engine at the key or the click, like the card's own keys (`Panel::choices`): a
+card's only while no turn runs and the engine still holds its question; an answer's options only while no turn runs
+and no question of Radar's waits, shown or not, so a label the model wrote can never be the answer to a confirmation.
+
+**Closing.** Only the newest selector is ever open. It closes when it is answered (the chosen button stays lit, its
+key cap filled and its label bold, and the others dim), when the user sends anything else, when a new turn starts (a
+command of the user's too), on `/clear`, and, a card's, when its question expires or is cancelled. A closed selector
+takes no key and no click. An answered card keeps its lit selector; one that was cancelled, replaced or moved past
+keeps only what it asked, as before; closed options stay in the conversation, dim.
+
+**The look.** The chat's text area is cleared of stars, so the selector draws its own: `universe::strip` gives a row of
+the sky's glyphs and colours (`·`, `⋆`, `✦`; `STAR_COLORS`, `BRIGHT_STAR`), a pure function of the width, so the
+picture is the same on every frame. A planet (`●`) heads each button, with a ring (`─●─`) where the width allows, in
+a palette colour of its own (lavender, cyan, the pink of the figure's heart); the digit is a key cap in that colour.
+Inside a card the selector sits on the card's own tint, behind its bar, so the card stays one block; under an answer
+it sits on the night. Every colour is one of `theme::SOURCE` or a mix of the night with one, so `/theme` recolours
+it, and every glyph is one cell wide with no emoji form.
+
+| Room for the buttons | Layout |
+| --- | --- |
+| they fit in one row | one row, three blank cells between two buttons, ringed planets |
+| 24 cells or more | a button per row, ringed planet; a long label wraps under itself |
+| 12 to 23 | a button per row, the planet without its ring |
+| 3 to 11 | the digit and the label |
+| under 3 | nothing is drawn |
+
+No row is wider than the chat's text width (an answer's options are also kept to the width prose is read at) and two
+buttons never share a cell; every row of a wrapped button is that button for a click.
 
 ## Help window and key bar (terminal-manager T6a; S10)
 

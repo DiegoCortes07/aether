@@ -390,6 +390,13 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
     best.map(|(_, i, j, t)| mix(palette.colours[i], palette.colours[j], t))
 }
 
+/// Whether the themes know `colour`: one of `SOURCE`, or a mix of two of them (`derived`). What a colour drawn on
+/// purpose must be, so `/theme` recolours it; the tests of a block that picks its own colours check them with this.
+#[cfg(test)]
+pub(super) fn themed(colour: Color) -> bool {
+    SOURCE.contains(&colour) || derived(&PALETTES[0], colour).is_some()
+}
+
 /// Colours already worked out by `derived`, per palette: a frame repeats the same few.
 fn derived_cached(index: usize, colour: Color) -> Color {
     use std::collections::HashMap;

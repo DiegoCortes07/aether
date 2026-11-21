@@ -28,7 +28,7 @@ fn memory_save_approval_preserves_exact_long_snapshot_in_both_entries_and_scroll
     log.apply(&AetherEvent::Confirm { title: "memory_save".into(), what: what.clone(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     log.apply(&say(&question, true));
     assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
-        Entry::Confirm { title: "memory_save".into(), what, danger: vec![], parts: vec![] },
+        Entry::Confirm { title: "memory_save".into(), what, danger: vec![], parts: vec![], answered: None },
         Entry::Aether { text: question, is_final: true },
     ]);
     let rendered = plain(&rows(&log, 100, 1000)).join("\n");
@@ -50,7 +50,7 @@ fn full_final_replies_do_not_expand_unrelated_confirmation_caps() {
     log.apply(&AetherEvent::Confirm { title: "other".into(), what: text.clone(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
     log.apply(&say(&text, true));
     assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
-        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![], parts: vec![] },
+        Entry::Confirm { title: "other".into(), what: last::sanitize(&text), danger: vec![], parts: vec![], answered: None },
         Entry::Aether { text: text.clone(), is_final: true },
     ]);
     assert_eq!(last::sanitize(&text).chars().count(), last::MAX_CHARS);
@@ -377,6 +377,16 @@ fn a_broken_json_reply_with_the_brace_remnant_shows_only_the_say_text() {
 }
 
 #[test]
+fn the_options_of_a_reply_are_never_shown_as_text_whole_or_broken() {
+    // chat-decision-selector S1b: `options` is part of the envelope, like `calls`.
+    assert_eq!(say_text(r#"{"say":"¿A o B?","options":["A","B"]}"#), "¿A o B?");
+    assert_eq!(say_text(r#"{"say":"¿A o B?","calls":[],"options":["A","B"]}"#), "¿A o B?");
+    // The raw reply `parse_reply` keeps when serde rejects it (a literal newline inside the string).
+    assert_eq!(say_text("{\"say\":\"¿A\no B?\",\"options\":[\"A\",\"B\"]}"), "¿A\no B?");
+    assert_eq!(say_text("{\"say\":\"¿A\no B?\", \"options\": [\"A\", \"B\"]}"), "¿A\no B?");
+}
+
+#[test]
 fn ordinary_text_is_never_rewritten_by_the_json_clean_up() {
     for text in ["Hola.", "usa {x} y \"y\" tal cual", "dice \"hola\"", "{no es json"] {
         assert_eq!(say_text(text), text);
@@ -696,4 +706,215 @@ fn a_long_message_of_the_users_keeps_its_beginning_and_says_how_much_more_it_had
     // AETHER's own long text still keeps its end (the newest words).
     log.apply(&say(&format!("{}FIN", "y".repeat(last::MAX_CHARS + 10)), false));
     assert!(matches!(log.entries().last(), Some(Entry::Aether { text, .. }) if text.ends_with("FIN")));
+}
+
+// ---------- chat-decision-selector: the selector inside the conversation ----------
+
+fn confirm(danger: &[&str]) -> AetherEvent {
+    AetherEvent::Confirm { title: "Crear repo".into(), what: "Crear el repo demo".into(), danger: danger.iter().map(|d| d.to_string()).collect(), parts: vec![], question: String::new(), expires_at: 1 }
+}
+
+fn options(labels: &[&str]) -> AetherEvent {
+    AetherEvent::Options { options: labels.iter().map(|label| label.to_string()).collect() }
+}
+
+/// The style of the first span of `lines` whose text is `content`.
+fn style_of(lines: &[Line], content: &str) -> Style {
+    lines.iter().flat_map(|line| &line.spans).find(|span| span.content == content).unwrap_or_else(|| panic!("{content:?} not drawn: {:?}", plain(lines))).style
+}
+
+/// Whether a row is only sky: blank cells and stars behind `lead`.
+fn is_sky(row: &str, lead: &str) -> bool {
+    row.strip_prefix(lead).is_some_and(|sky| sky.chars().any(|c| "·⋆✦".contains(c)) && sky.chars().all(|c| " ·⋆✦".contains(c)))
+}
+
+#[test]
+fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_other_word() {
+    // S1a: «Sí», «No», «Otra respuesta» where the hint `y sí · n no` was.
+    let mut log = Log::default();
+    log.apply(&confirm(&[]));
+    let asked = plain(&rows(&log, 100, 20));
+    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
+    log.set_card(Card::Keys);
+    let lines = rows(&log, 100, 20);
+    let text = plain(&lines);
+    assert_eq!(text.len(), 4, "{text:?}");
+    assert_eq!(text[..2], asked[..2], "the card keeps every word it had");
+    assert!(is_sky(&text[2], " ▌ "), "a strip of sky: {text:?}");
+    assert_eq!(text[3].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
+    assert!(!text.join("\n").contains("y sí") && !text.join("\n").contains("responde"), "{text:?}");
+    // Still one block: the bar and a background on every row, each as wide as the card.
+    for line in &lines {
+        assert_eq!((line.spans[1].content.as_ref(), line.width()), ("▌ ", 99), "{line:?}");
+        assert!(line.spans.iter().all(|span| span.style.bg.is_some()), "{line:?}");
+    }
+    // A dangerous card: its phrase is still asked for, as a badge, and its two buttons follow.
+    let mut log = Log::default();
+    log.apply(&confirm(&["borra archivos"]));
+    log.set_card(Card::Keys);
+    let lines = rows(&log, 100, 20);
+    let text = plain(&lines);
+    let words: Vec<&str> = text.iter().map(|row| row.trim()).collect();
+    assert_eq!(words[1..5], ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ escribe la frase de confirmación AUTORIZO PELIGRO"], "{text:?}");
+    assert!(is_sky(&text[5], " ▌ "), "{text:?}");
+    assert_eq!(words[6..], ["▌ ─●─  1  Escribir la frase   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
+    assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
+}
+
+#[test]
+fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_it_was_not_answered() {
+    // S2d: «the chosen button stays lit, the others dim»; cancelled, replaced or expired, a card has no selector.
+    let mut log = Log::default();
+    log.apply(&confirm(&[]));
+    let asked = plain(&rows(&log, 100, 20));
+    log.set_card(Card::Keys);
+    let open = plain(&rows(&log, 100, 20));
+    log.set_card(Card::Closed);
+    assert_eq!(plain(&rows(&log, 100, 20)), asked[..2], "closed with no answer: only what it asked, as before");
+    assert!(log.answer_card(Some(1)));
+    let lines = rows(&log, 100, 20);
+    assert_eq!(plain(&lines), open, "answered: the buttons stay where they were");
+    assert!(style_of(&lines, "No").add_modifier.contains(Modifier::BOLD) && style_of(&lines, " 2 ").bg == Some(theme::CYAN), "«No» is lit");
+    for (label, cap) in [("Sí", " 1 "), ("Otra respuesta", " 3 ")] {
+        assert!(!style_of(&lines, label).add_modifier.contains(Modifier::BOLD) && style_of(&lines, label).fg == Some(theme::NEUTRAL), "{label} is dim");
+        assert_ne!(style_of(&lines, cap).fg, Some(NIGHT), "{cap} is not filled");
+    }
+    // A newer card does not take it: the answered one keeps its button, the new one is asked with words.
+    log.apply(&confirm(&[]));
+    let text = plain(&rows(&log, 100, 40));
+    assert_eq!(text.iter().filter(|row| row.contains("─●─")).count(), 1, "{text:?}");
+    assert!(text.last().unwrap().contains("responde «sí» o «no»"), "{text:?}");
+    // Expired: it says so and has no buttons. Open again (the engine kept it): no button is lit any more.
+    log.set_card(Card::Expired);
+    let text = plain(&rows(&log, 100, 40))[5..].join("\n");
+    assert!(text.contains("la pregunta venció") && !text.contains('●'), "{text}");
+    log.answer_card(Some(0));
+    log.set_card(Card::Keys);
+    log.set_card(Card::Closed);
+    assert!(!plain(&rows(&log, 100, 40))[5..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
+}
+
+#[test]
+fn the_options_of_an_answer_are_a_selector_that_hugs_it() {
+    // S1b: the question stays in the answer; its options are numbered buttons right under it.
+    let mut log = Log::default();
+    log.apply(&say("¿Publico ya o espero a las pruebas?", true));
+    let before = plain(&rows(&log, 100, 20));
+    assert!(log.apply(&options(&["Publicar ahora", "Esperar a las pruebas", "Cancelar"])));
+    let lines = rows(&log, 100, 20);
+    let text = plain(&lines);
+    assert_eq!(text.len(), 3, "the answer, the sky and the buttons, with no blank row between them: {text:?}");
+    assert_eq!(text[0], before[0], "the answer is drawn as it always was");
+    assert!(is_sky(&text[1], "   "), "{text:?}");
+    assert_eq!(text[2], "   ─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas   ─●─  3  Cancelar");
+    assert!(lines.iter().flat_map(|line| &line.spans).all(|span| span.style.bg == Some(NIGHT) || span.content.trim().len() == 1), "on the night, but for the key caps");
+    assert_eq!(log.open_options().map(<[String]>::to_vec), Some(vec!["Publicar ahora".to_owned(), "Esperar a las pruebas".to_owned(), "Cancelar".to_owned()]));
+    // The next turn stands apart from it by the usual blank row.
+    log.push(Entry::User("otra cosa".into()));
+    let text = plain(&rows(&log, 100, 20));
+    assert!(text[3].trim().is_empty() && text[4].contains("tú"), "{text:?}");
+}
+
+#[test]
+fn an_answer_without_options_is_drawn_exactly_as_before() {
+    // S1b: «A reply without `options` looks exactly as it does today».
+    let alone = {
+        let mut log = Log::default();
+        log.apply(&say("Hola, todo en calma.", true));
+        rows(&log, 80, 20)
+    };
+    for none in [options(&[]), options(&["", "  ", "\u{1b}[0m"])] {
+        let mut log = Log::default();
+        log.apply(&say("Hola, todo en calma.", true));
+        assert!(!log.apply(&none), "nothing to offer changes nothing");
+        assert_eq!(rows(&log, 80, 20), alone);
+        assert_eq!((log.entries().count(), log.open_options()), (1, None));
+    }
+}
+
+#[test]
+fn option_labels_are_cleaned_like_every_text_of_the_log_and_only_three_are_kept() {
+    let mut log = Log::default();
+    log.apply(&say("elige", true));
+    let long = "palabra ".repeat(40);
+    log.apply(&options(&["\u{1b}[31mrojo\u{1b}[0m\ny\tverde\u{7}", "", &long, "tres", "cuatro"]));
+    let labels = log.open_options().expect("the options are open").to_vec();
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    assert_eq!((labels[0].as_str(), labels[2].as_str()), ("rojo y verde", "tres"), "no escapes, one line, the empty one dropped");
+    assert!(labels[1].chars().count() <= crate::aether::protocol::OPTION_CHARS && labels[1].ends_with('…'), "{:?}", labels[1]);
+    for row in plain(&rows(&log, 60, 40)) {
+        assert!(row.chars().count() <= 60 && !row.chars().any(char::is_control), "{row:?}");
+    }
+}
+
+#[test]
+fn only_the_newest_selector_is_open_and_a_closed_one_keeps_what_was_chosen() {
+    // S2d: «Only the newest selector is ever open».
+    let mut log = Log::default();
+    log.apply(&say("¿A o B?", true));
+    log.apply(&options(&["A", "B"]));
+    log.apply(&say("¿C o D?", true));
+    log.apply(&options(&["C", "D"]));
+    let picks = |log: &Log| log.entries().filter_map(|e| if let Entry::Options { pick, .. } = e { Some(*pick) } else { None }).collect::<Vec<_>>();
+    assert_eq!(picks(&log), [Pick::Closed, Pick::Open]);
+    assert_eq!(log.open_options().map(<[String]>::to_vec), Some(vec!["C".to_owned(), "D".to_owned()]));
+    // Chosen: that button stays lit and the other dims, on the screen too.
+    assert!(log.close_options(Some(1)));
+    assert_eq!((picks(&log), log.open_options()), (vec![Pick::Closed, Pick::Chosen(1)], None));
+    let lines = rows(&log, 80, 20);
+    assert!(style_of(&lines, "D").add_modifier.contains(Modifier::BOLD) && style_of(&lines, "C").fg == Some(MUTED));
+    assert!(!log.close_options(None), "closing again changes nothing, and keeps what was chosen");
+    assert_eq!(picks(&log), [Pick::Closed, Pick::Chosen(1)]);
+    // A question of Radar's own closes the options that still waited: its card is the newest selector.
+    log.apply(&say("¿E o F?", true));
+    log.apply(&options(&["E", "F"]));
+    log.apply(&confirm(&[]));
+    assert_eq!((picks(&log).last().copied(), log.open_options()), (Some(Pick::Closed), None));
+    // Sent something else: all of them dim.
+    let mut log = Log::default();
+    log.apply(&say("¿A o B?", true));
+    log.apply(&options(&["A", "B"]));
+    assert!(log.close_options(None));
+    let lines = rows(&log, 80, 20);
+    assert!(style_of(&lines, "A").fg == Some(MUTED) && style_of(&lines, "B").fg == Some(MUTED));
+    // `Cleared` leaves none.
+    log.apply(&AetherEvent::Cleared);
+    assert_eq!((picks(&log), log.open_options()), (vec![], None));
+}
+
+#[test]
+fn the_buttons_of_the_open_selector_are_found_where_the_conversation_draws_them() {
+    // S2b: a click needs the cells of each button, whatever follows the selector in the conversation.
+    let cut = |lines: &[Line<'static>], spot: &Spot| -> String {
+        let row = &plain(lines)[lines.len() - 1 - spot.up];
+        row.chars().skip(spot.x).take(spot.width).collect()
+    };
+    let mut log = Log::default();
+    log.apply(&say("¿A o B?", true));
+    log.apply(&options(&["Publicar ahora", "Esperar"]));
+    let (lines, spots) = drawn(&log, 100);
+    assert_eq!(lines, window(&log, 100, usize::MAX, 0), "the same rows the panel draws");
+    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, "─●─  1  Publicar ahora".to_owned()), (1, "─●─  2  Esperar".to_owned())]);
+    // A notice lands under it (a mission's news): the buttons are still found, two rows further up.
+    log.push(Entry::Notice("una misión terminó".into()));
+    let (lines, spots) = drawn(&log, 100);
+    assert_eq!(spots.iter().map(|spot| (spot.up, cut(&lines, spot))).collect::<Vec<_>>(), [(2, "─●─  1  Publicar ahora".to_owned()), (2, "─●─  2  Esperar".to_owned())]);
+    // Narrow: every row of a wrapped button is its own.
+    let (lines, spots) = drawn(&log, 20);
+    assert!(spots.len() > 2 && spots.iter().all(|spot| spot.x + spot.width <= 20), "{spots:?}");
+    let first: String = spots.iter().filter(|spot| spot.button == 0).map(|spot| cut(&lines, spot)).collect();
+    assert!(first.contains('1') && first.split_whitespace().collect::<String>().ends_with("Publicarahora"), "{first:?}");
+    // Closed: no button takes a click.
+    log.close_options(None);
+    assert!(drawn(&log, 100).1.is_empty());
+    // An open card: its buttons, behind the bar; closed or only asked with words, none.
+    let mut log = Log::default();
+    log.apply(&confirm(&["borra archivos"]));
+    assert!(drawn(&log, 100).1.is_empty(), "a card nobody opened has no buttons yet");
+    log.set_card(Card::Keys);
+    let (lines, spots) = drawn(&log, 100);
+    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, "─●─  1  Escribir la frase".to_owned()), (1, "─●─  2  No".to_owned())]);
+    log.set_card(Card::Closed);
+    log.answer_card(Some(1));
+    assert!(drawn(&log, 100).1.is_empty(), "an answered card takes no click");
 }

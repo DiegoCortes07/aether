@@ -2503,6 +2503,120 @@ fn y_on_the_empty_input_answers_an_open_question_through_the_loop_and_an_expired
     assert_eq!(said, ["y"], "typed, then sent as a message");
 }
 
+// ---- chat-decision-selector S2: the selector's digits and clicks through the loop --------------------------------
+
+/// The loop over `script` with a chat that received `events` (its engine holds a question until `held`), starting on
+/// the radar: the last frame and what the engine was sent.
+fn selector_run(events: Vec<crate::aether::AetherEvent>, held: Option<u64>, script: Vec<Option<Event>>) -> (String, Vec<String>) {
+    let engine = Arc::new(Asker { said: Default::default(), question: std::sync::Mutex::new(held) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    for event in events {
+        tx.send(event).unwrap();
+    }
+    let panel = Panel::new(engine.clone(), rx);
+    let script = [vec![None], script, vec![None, Some(scripted_quit())]].concat();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let said = engine.said.lock().unwrap().clone();
+    (screen(&terminal), said)
+}
+
+/// The column and row where `needle` starts on `frame`.
+fn frame_cell(frame: &str, needle: &str) -> (u16, u16) {
+    frame.lines().enumerate().find_map(|(y, row)| row.find(needle).map(|at| (row[..at].chars().count() as u16, y as u16))).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{frame}"))
+}
+
+fn left_press(at: (u16, u16)) -> Option<Event> {
+    Some(Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left), column: at.0, row: at.1, modifiers: KeyModifiers::NONE }))
+}
+
+#[test]
+fn the_digits_of_an_open_card_answer_it_through_the_loop_and_none_authorizes_a_dangerous_one() {
+    let later = crate::collector::now_ms() + 60_000;
+    let (frame, said) = asked_run(later, true, false, vec![]);
+    assert!(frame.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta") && said.is_empty(), "{frame}");
+    let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('1')))]);
+    assert_eq!(said, ["sí"], "exactly as typing «sí» and Enter");
+    let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('2')))]);
+    assert_eq!(said, ["no"]);
+    // «Otra respuesta»: nothing is sent and nothing is typed; the card still waits.
+    let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('3')))]);
+    assert!(said.is_empty() && !frame.lines().last().map(input_part).unwrap().contains("❯ 3") && frame.contains("3  Otra respuesta"), "{said:?}\n{frame}");
+    // With text typed the digit is text, and a digit with no button is text too.
+    let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('a'))), Some(press(KeyCode::Char('1')))]);
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ a1"), "{said:?}\n{frame}");
+    let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('4')))]);
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 4"), "{said:?}\n{frame}");
+    // Dangerous: `1` («Escribir la frase») sends nothing and types nothing; `2` says «no».
+    let (frame, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('1')))]);
+    assert!(said.is_empty() && frame.contains("─●─  1  Escribir la frase   ─●─  2  No") && !frame.lines().last().map(input_part).unwrap().contains("❯ 1"), "{said:?}\n{frame}");
+    let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('2')))]);
+    assert_eq!(said, ["no"]);
+    // Expired, or no longer held by the engine: the digit is a character of the input.
+    for (at, what) in [(crate::collector::now_ms().saturating_sub(1), "expired"), (later, "answered elsewhere")] {
+        let (frame, said) = asked_run(at, false, false, vec![Some(press(KeyCode::Char('1')))]);
+        assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 1"), "{what}: {said:?}\n{frame}");
+    }
+}
+
+#[test]
+fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_it_does_not() {
+    let later = crate::collector::now_ms() + 60_000;
+    let card = |danger: bool| {
+        let danger = if danger { vec!["borra archivos".to_owned()] } else { vec![] };
+        vec![crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger, parts: vec![], question: String::new(), expires_at: later }]
+    };
+    // From the radar, with the input not focused: «whatever the focus».
+    let (frame, said) = selector_run(card(false), Some(later), vec![]);
+    assert!(said.is_empty(), "{said:?}");
+    for (needle, sent) in [("─●─  1  Sí", vec!["sí"]), ("2  No", vec!["no"]), ("No   ", vec!["no"]), ("Otra respuesta", vec![]), ("Crear repo", vec![]), ("crear el repo demo", vec![])] {
+        let (_, said) = selector_run(card(false), Some(later), vec![left_press(frame_cell(&frame, needle))]);
+        assert_eq!(said, sent, "a click on {needle:?}");
+    }
+    // With the input focused the buttons are where that frame drew them.
+    let focus = Some(press(KeyCode::Char('i')));
+    let (frame, _) = selector_run(card(false), Some(later), vec![focus.clone()]);
+    let (_, said) = selector_run(card(false), Some(later), vec![focus.clone(), None, left_press(frame_cell(&frame, "1  Sí"))]);
+    assert_eq!(said, ["sí"]);
+    // Dangerous: no click authorizes it; «No» still cancels.
+    let (frame, _) = selector_run(card(true), Some(later), vec![]);
+    for (needle, sent) in [("─●─  1  Escribir la frase", vec![]), ("Escribir la frase", vec![]), ("AUTORIZO PELIGRO", vec![]), ("2  No", vec!["no"])] {
+        let (_, said) = selector_run(card(true), Some(later), vec![left_press(frame_cell(&frame, needle))]);
+        assert_eq!(said, sent, "a click on {needle:?}");
+    }
+    // A card the engine no longer holds takes no click.
+    let (frame, _) = selector_run(card(false), None, vec![]);
+    assert!(!frame.contains("─●─"), "a card nobody holds open has no buttons: {frame}");
+}
+
+#[test]
+fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the_user_said() {
+    let events = || vec![
+        crate::aether::AetherEvent::Say { text: "¿Publico ya o espero a las pruebas?".into(), is_final: true },
+        crate::aether::AetherEvent::Options { options: vec!["Publicar ahora".into(), "Esperar a las pruebas".into()] },
+    ];
+    let focus = Some(press(KeyCode::Char('i')));
+    let (frame, said) = selector_run(events(), None, vec![focus.clone()]);
+    assert!(frame.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas") && said.is_empty(), "{frame}");
+    let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('2')))]);
+    assert_eq!(said, ["Esperar a las pruebas"]);
+    assert!(frame.contains("tú") && frame.matches("Esperar a las pruebas").count() == 2, "the label is in the conversation as the user's message: {frame}");
+    // With text typed, and for a digit with no button, the digit is text.
+    let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('3')))]);
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 3"), "{said:?}\n{frame}");
+    // From the radar a digit is never a message; a click chooses, once: the answered selector takes no second one.
+    let (frame, said) = selector_run(events(), None, vec![]);
+    assert!(said.is_empty());
+    let (_, said) = selector_run(events(), None, vec![Some(press(KeyCode::Char('1')))]);
+    assert!(said.is_empty(), "{said:?}");
+    let first = frame_cell(&frame, "1  Publicar ahora");
+    let (after, said) = selector_run(events(), None, vec![left_press(first), None, None]);
+    assert_eq!(said, ["Publicar ahora"]);
+    let again = frame_cell(&after, "2  Esperar a las pruebas");
+    let (_, said) = selector_run(events(), None, vec![left_press(first), None, None, left_press(again), None]);
+    assert_eq!(said, ["Publicar ahora"], "a closed selector takes no click");
+}
+
 #[test]
 fn ctrl_c_cancels_the_turn_of_a_queued_message_that_started_after_a_cancelled_one() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5862,7 +5976,7 @@ fn esc_closing_the_chat_search_never_cancels_the_open_question() {
     let later = crate::collector::now_ms() + 60_000;
     let (frame, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Char('x'))), None, Some(press(KeyCode::Esc)), None]);
     assert!(said.is_empty(), "{said:?}");
-    assert!(!frame.contains("confirmación cancelada") && frame.contains("y sí · n no"), "the card still takes its keys: {frame}");
+    assert!(!frame.contains("confirmación cancelada") && frame.contains("─●─  1  Sí   ─●─  2  No"), "the card still takes its keys: {frame}");
     let (_, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('y')))]);
     assert_eq!(said, ["sí"], "and `y` still answers it");
 }

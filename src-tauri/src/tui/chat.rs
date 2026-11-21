@@ -41,8 +41,24 @@
 //! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. The question
 //! lasts 60 s in AETHER's memory. The newest card says how it is answered now (`Card`, terminal-manager S14): while the
 //! engine still holds it and no turn runs, `y` on an empty input answers «sí» and `n` «no» (`keys` rule 18; a
-//! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; an
-//! answered, cancelled or replaced card keeps only what it asked.
+//! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; a
+//! cancelled or replaced card keeps only what it asked.
+//!
+//! The selector (chat-decision-selector; `selector.rs` draws it). What needs the user's decision is a row of numbered
+//! buttons inside the conversation, under a strip of sky, each behind a planet of its own colour. It has two sources:
+//!
+//! - An open card (`Card::Keys`), where its keys' hint was: «Sí», «No» and «Otra respuesta»; for a dangerous card
+//!   «Escribir la frase» and «No», under the row that still names its phrase. «Sí» and «No» send what `y` and `n` send;
+//!   the other two only give the input the focus: no key and no click ever authorizes a dangerous action.
+//! - The options a final answer of the model leaves to the user (`AetherEvent::Options`, `Entry::Options`): at most three
+//!   labels, drawn right under the answer they belong to. Choosing one sends its label as the user's next message.
+//!
+//! With the input focused and empty, `1`, `2` and `3` choose a button (`keys` rule 25); a left click on one chooses it
+//! whatever the focus (`mouse::act_choosing`, over `Panel::buttons`). Both are the `Submit` of a typed line, so there is
+//! one way to answer. Only the newest selector is ever open. It closes when it is answered (the chosen button stays
+//! lit and the others dim: `Entry::Confirm::answered`, `Pick::Chosen`), when the user sends anything else, when a new
+//! turn starts, on `/clear`, and, a card's, when its question expires or is cancelled; a closed one takes no key and
+//! no click.
 //!
 //! The queue (S14). A message sent while a turn runs waits in the panel's queue and is drawn under the conversation as
 //! «en cola (N)», one row per message (its first line), until the turns before it end; `Panel` sends it then.
@@ -67,10 +83,12 @@ use std::collections::VecDeque;
 
 mod panel;
 mod memory_confirmation;
+mod selector;
 #[cfg(test)]
 mod tests;
 
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
+pub(super) use selector::Pick;
 use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -131,9 +149,7 @@ const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 const HAZARD: &str = "▞";
 /// What follows the chip of a tool that failed; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
-/// How an open card is answered with its keys (keys rule 18).
-const CARD_KEYS: &str = "y sí · n no";
-/// How an open dangerous card is answered: its phrase is typed, `n` still says no.
+/// What an open dangerous card says above its selector: its phrase is typed, whatever button is chosen.
 const CARD_PHRASE: &str = "escribe la frase de confirmación";
 /// What an expired card says instead of how to answer it.
 const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
@@ -153,11 +169,12 @@ pub(super) enum Card {
     #[default]
     Ask,
     /// The engine still holds the question and no turn runs: its keys answer it (`y` «sí», `n` «no»; a dangerous
-    /// one takes only `n`).
+    /// one takes only `n`), and its selector is open under what it asks (chat-decision-selector S1a).
     Keys,
     /// It expired unanswered: nothing was done and no key answers it.
     Expired,
-    /// Answered, cancelled or replaced: the card keeps only what it asked.
+    /// Answered, cancelled or replaced: the card keeps what it asked and, when a button of its selector was the
+    /// answer, that selector with the button lit (`Entry::Confirm::answered`).
     Closed,
 }
 
@@ -165,10 +182,15 @@ pub(super) enum Card {
 pub(super) enum Entry {
     User(String),
     Aether { text: String, is_final: bool },
+    /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
+    /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
+    /// the model nor stored with the conversation.
+    Options { labels: Vec<String>, pick: Pick },
     Tool { tool: String, ok: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
-    /// the engine gave only `what`, which is then all the card says.
-    Confirm { title: String, what: String, danger: Vec<String>, parts: Vec<ConfirmPart> },
+    /// the engine gave only `what`, which is then all the card says. `answered` is the button of its selector the
+    /// user's answer lit (chat-decision-selector S2d; 0 is the first), once it was answered with one.
+    Confirm { title: String, what: String, danger: Vec<String>, parts: Vec<ConfirmPart>, answered: Option<usize> },
     Notice(String),
     /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
     /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
@@ -201,6 +223,20 @@ pub(super) struct Log {
     asked: Option<String>,
 }
 
+/// Where a button of the open selector is in the drawn conversation (`drawn`): `width` cells from column `x` of the
+/// row `up` rows above the newest one. The panel turns it into cells of the screen (`Panel::buttons`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Spot {
+    pub(super) up: usize,
+    pub(super) x: usize,
+    pub(super) width: usize,
+    /// Which button: 0 is the one numbered `1`.
+    pub(super) button: usize,
+    /// Whose button: a confirmation card's (true) or an answer's options' (false). The panel never mixes them: a
+    /// label of the model's must not be read as an answer to a card.
+    pub(super) card: bool,
+}
+
 impl Log {
     /// Stored turns as a log, oldest first (the chat itself opens empty; `/resume` and `Panel::show_current` show a
     /// conversation's turns with this, and the tests and the preview seed one).
@@ -230,6 +266,10 @@ impl Log {
 
     /// How the newest card is answered now (S14). True when that changed what it draws.
     pub(super) fn set_card(&mut self, card: Card) -> bool {
+        // Open (again, when the engine kept the question): whatever an earlier answer lit was not its answer.
+        if card == Card::Keys {
+            self.answer_card(None);
+        }
         std::mem::replace(&mut self.card, card) != card
     }
 
@@ -237,6 +277,34 @@ impl Log {
     #[cfg(test)]
     pub(super) fn card(&self) -> Card {
         self.card
+    }
+
+    /// The button the answer to the newest card lit (chat-decision-selector S2d), or none: once closed, its selector
+    /// keeps that one lit. True when that changed what it draws.
+    pub(super) fn answer_card(&mut self, button: Option<usize>) -> bool {
+        let Some(Entry::Confirm { answered, .. }) = self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Confirm { .. })) else { return false };
+        std::mem::replace(answered, button) != button
+    }
+
+    /// The labels of the options that still wait for the user (chat-decision-selector S1b), if any do: only the
+    /// newest selector is ever open.
+    pub(super) fn open_options(&self) -> Option<&[String]> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Options { labels, pick: Pick::Open } => Some(labels.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Closes the options that wait for the user (S2d): with `chosen`, that button of the newest options stays lit;
+    /// without, open ones go dim. True when that changed what is drawn.
+    pub(super) fn close_options(&mut self, chosen: Option<usize>) -> bool {
+        let Some(Entry::Options { pick, .. }) = self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Options { .. })) else { return false };
+        let next = match (chosen, *pick) {
+            (Some(button), _) => Pick::Chosen(button),
+            (None, Pick::Open) => Pick::Closed,
+            (None, kept) => kept,
+        };
+        std::mem::replace(pick, next) != next
     }
 
     /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
@@ -275,11 +343,17 @@ impl Log {
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
-            Entry::Confirm { title, what, danger, parts } => Entry::Confirm {
+            // The model's words, like an answer's: cleaned, one line each, the empty ones dropped, three at most.
+            Entry::Options { labels, pick } => Entry::Options {
+                labels: labels.into_iter().map(|label| option_label(&label)).filter(|label| !label.is_empty()).take(selector::MAX_BUTTONS).collect(),
+                pick,
+            },
+            Entry::Confirm { title, what, danger, parts, answered } => Entry::Confirm {
                 title: clean(title),
                 what: clean(what),
                 danger: danger.into_iter().map(clean).collect(),
                 parts: parts.into_iter().map(|p| ConfirmPart { kind: p.kind, label: clean(p.label).replace('\n', " "), text: clean(p.text) }).collect(),
+                answered,
             },
             Entry::Notice(t) => Entry::Notice(clean(t)),
             Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
@@ -365,10 +439,12 @@ impl Log {
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
-                // until the panel knows the engine holds it.
+                // until the panel knows the engine holds it. Options that still waited are closed: only the newest
+                // selector is ever open (chat-decision-selector S2d).
+                self.close_options(None);
                 self.card = Card::Ask;
                 self.asked = (!question.is_empty()).then(|| question.clone());
-                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone() };
+                let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone(), answered: None };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
@@ -385,10 +461,28 @@ impl Log {
             }
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
+            AetherEvent::Options { options } => {
+                // What the answer just said leaves to the user (chat-decision-selector S1b). The labels are the model's
+                // words: cleaned, the empty ones dropped, three at most; with none left there is nothing to offer.
+                let labels: Vec<String> = options.iter().map(|label| option_label(label)).filter(|label| !label.is_empty()).take(selector::MAX_BUTTONS).collect();
+                if labels.is_empty() {
+                    return false;
+                }
+                self.close_options(None);
+                self.push_clean(Entry::Options { labels, pick: Pick::Open });
+            }
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
         true
     }
+}
+
+/// The label of one option as a button shows it (and as choosing it sends it): the model's text cleaned like every text
+/// of the log (`last::sanitize`: no escape sequences, no control characters), on one line and cut with «…» at
+/// `protocol::OPTION_CHARS` characters. The engine already sends it so (`Reply::choices`); the screen does not rely on it.
+fn option_label(label: &str) -> String {
+    let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
+    super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
 }
 
 /// The text AETHER shows for a stored or live answer. The provider is asked for `{"say":"…","calls":[…]}`; when its reply was
@@ -417,10 +511,11 @@ pub(super) fn say_text(raw: &str) -> String {
 }
 
 /// The `say` of an object that is not valid JSON (raw newlines or quotes inside the string): from `{"say":"` up to the
-/// closing `"}` or the `,"calls"` member, with the JSON escapes undone.
+/// closing `"}` or the member after it (`,"calls"`, `,"options"`), with the JSON escapes undone.
 fn lenient_say(t: &str) -> Option<String> {
     let rest = t.strip_prefix('{')?.trim_start().strip_prefix("\"say\"")?.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    let end = rest.find("\",\"calls\"").or_else(|| rest.find("\", \"calls\""));
+    // The member after `say`: the calls of a step, or the options of a final answer (chat-decision-selector S1b).
+    let end = ["\",\"calls\"", "\", \"calls\"", "\",\"options\"", "\", \"options\""].iter().filter_map(|member| rest.find(member)).min();
     let body = match end {
         Some(at) => &rest[..at],
         None => rest.trim_end().strip_suffix('}').unwrap_or(rest).trim_end().strip_suffix('"').unwrap_or(rest),
@@ -807,14 +902,15 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// A confirmation (S26): a banner on a tinted block behind a `▌` bar, amber for an ordinary question and ruby, under
 /// one hazard rule, for a dangerous one (tui-constelacion S6: the bar on every row closes the block, so no second rule
 /// follows it). It says what will be done, why it is dangerous and how to answer; the exact phrase a dangerous one
-/// needs is drawn as a badge. How it says to answer follows `card` (S14): the words, its keys, that it expired, or
-/// nothing once it was answered.
+/// needs is drawn as a badge. How it says to answer follows `card` (S14): the words, its selector while its keys answer
+/// it (chat-decision-selector S1a: the buttons, whose cells go to `hits`), that it expired, or, once closed, nothing
+/// but the selector with the button it was `answered` with still lit.
 ///
 /// When the engine said the card apart (`parts`, chat-prompts-y-estado S1b) each part is a block of its own instead of
 /// one paragraph: what will be done as plain words, the prompt that will be sent on a surface of its own behind a
 /// lavender bar and under who receives it, the agent's data as quoted rows under what they are; a blank row sets each
 /// quoted block apart.
-fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card) -> Vec<Line<'static>> {
+fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
@@ -829,8 +925,10 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     let answer = match (card, danger.is_empty()) {
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
-        (Card::Keys, true) => Some(CARD_KEYS.to_owned()),
-        (Card::Keys, false) => Some(format!("{CARD_PHRASE} {MAX_PHRASE} · n no")),
+        // Open: the selector under these rows is how it is answered (chat-decision-selector S1a). A dangerous card
+        // still names the phrase its first button asks the user to type.
+        (Card::Keys, true) => None,
+        (Card::Keys, false) => Some(format!("{CARD_PHRASE} {MAX_PHRASE}")),
         (Card::Expired, _) => None,
         (Card::Closed, _) => None,
     };
@@ -846,6 +944,23 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     }
     // A quoted block that closes the card needs no blank row after it.
     while rows.last().is_some_and(Vec::is_empty) { rows.pop(); }
+    // The selector (chat-decision-selector S1a, S2d): open while the card takes its keys, and kept, its button lit,
+    // once it was answered with one. Its rows are the card's last ones, on the card's own tint behind its bar.
+    let pick = match (card, answered) {
+        (Card::Keys, _) => Some(Pick::Open),
+        (Card::Closed, Some(button)) => Some(Pick::Chosen(button)),
+        _ => None,
+    };
+    if let Some(pick) = pick {
+        let labels: &[&str] = if danger.is_empty() { &selector::CARD_PLAIN } else { &selector::CARD_DANGER };
+        let drawn = selector::draw(labels, pick, room, bg);
+        if pick == Pick::Open {
+            // In the entry's rows: after the hazard rule, past the margin and the bar.
+            let (top, left) = (rows.len() + usize::from(!danger.is_empty()), MARGIN + 2);
+            hits.extend(drawn.hits.iter().map(|hit| selector::Hit { row: hit.row + top, x: hit.x + left, ..*hit }));
+        }
+        rows.extend(drawn.rows);
+    }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
     let mut lines = Vec::new();
     if !danger.is_empty() {
@@ -932,8 +1047,9 @@ fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<
     }).collect()
 }
 
-/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered.
-fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
+/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered. An entry
+/// whose selector is open adds the cells of its buttons to `hits`, in its own rows and columns.
+fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
@@ -952,6 +1068,18 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
             lines
         }
         Entry::Aether { text, is_final: false } => marked(AETHER_MARK, aether, muted, text, inner),
+        Entry::Options { labels, pick } => {
+            // Under the answer they belong to: indented like its words and no wider than they are read.
+            let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).clamp(1, READ_MAX), NIGHT);
+            if *pick == Pick::Open {
+                hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
+            }
+            drawn.rows.into_iter().map(|row| {
+                let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base())];
+                spans.extend(row);
+                Line::from(spans)
+            }).collect()
+        }
         Entry::Tool { tool, ok } => {
             // A quiet chip (tui-constelacion S6): only a failure is worth a word after it. The chip and that word must
             // fit: a long tool name is cut.
@@ -963,7 +1091,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
             }
             vec![Line::from(spans)]
         }
-        Entry::Confirm { title, what, danger, parts } => confirm_lines(title, what, danger, parts, inner, card),
+        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Done { who, project } => done_lines(who, project, inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
@@ -980,10 +1108,15 @@ fn entry_lines(entry: &Entry, width: usize, card: Card) -> Vec<Line<'static>> {
 }
 
 /// `height` rows of the log wrapped to `width`, ending `offset` rows above the newest one (0: the newest at the bottom).
-/// Turns are told apart by a blank row; a tool line hugs the entry before it. Entries are laid out from the newest back and
-/// the walk stops once the rows are enough, so the cost follows what is shown, not the log. Fewer rows come back when the
-/// log does not reach that far.
+/// Turns are told apart by a blank row; a tool line, and the options of an answer, hug the entry before them. Entries
+/// are laid out from the newest back and the walk stops once the rows are enough, so the cost follows what is shown,
+/// not the log. Fewer rows come back when the log does not reach that far.
 pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> Vec<Line<'static>> {
+    lay(log, width, height, offset, None)
+}
+
+/// `window`, which also notes in `spots` where the buttons of every open selector it walked past were drawn.
+fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<&mut Vec<Spot>>) -> Vec<Line<'static>> {
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
@@ -991,7 +1124,8 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let card = if Some(index) == open_card { log.card } else { Card::Closed };
-        let mut lines = entry_lines(entry, width, card);
+        let mut hits = Vec::new();
+        let mut lines = entry_lines(entry, width, card, &mut hits);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
@@ -1003,8 +1137,15 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
             let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
             lines.splice(0..0, [label, Line::default()]);
         }
-        if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. })) {
+        if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. } | Entry::Options { .. })) {
             lines.push(Line::default());
+        }
+        if let Some(spots) = spots.as_deref_mut() {
+            // Counted from the newest row: the last of these rows is `out.len()` rows above it. (Only a card and an
+            // answer's options have buttons, and neither gets the «Respuesta» rows above.)
+            let below = out.len() + lines.len();
+            let card = matches!(entry, Entry::Confirm { .. });
+            spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
         }
         lines.append(&mut out);
         out = lines;
@@ -1016,6 +1157,14 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     let end = out.len().saturating_sub(offset);
     out.drain(end..);
     out.split_off(out.len().saturating_sub(height))
+}
+
+/// The whole conversation drawn at `width` (`window` with no bound) and where the buttons of its open selector are
+/// (chat-decision-selector S2b); no spots when no selector is open.
+pub(super) fn drawn(log: &Log, width: usize) -> (Vec<Line<'static>>, Vec<Spot>) {
+    let mut spots = Vec::new();
+    let lines = lay(log, width, usize::MAX, 0, Some(&mut spots));
+    (lines, spots)
 }
 
 /// The last `height` rows of the log (see `window`).
