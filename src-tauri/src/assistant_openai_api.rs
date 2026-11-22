@@ -188,7 +188,6 @@ fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &At
         404 => "no_model",
         400 if reason == "model_not_found" => "no_model",
         400 => "rejected",
-        413 => "oversize",
         500..=599 => "server",
         _ => "invalid",
     }))

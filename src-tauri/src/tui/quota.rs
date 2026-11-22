@@ -180,21 +180,28 @@ impl Spend {
 
     /// `hoy ≈$0.12 · mes ≈$3.40`, and how many calls have no price when any does.
     fn text(&self) -> String {
-        self.spans(0).iter().skip(2).map(|s| s.content.as_ref()).collect()
+        self.sums(true).iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// `Gasto hoy ≈$0.12 · mes ≈$3.40`, the label held to `label` cells: the words quiet, the amounts plain bold text.
-    fn spans(&self, label: usize) -> Vec<Span<'static>> {
+    /// The two sums, the words quiet and the amounts plain bold text: `hoy ≈$0.12 · mes ≈$3.40` with `words`, and
+    /// `≈$0.12 / ≈$3.40` (today's, then the month's) where a row has no room for them.
+    fn sums(&self, words: bool) -> Vec<Span<'static>> {
         let muted = Style::new().fg(theme::MUTED);
-        let amount = Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD);
-        let mut spans = vec![
-            Span::styled(pad(SPEND_LABEL, label), Style::new().fg(theme::NEUTRAL)), Span::raw(" "),
-            Span::styled("hoy ", muted), Span::styled(format!("≈{}", self.today), amount),
-            Span::styled(" · mes ", muted), Span::styled(format!("≈{}", self.month), amount),
-        ];
+        let amount = |sum: &str| Span::styled(format!("≈{sum}"), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD));
+        if !words {
+            return vec![amount(&self.today), Span::styled(" / ", muted), amount(&self.month)];
+        }
+        let mut spans = vec![Span::styled("hoy ", muted), amount(&self.today), Span::styled(" · mes ", muted), amount(&self.month)];
         if self.unpriced > 0 {
             spans.push(Span::styled(format!(" · {} sin precio", self.unpriced), Style::new().fg(theme::AMBER)));
         }
+        spans
+    }
+
+    /// `Gasto hoy ≈$0.12 · mes ≈$3.40`, the label held to `label` cells.
+    fn spans(&self, label: usize) -> Vec<Span<'static>> {
+        let mut spans = vec![Span::styled(pad(SPEND_LABEL, label), Style::new().fg(theme::NEUTRAL)), Span::raw(" ")];
+        spans.extend(self.sums(true));
         spans
     }
 }
@@ -298,38 +305,80 @@ impl Quota {
         // The providers with nothing to say share the last row; the others keep their block, in the panel's order.
         let (quiet, loud): (Vec<&Entry>, Vec<&Entry>) = self.entries.iter().partition(|e| e.body == Body::Missing { reason: None });
         let mut quiet = (!quiet.is_empty()).then(|| quiet_row(&quiet.iter().map(|e| e.name).collect::<Vec<_>>(), width));
-        let mut full: Vec<Vec<Line<'static>>> = loud.iter().map(|e| e.full(width, columns)).collect();
-        full.extend(quiet.clone().map(|row| vec![row]));
-        let rows: usize = full.iter().map(Vec::len).sum();
-        let gaps = full.len().saturating_sub(1);
-        if rows + gaps <= height || rows <= height {
-            let blank = rows + gaps <= height;
-            let mut out = Vec::new();
-            for (i, block) in full.into_iter().enumerate() {
-                if i > 0 && blank {
-                    out.push(Line::raw(""));
+        let spend = |e: &Entry| matches!(e.body, Body::Spend(_));
+        let money = |e: &Entry| matches!(e.body, Body::Spend(_) | Body::Balance(_));
+        let has_spend = loud.iter().any(|e| spend(e));
+        // Every provider in full; where the spend rows make that too tall, they take one row each, and then DeepSeek's
+        // balance does too, so the windows keep the layout they had before those rows existed. Without spend rows
+        // only the first of these is tried, as it always was.
+        let one_row: [&dyn Fn(&Entry) -> bool; 3] = [&|_| false, &spend, &money];
+        for one_row in one_row.into_iter().take(if has_spend { 3 } else { 1 }) {
+            let mut blocks: Vec<Vec<Line<'static>>> = loud.iter().map(|e| if one_row(e) { vec![e.compact(width)] } else { e.full(width, columns) }).collect();
+            blocks.extend(quiet.clone().map(|row| vec![row]));
+            let rows: usize = blocks.iter().map(Vec::len).sum();
+            let gaps = blocks.len().saturating_sub(1);
+            if rows + gaps <= height || rows <= height {
+                let blank = rows + gaps <= height;
+                let mut out = Vec::new();
+                for (i, block) in blocks.into_iter().enumerate() {
+                    if i > 0 && blank {
+                        out.push(Line::raw(""));
+                    }
+                    out.extend(block);
                 }
-                out.extend(block);
+                return out;
             }
-            return out;
         }
-        // One row per provider, then the shared «sin lectura» row. With DeepSeek listed there is one row more than the
-        // band was sized for: a band too short for all of them then keeps the providers with a reading; the shared row
-        // gives way first, then a provider that only says why it has none, from the last one. Without DeepSeek every
-        // row is kept, as it always was.
+        // One row per provider, then the shared «sin lectura» row. With money listed there are more rows than the band
+        // was sized for. A band too short for all of them first puts every money reading on one shared row (nothing
+        // is lost); then the «sin lectura» row gives way, then a provider that only says why it has none, from the
+        // last one. Without money rows every row is kept, as it always was.
         let mut rows = loud;
-        let listed_balance = rows.iter().any(|e| matches!(e.body, Body::Balance(_) | Body::Spend(_)));
-        if listed_balance && rows.len() + usize::from(quiet.is_some()) > height.max(1) {
+        let listed_balance = rows.iter().any(|e| money(e));
+        let mut shared = None;
+        let readings: Vec<&Entry> = rows.iter().copied().filter(|e| money(e)).collect();
+        // A single reading keeps its own row, with its name: there is nothing to share it with.
+        if has_spend && readings.len() > 1 && rows.len() + usize::from(quiet.is_some()) > height.max(1) {
+            rows.retain(|e| !money(e));
+            shared = Some(money_row(&readings, width));
+        }
+        let taken = usize::from(shared.is_some());
+        if listed_balance && rows.len() + taken + usize::from(quiet.is_some()) > height.max(1) {
             quiet = None;
         }
-        while listed_balance && rows.len() > height.max(1) {
+        while listed_balance && rows.len() + taken > height.max(1) {
             match rows.iter().rposition(|e| matches!(e.body, Body::Missing { .. })) {
                 Some(at) => drop(rows.remove(at)),
                 None => break,
             }
         }
-        rows.into_iter().map(|e| e.compact(width)).chain(quiet).collect()
+        rows.into_iter().map(|e| e.compact(width)).chain(shared).chain(quiet).collect()
     }
+}
+
+/// Every money reading on one row, each under its brand's mark: `◈ $5.00  ✻ hoy ≈$0.12 · mes ≈$3.40  ⬡ hoy …`. Where
+/// the words do not fit, the spend keeps its two amounts (`≈$0.12 / ≈$3.40`, today's then the month's).
+fn money_row(readings: &[&Entry], width: usize) -> Line<'static> {
+    let row = |words: bool| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for entry in readings {
+            if !spans.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.extend([entry.mark(), Span::raw(" ")]);
+            match &entry.body {
+                Body::Spend(spend) => spans.extend(spend.sums(words)),
+                Body::Balance(balance) => spans.push(Span::styled(balance.text().to_owned(), balance.style())),
+                Body::Windows(_) | Body::Missing { .. } => {}
+            }
+        }
+        spans
+    };
+    let wide = row(true);
+    if Line::from(wide.clone()).width() <= width {
+        return Line::from(wide);
+    }
+    clip_line(row(false), width)
 }
 
 /// How the reset time of a battery is written.
@@ -534,8 +583,28 @@ impl Row {
 impl Entry {
     /// The provider's badge: its icon and name in the brand colour and, when it has one, the plan in a neutral pill.
     fn title(&self) -> Vec<Span<'static>> {
-        let who = theme::identity(self.id);
-        let mut spans = vec![Span::styled(format!("{} {}", who.icon, self.name), Style::new().fg(who.color).add_modifier(Modifier::BOLD))];
+        self.titled(self.name)
+    }
+
+    /// The identity this entry wears. A direct API key wears the brand of who it pays (Anthropic's is Claude's, OpenAI's
+    /// is Codex's) here only: the engine itself keeps its own look everywhere else (`theme::identity`).
+    fn brand(&self) -> theme::Identity {
+        theme::identity(match self.id {
+            "anthropic-api" => "claude",
+            "openai-api" => "codex",
+            id => id,
+        })
+    }
+
+    /// The mark of the brand alone, for a row several providers share.
+    fn mark(&self) -> Span<'static> {
+        let who = self.brand();
+        Span::styled(who.icon.to_string(), Style::new().fg(who.color).add_modifier(Modifier::BOLD))
+    }
+
+    fn titled(&self, name: &str) -> Vec<Span<'static>> {
+        let who = self.brand();
+        let mut spans = vec![Span::styled(format!("{} {name}", who.icon), Style::new().fg(who.color).add_modifier(Modifier::BOLD))];
         if let Some(plan) = &self.plan {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(format!(" {plan} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
@@ -599,10 +668,16 @@ impl Entry {
                 return clip_line(spans, width);
             }
             Body::Spend(spend) => {
-                let mut spans = head;
-                spans.push(Span::raw(" "));
-                spans.extend(spend.spans(cells(SPEND_LABEL)));
-                return clip_line(spans, width);
+                // The sums are what the row is for: the label gives way first, then the word «API» of the name.
+                let short = self.name.strip_suffix(" API").unwrap_or(self.name);
+                let forms = [(self.name, true), (self.name, false), (short, false)].map(|(name, label)| {
+                    let mut spans = self.titled(name);
+                    spans.push(Span::raw(" "));
+                    spans.extend(if label { spend.spans(cells(SPEND_LABEL)) } else { spend.sums(true) });
+                    spans
+                });
+                let [.., last] = &forms;
+                return clip_line(forms.iter().find(|spans| fits(spans)).unwrap_or(last).clone(), width);
             }
         };
         for keep in (1..=batteries.len()).rev() {

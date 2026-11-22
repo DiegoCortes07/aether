@@ -85,13 +85,15 @@ pub fn is_priced(provider: &str) -> bool { matches!(provider, "anthropic-api" | 
 pub fn cost_micro_usd(provider: &str, model: &str, usage: &Usage) -> Option<u64> {
     let price = price(provider, model)?;
     let output = usage.output?;
-    let read = usage.cache_read.unwrap_or(0);
     let write = usage.cache_write.unwrap_or(0);
-    // `cache_miss` is the prompt that was not read from the cache, writes included; without it, the whole prompt less
-    // what was read.
-    let plain = match usage.cache_miss {
-        Some(miss) => miss.saturating_sub(write),
-        None => usage.input?.saturating_sub(read).saturating_sub(write),
+    // `cache_miss` is the prompt that was not read from the cache, writes included. What was read is the count the
+    // provider gave, or the rest of the prompt; with neither, part of the prompt has no known size and so no price.
+    let (plain, read) = match (usage.cache_miss, usage.input, usage.cache_read) {
+        (Some(miss), _, Some(read)) => (miss.saturating_sub(write), read),
+        (Some(miss), Some(input), None) => (miss.saturating_sub(write), input.saturating_sub(miss)),
+        (Some(_), None, None) | (None, None, _) => return None,
+        // No cache counts at all: the whole prompt at the input price, which is the most it can have cost.
+        (None, Some(input), read) => (input.saturating_sub(read.unwrap_or(0)).saturating_sub(write), read.unwrap_or(0)),
     };
     let prompt = plain.saturating_add(read).saturating_add(write);
     let [input, cache_read, cache_write, out] = if prompt > price.long_from { price.long } else { [price.input, price.cache_read, price.cache_write, price.output] };
@@ -145,6 +147,11 @@ mod tests {
         assert_eq!(cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &usage(Some(10), None, None, None, None)), None, "no output count");
         assert_eq!(cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &usage(None, Some(1), None, None, Some(5))), None, "no prompt size");
         assert_eq!(cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &Usage::default()), None);
+        // Anthropic reported what missed and what was written but not what was read: the read part has no known size.
+        assert_eq!(cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &usage(None, None, Some(300), Some(1500), Some(900))), None);
+        // The same call with the whole prompt known: the read part is the rest of it (2000 − 1500).
+        assert_eq!(cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &usage(Some(2000), None, Some(300), Some(1500), Some(900))),
+            Some((1200.0 * 2.0 + 500.0 * 0.10 + 300.0 * 2.5 + 900.0 * 10.0) as u64));
         // The CLI engines run on a subscription and DeepSeek prices itself: none of them is priced here.
         for provider in ["claude", "openai", "agy", "deepseek"] {
             assert_eq!(cost_micro_usd(provider, "claude-sonnet-5-5", &known), None, "{provider}");

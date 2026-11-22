@@ -702,10 +702,62 @@ fn the_spend_is_a_row_under_its_provider_in_its_brand_and_one_row_when_the_panel
     assert_eq!(lines[head].spans[0].style.fg, Some(theme::identity("claude").color), "Anthropic's key wears Claude's brand");
     assert!(rows.contains(&"⬡ OpenAI API".to_string()), "{rows:#?}");
     assert!(lines[head + 1].spans.iter().all(|s| s.style.bg != Some(theme::TRACK)), "no bar: money spent is not a share of a window");
-    // A short band: one row per provider; the shared «sin lectura» row gives way before a row that has a number.
+    // One row per provider when that is what fits: Claude's window, then each key with its two sums.
     let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None)])];
     let q = model(&usage, None).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 20_000, 50_000, 0)]);
-    let rows = text(&q, 70, 3);
+    let rows = text(&q, 70, 4);
     assert!(rows[0].starts_with("✻ Claude 5h "), "{rows:#?}");
-    assert_eq!(rows[1..], ["✻ Anthropic API Gasto hoy ≈$0.12 · mes ≈$3.40".to_string(), "⬡ OpenAI API Gasto hoy ≈$0.02 · mes ≈$0.05".to_string()]);
+    assert_eq!(rows[1..3], ["✻ Anthropic API Gasto hoy ≈$0.12 · mes ≈$3.40".to_string(), "⬡ OpenAI API Gasto hoy ≈$0.02 · mes ≈$0.05".to_string()]);
+    assert!(rows[3].starts_with("Codex · Antigravity") && rows[3].ends_with("sin lectura"), "{rows:#?}");
+}
+
+/// Claude and Codex with two windows each, DeepSeek's balance and both keys charged: what a user of everything sees.
+fn everything() -> Quota {
+    let windows = || vec![window("5 hours", Some(300), 42.0, Some(90 * MIN)), window("Weekly", Some(10_080), 10.0, Some(3 * 24 * 60 * MIN))];
+    let usage = [plan(Agent::Claude, windows()), plan(Agent::Codex, windows())];
+    model(&usage, None).with_balance(Some(&left(5.0, "USD"))).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 20_000, 50_000, 0)])
+}
+
+#[test]
+fn a_forty_cell_panel_keeps_the_windows_as_they_were_and_shows_both_sums_of_each_key_whole() {
+    // The quota panel of a 100 to 130 column terminal: 40 cells by 10 rows.
+    let rows = text(&everything(), 40, 10);
+    assert!(rows.len() <= 10, "{rows:#?}");
+    let all = rows.join("\n");
+    // The money rows take one row each so the windows keep their own layout: a header, then one row per window.
+    assert!(rows.contains(&"✻ Claude".to_string()) && rows.contains(&"⬡ Codex".to_string()), "{rows:#?}");
+    assert_eq!(rows.iter().filter(|r| r.starts_with(" 5h ") || r.starts_with(" Sem ")).count(), 4, "{rows:#?}");
+    for whole in ["hoy ≈$0.12 · mes ≈$3.40", "hoy ≈$0.02 · mes ≈$0.05", "$5.00"] {
+        assert!(all.contains(whole), "{whole} in {rows:#?}");
+    }
+    assert!(!rows.iter().any(|r| r.contains("Gasto") && r.ends_with('…')), "no sum is cut: {rows:#?}");
+    // Larger sums still fit: the label gives way, then the word «API», never an amount.
+    let big = model(&[], None).with_spend(&[spent("anthropic-api", 12_340_000, 123_450_000, 0)]);
+    let row = text(&big, 40, 1).into_iter().find(|r| r.contains("Anthropic")).unwrap();
+    assert!(row.contains("hoy ≈$12.34 · mes ≈$123.45") && !row.ends_with('…'), "{row}");
+}
+
+#[test]
+fn a_three_row_band_puts_every_money_reading_on_one_row_instead_of_dropping_them() {
+    // The stacked layout of a terminal under 100 columns: three rows for the whole panel.
+    let rows = text(&everything(), 78, 3);
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+    assert!(rows[0].starts_with("✻ Claude 5h ") && rows[1].starts_with("⬡ Codex 5h "), "{rows:#?}");
+    assert_eq!(rows[2], "◈ $5.00  ✻ hoy ≈$0.12 · mes ≈$3.40  ⬡ hoy ≈$0.02 · mes ≈$0.05", "DeepSeek's balance and both keys, each under its brand's mark");
+    // Too narrow for the words: the amounts stay, today's before the month's.
+    let narrow = text(&everything(), 52, 3);
+    assert_eq!(narrow[2], "◈ $5.00  ✻ ≈$0.12 / ≈$3.40  ⬡ ≈$0.02 / ≈$0.05", "{narrow:#?}");
+}
+
+#[test]
+fn a_spend_row_wears_its_providers_brand_without_changing_how_the_engine_itself_is_drawn() {
+    // The engine picker draws `anthropic-api` and `openai-api` with `theme::identity`: they keep the look they had.
+    for engine in ["anthropic-api", "openai-api"] {
+        assert_eq!(theme::identity(engine).icon, theme::identity("an-unknown-agent").icon, "{engine}");
+        assert_eq!(theme::identity(engine).color, theme::identity("an-unknown-agent").color, "{engine}");
+    }
+    let lines = model(&[], None).with_spend(&[spent("anthropic-api", 1, 1, 0), spent("openai-api", 1, 1, 0)]).lines(60, 30);
+    let brand = |name: &str| lines.iter().find(|l| l.to_string() == name).unwrap_or_else(|| panic!("{name}")).spans[0].style.fg;
+    assert_eq!(brand("✻ Anthropic API"), Some(theme::identity("claude").color));
+    assert_eq!(brand("⬡ OpenAI API"), Some(theme::identity("codex").color));
 }

@@ -250,7 +250,8 @@ fn a_refused_request_says_why_with_a_fixed_sentence_and_never_the_providers_word
         (402, body("billing_error", "private"), "no_balance"),
         (403, body("permission_error", "private"), "unauthorized"),
         (404, body("not_found_error", "model: claude-explicit-test"), "no_model"),
-        (413, body("request_too_large", "private"), "oversize"),
+        // Any other status keeps the code it always had, and with it the hop to the fallback engine.
+        (413, body("request_too_large", "private"), "invalid"),
         (429, body("rate_limit_error", "private"), "rate_limited"),
         (529, body("overloaded_error", "private"), "server"),
     ] {

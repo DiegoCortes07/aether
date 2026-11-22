@@ -320,7 +320,8 @@ fn a_refused_request_says_why_with_a_fixed_sentence_and_never_the_providers_word
         (400, body("invalid_request_error", json!("model_not_found")), "no_model"),
         (400, body("invalid_request_error", json!("unsupported_value")), "rejected"),
         (400, body("invalid_request_error", Value::Null), "rejected"),
-        (413, body("invalid_request_error", Value::Null), "oversize"),
+        // Any other status keeps the code it always had, and with it the hop to the fallback engine.
+        (413, body("invalid_request_error", Value::Null), "invalid"),
     ] {
         let mock = Mock::new(vec![(status, wire)]);
         let err = mock.run().unwrap_err();

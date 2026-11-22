@@ -94,7 +94,6 @@ fn refused(status: u16, response: Option<ureq::Response>) -> AssistantError {
         400 => "rejected",
         401 | 403 => "unauthorized",
         404 => "no_model",
-        413 => "oversize",
         429 => "rate_limited",
         500..=599 => "server",
         _ => "invalid",
