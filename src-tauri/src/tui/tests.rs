@@ -3261,7 +3261,7 @@ fn opening_the_provider_modal_never_calls_the_primary_providers_readiness() {
 // ---- T3 (S10, S11): the provider and the model on the AETHER header, in the redraw of the change ------------------
 
 /// The row of the frame that carries the AETHER panel's title (the HUD brand above it says AETHER too, without a border).
-/// The words of the AETHER header beside the figure (the state pill and the note), its eight rows joined by one space:
+/// The words of the AETHER header beside the figure (the state pill and the note), its rows (twelve at most) joined by one space:
 /// a note reads the same wherever the panel's width wraps it.
 fn aether_note(frame: &str) -> String {
     let lines: Vec<Vec<char>> = frame.lines().map(|l| l.chars().collect()).collect();
@@ -3270,9 +3270,11 @@ fn aether_note(frame: &str) -> String {
     let row = &lines[top];
     let left = corner(row).unwrap() + 1;
     let right = row.iter().rposition(|c| *c == '╮').unwrap();
-    // The figure is 24 columns with one column of margin before the right border.
-    let words = right.saturating_sub(25);
-    let rows: Vec<String> = lines[top + 1..(top + 9).min(lines.len())].iter().map(|l| l[left.min(l.len())..words.min(l.len())].iter().collect::<String>()).collect();
+    // The header is the rows beside the figure, where `universe::layout` puts them inside the panel.
+    let bottom = (top + 1..lines.len()).find(|y| lines[*y].get(left - 1) == Some(&'╰')).unwrap_or(lines.len());
+    let head = super::universe::layout(Rect::new(0, 0, (right - left) as u16, (bottom - top - 1) as u16)).head;
+    let words = left + usize::from(head.width);
+    let rows: Vec<String> = lines[top + 1..(top + 1 + usize::from(head.height)).min(lines.len())].iter().map(|l| l[left.min(l.len())..words.min(l.len())].iter().collect::<String>()).collect();
     rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -3587,10 +3589,12 @@ fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
 
 #[test]
 fn the_help_note_lists_effort_next_to_model() {
-    let text = bare_chat_screen(command("zzz"));
-    let model = text.find("/model").expect("model command is visible");
-    let effort = text.find("/effort <nivel>").expect("effort command and argument are visible");
-    assert!(model < effort && text[model..effort].contains("<nombre>"), "model argument may wrap but must precede effort: {text}");
+    let frame = bare_chat_screen(command("zzz"));
+    // The note as its words: where a line of it wraps depends on the width the figure leaves the header.
+    let text = aether_note(&frame);
+    let model = text.find("/model").unwrap_or_else(|| panic!("model command is visible:\n{frame}"));
+    let effort = text.find("/effort <nivel>").unwrap_or_else(|| panic!("effort command and argument are visible:\n{frame}"));
+    assert!(model < effort && text[model..effort].contains("<nombre>"), "the model's argument precedes effort: {frame}");
 }
 
 // ---- T6 (S2, S6): bare `/effort` opens a picker modal, the text forms stay -----------------------------------------

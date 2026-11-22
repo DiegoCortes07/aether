@@ -1,6 +1,7 @@
-use super::figure::{self, LARGE, PALETTE, SMALL};
+use super::figure::{self, LARGE, MEDIUM, PALETTE, SMALL};
 use super::*;
 use ratatui::buffer::Buffer;
+use ratatui::style::Modifier;
 
 fn painted(w: u16, h: u16) -> Buffer {
     let area = Rect::new(0, 0, w, h);
@@ -75,9 +76,12 @@ fn a_bright_star_is_a_small_cross_of_dim_dots_around_a_bright_heart() {
 }
 
 #[test]
-fn both_sprites_have_their_size_and_every_row_has_the_same_width() {
-    assert_eq!((LARGE.len(), SMALL.len()), (16, 8));
+fn the_three_sprites_have_their_size_and_every_row_has_the_same_width() {
+    assert_eq!((LARGE.len(), MEDIUM.len(), SMALL.len()), (24, 14, 8));
     for row in LARGE {
+        assert_eq!(row.chars().count(), 30, "{row}");
+    }
+    for row in MEDIUM {
         assert_eq!(row.chars().count(), 24, "{row}");
     }
     for row in SMALL {
@@ -87,7 +91,7 @@ fn both_sprites_have_their_size_and_every_row_has_the_same_width() {
 
 #[test]
 fn every_palette_char_used_is_mapped_and_the_palette_has_no_duplicates() {
-    for ch in LARGE.iter().chain(SMALL.iter()).flat_map(|r| r.chars()) {
+    for ch in LARGE.iter().chain(MEDIUM.iter()).chain(SMALL.iter()).flat_map(|r| r.chars()) {
         assert!(ch == '.' || figure::colour(ch).is_some(), "unmapped {ch:?}");
     }
     assert_eq!(figure::colour('.'), None);
@@ -107,7 +111,7 @@ const GLYPHS: [(char, [&str; 6]); 8] = [
     ('k', ["#..", "#..", "#.#", "##.", "#.#", "#.#"]),
     ('o', ["...", "...", "###", "#.#", "#.#", "###"]),
     ('l', ["#", "#", "#", "#", "#", "#"]),
-    ('s', ["...", "...", ".##", "#..", "..#", "##."]),
+    ('s', ["...", "...", ".##", "#..", ".##", "##."]),
     ('t', [".#.", ".#.", "###", ".#.", ".#.", "..#"]),
     ('a', ["...", "...", "##.", ".##", "#.#", "###"]),
 ];
@@ -155,11 +159,71 @@ fn assert_spells(sprite: &[&str], words: &[(&str, usize, usize)], heart: (usize,
     }
 }
 
+/// The chars of the sprite outside `boxes`, each with its (column, row).
+fn outside(sprite: &[&str], boxes: &[(usize, usize, usize, usize)]) -> Vec<(char, usize, usize)> {
+    let inside = |col: usize, row: usize| boxes.iter().any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row));
+    sprite.iter().enumerate().flat_map(|(row, line)| line.chars().enumerate().map(move |(col, ch)| (ch, col, row))).filter(|&(ch, col, row)| ch != '.' && !inside(col, row)).collect()
+}
+
 #[test]
-fn the_large_figure_spells_nikolsita_in_pixels_over_two_lines_with_a_heart_beside_it() {
-    // «Nikolsita» is 30 pixels wide in this font, more than the 24 of the figure, so it takes two lines: «Nikol» over
-    // «sita», and the heart to their right, centred on them.
-    assert_spells(&LARGE, &[("Nikol", 0, 1), ("sita", 1, 8)], (17, 4));
+fn the_large_figure_is_the_ringed_planet_over_nikolsita_on_one_line_with_the_heart_as_its_moon() {
+    // «Nikolsita» on one line (30 pixels in this font, the width of the figure) under the planet, two clear pixel rows
+    // between them; the heart floats at the planet's lower right, over the end of the name.
+    let (name, heart) = ((0, 18, 30, 6), (23, 10, 7, 6));
+    assert_eq!(mask(&LARGE, name), spelled("Nikolsita"), "the name under the planet");
+    assert!(colours_in(&LARGE, name).iter().all(|c| *c == BODY), "the name is drawn in the lavender body colour");
+    assert_eq!(mask(&LARGE, heart), HEART, "the heart at {heart:?}");
+    let pinks = colours_in(&LARGE, heart);
+    assert!(pinks.iter().filter(|c| **c == RING).count() == pinks.len() - 1, "the heart is the ring pink with one shine pixel");
+    assert_eq!(mask(&LARGE, (0, 16, 30, 2)), ["..............................", ".............................."], "clear rows between the planet and the name");
+
+    // Everything else is the planet: inside its 24×16 box (three columns in from each side), lit from the upper left,
+    // with its halo, both arcs of the ring and its sparkles.
+    let planet = outside(&LARGE, &[name, heart]);
+    assert!(planet.iter().all(|&(_, col, row)| (3..27).contains(&col) && row < 16), "the planet keeps to its box");
+    for tone in ['w', 'h', 'p', 's', 'd', 'G', 'g', 'r', 'q', '*', 'y'] {
+        assert!(planet.iter().any(|&(ch, _, _)| ch == tone), "the planet keeps its tone {tone:?}");
+    }
+    assert!(planet.iter().filter(|p| p.0 == 'w').all(|&(_, col, row)| col < 15 && row < 8), "the bright core is where the light hits, upper left");
+    assert!(planet.iter().filter(|p| p.0 == 'd').all(|&(_, col, row)| col > 12 || row > 8), "the shadow is on the far side, lower right");
+    assert!(!planet.iter().any(|p| p.0 == 'k'), "the heart's shine is the heart's alone");
+    let row = |r: usize| planet.iter().filter(|p| p.2 == r).map(|p| p.1).collect::<Vec<_>>();
+    assert_eq!((row(11).first().copied(), row(4).last().copied()), (Some(3), Some(26)), "the ring spans the whole box, low on the left and high on the right");
+}
+
+#[test]
+fn the_medium_figure_is_the_same_planet_over_the_name_and_a_heart_in_the_terminals_own_letters() {
+    // The planet of the large figure without its two outer pixel rows (14 rows = 7 text rows), with the sparkle the
+    // large one gives up to its heart.
+    for (row, line) in MEDIUM.iter().enumerate() {
+        for (col, ch) in line.chars().enumerate() {
+            let hearts = col + 3 >= 23 && row + 1 >= 10;
+            assert!(hearts || LARGE[row + 1].chars().nth(col + 3) == Some(ch), "pixel ({col}, {row}) is the large planet's");
+        }
+    }
+    assert!(MEDIUM[11..14].iter().any(|r| r[20..].contains('*')), "the lower right sparkle is back");
+
+    // Eight rows in the box: the seven of the planet and the name under it, centred, one cell a span as the rest.
+    let rows = figure::drawn(24);
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[..7], figure::lines(&MEDIUM)[..]);
+    let name = &rows[7];
+    assert_eq!(name.spans.len(), 24);
+    assert_eq!(name.spans.iter().map(|s| s.content.as_ref()).collect::<String>(), "      Nikolsita ♥       ");
+    assert!(name.spans.iter().all(|s| s.style.bg == Some(NIGHT)), "never the terminal's own background");
+    for (i, span) in name.spans.iter().enumerate() {
+        match span.content.as_ref() {
+            " " => {}
+            "♥" => assert_eq!(span.style.fg, Some(RING), "the heart is the ring pink"),
+            _ => assert!(span.style.fg == Some(BODY) && span.style.add_modifier.contains(Modifier::BOLD), "letter {i} is the bold lavender of the body"),
+        }
+    }
+}
+
+#[test]
+fn the_large_and_the_small_boxes_draw_only_their_pixels() {
+    assert_eq!(figure::drawn(30), figure::lines(&LARGE));
+    assert_eq!(figure::drawn(12), figure::lines(&SMALL));
 }
 
 #[test]
@@ -169,7 +233,7 @@ fn the_small_figure_is_the_initial_with_the_heart_beside_it() {
 
 #[test]
 fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_background() {
-    for (sprite, cols, rows) in [(&LARGE[..], 24, 8), (&SMALL[..], 12, 4)] {
+    for (sprite, cols, rows) in [(&LARGE[..], 30, 12), (&MEDIUM[..], 24, 7), (&SMALL[..], 12, 4)] {
         let lines = figure::lines(sprite);
         assert_eq!(lines.len(), rows);
         for line in &lines {
@@ -183,13 +247,31 @@ fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_backgroun
 }
 
 #[test]
+fn each_size_of_panel_draws_its_own_figure() {
+    for (w, h, cols) in [(80u16, 20u16, 30u16), (56, 16, 24), (40, 12, 12)] {
+        let buf = painted(w, h);
+        let figure = layout(Rect::new(0, 0, w, h)).figure.unwrap();
+        let rows = figure::drawn(cols);
+        assert_eq!((figure.width, usize::from(figure.height)), (cols, rows.len()), "{w}x{h}");
+        for (dy, line) in rows.iter().enumerate() {
+            assert_eq!(line.spans.len(), usize::from(figure.width), "{w}x{h}");
+            for (dx, span) in line.spans.iter().enumerate() {
+                let cell = &buf[(figure.x + dx as u16, figure.y + dy as u16)];
+                assert_eq!((cell.symbol(), Some(cell.bg)), (span.content.as_ref(), span.style.bg), "{w}x{h} ({dx}, {dy})");
+                assert!(span.style.fg.is_none_or(|fg| fg == cell.fg), "{w}x{h} ({dx}, {dy})");
+            }
+        }
+    }
+}
+
+#[test]
 fn transparent_pixels_show_the_sky_colour_behind_them() {
     let buf = painted(80, 20);
     let figure = layout(Rect::new(0, 0, 80, 20)).figure.unwrap();
-    assert_eq!((figure.width, figure.height), (24, 8));
+    assert_eq!((figure.width, figure.height), (30, 12));
     let mut empty = 0;
-    for line in 0..8u16 {
-        for col in 0..24u16 {
+    for line in 0..12u16 {
+        for col in 0..30u16 {
             let (top, bottom) = (pixel(&LARGE, usize::from(2 * line), usize::from(col)), pixel(&LARGE, usize::from(2 * line + 1), usize::from(col)));
             let cell = &buf[(figure.x + col, figure.y + line)];
             match (top, bottom) {
@@ -207,13 +289,17 @@ fn transparent_pixels_show_the_sky_colour_behind_them() {
 }
 
 #[test]
-fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both_sit_top_right() {
+fn the_large_figure_needs_59_columns_and_18_rows_the_medium_one_53_and_14_the_small_one_30_and_8_and_all_sit_top_right() {
     let size = |w, h| layout(Rect::new(5, 3, w, h)).figure.map(|f| (f.width, f.height));
     for (w, h, want) in [
+        (59, 18, Some((30, 12))),
+        (58, 18, Some((24, 8))),
+        (59, 17, Some((24, 8))),
+        (120, 40, Some((30, 12))),
         (53, 14, Some((24, 8))),
+        (120, 14, Some((24, 8))),
         (52, 14, Some((12, 4))),
         (53, 13, Some((12, 4))),
-        (120, 40, Some((24, 8))),
         (30, 8, Some((12, 4))),
         (29, 8, None),
         (30, 7, None),
@@ -221,7 +307,7 @@ fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both
     ] {
         assert_eq!(size(w, h), want, "{w}x{h}");
     }
-    for (w, h) in [(60, 20), (40, 12)] {
+    for (w, h) in [(60, 20), (56, 16), (40, 12)] {
         let area = Rect::new(5, 3, w, h);
         let figure = layout(area).figure.unwrap();
         assert_eq!(figure.y, area.y);
@@ -231,12 +317,13 @@ fn the_large_figure_needs_53_columns_and_14_rows_the_small_one_30_and_8_and_both
 
 #[test]
 fn text_never_overlaps_the_figure() {
-    for (w, h) in [(30, 8), (40, 12), (53, 14), (60, 20), (95, 25), (120, 40), (100, 30), (80, 40)] {
+    for (w, h) in [(30, 8), (40, 12), (53, 14), (59, 18), (60, 20), (95, 25), (120, 40), (100, 30), (80, 40)] {
         let area = Rect::new(2, 1, w, h);
         let l = layout(area);
         let figure = l.figure.unwrap();
         assert!(l.head.x + l.head.width <= figure.x, "{w}x{h}: the head is to the left of the figure");
-        assert!(l.head.width >= 17, "{w}x{h}: room for the name");
+        assert!(l.head.width >= if figure.width >= 24 { 28 } else { 17 }, "{w}x{h}: room for the state and its note");
+        assert!(l.body.height >= if figure.width >= 24 { 6 } else { 4 }, "{w}x{h}: room for the conversation");
         assert!(l.body.y >= figure.y + figure.height, "{w}x{h}: messages start below the figure");
         assert!(l.body.height >= 4, "{w}x{h}: and keep room");
         assert_eq!((l.body.x, l.body.width), (area.x, area.width));

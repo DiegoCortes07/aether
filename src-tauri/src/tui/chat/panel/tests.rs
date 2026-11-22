@@ -141,7 +141,7 @@ fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
     assert!(!panel.busy());
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("✧ sesión nueva · pulsa i y pregunta por tus agentes"), "{all}");
     assert_eq!(all.matches("sesión nueva").count(), 1);
     // The line goes as soon as something is said.
@@ -177,7 +177,7 @@ fn an_enter_during_a_turn_is_queued_shown_under_the_conversation_and_sent_in_ord
     assert!(panel.note().is_none(), "nothing is refused");
     assert_eq!(panel.queued(), ["dos\nsegunda línea", "tres"]);
     assert!(!texts(&panel).iter().any(|t| t.contains("dos")), "a queued message is not in the conversation until it is sent");
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("en cola (2) · ↑ edita el último"), "{all}");
     assert!(all.contains("› dos") && all.contains("segunda línea") && all.contains("› tres"), "each one in full, wrapped: {all}");
     // The queue sits under the live row of the running turn.
@@ -282,7 +282,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     wait_idle(&mut panel);
     assert_eq!(panel.question_keys(), Question::Plain);
     assert_eq!(panel.log().card(), Card::Keys);
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("y sí · n no"), "{all}");
     // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
     *fake.question.lock().unwrap() = None;
@@ -295,7 +295,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.log().card(), Card::Closed);
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("crear el repo demo") && !all.contains("y sí · n no") && !all.contains("responde «sí»"), "{all}");
 }
 
@@ -305,7 +305,7 @@ fn a_dangerous_card_asks_for_its_phrase_and_its_keys_take_only_n() {
     ask(&fake, &tx, &["borra archivos"], crate::collector::now_ms() + 60_000);
     panel.poll();
     assert_eq!(panel.question_keys(), Question::Danger);
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO · n no") && !all.contains("y sí"), "{all}");
     // A plain «sí» typed to it keeps it open in the engine: once that turn ends the card is open again.
     assert_eq!(panel.submit("sí"), Submit::Sent);
@@ -333,7 +333,7 @@ fn an_expired_question_says_so_on_its_card_takes_no_key_and_lets_the_queue_go_on
     assert!(panel.poll(), "the card changes, so the frame is drawn again");
     assert_eq!(panel.log().card(), Card::Expired);
     assert!(!panel.asking(), "nothing waits for an answer any more");
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("la pregunta venció") && !all.contains("y sí · n no") && !all.contains("esperando tu respuesta"), "{all}");
     wait_until(&mut panel, || said(&fake).len() == 2);
     assert_eq!(said(&fake), ["crea el repo", "y después dime qué hace review"], "the queue went on once the question expired");
@@ -533,7 +533,7 @@ fn conversation() -> Panel {
 
 #[test]
 fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80x60() {
-    for (w, h) in [(120, 60), (80, 60)] {
+    for (w, h, size) in [(120, 60, (30, 12)), (80, 60, (24, 8))] {
         let (terminal, area) = drawn(w, h, &conversation());
         let buf = terminal.backend().buffer();
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
@@ -542,7 +542,7 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
-        assert_eq!((figure.width, figure.height), (24, 8), "a conversation keeps the large figure");
+        assert_eq!((figure.width, figure.height), size, "{w}x{h}: a conversation keeps the figure its panel has room for");
         for y in inner.y..inner.y + inner.height {
             for x in inner.x..inner.x + inner.width {
                 if figure.contains((x, y).into()) {
@@ -555,7 +555,9 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
             }
         }
         let figure_cells: String = (figure.y..figure.y + figure.height).flat_map(|y| (figure.x..figure.x + figure.width).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_owned()).collect();
-        assert!(figure_cells.contains('▀') && figure_cells.chars().all(|c| "▀▄ ".contains(c)), "{figure_cells:?}");
+        // Half blocks and, in the medium figure, the letters of the name under its planet.
+        assert!(figure_cells.contains('▀') && figure_cells.chars().all(|c| "▀▄ Nikolsita♥".contains(c)), "{figure_cells:?}");
+        assert_eq!(figure_cells.contains("Nikolsita ♥"), size == (24, 8), "{w}x{h}: only the medium figure writes the name in letters");
         // The message text never reaches the figure's rows on its side.
         assert!(rows[..4].iter().all(|r| !r.contains("hola AETHER")), "{all}");
     }
@@ -586,7 +588,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     for (state, words) in [("pensando", "Pensando…"), ("investigando", "Buscando información…"), ("actuando", "Ejecutando la acción…"), ("hablando", "Escribiendo la respuesta…")] {
         tx.send(AetherEvent::State { state }).unwrap();
         panel.poll();
-        let all = all_text(120, 40, &panel);
+        let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
         assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
     }
     // The row is the last one above the footer, a blank row under the conversation.
@@ -607,7 +609,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     assert!(later.contains(" escribiendo la respuesta… ") && !later.contains("◓ escribiendo"), "the state pill says the same phase, in words alone\n{later}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(!all.contains("Escribiendo") && !all.contains("Ctrl+X para cancelar") && all.contains(" en reposo "), "{all}");
 }
 
@@ -646,7 +648,7 @@ fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
 }
 
 #[test]
-fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_starts_under_its_eight_rows() {
+fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_starts_under_its_twelve_rows() {
     // tui-five-adjustments S1: the figure does not shrink to the 12x4 one when the conversation starts (the look from
     // before tui-constelacion S6).
     for (w, h) in [(120, 40), (120, 60), (200, 60)] {
@@ -655,16 +657,16 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
             assert!(inner.width >= universe::LARGE_MIN_WIDTH && inner.height >= universe::LARGE_MIN_HEIGHT, "{w}x{h}: a panel with room for the large one");
             let right = usize::from(inner.width) - 1;
             let large = figure_cells(&rows);
-            assert!(large.iter().all(|(x, y)| (right - 24..right).contains(x) && *y < 8), "{w}x{h} {large:?}");
-            assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 24x8 one {large:?}");
+            assert!(large.iter().all(|(x, y)| (right - 30..right).contains(x) && *y < 12), "{w}x{h} {large:?}");
+            assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 30x12 one {large:?}");
         }
-        // The header is the eight rows beside the figure, the state on the first one; the conversation takes every row
-        // under them (its scroll track, drawn on each of its rows, starts on the ninth).
+        // The header is the twelve rows beside the figure, the state on the first one; the conversation takes every row
+        // under them (its scroll track, drawn on each of its rows, starts on the thirteenth).
         let (rows, _) = screen(w, h, &long_chat());
         assert!(text_of(&rows[0]).starts_with("  en reposo "), "{w}x{h} {:?}", text_of(&rows[0]));
         let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
-        assert!(!track(7) && (8..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 8 to the footer");
-        assert!(rows[8..12].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
+        assert!(!track(11) && (12..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 12 to the footer");
+        assert!(rows[12..16].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
     }
 }
 
@@ -696,7 +698,7 @@ fn explicit_cancel_updates_the_live_row_and_a_narrow_panel_keeps_the_phase() {
     let narrow = all_text(44, 40, &panel);
     assert!(narrow.contains("Buscando información…") && !narrow.contains("Ctrl+X para cancelar"), "{narrow}");
     assert!(panel.escape());
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Ctrl+X para cancelar") && !all.contains("Buscando"), "{all}");
     let _ = fake.release.send(Ok(()));
 }
@@ -1984,13 +1986,13 @@ fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its
     // What it acts on is cleaned like every text of the log.
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
     panel.poll();
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(all.contains("usando  read_file  notas.md …") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
     // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None);
-    let all = all_text(120, 40, &panel);
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
     assert!(!all.contains("usando") && all.contains(" read_file  falló") && !all.contains("sin acceso"), "{all}");
     tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
     panel.poll();

@@ -2353,17 +2353,24 @@ events, the turn thread). Every message still enters through `Aether::say` (S12)
 3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink, plus about 0.3 % bright `✦` hearts with four
 dim `·` arms): static, no timer, no extra redraw; every cell keeps the night background so text stays readable (T17b, S23).
 The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
-rose, so there is nothing to pin. Large: 24×16 pixels as 24 columns × 8 rows of half blocks, the name «Nikolsita» in
-lavender (`#bc96ff`) pixel letters with a pink heart beside it. It replaced the ringed lavender planet in the same box:
-in its font (cap height 6 pixels, x-height 4, one pixel between letters) «Nikolsita» is 30 pixels wide, more than the 24
-of the box, so it takes two lines, «Nikol» over «sita», with the 7×6 heart (one lighter shine pixel) to their right,
-centred on them. The large figure is drawn whatever the conversation holds. Small (fallback): the initial «N» and the
+rose, so there is nothing to pin. Large: 30×24 pixels as 30 columns × 12 rows of half blocks. On top, three columns in
+from each side, the ringed lavender planet (24×16 pixels: a body lit from the upper left, a two tone glow halo, a ring
+tilted up to the right and sparkles). Under it, after two clear pixel rows, the name «Nikolsita» on one line in lavender
+(`#bc96ff`) pixel letters: in its font (cap height 6 pixels, x-height 4, one pixel between letters) the name is 30
+pixels wide, which sets the width of the figure. The 7×6 pink heart (one lighter shine pixel) floats at the planet's
+lower right, over the end of the name, where the planet had a sparkle. `/theme` recolours the body, the letters, the
+ring's front arc and the heart; the planet's other tones are kept. Medium (where the large one does not fit): 24 columns
+× 8 rows. Seven rows are the same planet (24×14 pixels: the large one's without its two outer pixel rows, and with its
+lower right sparkle back) and the eighth is `Nikolsita ♥` in the terminal's own letters, centred, the name in bold
+lavender and the heart in the ring's pink: the pixel name is 30 wide and does not fit in 24. The figure is drawn
+whatever the conversation holds. Small (fallback): the initial «N» and the
 same heart, 12×8 pixels as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
 `universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
 
 | panel inside (width × height) | figure | header rows | conversation |
 |---|---|---|---|
-| ≥ 53 × ≥ 14 | large 24×8 | 8 (≥ 28 columns wide) | ≥ 6 rows |
+| ≥ 59 × ≥ 18 | large 30×12 | 12 (≥ 28 columns wide) | ≥ 6 rows |
+| ≥ 53 × ≥ 14 | medium 24×8 | 8 (≥ 28 columns wide) | ≥ 6 rows |
 | ≥ 30 × ≥ 8 | small 12×4 | 4 (≥ 17 columns wide) | ≥ 4 rows |
 | smaller | none | 1 | the rest |
 

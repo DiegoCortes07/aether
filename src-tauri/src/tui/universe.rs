@@ -6,17 +6,19 @@
 //! four dim `·` arms (a small cross of five cells). Every cell keeps the night background, text included, so the text
 //! stays readable; the stars are foreground only.
 //!
-//! The figure (`figure.rs`). `LARGE` is 24 columns × 8 text rows (24×16 pixels): «Nikolsita» in lavender pixel letters
-//! over two lines («Nikol» over «sita») with a pink heart beside them. `SMALL` (12×4) is the initial «N» with the same
-//! heart. A transparent pixel takes the night colour as background, never the terminal's own, so the panel stays one
-//! sheet.
+//! The figure (`figure.rs`). `LARGE` is 30 columns × 12 text rows (30×24 pixels): a shaded lavender planet with a glow
+//! halo, a tilted ring and satellite sparkles, «Nikolsita» in lavender pixel letters on one line under it and a pink
+//! heart as its moon. `MEDIUM` (24×8) is the same planet over seven rows and, on the eighth, `Nikolsita ♥` in the
+//! terminal's own letters; `SMALL` (12×4) is the initial «N» with the pixel heart. A transparent pixel takes the night
+//! colour as background, never the terminal's own, so the panel stays one sheet.
 //!
 //! Placement (`layout`). The figure goes top right, one column in from the border; the header (the state; the name is the block title) sits to its
 //! left on the same rows and the messages start below it, so text never covers the figure:
 //!
 //! | area (width × height)                    | figure          | header rows | messages get                |
 //! |------------------------------------------|-----------------|-------------|-----------------------------|
-//! | ≥ `LARGE_MIN_WIDTH` 53 × ≥ `LARGE_MIN_HEIGHT` 14 | `LARGE` 24×8 | 8           | ≥ 6 rows, header ≥ 28 wide  |
+//! | ≥ `LARGE_MIN_WIDTH` 59 × ≥ `LARGE_MIN_HEIGHT` 18 | `LARGE` 30×12 | 12         | ≥ 6 rows, header ≥ 28 wide  |
+//! | ≥ `MEDIUM_MIN_WIDTH` 53 × ≥ `MEDIUM_MIN_HEIGHT` 14 | `MEDIUM` 24×8 | 8         | ≥ 6 rows, header ≥ 28 wide  |
 //! | ≥ `MIN_WIDTH` 30 × ≥ `MIN_HEIGHT` 8      | `SMALL` 12×4    | 4           | ≥ 4 rows, header ≥ 17 wide  |
 //! | smaller                                  | none            | 1           | the rest                    |
 //!
@@ -37,7 +39,7 @@ pub(super) const STAR_COLORS: [Color; 3] = [Color::Rgb(124, 106, 178), Color::Rg
 pub(super) const BRIGHT_STAR: Color = Color::Rgb(230, 220, 255);
 #[cfg(test)]
 pub(super) const BODY: Color = figure::BODY;
-/// The figure's heart, named here for the theme's table of colours (`theme::SOURCE`).
+/// The figure's heart and the front arc of its ring, named here for the theme's table of colours (`theme::SOURCE`).
 pub(super) const RING: Color = figure::RING;
 
 /// Smallest area that gets the small figure.
@@ -45,8 +47,11 @@ pub(super) const MIN_WIDTH: u16 = 30;
 pub(super) const MIN_HEIGHT: u16 = 8;
 /// Smallest area that gets the large figure: the header needs 28 columns left of it (the hint line is 25) and the
 /// messages at least 6 rows below it.
-pub(super) const LARGE_MIN_WIDTH: u16 = 53;
-pub(super) const LARGE_MIN_HEIGHT: u16 = 14;
+pub(super) const LARGE_MIN_WIDTH: u16 = 59;
+pub(super) const LARGE_MIN_HEIGHT: u16 = 18;
+/// Smallest area that gets the medium figure, by the same two rules.
+pub(super) const MEDIUM_MIN_WIDTH: u16 = 53;
+pub(super) const MEDIUM_MIN_HEIGHT: u16 = 14;
 
 /// Stars per thousand cells, and bright-star hearts per thousand cells.
 const STAR_PER_MILLE: u32 = 35;
@@ -107,8 +112,7 @@ pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {
 pub(super) fn paint(buf: &mut Buffer, area: Rect) {
     paint_sky(buf, area);
     let Some(rect) = layout(area).figure else { return };
-    let sprite: &[&str] = if rect.width == figure::LARGE_COLS { &figure::LARGE } else { &figure::SMALL };
-    for (dy, line) in figure::lines(sprite).iter().enumerate() {
+    for (dy, line) in figure::drawn(rect.width).iter().enumerate() {
         for (dx, span) in line.spans.iter().enumerate() {
             let (x, y) = (rect.x + dx as u16, rect.y + dy as u16);
             if rect.contains((x, y).into()) && buf.area.contains((x, y).into()) {
@@ -131,6 +135,8 @@ pub(super) struct Parts {
 pub(super) fn layout(area: Rect) -> Parts {
     let size = if area.width >= LARGE_MIN_WIDTH && area.height >= LARGE_MIN_HEIGHT {
         Some((figure::LARGE_COLS, figure::LARGE_ROWS))
+    } else if area.width >= MEDIUM_MIN_WIDTH && area.height >= MEDIUM_MIN_HEIGHT {
+        Some((figure::MEDIUM_COLS, figure::MEDIUM_ROWS))
     } else if area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT {
         Some((figure::SMALL_COLS, figure::SMALL_ROWS))
     } else {
