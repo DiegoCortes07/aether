@@ -135,6 +135,9 @@ pub(super) struct Model {
     pub(super) files: Vec<Modified>,
     /// The last thing it said (`last`), or the fixed sentence that stands for it.
     pub(super) message: last::Shown,
+    /// The last prompt it received (`last::find_prompt`), closing the «Sesión» sheet. `None` without an observation of
+    /// the agent (a hosted terminal known only by its process facts).
+    pub(super) prompt: Option<last::Shown>,
 }
 
 fn field(text: &str) -> Option<String> {
@@ -197,6 +200,7 @@ impl Model {
             age: NO_READING.into(), live: current, telemetry: false, facts,
             subs: Vec::new(), open: Vec::new(), commands: Vec::new(), files: Vec::new(),
             message: last::Shown { head: String::new(), body: "sin observación".into(), placeholder: true },
+            prompt: None,
         }
     }
 
@@ -223,6 +227,7 @@ impl Model {
             files: last::modified(events, id),
             // Looked up for the selected session alone, here where the board already rebuilds on change.
             message: last::shown(last::find(events, id).as_ref(), now),
+            prompt: Some(last::shown_prompt(last::find_prompt(events, id).as_ref(), now)),
         })
     }
 }
@@ -874,6 +879,22 @@ fn indented(mut line: Line<'static>) -> Line<'static> {
 
 /// A fact of the «Sesión» sheet, `label: value`, wrapped to `width`: the label muted, the value in the text colour (the
 /// observation emerald while it is live, amber when it is not), its next rows two cells in.
+/// The last prompt the agent received, closing the «Sesión» sheet (S4): a blank row, `último prompt: hace N min` like
+/// any other fact, then the prompt itself, whole and indented, as plain text (it is the sender's words, not Markdown
+/// to lay out). With no prompt observed the fact says so on its one row; text that was not captured says so under it.
+fn prompt_rows(prompt: &last::Shown, width: usize) -> Vec<Line<'static>> {
+    const LABEL: &str = "último prompt";
+    let mut rows = vec![Line::default()];
+    if prompt.head.is_empty() {
+        rows.extend(fact_rows(&format!("{LABEL}: {}", prompt.body), width));
+        return rows;
+    }
+    rows.extend(fact_rows(&format!("{LABEL}: {}", prompt.head), width));
+    let body = last::wrap(&prompt.body, width.saturating_sub(2).max(1));
+    rows.extend(body.into_iter().map(|row| indented(Line::from(if prompt.placeholder { muted(row) } else { text(row) }))));
+    rows
+}
+
 fn fact_rows(fact: &str, width: usize) -> Vec<Line<'static>> {
     let Some((label, value)) = fact.split_once(": ") else { return last::wrap(fact, width).into_iter().map(|row| Line::from(muted(row))).collect() };
     let colour = match label {
@@ -1119,7 +1140,10 @@ fn sheet(model: &Model, nav: &Nav, width: usize) -> Sheet {
     match (nav.pane, sub) {
         (None, _) => plain(Vec::new(), Vec::new()),
         // The header stays on top of its own sheet, then the facts the panel used to list.
-        (Some(Pane::Session), _) => plain(header(model, width).into_iter().chain([Line::default()]).collect(), model.facts.iter().flat_map(|fact| fact_rows(fact, room)).collect()),
+        (Some(Pane::Session), _) => plain(
+            header(model, width).into_iter().chain([Line::default()]).collect(),
+            model.facts.iter().flat_map(|fact| fact_rows(fact, room)).chain(model.prompt.iter().flat_map(|prompt| prompt_rows(prompt, room))).collect(),
+        ),
         (Some(_), _) if !model.telemetry => plain(Vec::new(), vec![Line::from(muted("sin observación"))]),
         (Some(Pane::Subagents), Some(sub)) => plain(Vec::new(), sub_sheet(sub, room)),
         (Some(Pane::Subagents), None) => {

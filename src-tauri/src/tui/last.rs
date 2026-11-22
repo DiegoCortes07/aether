@@ -68,6 +68,32 @@ pub(super) fn find(events: &[AgentEvent], session: &str) -> Option<Last> {
     textless
 }
 
+const NO_PROMPT: &str = "sin prompts observados";
+
+/// The newest prompt `session`'s row received (odd/tasks/chat-envelope-direct-apis-spend-prompt.md S4), whoever sent
+/// it: the user at the agent's own terminal, AETHER, or another program. A prompt is read from its start, so a very
+/// long one keeps its beginning (`sanitize_head`). With no prompt that has text, the newest one without (not captured).
+pub(super) fn find_prompt(events: &[AgentEvent], session: &str) -> Option<Last> {
+    let mut textless = None;
+    for e in events.iter().rev().filter(|e| e.kind == Kind::Prompt && belongs(e, session)) {
+        let text = e.text.as_deref().or(e.detail.as_deref()).map(|t| sanitize_head(t, MAX_CHARS)).filter(|t| !t.is_empty());
+        match text {
+            Some(text) => return Some(Last { ts: e.ts, actor: None, text: Some(text) }),
+            None if textless.is_none() => textless = Some(Last { ts: e.ts, actor: None, text: None }),
+            None => {}
+        }
+    }
+    textless
+}
+
+/// `shown` for a prompt: its age as the head and its text, or the fixed sentence that stands for it.
+pub(super) fn shown_prompt(prompt: Option<&Last>, now: u64) -> Shown {
+    match prompt {
+        Some(prompt) => shown(Some(prompt), now),
+        None => Shown { head: String::new(), body: NO_PROMPT.into(), placeholder: true },
+    }
+}
+
 /// Escape sequences dropped (CSI `ESC [ … final`, string sequences `ESC ] … BEL|ESC \` and the like, other `ESC` pairs), then
 /// every control character except `\n` dropped (a tab becomes a space), at most `MAX_CHARS` characters kept (the end).
 pub(super) fn sanitize(text: &str) -> String {

@@ -2147,6 +2147,14 @@ the blank cells before a row): the chat draws on the night sky behind its margin
 detail flush on its own canvas; only code slots and chips keep a background of their own. A placeholder stays one muted
 sentence.
 
+**Last prompt.** The «Sesión» sheet closes with the last prompt the agent received: a blank row, `último prompt: hace N
+min`, then the prompt whole and indented, as plain text. It is the newest `Kind::Prompt` event of the row
+(`last::find_prompt`), whoever sent it (the user at the agent's own terminal, AETHER, another program); a sub-agent that
+lives inside the session keeps its brief to itself. The text is cleaned like every agent text, and one longer than 4000
+characters keeps its beginning and says how many more it had. `sin prompts observados` stands for a session never seen
+receiving one, `el texto no se capturó` for a prompt without text; a hosted terminal known only by its process facts has
+no such row.
+
 **Keys and mouse (S4).** In navigation focus `1`–`4` open the windows and `0` the «Sesión» sheet. While a window is on
 screen Esc goes back one level (the sheet of a sub-agent, its list, the overview) and does nothing else (it does not reach
 the chat, so a running turn is not cancelled); Up/Down and `j`/`k` move the cursor of the Subagentes list or scroll any

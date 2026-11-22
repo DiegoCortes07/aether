@@ -857,9 +857,51 @@ fn the_header_opens_the_session_sheet_with_the_facts_the_panel_listed() {
     // Its two rows, with no mascot (that is the overview's), and the state as the overview words it.
     assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min", ""], "the header stays on top of its own sheet");
     let labels: Vec<&str> = text[3..].iter().filter(|row| !row.starts_with(' ') && !row.is_empty()).map(|row| row.split(": ").next().unwrap()).collect();
-    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo"]);
+    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo", "último prompt"]);
     assert!(text.contains(&"proyecto: one".to_owned()) && text.contains(&"observación: en vivo".to_owned()) && text.contains(&"motivo: en curso".to_owned()), "{text:?}");
     assert!(all_fg(&cells(&buf, panel, "proyecto:"), theme::MUTED) && all_fg(&cells(&buf, panel, "one"), theme::TEXT) && all_fg(&cells(&buf, panel, "en vivo"), theme::EMERALD));
+}
+
+// odd/tasks/chat-envelope-direct-apis-spend-prompt.md S4: the prompt the agent received last, in its session sheet.
+#[test]
+fn the_session_sheet_ends_with_the_last_prompt_the_agent_received_cleaned_and_whole() {
+    let mut events = fleet();
+    let mut older = ev("orch", Kind::Prompt, 55_000);
+    older.text = Some("primer encargo".into());
+    let mut newest = ev("orch", Kind::Prompt, 9_000);
+    newest.text = Some("Objetivo: arregla el HUD.\nContexto: \u{1b}[31mrojo\u{1b}[0m en 80 columnas.".into());
+    // A sub-agent that lives inside the session got its own brief after that: it is not the row's prompt.
+    let mut brief = by(ev("orch", Kind::Prompt, 8_000), "Explore", "ag1");
+    brief.text = Some("brief del subagente".into());
+    events.extend([older, newest, brief]);
+    let board = after(board_of(events), &[Win::Open(Pane::Session)]);
+    let prompt = model(&board).prompt.clone().expect("an observed session has a prompt entry");
+    assert_eq!((prompt.head.as_str(), prompt.placeholder), ("hace <1 min", false));
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    let text = rows(&buf, panel);
+    let at = text.iter().position(|row| row.starts_with("último prompt: ")).unwrap_or_else(|| panic!("{text:#?}"));
+    assert_eq!(text[at - 1], "", "a blank row sets it apart from the facts");
+    assert_eq!(text[at..at + 3], ["último prompt: hace <1 min", "  Objetivo: arregla el HUD.", "  Contexto: rojo en 80 columnas."], "no escape sequence reaches the terminal");
+    let all = text.join("\n");
+    assert!(!all.contains("primer encargo") && !all.contains("brief del subagente"), "{all}");
+    assert!(all_fg(&cells(&buf, panel, "último prompt:"), theme::MUTED) && all_fg(&cells(&buf, panel, "Objetivo: arregla el HUD."), theme::TEXT));
+}
+
+#[test]
+fn a_prompt_without_captured_text_or_no_prompt_at_all_says_so() {
+    // `fleet`'s only prompt of the orchestrator carries no text.
+    let board = after(board_of(fleet()), &[Win::Open(Pane::Session)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    let text = rows(&buf, panel);
+    let at = text.iter().position(|row| row.starts_with("último prompt: ")).unwrap_or_else(|| panic!("{text:#?}"));
+    assert_eq!(text[at..at + 2], ["último prompt: hace 1 min", "  el texto no se capturó"]);
+    assert!(all_fg(&cells(&buf, panel, "el texto no se capturó"), theme::MUTED));
+    // A session that was never seen receiving one.
+    let mut said = ev("mute", Kind::Message, 5_000);
+    said.text = Some("hola".into());
+    let board = after(board_of(vec![said]), &[Win::Open(Pane::Session)]);
+    let (buf, panel) = drawn(&board, 120, 40, &State::default());
+    assert!(rows(&buf, panel).contains(&"último prompt: sin prompts observados".to_owned()), "{:#?}", rows(&buf, panel));
 }
 
 /// A message of forty numbered paragraphs under a heading: far more rows than the panel has.
