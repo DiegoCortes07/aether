@@ -38,7 +38,7 @@ Five open checks from §9 step 1:
 
 | ID | Specs | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T0a | S0 (pure `aether::edit` module: gate, path guards, live-agent helper, unit tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (RED 0/11 -> GREEN 11/11) | f7986e6 |
+| T0a | S0 (pure `aether::edit` module: gate, path guards, live-agent helper, unit tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (RED 0/11 -> GREEN 12/12 incl. verifier B1/B2 fix) | f7986e6, 3e4b6fa |
 | T0b | S0 (`AutonomySettings.edits`, turn freeze, prompt byte-identical test, `/edits on\|off`, `/status`, docs) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (all Phase 0 tests green; see L3) | 308ce53 |
 | T1 | S1 (Phase 1: `edit_file`, `Op::Edit`, checkpoint, ledger, `/undo`, `RULES`, audit) | pending (future session) | pending | - |
 | T2 | S2 (Phase 2: `run_command` and verification) | pending (future session) | pending | - |
@@ -57,4 +57,8 @@ Route evidence: Context backstop (> 150k parent tokens) fired after Step 1 explo
   - T0a (`f7986e6`): TDD RED 0/11 -> GREEN 11/11 in `aether::edit::tests::*`.
   - T0b (`308ce53`): `persistence::tests::edits_switch_defaults_off_round_trips_and_is_audited` (1/1 ok), `aether::tests::prompt_is_byte_identical_when_edits_is_off_and_contains_no_autonomy_contract` (1/1 ok), `aether::tests::edits_switch_audits_respects_stop_all_and_freezes_per_turn` (1/1 ok), `aether::tests::autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_reason_when_on` (1/1 ok), `tui::chat::panel::tests::edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when_active` (1/1 ok), `tui::commands::tests::*` (18/18 ok), `cargo test --manifest-path src-tauri/Cargo.toml --bins` (ok).
   - Full suite `cargo test --manifest-path src-tauri/Cargo.toml`: observed 4117 passed / 15 ignored with pre-existing environmental/main failures unrelated to Phase 0: (a) 3 pre-existing `tui::mouse::tests` failures on `main` (`"guarda la clave"` vs `/key` about text, `"gpt-oss-120b-medium"` vs updated `agy` models); (b) in Git Bash on Windows, default `TEMP=/tmp` maps under `AppData\Local\Temp` which fails 50 `root_is_acceptable` tests unless `TEMP` is redirected outside both `AppData` and any git repository (verified all 50 pass when `TEMP` is outside `AppData`).
-  - Pending independent `gentle-ai-verify` for `Risk: item 2` (write-path security guards & autonomy gate).
+  - Independent `gentle-ai-verify` (`Risk: item 2`, write-path security guards & autonomy gate):
+    - Initial sweep (`a601aae..034fae7`) found 2 blockers: `B1` (Win32 DOS device name with trailing space before extension, e.g. `CON .txt`) and `B2` (`CurDir`-only paths `.`, `./`, `./.`).
+    - Fixed both + committed regression test in `3e4b6fa` (`12 passed; 0 failed` in `aether::edit::tests`).
+    - Scoped recheck (`3e4b6fa`): **PASS (S0 met, zero open blockers)**.
+    - Advisories recorded for Phase 1 hardening: (1) avoid blocking `self.session_folder(s)` IPC in `autonomy_status_line` when `edits == true` by resolving from the passed cached `terminals` slice, and support subdirectories inside a git repo (`workspace::worktree_project` / ancestor walk for `.git`); (2) strip Windows `\\?\` verbatim prefix in `paths::norm_components` / `relative_to_project`; (3) run `check()` on `canon_file.strip_prefix(&canon_project)` in Phase 1 so in-project symlinks to `Cargo.toml`/`build.rs` cannot bypass §3.2; (4) normalize `ctx.user_dirty` and `ledger.files` relative to `ctx.project`; (5) scan full `bytes.contains(&0)` in `is_binary_bytes`; (6) assert `turn_edits_frozen()` immediately after mid-turn `set_edits_enabled(false)`.
