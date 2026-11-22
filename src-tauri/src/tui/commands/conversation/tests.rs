@@ -65,37 +65,6 @@ fn the_last_code_block_is_taken_with_or_without_a_language_and_an_open_fence_run
 }
 
 #[test]
-fn the_cost_text_says_one_call_and_a_missing_quota_as_missing() {
-    let spend = [("deepseek-flash".to_owned(), crate::assistant_deepseek::AetherSpend { calls: 1, input: 10, output: 2, cache_hit: 0, est_usd: 0.000_005 })];
-    let (_, body) = cost_text(&spend, &[], "Proveedor: deepseek · modelo: deepseek-flash", None);
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[1], "DeepSeek (coste estimado, todos sus modelos): 1 llamada · ≈ 0.0000 US$ como máximo (a precios de hora punta)");
-    assert_eq!(lines[2], "  deepseek-flash: 1 llamada · ≈ 0.0000 US$ como máximo");
-    assert_eq!(lines[4..], ["Responde ahora: deepseek · modelo: deepseek-flash", "Cuota: sin datos en este proceso."]);
-    let (_, empty) = cost_text(&spend, &[], "x", Some("## Quota (header only)\n"));
-    assert!(empty.ends_with("Cuota: sin datos en este proceso."), "a brief with no rows is no data: {empty}");
-}
-
-#[test]
-fn the_cost_text_lists_each_model_under_the_total_and_no_model_without_calls() {
-    use crate::assistant_deepseek::AetherSpend;
-    let spend = [
-        ("deepseek-flash".to_owned(), AetherSpend { calls: 2, input: 4_000, output: 600, cache_hit: 1_000, est_usd: 0.001_626 }),
-        ("deepseek-v4-pro".to_owned(), AetherSpend { calls: 1, input: 1_000, output: 50, cache_hit: 800, est_usd: 0.000_497_2 }),
-    ];
-    let (_, body) = cost_text(&spend, &[], "x", None);
-    assert_eq!(body.lines().skip(1).take(4).collect::<Vec<_>>(), [
-        "DeepSeek (coste estimado, todos sus modelos): 3 llamadas · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
-        "  deepseek-flash: 2 llamadas · ≈ 0.0016 US$ como máximo",
-        "  deepseek-v4-pro: 1 llamada · ≈ 0.0005 US$ como máximo",
-        "Uso por proveedor: sin datos en este proceso.",
-    ], "{body}");
-    let (_, none) = cost_text(&[], &[], "x", None);
-    assert_eq!(none.lines().nth(1), Some("DeepSeek: ninguna llamada en este proceso todavía."), "no rows, no zeros: {none}");
-    assert!(!none.contains("deepseek-flash"), "{none}");
-}
-
-#[test]
 fn the_list_numbers_the_conversations_newest_first_and_marks_the_current_one() {
     let c = |id: &str, title: &str, turns, current| Conversation { id: id.into(), title: title.into(), created_at: 1, updated_at: 1_763_374_800_000, turns, current };
     let (title, body) = list_text(&[c("tui-1a2b3c4d", "Arreglar el login", 1, true), c("tui", "¿cómo va el build?", 40, false)]);
@@ -105,32 +74,4 @@ fn the_list_numbers_the_conversations_newest_first_and_marks_the_current_one() {
         /resume <n> o /resume <id> vuelve a una; /reset empieza otra; /rename <título> nombra la actual.");
     assert_eq!(list_text(&[]).1, "No hay conversaciones guardadas todavía. Escribe a AETHER, o /reset empieza una nueva.");
     assert_eq!(when(0), "sin fecha");
-}
-
-#[test]
-fn the_cost_text_shows_what_other_providers_reported_and_says_missing_never_zero() {
-    use crate::assistant::usage::{ProviderUsage, Usage, UsageTotals};
-    let mut claude = UsageTotals::default();
-    claude.add(&Usage { input: Some(1_200), output: Some(80), cache_read: Some(900), cache_write: Some(100), cache_miss: Some(300), elapsed_ms: Some(2_500) });
-    let mut agy = UsageTotals::default();
-    agy.add(&Usage { elapsed_ms: Some(1_000), ..Usage::default() });
-    let others = [
-        ProviderUsage { provider: "agy".into(), model: "gemini-flash".into(), totals: agy },
-        ProviderUsage { provider: "claude".into(), model: "claude-sonnet-5-5".into(), totals: claude },
-    ];
-    let (_, body) = cost_text(&[], &others, "x", None);
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[2], "AGY (gemini-flash): 1 llamada · entrada: sin datos · salida: sin datos · leídos de caché: sin datos · escritos en caché: sin datos · sin caché: sin datos · tiempo total: 1000 ms");
-    assert_eq!(lines[3], "Claude (claude-sonnet-5-5): 1 llamada · entrada: 1200 · salida: 80 · leídos de caché: 900 · escritos en caché: 100 · sin caché: 300 · tiempo total: 2500 ms · tasa de caché: 75 % (1/1 pares válidos)");
-}
-
-#[test]
-fn cost_discloses_per_field_coverage_missing_counts_overflow_and_paired_hit_rate() {
-    use crate::assistant::usage::{ProviderUsage, Usage, UsageTotals};
-    let mut t = UsageTotals::default();
-    t.add(&Usage { input: Some(100), output: Some(u64::MAX), cache_read: Some(20), elapsed_ms: Some(500), ..Usage::default() });
-    t.add(&Usage { output: Some(1), cache_read: Some(99), ..Usage::default() });
-    let providers = [ProviderUsage { provider: "deepseek".into(), model: "deepseek-flash".into(), totals: t }];
-    let (_, body) = cost_text(&[], &providers, "x", None);
-    assert!(body.contains("DeepSeek (deepseek-flash): 2 llamadas · entrada: 100 (parcial: 1/2) · salida: desbordado · leídos de caché: 119 · escritos en caché: sin datos · sin caché: sin datos · tiempo total: 500 ms (parcial: 1/2) · tasa de caché: 20 % (1/2 pares válidos)"), "{body}");
 }

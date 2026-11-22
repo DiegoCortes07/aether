@@ -624,6 +624,13 @@ impl Panel {
         self.scroll.set(0);
     }
 
+    /// Puts a structured cosmic usage card at the bottom of the log, and the view with it.
+    fn print_usage(&mut self, card: super::UsageCard) {
+        self.log.push(Entry::Usage(card));
+        self.rendered.take();
+        self.scroll.set(0);
+    }
+
     /// `/help` (S12): every command of the table and where the shortcuts are. Works with or without a chat.
     fn help_command(&mut self, arg: &str) {
         if !arg.trim().is_empty() {
