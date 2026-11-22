@@ -638,3 +638,38 @@ fn a_click_on_a_grown_input_bar_focuses_the_input_where_the_one_row_bar_left_a_p
     assert_eq!(act(&chatting(3), click(60, 37)), Action::FocusInput, "the first row of the three-row bar, in AETHER's column");
     assert_eq!(act(&chatting(3), click(5, 37)), Action::None, "the detail beside the bar, whatever its height");
 }
+
+// ---------- chat-decision-selector S2b: a click on a button of the chat's selector ----------
+
+#[test]
+fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still_focuses_the_input() {
+    let picker = Picker::default();
+    let inner = theme::block("AETHER").inner(panels(120, 40).aether);
+    let (x, y) = (inner.x + 3, inner.y + 10);
+    // Two buttons as a frame drew them, three cells apart: one sends its words, the other only focuses the input.
+    let buttons = [(Rect::new(x, y, 10, 1), Choice::Send("sí".into())), (Rect::new(x + 13, y, 22, 1), Choice::Focus)];
+    // What the loop asks: `act_choosing` over the screen the frame was drawn with.
+    let choose = |modal: bool, help: bool, ev: MouseEvent| {
+        let view = View { area: area(120, 40), content: None, modal, help, chat: false, picker: &picker, preview: None, input_rows: 1 };
+        act_choosing(&view, layout(view.area), ev, &buttons)
+    };
+    assert_eq!(choose(false, false, click(x, y)), Action::Submit("sí".into()), "the first cell of the button");
+    assert_eq!(choose(false, false, click(x + 9, y)), Action::Submit("sí".into()), "its last cell");
+    assert_eq!(choose(false, false, click(x + 13, y)), Action::FocusInput, "a button that only focuses the input sends nothing");
+    // Off the buttons the chat is what it was: the gap between two of them, the row above, the row below.
+    for (column, row) in [(x + 10, y), (x + 12, y), (x, y - 1), (x, y + 1), (x - 1, y)] {
+        assert_eq!(choose(false, false, click(column, row)), Action::FocusInput, "({column}, {row})");
+    }
+    // Only a left press chooses: the wheel over a button scrolls the chat, and no other event does anything.
+    assert_eq!(choose(false, false, mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(WHEEL_LINES));
+    for kind in [MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Down(MouseButton::Right), MouseEventKind::Moved] {
+        assert_eq!(choose(false, false, mouse(kind, x, y)), Action::None, "{kind:?}");
+    }
+    // A modal or the help window takes every click: no button under them is reached.
+    for (modal, help) in [(true, false), (true, true)] {
+        assert!(!matches!(choose(modal, help, click(x, y)), Action::Submit(_) | Action::FocusInput), "modal {modal}, help {help}");
+    }
+    // No selector open: every click is what `act_with` says.
+    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
+    assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &[]), Action::FocusInput);
+}

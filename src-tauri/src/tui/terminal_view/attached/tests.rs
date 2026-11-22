@@ -195,6 +195,22 @@ fn n_and_p_move_the_pane_to_the_next_or_previous_hosted_terminal_detaching_the_o
     assert!(host.only_views(), "{:?}", host.ops());
 }
 
+/// chat-decision-selector S4–S5: the strip numbers the list it is given (the terminals one can switch to); a terminal on
+/// screen that is not in it (it ended) keeps its tab, without a number, and `n` leaves it for the first of the list.
+#[test]
+fn a_terminal_on_screen_that_left_the_list_keeps_an_unnumbered_tab_and_n_leaves_it() {
+    let sessions = vec![session("t1", "test-shell", true), session("t2", "codex", false), session("t3", "claude", true)];
+    let switchable = vec![sessions[0].clone(), sessions[2].clone()];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "t2", &sessions);
+    let (rows, _) = drawn(&mut view, &switchable, 60, 8);
+    assert!(rows[0].contains(" 1:test-shell ") && rows[0].contains(" 2:claude "), "{}", rows[0]);
+    assert!(rows[0].contains(" codex ") && !rows[0].contains(":codex"), "on screen, so it has a tab, but no number reaches it: {}", rows[0]);
+    assert_eq!(prefixed(&mut view, key_of('n'), &switchable), Outcome::Redraw);
+    assert_eq!(ids(&view), ["t1"]);
+    assert!(host.only_views(), "{:?}", host.ops());
+}
+
 #[test]
 fn percent_splits_with_another_terminal_o_and_arrows_move_the_focus_and_x_closes_the_focused_pane() {
     let sessions = vec![session("t1", "test-shell", true), session("t2", "codex", true)];

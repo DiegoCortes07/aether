@@ -19,6 +19,10 @@
 //!
 //! Detaching never stops a terminal: it stays hosted and the radar keeps showing it. A terminal that ends stays on
 //! screen, with its exit in the status bar, until the user detaches.
+//!
+//! The tab strip numbers the terminals one can switch to, the list the loop hands `render` and `key`: tab N is where
+//! Ctrl+N goes, and an ended terminal has a tab only while it is on screen, without a number (chat-decision-selector
+//! S4–S5).
 
 use super::pane::{self, Pane};
 use super::DETACHED;
@@ -290,8 +294,8 @@ impl Attached {
         workers
     }
 
-    /// A key while the terminal has the focus. `hosted` is every terminal the host lists, in the radar's order: where
-    /// `Ctrl+B n`, `p` and `%` find the next one.
+    /// A key while the terminal has the focus. `hosted` is the terminals one can switch to, in the radar's order (the
+    /// alive ones the radar lists, chat-decision-selector S4): where `Ctrl+B n`, `p` and `%` find the next one.
     pub(crate) fn key(&mut self, key: KeyEvent, hosted: &[SessionInfo]) -> Outcome {
         // Windows reports releases too: only presses (and repeats) act, so a release never takes the prefix.
         if key.kind == KeyEventKind::Release {
@@ -570,25 +574,30 @@ impl Attached {
         frame.render_widget(Paragraph::new(self.status()).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), bar);
     }
 
-    /// The tab strip: every hosted terminal by its short name (the name this computer gave it, else its program), the
-    /// attached ones lit, the focused one brightest.
+    /// The tab strip: every terminal of `hosted` (the ones one can switch to) by its number and its short name (the name
+    /// this computer gave it, else its program), the attached ones lit, the focused one brightest. The number is the
+    /// digit of Ctrl+N that goes there (chat-decision-selector S5). A terminal on screen that is not in the list (it
+    /// ended) keeps a tab until it is detached, without a number: no jump reaches it.
     fn tabs(&self, hosted: &[SessionInfo]) -> Line<'static> {
         let mut spans = Vec::new();
-        let mut names: Vec<(&str, &str)> = hosted.iter().map(|s| (s.id.as_str(), s.program.as_str())).collect();
-        // A terminal the host stopped listing is still on screen until it is detached.
+        let mut names: Vec<(Option<usize>, &str, &str)> = hosted.iter().enumerate().map(|(n, s)| (Some(n + 1), s.id.as_str(), s.program.as_str())).collect();
         for pane in &self.panes {
-            if !names.iter().any(|(id, _)| *id == pane.id) {
-                names.push((&pane.id, &pane.program));
+            if !names.iter().any(|(_, id, _)| *id == pane.id) {
+                names.push((None, &pane.id, &pane.program));
             }
         }
-        for (n, (id, program)) in names.iter().enumerate() {
+        for (number, id, program) in &names {
             let style = match self.panes.iter().position(|p| p.id == *id) {
                 Some(i) if i == self.focused => Style::new().fg(theme::CANVAS).bg(theme::CYAN).add_modifier(Modifier::BOLD),
                 Some(_) => Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD),
                 None => Style::new().fg(theme::MUTED),
             };
             let name = self.aliases.get(*id).map_or(*program, String::as_str);
-            spans.push(Span::styled(format!(" {}:{name} ", n + 1), style));
+            let label = match number {
+                Some(number) => format!(" {number}:{name} "),
+                None => format!(" {name} "),
+            };
+            spans.push(Span::styled(label, style));
             spans.push(Span::raw(" "));
         }
         Line::from(spans)

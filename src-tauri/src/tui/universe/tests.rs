@@ -57,6 +57,33 @@ fn every_cell_has_the_night_background_and_stars_are_sparse_dim_glyphs_or_few_br
     assert!((3..=40).contains(&bright), "{bright} bright stars at 100x40");
 }
 
+// chat-decision-selector S3: the strip of sky a block of text draws for itself.
+#[test]
+fn a_strip_of_sky_is_the_same_every_time_stays_inside_its_width_and_uses_the_skys_own_stars() {
+    for width in [0, 1, 3, 12, 23, 48, 95] {
+        let stars = strip(width);
+        assert_eq!(stars, strip(width), "a pure function of the width: {width}");
+        let mut last = None;
+        for (x, glyph, colour) in &stars {
+            assert!(*x < width, "{x} of {width}");
+            assert!(last.is_none_or(|before| *x >= before + 4), "stars never touch: {stars:?}");
+            last = Some(*x);
+            assert!(["·", "⋆", "✦"].contains(glyph), "{glyph}");
+            if *glyph == "✦" {
+                assert_eq!(*colour, BRIGHT_STAR, "only the brightest glyph is bright");
+            } else {
+                assert!(STAR_COLORS.contains(colour), "{colour:?}");
+            }
+        }
+        if width >= 12 {
+            // One row must still read as sky: a star at least every eight cells.
+            assert!(stars.len() >= width / 8, "{width}: {stars:?}");
+        }
+    }
+    let glyphs: Vec<&str> = strip(95).into_iter().map(|(_, glyph, _)| glyph).collect();
+    assert!(["·", "⋆", "✦"].iter().all(|glyph| glyphs.contains(glyph)), "a wide strip holds every kind of star: {glyphs:?}");
+}
+
 #[test]
 fn a_bright_star_is_a_small_cross_of_dim_dots_around_a_bright_heart() {
     let buf = sky(200, 80);

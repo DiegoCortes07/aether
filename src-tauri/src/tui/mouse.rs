@@ -1,5 +1,6 @@
 //! Mouse hit-testing (T18b; S25). Pure: a click or wheel notch plus the geometry of the last frame in, one `keys::Action` out,
-//! so the loop reuses the existing state machine. Nothing here ever types text (S14).
+//! so the loop reuses the existing state machine. Nothing here ever types text (S14); a click on a button of the chat's
+//! selector sends what the button's own key sends (`act_choosing`).
 //!
 //! Rules, in priority order:
 //! 1. Only a left press and the vertical wheel count; moves, drags, releases and other buttons are `Action::None`.
@@ -11,7 +12,10 @@
 //!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
 //!    over it does nothing (the chat below does not scroll).
 //! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
-//!    chat `WHEEL_LINES` rows per notch.
+//!    chat `WHEEL_LINES` rows per notch. One exception (chat-decision-selector S2b, `act_choosing`): a click on a button
+//!    of the chat's open selector chooses it, whatever the focus: `Submit` of what the button sends, exactly as its
+//!    digit does (keys rule 25), or, for a button that only focuses the input («Otra respuesta», «Escribir la frase»),
+//!    the focus as before. Rules 2 and 3 still come first: nothing drawn over a button lets a click through to it.
 //! 5. Radar: a click on the row of a session or of a listed sub-agent picks that line; on a project name it
 //!    picks and folds it; on an empty cell it does nothing. The rows are those of the last frame (`radar_view`, the
 //!    same list and the same scroll the radar drew). The wheel moves the selection one line.
@@ -22,7 +26,7 @@
 //!    `detail::plan`). With no window open the wheel does nothing there; a project header's summary takes no click.
 //! 7. Cuotas, the HUD and the empty cells do nothing.
 
-use super::keys::{Action, Dir, Win};
+use super::keys::{Action, Choice, Dir, Win};
 use super::layout::{self, Screen};
 use super::commands;
 use super::provider::{self, Picker};
@@ -103,6 +107,21 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at)).unwrap_or(Action::None),
         None if p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         None => Action::None,
+    }
+}
+
+/// `act_with`, then rule 4's exception (chat-decision-selector S2b). `buttons` are the buttons of the chat's open
+/// selector as the last frame drew them: the cells of each and what choosing it does (`chat::Panel::buttons`; empty when
+/// no selector is open). What the loop calls.
+pub(super) fn act_choosing(view: &View, screen: Screen, event: MouseEvent, buttons: &[(Rect, Choice)]) -> Action {
+    let at = Position::new(event.column, event.row);
+    match act_with(view, screen, event) {
+        // Rule 4 found the press in the chat (nothing drawn over it took it): on a button it chooses it.
+        Action::FocusInput => match buttons.iter().find(|(cells, _)| cells.contains(at)) {
+            Some((_, Choice::Send(text))) => Action::Submit(text.clone()),
+            Some((_, Choice::Focus)) | None => Action::FocusInput,
+        },
+        other => other,
     }
 }
 

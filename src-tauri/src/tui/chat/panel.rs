@@ -19,6 +19,14 @@
 //! its expiry the card says it expired and `asking` ends; an answered one is closed. While a turn runs nothing is
 //! decided: the engine announces a question before it stores it.
 //!
+//! The selector (chat-decision-selector). What the buttons of the open selector do is decided here, never by the log
+//! (`choices`): a card's follow `question_keys`; the options of an answer are offered only while no turn runs and no
+//! question of Radar's waits, drawn or not, so a label the model wrote can never be what answers a confirmation.
+//! `buttons` gives the loop the cells the last frame drew them on, and `choices_on_screen` what each digit chooses: only
+//! a button that frame showed, so a digit chooses what a click could. A choice arrives like a typed line (`submit_input`);
+//! `send_now` notes which button the words chose (`chosen_button`), so it stays lit, and every turn that starts
+//! (`start`) closes the options that still waited.
+//!
 //! Cancelling. Explicit Ctrl+X calls the engine's `cancel_turn` while a turn runs, or while a confirmation waits for its answer (it
 //! discards that question). The turn then ends by itself (its provider notices the stop flag) and its error, if any, is shown.
 //!
@@ -52,7 +60,7 @@ use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
 use super::{Card, Entry, Log};
-use crate::tui::keys::{Question, Scroll};
+use crate::tui::keys::{Choice, Question, Scroll};
 use std::collections::VecDeque;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
@@ -356,7 +364,9 @@ struct Turn {
 
 pub(in crate::tui) struct Panel {
     log: Log,
-    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>)>>,
+    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector are
+    /// in it (`buttons`); laid out again only when the log or the width changed.
+    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, Vec<super::Spot>)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     engine: Option<Arc<dyn Engine>>,
@@ -785,6 +795,9 @@ impl Panel {
         self.note = None;
         self.state = state;
         (self.frame, self.cancelling, self.using) = (0, false, None);
+        // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
+        // chose one lights its button right after (`send_now`).
+        self.log.close_options(None);
         self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
@@ -1229,8 +1242,9 @@ impl Panel {
     pub(in crate::tui) fn rendered_rows(&self) -> Rc<Vec<Line<'static>>> {
         let width = self.view.get().0;
         let mut cache = self.rendered.borrow_mut();
-        if cache.as_ref().is_none_or(|(w, _)| *w != width) {
-            *cache = Some((width, Rc::new(super::window(&self.log, width, usize::MAX, 0))));
+        if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
+            let (rows, spots) = super::drawn(&self.log, width);
+            *cache = Some((width, Rc::new(rows), spots));
         }
         Rc::clone(&cache.as_ref().unwrap().1)
     }
@@ -1321,7 +1335,11 @@ impl Panel {
     /// log. False when the thread could not be started (said in the log).
     fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
-        let answers = self.question_waits() && crate::aether::protocol::parse_answer(text) != crate::aether::protocol::Answer::Other;
+        let answer = crate::aether::protocol::parse_answer(text);
+        let answers = self.question_waits() && answer != crate::aether::protocol::Answer::Other;
+        // The button of the open selector these words choose, typed or sent by the button itself (chat-decision-selector
+        // S2c, S2d): it stays lit once the selector closes.
+        let chosen = self.chosen_button(text, answer);
         // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
         let length = text.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
@@ -1334,6 +1352,9 @@ impl Panel {
         // (a plain «sí» to a dangerous one), the card opens again when the turn ends (`sync_question`).
         if self.question.is_some() {
             self.log.set_card(Card::Closed);
+            self.log.answer_card(chosen);
+        } else if chosen.is_some() {
+            self.log.close_options(chosen);
         }
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
         if !answers {
@@ -1345,6 +1366,23 @@ impl Panel {
             self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
         }
         true
+    }
+
+    /// Which button of the selector that waits now `text` chooses, if any (0 is the first). For a card it is what the
+    /// words mean (`answer`): «sí» in any of its forms is «Sí», «no» is «No», and for a dangerous card only its phrase
+    /// is «Escribir la frase»: a plain yes answers nothing there. For an answer's options it is the label itself,
+    /// word for word. Anything else chooses none.
+    fn chosen_button(&self, text: &str, answer: crate::aether::protocol::Answer) -> Option<usize> {
+        use crate::aether::protocol::Answer;
+        match self.question {
+            Some(asked) => match (answer, asked.danger) {
+                (Answer::Yes, false) | (Answer::Phrase, _) => Some(0),
+                (Answer::No, _) => Some(1),
+                _ => None,
+            },
+            None if self.question_waits() => None,
+            None => self.log.open_options().and_then(|labels| labels.iter().position(|label| label == text)),
+        }
     }
 
     /// The oldest queued message, sent once no turn runs and no question waits for its answer (S14): a queued line never
@@ -1402,6 +1440,63 @@ impl Panel {
             }
             _ => Question::None,
         }
+    }
+
+    /// What each button of the open selector does, the first one first (chat-decision-selector S2c; `keys` rule 25);
+    /// empty when no selector takes a choice now.
+    ///
+    /// A card's buttons follow `question_keys`: only while no turn runs and the engine still holds that question.
+    /// «Sí» and «No» send the words `y` and `n` send; «Otra respuesta» only focuses the input, and so does «Escribir
+    /// la frase» of a dangerous card, which no key and no click ever authorizes. The options of an answer send their
+    /// label, and are offered only while no turn runs and no question of Radar's waits, drawn or not: a label is the
+    /// model's text, and must never be what answers a confirmation.
+    fn choices(&self) -> Vec<Choice> {
+        let send = |text: &str| Choice::Send(text.to_owned());
+        match self.question_keys() {
+            Question::Plain => return vec![send("sí"), send("no"), Choice::Focus],
+            Question::Danger => return vec![Choice::Focus, send("no")],
+            Question::None => {}
+        }
+        if self.turn.is_some() || self.question_waits() {
+            return Vec::new();
+        }
+        self.log.open_options().map_or_else(Vec::new, |labels| labels.iter().map(|label| send(label)).collect())
+    }
+
+    /// The cells of the screen each button of the open selector was drawn on in the last frame (S2b), with what
+    /// choosing it does (`choices`); none when the selector takes no choice now or is scrolled out of view. `inner`
+    /// is the inside of AETHER's block, as that frame drew it. A button on several rows has a rectangle for each.
+    pub(in crate::tui) fn buttons(&self, inner: ratatui::layout::Rect) -> Vec<(ratatui::layout::Rect, Choice)> {
+        let choices = self.choices();
+        self.buttons_on_screen(inner, &choices).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect()
+    }
+
+    /// The buttons of the selector `choices` belongs to that the last frame showed: which button (0 is the first) and
+    /// the cells of the screen it was drawn on, one rectangle per row of it in view. What a click and a digit both go
+    /// by. None when there is nothing to choose.
+    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, choices: &[Choice]) -> Vec<(usize, ratatui::layout::Rect)> {
+        let Some(area) = self.transcript_area(inner).filter(|_| !choices.is_empty()) else { return Vec::new() };
+        // Whose buttons the choices are: a card's and an answer's options are never mixed up.
+        let card = self.question_keys() != Question::None;
+        let (total, top) = (self.rendered_rows().len(), self.transcript_top());
+        let cache = self.rendered.borrow();
+        let spots = cache.as_ref().map_or(&[][..], |(_, _, spots)| spots.as_slice());
+        spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
+            // The spot's row in the drawn conversation, then in the rows the frame showed.
+            let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
+            let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
+            Some((spot.button, ratatui::layout::Rect::new(area.x + spot.x as u16, area.y + row as u16, spot.width.min(room) as u16, 1)))
+        }).collect()
+    }
+
+    /// What the digit of each button of the open selector chooses now (`keys` rule 25), the first one first: `choices`,
+    /// with `None` for a button the last frame did not show (scrolled out of view): a digit chooses only what a click
+    /// could, a button with at least one of its cells on screen. `inner` is the inside of AETHER's block, as that
+    /// frame drew it.
+    pub(in crate::tui) fn choices_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<Choice>> {
+        let choices = self.choices();
+        let shown = self.buttons_on_screen(inner, &choices);
+        choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 
     fn sync_launch_approval(&mut self) -> bool {
