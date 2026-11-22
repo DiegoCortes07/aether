@@ -3,6 +3,7 @@ use crate::assistant::{AssistantError, Provider, ProviderReply};
 use crate::model::{Agent, AgentEvent, Kind as EventKind};
 use crate::persistence::{AetherTurn, Memory};
 use crate::store::EventStore;
+use crate::tui::chat::Pick;
 use crate::tui::keys::State;
 use crate::tui::universe;
 use crate::tui::layout::{layout, Screen};
@@ -283,20 +284,21 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     assert_eq!(panel.question_keys(), Question::Plain);
     assert_eq!(panel.log().card(), Card::Keys);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("y sí · n no"), "{all}");
+    assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
     // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
     *fake.question.lock().unwrap() = None;
     assert_eq!(panel.question_keys(), Question::None);
-    // Answered: the card keeps only what it asked.
+    // Answered: the card keeps what it asked and the button it was answered with (chat-decision-selector S2d), and
+    // takes no key any more.
     *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
     assert_eq!(panel.submit("sí"), Submit::Sent);
     assert_eq!(panel.log().card(), Card::Closed);
     *fake.question.lock().unwrap() = None;
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(panel.log().card(), Card::Closed);
+    assert_eq!((panel.log().card(), panel.question_keys()), (Card::Closed, Question::None));
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("crear el repo demo") && !all.contains("y sí · n no") && !all.contains("responde «sí»"), "{all}");
+    assert!(all.contains("crear el repo demo") && all.contains("─●─  1  Sí") && !all.contains("responde «sí»"), "{all}");
 }
 
 #[test]
@@ -306,7 +308,7 @@ fn a_dangerous_card_asks_for_its_phrase_and_its_keys_take_only_n() {
     panel.poll();
     assert_eq!(panel.question_keys(), Question::Danger);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO · n no") && !all.contains("y sí"), "{all}");
+    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO") && all.contains("─●─  1  Escribir la frase   ─●─  2  No") && !all.contains("Sí"), "{all}");
     // A plain «sí» typed to it keeps it open in the engine: once that turn ends the card is open again.
     assert_eq!(panel.submit("sí"), Submit::Sent);
     assert_eq!(panel.log().card(), Card::Closed);
@@ -334,7 +336,7 @@ fn an_expired_question_says_so_on_its_card_takes_no_key_and_lets_the_queue_go_on
     assert_eq!(panel.log().card(), Card::Expired);
     assert!(!panel.asking(), "nothing waits for an answer any more");
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("la pregunta venció") && !all.contains("y sí · n no") && !all.contains("esperando tu respuesta"), "{all}");
+    assert!(all.contains("la pregunta venció") && !all.contains("─●─") && !all.contains("esperando tu respuesta"), "{all}");
     wait_until(&mut panel, || said(&fake).len() == 2);
     assert_eq!(said(&fake), ["crea el repo", "y después dime qué hace review"], "the queue went on once the question expired");
     fake.release.send(Ok(())).unwrap();
@@ -350,7 +352,7 @@ fn cancelling_an_open_question_closes_its_card() {
     assert!(panel.escape());
     *fake.question.lock().unwrap() = None; // the engine dropped it
     assert_eq!((panel.log().card(), panel.question_keys(), panel.asking()), (Card::Closed, Question::None, false));
-    assert!(!all_text(120, 40, &panel).contains("y sí · n no"));
+    assert!(!all_text(120, 40, &panel).contains("─●─"));
 }
 
 #[test]
@@ -2630,4 +2632,227 @@ fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(fake.said.lock().unwrap().last().map(String::len), Some(25), "the panel sends it whole; the engine cuts it");
+}
+
+// ---------- chat-decision-selector: the selector in the panel ----------
+
+/// A final answer of the model that leaves `labels` to the user, as `Aether::think` sends it.
+fn offer(tx: &Sender<AetherEvent>, question: &str, labels: &[&str]) {
+    tx.send(AetherEvent::Say { text: question.into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Options { options: labels.iter().map(|label| label.to_string()).collect() }).unwrap();
+}
+
+fn sends(text: &str) -> Choice {
+    Choice::Send(text.into())
+}
+
+/// How the options on screen are lit, oldest first.
+fn picks(panel: &Panel) -> Vec<Pick> {
+    panel.log().entries().filter_map(|e| if let Entry::Options { pick, .. } = e { Some(*pick) } else { None }).collect()
+}
+
+/// The button the answer to the newest card lit.
+fn answered(panel: &Panel) -> Option<usize> {
+    panel.log().entries().filter_map(|e| if let Entry::Confirm { answered, .. } = e { Some(*answered) } else { None }).last().flatten()
+}
+
+const CARD_BUTTONS: &str = "─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta";
+
+#[test]
+fn an_open_card_offers_its_three_buttons_and_an_answer_keeps_its_button_lit() {
+    // S1a, S2c, S2d: «Sí» and «No» answer the card exactly as typing them does; «Otra respuesta» only focuses the input.
+    for (words, lit) in [("sí", Some(0)), ("dale", Some(0)), ("no", Some(1)), ("mejor mañana", None)] {
+        let (fake, tx, mut panel) = fixture(vec![], false);
+        panel.submit("crea el repo");
+        ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+        panel.poll();
+        assert!(panel.choices().is_empty(), "while the turn runs nothing is decided");
+        fake.release.send(Ok(())).unwrap();
+        wait_idle(&mut panel);
+        assert_eq!(panel.choices(), [sends("sí"), sends("no"), Choice::Focus]);
+        let all = all_text(120, 40, &panel);
+        assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
+        // The loop submits a chosen button like a typed line: one path for both.
+        assert_eq!(panel.submit_input(words, None), Submit::Sent);
+        assert!(panel.choices().is_empty(), "{words}: a closed selector takes no key and no click");
+        wait_until(&mut panel, || said(&fake).len() == 2);
+        assert_eq!(said(&fake), ["crea el repo", words]);
+        *fake.question.lock().unwrap() = None; // the engine took the answer
+        fake.release.send(Ok(())).unwrap();
+        wait_idle(&mut panel);
+        assert_eq!((panel.log().card(), answered(&panel), panel.choices()), (Card::Closed, lit, vec![]), "{words}");
+        let (rows, inner) = screen(120, 40, &panel);
+        let all = rows.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+        assert_eq!(all.contains(CARD_BUTTONS), lit.is_some(), "{words}: answered with a button, it stays; moved past, the card keeps only what it asked\n{all}");
+        assert!(panel.buttons(inner).is_empty(), "{words}");
+    }
+}
+
+#[test]
+fn no_button_of_a_dangerous_card_authorizes_it() {
+    // S1a: «no key or click ever authorizes a dangerous action»: the phrase is typed by the user.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &["borra archivos"], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.choices(), [Choice::Focus, sends("no")], "«Escribir la frase» only focuses the input");
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO") && all.contains("─●─  1  Escribir la frase   ─●─  2  No"), "{all}");
+    assert!(!all.contains(" 3 ") && !all.contains("Otra respuesta"), "two buttons, numbered 1 and 2: {all}");
+    // A plain «sí» lights nothing and the engine keeps the question: the card opens again, its buttons too.
+    assert_eq!(panel.submit("sí"), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((panel.log().card(), answered(&panel), panel.choices()), (Card::Keys, None, vec![Choice::Focus, sends("no")]));
+    // The phrase, typed: its button is the one that stays lit.
+    assert_eq!(panel.submit(crate::assistant::policy::MAX_PHRASE), Submit::Sent);
+    *fake.question.lock().unwrap() = None;
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((panel.log().card(), answered(&panel)), (Card::Closed, Some(0)));
+}
+
+#[test]
+fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message() {
+    // S1b, S2c, S2d: the label goes out as the next message and shows as what the user said; its button stays lit.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Publico ya o espero a las pruebas?", &["Publicar ahora", "Esperar a las pruebas"]);
+    panel.poll();
+    assert_eq!(panel.choices(), [sends("Publicar ahora"), sends("Esperar a las pruebas")]);
+    assert!(!panel.asking() && panel.question_keys() == Question::None, "options are no question of Radar's: `y` and `n` stay letters");
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("¿Publico ya o espero a las pruebas?") && all.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas"), "{all}");
+    assert_eq!(panel.submit_input("Esperar a las pruebas", None), Submit::Sent);
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(text)) if text == "Esperar a las pruebas"), "{:?}", texts(&panel));
+    assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]));
+    wait_until(&mut panel, || said(&fake).len() == 1);
+    assert_eq!(said(&fake), ["Esperar a las pruebas"]);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]), "answered: it takes no key and no click");
+    let (rows, inner) = screen(120, 40, &panel);
+    assert!(rows.iter().any(|row| text_of(row).contains("─●─  2  Esperar a las pruebas")), "the answered selector stays in the conversation");
+    assert!(panel.buttons(inner).is_empty());
+}
+
+#[test]
+fn options_close_when_the_user_says_something_else_when_a_turn_starts_and_on_clear() {
+    // S2d. Something else: closed, none lit.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿A o B?", &["A", "B"]);
+    panel.poll();
+    assert_eq!(panel.submit("ninguna, gracias"), Submit::Sent);
+    assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Closed], vec![]));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    // A turn that is no message (a command of the user's) closes them too.
+    offer(&tx, "¿C o D?", &["C", "D"]);
+    panel.poll();
+    assert_eq!(panel.choices(), [sends("C"), sends("D")]);
+    panel.run_command("agents");
+    assert_eq!(picks(&panel), [Pick::Closed, Pick::Closed]);
+    wait_idle(&mut panel);
+    assert!(panel.choices().is_empty());
+    // `/clear` takes the selector away with the rest of the conversation.
+    offer(&tx, "¿E o F?", &["E", "F"]);
+    panel.poll();
+    assert!(all_text(120, 40, &panel).contains("─●─  1  E   ─●─  2  F"));
+    panel.run_command("clear");
+    assert!(panel.choices().is_empty() && !all_text(120, 40, &panel).contains('●'));
+}
+
+#[test]
+fn options_are_not_offered_while_a_turn_runs_or_a_question_of_radars_waits() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("pregunta");
+    offer(&tx, "¿A o B?", &["A", "B"]);
+    panel.poll();
+    assert!(panel.busy() && panel.choices().is_empty(), "the turn that offered them has not ended");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.choices(), [sends("A"), sends("B")]);
+    // The engine holds a question the panel has not drawn yet: no label of the model's can be what answers it.
+    *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
+    assert!(panel.choices().is_empty());
+    // Its card arrives: it is the newest selector, and the options are closed for good.
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!((panel.choices(), picks(&panel)), (vec![sends("sí"), sends("no"), Choice::Focus], vec![Pick::Closed]));
+    assert!(panel.escape());
+    *fake.question.lock().unwrap() = None;
+    assert!(panel.choices().is_empty(), "a cancelled card takes no key, and the options do not come back");
+    assert!(!all_text(120, 40, &panel).contains(CARD_BUTTONS));
+}
+
+#[test]
+fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
+    // S2b: a click is tested against what the last frame showed.
+    let labels = ["Publicar ahora", "Esperar a las pruebas"];
+    let (_, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Publico ya o espero a las pruebas?", &labels);
+    panel.poll();
+    let check = |panel: &Panel, w: u16, h: u16| {
+        let (rows, inner) = screen(w, h, panel);
+        let buttons = panel.buttons(inner);
+        for (n, label) in labels.iter().enumerate() {
+            let own: String = buttons.iter().filter(|(_, choice)| *choice == sends(label)).map(|(rect, _)| {
+                assert!(rect.height == 1 && rect.y >= inner.y && rect.x >= inner.x && rect.right() <= inner.right(), "{rect:?} in {inner:?}");
+                text_of(&rows[usize::from(rect.y - inner.y)]).chars().skip(usize::from(rect.x - inner.x)).take(usize::from(rect.width)).collect::<String>()
+            }).collect();
+            let squeezed = |text: &str| text.split_whitespace().collect::<String>();
+            assert!(own.contains(&(n + 1).to_string()) && squeezed(&own).ends_with(&squeezed(label)), "{w}x{h}: the cells of button {} read {own:?}", n + 1);
+        }
+        buttons.len()
+    };
+    assert_eq!(check(&panel, 120, 40), 2, "one row of buttons");
+    assert!(check(&panel, 80, 30) >= 2);
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))], "on screen, each digit chooses its button");
+    // More conversation pushes the selector out of view: no cell of the screen is a button then, and no digit
+    // chooses one (a digit needs what a click needs: the button in the last frame).
+    for i in 0..40 {
+        tx.send(AetherEvent::Say { text: format!("línea {i}"), is_final: true }).unwrap();
+    }
+    for _ in 0..10 {
+        panel.poll();
+    }
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!((panel.choices().len(), panel.buttons(inner).len()), (2, 0), "still open, but not on screen");
+    assert_eq!(panel.choices_on_screen(inner), [None, None], "so its digits are text");
+    // Scrolled back to it, its buttons are where it is drawn now, and its digits choose again.
+    panel.scroll(Scroll::Top);
+    assert_eq!(check(&panel, 120, 40), 2);
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))]);
+    // One button of a narrow, stacked selector in view: only that one's digit chooses.
+    let (_, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Cuál?", &["Primera opción", "Segunda opción", "Tercera opción"]);
+    panel.poll();
+    let inner = Rect::new(0, 0, 30, 3);
+    let mut terminal = Terminal::new(TestBackend::new(30, 3)).unwrap();
+    terminal.draw(|f| crate::tui::chat::render(f, inner, &panel)).unwrap();
+    let last: String = (0..30).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_owned()).collect();
+    assert!(last.contains("3  Tercera opción"), "only the newest rows fit: {last:?}");
+    assert_eq!(panel.choices_on_screen(inner), [None, Some(sends("Segunda opción")), Some(sends("Tercera opción"))]);
+}
+
+#[test]
+fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
+    // One selector at a time: the card's buttons are the only ones, whatever the model offers meanwhile.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    offer(&tx, "¿A o B?", &["A", "B"]);
+    panel.poll();
+    let card = [sends("sí"), sends("no"), Choice::Focus];
+    assert_eq!((panel.choices(), picks(&panel)), (card.to_vec(), vec![Pick::Closed]));
+    let (rows, inner) = screen(120, 40, &panel);
+    let buttons = panel.buttons(inner);
+    assert_eq!(buttons.iter().map(|(_, choice)| choice.clone()).collect::<Vec<_>>(), card, "only the card's buttons are clickable");
+    assert!(rows.iter().any(|row| text_of(row).contains(CARD_BUTTONS)) && rows.iter().any(|row| text_of(row).contains("─●─  1  A   ─●─  2  B")));
+    // The card answered, the options stay closed.
+    assert_eq!(panel.submit("no"), Submit::Sent);
+    *fake.question.lock().unwrap() = None;
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!((panel.choices(), picks(&panel)), (vec![], vec![Pick::Closed]));
 }

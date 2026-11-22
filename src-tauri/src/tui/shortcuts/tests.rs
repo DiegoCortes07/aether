@@ -132,6 +132,18 @@ fn the_queue_and_question_keys_are_in_the_table_under_entrada() {
 }
 
 #[test]
+fn the_digits_and_the_click_of_the_chats_selector_are_in_the_table() {
+    // chat-decision-selector S2a, S2b: the digits choose from the empty input, a click from anywhere.
+    assert!(listed("1 / 2 / 3", ENTRADA) && listed("clic", RADAR_Y_ENTRADA));
+    let about = |keys: &str, context: &str| SHORTCUTS.iter().find(|s| s.keys == keys && s.context == context).map(|s| s.about).unwrap_or_default();
+    let digits = about("1 / 2 / 3", ENTRADA);
+    assert!(digits.contains("entrada vacía") && digits.contains("selector") && digits.contains("peligrosa"), "{digits}");
+    assert!(about("clic", RADAR_Y_ENTRADA).contains("botón del selector"));
+    // The card's own keys are still listed (keys rule 18).
+    assert!(listed("y", ENTRADA) && listed("n", ENTRADA));
+}
+
+#[test]
 fn shift_tab_and_plan_mode_are_in_the_table() {
     // terminal-manager S14: «Shift+Tab toggles plan mode, as in Claude Code».
     assert!(listed("Shift+Tab", ENTRADA));

@@ -1953,6 +1953,54 @@ fn a_reply_that_is_not_json_is_still_something_the_model_wanted_to_say() {
     assert_eq!(protocol::parse_reply("{}").say, "{}", "an empty object says nothing useful, so the text itself is kept");
 }
 
+// ---------- chat-decision-selector S1b: a final answer may leave options to the user ----------
+
+/// The options every `Options` event of the rig carried, in order.
+fn offered(r: &Rig) -> Vec<Vec<String>> {
+    r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Options { options } = e { Some(options.clone()) } else { None }).collect()
+}
+
+#[test]
+fn a_final_answer_with_options_says_its_question_and_then_offers_them() {
+    let r = rig(&[r#"{"say":"¿Publico ya o espero a las pruebas?","options":["Publicar ahora","Esperar a las pruebas"]}"#], none());
+    assert_eq!(r.aether.say("publica la rama").unwrap().reply, "¿Publico ya o espero a las pruebas?");
+    assert_eq!(offered(&r), [["Publicar ahora", "Esperar a las pruebas"]]);
+    let events = r.events.lock().unwrap();
+    let said = events.iter().position(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).unwrap();
+    let options = events.iter().position(|e| matches!(e, AetherEvent::Options { .. })).unwrap();
+    assert!(said < options, "the options follow the answer they belong to");
+    drop(events);
+    // Only the words are stored and returned: the options are an offer of this moment, not conversation.
+    assert_eq!(r.aether.history().into_iter().map(|t| t.text).collect::<Vec<_>>(), ["publica la rama", "¿Publico ya o espero a las pruebas?"]);
+    // On the wire it is a type of its own, which the desktop's event switch does not know and so ignores.
+    assert_eq!(serde_json::to_value(AetherEvent::Options { options: vec!["a".into()] }).unwrap(), serde_json::json!({"type": "options", "options": ["a"]}));
+}
+
+#[test]
+fn a_reply_without_options_and_a_step_with_calls_offer_nothing() {
+    let r = rig(&[r#"{"say":"Hola, todo en calma."}"#], none());
+    r.aether.say("hola").unwrap();
+    assert!(offered(&r).is_empty());
+    assert_eq!(r.says(), ["Hola, todo en calma."], "the answer itself is what it always was");
+    // Options beside calls are ignored: that step is not a final answer, and the answer after it has none.
+    let r = rig(&[r#"{"say":"miro","calls":[{"tool":"list_workspaces","args":{}}],"options":["uno","dos"]}"#, r#"{"say":"Listo."}"#], none());
+    assert!(r.aether.say("mira").unwrap().reply.starts_with("Listo."));
+    assert!(offered(&r).is_empty());
+}
+
+#[test]
+fn the_instructions_keep_options_for_decisions_that_are_the_users() {
+    for phrase in [
+        "\"options\"", "at most 3 short labels", "the one you recommend first", "a decision that is genuinely theirs",
+        "never for your own investigation steps", "The question itself stays in \"say\"",
+        // A bare yes is the user's to say to Radar's own confirmations, so `protocol::offered` drops such a label.
+        "never a bare «sí» (Radar drops a label that only says yes)",
+    ] {
+        assert!(RULES.contains(phrase), "missing: {phrase}");
+    }
+    assert!(!RULES.contains("«sí» or «no»"), "a label that says no is offered: «Cancelar» is a fine last option");
+}
+
 #[test]
 fn the_model_can_investigate_with_tools_and_sees_the_results_in_the_next_step() {
     let folder = "PLACEHOLDER";

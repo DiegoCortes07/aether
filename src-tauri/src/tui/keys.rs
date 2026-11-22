@@ -158,6 +158,18 @@
 //!    with an empty input while a `!` line runs (`State::shell`, set by the loop) is `KillShell`, before it would
 //!    cancel AETHER's turn or arm the quit (rule 2).
 //!
+//! 25. The digits of the chat's selector (chat-decision-selector S2a), in input focus with an EMPTY input only, not in
+//!    command mode, and only while the loop says a selector is open (`State::choices`, read from the chat before every
+//!    key: what each of its buttons does, the first one first, and `None` for a button the last frame did not show):
+//!    `1`, `2` and `3` choose that button, when it is on screen: a digit chooses only what a click could. A button that
+//!    sends (`Choice::Send`: «Sí» and «No» of a card, an option of the model's) is `Submit` of its text, exactly as
+//!    typing it and Enter would; one that only gives the input the focus (`Choice::Focus`: «Otra respuesta», and
+//!    «Escribir la frase» of a dangerous card, whose phrase no key ever writes) is `FocusInput`, and nothing is typed.
+//!    A digit with no button (`3` of a two-button selector, `0`, `4`…) or whose button is scrolled out of view, any
+//!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus the digits keep rule 9 (the detail
+//!    windows): a key that sends a message is never taken from the radar. Ctrl+digit is still the jump of rule 17, and
+//!    rule 18's `y` and `n` are what they were.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -197,6 +209,18 @@ pub(crate) enum Question {
     Plain,
     /// A dangerous one: only its exact phrase authorizes it, so `y` is typed; `n` still answers «no».
     Danger,
+}
+
+/// What choosing one button of the chat's open selector does (rule 25; chat-decision-selector S2c), as the loop read it
+/// from the chat before the key or the click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// Sends this text as the user's message, exactly as typing it and Enter would: «sí» or «no» to a card, the label
+    /// of one of the model's options.
+    Send(String),
+    /// Only gives the input the focus, for the user to type: «Otra respuesta», and «Escribir la frase» of a dangerous
+    /// card, whose phrase no key and no click ever writes.
+    Focus,
 }
 
 /// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
@@ -459,6 +483,9 @@ pub(crate) struct State {
     filter: Option<Filter>,
     /// What the keys of AETHER's question may answer (rule 18); the loop sets it before every key.
     pub(crate) question: Question,
+    /// What the buttons of the chat's open selector do, the first one first (rule 25); `None` for a button that is not
+    /// on screen, and empty when no selector is open. The loop sets it before every key.
+    pub(crate) choices: Vec<Option<Choice>>,
     /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
     /// before every key): it never runs a `!` line (rule 24).
     pub(crate) burst_break: bool,
@@ -679,6 +706,24 @@ impl State {
         self.history_draft = None;
         self.typing_run = false;
         Some(Action::Submit(answer.to_owned()))
+    }
+
+    /// Rule 25: a digit alone on an empty line chooses that button of the chat's open selector (`1` is the first). A
+    /// button that sends is `Submit` of its text, as typing it and Enter would; one that only focuses the input is
+    /// `FocusInput` and types nothing. `None`: there is no such button, or it is not on screen, so the digit is typed.
+    fn choice_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
+        if !self.input.is_empty() || self.command_mode || !plain(mods) {
+            return None;
+        }
+        let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
+        let action = match self.choices.get(button)?.as_ref()? {
+            Choice::Send(text) => Action::Submit(text.clone()),
+            Choice::Focus => Action::FocusInput,
+        };
+        self.history_at = None;
+        self.history_draft = None;
+        self.typing_run = false;
+        Some(action)
     }
 
     /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.
@@ -1457,6 +1502,9 @@ impl State {
             }
             if let Some(answer) = self.answer_key(c, key.modifiers) {
                 return answer;
+            }
+            if let Some(choice) = self.choice_key(c, key.modifiers) {
+                return choice;
             }
             self.checkpoint(true);
             // A `!` typed first on a message line is the typed `!` of a shell line (rule 24).
