@@ -10,10 +10,11 @@
 //! The chat still opens empty (S27 of the earlier feature: «cada vez que abra la sesión de aether, el chat se encuentre
 //! vacio»): a conversation's turns are drawn when the user goes back to it with `/resume`, or when the loop calls
 //! `show_current`.
+use super::super::UsageCard;
 use super::{export, AetherTurn, Effect, Engine, Finished, Panel, Request, Submit, BUSY_NOTE};
 use crate::aether::{HISTORY_TURNS, TURN_CHARS, USER_CHARS};
 use crate::assistant::clean;
-use crate::tui::commands::conversation::{cost_text, label, last_code_block, list_text, undone_note, Conv, CopyWhat};
+use crate::tui::commands::conversation::{label, last_code_block, list_text, undone_note, Conv, CopyWhat};
 use crate::tui::commands::direct::refusal;
 use std::path::PathBuf;
 
@@ -75,9 +76,9 @@ impl Panel {
             self.note = Some("Sin chat no hay consumo que mostrar.".to_owned());
             return;
         };
-        let text = cost_text(&spend.by_model(0), &spend.usage_log().by_provider(0), &self.engine_line(), Some(&quota()));
+        let card = UsageCard::build(&spend.by_model(0), &spend.usage_log().by_provider(0), &self.engine_line(), Some(&quota()));
         self.note = None;
-        self.print(text);
+        self.print_usage(card);
     }
 
     /// `/copy [n|código]`: one of AETHER's answers on screen (or the last code block of the last one) goes to the loop

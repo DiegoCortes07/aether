@@ -85,11 +85,13 @@ use std::collections::VecDeque;
 mod panel;
 mod memory_confirmation;
 mod selector;
+pub(super) mod usage_card;
 #[cfg(test)]
 mod tests;
 
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 pub(super) use selector::Pick;
+pub(super) use usage_card::UsageCard;
 use panel::Activity;
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -204,6 +206,8 @@ pub(super) enum Entry {
     /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
     /// never stored with the conversation and never sent to the model.
     Output { title: String, body: String },
+    /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
+    Usage(UsageCard),
 }
 
 /// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
@@ -324,7 +328,7 @@ impl Log {
     pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
         let user = last::sanitize_bounded(user, last::MAX_CHARS);
         let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
-        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. })).collect();
+        let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
         self.draft = None;
         true
@@ -363,6 +367,7 @@ impl Log {
             Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
+            Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
         };
         self.push_clean(entry);
     }
@@ -1120,6 +1125,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
                 .map(|l| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(l, base().fg(TEXT))])));
             lines
         }
+        Entry::Usage(card) => usage_card::render(card, inner),
     }
 }
 

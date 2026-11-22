@@ -71,6 +71,9 @@ impl Rig {
     pub(super) fn last_output(&self) -> (String, String) {
         match self.entries().last() { Some(Entry::Output { title, body }) => (title.clone(), body.clone()), other => panic!("not an output: {other:?}") }
     }
+    pub(super) fn last_usage(&self) -> crate::tui::chat::UsageCard {
+        match self.entries().last() { Some(Entry::Usage(card)) => card.clone(), other => panic!("not a usage card: {other:?}") }
+    }
     pub(super) fn say(&mut self, text: &str) {
         assert_eq!(self.panel.submit(text), Submit::Sent);
         settle(&mut self.panel);
@@ -465,43 +468,48 @@ fn context_says_what_the_model_sees_now() {
 
 #[test]
 fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inventing_zeros() {
+    use crate::tui::chat::usage_card::{self, CostKind};
     let mut r = rig(&[r#"{"say":"Hola."}"#]);
     r.run("cost");
-    let (title, body) = r.last_output();
-    assert_eq!(title, "Consumo de este proceso");
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(lines[..3], [
-        "Desde que abriste esta TUI (no se guarda: cada inicio empieza de cero).",
-        "DeepSeek: ninguna llamada en este proceso todavía.",
-        "Uso por proveedor: sin datos en este proceso.",
-    ], "no spend is shown as none, not as zeros");
-    assert!(lines[3].starts_with("Responde ahora: auto (responde agy) · modelo: "), "{body}");
-    assert_eq!(lines[4], "Cuota (lo que informan los proveedores; sin datos no es cero):");
-    assert!(lines.contains(&"  Antigravity: sin datos (sin informe del proveedor todavía)"), "the quota brief the world reads: {body}");
-    assert!(!body.contains("## Quota"), "the model's header is not shown");
+    let card = r.last_usage();
+    assert_eq!(card.total_calls, 0);
+    assert_eq!(card.total_usd_micros, None, "no spend is shown as none, not as zeros");
+    assert!(card.rows.is_empty());
+    assert!(card.active_engine.starts_with("auto (responde agy) · modelo: "), "{card:?}");
+    assert!(card.quota_rows.iter().any(|q| q.label == "Antigravity" && q.detail.contains("sin datos")), "the quota brief the world reads: {:?}", card.quota_rows);
+    let rendered = usage_card::render(&card, 80)
+        .into_iter()
+        .map(|l| l.spans.into_iter().map(|s| s.content.into_owned()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("CONSUMO DE ESTA SESIÓN"), "{rendered}");
+    assert!(!rendered.contains("## Quota"), "the model's header is not shown: {rendered}");
 
     // What the DeepSeek provider of this chat writes, through the same handle.
     let now = crate::collector::now_ms();
     r.spend.add_for("deepseek-flash", now, crate::assistant_deepseek::Usage { cache_hit: 1_000, cache_miss: 2_000, output: 500 });
     r.spend.add_for("deepseek-flash", now, crate::assistant_deepseek::Usage { cache_hit: 0, cache_miss: 1_000, output: 100 });
     r.run("usage");
-    let (title, usage) = r.last_output();
-    assert_eq!(title, "Consumo de este proceso", "/usage is the same command");
-    assert_eq!(usage.lines().nth(1), Some("DeepSeek (coste estimado, todos sus modelos): 2 llamadas · ≈ 0.0016 US$ como máximo (a precios de hora punta)"));
-    assert_eq!(usage.lines().nth(2), Some("  deepseek-flash: 2 llamadas · ≈ 0.0016 US$ como máximo"));
-    assert_eq!(usage.lines().nth(3), Some("Uso por proveedor: sin datos en este proceso."));
+    let usage = r.last_usage();
+    assert_eq!(usage.total_calls, 2);
+    assert_eq!(usage.rows.len(), 1);
+    assert_eq!(usage.rows[0].model, "deepseek-flash");
+    assert_eq!(usage.rows[0].calls, 2);
+    assert_eq!(usage.rows[0].cost, CostKind::EstimatedUsd(1_626));
+    assert_eq!(usage.rows[0].cache_hit_bps, Some(2_500));
     r.run("cost");
-    assert_eq!(r.last_output().1, usage);
+    assert_eq!(r.last_usage(), usage, "/cost and /usage produce the same card");
+
     // A second model gets its own row, priced at its own rates; the total is both.
     r.spend.add_for("deepseek-v4-pro", now, crate::assistant_deepseek::Usage { cache_hit: 800, cache_miss: 200, output: 50 });
     r.run("cost");
-    let body = r.last_output().1;
-    assert_eq!(body.lines().skip(1).take(4).collect::<Vec<_>>(), [
-        "DeepSeek (coste estimado, todos sus modelos): 3 llamadas · ≈ 0.0021 US$ como máximo (a precios de hora punta)",
-        "  deepseek-flash: 2 llamadas · ≈ 0.0016 US$ como máximo",
-        "  deepseek-v4-pro: 1 llamada · ≈ 0.0005 US$ como máximo",
-        "Uso por proveedor: sin datos en este proceso.",
-    ], "{body}");
+    let card = r.last_usage();
+    assert_eq!(card.total_calls, 3);
+    assert_eq!(card.total_usd_micros, Some(1_626 + 497));
+    assert_eq!(card.rows.iter().map(|row| (row.model.as_str(), row.calls)).collect::<Vec<_>>(), [
+        ("deepseek-flash", 2),
+        ("deepseek-v4-pro", 1),
+    ]);
     assert_eq!(r.prompts().len(), 0, "no model call, no request");
 }
 
