@@ -56,8 +56,8 @@ answering, and the HUD and the radar keep updating. The view attaches to that
 exact host ID; it does not launch another shell or agent, and it never kills,
 forgets or restarts one.
 
-The pane is a screen model (crate `vt100`): the host's bounded ANSI scrollback is
-replayed into a fresh screen of the pane's size, then live output is parsed and
+The pane is a screen model (crate `vt100`): the host's replay (see "What a reattach
+replays") is played into a fresh screen of the pane's size, then live output is parsed and
 drawn as it arrives (colours, bold/italic/underline/inverse, the child's cursor).
 The hosted terminal is resized to the pane's inner size when it opens and
 whenever the pane changes size. Every output frame reaches the screen; nothing is
@@ -127,9 +127,25 @@ size. Pressing `o` on such a screen attaches without resizing.
 **O** (Shift+o) opens the same terminal in the raw full-screen passthrough
 instead, described below: ratatui is suspended while it is open.
 
+### What a reattach replays
+
+The host keeps a 1 MiB byte ring per session and, besides it, a small `vt100` screen
+(`terminal/mirror.rs`) fed with every byte the program writes, with or without clients.
+An attach replays three things, in this order and never more than the ring's 1 MiB:
+the retained bytes that are still real history (the scrollback the pane already got),
+a checkpoint of the screen as the program left it (cells and styles, cursor position and
+visibility, main or alternate buffer, the main screen kept behind an alternate one, and the
+keypad, cursor-key, bracketed-paste and mouse modes and encodings), and the unfinished
+escape sequence or character the stream is in the middle of, if any. Output that arrives
+afterwards continues the stream byte for byte, so nothing is lost or applied twice. Once a
+session has written more than the ring holds, the checkpoint is what keeps its header,
+buffer and modes. Not restored: scroll margins, origin mode, character sets and window
+titles. A resize changes the host's screen together with the pseudo console, in order with
+the output.
+
 ### Raw full-screen passthrough (`O`)
 
-The raw view replays the host's bounded ANSI scrollback, then passes live output
+The raw view plays the same bounded replay, then passes live output
 to the native terminal full-screen (ratatui does not draw concurrently). Normal
 typing, arrows, paste and **Ctrl+C** go directly to the child; the keys already
 queued behind one (a paste Windows Terminal types) go in the same write, since one

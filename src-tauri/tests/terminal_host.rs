@@ -10,6 +10,7 @@ use agent_radar_lib::terminal::protocol::{read_host_info, ExpectedOwner, HostInf
 use agent_radar_lib::terminal::{host_file, ENV_ALLOW_TEST_SHELL, ENV_DIR, ENV_IDLE_MS, HOST_FLAG};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -503,4 +504,160 @@ fn cli_programs_start_from_the_host_path_and_resume_passes_only_a_validated_id()
     }
     let reply = call(json!({"rid":20,"op":"spawn","program":"codex","cwd":scratch.dir,"resume":"has space in it"}));
     assert_eq!(reply["error"]["code"], "bad_resume", "{reply}");
+}
+
+// ---------- reattaching after more output than the replay buffer holds ----------
+
+/// A parser fed the way the TUI feeds its pane: a snapshot starts the screen over, output continues it.
+fn screen_of(events: &Events, id: &str, cols: u16, rows: u16) -> vt100::Parser {
+    screen_resized(events, id, cols, rows, None)
+}
+
+/// `screen_of` for a client whose pane was resized to `(after, cols, rows)` once `after` events had arrived.
+fn screen_resized(events: &Events, id: &str, cols: u16, rows: u16, resize: Option<(usize, u16, u16)>) -> vt100::Parser {
+    let side = |cells: u16| NonZeroU16::new(cells).unwrap();
+    let (mut cols, mut rows) = (cols, rows);
+    let mut parser = vt100::Parser::new(side(rows), side(cols), 5000);
+    for (i, e) in events.lock().unwrap().iter().enumerate() {
+        if let Some((_, c, r)) = resize.filter(|(after, ..)| *after == i) {
+            (cols, rows) = (c, r);
+            parser.screen_mut().set_size(side(rows), side(cols));
+        }
+        if let TermEvent::Output { id: eid, data, snapshot } = e {
+            if eid == id {
+                if *snapshot {
+                    parser = vt100::Parser::new(side(rows), side(cols), 5000);
+                }
+                parser.process(&base64::decode(data).unwrap());
+            }
+        }
+    }
+    parser
+}
+
+fn snapshot_bytes(events: &Events, id: &str) -> Option<Vec<u8>> {
+    events.lock().unwrap().iter().find_map(|e| match e {
+        TermEvent::Output { id: eid, data, snapshot: true } if eid == id => Some(base64::decode(data).unwrap()),
+        _ => None,
+    })
+}
+
+/// Everything a user can tell apart: cells with their styles, the cursor, the active buffer and the input modes.
+fn differences(want: &vt100::Screen, got: &vt100::Screen) -> Vec<String> {
+    let mut out = Vec::new();
+    let (rows, cols) = (want.size().0.get(), want.size().1.get());
+    if want.size() != got.size() {
+        return vec![format!("size {:?} != {:?}", want.size(), got.size())];
+    }
+    let cells = (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))).filter(|&(r, c)| want.cell(r, c) != got.cell(r, c)).count();
+    if cells > 0 {
+        out.push(format!("{cells}/{} cells differ", rows as u32 * cols as u32));
+    }
+    let mut check = |name: &str, want: String, got: String| {
+        if want != got {
+            out.push(format!("{name}: continuous {want}, reattached {got}"));
+        }
+    };
+    check("cursor", format!("{:?}", want.cursor_position()), format!("{:?}", got.cursor_position()));
+    check("cursor hidden", want.hide_cursor().to_string(), got.hide_cursor().to_string());
+    check("alternate screen", want.alternate_screen().to_string(), got.alternate_screen().to_string());
+    check("bracketed paste", want.bracketed_paste().to_string(), got.bracketed_paste().to_string());
+    check("application cursor", want.application_cursor().to_string(), got.application_cursor().to_string());
+    check("mouse mode", format!("{:?}", want.mouse_protocol_mode()), format!("{:?}", got.mouse_protocol_mode()));
+    check("mouse encoding", format!("{:?}", want.mouse_protocol_encoding()), format!("{:?}", got.mouse_protocol_encoding()));
+    out
+}
+
+/// A PowerShell script that behaves like a full-screen program: header, alternate screen, hidden cursor and the paste, cursor-key
+/// and mouse modes, then redraws of its interior (paced like a real program, or the pseudo console merges them) until the host
+/// has been sent about one and a half times what its replay buffer holds.
+fn full_screen_script() -> String {
+    [
+        "$e=[char]27",
+        "$rng=New-Object System.Random 12345",
+        "$frames=@()",
+        "for($k=0;$k -lt 8;$k++){$sb=New-Object System.Text.StringBuilder;for($r=4;$r -lt 29;$r++){[void]$sb.Append(\"$e[$r;1H\");[void]$sb.Append((-join (1..88|ForEach-Object{[char](65+$rng.Next(26))})))};$frames+=$sb.ToString()}",
+        "[Console]::Out.Write(\"$e[?1049h$e[2J$e[H$e[36;1mLIVE MENU: STICKY HEADER$e[0m$e[2;1H$e[48;5;22mChoose 1 or 2.$e[0m Selected: TWO$e[?1h$e[?2004h$e[?1002h$e[?1006h$e[?25l\")",
+        "for($i=0;$i -lt 800;$i++){[Console]::Out.Write($frames[$i%8]);[Threading.Thread]::Sleep(12)}",
+        "[Console]::Out.Write(\"$e[30;1H$e[2KSTATUS=DONE$e[8;13H\")",
+    ]
+    .join("\r\n")
+}
+
+/// A host with one 100x32 session whose full-screen program wrote more than 1 MiB while a client watched.
+fn long_session(scratch: &Scratch) -> (TerminalClient, String, Events) {
+    let (owner, events) = client(scratch, 20_000);
+    let id = owner.spawn("test-shell", &scratch.dir.to_string_lossy(), None, 100, 32).unwrap().id;
+    owner.attach(&id).unwrap();
+    let file = scratch.dir.join("full-screen.ps1");
+    std::fs::write(&file, full_screen_script()).unwrap();
+    owner.write_bytes(&id, format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r", file.display()).as_bytes()).unwrap();
+    wait_until("the program's output", Duration::from_secs(90), || output(&events, &id).contains("STATUS=DONE"));
+    // Settled: nothing more arrives.
+    let mut seen = 0;
+    wait_until("the output to settle", Duration::from_secs(30), || {
+        let now = output(&events, &id).len();
+        std::thread::sleep(Duration::from_millis(500));
+        let settled = now == seen;
+        seen = now;
+        settled
+    });
+    assert!(seen > 1024 * 1024, "the session must have written more than the replay buffer holds: {seen}");
+    (owner, id, events)
+}
+
+fn reattach(scratch: &Scratch, id: &str) -> (TerminalClient, Events) {
+    let events: Events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let view = TerminalClient::existing(scratch.config(20_000), Arc::new(move |e| sink.lock().unwrap().push(e)));
+    view.attach(id).unwrap();
+    wait_until("the reattach snapshot", Duration::from_secs(10), || snapshot(&events, id).is_some());
+    (view, events)
+}
+
+#[test]
+fn a_late_attach_after_the_replay_buffer_wrapped_shows_the_screen_a_continuous_client_has() {
+    let scratch = Scratch::new("wrapped");
+    let (owner, id, continuous) = long_session(&scratch);
+    let (view, late) = reattach(&scratch, &id);
+    let replay = snapshot_bytes(&late, &id).unwrap();
+    assert!(replay.len() <= 1024 * 1024, "the replay never outgrows the 1 MiB buffer: {}", replay.len());
+    let want = screen_of(&continuous, &id, 100, 32);
+    let got = screen_of(&late, &id, 100, 32);
+    assert!(want.screen().alternate_screen() && want.screen().hide_cursor() && want.screen().bracketed_paste(), "the fixture really sets its modes");
+    let diff = differences(want.screen(), got.screen());
+    assert!(diff.is_empty(), "{diff:?}");
+    assert!(got.screen().contents().contains("LIVE MENU: STICKY HEADER"));
+
+    // The next output is applied in order, nothing lost and nothing twice, on both screens.
+    owner.write_bytes(&id, b"echo next-%OS%\r").unwrap();
+    wait_until("the next output", Duration::from_secs(15), || {
+        screen_of(&late, &id, 100, 32).screen().contents().contains("next-Windows_NT")
+            && screen_of(&continuous, &id, 100, 32).screen().contents().contains("next-Windows_NT")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let diff = differences(screen_of(&continuous, &id, 100, 32).screen(), screen_of(&late, &id, 100, 32).screen());
+    assert!(diff.is_empty(), "after the next output: {diff:?}");
+    view.detach(&id).unwrap();
+    drop(view);
+    owner.kill(&id).unwrap();
+}
+
+#[test]
+fn a_late_attach_after_a_resize_keeps_the_modes_of_the_program() {
+    let scratch = Scratch::new("wrapped-resize");
+    let (owner, id, continuous) = long_session(&scratch);
+    let resized_after = continuous.lock().unwrap().len();
+    owner.resize(&id, 120, 40).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let (view, late) = reattach(&scratch, &id);
+    // The continuous client's own screen is resized when the host is, in sequence with its output.
+    let want = screen_resized(&continuous, &id, 100, 32, Some((resized_after, 120, 40)));
+    let got = screen_of(&late, &id, 120, 40);
+    let diff = differences(want.screen(), got.screen());
+    assert!(diff.is_empty(), "{diff:?}");
+    assert!(got.screen().alternate_screen() && got.screen().hide_cursor() && got.screen().bracketed_paste());
+    view.detach(&id).unwrap();
+    drop(view);
+    owner.kill(&id).unwrap();
 }

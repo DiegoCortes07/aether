@@ -7,6 +7,7 @@
 
 use super::base64;
 use super::console;
+use super::mirror::Mirror;
 use super::protocol::{
     self, ExpectedOwner, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
     OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
@@ -143,6 +144,8 @@ struct SessionState {
     runs: Vec<console::AgentRun>,
     title_carry: Vec<u8>,
     ring: Ring,
+    /// The screen those bytes draw, kept with or without clients; it makes a late attach exact once the ring has wrapped.
+    mirror: Mirror,
     /// Output read but not yet sent to attached clients.
     pending: Vec<u8>,
     attached: HashSet<u64>,
@@ -423,11 +426,14 @@ impl Host {
             "resize" => {
                 let session = self.find(request)?;
                 let (cols, rows) = size_of(request).ok_or_else(TermError::bad_request)?;
+                // Under the state lock, so output after the new size is parsed at the new size, as the program draws it.
+                let mut st = session.state.lock().unwrap();
                 let master = session.master.lock().unwrap();
                 let master = master.as_ref().ok_or_else(TermError::exited)?;
                 master
                     .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
                     .map_err(|_| TermError::io())?;
+                st.mirror.resize(cols, rows);
                 Ok(Value::Null)
             }
             "kill" => {
@@ -449,8 +455,8 @@ impl Host {
                 self.flush_locked(&session.id, &mut st);
                 // Old cursor queries are history, not questions: a terminal replaying the
                 // snapshot must not answer them into the program's input.
-                let scrollback = protocol::remove_all(&st.ring.contents(), DSR_REQUEST);
-                let snapshot = event_line(&json!({ "ev": "snapshot", "id": session.id, "data": base64::encode(&scrollback) }));
+                let replay = st.mirror.replay(&st.ring.contents(), |bytes| protocol::remove_all(bytes, DSR_REQUEST));
+                let snapshot = event_line(&json!({ "ev": "snapshot", "id": session.id, "data": base64::encode(&replay) }));
                 self.send(client, &snapshot);
                 st.attached.insert(client);
                 Ok(Value::Null)
@@ -570,6 +576,7 @@ impl Host {
                 runs: native_run.into_iter().collect(),
                 title_carry: Vec::new(),
                 ring: Ring::new(SCROLLBACK_BYTES),
+                mirror: Mirror::new(cols, rows, SCROLLBACK_BYTES),
                 pending: Vec::new(),
                 attached: HashSet::new(),
                 dsr_carry: Vec::new(),
@@ -646,6 +653,7 @@ impl Host {
                     }
                 }
                 st.ring.push(&chunk);
+                st.mirror.feed(&chunk);
                 st.pending.extend_from_slice(&chunk);
                 if st.pending.len() >= OUTPUT_CHUNK {
                     self.flush_locked(&session.id, &mut st);
