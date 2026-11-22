@@ -2,14 +2,18 @@
 
 Contrato de ejecución acotada para AETHER: cambios micro seguros in-place bajo control en Rust y delegación explícita para cualquier trabajo mayor.
 
-## Estado actual: Fase 0 (gate, interruptor y estado)
+## Estado actual: Fase 1 (micro in-place, checkpoint, ledger y `/undo`)
 
-La **Fase 0** implementa el gate puro, las guardas de ruta, la detección de agentes vivos, el interruptor `/edits on|off` y la línea de estado en `/status`, sin habilitar todavía herramientas de escritura ni de ejecución para el modelo.
+La **Fase 1** habilita las ediciones micro acotadas de AETHER detrás del interruptor `/edits on`:
 
-- Con `edits` apagado (valor por defecto), AETHER funciona exactamente igual que antes: mismo prompt byte a byte, sin herramientas de escritura y sin líneas extra en `/status`.
+- **Herramienta `edit_file { folder, path, edits: [{ old, new }] }`:** reemplazos atómicos sobre un archivo versionado existente (conserva UTF-8 BOM, fin de línea CRLF/LF y salto final). Falla sin escribir con `no_match`, `ambiguous_match`, solapamiento, `no_change` o `diff_too_large` (> 4000 caracteres).
+- **Tarjeta única con diff completo (`Op::Edit`):** toda escritura pasa por `Pending::Op` / `ask_op` / `run_op`, requiere confirmación por teclado (nunca por voz), muestra el diff completo en `ConfirmPart::data` y recalcula el hash (`git hash-object --no-filters`) al «sí» para rechazar con `changed_since_proposal` si el archivo cambió entretanto.
+- **Escritura atómica y estado en Rust:** escribe en archivo temporal en la misma carpeta y reemplaza atómicamente. Al finalizar una edición aprobada, Rust añade `Estado: sin verificar` (la verificación con `run_command` llega en Fase 2).
+- **Checkpoint y `/undo`:** copia por turno en `%LOCALAPPDATA%\agent-radar\aether\checkpoints\<conversación>\<turno>\` con `manifest.json` (`path`, `hash_before`, `hash_after` vía `git hash-object --no-filters`), tope de 10 archivos / 5 MiB por turno y retención de 20 turnos. `/undo` restaura los archivos y elimina el intercambio si ningún archivo cambió externamente (auditado como `aether_undo`); si algún archivo cambió, no toca ni archivos ni conversación y los lista.
+- **Ledger acumulativo:** reconstruido desde los manifiestos de checkpoint y `git status`, cuenta los archivos de AETHER todavía modificados respecto de `HEAD` (sin duplicar líneas de un mismo archivo y limpiándose automáticamente tras commit, descarte o `/undo`).
+- **Prompt y auditoría:** con `edits` apagado el prompt, herramientas y auditoría siguen siendo idénticos byte a byte a `main`. Con `edits` activo se inyectan el bloque `AUTONOMY CONTRACT`, `edit_file` y la línea de estado; se auditan `aether_edit` (antes de escribir), `aether_autonomy_decision` (en cada `Escalate`/`Refuse` real, sin guardar rutas secretas) y `aether_undo`.
 - **Fases pendientes (no implementadas aún):**
-  - **Fase 1:** `edit_file`, `Op::Edit`, tarjeta con diff completo, checkpoint, ledger acumulativo, `/undo` sobre archivos, bloque `RULES` y auditoría `aether_edit` / `aether_autonomy_decision`.
-  - **Fase 2:** `run_command` acotado (`cargo check`, `cargo clippy`), `Op::Run`, `verification_failed` y pie de verificación en Rust.
+  - **Fase 2:** `run_command` acotado (`cargo check`, `cargo clippy`), `Op::Run`, `verification_failed`, encadenamiento post-«sí» (§4.3) y pie de verificación en Rust.
   - **Fase 3:** escalado a T3 con tarjeta de delegación y archivo de handoff fuera del repo.
   - **Fase 4:** bloques `Entry::Tool` enriquecidos, `Ctrl+O`, `/tools`, `/diff` sin argumento y pill `EDITA`.
 
