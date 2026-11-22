@@ -12,6 +12,7 @@ pub mod console;
 pub mod gentle_extension;
 pub mod gentle_profiles;
 pub mod host;
+pub mod mirror;
 pub mod protocol;
 pub(crate) mod win;
 pub(crate) mod launch_models;
