@@ -13,6 +13,8 @@ struct Message {
     ended: bool,
     terminal: bool,
     open: bool,
+    /// The open block is not text (thinking, which Claude 5.x does by default): read past, never part of the reply.
+    silent: bool,
     blocks: u64,
     text: String,
     uncached: Option<u64>,
@@ -68,10 +70,13 @@ impl Message {
                 self.update_usage(&msg["usage"])?;
                 self.started = true;
             }
-            "content_block_start" if self.started && !self.closing && !self.open && index && block["type"].as_str() == Some("text") => {
+            "content_block_start" if self.started && !self.closing && !self.open && index && block["type"].is_string() => {
                 self.open = true;
-                self.append(&block["text"], cap, emit)?;
+                // Native tool blocks were refused above; what is left that is not text is the model's reasoning.
+                self.silent = block["type"].as_str() != Some("text");
+                if !self.silent { self.append(&block["text"], cap, emit)?; }
             }
+            "content_block_delta" if self.open && index && self.silent && delta["type"].is_string() => {},
             "content_block_delta" if self.open && index && delta["type"].as_str() == Some("text_delta") => {
                 self.append(&delta["text"], cap, emit)?;
             }

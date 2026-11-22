@@ -117,7 +117,7 @@ fn both_modes_send_exactly_one_plain_streaming_request_and_keep_exact_text() {
             assert_eq!(values, [expected]);
         }
         assert_eq!(*body, json!({"model":MODEL,"messages":[{"role":"user","content":PROMPT}],
-            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192}));
+            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":32000}));
     }
 }
 
@@ -299,13 +299,34 @@ fn cancellation_does_not_deliver_queued_deltas_or_leak_into_the_next_turn() {
 
 #[test]
 fn http_errors_are_redacted_and_redirects_not_followed() {
-    for (status, expected) in [(302, "invalid"), (400, "invalid"), (401, "unauthorized"),
+    for (status, expected) in [(302, "invalid"), (400, "rejected"), (401, "unauthorized"),
         (403, "unauthorized"), (429, "rate_limited"), (503, "server")] {
         let mock = Mock::new(vec![(status, format!("raw-body {KEY}"))]);
         let err = mock.run().unwrap_err();
         assert_eq!(err.code, expected);
         assert!(!err.message.contains("raw-body") && !err.message.contains(KEY));
         assert_eq!(mock.calls(), 1);
+    }
+}
+
+// odd/tasks/chat-envelope-direct-apis-spend-prompt.md S2: why the request was refused, as a fixed sentence.
+#[test]
+fn a_refused_request_says_why_with_a_fixed_sentence_and_never_the_providers_words() {
+    let body = |kind: &str, code: Value| json!({"error":{"message":format!("private {KEY}"),"type":kind,"param":null,"code":code}}).to_string();
+    for (status, wire, expected) in [
+        (429, body("insufficient_quota", json!("insufficient_quota")), "no_balance"),
+        (429, body("requests", json!("rate_limit_exceeded")), "rate_limited"),
+        (404, body("invalid_request_error", json!("model_not_found")), "no_model"),
+        (400, body("invalid_request_error", json!("model_not_found")), "no_model"),
+        (400, body("invalid_request_error", json!("unsupported_value")), "rejected"),
+        (400, body("invalid_request_error", Value::Null), "rejected"),
+        (413, body("invalid_request_error", Value::Null), "oversize"),
+    ] {
+        let mock = Mock::new(vec![(status, wire)]);
+        let err = mock.run().unwrap_err();
+        assert_eq!(err.code, expected, "{status}");
+        assert!(!err.message.contains("private") && !err.message.contains(KEY), "{}", err.message);
+        assert_eq!(mock.calls(), 1, "a refused request is never sent again");
     }
 }
 

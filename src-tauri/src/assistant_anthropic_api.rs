@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 mod sse;
 const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
+/// Room for the reply and for the thinking Claude 5.x does before it, which counts against the same limit: 8192 cut
+/// turns short. Every model of the table accepts this much.
+const MAX_TOKENS: u32 = 32_000;
 
 #[derive(Clone)]
 pub struct AnthropicApiProvider {
@@ -45,7 +48,7 @@ impl AnthropicApiProvider {
     fn body(&self, prompt: &str) -> Value {
         let prefix = self.rules_prefix.as_ref();
         let rest = (!prefix.is_empty()).then(|| prompt.strip_prefix(prefix)).flatten();
-        let mut body = json!({"model": self.model, "max_tokens": 8192, "stream": true,
+        let mut body = json!({"model": self.model, "max_tokens": MAX_TOKENS, "stream": true,
             "messages": [{"role": "user", "content": rest.unwrap_or(prompt)}]});
         if rest.is_some() {
             body["system"] = json!([{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]);
@@ -69,7 +72,32 @@ fn fail(code: &'static str) -> AssistantError {
         "oversize" => "La petición o respuesta supera el límite de Anthropic",
         "tool_use" => "Anthropic intentó usar una herramienta nativa; se descartó la respuesta",
         "truncated" => "Anthropic no completó la respuesta",
+        "no_balance" => "La cuenta de esta clave de Anthropic no tiene saldo",
+        "no_model" => "Anthropic no reconoce el modelo elegido; cámbialo con /model",
+        "rejected" => "Anthropic rechazó la petición: el modelo o una de sus opciones no se admite",
         _ => "Anthropic no devolvió una respuesta válida",
+    })
+}
+
+/// Why Anthropic refused the request, as one of the fixed codes above. The body is read only to tell an account without
+/// credit from any other bad request (both arrive as 400); its words are never kept or shown.
+fn refused(status: u16, response: Option<ureq::Response>) -> AssistantError {
+    let no_balance = || {
+        let mut body = String::new();
+        let _ = response.map(|r| io::Read::read_to_string(&mut io::Read::take(r.into_reader(), 16 * 1024), &mut body));
+        let error = serde_json::from_str::<Value>(&body).map(|v| v["error"].clone()).unwrap_or(Value::Null);
+        error["type"] == "billing_error" || error["message"].as_str().is_some_and(|m| m.contains("credit balance"))
+    };
+    fail(match status {
+        402 => "no_balance",
+        400 if no_balance() => "no_balance",
+        400 => "rejected",
+        401 | 403 => "unauthorized",
+        404 => "no_model",
+        413 => "oversize",
+        429 => "rate_limited",
+        500..=599 => "server",
+        _ => "invalid",
     })
 }
 
@@ -83,15 +111,12 @@ fn io_error(err: io::Error) -> AssistantError {
 
 fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).user_agent("aether-radar").build();
-    let status = |code| fail(match code {
-        401 | 403 => "unauthorized", 429 => "rate_limited", 500..=599 => "server", _ => "invalid",
-    });
     match agent.post(url).set("x-api-key", key).set("anthropic-version", "2023-06-01")
         .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
     {
         Ok(r) if r.status() == 200 => Ok(r),
-        Ok(r) => Err(status(r.status())),
-        Err(ureq::Error::Status(code, _)) => Err(status(code)),
+        Ok(r) => Err(refused(r.status(), None)),
+        Err(ureq::Error::Status(code, r)) => Err(refused(code, Some(r))),
         Err(ureq::Error::Transport(t)) => {
             let mut cause = std::error::Error::source(&t);
             while let Some(e) = cause {

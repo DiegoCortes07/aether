@@ -89,7 +89,7 @@ fn request_and_reply_are_stateless_and_byte_preserving() {
         }
         for (i, body) in requests.join().unwrap().into_iter().enumerate() {
             let dynamic = prompts[i].strip_prefix(RULES);
-            let mut expected = json!({"model":MODEL, "max_tokens":8192, "stream":true,
+            let mut expected = json!({"model":MODEL, "max_tokens":32000, "stream":true,
                 "messages":[{"role":"user", "content":dynamic.unwrap_or(&prompts[i])}]});
             if dynamic.is_some() { expected["system"] = json!([{"type":"text", "text":RULES, "cache_control":{"type":"ephemeral"}}]); }
             assert_eq!(body, expected); // exact object also excludes native tools and effort overrides
@@ -197,9 +197,65 @@ fn byte_split_utf8_long_reply_and_total_wire_cap() {
 
 #[test]
 fn errors_are_fixed_and_redirects_never_followed() {
-    for (status, code) in [(302, "invalid"), (401, "unauthorized"), (429, "rate_limited"), (503, "server")] {
+    for (status, code) in [(302, "invalid"), (400, "rejected"), (401, "unauthorized"), (429, "rate_limited"), (503, "server")] {
         let err = turn(format!("server private text: {KEY}"), status, 65536, false).unwrap_err();
         assert_eq!(err.code, code);
         assert!(!err.message.contains("server private text") && !err.message.contains(KEY));
+    }
+}
+
+// odd/tasks/chat-envelope-direct-apis-spend-prompt.md S2: Claude 5.x thinks by default, so its stream opens with blocks
+// that are not text. They are never the reply and never a reason to drop it.
+fn block(index: u64, start: Value, deltas: &[Value]) -> String {
+    let mut stream = event(json!({"type":"content_block_start", "index":index, "content_block":start}));
+    for delta in deltas { stream += &event(json!({"type":"content_block_delta", "index":index, "delta":delta})); }
+    stream + &event(json!({"type":"content_block_stop", "index":index}))
+}
+
+#[test]
+fn thinking_blocks_before_the_text_are_skipped_and_the_text_is_the_reply() {
+    let thinking = block(0, json!({"type":"thinking", "thinking":"", "signature":""}),
+        &[json!({"type":"thinking_delta", "thinking":"private reasoning"}), json!({"type":"signature_delta", "signature":"c2ln"})]);
+    let redacted = block(1, json!({"type":"redacted_thinking", "data":"b3BhcXVl"}), &[]);
+    let text = block(2, json!({"type":"text", "text":""}), &[json!({"type":"text_delta", "text":ANSWER})]);
+    let wire = start(json!({"input_tokens":3, "output_tokens":1})) + &thinking + &redacted + &text + &finish("end_turn", json!({"output_tokens":40}));
+    let (server, provider) = mock();
+    let stop = AtomicBool::new(false);
+    let mut seen = String::new();
+    let reply = std::thread::scope(|s| {
+        s.spawn(|| { serve(&server, wire, 200, &[]); });
+        provider.run_streaming("local mock", &stop, &limits(), &mut |c| seen.push_str(c))
+    }).unwrap();
+    assert_eq!((reply.response.as_str(), seen.as_str()), (ANSWER, ANSWER), "only the text: the reasoning is never shown or kept");
+    assert_eq!(reply.usage.unwrap().output, Some(40), "what the thinking cost is still counted");
+}
+
+#[test]
+fn a_reply_with_thinking_but_no_text_is_still_not_an_answer() {
+    let thinking = block(0, json!({"type":"thinking", "thinking":"", "signature":""}), &[json!({"type":"thinking_delta", "thinking":"x"})]);
+    let wire = start(Value::Null) + &thinking + &finish("end_turn", Value::Null);
+    assert_eq!(turn(wire, 200, 65536, false).unwrap_err().code, "invalid");
+    // A native tool block is refused wherever it stands, also after thinking.
+    let thinking = block(0, json!({"type":"thinking", "thinking":"", "signature":""}), &[]);
+    let tool = event(json!({"type":"content_block_start", "index":1, "content_block":{"type":"tool_use", "id":"t", "name":"x", "input":{}}}));
+    assert_eq!(turn(start(Value::Null) + &thinking + &tool, 200, 65536, false).unwrap_err().code, "tool_use");
+}
+
+#[test]
+fn a_refused_request_says_why_with_a_fixed_sentence_and_never_the_providers_words() {
+    let body = |kind: &str, message: &str| json!({"type":"error", "error":{"type":kind, "message":message}}).to_string();
+    for (status, wire, code) in [
+        (400, body("invalid_request_error", &format!("max_tokens: too large {KEY}")), "rejected"),
+        (400, body("invalid_request_error", "Your credit balance is too low to access the Anthropic API."), "no_balance"),
+        (402, body("billing_error", "private"), "no_balance"),
+        (403, body("permission_error", "private"), "unauthorized"),
+        (404, body("not_found_error", "model: claude-explicit-test"), "no_model"),
+        (413, body("request_too_large", "private"), "oversize"),
+        (429, body("rate_limit_error", "private"), "rate_limited"),
+        (529, body("overloaded_error", "private"), "server"),
+    ] {
+        let err = turn(wire, status, 65536, false).unwrap_err();
+        assert_eq!(err.code, code, "{status}");
+        assert!(!err.message.contains(KEY) && !err.message.contains("private") && !err.message.contains("too large"), "{}", err.message);
     }
 }

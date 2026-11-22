@@ -7,6 +7,9 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+/// Room for the reply and for the reasoning these models do before it, which counts against the same limit: 8192 cut
+/// turns short (`finish_reason: "length"`).
+const MAX_COMPLETION_TOKENS: u32 = 32_000;
 
 #[derive(Clone)]
 pub struct OpenAiApiProvider {
@@ -40,7 +43,7 @@ impl OpenAiApiProvider {
         if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
         let key = self.key().ok_or_else(|| fail("no_key"))?;
         let mut body_json = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192});
+            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":MAX_COMPLETION_TOKENS});
         if let Some(effort) = self.effort.as_deref() {
             body_json["reasoning_effort"] = json!(effort);
         }
@@ -132,6 +135,9 @@ fn fail(code: &'static str) -> AssistantError {
         "oversize" => "La petición o respuesta de OpenAI supera el límite de tamaño",
         "tool_use" => "OpenAI intentó usar una herramienta nativa; se descartó la respuesta",
         "truncated" => "OpenAI no completó la respuesta",
+        "no_balance" => "La cuenta de esta clave de OpenAI no tiene saldo",
+        "no_model" => "OpenAI no reconoce el modelo elegido para esta clave; cámbialo con /model",
+        "rejected" => "OpenAI rechazó la petición: el modelo o una de sus opciones no se admite",
         _ => "OpenAI devolvió una respuesta que no se pudo usar",
     })
 }
@@ -154,10 +160,10 @@ fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &At
         .set("Content-Type", "application/json").set("Accept", "text/event-stream");
     check_abandoned(abandoned)?;
     let sent = request.send_string(body);
-    let status = match sent {
+    let (status, refused) = match sent {
         Ok(resp) if resp.status() == 200 => return Ok(resp),
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(status, _)) => status,
+        Ok(resp) => (resp.status(), None),
+        Err(ureq::Error::Status(status, resp)) => (status, Some(resp)),
         Err(ureq::Error::Transport(err)) => {
             let mut cause = std::error::Error::source(&err);
             while let Some(e) = cause {
@@ -167,7 +173,25 @@ fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &At
             return Err(fail("network"));
         }
     };
-    Err(fail(match status { 401 | 403 => "unauthorized", 429 => "rate_limited", 500..=599 => "server", _ => "invalid" }))
+    // The body is read only for OpenAI's own error code, to tell an account without credit from a rate limit (both 429)
+    // and an unknown model from any other bad request; its words are never kept or shown.
+    let mut body = String::new();
+    if let (400 | 429, Some(resp)) = (status, refused) {
+        let _ = resp.into_reader().take(16 * 1024).read_to_string(&mut body);
+    }
+    let error = serde_json::from_str::<Value>(&body).map(|v| v["error"].clone()).unwrap_or(Value::Null);
+    let reason = ["code", "type"].iter().find_map(|field| error[*field].as_str()).unwrap_or_default();
+    Err(fail(match status {
+        401 | 403 => "unauthorized",
+        429 if reason == "insufficient_quota" => "no_balance",
+        429 => "rate_limited",
+        404 => "no_model",
+        400 if reason == "model_not_found" => "no_model",
+        400 => "rejected",
+        413 => "oversize",
+        500..=599 => "server",
+        _ => "invalid",
+    }))
 }
 
 fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abandoned: &AtomicBool) -> Result<(), AssistantError> {
