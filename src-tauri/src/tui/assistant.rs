@@ -370,6 +370,16 @@ impl HostObservation {
         let kept = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         kept.as_ref().filter(|(seq, _)| after.is_none_or(|a| *seq > a)).cloned()
     }
+
+    /// The newest observed session list without asking the host (`Vec::new()` before the first observation).
+    pub(super) fn latest_sessions(&self) -> Vec<SessionInfo> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, list)| list.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for HostObservation {

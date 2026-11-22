@@ -204,6 +204,12 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/export`: the current conversation and every turn it keeps. Blocking.
     fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// Whether bounded micro-edits (`/edits`) are active.
+    fn edits_enabled(&self) -> bool { false }
+    /// Enables or disables bounded micro-edits (`/edits on|off`).
+    fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
+    /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
+    fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
 
 impl Engine for aether::Aether {
@@ -261,6 +267,15 @@ impl Engine for aether::Aether {
     }
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
         aether::Aether::undo_exchange(self)
+    }
+    fn edits_enabled(&self) -> bool {
+        aether::Aether::edits_enabled(self)
+    }
+    fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
+        aether::Aether::set_edits_enabled(self, on).map(drop)
+    }
+    fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        aether::Aether::autonomy_status_line(self, session, terminals)
     }
     fn conversation(&self) -> Result<Conversation, String> {
         self.current_conversation()
@@ -528,9 +543,10 @@ impl Panel {
             "effort" => self.note = Some(self.effort_command(arg)),
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             "help" => self.help_command(arg),
-            "status" => self.status_command(arg),
+            "status" => self.status_command(arg, session),
             "theme" => self.note = Some(theme_note(arg)),
             "plan" => self.plan_command(arg),
+            "edits" => self.edits_command(arg),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
             "prompt" => self.prompt_command(arg, None),
             // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
@@ -549,6 +565,27 @@ impl Panel {
             },
         }
         self.refresh_engine_view();
+    }
+
+    /// `/edits on|off`: enables or disables bounded micro-edits (off by default).
+    fn edits_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "on" | "sí" | "si" | "activar" => true,
+            "off" | "no" | "desactivar" => false,
+            _ => {
+                self.note = Some(commands::direct::usage_note("edits"));
+                return;
+            }
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            self.note = Some("No hay un chat de AETHER activo para cambiar /edits.".to_owned());
+            return;
+        };
+        self.note = Some(match engine.set_edits_enabled(on) {
+            Ok(()) if on => "Ediciones micro de AETHER activadas (carril T1: 1 archivo, <= 20 líneas).".to_owned(),
+            Ok(()) => "Ediciones micro de AETHER apagadas (solo lectura).".to_owned(),
+            Err(why) => why,
+        });
     }
 
     /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
@@ -644,17 +681,17 @@ impl Panel {
 
     /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
     /// question. Only what is already known here: the host as its observation last saw it, never asked again on this thread.
-    fn status_command(&mut self, arg: &str) {
+    fn status_command(&mut self, arg: &str, session: Option<&str>) {
         if !arg.trim().is_empty() {
             self.note = Some(commands::direct::usage_note("status"));
             return;
         }
         self.note = None;
-        let body = self.status_text();
+        let body = self.status_text(session);
         self.print(("Estado".to_owned(), body));
     }
 
-    fn status_text(&self) -> String {
+    fn status_text(&self, session: Option<&str>) -> String {
         let mut lines = vec![self.engine_line()];
         lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
             None => "Host de terminales: sin observar todavía".to_owned(),
@@ -668,6 +705,12 @@ impl Panel {
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
         lines.push(self.plan_line());
+        if let Some(engine) = self.engine.as_ref() {
+            let terminals = self.host.as_ref().map(assistant::HostObservation::latest_sessions).unwrap_or_default();
+            if let Some(line) = engine.autonomy_status_line(session, &terminals) {
+                lines.push(line);
+            }
+        }
         if !self.queue.is_empty() {
             lines.push(format!("Mensajes en cola: {}", self.queue.len()));
         }

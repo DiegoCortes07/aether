@@ -304,6 +304,8 @@ pub struct AutonomySettings {
     pub auto_kill: bool,
     /// AETHER creates a new project folder (README, git) inside a working root without asking.
     pub auto_create: bool,
+    /// Bounded micro edits in-place (Phase 0+; off by default, toggled via /edits).
+    pub edits: bool,
 }
 
 impl AutonomySettings {

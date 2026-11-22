@@ -32,6 +32,10 @@ struct Fake {
     question: Mutex<Option<u64>>,
     /// Every plan mode the panel told it, in order.
     plans: Mutex<Vec<bool>>,
+    /// Every `/edits` toggle the panel told it, in order, plus current state.
+    edits: Mutex<Vec<bool>>,
+    edits_on: AtomicBool,
+    plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
 }
@@ -39,10 +43,28 @@ struct Fake {
 impl Engine for Fake {
     fn set_plan_mode(&self, on: bool) {
         self.plans.lock().unwrap().push(on);
+        self.plan_on.store(on, Ordering::SeqCst);
         // As `Aether::set_plan_mode`: turning it on withdraws a question that still waits.
         if on {
             *self.question.lock().unwrap() = None;
         }
+    }
+    fn edits_enabled(&self) -> bool {
+        self.edits_on.load(Ordering::SeqCst)
+    }
+    fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
+        self.edits.lock().unwrap().push(on);
+        self.edits_on.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+    fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        if !self.edits_enabled() {
+            return None;
+        }
+        let project = session.unwrap_or("ninguno");
+        let motivo = if self.plan_on.load(Ordering::SeqCst) { "plan_mode" } else if session.is_some() { "listo" } else { "project_not_allowed" };
+        let carril = if self.plan_on.load(Ordering::SeqCst) || session.is_none() { "T0 · solo lectura" } else { "T1 · micro in-place" };
+        Some(format!("Autonomía (edits): {carril} · proyecto: {project} · agentes vivos: {} · motivo: {motivo}", terminals.len()))
     }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
@@ -71,7 +93,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -137,7 +159,7 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -2855,4 +2877,43 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!((panel.choices(), picks(&panel)), (vec![], vec![Pick::Closed]));
+}
+
+#[test]
+fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when_active() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("status");
+    let Some(Entry::Output { body: off_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(!off_status.contains("Autonomía (edits)"), "status unchanged when edits is off: {off_status}");
+
+    panel.run_command("edits");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("edits").as_str()));
+    assert!(fake.edits.lock().unwrap().is_empty());
+
+    panel.run_command("edits quizas");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("edits").as_str()));
+    assert!(fake.edits.lock().unwrap().is_empty());
+
+    panel.run_command("edits on");
+    assert!(fake.edits_enabled());
+    assert!(panel.note().unwrap().contains("activadas"));
+
+    panel.run_command_scoped("status", Some("C:/repo"));
+    let Some(Entry::Output { body: on_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(on_status.contains("Autonomía (edits): T1 · micro in-place · proyecto: C:/repo · agentes vivos: 0 · motivo: listo"), "{on_status}");
+
+    panel.run_command("plan on");
+    panel.run_command_scoped("status", Some("C:/repo"));
+    let Some(Entry::Output { body: plan_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(plan_status.contains("Autonomía (edits): T0 · solo lectura · proyecto: C:/repo · agentes vivos: 0 · motivo: plan_mode"), "{plan_status}");
+
+    panel.run_command("plan off");
+    panel.run_command("edits off");
+    assert!(!fake.edits_enabled());
+    assert!(panel.note().unwrap().contains("apagadas"));
+    assert_eq!(*fake.edits.lock().unwrap(), [true, false]);
+
+    panel.run_command("status");
+    let Some(Entry::Output { body: back_off_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert_eq!(back_off_status, off_status);
 }

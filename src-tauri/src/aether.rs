@@ -277,6 +277,8 @@ pub struct Aether {
     /// Plan mode (aether-tui-terminal-manager S14): while set, the model's calls may only be `READ_ONLY_TOOLS`; read
     /// at every call, set by the user's client for this run only (never saved).
     plan: AtomicBool,
+    /// Per-turn frozen `AutonomySettings.effective().edits` (set at turn start so mid-turn DB changes cannot alter it).
+    turn_edits: AtomicBool,
     /// Bumped by "parar todo": anything still waiting to be delivered when it changes is dropped.
     epoch: Arc<AtomicU64>,
     /// When projects were created alone, newest last (they are rationed like the other automatic actions).
@@ -662,7 +664,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -764,6 +766,76 @@ impl Aether {
         self.plan.load(Ordering::SeqCst)
     }
 
+    /// Whether bounded micro-edits (`edits`) are effectively enabled in saved settings.
+    pub fn edits_enabled(&self) -> bool {
+        self.assistant
+            .memory()
+            .is_some_and(|m| m.settings().effective().edits)
+    }
+
+    /// Whether bounded micro-edits were enabled at the start of the active turn.
+    #[cfg(test)]
+    pub(crate) fn turn_edits_frozen(&self) -> bool {
+        self.turn_edits.load(Ordering::SeqCst)
+    }
+
+    /// Toggles `/edits on|off` per L2-2A: turning on enables `edits` and `enabled` without touching other switches;
+    /// turning off disables only `edits` without touching `enabled`. Audited as `autonomy_settings`.
+    pub fn set_edits_enabled(&self, on: bool) -> Result<crate::persistence::AutonomySettings, String> {
+        let Some(m) = self.assistant.memory() else {
+            return Err("no hay memoria disponible para guardar /edits".to_owned());
+        };
+        let mut s = m.settings();
+        if on {
+            s.edits = true;
+            s.enabled = true;
+        } else {
+            s.edits = false;
+        }
+        m.set_settings(&s, crate::collector::now_ms())?;
+        Ok(s)
+    }
+
+    /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
+    pub(crate) fn autonomy_status_line(
+        &self,
+        session: Option<&str>,
+        terminals: &[crate::terminal::protocol::SessionInfo],
+    ) -> Option<String> {
+        if !self.edits_enabled() {
+            return None;
+        }
+        let has_conversation = self.conversation_key().is_some();
+        let plan_mode = self.plan_mode();
+        let project_raw = session.and_then(|s| self.session_folder(s));
+        let (project_label, project_allowed, is_git, live_agents) = match project_raw.as_deref() {
+            Some(raw) => {
+                let allowed = self.git_folder_allowed(raw).is_ok();
+                let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+                let is_git = canon.join(".git").exists();
+                let live = edit::live_agents_in_project(&canon, terminals);
+                (raw.to_owned(), allowed, is_git, live)
+            }
+            None => ("ninguno".to_owned(), false, false, Vec::new()),
+        };
+        let (ceiling, ceiling_reason) =
+            edit::evaluate_ceiling(true, plan_mode, has_conversation, project_allowed, is_git);
+        let (tier_label, reason_label) = if ceiling == edit::Tier::ReadOnly {
+            (
+                "T0 · solo lectura",
+                ceiling_reason.map(|r| r.code()).unwrap_or("switch_off"),
+            )
+        } else if !live_agents.is_empty() {
+            ("T3 · delegar", edit::Reason::LiveAgent.code())
+        } else {
+            ("T1 · micro in-place", "listo")
+        };
+        Some(format!(
+            "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}",
+            live_agents.len()
+        ))
+    }
+
     /// Cuts what AETHER is doing and switches its autonomy off (audited). The user turns it back on.
     pub fn stop_all(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -830,6 +902,9 @@ impl Aether {
         let user: String = user.chars().take(limit).collect();
         self.stop.store(false, Ordering::SeqCst);
         let memory = self.assistant.memory();
+        // Freeze `effective().edits` once at turn start so mid-turn DB changes cannot alter the active turn.
+        let turn_edits = memory.as_ref().is_some_and(|m| m.settings().effective().edits);
+        self.turn_edits.store(turn_edits, Ordering::SeqCst);
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let key = self.conversation_key();
         let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()

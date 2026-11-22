@@ -4904,3 +4904,76 @@ fn a_turn_that_falls_back_to_a_64_kib_engine_keeps_the_message_it_admitted_in_ev
         assert!(prompt.ends_with(&format!("User:\n<message>\n{text}\n</message>\n")) || prompt.contains(&format!("User:\n<message>\n{text}\n</message>\n")), "every step carries the whole message");
     }
 }
+
+#[test]
+fn prompt_is_byte_identical_when_edits_is_off_and_contains_no_autonomy_contract() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    assert!(!r.aether.edits_enabled());
+    r.aether.say("hola").unwrap();
+    let expected_prefix = format!("{INFERENCE_MARKER}\n{RULES}\n");
+    assert_eq!(stable_prompt_prefix().as_bytes(), expected_prefix.as_bytes());
+    assert!(!expected_prefix.contains("AUTONOMY CONTRACT"));
+    assert!(!expected_prefix.contains("edit_file"));
+    assert!(r.prompts()[0].as_bytes().starts_with(expected_prefix.as_bytes()));
+    let built = build_prompt("W", &[("user".into(), "u".into())], "q", "res", false);
+    assert_eq!(
+        built.as_bytes(),
+        format!("{expected_prefix}<history>\nuser: u\n</history>\n<world>\nW\n</world>\n<tool_results>\nres</tool_results>\nUser: q\n").as_bytes()
+    );
+}
+
+#[test]
+fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
+    let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok2"}"#], none());
+    assert!(!r.aether.edits_enabled());
+    // L2-2A: /edits on enables edits and enabled without touching other switches.
+    let s = r.aether.set_edits_enabled(true).unwrap();
+    assert!(s.enabled && s.edits && !s.investigate && !s.proactive && !s.auto_message && !s.auto_spawn && !s.auto_kill && !s.auto_create);
+    assert!(r.aether.edits_enabled());
+    let audit = r.memory.audit_list(5);
+    assert_eq!(audit[0].action_kind, "autonomy_settings");
+    assert!(audit[0].payload.contains("\"edits\":true") && audit[0].payload.contains("\"enabled\":true"));
+
+    // Mid-turn DB change does not alter the frozen per-turn value.
+    r.aether.say("primer turno").unwrap();
+    assert!(r.aether.turn_edits_frozen());
+
+    // /edits off disables only edits and keeps enabled intact.
+    let s2 = r.aether.set_edits_enabled(false).unwrap();
+    assert!(!s2.edits && s2.enabled);
+    assert!(!r.aether.edits_enabled());
+
+    // Re-enable then stop_all() cuts effective().edits.
+    r.aether.set_edits_enabled(true).unwrap();
+    assert!(r.aether.edits_enabled());
+    r.aether.stop_all();
+    assert!(!r.aether.edits_enabled());
+
+    // Next turn sees the updated off state.
+    r.aether.say("segundo turno").unwrap();
+    assert!(!r.aether.turn_edits_frozen());
+}
+
+#[test]
+fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_reason_when_on() {
+    let r = rig(&[], none());
+    assert!(r.aether.autonomy_status_line(None, &[]).is_none());
+
+    r.aether.set_edits_enabled(true).unwrap();
+    // Without bind_conversation (desktop), ceiling is T0 with reason no_conversation.
+    let line_desktop = r.aether.autonomy_status_line(None, &[]).unwrap();
+    assert!(line_desktop.contains("T0 · solo lectura"), "{line_desktop}");
+    assert!(line_desktop.contains("motivo: no_conversation"), "{line_desktop}");
+
+    r.aether.bind_conversation("tui");
+    let line_no_proj = r.aether.autonomy_status_line(None, &[]).unwrap();
+    assert!(line_no_proj.contains("T0 · solo lectura"), "{line_no_proj}");
+    assert!(line_no_proj.contains("proyecto: ninguno"), "{line_no_proj}");
+    assert!(line_no_proj.contains("agentes vivos: 0"), "{line_no_proj}");
+    assert!(line_no_proj.contains("motivo: project_not_allowed"), "{line_no_proj}");
+
+    r.aether.set_plan_mode(true);
+    let line_plan = r.aether.autonomy_status_line(None, &[]).unwrap();
+    assert!(line_plan.contains("T0 · solo lectura"), "{line_plan}");
+    assert!(line_plan.contains("motivo: plan_mode"), "{line_plan}");
+}

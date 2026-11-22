@@ -215,7 +215,7 @@ fn autonomy_is_off_by_default_survives_restarts_and_a_memory_reset_and_every_cha
 
 #[test]
 fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_off() {
-    let all = AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true };
+    let all = AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, edits: true };
     assert_eq!(all.effective(), all);
     assert_eq!(AutonomySettings { enabled: false, ..all }.effective(), AutonomySettings::default());
     let m = Memory::open_in_memory().unwrap();
@@ -224,6 +224,30 @@ fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_o
     // Fields added later default to off when an older value lacks them.
     m.conn.lock().unwrap().execute("UPDATE jarvis_settings SET value = '{\"enabled\":true}'", []).unwrap();
     assert_eq!(m.settings(), AutonomySettings { enabled: true, ..Default::default() });
+    assert!(!m.settings().edits);
+}
+
+#[test]
+fn edits_switch_defaults_off_round_trips_and_is_audited() {
+    let dir = scratch("edits-settings");
+    let path = dir.join(DB_FILE);
+    {
+        let m = Memory::open(&path).unwrap();
+        assert!(!m.settings().edits);
+        assert!(!m.settings().effective().edits);
+        let on = AutonomySettings { enabled: true, edits: true, ..Default::default() };
+        m.set_settings(&on, 6_000).unwrap();
+        assert_eq!(m.settings(), on);
+        assert!(m.settings().effective().edits);
+        let audit = m.audit_list(5);
+        assert_eq!((audit.len(), audit[0].action_kind.as_str(), audit[0].approved_by_user, audit[0].execution_status.as_str()), (1, "autonomy_settings", true, "ok"));
+        assert!(audit[0].payload.contains("\"edits\":true") && audit[0].payload.contains("\"enabled\":true"));
+        let disabled = AutonomySettings { enabled: false, edits: true, ..Default::default() };
+        assert!(!disabled.effective().edits, "master switch off zeroes edits");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert!(m.settings().edits);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
