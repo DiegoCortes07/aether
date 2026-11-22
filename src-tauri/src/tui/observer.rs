@@ -109,6 +109,8 @@ pub(super) struct Session {
     /// so an agent hidden from this client (`/hide`, `d` on the radar, AETHER's `hide_agent`) is in it before the
     /// database is read again: comparing with what the panels last saw is what tells them to read the events again.
     hidden_seen: Mutex<std::collections::HashSet<String>>,
+    /// What the direct API keys spent, as last read from the database, and when (`SPEND_POLL`).
+    spend: Mutex<(Option<std::time::Instant>, Vec<crate::persistence::ApiSpend>)>,
     /// Result of the last `stop`, so a second call answers the same.
     clean: bool,
 }
@@ -122,6 +124,9 @@ const REPLACE_WAIT: Duration = Duration::from_secs(5);
 const REPLACE_POLL: Duration = Duration::from_millis(50);
 /// How often the hidden-agents flag is re-read from the database.
 const HIDDEN_POLL: Duration = Duration::from_secs(1);
+/// How often the spend of the direct API keys is re-read from the database: a turn that just ended shows within two
+/// seconds, and the 250 ms tick opens the database at most that often (one small read-only query, no network).
+const SPEND_POLL: Duration = Duration::from_secs(2);
 /// How long one question about the observer's build may wait.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -245,7 +250,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_facts, on_feed);
 
-    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), clean: true }
+    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -322,7 +327,17 @@ impl Session {
         };
         let facts = read(&self.facts);
         let balance = self.balance.as_ref().and_then(Balance::report);
-        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref())
+        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref()).with_spend(&self.api_spend(now))
+    }
+
+    /// What the direct API keys spent today and this month, read from the database the chat and the desktop write to
+    /// at most once every `SPEND_POLL`. The database is never created from here; without it nothing was spent.
+    fn api_spend(&self, now_ms: u64) -> Vec<crate::persistence::ApiSpend> {
+        let mut slot = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.0.is_none_or(|read| read.elapsed() >= SPEND_POLL) {
+            *slot = (Some(std::time::Instant::now()), crate::persistence::read_api_spend(&self.memory_db, now_ms));
+        }
+        slot.1.clone()
     }
 
     /// Signals both workers, then joins both (bounded, see the module docs). True when neither had died of

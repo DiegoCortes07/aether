@@ -49,12 +49,24 @@ impl Backend {
         // Every engine but DeepSeek (which records its own priced spend) is metered into the usage log that rides on the shared spend log.
         let usage_log = input.spend.usage_log();
         let meter = |p: Arc<dyn assistant::Provider>| assistant::usage::Metered::wrap(p, usage_log.clone());
+        // The direct APIs are billed to the user's own key: each answered call is also priced and added to the spend
+        // the database keeps by day, which is what the quota panels show. Without a database it is only metered.
+        let spend: Option<assistant::usage::CallSink> = input.memory.clone().map(|memory| {
+            Arc::new(move |provider: &str, model: &str, ts: u64, usage: &assistant::usage::Usage| {
+                memory.record_api_spend(provider, model, ts, assistant::pricing::cost_micro_usd(provider, model, usage));
+            }) as assistant::usage::CallSink
+        });
         let assistant = Arc::new(assistant::Assistant::new(
             input.store, meter(input.primary), input.fallback.map(&meter), input.limits,
         ));
         if let Some(memory) = input.memory { assistant.set_memory(memory); }
         assistant.set_deepseek(Arc::new(DeepseekProvider::new(input.key_reader, input.spend)));
-        for (engine, provider) in apis { assistant.set_api(engine, meter(provider)); }
+        for (engine, provider) in apis {
+            assistant.set_api(engine, match &spend {
+                Some(sink) => assistant::usage::Metered::wrap_with(provider, usage_log.clone(), sink.clone()),
+                None => meter(provider),
+            });
+        }
         // The Claude Code and Codex CLI engines (T4), for the desktop and the TUI alike. Unit tests never wire them: a test must not find a real CLI.
         #[cfg(not(test))]
         {

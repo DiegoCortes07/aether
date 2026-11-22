@@ -27,6 +27,7 @@
 //! window) falls back to one row per provider with all its windows side by side.
 use super::theme;
 use crate::deepseek_balance::Report;
+use crate::persistence::ApiSpend;
 use crate::model::Agent;
 use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
 use ratatui::style::{Color, Modifier, Style};
@@ -74,6 +75,8 @@ pub(super) enum Body {
     Windows(Vec<Battery>),
     /// No windows: «sin lectura», with the reason when the desktop gives one (Claude only).
     Missing { reason: Option<String> },
+    /// Money spent through a direct API key, today and this month: two numbers and never a bar.
+    Spend(Spend),
     /// Money left, not a share of a window (DeepSeek): a number and never a bar.
     Balance(Balance),
 }
@@ -154,6 +157,48 @@ fn money(total: f64, currency: &str) -> String {
     }
 }
 
+/// What a direct API key was charged through AETHER (odd/tasks/chat-envelope-direct-apis-spend-prompt.md S3). Neither
+/// Anthropic nor OpenAI lets a standard key read its balance, so this is money SPENT, estimated from the tokens each
+/// call reported and the list prices (`assistant::pricing`): «≈», and never the word «saldo».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Spend {
+    today: String,
+    month: String,
+    /// Calls of the month without a listed price: said beside the sums, never counted as free.
+    unpriced: u64,
+}
+
+const SPEND_LABEL: &str = "Gasto";
+/// The engines billed to the user's own key, in the panel's order, with the brand each wears (`theme::identity`).
+const SPEND_PROVIDERS: [(&str, &str); 2] = [("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API")];
+
+impl Spend {
+    fn of(spend: &ApiSpend) -> Self {
+        let dollars = |micro_usd: u64| money(micro_usd as f64 / 1e6, "USD");
+        Self { today: dollars(spend.today_micro_usd), month: dollars(spend.month_micro_usd), unpriced: spend.month_unpriced }
+    }
+
+    /// `hoy ≈$0.12 · mes ≈$3.40`, and how many calls have no price when any does.
+    fn text(&self) -> String {
+        self.spans(0).iter().skip(2).map(|s| s.content.as_ref()).collect()
+    }
+
+    /// `Gasto hoy ≈$0.12 · mes ≈$3.40`, the label held to `label` cells: the words quiet, the amounts plain bold text.
+    fn spans(&self, label: usize) -> Vec<Span<'static>> {
+        let muted = Style::new().fg(theme::MUTED);
+        let amount = Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD);
+        let mut spans = vec![
+            Span::styled(pad(SPEND_LABEL, label), Style::new().fg(theme::NEUTRAL)), Span::raw(" "),
+            Span::styled("hoy ", muted), Span::styled(format!("≈{}", self.today), amount),
+            Span::styled(" · mes ", muted), Span::styled(format!("≈{}", self.month), amount),
+        ];
+        if self.unpriced > 0 {
+            spans.push(Span::styled(format!(" · {} sin precio", self.unpriced), Style::new().fg(theme::AMBER)));
+        }
+        spans
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Battery {
     pub(super) label: String,
@@ -192,6 +237,7 @@ impl Quota {
                 Body::Missing { reason: Some(r) } => format!("{} {SIN_LECTURA} ({r})", e.name),
                 Body::Missing { reason: None } => format!("{} {SIN_LECTURA}", e.name),
                 Body::Balance(b) => format!("{} {BALANCE_LABEL} {}", e.name, b.text()),
+                Body::Spend(s) => format!("{} {SPEND_LABEL} {}", e.name, s.text()),
             })
             .collect()
     }
@@ -207,10 +253,22 @@ impl Quota {
         self
     }
 
+    /// The same panel with what each direct API key spent today and this month (S3), replacing an earlier reading. A
+    /// key that was never charged through AETHER has no row; the rows come after everything else, Anthropic first.
+    pub(super) fn with_spend(mut self, spend: &[ApiSpend]) -> Self {
+        self.entries.retain(|e| !matches!(e.body, Body::Spend(_)));
+        for (id, name) in SPEND_PROVIDERS {
+            if let Some(spent) = spend.iter().find(|s| s.provider == id) {
+                self.entries.push(Entry { id, name, plan: None, body: Body::Spend(Spend::of(spent)) });
+            }
+        }
+        self
+    }
+
     fn batteries(&self) -> impl Iterator<Item = &Battery> {
         self.entries.iter().flat_map(|e| match &e.body {
             Body::Windows(batteries) => batteries.as_slice(),
-            Body::Missing { .. } | Body::Balance(_) => &[],
+            Body::Missing { .. } | Body::Balance(_) | Body::Spend(_) => &[],
         })
     }
 
@@ -260,7 +318,7 @@ impl Quota {
         // gives way first, then a provider that only says why it has none, from the last one. Without DeepSeek every
         // row is kept, as it always was.
         let mut rows = loud;
-        let listed_balance = rows.iter().any(|e| matches!(e.body, Body::Balance(_)));
+        let listed_balance = rows.iter().any(|e| matches!(e.body, Body::Balance(_) | Body::Spend(_)));
         if listed_balance && rows.len() + usize::from(quiet.is_some()) > height.max(1) {
             quiet = None;
         }
@@ -513,6 +571,11 @@ impl Entry {
                 spans.extend(balance.spans(columns.label.max(cells(BALANCE_LABEL))));
                 lines.push(clip_line(spans, width));
             }
+            Body::Spend(spend) => {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(spend.spans(columns.label.max(cells(SPEND_LABEL))));
+                lines.push(clip_line(spans, width));
+            }
         }
         lines
     }
@@ -533,6 +596,12 @@ impl Entry {
                 let mut spans = head;
                 spans.push(Span::raw(" "));
                 spans.extend(balance.spans(cells(BALANCE_LABEL)));
+                return clip_line(spans, width);
+            }
+            Body::Spend(spend) => {
+                let mut spans = head;
+                spans.push(Span::raw(" "));
+                spans.extend(spend.spans(cells(SPEND_LABEL)));
                 return clip_line(spans, width);
             }
         };

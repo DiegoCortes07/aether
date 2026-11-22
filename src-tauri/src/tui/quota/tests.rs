@@ -660,3 +660,52 @@ fn a_short_band_keeps_the_providers_with_a_reading_and_drops_sin_lectura_rows_fi
         }
     }
 }
+
+// ---------- odd/tasks/chat-envelope-direct-apis-spend-prompt.md S3: what the direct API keys spent ----------
+
+use crate::persistence::ApiSpend;
+
+fn spent(provider: &str, today_micro_usd: u64, month_micro_usd: u64, month_unpriced: u64) -> ApiSpend {
+    ApiSpend { provider: provider.into(), today_micro_usd, month_micro_usd, month_unpriced }
+}
+
+#[test]
+fn a_direct_api_key_shows_what_it_spent_today_and_this_month_and_never_a_balance() {
+    let q = model(&[], None).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 0, 4_200, 0)]);
+    assert_eq!(q.segments()[3..], ["Anthropic API Gasto hoy ≈$0.12 · mes ≈$3.40", "OpenAI API Gasto hoy ≈$0.00 · mes ≈$0.0042"],
+        "after the quota providers, Anthropic first; dollars as the balance writes them");
+    assert!(!q.segments().join(" ").contains("Saldo"), "money spent is never called money left");
+    // Calls without a listed price are said, never counted as free.
+    let unpriced = model(&[], None).with_spend(&[spent("anthropic-api", 100_000, 100_000, 2)]);
+    assert_eq!(unpriced.segments()[3], "Anthropic API Gasto hoy ≈$0.10 · mes ≈$0.10 · 2 sin precio");
+}
+
+#[test]
+fn a_key_that_was_never_charged_is_not_listed_and_a_new_reading_replaces_the_one_before() {
+    assert_eq!(model(&[], None).with_spend(&[]), model(&[], None), "nothing spent: the panel is exactly the one without it");
+    assert_eq!(model(&[], None).with_spend(&[spent("claude", 5, 5, 0), spent("deepseek", 5, 5, 0)]), model(&[], None), "only the two direct API engines have a spend row");
+    let q = model(&[], None).with_spend(&[spent("openai-api", 10_000, 10_000, 0)]).with_spend(&[spent("openai-api", 30_000, 30_000, 0)]);
+    assert_eq!(q.entries.iter().filter(|e| e.id == "openai-api").count(), 1);
+    assert_eq!(q.segments().last().map(String::as_str), Some("OpenAI API Gasto hoy ≈$0.03 · mes ≈$0.03"));
+    // DeepSeek's balance and the spend rows live side by side, whichever was read last.
+    let both = q.with_balance(Some(&left(5.0, "USD"))).with_spend(&[spent("openai-api", 30_000, 30_000, 0)]);
+    assert_eq!(both.segments()[3..], ["DeepSeek Saldo $5.00", "OpenAI API Gasto hoy ≈$0.03 · mes ≈$0.03"]);
+}
+
+#[test]
+fn the_spend_is_a_row_under_its_provider_in_its_brand_and_one_row_when_the_panel_is_short() {
+    let q = model(&[], None).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 20_000, 50_000, 0)]);
+    let lines = q.lines(60, 30);
+    let rows: Vec<String> = lines.iter().map(Line::to_string).collect();
+    let head = rows.iter().position(|r| r == "✻ Anthropic API").unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[head + 1], " Gasto hoy ≈$0.12 · mes ≈$3.40");
+    assert_eq!(lines[head].spans[0].style.fg, Some(theme::identity("claude").color), "Anthropic's key wears Claude's brand");
+    assert!(rows.contains(&"⬡ OpenAI API".to_string()), "{rows:#?}");
+    assert!(lines[head + 1].spans.iter().all(|s| s.style.bg != Some(theme::TRACK)), "no bar: money spent is not a share of a window");
+    // A short band: one row per provider; the shared «sin lectura» row gives way before a row that has a number.
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, None)])];
+    let q = model(&usage, None).with_spend(&[spent("anthropic-api", 123_400, 3_400_000, 0), spent("openai-api", 20_000, 50_000, 0)]);
+    let rows = text(&q, 70, 3);
+    assert!(rows[0].starts_with("✻ Claude 5h "), "{rows:#?}");
+    assert_eq!(rows[1..], ["✻ Anthropic API Gasto hoy ≈$0.12 · mes ≈$3.40".to_string(), "⬡ OpenAI API Gasto hoy ≈$0.02 · mes ≈$0.05".to_string()]);
+}

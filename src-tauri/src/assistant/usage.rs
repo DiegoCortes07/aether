@@ -157,16 +157,27 @@ impl UsageLog {
 
 /// Records successful, non-cancelled provider calls, before chat-envelope validation. Never wrap DeepSeek:
 /// it already records both its legacy spend and unified usage.
-pub struct Metered { inner: Arc<dyn Provider>, log: Arc<UsageLog> }
+pub struct Metered { inner: Arc<dyn Provider>, log: Arc<UsageLog>, sink: Option<CallSink> }
+
+/// Told of every call the log counts, as it is counted: the provider, its model, when, and what the call used. It is
+/// how a paid engine's spend is kept beyond this process (`persistence::spend`); counts only, like the log.
+pub type CallSink = Arc<dyn Fn(&str, &str, u64, &Usage) + Send + Sync>;
 
 impl Metered {
-    pub fn wrap(inner: Arc<dyn Provider>, log: Arc<UsageLog>) -> Arc<dyn Provider> { Arc::new(Self { inner, log }) }
+    pub fn wrap(inner: Arc<dyn Provider>, log: Arc<UsageLog>) -> Arc<dyn Provider> { Arc::new(Self { inner, log, sink: None }) }
+
+    /// `wrap` that also tells `sink` of each counted call; a provider made from this one (`with_model`, `with_effort`) keeps it.
+    pub fn wrap_with(inner: Arc<dyn Provider>, log: Arc<UsageLog>, sink: CallSink) -> Arc<dyn Provider> { Arc::new(Self { inner, log, sink: Some(sink) }) }
+
+    fn rewrap(&self, inner: Arc<dyn Provider>) -> Arc<dyn Provider> { Arc::new(Self { inner, log: self.log.clone(), sink: self.sink.clone() }) }
 
     fn account(&self, started: Instant, stop: &AtomicBool, reply: Result<ProviderReply, super::AssistantError>) -> Result<ProviderReply, super::AssistantError> {
         reply.map(|mut reply| {
             if stop.load(Ordering::SeqCst) { return reply; }
             let usage = reply.usage.unwrap_or_default().with_elapsed(started.elapsed().as_millis() as u64);
-            self.log.record(self.inner.name(), &self.inner.model(), crate::deepseek_balance::now_ms(), usage);
+            let (name, model, now) = (self.inner.name(), self.inner.model(), crate::deepseek_balance::now_ms());
+            self.log.record(name, &model, now, usage);
+            if let Some(sink) = &self.sink { sink(name, &model, now, &usage); }
             reply.usage = Some(usage);
             reply
         })
@@ -178,8 +189,8 @@ impl Provider for Metered {
     fn model(&self) -> String { self.inner.model() }
     fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
     fn effort(&self) -> Option<String> { self.inner.effort() }
-    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| Metered::wrap(p, self.log.clone())) }
-    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| Metered::wrap(p, self.log.clone())) }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| self.rewrap(p)) }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| self.rewrap(p)) }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &super::Limits) -> Result<ProviderReply, super::AssistantError> {
         let started = Instant::now();
@@ -316,6 +327,30 @@ mod tests {
         other.run("p", &stop, &Limits::default()).unwrap();
         assert_eq!(log.by_provider(0).iter().map(|r| r.model.as_str()).collect::<Vec<_>>(), ["m", "m2"]);
         assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    // odd/tasks/chat-envelope-direct-apis-spend-prompt.md S3: the spend of a paid engine is kept through this sink.
+    #[test]
+    fn a_sink_is_told_of_each_counted_call_and_of_none_that_failed_or_was_cancelled() {
+        let log = Arc::new(UsageLog::default());
+        let seen: Arc<Mutex<Vec<(String, String, Usage)>>> = Arc::default();
+        let told = seen.clone();
+        let sink: CallSink = Arc::new(move |provider, model, _, usage| told.lock().unwrap().push((provider.into(), model.into(), *usage)));
+        let stop = AtomicBool::new(false);
+        let p = Metered::wrap_with(Arc::new(Canned { model: "m".into(), reply: Some(reply(Some(usage(Some(10), Some(2), Some(4))))) }), log.clone(), sink.clone());
+        p.run("p", &stop, &Limits::default()).unwrap();
+        // The provider `/model` switches to keeps telling the same sink, under its own model.
+        p.with_model("m2").unwrap().run("p", &stop, &Limits::default()).unwrap();
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.iter().map(|(p, m, u)| (p.as_str(), m.as_str(), u.input, u.output)).collect::<Vec<_>>(),
+            [("canned", "m", Some(10), Some(2)), ("canned", "m2", Some(10), Some(2))]);
+        assert_eq!(log.by_provider(0).iter().map(|r| r.totals.calls).sum::<u64>(), 2, "the log counts the very same calls");
+        // A failed call and a cancelled one reach neither the log nor the sink.
+        let failed = Metered::wrap_with(Arc::new(Canned { model: "m".into(), reply: None }), log.clone(), sink.clone());
+        assert!(failed.run("p", &stop, &Limits::default()).is_err());
+        stop.store(true, Ordering::SeqCst);
+        p.run("p", &stop, &Limits::default()).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     struct LateSuccess;

@@ -32,6 +32,10 @@ pub use hidden::{DeleteReport, Hidden, HiddenAgent, read_hidden_ids};
 pub(crate) mod ledger;
 #[cfg(test)]
 mod ledger_tests;
+pub(crate) mod spend;
+#[cfg(test)]
+mod spend_tests;
+pub use spend::{read_api_spend, ApiSpend};
 pub(crate) mod verify_config;
 #[cfg(test)]
 mod verify_config_tests;
@@ -174,6 +178,15 @@ CREATE TABLE IF NOT EXISTS agent_feed_cursor (
   reader_cursor TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY(source, session_id, actor_id)
+);
+CREATE TABLE IF NOT EXISTS api_spend (
+  day TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  calls INTEGER NOT NULL,
+  unpriced INTEGER NOT NULL,
+  micro_usd INTEGER NOT NULL,
+  PRIMARY KEY(day, provider, model)
 );
 ";
 

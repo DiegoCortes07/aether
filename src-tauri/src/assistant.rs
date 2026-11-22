@@ -10,6 +10,7 @@ pub mod lookups;
 pub mod engine;
 pub mod models;
 pub mod usage;
+pub mod pricing;
 pub(crate) mod api;
 pub(crate) mod availability;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};

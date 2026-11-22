@@ -188,6 +188,45 @@ fn direct_api_routes_only_the_selected_engine_and_meters_only_once_without_trans
     assert_eq!(legacy.0.lock().unwrap().len(), 3, "API success never reaches a legacy provider");
 }
 
+// odd/tasks/chat-envelope-direct-apis-spend-prompt.md S3: what a direct API key was charged is kept by day.
+#[test]
+fn an_answered_direct_api_call_adds_its_price_to_the_spend_of_its_key_and_no_other_engine_does() {
+    struct Priced(api::Engine, &'static str);
+    impl assistant::Provider for Priced {
+        fn name(&self) -> &'static str { self.0.id() }
+        fn model(&self) -> String { self.1.into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &assistant::Limits) -> Result<ProviderReply, AssistantError> {
+            Ok(ProviderReply { response: r#"{"say":"fixture answer"}"#.into(), model: self.model(),
+                usage: Some(assistant::usage::Usage { input: Some(1000), output: Some(200), cache_read: Some(400), cache_miss: Some(600), ..Default::default() }) })
+        }
+    }
+    let legacy = Arc::new(FakeProvider::default());
+    let mut input = inputs(legacy.clone());
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    input.memory = Some(memory.clone());
+    let apis = [(api::Engine::Anthropic, "claude-opus-5-5"), (api::Engine::OpenAi, "gpt-6.1-sol")]
+        .map(|(engine, model)| (engine, Arc::new(Priced(engine, model)) as Arc<dyn assistant::Provider>));
+    let b = Backend::new_with_apis(input, callbacks(), apis);
+    let a = &b.assistant;
+    a.set_claude(legacy.clone());
+    a.set_openai(legacy.clone());
+    let now = crate::collector::now_ms;
+    for id in ["auto", "claude", "openai"] {
+        a.set_engine(id, true, 1).unwrap();
+        a.complete_engine("legacy", &AtomicBool::new(false), None).0.unwrap();
+    }
+    assert!(memory.api_spend(now()).is_empty(), "an engine that is not billed to an API key spends nothing here");
+    for engine in api::ENGINES {
+        a.set_engine(engine.id(), true, 2).unwrap();
+        b.aether.say("synthetic private question").unwrap();
+    }
+    let spend = memory.api_spend(now());
+    // 600 plain + 400 cached + 200 out: Opus 5.5 at 4 / 0.20 / 20, GPT-6.1 Sol at 2 / 0.10 / 10 dollars per million.
+    assert_eq!(spend.iter().map(|s| (s.provider.as_str(), s.today_micro_usd, s.month_micro_usd, s.month_unpriced)).collect::<Vec<_>>(),
+        [("anthropic-api", 6480, 6480, 0), ("openai-api", 3240, 3240, 0)]);
+}
+
 #[test]
 fn shared_memory_engine_quota_and_event_delivery_use_existing_aether_path() {
     let provider = Arc::new(FakeProvider::default());

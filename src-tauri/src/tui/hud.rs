@@ -70,6 +70,17 @@ impl HudModel {
         self
     }
 
+    /// The same model with what the direct API keys spent in its quota panel (`Quota::with_spend`). Part of the model,
+    /// like the balance: a new sum redraws on the next tick.
+    pub(super) fn with_spend(mut self, spend: &[crate::persistence::ApiSpend]) -> Self {
+        self.quota = self.quota.with_spend(spend);
+        #[cfg(test)]
+        {
+            self.segments = self.quota.segments();
+        }
+        self
+    }
+
     /// True when the row carries the stale-build warning, which the bar draws in amber.
     #[cfg(test)]
     pub(super) fn warns(&self) -> bool { self.stale_build }
