@@ -10,6 +10,8 @@ mod checkpoint_tests;
 mod patch_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod integration_tests;
 
 use crate::terminal::console::PROGRAM_SHELL;
 use crate::terminal::protocol::{SessionInfo, PROGRAM_TEST_SHELL};

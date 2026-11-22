@@ -4938,10 +4938,11 @@ fn edits_switch_audits_respects_stop_all_and_freezes_per_turn() {
     r.aether.say("primer turno").unwrap();
     assert!(r.aether.turn_edits_frozen());
 
-    // /edits off disables only edits and keeps enabled intact.
+    // /edits off disables only edits and keeps enabled intact; frozen turn value stays true until next turn.
     let s2 = r.aether.set_edits_enabled(false).unwrap();
     assert!(!s2.edits && s2.enabled);
     assert!(!r.aether.edits_enabled());
+    assert!(r.aether.turn_edits_frozen());
 
     // Re-enable then stop_all() cuts effective().edits.
     r.aether.set_edits_enabled(true).unwrap();

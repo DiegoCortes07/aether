@@ -184,13 +184,21 @@ impl Panel {
         self.mark = self.log.pushed();
     }
 
-    /// `/undo` on screen: the deleted exchange leaves the log too, and the note says what was deleted.
-    pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn]) {
+    /// `/undo` on screen: the deleted exchange leaves the log too, and the note says what was deleted and restored.
+    pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn], restored_files: &[PathBuf]) {
         let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
         let on_screen = self.log.drop_exchange(user);
         self.rendered.take();
         self.scroll.set(0);
-        self.note = Some(undone_note(removed, on_screen));
+        let mut note = undone_note(removed, on_screen);
+        if !restored_files.is_empty() {
+            let names: Vec<String> = restored_files
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            note.push_str(&format!(" Archivos restaurados: {}.", names.join(", ")));
+        }
+        self.note = Some(note);
     }
 
     /// Draws the last turns of the current conversation, so the chat shows where the user left off. Reads the database
@@ -230,8 +238,8 @@ fn run(engine: &dyn Engine, command: Conv, export: Option<ExportJob>) -> Result<
             Ok(Finished { note: Some(format!("Conversación renombrada: {}.", label(&renamed))), ..Finished::default() })
         }
         Conv::Undo => {
-            let removed = engine.undo_exchange().map_err(refused)?;
-            Ok(Finished { effect: Some(Effect::Undone(removed)), ..Finished::default() })
+            let undone = engine.undo_exchange_with_files().map_err(refused)?;
+            Ok(Finished { effect: Some(Effect::Undone(undone.turns, undone.restored_files)), ..Finished::default() })
         }
         Conv::Compact => {
             let done = engine.compact_conversation().map_err(refused)?;

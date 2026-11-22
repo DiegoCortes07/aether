@@ -198,6 +198,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
     /// `/undo`: deletes the last exchange of the current conversation and returns its lines. Blocking.
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/undo` with any restored checkpoint files.
+    fn undo_exchange_with_files(&self) -> Result<aether::conversation::UndoneExchange, String> {
+        self.undo_exchange().map(|turns| aether::conversation::UndoneExchange { turns, restored_files: Vec::new() })
+    }
     /// The current conversation (`/context`). One database read: called on the UI thread, like `/status`'s reads.
     fn conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/compact`: one model call, then a new conversation that starts with the summary. Blocking (the model).
@@ -268,6 +272,9 @@ impl Engine for aether::Aether {
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
         aether::Aether::undo_exchange(self)
     }
+    fn undo_exchange_with_files(&self) -> Result<aether::conversation::UndoneExchange, String> {
+        aether::Aether::undo_exchange_with_files(self)
+    }
     fn edits_enabled(&self) -> bool {
         aether::Aether::edits_enabled(self)
     }
@@ -312,8 +319,8 @@ enum Effect {
     Profile(String),
     /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
     Switched(Vec<AetherTurn>),
-    /// S12 `/undo`: these stored lines were deleted (the user's first); the screen drops them too.
-    Undone(Vec<AetherTurn>),
+    /// S12 `/undo`: these stored lines were deleted (the user's first) and any restored files; the screen drops them too.
+    Undone(Vec<AetherTurn>, Vec<std::path::PathBuf>),
 }
 
 /// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
@@ -1742,7 +1749,7 @@ impl Panel {
                     }
                     Some(Effect::Profile(name)) => self.profile = Some(name),
                     Some(Effect::Switched(turns)) => self.show_turns(&turns),
-                    Some(Effect::Undone(removed)) => self.drop_exchange(&removed),
+                    Some(Effect::Undone(removed, restored)) => self.drop_exchange(&removed, &restored),
                     None => {}
                 }
             }

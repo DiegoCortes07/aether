@@ -50,6 +50,13 @@ pub(crate) const EMPTY_SUMMARY: &str = "el modelo no devolvió ningún resumen; 
 /// How the first turn of a compacted conversation starts.
 pub(crate) const SUMMARY_PREFIX: &str = "Resumen de la conversación anterior";
 
+/// What `/undo` removed and any files restored from the turn's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoneExchange {
+    pub turns: Vec<AetherTurn>,
+    pub restored_files: Vec<std::path::PathBuf>,
+}
+
 /// What `/compact` did: the conversation it summarised, the new current one, the engine that answered and the new
 /// conversation's turns (its summary).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,13 +165,68 @@ impl Aether {
     /// after it) and returns those lines, oldest first. The only deletion of a stored turn the terminal client makes:
     /// refused while a turn runs, while a question waits (the exchange is still open) and when there is nothing to undo.
     pub fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
+        self.undo_exchange_with_files().map(|u| u.turns)
+    }
+
+    /// `/undo` with checkpoint restoration: if the undone user turn has an edit checkpoint and none of its files
+    /// changed externally since AETHER's edit, restores those files, deletes the exchange, and audits `aether_undo`.
+    /// If any file was modified externally, touches neither files nor conversation and lists the modified files.
+    pub fn undo_exchange_with_files(&self) -> Result<UndoneExchange, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
+        let last_user_turn_id = memory
+            .conversation_last_user_turn_id(&bound.current)
+            .map_err(|_| "no se pudo leer el último turno".to_owned())?;
+        let Some(turn_id) = last_user_turn_id else {
+            return Err(NOTHING_TO_UNDO.to_owned());
+        };
+
+        let mut restored_files = Vec::new();
+        if let Some(store) = self.checkpoint_store() {
+            match store.restore_turn(&*self.runner, &bound.current, turn_id) {
+                Ok(crate::aether::edit::checkpoint::RestoreOutcome::NoCheckpoint) => {}
+                Ok(crate::aether::edit::checkpoint::RestoreOutcome::Restored(files)) => {
+                    restored_files = files;
+                }
+                Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {
+                    let names: Vec<String> = files
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    return Err(format!(
+                        "no se pudo deshacer porque estos archivos cambiaron después de la edición de AETHER: {}",
+                        names.join(", ")
+                    ));
+                }
+                Err(crate::aether::edit::checkpoint::RestoreError::Io(why)) => {
+                    return Err(format!("no se pudo restaurar el checkpoint: {why}"));
+                }
+            }
+        }
+
         let removed = memory.conversation_undo(&bound.current).map_err(|_| "no se pudo deshacer; no se borró nada".to_owned())?;
         if removed.is_empty() { return Err(NOTHING_TO_UNDO.to_owned()); }
-        Ok(removed)
+
+        if !restored_files.is_empty() {
+            let file_names: Vec<String> = restored_files
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            let payload = super::autonomy_audit_payload("in_place", &file_names, 0, Some("undo"), None, None);
+            let _ = memory.audit_insert(&crate::persistence::AuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: crate::collector::now_ms(),
+                action_kind: "aether_undo".into(),
+                target_session: file_names.first().map(|s| clean(s, 300)),
+                payload,
+                approved_by_user: true,
+                execution_status: "ok".into(),
+            });
+        }
+
+        Ok(UndoneExchange { turns: removed, restored_files })
     }
 
     /// `/compact`: one explicit model call (the user's provider and model, through the same engine snapshot as a turn)

@@ -122,6 +122,17 @@ impl Memory {
         Ok(removed)
     }
 
+    /// Returns the `id` of the last `user` turn in conversation `id`, if any.
+    pub fn conversation_last_user_turn_id(&self, id: &str) -> Result<Option<i64>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT MAX(id) FROM aether_conversation_turns WHERE conversation = ?1 AND role = 'user'",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// Gives `id` the title `title` (metadata only; the caller bounds it). A conversation without a row gets one, dated
     /// by its first turn and never opened.
     pub fn conversation_rename(&self, id: &str, title: &str, now: u64) -> Result<(), String> {

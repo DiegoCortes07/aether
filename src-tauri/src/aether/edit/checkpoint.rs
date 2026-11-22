@@ -38,7 +38,13 @@ pub(crate) enum RestoreError {
 }
 
 pub(crate) fn hash_file(runner: &dyn Runner, project: &Path, file: &Path) -> Result<String, String> {
-    let file_str = file.to_string_lossy().into_owned();
+    let raw = file.to_string_lossy();
+    // Git for Windows rejects verbatim `\\?\C:\...` prefixes produced by `fs::canonicalize`.
+    let file_str = raw
+        .strip_prefix("\\\\?\\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&raw)
+        .to_owned();
     let args = vec![
         "hash-object".to_owned(),
         "--no-filters".to_owned(),
@@ -57,6 +63,17 @@ pub(crate) fn hash_file(runner: &dyn Runner, project: &Path, file: &Path) -> Res
         return Err(format!("hash inválido de git hash-object: {hash}"));
     }
     Ok(hash)
+}
+
+pub(crate) fn hash_bytes(runner: &dyn Runner, project: &Path, bytes: &[u8]) -> Result<String, String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!("aether-hash-{}-{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("no se pudo escribir archivo temporal para hash: {e}"))?;
+    let res = hash_file(runner, project, &tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    res
 }
 
 fn sanitize_segment(seg: &str) -> Result<&str, String> {
@@ -78,6 +95,7 @@ fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{FEFF}').unwrap_or(s)
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct CheckpointStore {
     root: PathBuf,
 }
@@ -366,9 +384,53 @@ impl CheckpointStore {
             .into_keys()
             .collect()
     }
+
+    pub(crate) fn earliest_backup_for(
+        &self,
+        project: &Path,
+        conversation: &str,
+        rel_path: &Path,
+    ) -> Option<Vec<u8>> {
+        let conv = sanitize_segment(conversation).ok()?;
+        let conv_dir = self.root.join(conv);
+        let entries = std::fs::read_dir(&conv_dir).ok()?;
+        let mut turns: Vec<(i64, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let id = e.file_name().to_string_lossy().parse::<i64>().ok()?;
+                Some((id, path))
+            })
+            .collect();
+        turns.sort_by_key(|(id, _)| *id);
+
+        for (_, turn_dir) in turns {
+            let manifest_path = turn_dir.join("manifest.json");
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) else {
+                continue;
+            };
+            if !paths::same_rel_path(Path::new(&manifest.project), project) {
+                continue;
+            }
+            if let Some(entry) = manifest
+                .files
+                .iter()
+                .find(|e| paths::same_rel_path(Path::new(&e.path), rel_path))
+            {
+                return std::fs::read(turn_dir.join(&entry.backup)).ok();
+            }
+        }
+        None
+    }
 }
 
-fn git_modified_paths(runner: &dyn Runner, project: &Path) -> Vec<PathBuf> {
+pub(crate) fn git_modified_paths(runner: &dyn Runner, project: &Path) -> Vec<PathBuf> {
     let args = vec![
         "status".to_owned(),
         "--porcelain=v1".to_owned(),
