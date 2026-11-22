@@ -397,6 +397,32 @@ mod tests {
         assert_eq!(collect(&["`", "literal`"]), "`literal`");
     }
 
+    // odd/tasks/chat-envelope-direct-apis-spend-prompt.md S1: the model wrote the same step twice, back to back.
+    #[test]
+    fn a_reply_that_holds_two_envelopes_is_read_as_its_first_one() {
+        let twice = concat!(
+            r#"{"calls":[{"args":{"fetch":false,"folder":"C:\\Users\\diego\\Aether"},"tool":"git_status"},{"args":{"folder":"C:\\Users\\diego\\Aether","pattern":"deepseek"},"tool":"search"}],"say":"Voy a revisar el estado del repositorio."}"#,
+            "\n\n",
+            r#"{"say":"Voy a revisar el estado del repositorio y localizar el código.","calls":[{"tool":"git_status","args":{"fetch":false}}]}"#,
+        );
+        let reply = parse_reply(twice);
+        assert_eq!(reply.say, "Voy a revisar el estado del repositorio.", "the words of the first envelope, never the raw text");
+        assert_eq!(reply.calls.iter().map(|c| c.tool.as_str()).collect::<Vec<_>>(), ["git_status", "search"], "its calls run once");
+        assert!(!leaked_native_tools(twice), "two envelopes are a repeated step, not native tool markup");
+        // Inside a fence too, and with prose that has a brace after the envelope.
+        assert_eq!(parse_reply(&format!("```json\n{twice}\n```")).calls.len(), 2);
+        assert_eq!(parse_reply("{\"say\":\"Hola\"}\nfin {x}").say, "Hola");
+    }
+
+    #[test]
+    fn a_single_envelope_and_a_reply_that_is_not_one_are_read_as_before() {
+        assert_eq!(parse_reply("antes {\"say\":\"Hola\",\"calls\":[]} después").say, "Hola");
+        // Not the JSON we asked for: still what the model wanted to say, whole.
+        for raw in ["{\"say\":\"cortado", "usa {x} y {y} tal cual", "{\"say\":\"Línea.\n\nOtra.\"}"] {
+            assert_eq!(parse_reply(raw).say, raw, "{raw}");
+        }
+    }
+
     #[test]
     fn streams_plain_text_when_model_skips_json_envelope() {
         assert_eq!(collect(&["  Hola ", "mundo"]), "  Hola mundo");

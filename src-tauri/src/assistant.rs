@@ -925,11 +925,23 @@ struct RawAnswer {
     #[serde(default)] #[allow(dead_code)] proposal: Option<serde_json::Value>,
 }
 
+/// The JSON object of a reply, without its fence or the words around it. A model that repeats itself writes the object
+/// twice, back to back: the payload is then the first complete one, never both (which no parser reads).
 pub(crate) fn json_payload(response: &str) -> &str {
     let t = response.trim();
     let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
     let t = t.trim().strip_suffix("```").unwrap_or(t).trim();
-    match (t.find('{'), t.rfind('}')) { (Some(a), Some(b)) if b > a => &t[a..=b], _ => t }
+    let Some(a) = t.find('{') else { return t };
+    if let Some(first) = first_json_value(&t[a..]) { return first; }
+    // Not a complete object: the widest slice, for a caller that reads a broken one leniently.
+    match t.rfind('}') { Some(b) if b > a => &t[a..=b], _ => t }
+}
+
+/// The first complete JSON value `text` starts with, if it starts with one; whatever follows it is left out.
+pub(crate) fn first_json_value(text: &str) -> Option<&str> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde::de::IgnoredAny>();
+    values.next()?.ok()?;
+    text.get(..values.byte_offset())
 }
 
 /// A valid JSON answer can still cite things that do not exist: references are checked here.

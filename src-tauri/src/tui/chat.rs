@@ -508,7 +508,9 @@ pub(super) fn say_text(raw: &str) -> String {
     let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
     let t = t.trim().strip_suffix("```").unwrap_or(t).trim();
     if t.starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(t) {
+        // A turn kept from a model that wrote its envelope twice: the first one is the answer, as the engine reads it.
+        let first = crate::assistant::first_json_value(t).unwrap_or(t);
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(first) {
             if let Some(say) = map.get("say").and_then(|v| v.as_str()) {
                 return say.trim().to_owned();
             }

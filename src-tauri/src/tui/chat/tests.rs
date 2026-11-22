@@ -387,6 +387,18 @@ fn the_options_of_a_reply_are_never_shown_as_text_whole_or_broken() {
 }
 
 #[test]
+fn a_stored_reply_that_holds_two_envelopes_shows_the_say_of_the_first_and_no_braces() {
+    // odd/tasks/chat-envelope-direct-apis-spend-prompt.md S1: what an older turn kept when the model repeated its step.
+    let twice = "{\"calls\":[{\"args\":{\"fetch\":false},\"tool\":\"git_status\"}],\"say\":\"Voy a revisar el repositorio.\"}\n\n{\"say\":\"Voy a revisar el repositorio y el chat.\",\"calls\":[{\"tool\":\"git_status\",\"args\":{}}]}";
+    assert_eq!(say_text(twice), "Voy a revisar el repositorio.");
+    let mut log = Log::default();
+    log.apply(&say(twice, true));
+    let all = plain(&rows(&log, 60, 20)).join("\n");
+    assert!(all.contains("Voy a revisar el repositorio."), "{all}");
+    assert!(!all.contains('{') && !all.contains('}') && !all.contains("calls"), "{all}");
+}
+
+#[test]
 fn ordinary_text_is_never_rewritten_by_the_json_clean_up() {
     for text in ["Hola.", "usa {x} y \"y\" tal cual", "dice \"hola\"", "{no es json"] {
         assert_eq!(say_text(text), text);
