@@ -21,10 +21,8 @@ use std::collections::BTreeMap;
 
 /// Partial-cell glyphs for eighth-block progress bars (matching `tui/quota.rs`).
 const EIGHTHS: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
-/// Width of cache hit progress bars in cells.
+/// Base width of cache hit progress bars in cells (scales up on wider chat panels).
 const BAR_CELLS: usize = 10;
-/// Maximum card width in terminal cells so the card stays scannable on ultra-wide screens.
-const CARD_MAX_WIDTH: usize = 82;
 /// Left margin matching `chat::MARGIN`.
 const MARGIN: usize = 1;
 
@@ -288,7 +286,7 @@ impl UsageCard {
 
 /// Renders Prototipo A ("Carta Estelar Inline") as styled `ratatui` lines fitted to `inner` cells.
 pub(in crate::tui) fn render(card: &UsageCard, inner: usize) -> Vec<Line<'static>> {
-    let card_w = inner.min(CARD_MAX_WIDTH).max(20).min(inner.max(1));
+    let card_w = inner.max(1);
     let pad_x = if card_w >= 38 { 2 } else { 1 };
     // Inside width between `│` + pad_x and pad_x + `│`.
     let body_w = card_w.saturating_sub(2 + pad_x * 2).max(1);
@@ -374,7 +372,6 @@ fn render_hero(card: &UsageCard, body_w: usize, pad_x: usize, out: &mut Vec<Line
     };
     let tokens_sub = hero_tokens_sub(card);
 
-    let cache_bar_spans = cache_bar(card.global_cache_hit_bps, BAR_CELLS);
     let cache_pct_span = cache_pct_label(card.global_cache_hit_bps);
     let cache_sub = if card.global_cache_pairs > 0 {
         format!("{}/{} pares válidos", card.global_cache_pairs, card.total_calls)
@@ -383,10 +380,12 @@ fn render_hero(card: &UsageCard, body_w: usize, pad_x: usize, out: &mut Vec<Line
     };
 
     if body_w >= 62 {
-        // 3 balanced columns: Cost (22), Tokens (24), Cache Hit (rest).
-        let c1 = 22usize;
-        let c2 = 24usize;
+        // 3 balanced proportional columns across the full available chat width.
+        let c1 = body_w / 3;
+        let c2 = body_w / 3;
         let c3 = body_w.saturating_sub(c1 + c2);
+        let hero_bar_w = c3.saturating_sub(7).clamp(BAR_CELLS, 20);
+        let cache_bar_spans = cache_bar(card.global_cache_hit_bps, hero_bar_w);
 
         // Row 1: Column headers.
         let mut h = Vec::new();
@@ -417,6 +416,7 @@ fn render_hero(card: &UsageCard, body_w: usize, pad_x: usize, out: &mut Vec<Line
         push_col(&mut s, vec![Span::styled(cache_sub, surface().fg(theme::MUTED))], c3);
         out.push(card_line(s, body_w, pad_x));
     } else {
+        let cache_bar_spans = cache_bar(card.global_cache_hit_bps, BAR_CELLS);
         // Compact stacked hero for narrower panes.
         out.push(card_line(
             vec![
@@ -518,7 +518,7 @@ fn render_provider_row(row: &ProviderRow, body_w: usize, pad_x: usize, out: &mut
     // Second line: `  Caché  ███████▍░░  74%   18.2k hit · 6.3k miss · 3.2k out`
     let detail = provider_token_detail(row);
     let mut line2 = vec![Span::styled("  Caché  ", surface().fg(theme::MUTED))];
-    let bar_w = if body_w >= 46 { BAR_CELLS } else { 6 };
+    let bar_w = if body_w >= 96 { 16 } else if body_w >= 46 { BAR_CELLS } else { 6 };
     line2.extend(cache_bar(row.cache_hit_bps, bar_w));
     line2.push(Span::styled(" ", surface()));
     line2.push(cache_pct_label(row.cache_hit_bps));
@@ -1158,6 +1158,10 @@ mod tests {
         for line in &narrow_lines {
             assert!(line.width() <= 41, "line exceeded narrow width: {}", line.width());
         }
+
+        // Wide chat panel fills the full available inner width instead of capping at 82 cells.
+        let wide_lines = render(&card, 128);
+        assert_eq!(wide_lines[1].width(), 129, "top border should span full inner width + 1 margin");
     }
 
     #[test]
