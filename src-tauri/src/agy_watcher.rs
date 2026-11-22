@@ -10,6 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const MAX_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+const MAX_BRIDGE_MAP_BYTES: u64 = 1024 * 1024;
 const MAX_HISTORY_TAIL_BYTES: u64 = 512 * 1024;
 const MAX_DISCOVERED: usize = 4096;
 const MAX_FOLLOWED: usize = 150;
@@ -60,6 +61,38 @@ pub fn default_roots() -> Vec<PathBuf> {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from).unwrap_or_default().join(".gemini/antigravity-cli")
     }).join("brain")]
+}
+/// Where the pi Antigravity bridge records which agy conversation backs each pi session
+/// (`sid:<pi-session>@acp` → `conversationId`): `<base>/antigravity-bridge/sessions.json` for every Gentle Shell base
+/// whose `sessions` (or `gentle-agents/sessions`) root is watched.
+pub fn bridge_maps(pi_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in pi_roots {
+        if root.file_name().and_then(|s| s.to_str()) != Some("sessions") { continue; }
+        let Some(mut base) = root.parent() else { continue; };
+        if base.file_name().and_then(|s| s.to_str()) == Some("gentle-agents") {
+            let Some(p) = base.parent() else { continue; };
+            base = p;
+        }
+        let map = base.join("antigravity-bridge").join("sessions.json");
+        if !out.contains(&map) { out.push(map); }
+    }
+    out
+}
+/// Conversation ids the bridge maps to pi sessions (bounded; a missing or malformed map lists none).
+fn read_bridge_mirrors(maps: &[PathBuf]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for map in maps {
+        if !controlled_file(map) || std::fs::metadata(map).map_or(true, |m| m.len() > MAX_BRIDGE_MAP_BYTES) { continue; }
+        let Ok(text) = std::fs::read_to_string(map) else { continue; };
+        let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(&text) else { continue; };
+        for entry in entries.values().take(MAX_DISCOVERED) {
+            if let Some(id) = entry["conversationId"].as_str().map(str::trim).filter(|s| crate::agy_session::safe_conv_id(s)) {
+                out.insert(id.to_owned());
+            }
+        }
+    }
+    out
 }
 fn controlled_file(path: &Path) -> bool {
     path.ancestors().take(4).all(|p| std::fs::symlink_metadata(p)
@@ -133,6 +166,8 @@ pub struct AgyWatcher {
     sink: Sink,
     capture: Arc<AtomicBool>,
     roots: Vec<PathBuf>,
+    /// `bridge_maps`: conversations listed there back a pi session and are never emitted.
+    bridge: Vec<PathBuf>,
     files: Mutex<HashMap<PathBuf, Followed>>,
     parked: Mutex<HashMap<PathBuf, Followed>>,
     known: Mutex<HashSet<PathBuf>>,
@@ -143,7 +178,11 @@ pub struct AgyWatcher {
 }
 impl AgyWatcher {
     pub fn new(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
-        let me = Arc::new(Self { sink, capture, roots, files: Mutex::new(HashMap::new()), parked: Mutex::new(HashMap::new()), known: Mutex::new(HashSet::new()), replay: Mutex::new(HashSet::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false) });
+        Self::with_bridge(sink, capture, roots, Vec::new())
+    }
+    /// Like `new`, also reading the pi bridge's session maps (`bridge_maps`).
+    pub fn with_bridge(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>, bridge: Vec<PathBuf>) -> Arc<Self> {
+        let me = Arc::new(Self { sink, capture, roots, bridge, files:Mutex::new(HashMap::new()), parked: Mutex::new(HashMap::new()), known: Mutex::new(HashSet::new()), replay: Mutex::new(HashSet::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false) });
         me.scan(); // Snapshot existing transcripts at EOF before returning to the caller.
         me
     }
@@ -173,10 +212,12 @@ impl AgyWatcher {
     /// evidence at/before a known session end. The desktop keeps its explicit replay policy.
     pub(crate) fn replay_recent_history(&self, memory: &crate::persistence::Memory) {
         let (default_model, workspaces) = read_agy_defaults(&self.roots);
+        let mirrors = read_bridge_mirrors(&self.bridge);
         let mut files = self.files.lock().unwrap();
         let spawned: HashMap<_, _> = files.values().flat_map(|f| f.parser.spawned().iter())
             .map(|(k, v)| (k.clone(), v.clone())).collect();
         for (path, f) in files.iter_mut() {
+            if mirrors.contains(&f.conversation) { f.parser.hide(); }
             if f.replayed || f.last_len > MAX_REPLAY_BYTES || !controlled_file(path) { continue; }
             // Complete the startup snapshot: Cursor::poll is bounded to 4 MiB per call.
             while f.cursor.offset() < f.last_len {
@@ -186,6 +227,7 @@ impl AgyWatcher {
             }
             f.history_until = f.cursor.offset();
             f.replayed = true;
+            if f.parser.is_hidden() { continue; }
             // Prime the live parser too: otherwise its next poll emits a synthetic metadata
             // SessionStart at the current time for an entirely historical child.
             if let Some(meta) = spawned.get(&f.conversation) { let _ = f.parser.attach_meta(meta, 0); }
@@ -276,16 +318,20 @@ impl AgyWatcher {
             if let Some(path) = oldest { parked.remove(&path); } else { break; }
         }
         *known = discovered.into_iter().map(|d| d.0).collect();
+        let mirrors = read_bridge_mirrors(&self.bridge);
         for f in files.values_mut() {
             f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
+            if mirrors.contains(&f.conversation) { f.parser.hide(); }
         }
     }
     pub fn follow_once(&self) {
         let (default_model, workspaces) = read_agy_defaults(&self.roots);
+        let mirrors = read_bridge_mirrors(&self.bridge);
         let replay = self.replay.lock().unwrap().clone();
         let mut files = self.files.lock().unwrap();
         let mut spawned: HashMap<String, AgySubagentMeta> = HashMap::new();
         for f in files.values_mut() {
+            if mirrors.contains(&f.conversation) { f.parser.hide(); }
             f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
             for (k, v) in f.parser.spawned() {
                 spawned.insert(k.clone(), v.clone());
@@ -315,7 +361,9 @@ impl AgyWatcher {
                     && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()))
                 {
                     f.replayed = true;
-                    replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
+                    if !f.parser.is_hidden() {
+                        replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
+                    }
                 }
                 let mut held_meta: Option<crate::model::AgentEvent> = None;
                 let now = now_ms();
@@ -372,7 +420,10 @@ impl AgyWatcher {
                     let next_pid = pf.parser.parent_session_id().map(str::to_owned);
                     if !pf.replayed && pf.history_until > 0 {
                         pf.replayed = true;
-                        ancestors.push((p_path.clone(), pf.conversation.clone(), pf.history_until, spawned.get(&pf.conversation).cloned()));
+                        // A mirror parent is shown through its pi session, never replayed here.
+                        if !pf.parser.is_hidden() {
+                            ancestors.push((p_path.clone(), pf.conversation.clone(), pf.history_until, spawned.get(&pf.conversation).cloned()));
+                        }
                     }
                     cursor_pid = next_pid;
                 }
@@ -802,5 +853,87 @@ mod tests {
                 && e.effort.as_deref() == Some("high")
         }));
         let _ = std::fs::remove_dir_all(&agy_dir);
+    }
+
+    /// `YYYY-MM-DDTHH:MM:SSZ` for a Unix time in ms (civil-from-days), so fixtures can be recent.
+    fn iso(ms: u64) -> String {
+        let secs = ms / 1000;
+        let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    }
+
+    #[test]
+    fn pi_bridge_mirrors_are_never_emitted_on_any_path() {
+        let base = std::env::temp_dir().join(format!("agy-bridge-{}", uuid::Uuid::new_v4()));
+        let root = base.join("brain");
+        let agent = base.join("gentle-shell/agent");
+        let pi_roots = vec![agent.join("sessions"), agent.join("gentle-agents").join("sessions")];
+        let maps = bridge_maps(&pi_roots);
+        assert_eq!(maps, vec![agent.join("antigravity-bridge").join("sessions.json")], "one map per Gentle Shell base");
+        std::fs::create_dir_all(agent.join("antigravity-bridge")).unwrap();
+        std::fs::write(&maps[0], r#"{
+  "sid:01a2052b-ca41-7005-9b7e-8d8d9ff5278e@acp": {"conversationId": "old-mapped", "lastStepIdx": -1, "lastMessageCount": 263},
+  "sid:01a20573-f01e-72c1-83a3-c2060bad3405@acp": {"conversationId": "new-mapped", "lastStepIdx": -1, "lastMessageCount": 10}
+}"#).unwrap();
+        let now = now_ms();
+        assert!(crate::timeutil::parse_iso_ms(&iso(now)).is_some_and(|t| t.abs_diff(now) < 1000), "fixture clock");
+        let at = iso(now - 60_000);
+        let user = |step: u64, text: &str| serde_json::json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":at,"content":text}).to_string();
+        let marked = user(0, "<USER_REQUEST>\n[The following is the system prompt of the pi session that spawned this conversation: operating instructions plus project context (AGENTS.md files). Apply it for this whole conversation.]\n\nYou are a coding assistant running inside pi.\n[END SYSTEM PROMPT]\n\n---\n\nSpec: odd/tasks/aether-autonomy.md, T0a, S0\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>");
+        let path = |id: &str| root.join(id).join(".system_generated/logs/transcript.jsonl");
+        let write = |id: &str, lines: &[String]| {
+            let p = path(id);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        };
+        let append = |id: &str, line: &str| writeln!(std::fs::OpenOptions::new().append(true).open(path(id)).unwrap(), "{line}").unwrap();
+        write("old-marked", &[marked.clone()]);
+        write("old-mapped", &[user(0, "Spec: odd/tasks/aether-autonomy.md, T1")]); // a bridge that sends no system prompt
+        write("old-plain", &[user(0, "explain this repo")]);
+        let ids = |events: &[AgentEvent]| events.iter().map(|e| e.session_id.clone()).collect::<HashSet<_>>();
+        let mirrors = ["agy:old-marked", "agy:old-mapped", "agy:new-marked", "agy:new-mapped"];
+
+        // Headless startup replay of recent evidence.
+        let seen = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = seen.clone();
+        let headless = AgyWatcher::with_bridge(Arc::new(move |e| copy.lock().unwrap().push(e)),
+            Arc::new(AtomicBool::new(true)), vec![root.clone()], maps.clone());
+        headless.replay_recent_history(&crate::persistence::Memory::open_in_memory().unwrap());
+        assert_eq!(ids(&seen.lock().unwrap()), HashSet::from(["agy:old-plain".to_owned()]), "only the ordinary conversation replays");
+        headless.stop();
+
+        // Desktop: hosted replay, live discovery, growth, and a native child's ancestor replay.
+        let seen = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = seen.clone();
+        let w = AgyWatcher::with_bridge(Arc::new(move |e| copy.lock().unwrap().push(e)),
+            Arc::new(AtomicBool::new(true)), vec![root.clone()], maps);
+        w.replay_history(["agy:old-marked".to_owned(), "agy:old-plain".to_owned()]);
+        w.scan(); w.follow_once();
+        std::thread::sleep(Duration::from_millis(50));
+        write("new-marked", &[marked.clone()]);
+        write("new-mapped", &[user(0, "Spec: odd/tasks/aether-autonomy.md, T2")]);
+        write("new-plain", &[user(0, "hello")]);
+        write("native-child", &[serde_json::json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE",
+            "content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-22T22:50:34Z sender=old-mapped priority=MESSAGE_PRIORITY_HIGH content=Map codebase\n</SYSTEM_MESSAGE>"}).to_string()]);
+        append("old-marked", &user(7, "Antigravity background task watcher: no writer observed on task-44, task-39 for a while"));
+        append("old-mapped", &user(7, "next step"));
+        w.scan(); w.follow_once(); w.scan(); w.follow_once();
+        let events = seen.lock().unwrap();
+        let emitted = ids(&events);
+        for mirror in mirrors { assert!(!emitted.contains(mirror), "{mirror} is a pi-bridge mirror: {emitted:?}"); }
+        for plain in ["agy:old-plain", "agy:new-plain", "agy:native-child"] { assert!(emitted.contains(plain), "{plain} still shows: {emitted:?}"); }
+        assert!(events.iter().filter(|e| e.session_id == "agy:native-child").all(|e| e.parent_session_id.as_deref() == Some("agy:old-mapped")),
+            "a native subagent of a mirror stays visible and keeps its real parent id");
+        drop(events);
+        w.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
