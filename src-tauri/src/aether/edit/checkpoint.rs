@@ -1,0 +1,402 @@
+//! Per-turn checkpoints, conditional `/undo`, and cumulative ledger reconstruction (§4.4, §2).
+
+use super::{patch, paths, ImpactLedger};
+use crate::aether::workspace::Runner;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+pub(crate) const MAX_FILES_PER_TURN: usize = 10;
+pub(crate) const MAX_BYTES_PER_TURN: u64 = 5 * 1024 * 1024;
+pub(crate) const MAX_TURNS_KEPT: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManifestEntry {
+    pub path: String,
+    pub backup: String,
+    pub hash_before: String,
+    pub hash_after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub turn_id: i64,
+    pub project: String,
+    pub files: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreOutcome {
+    NoCheckpoint,
+    Restored(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreError {
+    ExternallyModified(Vec<PathBuf>),
+    Io(String),
+}
+
+pub(crate) fn hash_file(runner: &dyn Runner, project: &Path, file: &Path) -> Result<String, String> {
+    let file_str = file.to_string_lossy().into_owned();
+    let args = vec![
+        "hash-object".to_owned(),
+        "--no-filters".to_owned(),
+        "--".to_owned(),
+        file_str,
+    ];
+    let (code, out) = runner.run("git", &args, project)?;
+    if code != 0 {
+        return Err(format!(
+            "git hash-object falló (código {code}): {}",
+            out.trim()
+        ));
+    }
+    let hash = out.trim().to_owned();
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("hash inválido de git hash-object: {hash}"));
+    }
+    Ok(hash)
+}
+
+fn sanitize_segment(seg: &str) -> Result<&str, String> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains(['/', '\\', ':', '\0'])
+    {
+        return Err("identificador de conversación inválido para checkpoint".to_owned());
+    }
+    Ok(seg)
+}
+
+fn norm_rel_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{FEFF}').unwrap_or(s)
+}
+
+pub(crate) struct CheckpointStore {
+    root: PathBuf,
+}
+
+impl CheckpointStore {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub(crate) fn default_system() -> Option<Self> {
+        let base = crate::verify::runtime::default_base().or_else(|| {
+            #[cfg(not(windows))]
+            {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                    let p = PathBuf::from(xdg);
+                    if p.is_absolute() {
+                        return Some(p.join("agent-radar"));
+                    }
+                }
+                if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                    let p = PathBuf::from(home);
+                    if p.is_absolute() {
+                        return Some(p.join(".local/share/agent-radar"));
+                    }
+                }
+            }
+            None
+        })?;
+        Some(Self::new(base.join("aether").join("checkpoints")))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn turn_dir(&self, conversation: &str, turn_id: i64) -> Result<PathBuf, String> {
+        let conv = sanitize_segment(conversation)?;
+        if turn_id < 0 {
+            return Err("turn_id inválido para checkpoint".to_owned());
+        }
+        Ok(self.root.join(conv).join(turn_id.to_string()))
+    }
+
+    pub(crate) fn record_before_and_after(
+        &self,
+        project: &Path,
+        conversation: &str,
+        turn_id: i64,
+        rel_path: &Path,
+        original_bytes: &[u8],
+        hash_before: String,
+        hash_after: String,
+    ) -> Result<(), String> {
+        let conv = sanitize_segment(conversation)?;
+        let turn_dir = self.turn_dir(conv, turn_id)?;
+        std::fs::create_dir_all(&turn_dir)
+            .map_err(|e| format!("no se pudo crear directorio de checkpoint: {e}"))?;
+
+        let manifest_path = turn_dir.join("manifest.json");
+        let mut manifest = if manifest_path.exists() {
+            let raw = std::fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("no se pudo leer manifest de checkpoint: {e}"))?;
+            serde_json::from_str::<Manifest>(&raw)
+                .map_err(|e| format!("manifest de checkpoint corrupto: {e}"))?
+        } else {
+            Manifest {
+                turn_id,
+                project: project.to_string_lossy().into_owned(),
+                files: Vec::new(),
+            }
+        };
+
+        let key = norm_rel_key(paths::relative_to_project(project, rel_path));
+        if let Some(existing) = manifest
+            .files
+            .iter_mut()
+            .find(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key)))
+        {
+            existing.hash_after = hash_after;
+        } else {
+            if manifest.files.len() + 1 > MAX_FILES_PER_TURN {
+                return Err(format!(
+                    "el checkpoint excede el límite de {MAX_FILES_PER_TURN} archivos por turno"
+                ));
+            }
+            let existing_bytes: u64 = manifest
+                .files
+                .iter()
+                .map(|e| {
+                    std::fs::metadata(turn_dir.join(&e.backup))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                })
+                .sum();
+            if existing_bytes.saturating_add(original_bytes.len() as u64) > MAX_BYTES_PER_TURN {
+                return Err(format!(
+                    "el checkpoint excede el límite de {} MiB por turno",
+                    MAX_BYTES_PER_TURN / (1024 * 1024)
+                ));
+            }
+
+            let backup_name = format!("file_{}.bak", manifest.files.len());
+            patch::write_atomic(&turn_dir.join(&backup_name), original_bytes)?;
+            manifest.files.push(ManifestEntry {
+                path: key,
+                backup: backup_name,
+                hash_before,
+                hash_after,
+            });
+        }
+
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("no se pudo serializar manifest de checkpoint: {e}"))?;
+        patch::write_atomic(&manifest_path, json.as_bytes())?;
+
+        self.prune_old_turns(conv);
+        Ok(())
+    }
+
+    fn prune_old_turns(&self, conv: &str) {
+        let conv_dir = self.root.join(conv);
+        let Ok(entries) = std::fs::read_dir(&conv_dir) else {
+            return;
+        };
+        let mut turns: Vec<(i64, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let id = e.file_name().to_string_lossy().parse::<i64>().ok()?;
+                Some((id, path))
+            })
+            .collect();
+        if turns.len() <= MAX_TURNS_KEPT {
+            return;
+        }
+        turns.sort_by_key(|(id, _)| *id);
+        let remove_count = turns.len() - MAX_TURNS_KEPT;
+        for (_, dir) in turns.into_iter().take(remove_count) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub(crate) fn restore_turn(
+        &self,
+        runner: &dyn Runner,
+        conversation: &str,
+        turn_id: i64,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        let turn_dir = self
+            .turn_dir(conversation, turn_id)
+            .map_err(RestoreError::Io)?;
+        let manifest_path = turn_dir.join("manifest.json");
+        if !manifest_path.exists() {
+            return Ok(RestoreOutcome::NoCheckpoint);
+        }
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| RestoreError::Io(format!("no se pudo leer manifest: {e}")))?;
+        let manifest: Manifest = serde_json::from_str(&raw)
+            .map_err(|e| RestoreError::Io(format!("manifest corrupto: {e}")))?;
+
+        let project = PathBuf::from(&manifest.project);
+        let mut externally_modified = Vec::new();
+        for entry in &manifest.files {
+            let rel = Path::new(&entry.path);
+            let abs = project.join(rel);
+            let current_hash = if abs.is_file() {
+                hash_file(runner, &project, rel).ok()
+            } else {
+                None
+            };
+            if current_hash.as_deref() != Some(entry.hash_after.as_str()) {
+                externally_modified.push(PathBuf::from(&entry.path));
+            }
+        }
+        if !externally_modified.is_empty() {
+            return Err(RestoreError::ExternallyModified(externally_modified));
+        }
+
+        let mut restored = Vec::with_capacity(manifest.files.len());
+        for entry in &manifest.files {
+            let backup_bytes = std::fs::read(turn_dir.join(&entry.backup))
+                .map_err(|e| RestoreError::Io(format!("no se pudo leer backup {}: {e}", entry.path)))?;
+            let target = project.join(&entry.path);
+            patch::write_atomic(&target, &backup_bytes).map_err(RestoreError::Io)?;
+            restored.push(PathBuf::from(&entry.path));
+        }
+
+        let _ = std::fs::remove_dir_all(&turn_dir);
+        Ok(RestoreOutcome::Restored(restored))
+    }
+
+    pub(crate) fn reconstruct_ledger(
+        &self,
+        runner: &dyn Runner,
+        project: &Path,
+        conversation: &str,
+    ) -> ImpactLedger {
+        let mut ledger = ImpactLedger::default();
+        let Ok(conv) = sanitize_segment(conversation) else {
+            return ledger;
+        };
+        let conv_dir = self.root.join(conv);
+        let Ok(entries) = std::fs::read_dir(&conv_dir) else {
+            return ledger;
+        };
+
+        let mut turns: Vec<(i64, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let id = e.file_name().to_string_lossy().parse::<i64>().ok()?;
+                Some((id, path))
+            })
+            .collect();
+        turns.sort_by_key(|(id, _)| *id);
+
+        // Oldest -> newest: retain the earliest backup per modified file for this project.
+        let mut earliest: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (_, turn_dir) in turns {
+            let manifest_path = turn_dir.join("manifest.json");
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) else {
+                continue;
+            };
+            if !paths::same_rel_path(Path::new(&manifest.project), project) {
+                continue;
+            }
+            for entry in manifest.files {
+                let rel = PathBuf::from(&entry.path);
+                if !earliest
+                    .iter()
+                    .any(|(existing, _)| paths::same_rel_path(existing, &rel))
+                {
+                    earliest.push((rel, turn_dir.join(&entry.backup)));
+                }
+            }
+        }
+
+        if earliest.is_empty() {
+            return ledger;
+        }
+
+        let dirty_paths = git_modified_paths(runner, project);
+        for (rel, backup_path) in earliest {
+            if !dirty_paths
+                .iter()
+                .any(|d| paths::same_rel_path(d, &rel))
+            {
+                continue;
+            }
+            let Ok(backup_raw) = std::fs::read_to_string(&backup_path) else {
+                continue;
+            };
+            let Ok(current_raw) = std::fs::read_to_string(project.join(&rel)) else {
+                continue;
+            };
+            let changed = patch::count_changed_lines_between(
+                strip_bom(&backup_raw),
+                strip_bom(&current_raw),
+            );
+            if changed > 0 {
+                ledger.record(rel, changed);
+            }
+        }
+
+        ledger
+    }
+
+    pub(crate) fn aether_modified_paths(
+        &self,
+        runner: &dyn Runner,
+        project: &Path,
+        conversation: &str,
+    ) -> BTreeSet<PathBuf> {
+        self.reconstruct_ledger(runner, project, conversation)
+            .files
+            .into_keys()
+            .collect()
+    }
+}
+
+fn git_modified_paths(runner: &dyn Runner, project: &Path) -> Vec<PathBuf> {
+    let args = vec![
+        "status".to_owned(),
+        "--porcelain=v1".to_owned(),
+        "-z".to_owned(),
+        "--untracked-files=no".to_owned(),
+    ];
+    let Ok((code, out)) = runner.run("git", &args, project) else {
+        return Vec::new();
+    };
+    if code != 0 || out.is_empty() {
+        return Vec::new();
+    }
+    let sep = if out.contains('\0') { '\0' } else { '\n' };
+    let mut paths = Vec::new();
+    let mut skip_next = false;
+    for rec in out.split(sep) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if rec.len() <= 3 {
+            continue;
+        }
+        let status = &rec.as_bytes()[..2];
+        if status[0] == b'R' || status[0] == b'C' {
+            skip_next = true;
+        }
+        paths.push(PathBuf::from(&rec[3..]));
+    }
+    paths
+}

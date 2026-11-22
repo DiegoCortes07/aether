@@ -522,3 +522,76 @@ fn path_guards_refuse_device_names_with_spaces_before_dot_and_curdir_only_paths(
         );
     }
 }
+
+#[test]
+fn advisories_verbatim_prefix_full_binary_scan_and_path_normalization() {
+    // 1. Verbatim \\?\ project prefix matches non-verbatim absolute proposal path.
+    let ctx_verbatim = GateContext::new(r"\\?\C:\work\demo", Tier::InPlace);
+    let ledger = ImpactLedger::default();
+    assert_eq!(
+        check(
+            &ctx_verbatim,
+            &ledger,
+            &Proposal::edit(r"C:\work\demo\src\lib.rs", 5)
+        ),
+        Verdict::Allow(Tier::InPlace)
+    );
+    assert_eq!(
+        paths::relative_to_project(
+            Path::new(r"\\?\C:\work\demo"),
+            Path::new(r"C:\work\demo\src\lib.rs")
+        ),
+        Path::new(r"src\lib.rs")
+    );
+
+    // 2. NUL byte past 8192 bytes is still detected as binary.
+    let mut big = vec![b'a'; 9000];
+    big[8500] = 0;
+    assert!(paths::is_binary_bytes(&big));
+
+    // 3. Absolute user_dirty and absolute ledger.files normalize against ctx.project.
+    let mut dirty = BTreeSet::new();
+    dirty.insert(PathBuf::from(r"C:\work\demo\src\dirty.rs"));
+    let ctx_dirty = GateContext::new(r"\\?\C:\work\demo", Tier::InPlace).with_user_dirty(dirty);
+    assert_eq!(
+        check(&ctx_dirty, &ledger, &Proposal::edit("src/dirty.rs", 1)),
+        Verdict::Refuse(Reason::DirtyTree)
+    );
+
+    let mut abs_ledger = ImpactLedger::default();
+    abs_ledger.record(r"C:\work\demo\src\lib.rs", 12);
+    assert_eq!(
+        check(&ctx_verbatim, &abs_ledger, &Proposal::edit("src/lib.rs", 15)),
+        Verdict::Allow(Tier::InPlace)
+    );
+    assert_eq!(
+        check(&ctx_verbatim, &abs_ledger, &Proposal::edit("src/other.rs", 1)),
+        Verdict::Escalate(Tier::Delegate, Reason::Budget)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn advisory_in_project_symlink_to_escalated_file_cannot_bypass_3_2() {
+    use std::os::windows::fs::symlink_file;
+
+    let root = temp_dir("symlink_3_2");
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let link = src.join("alias.txt");
+    if symlink_file(root.join("Cargo.toml"), &link).is_err() {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+
+    let (_, canon_rel) = paths::validate_existing_file_with_rel(&root, Path::new("src/alias.txt"))
+        .expect("in-project symlink should resolve");
+    let ctx = GateContext::new(&root, Tier::InPlace);
+    assert_eq!(
+        check(&ctx, &ImpactLedger::default(), &Proposal::edit(canon_rel, 1)),
+        Verdict::Escalate(Tier::Delegate, Reason::Category)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

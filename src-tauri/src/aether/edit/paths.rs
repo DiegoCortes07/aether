@@ -55,10 +55,19 @@ fn norm_components(path: &Path) -> Vec<String> {
             Component::RootDir => Some("/".to_owned()),
             Component::Prefix(p) => {
                 let s = p.as_os_str().to_string_lossy();
+                let s = if let Some(rest) = s.strip_prefix("\\\\?\\") {
+                    if rest.starts_with("UNC\\") || rest.starts_with("unc\\") {
+                        s.as_ref()
+                    } else {
+                        rest
+                    }
+                } else {
+                    s.as_ref()
+                };
                 if cfg!(windows) {
                     Some(s.to_lowercase())
                 } else {
-                    Some(s.into_owned())
+                    Some(s.to_owned())
                 }
             }
         })
@@ -78,8 +87,13 @@ pub(crate) fn relative_to_project<'a>(project: &Path, target: &'a Path) -> &'a P
     let tgt_comps = norm_components(target);
     if !proj_comps.is_empty() && tgt_comps.starts_with(&proj_comps) {
         let mut rem = target.components();
-        for _ in project.components() {
-            rem.next();
+        let mut remaining = proj_comps.len();
+        while remaining > 0 {
+            match rem.next() {
+                Some(Component::CurDir) => continue,
+                Some(_) => remaining -= 1,
+                None => break,
+            }
         }
         rem.as_path()
     } else {
@@ -151,7 +165,7 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
 
 /// Rejects NUL bytes and non-UTF-8 content per §3.1.
 pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
-    bytes.iter().take(8192).any(|&b| b == 0) || std::str::from_utf8(bytes).is_err()
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
 /// Detects generated-file markers in the first 5 lines (§3.2).
@@ -254,6 +268,16 @@ pub(crate) fn is_escalated_category(path: &Path) -> bool {
 /// Note: hardlinks cannot be reliably distinguished from regular files without platform-specific
 /// file-index/inode checks and are treated as normal files (known limitation).
 pub(crate) fn validate_existing_file_on_disk(project: &Path, rel: &Path) -> Result<PathBuf, Reason> {
+    validate_existing_file_with_rel(project, rel).map(|(canon_file, _)| canon_file)
+}
+
+/// Validates an existing file on disk and returns `(canonical_file, canonical_rel_path)`
+/// stripped from `canonicalize(project)` so in-project symlinks pointing to escalated files
+/// (e.g. `Cargo.toml`, `build.rs`) cannot bypass §3.2.
+pub(crate) fn validate_existing_file_with_rel(
+    project: &Path,
+    rel: &Path,
+) -> Result<(PathBuf, PathBuf), Reason> {
     if let PathGuard::Refuse(r) = classify_write_path(project, rel) {
         return Err(r);
     }
@@ -273,19 +297,19 @@ pub(crate) fn validate_existing_file_on_disk(project: &Path, rel: &Path) -> Resu
         return Err(Reason::Path);
     }
 
-    if let Ok(inside) = canon_file.strip_prefix(&canon_project) {
-        if denied_anywhere(inside) {
-            return Err(Reason::Secret);
-        }
-        for comp in inside.components() {
-            if let Component::Normal(n) = comp {
-                let s = n.to_string_lossy();
-                if secret_dir(&s) || secretish(&s) {
-                    return Err(Reason::Secret);
-                }
+    let inside = canon_file.strip_prefix(&canon_project).map_err(|_| Reason::Path)?;
+    if denied_anywhere(inside) {
+        return Err(Reason::Secret);
+    }
+    for comp in inside.components() {
+        if let Component::Normal(n) = comp {
+            let s = n.to_string_lossy();
+            if secret_dir(&s) || secretish(&s) {
+                return Err(Reason::Secret);
             }
         }
     }
 
-    Ok(canon_file)
+    let rel_inside = inside.to_path_buf();
+    Ok((canon_file, rel_inside))
 }

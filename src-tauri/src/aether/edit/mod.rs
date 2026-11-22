@@ -1,7 +1,13 @@
 //! Bounded autonomy gate, write-path guards, and live-agent detection.
 #![allow(dead_code)] // Phase 0 pure module; T0b/Phase 1 wire callers in aether.rs.
 
+pub mod checkpoint;
+pub mod patch;
 pub mod paths;
+#[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
+mod patch_tests;
 #[cfg(test)]
 mod tests;
 
@@ -171,10 +177,33 @@ impl ImpactLedger {
     /// Projects `(total_files, total_lines)` if `path` were updated to `changed_lines` against its checkpoint.
     /// Existing files in the ledger are replaced rather than double-counted.
     pub(crate) fn project(&self, path: &Path, changed_lines: usize) -> (usize, usize) {
+        self.project_inner(None, path, changed_lines)
+    }
+
+    /// Context-aware variant of [`Self::project`] that normalizes stored paths against `project`.
+    pub(crate) fn project_for(
+        &self,
+        project: &Path,
+        path: &Path,
+        changed_lines: usize,
+    ) -> (usize, usize) {
+        self.project_inner(Some(project), path, changed_lines)
+    }
+
+    fn project_inner(
+        &self,
+        project: Option<&Path>,
+        path: &Path,
+        changed_lines: usize,
+    ) -> (usize, usize) {
+        let norm_target = project.map(|p| paths::relative_to_project(p, path)).unwrap_or(path);
         let mut found = false;
         let mut total_lines = 0usize;
         for (existing, &lines) in &self.files {
-            if paths::same_rel_path(existing, path) {
+            let norm_existing = project
+                .map(|p| paths::relative_to_project(p, existing))
+                .unwrap_or(existing.as_path());
+            if paths::same_rel_path(norm_existing, norm_target) {
                 found = true;
                 total_lines = total_lines.saturating_add(changed_lines);
             } else {
@@ -263,7 +292,7 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
     if ctx
         .user_dirty
         .iter()
-        .any(|d| paths::same_rel_path(d, rel_proposal))
+        .any(|d| paths::same_rel_path(paths::relative_to_project(&ctx.project, d), rel_proposal))
     {
         return Verdict::Refuse(Reason::DirtyTree);
     }
@@ -289,7 +318,8 @@ pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposa
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::LiveAgent);
     }
 
-    let (projected_files, projected_lines) = ledger.project(rel_proposal, proposal.changed_lines);
+    let (projected_files, projected_lines) =
+        ledger.project_for(&ctx.project, rel_proposal, proposal.changed_lines);
     if projected_files > 1 || projected_lines > 20 {
         return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Budget);
     }
