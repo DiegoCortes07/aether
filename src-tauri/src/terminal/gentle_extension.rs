@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 /// The extension as shipped.
 pub const EXTENSION_SOURCE: &str = include_str!("gentle_extension/aether-profile.ts");
-/// A handoff older than this is ignored (and deleted) by the extension.
-pub const HANDOFF_TTL_MS: u64 = 60_000;
+/// A handoff older than this is ignored (and deleted) by the extension, and an ACK published later is never accepted. Gentle Shell
+/// loads all its extensions before `session_start` (9-48 s measured after its session file existed, more under load), so a
+/// launch gets minutes, not seconds. Keep in step with `MAX_AGE_MS` in `aether-profile.ts`.
+pub const HANDOFF_TTL_MS: u64 = 5 * 60_000;
 /// Leftover handoffs (Gentle Shell never started) older than this are swept when a new one is written.
 const SWEEP_AGE_MS: u64 = 10 * 60_000;
 
@@ -225,12 +227,32 @@ mod tests {
         // later (a task held back, a message minutes after), while an ACK published after it never does.
         assert!(binding.verify_at(10 * 60_000).is_ok(), "a timely ACK still confirms a late first input");
         let mut late = valid.clone();
-        late["createdMs"] = serde_json::json!(70_001);
+        late["createdMs"] = serde_json::json!(10_001 + HANDOFF_TTL_MS);
         std::fs::write(&binding.status_path, late.to_string()).unwrap();
-        for now in [70_001, 10 * 60_000] {
+        for now in [10_001 + HANDOFF_TTL_MS, 20 * 60_000] {
             assert_eq!(binding.verify_at(now).unwrap_err().code, "profile_unconfirmed", "an expired launch cannot be revived by a late ACK ({now})");
         }
         assert_eq!(std::fs::read_to_string(cfg.join("profiles.json")).unwrap(), profiles);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_gentle_shell_boot_still_confirms_inside_the_launch_window() {
+        let (dir, env) = dir_env();
+        let cfg = dir.join("gentle-shell/config/gentle-ai");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("profiles.json"), r#"{"profiles":{"codex-only":{"orchestrator":{"model":"openai-codex/sol"}}}}"#).unwrap();
+        let launch = "bbbbbbbb-0000-4000-8000-000000000002";
+        let binding = ProfileBinding::prepare(&env, launch, ID, "codex-only", 10_000).unwrap();
+        let ack = |created: u64| serde_json::json!({"version":1, "launchId":launch, "sessionId":ID, "profile":"codex-only",
+            "createdMs":created, "state":"bound", "modelProfiles":binding.routing});
+        // Gentle Shell was measured binding 9-48 s after its session file existed (before Node and extension loading): a 90 s boot is normal under load.
+        for boot in [48_000, 90_000, HANDOFF_TTL_MS] {
+            std::fs::write(&binding.status_path, ack(10_000 + boot).to_string()).unwrap();
+            assert!(binding.verify_at(10_000 + boot).is_ok(), "an ACK {boot} ms after the launch confirms it");
+        }
+        std::fs::write(&binding.status_path, ack(10_001 + HANDOFF_TTL_MS).to_string()).unwrap();
+        assert_eq!(binding.verify_at(10_001 + HANDOFF_TTL_MS).unwrap_err().code, "profile_unconfirmed", "past the window nothing confirms");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -280,12 +302,12 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(body["profile"], "cheap");
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-        // The real clock fills createdMs, so the extension's 60 s window starts now.
+        // The real clock fills createdMs, so the extension's 5 min window starts now.
         let live = write_handoff(&env, "b1b2c3d4-0000-4000-8000-000000000002", "work").unwrap();
         let created = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(live).unwrap()).unwrap()["createdMs"].as_u64().unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(now.saturating_sub(created) < 5_000);
-        assert_eq!(HANDOFF_TTL_MS, 60_000);
+        assert_eq!(HANDOFF_TTL_MS, 5 * 60_000);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

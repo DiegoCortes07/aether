@@ -63,6 +63,8 @@ pub(crate) fn user_chars(input_bytes: usize) -> usize {
 }
 /// A question left unanswered this long is dropped (the same minute the action tokens live).
 const QUESTION_MS: u64 = 60_000;
+/// The binding deadline extends the 60 s production task wait to match the 5 min launch window.
+const BINDING_WAIT_FACTOR: u32 = 5;
 /// What the card of a typed start with no task adds after what it does.
 const NO_TASK: &str = "sin tarea (se abre en reposo y le escribes tú)";
 
@@ -269,6 +271,7 @@ pub struct Aether {
     runner: Arc<dyn Runner>,
     /// How long to wait for a new agent to be ready for its first instruction.
     task_wait: Duration,
+    binding_wait: Mutex<Duration>,
     stop: Arc<AtomicBool>,
     /// Plan mode (aether-tui-terminal-manager S14): while set, the model's calls may only be `READ_ONLY_TOOLS`; read
     /// at every call, set by the user's client for this run only (never saved).
@@ -658,7 +661,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     /// Wait only while arranging fixtures; production construction and provider turns never call this.
@@ -1665,6 +1668,7 @@ impl Aether {
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let wait = self.task_wait;
+        let binding_wait = *self.binding_wait.lock().unwrap();
         let pace = first_task::Pace::of(wait);
         let epoch = self.epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
@@ -1689,11 +1693,12 @@ impl Aether {
             let mut poll_ms = 20;
             let mut rejected_native: Option<crate::terminal::protocol::SessionInfo> = None;
             let mut recovered_owner = None;
-            while started.elapsed() < wait && !cancelled() {
+            let mut delivery_wait = wait;
+            while started.elapsed() < delivery_wait && !cancelled() {
                 // Bounded backoff while observing readiness, never a replay after a possibly accepted write.
-                std::thread::sleep(Duration::from_millis(poll_ms).min(wait.saturating_sub(started.elapsed())));
+                std::thread::sleep(Duration::from_millis(poll_ms).min(delivery_wait.saturating_sub(started.elapsed())));
                 poll_ms = (poll_ms * 2).min(500);
-                if started.elapsed() >= wait || cancelled() { break; }
+                if started.elapsed() >= delivery_wait || cancelled() { break; }
                 let Ok(list) = term.list() else { continue };
                 let Some(current) = list.iter().find(|s| s.id == hosted) else { continue };
                 if let Some(original) = &rejected_native {
@@ -1741,7 +1746,11 @@ impl Aether {
                 };
                 let typed_at = crate::collector::now_ms();
                 let first = term.write_guarded(&hosted, task.as_bytes(), &owner);
-                if matches!(&first, Err(e) if e.code == "profile_unconfirmed") { unconfirmed = true; continue; }
+                if matches!(&first, Err(e) if e.code == "profile_unconfirmed") {
+                    unconfirmed = true;
+                    delivery_wait = binding_wait;
+                    continue;
+                }
                 // Host find/owner rejection returns not_found before accessing the writer.
                 // Only this first (text) write is safe to retry; Enter and transport/IO
                 // failures remain ambiguous. Re-observe readiness with the same backoff.

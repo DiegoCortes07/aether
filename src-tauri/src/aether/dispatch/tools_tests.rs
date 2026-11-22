@@ -655,6 +655,7 @@ fn delivery_partial_text_without_enter_never_replays_or_starts_watch() {
 #[test]
 fn unconfirmed_binding_withholds_task_and_watch_without_killing_the_terminal() {
     let r = rig();
+    *r.aether.binding_wait.lock().unwrap() = Duration::from_secs(3);
     r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
     *r.host.input_error.lock().unwrap() = Some(crate::terminal::gentle_extension::binding_unconfirmed());
     let watched = Arc::new(AtomicBool::new(false));
@@ -688,6 +689,26 @@ fn a_task_waits_for_the_profile_binding_that_arrives_after_the_agent_looks_ready
     assert!(r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea")) && !r.says().iter().any(|s| s.contains("No se confirmó")), "{:?}", r.says());
     let rows: Vec<String> = r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect();
     assert_eq!(rows, ["ok"], "one row for the one task");
+}
+
+#[test]
+fn a_task_waits_for_the_profile_binding_past_the_normal_task_deadline() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.input_error.lock().unwrap() = Some(crate::terminal::gentle_extension::binding_unconfirmed());
+    r.aether.deliver_then("n1".into(), "exact user task".into(), false, None);
+
+    // The rig's normal task wait is 3 s; the missing binding alone must not expire it.
+    std::thread::sleep(Duration::from_millis(3_600));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.says().iter().any(|s| s.contains("No se confirmó")), "binding wait expired at the normal task deadline: {:?}", r.says());
+
+    *r.host.input_error.lock().unwrap() = None;
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:exact user task", "n1:\r"]);
+    let rows: Vec<String> = r.memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect();
+    assert_eq!(rows, ["ok"], "one row for the one task");
+    assert!(!r.says().iter().any(|s| s.contains("No se confirmó")), "{:?}", r.says());
 }
 
 #[test]
