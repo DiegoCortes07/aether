@@ -1,0 +1,499 @@
+use super::*;
+use crate::terminal::console::{AgentRun, PROGRAM_SHELL};
+use crate::terminal::protocol::{SessionInfo, PROGRAM_TEST_SHELL};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn ctx_in_place() -> GateContext {
+    GateContext::new("C:/work/demo", Tier::InPlace)
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("aether_edit_{name}_{}_{}", std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn reasons_have_exact_codes_and_messages() {
+    let cases = [
+        (Reason::Budget, "budget"),
+        (Reason::Category, "category"),
+        (Reason::LiveAgent, "live_agent"),
+        (Reason::VerificationFailed, "verification_failed"),
+        (Reason::UserAsked, "user_asked"),
+        (Reason::SwitchOff, "switch_off"),
+        (Reason::PlanMode, "plan_mode"),
+        (Reason::ProjectNotAllowed, "project_not_allowed"),
+        (Reason::NotGit, "not_git"),
+        (Reason::NoConversation, "no_conversation"),
+        (Reason::Path, "path"),
+        (Reason::Secret, "secret"),
+        (Reason::Binary, "binary"),
+        (Reason::DirtyTree, "dirty_tree"),
+        (Reason::NoMatch, "no_match"),
+        (Reason::AmbiguousMatch, "ambiguous_match"),
+        (Reason::NoChange, "no_change"),
+        (Reason::ChangedSinceProposal, "changed_since_proposal"),
+        (Reason::DiffTooLarge, "diff_too_large"),
+    ];
+    assert_eq!(cases.len(), 19);
+    for (reason, expected) in cases {
+        assert_eq!(reason.code(), expected);
+        assert!(!reason.message().is_empty(), "empty message for {expected}");
+    }
+}
+
+#[test]
+fn evaluate_ceiling_all_five_t0_reasons_and_in_place() {
+    assert_eq!(
+        evaluate_ceiling(false, false, true, true, true),
+        (Tier::ReadOnly, Some(Reason::SwitchOff))
+    );
+    assert_eq!(
+        evaluate_ceiling(true, true, true, true, true),
+        (Tier::ReadOnly, Some(Reason::PlanMode))
+    );
+    assert_eq!(
+        evaluate_ceiling(true, false, false, true, true),
+        (Tier::ReadOnly, Some(Reason::NoConversation))
+    );
+    assert_eq!(
+        evaluate_ceiling(true, false, true, false, true),
+        (Tier::ReadOnly, Some(Reason::ProjectNotAllowed))
+    );
+    assert_eq!(
+        evaluate_ceiling(true, false, true, true, false),
+        (Tier::ReadOnly, Some(Reason::NotGit))
+    );
+    assert_eq!(
+        evaluate_ceiling(true, false, true, true, true),
+        (Tier::InPlace, None)
+    );
+}
+
+#[test]
+fn gate_allows_in_place_up_to_20_lines_and_escalates_at_21() {
+    let ctx = ctx_in_place();
+    let ledger = ImpactLedger::default();
+
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/main.rs", 10)),
+        Verdict::Allow(Tier::InPlace)
+    );
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/main.rs", 20)),
+        Verdict::Allow(Tier::InPlace)
+    );
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/main.rs", 21)),
+        Verdict::Escalate(Tier::Delegate, Reason::Budget)
+    );
+}
+
+#[test]
+fn gate_escalates_on_second_file_and_recalculates_same_file_without_double_count() {
+    let ctx = ctx_in_place();
+    let mut ledger = ImpactLedger::default();
+    ledger.record("src/lib.rs", 12);
+
+    // Same file recalculated to 18 lines (<= 20) -> Allow(InPlace), not 12 + 18 = 30.
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 18)),
+        Verdict::Allow(Tier::InPlace)
+    );
+
+    // Case-insensitive match on Windows (and slash normalization).
+    #[cfg(windows)]
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("SRC\\LIB.RS", 15)),
+        Verdict::Allow(Tier::InPlace)
+    );
+
+    // Same file recalculated to 21 lines -> Escalate(Budget).
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 21)),
+        Verdict::Escalate(Tier::Delegate, Reason::Budget)
+    );
+
+    // Second distinct file -> Escalate(Budget).
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/other.rs", 1)),
+        Verdict::Escalate(Tier::Delegate, Reason::Budget)
+    );
+}
+
+#[test]
+fn gate_respects_ceiling_and_never_downgrades_tier() {
+    let ro = GateContext::new("C:/work/demo", Tier::ReadOnly)
+        .with_ceiling_reason(Reason::PlanMode);
+    assert_eq!(
+        check(&ro, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 1)),
+        Verdict::Refuse(Reason::PlanMode)
+    );
+
+    let ro_default = GateContext::new("C:/work/demo", Tier::ReadOnly);
+    assert_eq!(
+        check(&ro_default, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 1)),
+        Verdict::Refuse(Reason::SwitchOff)
+    );
+
+    // Tier ordering prevents downgrade.
+    assert!(Tier::ReadOnly < Tier::InPlace);
+    assert!(Tier::InPlace < Tier::Delegate);
+    assert_eq!(no_downgrade(Tier::InPlace, Tier::Delegate), Tier::Delegate);
+    assert_eq!(no_downgrade(Tier::Delegate, Tier::InPlace), Tier::Delegate);
+
+    // Ceiling == Delegate never allows InPlace.
+    let del_ctx = GateContext::new("C:/work/demo", Tier::Delegate);
+    assert_eq!(
+        check(&del_ctx, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 2)),
+        Verdict::Escalate(Tier::Delegate, Reason::Category)
+    );
+
+    // Proposal min_tier == Delegate never allows InPlace.
+    let ctx = ctx_in_place();
+    assert_eq!(
+        check(
+            &ctx,
+            &ImpactLedger::default(),
+            &Proposal::edit("src/lib.rs", 2).with_min_tier(Tier::Delegate)
+        ),
+        Verdict::Escalate(Tier::Delegate, Reason::Category)
+    );
+}
+
+#[test]
+fn gate_escalates_on_user_asked_verification_failed_and_live_agent() {
+    let ctx = ctx_in_place();
+    assert_eq!(
+        check(
+            &ctx,
+            &ImpactLedger::default(),
+            &Proposal::edit("src/lib.rs", 2).with_user_asked(true)
+        ),
+        Verdict::Escalate(Tier::Delegate, Reason::UserAsked)
+    );
+
+    let mut ledger = ImpactLedger::default();
+    ledger.failed_checks = 1;
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 2)),
+        Verdict::Allow(Tier::InPlace)
+    );
+    ledger.failed_checks = 2;
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/lib.rs", 2)),
+        Verdict::Escalate(Tier::Delegate, Reason::VerificationFailed)
+    );
+
+    let live_ctx = ctx_in_place().with_live_agents(vec!["term-1".into()]);
+    assert_eq!(
+        check(&live_ctx, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 2)),
+        Verdict::Escalate(Tier::Delegate, Reason::LiveAgent)
+    );
+}
+
+#[test]
+fn gate_refuses_dirty_tree_and_binary() {
+    let mut dirty = BTreeSet::new();
+    dirty.insert(PathBuf::from("src/lib.rs"));
+    let ctx = ctx_in_place().with_user_dirty(dirty);
+
+    assert_eq!(
+        check(&ctx, &ImpactLedger::default(), &Proposal::edit("src/lib.rs", 2)),
+        Verdict::Refuse(Reason::DirtyTree)
+    );
+    assert_eq!(
+        check(&ctx, &ImpactLedger::default(), &Proposal::edit("src/other.rs", 2)),
+        Verdict::Allow(Tier::InPlace)
+    );
+
+    assert_eq!(
+        check(
+            &ctx_in_place(),
+            &ImpactLedger::default(),
+            &Proposal::edit("src/lib.rs", 2).with_binary(true)
+        ),
+        Verdict::Refuse(Reason::Binary)
+    );
+    assert!(paths::is_binary_bytes(b"abc\x00def"));
+    assert!(paths::is_binary_bytes(&[0xff, 0xfe, 0xfd]));
+    assert!(!paths::is_binary_bytes(b"\xef\xbb\xbfhello\r\n"));
+}
+
+#[test]
+fn path_guards_refuse_all_3_1_cases() {
+    let ctx = ctx_in_place();
+    let ledger = ImpactLedger::default();
+
+    let path_refusals = [
+        "../outside.rs",
+        "src/../../outside.rs",
+        "D:/other/file.rs",
+        "//server/share/file.rs",
+        "\\\\server\\share\\file.rs",
+        "CON",
+        "src/con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9.rs",
+        "LPT1",
+        "lpt9.log",
+        "src/file.rs:stream",
+        "PROGRA~1/file.rs",
+        "src/FILENA~2.RS",
+        ".git.",
+        "src/file.rs ",
+        "src/file.rs.",
+    ];
+    for p in path_refusals {
+        assert_eq!(
+            check(&ctx, &ledger, &Proposal::edit(p, 1)),
+            Verdict::Refuse(Reason::Path),
+            "expected Reason::Path for {p}"
+        );
+    }
+
+    let secret_refusals = [
+        ".git/config",
+        ".GIT/HEAD",
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        ".gnupg/secring.gpg",
+        ".kube/config",
+        ".docker/config.json",
+        ".azure/accessTokens.json",
+        ".gcloud/creds.db",
+        ".gemini/settings.json",
+        ".claude/settings.json",
+        ".config/gh/hosts.yml",
+        ".terraform/terraform.tfstate",
+        ".password-store/work.gpg",
+        "appdata/local/token.json",
+        ".codex/auth.json",
+        ".gentle-shell/config.json",
+        ".env",
+        ".env.local",
+        "config/secret.json",
+        "certs/server.pem",
+        "certs/private.key",
+    ];
+    for p in secret_refusals {
+        assert_eq!(
+            check(&ctx, &ledger, &Proposal::edit(p, 1)),
+            Verdict::Refuse(Reason::Secret),
+            "expected Reason::Secret for {p}"
+        );
+    }
+}
+
+#[test]
+fn disk_validation_catches_nonexistent_and_escaping_symlinks() {
+    let root = temp_dir("disk");
+    let proj = root.join("proj");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(proj.join("src/ok.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(outside.join("leak.rs"), "secret\n").unwrap();
+
+    assert!(paths::validate_existing_file_on_disk(&proj, Path::new("src/ok.rs")).is_ok());
+    assert_eq!(
+        paths::validate_existing_file_on_disk(&proj, Path::new("src/missing.rs")),
+        Err(Reason::Path)
+    );
+
+    // Symlink escaping project (may require Developer Mode on Windows; skip if OS denies).
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(
+        outside.join("leak.rs"),
+        proj.join("src/escape.rs"),
+    );
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(
+        outside.join("leak.rs"),
+        proj.join("src/escape.rs"),
+    );
+
+    if link_res.is_ok() {
+        assert_eq!(
+            paths::validate_existing_file_on_disk(&proj, Path::new("src/escape.rs")),
+            Err(Reason::Path)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gate_escalates_all_3_2_categories_and_kinds() {
+    let ctx = ctx_in_place();
+    let ledger = ImpactLedger::default();
+
+    for kind in [ProposalKind::Create, ProposalKind::Delete, ProposalKind::Rename] {
+        assert_eq!(
+            check(&ctx, &ledger, &Proposal::edit("src/new.rs", 1).with_kind(kind)),
+            Verdict::Escalate(Tier::Delegate, Reason::Category),
+            "expected Category escalation for kind {kind:?}"
+        );
+    }
+
+    let category_paths = [
+        "Cargo.toml",
+        "src-tauri/Cargo.lock",
+        "package.json",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "go.mod",
+        "go.sum",
+        "App.csproj",
+        "App.sln",
+        ".github/workflows/ci.yml",
+        "Dockerfile",
+        "Dockerfile.prod",
+        "docker-compose.yml",
+        "infra/main.tf",
+        "config/app.yaml",
+        "migrations/001_init.sql",
+        "migration/up.sql",
+        "db/query.sql",
+        "prisma/schema.prisma",
+        "db/schema.rb",
+        "src-tauri/build.rs",
+        "vite.config.ts",
+        "eslint.config.mjs",
+        ".cargo/config.toml",
+        "rust-toolchain.toml",
+        "src-tauri/tauri.conf.json",
+        "src-tauri/capabilities/default.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "GEMINI.md",
+        ".cursorrules",
+        ".cursor/rules.md",
+        ".gitattributes",
+        ".gitmodules",
+        "vendor/lib.rs",
+        "node_modules/pkg/index.js",
+        "target/debug/out.rs",
+        "dist/bundle.js",
+        "build/gen.rs",
+    ];
+    for p in category_paths {
+        assert_eq!(
+            check(&ctx, &ledger, &Proposal::edit(p, 1)),
+            Verdict::Escalate(Tier::Delegate, Reason::Category),
+            "expected Category escalation for {p}"
+        );
+    }
+
+    assert_eq!(
+        check(&ctx, &ledger, &Proposal::edit("src/gen.rs", 1).with_generated(true)),
+        Verdict::Escalate(Tier::Delegate, Reason::Category)
+    );
+    assert!(paths::has_generated_header("// @generated by tool\nfn a() {}"));
+    assert!(paths::has_generated_header("/*\n * DO NOT EDIT\n */"));
+    assert!(!paths::has_generated_header("1\n2\n3\n4\n5\n// DO NOT EDIT on line 6"));
+}
+
+fn make_session(id: &str, program: &str, cwd: &str, alive: bool, agents: Vec<AgentRun>) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        program: program.into(),
+        title: id.into(),
+        cwd: cwd.into(),
+        linked_session_id: None,
+        started_ms: 1,
+        alive,
+        exit_code: if alive { None } else { Some(0) },
+        idle_ms: None,
+        agents,
+    }
+}
+
+fn make_run(agent: &str, cwd: &str, ended_ms: Option<u64>) -> AgentRun {
+    AgentRun {
+        run_id: Some("run-1".into()),
+        agent: agent.into(),
+        cwd: cwd.into(),
+        started_ms: 10,
+        ended_ms,
+        session_id: None,
+    }
+}
+
+#[test]
+fn live_agents_in_project_matches_l2_1a_semantics() {
+    let root = temp_dir("live_agents");
+    let proj = root.join("proj");
+    let sub = proj.join("sub");
+    let other = root.join("other");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let proj_str = proj.to_string_lossy().into_owned();
+    let sub_str = sub.to_string_lossy().into_owned();
+    let other_str = other.to_string_lossy().into_owned();
+
+    let terminals = vec![
+        // Idle shell: not live.
+        make_session("idle-shell", PROGRAM_SHELL, &proj_str, true, vec![]),
+        // Shell with finished run: not live.
+        make_session(
+            "finished-shell",
+            PROGRAM_SHELL,
+            &proj_str,
+            true,
+            vec![make_run("codex", &proj_str, Some(99))],
+        ),
+        // Shell with running agent in project subdir: LIVE.
+        make_session(
+            "active-shell-in-proj",
+            PROGRAM_SHELL,
+            &other_str,
+            true,
+            vec![make_run("claude", &sub_str, None)],
+        ),
+        // Shell with running agent in other project: not live.
+        make_session(
+            "active-shell-other",
+            PROGRAM_SHELL,
+            &other_str,
+            true,
+            vec![make_run("claude", &other_str, None)],
+        ),
+        // Native agent unlinked in project: LIVE.
+        make_session("native-unlinked", "codex", &proj_str, true, vec![make_run("codex", &proj_str, None)]),
+        // Native agent linked (empty agents vec) in project: LIVE.
+        make_session("native-linked-empty", "claude", &proj_str, true, vec![]),
+        // Test shell in project: not live.
+        make_session("test-shell", PROGRAM_TEST_SHELL, &proj_str, true, vec![]),
+        // Dead native agent in project: not live.
+        make_session("dead-native", "codex", &proj_str, false, vec![]),
+        // Native agent outside project: not live.
+        make_session("native-other", "codex", &other_str, true, vec![]),
+    ];
+
+    let live = live_agents_in_project(&proj, &terminals);
+    assert_eq!(
+        live,
+        vec![
+            "active-shell-in-proj".to_string(),
+            "native-unlinked".to_string(),
+            "native-linked-empty".to_string(),
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

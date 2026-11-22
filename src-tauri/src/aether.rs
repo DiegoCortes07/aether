@@ -41,6 +41,7 @@ pub(crate) mod agents;
 pub(crate) mod conversation;
 pub(crate) mod direct;
 pub(crate) mod dispatch;
+pub(crate) mod edit;
 mod read_progress;
 
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
