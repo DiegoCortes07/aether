@@ -17,7 +17,7 @@ const WINDOWS_DEVICES: &[&str] = &[
 ];
 
 fn is_windows_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("").trim_end();
     WINDOWS_DEVICES.contains(&stem.to_ascii_uppercase().as_str())
 }
 
@@ -115,9 +115,11 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
         return PathGuard::Refuse(Reason::Path);
     }
 
+    let mut has_normal = false;
     for comp in rel.components() {
         match comp {
             Component::Normal(os_name) => {
+                has_normal = true;
                 let name = os_name.to_string_lossy();
                 if name.ends_with('.') || name.ends_with(' ') {
                     return PathGuard::Refuse(Reason::Path);
@@ -134,6 +136,10 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
                 return PathGuard::Refuse(Reason::Path);
             }
         }
+    }
+
+    if !has_normal {
+        return PathGuard::Refuse(Reason::Path);
     }
 
     if denied_anywhere(rel) {

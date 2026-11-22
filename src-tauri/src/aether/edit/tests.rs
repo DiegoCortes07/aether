@@ -497,3 +497,28 @@ fn live_agents_in_project_matches_l2_1a_semantics() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn path_guards_refuse_device_names_with_spaces_before_dot_and_curdir_only_paths() {
+    let ctx = ctx_in_place();
+    let ledger = ImpactLedger::default();
+
+    for p in [
+        "src/CON .txt",
+        "NUL .rs",
+        "COM1  .log",
+        "src/PRN .md",
+        "AUX .json",
+        "LPT9 .txt",
+        ".",
+        "./",
+        "./.",
+        "C:/work/demo/.",
+    ] {
+        assert_eq!(
+            check(&ctx, &ledger, &Proposal::edit(p, 1)),
+            Verdict::Refuse(Reason::Path),
+            "expected Reason::Path for {p}"
+        );
+    }
+}
