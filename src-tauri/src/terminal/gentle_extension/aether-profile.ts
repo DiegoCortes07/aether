@@ -1,6 +1,6 @@
 // AETHER per-launch Gentle Shell extension (loaded with `-e`, never installed). When AETHER launches Gentle Shell with a saved
 // profile it writes a one-shot handoff `%LOCALAPPDATA%\agent-radar\launch\<session-id>.json` = {"profile":"<name>","createdMs":<n>}.
-// On that session's start this binds the WHOLE profile to the session by appending the documented `gentle-pi.session-profile/v1`
+// On that session's start (within 5 minutes of the handoff) this binds the WHOLE profile to the session by appending the documented `gentle-pi.session-profile/v1`
 // record (the same one "Use in this session" writes), so subagents follow it too. It reads profiles.json, never writes it, and
 // writes no global Gentle Shell file. Any mismatch binds nothing. Plain JavaScript on purpose: Pi loads it through jiti and
 // scripts/aether-profile-extension.test.cjs imports the source as is.
@@ -10,7 +10,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 
 const CUSTOM_TYPE = 'gentle-pi.session-profile/v1';
-const MAX_AGE_MS = 60_000;
+// The launch window: Gentle Shell loads every extension before `session_start`, which took 9-48 s after the session file existed on
+// a quiet machine (more under load), so 60 s dropped real launches. Keep in step with HANDOFF_TTL_MS in gentle_extension.rs.
+const MAX_AGE_MS = 5 * 60_000;
 const MAX_FUTURE_MS = 5_000;
 const MAX_FILE_BYTES = 1024 * 1024;
 // These mirror gentle-pi's own validation: an invalid record would block the session's subagent launches, so never append one.
@@ -180,12 +182,13 @@ function bind(pi, ctx) {
   // Legacy handoffs still bind, but only host-minted, identity-bearing requests can acknowledge a launch.
   const acknowledged = isRecord(request) && typeof request.launchId === 'string' && SESSION_ID.test(request.launchId);
   let bound;
+  let reason = 'unexpected'; // Why a launch stayed unbound: a fixed code for the failed ACK, never error text.
   try {
     const age = isRecord(request) && typeof request.createdMs === 'number' ? Date.now() - request.createdMs : NaN;
-    if (!(age <= MAX_AGE_MS && age >= -MAX_FUTURE_MS)) return;
-    if (acknowledged && request.sessionId !== sessionId) return;
+    if (!(age <= MAX_AGE_MS && age >= -MAX_FUTURE_MS)) { reason = 'expired'; return; }
+    if (acknowledged && request.sessionId !== sessionId) { reason = 'wrong_session'; return; }
     const name = request.profile;
-    if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) return;
+    if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) { reason = 'bad_profile'; return; }
     let routing;
     try {
       const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
@@ -199,15 +202,17 @@ function bind(pi, ctx) {
       routing = acknowledged && Object.hasOwn(PRESET_PROFILES, name) ? modelProfiles(PRESET_PROFILES[name]) : undefined;
     }
     if (!routing) {
+      reason = 'unknown_profile';
       notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);
       return;
     }
-    if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) return;
+    if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) { reason = 'routing_changed'; return; }
     const data = {kind: 'bind', origin: 'user', name, modelProfiles: routing};
     const beforeCount = acknowledged ? manager.getBranch().length : 0;
     pi.appendEntry(CUSTOM_TYPE, data);
     if (acknowledged) {
       const branch = manager.getBranch();
+      reason = 'append_unconfirmed';
       if (branch.length !== beforeCount + 1) return;
       const entry = branch.at(-1);
       if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isDeepStrictEqual(entry.data, data)) return;
@@ -216,7 +221,7 @@ function bind(pi, ctx) {
   } finally {
     if (acknowledged) {
       const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile,
-        createdMs: Date.now(), state: bound ? 'bound' : 'failed', ...(bound ? {modelProfiles: bound} : {})};
+        createdMs: Date.now(), state: bound ? 'bound' : 'failed', ...(bound ? {modelProfiles: bound} : {reason})};
       const target = path.join(local, 'agent-radar', 'launch', `${sessionId}.ack.json`);
       const tmp = `${target}.${randomUUID()}.tmp`;
       try {

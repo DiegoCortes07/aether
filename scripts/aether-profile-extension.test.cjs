@@ -149,7 +149,7 @@ test('no handoff, or one for another session, does nothing and leaves the other 
 test('an expired (or far-future) handoff does nothing and is deleted', async t => {
   const env = setup(t);
   (await load()).default(env.pi);
-  for (const createdMs of [Date.now() - 61_000, Date.now() + 3_600_000, 'now', null]) {
+  for (const createdMs of [Date.now() - 301_000, Date.now() + 3_600_000, 'now', null]) {
     env.handoff(SESSION, {profile: 'work', createdMs});
     await env.start();
     assert.equal(fs.existsSync(env.file(SESSION)), false, String(createdMs));
@@ -159,6 +159,32 @@ test('an expired (or far-future) handoff does nothing and is deleted', async t =
   env.handoff(SESSION, {profile: 'work', createdMs: Date.now() - 30_000});
   await env.start();
   assert.equal(env.appended.length, 1);
+});
+
+test('a slow Gentle Shell boot (measured up to ~48s after the session file, more under load) still binds and acknowledges', async t => {
+  for (const age of [61_000, 120_000, 290_000]) {
+    const {env, ack} = await acknowledged(t, {mutate: r => { r.createdMs = Date.now() - age; }});
+    assert.equal(ack.state, 'bound', `handoff aged ${age}ms`);
+    assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
+  }
+});
+
+test('every failed acknowledgement says why, with a fixed code and never private text', async t => {
+  for (const [options, reason] of [
+    [{mutate: r => { r.createdMs = Date.now() - 301_000; }}, 'expired'],
+    [{mutate: r => { r.sessionId = 'other-session-id'; }}, 'wrong_session'],
+    [{mutate: r => { r.modelProfiles = {orchestrator: {model: 'other/model'}}; }}, 'routing_changed'],
+    [{mutate: r => { r.profile = 'missing-profile'; }}, 'unknown_profile'],
+    [{claimedOnly: true}, 'append_unconfirmed'],
+    [{appendFails: true}, 'unexpected'],
+  ]) {
+    const {ack} = await acknowledged(t, options);
+    assert.equal(ack.state, 'failed');
+    assert.equal(ack.reason, reason);
+    assert.equal(JSON.stringify(ack).includes('private error'), false);
+  }
+  const {ack} = await acknowledged(t);
+  assert.equal('reason' in ack, false, 'a bound acknowledgement carries no reason');
 });
 
 test('a malformed handoff or an unsafe session id does nothing', async t => {

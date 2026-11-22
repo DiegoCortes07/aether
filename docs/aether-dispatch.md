@@ -97,11 +97,11 @@ This confirms **the session binding record**, not provider execution or successf
 Pi may keep the record in memory until the first user message; the existing gentle-pi disk-authority
 caveat remains. There is no fabricated startup message or task to force persistence. A Gentle Shell can look ready
 (quiet) well before its extension acknowledges the profile: a real launch was quiet at 4 s and bound at
-44 s. A refusal for an unconfirmed profile types nothing, so the first task keeps waiting for the
-acknowledgement, with its one audit row pending, until the task wait (60 s) ends; only then is it held
-back, with that row marked `failed`. The acknowledgement must be published within 60 s of the launch, but
-the first guarded input may come any time after it, so a task held back or a later message is sent once the
-binding is confirmed. A message the profile guard holds back says so («Gentle Shell no confirmó el enlace
+44 s. A refusal for an unconfirmed profile types nothing, so when only the binding is unconfirmed,
+the first task waits up to 5× the task wait (5 min in production), with its one audit row pending;
+only then is it held back, with that row marked `failed`. The acknowledgement must be published within
+the 5 min launch window, but the first guarded input may come any time after it, so a task held back
+or a later message is sent once the binding is confirmed. A message the profile guard holds back says so («Gentle Shell no confirmó el enlace
 del perfil…»), not that the agent refused it. A successful write reports text sent, not
 acceptance by the agent, work performed or task completion. The status/diff tools likewise treat output
 and idle time as observations, not execution evidence.
