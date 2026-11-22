@@ -28,7 +28,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/model <nombre>` | Saves the model of the active provider; bare, opens the picker | No |
 | `/effort <nivel>` | Saves the thinking effort of the active model; bare, opens the effort picker | No |
 | `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
-| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on and, when there are any, how many messages wait in the queue | No |
+| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on, when `/edits` is active a concise autonomy line (tier, project, live agents and reason), and, when there are any, how many messages wait in the queue | No |
 | `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
 | `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
@@ -68,6 +68,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/hide <agente>` | Takes an agent off the radar, the desktop and AETHER's lists until `/unhide` (AETHER's `hide_agent`; `d` in the radar on a session Radar only observes). A view flag: nothing is erased and no process or file is touched. The agent is a session id, a hosted terminal (`t-…`) or a mission's id or slug | No (reversible) |
 | `/unhide <agente>` | Shows a hidden agent again (AETHER's `unhide_agent`). What `delete_agent` forgot of a deleted one is not recovered | No |
 | `/hidden` | Lists the agents that are hidden or deleted, newest first, with how to show one again (AETHER's `hidden_agents`) | No |
+| `/edits on\|off` | Enables or disables AETHER's bounded micro-edits (off by default). `/edits on` sets `edits` and `enabled` without touching other autonomy switches; `/edits off` turns off only `edits`. Audited as `autonomy_settings`. See [aether-autonomy.md](aether-autonomy.md) | No |
 | `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
 | `/keys` | Opens the help window with the legend of the radar and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
