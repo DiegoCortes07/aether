@@ -516,6 +516,37 @@ pub(crate) fn build_prompt_with(world: &str, history: &[(String, String)], user:
     )
 }
 
+/// Notes of earlier steps a later prompt carries (the newest), each cut to `NOTE_CHARS`.
+const PROGRESS_NOTES: usize = 4;
+const NOTE_CHARS: usize = 200;
+
+/// Where a later step stands (step 2 on): its number and what the model already told the user this turn, so it acts on
+/// the results instead of announcing the same plan again. Step 1 gets nothing, so the first prompt stays as it was.
+fn progress_block(step: usize, notes: &[String]) -> String {
+    if step <= 1 { return String::new(); }
+    let mut out = format!("<progress>\nStep {step} of {MAX_STEPS}.");
+    if !notes.is_empty() {
+        out.push_str(" Already told the user this turn (do not announce the same plan again; use the results or answer):\n");
+        for note in &notes[notes.len().saturating_sub(PROGRESS_NOTES)..] {
+            out.push_str(&format!("- {}\n", block(&clean(note, NOTE_CHARS), "progress")));
+        }
+    } else {
+        out.push('\n');
+    }
+    out.push_str("</progress>\n");
+    out
+}
+
+/// Action tools refused this turn that no later call of the same tool got past: the final answer names them, whatever the
+/// model wrote, so a reply can never pass for an action that did not run.
+fn unrun_note(said: String, unrun: &[(String, String)]) -> String {
+    if unrun.is_empty() { return said; }
+    let lines: Vec<String> = unrun.iter().take(3)
+        .map(|(tool, why)| format!("No se ejecutó: {tool} — {}.", why.trim().trim_end_matches('.')))
+        .collect();
+    format!("{}\n\n{}", said.trim_end(), lines.join("\n"))
+}
+
 /// The user's message, the prompt's last section. A message of one line is the `User:` line it always was (`clean`). One
 /// of more lines goes in a `<message>` block that keeps them (fix-paste-and-terminal-keys: a pasted text reached the model
 /// on one line): masked as `clean` masks (`redact`), every other control character but the tab dropped, its closing tag
@@ -973,6 +1004,8 @@ impl Aether {
         let mut sources = response::Sources::default();
         let mut omitted = false;
         let mut last_say = String::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut unrun: Vec<(String, String)> = Vec::new();
         let mut reads = read_progress::ReadProgress::default();
         let mut synthesis_only = false;
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
@@ -988,18 +1021,19 @@ impl Aether {
             let notice = "[tool results omitted due to context limit]\n";
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
+            let progress = progress_block(step, &notes);
             let prompt = loop {
                 let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
                 if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
-                    let prompt = format!("{}{plan}", build_prompt_with(&world, history, user, &text, last, user_limit));
+                    let prompt = format!("{}{plan}{progress}", build_prompt_with(&world, history, user, &text, last, user_limit));
                     if prompt.len() <= limit || results.is_empty() { break prompt; }
                 }
                 results.remove(0);
                 omitted = true;
             };
-            let base = build_prompt_with(&world, history, user, notice, true, user_limit).len() + plan.len();
+            let base = build_prompt_with(&world, history, user, notice, true, user_limit).len() + plan.len() + progress.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
@@ -1018,6 +1052,10 @@ impl Aether {
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
                 }
+            } else if matches!(&attempt, Err(e) if e.code == "invalid") && !self.stop.load(Ordering::SeqCst) {
+                // One unusable reply (DeepSeek's JSON mode sometimes answers with empty content) must not throw away the
+                // steps already done: ask the same step once more, then give up as before.
+                (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
             }
             self.note_engine(&used);
             if attempt.is_ok() { sticky = Some(used.engine); }
@@ -1038,6 +1076,7 @@ impl Aether {
             if reply.calls.is_empty() || last {
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
+                let said = unrun_note(said, &unrun);
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let text = protocol::final_answer(&sources.finish(&said, omitted));
@@ -1051,6 +1090,7 @@ impl Aether {
             }
             if !reply.say.trim().is_empty() {
                 last_say = reply.say.clone();
+                notes.push(reply.say.clone());
                 if save_transcript { self.speak_turn(&reply.say, false, true); }
             }
             let mut new_calls = false;
@@ -1076,6 +1116,11 @@ impl Aether {
                 };
                 match outcome {
                     ToolOutcome::Result(text) => {
+                        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
+                            let tool = clean(&call.tool, 40);
+                            unrun.retain(|(t, _)| *t != tool);
+                            if let Some(why) = text.strip_prefix("refused: ") { unrun.push((tool, clean(why, 160))); }
+                        }
                         reads.record(call, &text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
@@ -1506,7 +1551,11 @@ impl Aether {
             return Err(ToolOutcome::Ask("¿Qué tarea quieres que haga el agente?".into()));
         }
         if task.starts_with('!') { return Err(self.refuse(tool, "una tarea que empieza con ! ejecutaría un comando de shell; no se permite")); }
-        if task.chars().count() > 800 { return Err(self.refuse(tool, "la tarea inicial es demasiado larga (máximo 800 caracteres)")); }
+        let chars = task.chars().count();
+        if chars > 800 {
+            // Say how to recover, so the model calls again with a shorter task instead of claiming it sent one.
+            return Err(self.refuse(tool, &format!("la tarea inicial es demasiado larga ({chars} caracteres, máximo 800): vuelve a llamar a {tool} con una tarea de hasta 800 caracteres que conserve el objetivo; no se lanzó nada")));
+        }
         let mut danger: Vec<String> = Vec::new();
         let mut confirm_only = false;
         match policy::danger(&task) {

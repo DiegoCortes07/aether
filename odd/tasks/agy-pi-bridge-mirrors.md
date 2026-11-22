@@ -24,8 +24,10 @@ Branch: `fix/agy-pi-bridge-mirrors` (worktree `C:\Users\diego\Aether-worktrees\a
 | ID | Specs | Route | Status | Evidence |
 |----|-------|-------|--------|----------|
 | T1 | S1, S2c | inline | done | RED: `pi_bridge_mirrors_are_never_emitted_on_any_path` failed ("only the ordinary conversation replays") with the map unused; GREEN: `cargo test --lib agy` 80 passed. Full suite: same 53 failures as `main` baseline (+2 `engram::save` timing flakes that pass 3/3 in isolation). |
-| T2 | S2a | inline | pending | |
-| T3 | S2b | inline | pending | |
+| T2 | S2a | inline | done | RED: `one_unusable_reply_is_asked_again_before_giving_up`, `a_reply_that_stays_unusable_ends_in_the_fallback_after_one_retry`, `later_steps_carry_the_step_number_and_the_notes_already_given` failed on the base loop. GREEN with the rest below. |
+| T3 | S2b | inline | done | RED: `an_action_refused_this_turn_is_named_in_the_answer_even_when_the_model_claims_it` and the updated `a_credential_is_refused_…` failed; control `a_refused_action_that_later_runs_leaves_no_note_and_read_only_refusals_never_do` passed before and after. Two pinned replies updated on purpose (`independent_verify_greeting_and_rejected_guards`, `chat_correction_rejects_legacy_relay_but_preserves_a_short_answer`: the model said "Listo." for a message that was refused). Full suite: 4065 passed, the same 53 baseline failures, none new. |
+
+T1 commit: c72a207. T1 assessment: `gentle-ai review assess` risk medium, `review_due: false` (`under_budget`); RDD is off for this clone (clone-local), so no native review ran.
 
 ## Log
 
