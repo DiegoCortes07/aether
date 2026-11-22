@@ -50,6 +50,15 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
     assert_eq!(picker.launch_model(), Some("claude-opus-5-5"));
+    // A click outside the picker is not a choice nor a cancel: the request stays pending and the picker stays open.
+    let stray = event::MouseEvent { kind: event::MouseEventKind::Down(event::MouseButton::Left), column: 0, row: 29, modifiers: event::KeyModifiers::NONE };
+    let view = mouse::View { area: Rect::new(0, 0, 120, 30), content: None, modal: true, help: false, chat: true, picker: &picker, preview: None, input_rows: 1 };
+    let action = mouse::act(&view, stray);
+    assert_eq!(action, Action::None);
+    act_launch_picker(&action, &mut picker, &mut panel);
+    assert!(panel.launch_selection().is_some(), "a click outside must not cancel the pending launch");
+    sync_launch_picker(&mut state, &mut picker, &panel, true);
+    assert!(picker.launch_id().is_some() && state.modal.is_some(), "the picker stays drawn");
     assert!(!terminal_keys_allowed(&state, true, false), "an attached terminal cannot receive picker keys");
     assert_eq!(panel.question_keys(), keys::Question::None);
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);

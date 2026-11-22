@@ -579,6 +579,37 @@ fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_out
     assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::ModalClose, "outside closes the whole picker");
 }
 
+fn launch_picker() -> Picker {
+    Picker::for_launch(crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "gentle-shell".into(), models: vec!["a/first".into(), "b/second".into()],
+        preferred: Some("b/second".into()), catalog_available: true,
+    })
+}
+
+#[test]
+fn with_the_launch_picker_open_a_click_outside_keeps_it_open_and_a_row_still_picks() {
+    let picker = launch_picker();
+    let rows = models_frame(&picker, 120, 30);
+    let p = panels(120, 30);
+    assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::None, "outside the picker");
+    assert_eq!(act_models(&picker, 120, 30, click(p.aether.x + p.aether.width - 2, p.aether.y + p.aether.height - 2)), Action::None, "the panel beside it");
+    for (i, id) in ["a/first", "b/second"].iter().enumerate() {
+        let (x, y) = find(&rows, id);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{id}");
+    }
+    let (x, y) = find(&rows, "a/first");
+    assert_eq!(act_models(&picker, 120, 30, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
+    let (bx, by) = find(&rows, "╭ Modelo");
+    assert_eq!(act_models(&picker, 120, 30, click(bx, by)), Action::None, "the frame");
+}
+
+#[test]
+fn the_provider_modal_and_the_model_step_of_a_provider_still_close_on_a_click_outside() {
+    let b = board(0);
+    assert_eq!(act_on(&b, 120, 30, true, click(0, 29)), Action::ModalClose, "provider list");
+    assert_eq!(act_models(&models_picker("claude", 0), 120, 30, click(0, 29)), Action::ModalClose, "model step");
+}
+
 #[test]
 fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
     let mut picker = models_picker("agy", 17);

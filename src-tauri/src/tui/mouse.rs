@@ -81,7 +81,8 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         let modal = provider::modal_area(modal_body(&p), view.picker);
         return match wheel {
             Some(dir) => Action::ModalMove(dir),
-            None if !modal.contains(at) => Action::ModalClose,
+            // A pending launch choice is only dropped by choosing or by Esc, never by a stray click beside the picker.
+            None if !modal.contains(at) => if view.picker.launch_id().is_some() { Action::None } else { Action::ModalClose },
             None => provider::row_at(view.picker, modal, at).map_or(Action::None, Action::ModalPick),
         };
     }
