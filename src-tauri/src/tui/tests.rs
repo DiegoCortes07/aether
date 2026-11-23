@@ -4,6 +4,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Position;
 
+/// A disposable work root outside Windows' AppData, where AETHER refuses project operations.
+/// The calling rig owns and removes this unique directory.
+pub(super) fn work_root_fixture(prefix: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("{prefix}-{}", uuid::Uuid::new_v4()))
+}
+
 fn key(code: KeyCode, mods: KeyModifiers, kind: KeyEventKind) -> KeyEvent {
     KeyEvent::new_with_kind(code, mods, kind)
 }
@@ -5672,7 +5678,7 @@ mod terminal_management {
     }
     impl Rig {
         pub(super) fn new(sessions: impl FnOnce(&str) -> Vec<SessionInfo>) -> (Rig, Panel) {
-            let dir = std::env::temp_dir().join(format!("aether-tui-manage-{}", uuid::Uuid::new_v4()));
+            let dir = super::work_root_fixture("aether-tui-manage");
             std::fs::create_dir_all(dir.join("proj")).unwrap();
             let folder = dir.join("proj").to_string_lossy().into_owned();
             let db = dir.join(crate::persistence::DB_FILE);

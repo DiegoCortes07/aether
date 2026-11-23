@@ -103,7 +103,7 @@ fn agent(id: &str, title: &str, cwd: &str) -> SessionInfo {
 }
 
 fn rig() -> Rig {
-    let dir = std::env::temp_dir().join(format!("aether-tui-commands-{}", uuid::Uuid::new_v4()));
+    let dir = crate::tui::tests::work_root_fixture("aether-tui-commands");
     std::fs::create_dir_all(dir.join("proj")).unwrap();
     let folder = dir.join("proj").to_string_lossy().into_owned();
     let db = dir.join(crate::persistence::DB_FILE);

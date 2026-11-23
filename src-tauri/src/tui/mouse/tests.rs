@@ -500,9 +500,10 @@ fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
     for (w, h) in [(120, 30), (80, 24)] {
         let state = typed("/");
         let rows = preview_frame(&state, w, h);
-        for (i, about) in ["abre el selector", "guarda la clave", "inicia sesión", "elige la mente de AETHER"].iter().enumerate() {
-            let (x, y) = find(&rows, about);
-            assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {about}");
+        for (i, command) in ["/provider", "/key", "/login", "/model"].iter().enumerate() {
+            // The padded command column identifies a suggestion, not a mention in the title or footer.
+            let (x, y) = find(&rows, &format!("{command}  "));
+            assert_eq!(act_over(&state, w, h, click(x, y)), Action::PreviewPick(i), "{w}x{h} {command}");
         }
         let (x, y) = find(&rows, "Comandos");
         assert_eq!(act_over(&state, w, h, click(x, y)), Action::None, "{w}x{h}: its border does not fall through to the panel below");
@@ -513,7 +514,7 @@ fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
 fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_not_scroll_the_chat() {
     let state = typed("/");
     let rows = preview_frame(&state, 80, 24);
-    let (x, y) = find(&rows, "guarda la clave");
+    let (x, y) = find(&rows, "/key  ");
     // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
     let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, help: false, chat: true, picker: &Picker::default(), preview: None, input_rows: 1 }, ev);
     assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
@@ -612,15 +613,18 @@ fn the_provider_modal_and_the_model_step_of_a_provider_still_close_on_a_click_ou
 
 #[test]
 fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
-    let mut picker = models_picker("agy", 17);
+    let catalog = crate::assistant::models::models_for("agy");
+    let last = catalog.len() - 1;
+    let mut picker = models_picker("agy", last);
     let (w, h) = (120, 16);
     let rows = models_frame(&picker, w, h);
-    assert!(!rows.join("\n").contains("Gemini 3.8 Flash (Low)"), "the first rows scrolled out\n{}", rows.join("\n"));
-    let (x, y) = find(&rows, "gpt-oss-120b-medium");
-    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(17));
-    let (x, y) = find(&rows, "claude-sonnet-5-5-high");
-    assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(16));
-    assert!(picker.pick(16) && picker.cursor_model().unwrap().1 == "claude-sonnet-5-5-high");
+    assert!(!rows.join("\n").contains(catalog[0].name), "the first model scrolled out\n{}", rows.join("\n"));
+    for i in [last, last - 1] {
+        let (x, y) = find(&rows, catalog[i].name);
+        assert_eq!(act_models(&picker, w, h, click(x, y)), Action::ModalPick(i), "{}", catalog[i].name);
+    }
+    assert!(picker.pick(last - 1));
+    assert_eq!(picker.cursor_model().unwrap().1, catalog[last - 1].name);
 }
 
 // ---------- terminal-manager S2: the input bar grows with a multiline draft ----------
