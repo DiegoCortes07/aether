@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
             "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "theme", "keys", "clear",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );

@@ -2456,6 +2456,9 @@ where
         if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
             panel.scroll(*scroll);
         }
+        if let (Action::ToggleToolDetail, Some(panel)) = (&action, panel.as_mut()) {
+            panel.toggle_tool_detail();
+        }
         // Plain text goes to AETHER, or waits in its queue while a turn runs (S14); a refused line (no chat) stays in the
         // input as a draft. Cancelling a turn keeps the queue.
         if action == Action::CancelTurn {
@@ -2740,7 +2743,7 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 /// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
-    let bar = hud::status_bar(hud, content.stats, panel.map(Panel::memory_state), &chat, usize::from(area.width));
+    let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }
 

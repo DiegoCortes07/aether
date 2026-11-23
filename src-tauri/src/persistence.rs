@@ -19,6 +19,8 @@ pub mod agent_digest;
 #[cfg(test)]
 mod agent_digest_tests;
 pub(crate) mod conversations;
+#[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
+pub(crate) mod autonomy_tools;
 #[cfg(test)]
 mod conversations_tests;
 pub use conversations::ConversationRow;
@@ -104,6 +106,20 @@ CREATE TABLE IF NOT EXISTS aether_conversation_turns (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
+CREATE TABLE IF NOT EXISTS aether_turn_tools (
+  turn_id INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  tool TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  summary TEXT NOT NULL CHECK(length(CAST(summary AS BLOB)) <= 32),
+  detail TEXT NOT NULL CHECK(length(CAST(detail AS BLOB)) <= 240)
+);
+CREATE INDEX IF NOT EXISTS aether_turn_tools_by_turn ON aether_turn_tools(turn_id);
+CREATE TRIGGER IF NOT EXISTS aether_turn_tools_remove_after_turn
+AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_turn_tools WHERE turn_id = OLD.id;
+END;
 -- What the terminal client knows of its conversations besides their turns: a title and two dates. Additive: a
 -- conversation with turns and no row here (the tui of earlier builds) is listed from its turns alone.
 CREATE TABLE IF NOT EXISTS aether_conversations (
@@ -304,6 +320,8 @@ pub struct AutonomySettings {
     pub auto_kill: bool,
     /// AETHER creates a new project folder (README, git) inside a working root without asking.
     pub auto_create: bool,
+    /// Bounded micro edits in-place (Phase 0+; off by default, toggled via /edits).
+    pub edits: bool,
 }
 
 impl AutonomySettings {

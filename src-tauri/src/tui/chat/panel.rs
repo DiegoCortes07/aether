@@ -198,12 +198,24 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn current_turns(&self) -> Vec<AetherTurn> { Vec::new() }
     /// `/undo`: deletes the last exchange of the current conversation and returns its lines. Blocking.
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// `/undo` with any restored checkpoint files.
+    fn undo_exchange_with_files(&self) -> Result<aether::conversation::UndoneExchange, String> {
+        self.undo_exchange().map(|turns| aether::conversation::UndoneExchange { turns, restored_files: Vec::new() })
+    }
     /// The current conversation (`/context`). One database read: called on the UI thread, like `/status`'s reads.
     fn conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/compact`: one model call, then a new conversation that starts with the summary. Blocking (the model).
     fn compact_conversation(&self) -> Result<aether::conversation::Compacted, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/export`: the current conversation and every turn it keeps. Blocking.
     fn export_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    /// Whether bounded micro-edits (`/edits`) are active.
+    fn current_turn_tools(&self) -> Result<Vec<crate::persistence::autonomy_tools::TurnTool>, String> { Ok(Vec::new()) }
+    fn pending_console_diff(&self, _session: &str, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Result<Option<String>, String> { Ok(None) }
+    fn edits_enabled(&self) -> bool { false }
+    /// Enables or disables bounded micro-edits (`/edits on|off`).
+    fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
+    /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
+    fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
 
 impl Engine for aether::Aether {
@@ -262,6 +274,24 @@ impl Engine for aether::Aether {
     fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
         aether::Aether::undo_exchange(self)
     }
+    fn undo_exchange_with_files(&self) -> Result<aether::conversation::UndoneExchange, String> {
+        aether::Aether::undo_exchange_with_files(self)
+    }
+    fn edits_enabled(&self) -> bool {
+        aether::Aether::edits_enabled(self)
+    }
+    fn current_turn_tools(&self) -> Result<Vec<crate::persistence::autonomy_tools::TurnTool>, String> {
+        aether::Aether::current_turn_tools(self)
+    }
+    fn pending_console_diff(&self, session: &str, terminals: &[crate::terminal::protocol::SessionInfo]) -> Result<Option<String>, String> {
+        aether::Aether::pending_console_diff(self, session, terminals)
+    }
+    fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
+        aether::Aether::set_edits_enabled(self, on).map(drop)
+    }
+    fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        aether::Aether::autonomy_status_line(self, session, terminals)
+    }
     fn conversation(&self) -> Result<Conversation, String> {
         self.current_conversation()
     }
@@ -297,8 +327,8 @@ enum Effect {
     Profile(String),
     /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
     Switched(Vec<AetherTurn>),
-    /// S12 `/undo`: these stored lines were deleted (the user's first); the screen drops them too.
-    Undone(Vec<AetherTurn>),
+    /// S12 `/undo`: these stored lines were deleted (the user's first) and any restored files; the screen drops them too.
+    Undone(Vec<AetherTurn>, Vec<std::path::PathBuf>),
 }
 
 /// What a finished background job leaves besides its events: a readable entry, a request for the loop, a note.
@@ -370,7 +400,8 @@ pub(in crate::tui) struct Panel {
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     engine: Option<Arc<dyn Engine>>,
-    events: Option<Receiver<AetherEvent>>,
+    events: Option<ReadEvent>,
+    tool_started: Option<(String, Instant)>,
     turn: Option<Turn>,
     state: &'static str,
     memory_state: &'static str,
@@ -419,6 +450,7 @@ pub(in crate::tui) struct Panel {
     using: Option<(String, String)>,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
     plan: bool,
+    edits: bool,
     /// The open chat search (S14, `Ctrl+F`), as the key machine's query last said.
     find: Option<find::Find>,
     /// The `!` line running now (S14), never a turn of AETHER's.
@@ -431,6 +463,9 @@ pub(in crate::tui) struct Panel {
 impl EngineView {
     fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), direct_api: false, at: Instant::now() } }
 }
+
+enum PanelEvent { Plain(AetherEvent), Console(aether::ConsoleMessage) }
+type ReadEvent = Box<dyn Fn() -> Result<PanelEvent, TryRecvError>>;
 
 impl Panel {
     pub(in crate::tui) fn observe_host(self, hidden: crate::persistence::Hidden) -> Self {
@@ -456,7 +491,8 @@ impl Panel {
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
-        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(events), turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        let edits = engine.edits_enabled();
+        Self { edits, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -528,9 +564,12 @@ impl Panel {
             "effort" => self.note = Some(self.effort_command(arg)),
             "clear" => self.note = Some(self.clear_command(arg).to_owned()),
             "help" => self.help_command(arg),
-            "status" => self.status_command(arg),
+            "status" => self.status_command(arg, session),
             "theme" => self.note = Some(theme_note(arg)),
             "plan" => self.plan_command(arg),
+            "edits" => self.edits_command(arg),
+            "tools" => self.tools_command(arg),
+            "diff" if arg.trim().is_empty() && self.engine.as_ref().is_some_and(|e| e.edits_enabled()) => self.pending_diff_command(session),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
             "prompt" => self.prompt_command(arg, None),
             // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
@@ -549,6 +588,74 @@ impl Panel {
             },
         }
         self.refresh_engine_view();
+    }
+
+    fn pending_diff_command(&mut self, session: Option<&str>) {
+        let Some(session) = session else {
+            self.note = Some("Selecciona una sesión del proyecto para ver los cambios pendientes de AETHER.".into());
+            return;
+        };
+        let Some(engine) = self.engine.as_ref() else { return; };
+        let terminals = self.host.as_ref().map(assistant::HostObservation::latest_sessions).unwrap_or_default();
+        match engine.pending_console_diff(session, &terminals) {
+            Ok(Some(diff)) => {
+                let body = crate::tui::last::sanitize_head(&diff, super::OUTPUT_CHARS - 64);
+                self.note = None;
+                self.print(("Cambios pendientes de AETHER".into(), body));
+            }
+            Ok(None) => self.note = Some("No hay cambios pendientes de AETHER en este proyecto.".into()),
+            Err(_) => self.note = Some("No se pudieron comprobar los cambios pendientes de AETHER.".into()),
+        }
+    }
+
+    fn tools_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("tools"));
+            return;
+        }
+        let Some(engine) = self.engine.as_ref().filter(|engine| engine.edits_enabled()) else {
+            self.note = Some("/tools requiere /edits on.".into());
+            return;
+        };
+        match engine.current_turn_tools() {
+            Ok(rows) if rows.is_empty() => self.note = Some("No hay herramientas registradas en este turno.".into()),
+            Ok(rows) => {
+                let body = rows.iter().take(64).map(|row| {
+                    let name = super::tool_ui_text(&row.tool, 48);
+                    let status = if row.ok { "ok" } else { "falló" };
+                    let detail = super::tool_ui_text(&row.detail, 180);
+                    if detail.is_empty() { format!("{name} · {status}") } else { format!("{name} · {status} · {detail}") }
+                }).collect::<Vec<_>>().join("\n");
+                self.note = None;
+                self.print(("Herramientas del turno".into(), body));
+            }
+            Err(_) => self.note = Some("No se pudieron consultar las herramientas del turno.".into()),
+        }
+    }
+
+    pub(in crate::tui) fn toggle_tool_detail(&mut self) {
+        if self.log.toggle_tool_detail() { self.rendered.take(); }
+    }
+
+    /// `/edits on|off`: enables or disables bounded micro-edits (off by default).
+    fn edits_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "on" | "sí" | "si" | "activar" => true,
+            "off" | "no" | "desactivar" => false,
+            _ => {
+                self.note = Some(commands::direct::usage_note("edits"));
+                return;
+            }
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            self.note = Some("No hay un chat de AETHER activo para cambiar /edits.".to_owned());
+            return;
+        };
+        self.note = Some(match engine.set_edits_enabled(on) {
+            Ok(()) if on => "Ediciones micro de AETHER activadas (carril T1: 1 archivo, <= 20 líneas).".to_owned(),
+            Ok(()) => "Ediciones micro de AETHER apagadas (solo lectura).".to_owned(),
+            Err(why) => why,
+        });
     }
 
     /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
@@ -590,6 +697,8 @@ impl Panel {
     }
 
     /// Plan mode is on (S14): AETHER's model may only read.
+    pub(in crate::tui) fn edits_mode(&self) -> bool { self.edits }
+
     pub(in crate::tui) fn plan_mode(&self) -> bool {
         self.plan
     }
@@ -638,23 +747,26 @@ impl Panel {
             return;
         }
         self.note = None;
-        let (title, body) = commands::direct::help_text();
+        let (title, mut body) = commands::direct::help_text();
+        if self.engine.as_ref().is_some_and(|e| e.edits_enabled()) {
+            body.push_str("\n/diff — sin argumentos, muestra los cambios pendientes de AETHER en el proyecto seleccionado.");
+        }
         self.print((title, format!("{body}\n\n{}\n{}", commands::PROVIDER_USAGE, commands::API_HELP)));
     }
 
     /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
     /// question. Only what is already known here: the host as its observation last saw it, never asked again on this thread.
-    fn status_command(&mut self, arg: &str) {
+    fn status_command(&mut self, arg: &str, session: Option<&str>) {
         if !arg.trim().is_empty() {
             self.note = Some(commands::direct::usage_note("status"));
             return;
         }
         self.note = None;
-        let body = self.status_text();
+        let body = self.status_text(session);
         self.print(("Estado".to_owned(), body));
     }
 
-    fn status_text(&self) -> String {
+    fn status_text(&self, session: Option<&str>) -> String {
         let mut lines = vec![self.engine_line()];
         lines.push(match self.host.as_ref().and_then(assistant::HostObservation::seen) {
             None => "Host de terminales: sin observar todavía".to_owned(),
@@ -668,10 +780,17 @@ impl Panel {
         lines.push(self.question_line());
         lines.push(if self.busy() { format!("Turno: en curso ({})", self.state) } else { "Turno: ninguno".to_owned() });
         lines.push(self.plan_line());
+        lines.extend(self.autonomy_details(session));
         if !self.queue.is_empty() {
             lines.push(format!("Mensajes en cola: {}", self.queue.len()));
         }
         lines.join("\n")
+    }
+
+    fn autonomy_details(&self, session: Option<&str>) -> Option<String> {
+        let engine = self.engine.as_ref().filter(|engine| engine.edits_enabled())?;
+        let terminals = self.host.as_ref().map(assistant::HostObservation::latest_sessions).unwrap_or_default();
+        engine.autonomy_status_line(session, &terminals)
     }
 
     /// `Pregunta pendiente: …` of `/status` and `/context`.
@@ -979,7 +1098,9 @@ impl Panel {
             }
             None => EngineView::empty(),
         };
-        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts;
+        let edits = self.engine.as_ref().is_some_and(|engine| engine.edits_enabled());
+        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts || self.edits != edits;
+        self.edits = edits;
         self.view_cache = fresh;
         changed
     }
@@ -1031,6 +1152,10 @@ impl Panel {
         self
     }
 
+    pub(in crate::tui) fn set_console_events(&mut self, events: Receiver<aether::ConsoleMessage>) {
+        self.events = Some(Box::new(move || events.try_recv().map(PanelEvent::Console)));
+    }
+
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
         chat.backend.aether.enable_launch_selection();
@@ -1041,6 +1166,7 @@ impl Panel {
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events, exports, spend, quota } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        panel.set_console_events(backend.aether.console_events());
         (panel.exports, panel.spend, panel.quota) = (Some(exports), Some(spend), Some(quota));
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
         panel.memory_state = backend.aether.memory_status();
@@ -1144,7 +1270,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1633,8 +1759,23 @@ impl Panel {
                     drained = false;
                     break;
                 }
-                match events.try_recv() {
-                    Ok(AetherEvent::State { state }) => {
+                let (event, at, argument, measured) = match events() {
+                    Ok(PanelEvent::Plain(event)) => (event, None, None, None),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Diff(diff))) => {
+                        self.log.push_diff(&diff);
+                        changed = true;
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Check { header, body, truncated })) => {
+                        self.log.push_check(&header, &body, truncated);
+                        changed = true;
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                match event {
+                    AetherEvent::State { state } => {
                         changed |= self.state != state;
                         self.state = state;
                         // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
@@ -1642,14 +1783,16 @@ impl Panel {
                         // «investigando» keeps its row.
                         if matches!(state, "pensando" | "hablando") {
                             changed |= self.using.take().is_some();
+                            self.tool_started = None;
                         }
                     }
                     // The tool in use (S14): a live row while the turn runs, not an entry of the log.
-                    Ok(AetherEvent::ToolStart { tool, summary }) => {
+                    AetherEvent::ToolStart { tool, summary } => {
+                        self.tool_started = at.map(|at| (tool.clone(), at));
                         self.using = Some((tool, summary));
                         changed = true;
                     }
-                    Ok(event) => {
+                    event => {
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
                         if matches!(event, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                             changed |= self.using.take().is_some();
@@ -1663,9 +1806,20 @@ impl Panel {
                             self.asking = false;
                             self.question = None;
                         }
-                        changed |= self.log.apply(&event);
+                        if let AetherEvent::Tool { tool, ok, .. } = &event {
+                            let duration = self.tool_started.take().zip(at)
+                                .filter(|((name, _), _)| name == tool)
+                                .and_then(|((_, start), end)| end.checked_duration_since(start))
+                                .map(|elapsed| elapsed.as_millis());
+                            self.log.complete_tool(tool, *ok, argument.as_deref(), measured.or(duration));
+                            changed = true;
+                        } else {
+                            if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                                self.tool_started = None;
+                            }
+                            changed |= self.log.apply(&event);
+                        }
                     }
-                    Err(_) => break,
                 }
             }
         }
@@ -1699,7 +1853,7 @@ impl Panel {
                     }
                     Some(Effect::Profile(name)) => self.profile = Some(name),
                     Some(Effect::Switched(turns)) => self.show_turns(&turns),
-                    Some(Effect::Undone(removed)) => self.drop_exchange(&removed),
+                    Some(Effect::Undone(removed, restored)) => self.drop_exchange(&removed, &restored),
                     None => {}
                 }
             }

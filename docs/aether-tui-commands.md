@@ -28,7 +28,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/model <nombre>` | Saves the model of the active provider; bare, opens the picker | No |
 | `/effort <nivel>` | Saves the thinking effort of the active model; bare, opens the effort picker | No |
 | `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
-| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on and, when there are any, how many messages wait in the queue | No |
+| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on, when `/edits` is active a concise autonomy line (tier, project, live agents and reason), and, when there are any, how many messages wait in the queue | No |
 | `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
 | `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
@@ -38,6 +38,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/mission <repo> <tarea>` | Dispatches a mission: a worktree of its own next to the repository, on a new `aether/` branch, with the recommended agent and the task | Yes, always |
 | `/missions` | Lists the missions of this session: agent, terminal, branch, state and diff | No |
 | `/diff <misión>` | The diff of one mission (by id or slug), read now inside its worktree | No |
+| `/diff` | Con `/edits on`, muestra el diff pendiente de AETHER respaldado por un checkpoint en el proyecto de la sesión seleccionada. Incluye una edición de AETHER ya preparada en el índice; si el archivo tiene cambios externos, no los atribuye a AETHER. | No |
 | `/merge <misión>` | Integrates the mission's committed branch into the branch it started from with `git merge --no-ff --no-edit`, in the source repository, which must be clean and on that branch; exactly the commit the card showed, aborted on conflict, never pushed; the mission's branch and worktree stay | Yes, always |
 | `/discard <misión>` | Deletes the mission's worktree and branch (only those). Refused while any terminal runs in the worktree (its agent, a restarted one, or any other); the card says what would be deleted and lost, gitignored files included, and losing commits, uncommitted work or ignored files that no build makes again needs the exact dangerous-action phrase | Yes, always |
 | `/recommend <tarea>` | Suggests the agent and model for a task, with the reason; only a suggestion | No |
@@ -56,7 +57,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/reset` | Starts a new, empty conversation and clears the screen; the previous one stays stored and listed by `/resume`. Drops a question that was waiting | No |
 | `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
 | `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
-| `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. Says what it deleted | No (it says what went) |
+| `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. If that turn has an AETHER edit checkpoint, restores those files from the checkpoint (audited as `aether_undo`) and names what was restored; if any file was modified externally since, refuses without changing files or conversation and lists the modified files | No (it says what went) |
 | `/compact` | Summarizes the current conversation into a new one and keeps the old one. Refused with a direct API engine because API turns are not saved | No |
 | `/export [archivo]` | Writes the current conversation (every stored turn, with a header: title, id, date, provider and model, turns) as Markdown to a new file and says its absolute path. Default: `aether-<título-o-id>-<fecha>.md` in the `exports` folder of Aether's data folder | No |
 | `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
@@ -68,9 +69,13 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/hide <agente>` | Takes an agent off the radar, the desktop and AETHER's lists until `/unhide` (AETHER's `hide_agent`; `d` in the radar on a session Radar only observes). A view flag: nothing is erased and no process or file is touched. The agent is a session id, a hosted terminal (`t-…`) or a mission's id or slug | No (reversible) |
 | `/unhide <agente>` | Shows a hidden agent again (AETHER's `unhide_agent`). What `delete_agent` forgot of a deleted one is not recovered | No |
 | `/hidden` | Lists the agents that are hidden or deleted, newest first, with how to show one again (AETHER's `hidden_agents`) | No |
+| `/tools` | Con `/edits on`, muestra hasta las últimas 64 herramientas registradas del turno actual, con su estado y detalle acotado. No muestra salida cruda. En el foco de chat, Ctrl+O alterna el detalle de la última herramienta sin afectar `o`/`O` de navegación. | No |
+| `/edits on\|off` | Enables or disables AETHER's bounded micro-edits (off by default). `/edits on` sets `edits` and `enabled` without touching other autonomy switches; `/edits off` turns off only `edits`. Audited as `autonomy_settings`. See [aether-autonomy.md](aether-autonomy.md) | No |
 | `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
 | `/keys` | Opens the help window with the legend of the radar and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
+
+Con `/edits on`, `/status` y `/context` incluyen el carril, los archivos y líneas pendientes de AETHER y el identificador del último checkpoint de la conversación y el proyecto seleccionado. La barra muestra `EDITA` con el interruptor activo, excepto en modo plan.
 
 ## The agent commands
 

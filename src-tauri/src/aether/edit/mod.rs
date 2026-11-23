@@ -1,0 +1,403 @@
+//! Bounded autonomy gate, write-path guards, and live-agent detection.
+#![allow(dead_code)] // Phase 0 pure module; T0b/Phase 1 wire callers in aether.rs.
+
+pub mod checkpoint;
+pub(crate) mod handoff;
+#[cfg(test)]
+mod handoff_tests;
+pub mod patch;
+pub mod paths;
+pub mod run;
+#[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
+mod patch_tests;
+#[cfg(test)]
+mod run_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod integration_tests;
+
+#[cfg(test)]
+pub(super) static TEST_RUN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+use crate::terminal::console::PROGRAM_SHELL;
+use crate::terminal::protocol::{SessionInfo, PROGRAM_TEST_SHELL};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Execution tier decided by the Rust gate. Ordered so downgrading is impossible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Tier {
+    ReadOnly,
+    InPlace,
+    Delegate,
+}
+
+/// Kind of file mutation proposed by the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ProposalKind {
+    Edit,
+    Create,
+    Delete,
+    Rename,
+}
+
+/// Exact reason for a gate verdict, shared between model and user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Reason {
+    Budget,
+    Category,
+    LiveAgent,
+    VerificationFailed,
+    UserAsked,
+    SwitchOff,
+    PlanMode,
+    ProjectNotAllowed,
+    NotGit,
+    NoConversation,
+    Path,
+    Secret,
+    Binary,
+    DirtyTree,
+    NoMatch,
+    AmbiguousMatch,
+    NoChange,
+    ChangedSinceProposal,
+    DiffTooLarge,
+}
+
+impl Reason {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Reason::Budget => "budget",
+            Reason::Category => "category",
+            Reason::LiveAgent => "live_agent",
+            Reason::VerificationFailed => "verification_failed",
+            Reason::UserAsked => "user_asked",
+            Reason::SwitchOff => "switch_off",
+            Reason::PlanMode => "plan_mode",
+            Reason::ProjectNotAllowed => "project_not_allowed",
+            Reason::NotGit => "not_git",
+            Reason::NoConversation => "no_conversation",
+            Reason::Path => "path",
+            Reason::Secret => "secret",
+            Reason::Binary => "binary",
+            Reason::DirtyTree => "dirty_tree",
+            Reason::NoMatch => "no_match",
+            Reason::AmbiguousMatch => "ambiguous_match",
+            Reason::NoChange => "no_change",
+            Reason::ChangedSinceProposal => "changed_since_proposal",
+            Reason::DiffTooLarge => "diff_too_large",
+        }
+    }
+
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Reason::Budget => "supera el límite de 1 archivo y 20 líneas cambiadas; conviene delegar",
+            Reason::Category => "esta ruta o tipo de cambio requiere delegar a otro agente",
+            Reason::LiveAgent => "hay un agente vivo en el proyecto; conviene delegar o esperar a que termine",
+            Reason::VerificationFailed => "dos comprobaciones seguidas fallaron; conviene delegar o usar /undo",
+            Reason::UserAsked => "el usuario pidió delegar este cambio",
+            Reason::SwitchOff => "las ediciones de AETHER están apagadas (/edits on para activar)",
+            Reason::PlanMode => "el modo plan está activo: solo se permiten lecturas",
+            Reason::ProjectNotAllowed => "el proyecto no está dentro de las carpetas permitidas",
+            Reason::NotGit => "la carpeta no es un repositorio git",
+            Reason::NoConversation => "no hay una conversación activa para registrar el turno",
+            Reason::Path => "ruta inválida o fuera del proyecto",
+            Reason::Secret => "ruta protegida o con posibles secretos",
+            Reason::Binary => "no se editan archivos binarios ni texto fuera de UTF-8",
+            Reason::DirtyTree => "el archivo tiene cambios tuyos sin confirmar; confírmalos o delega",
+            Reason::NoMatch => "no se encontró el fragmento exacto a reemplazar",
+            Reason::AmbiguousMatch => "el fragmento a reemplazar aparece más de una vez",
+            Reason::NoChange => "el reemplazo no produce cambios",
+            Reason::ChangedSinceProposal => "el archivo cambió en disco desde la propuesta",
+            Reason::DiffTooLarge => "el diff es demasiado grande para mostrarlo entero en la tarjeta",
+        }
+    }
+}
+
+/// Gate decision for a single proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Allow(Tier),
+    Escalate(Tier, Reason),
+    Refuse(Reason),
+}
+
+/// Pure inputs assembled by Rust before calling [`check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GateContext {
+    pub project: PathBuf,
+    pub ceiling: Tier,
+    pub ceiling_reason: Option<Reason>,
+    pub live_agents: Vec<String>,
+    pub user_dirty: BTreeSet<PathBuf>,
+}
+
+impl GateContext {
+    pub(crate) fn new(project: impl Into<PathBuf>, ceiling: Tier) -> Self {
+        Self {
+            project: project.into(),
+            ceiling,
+            ceiling_reason: None,
+            live_agents: Vec::new(),
+            user_dirty: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn with_ceiling_reason(mut self, reason: Reason) -> Self {
+        self.ceiling_reason = Some(reason);
+        self
+    }
+
+    pub(crate) fn with_live_agents(mut self, live_agents: Vec<String>) -> Self {
+        self.live_agents = live_agents;
+        self
+    }
+
+    pub(crate) fn with_user_dirty(mut self, user_dirty: BTreeSet<PathBuf>) -> Self {
+        self.user_dirty = user_dirty;
+        self
+    }
+}
+
+/// Cumulative per-conversation AETHER change ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ImpactLedger {
+    pub files: BTreeMap<PathBuf, usize>,
+    pub failed_checks: u8,
+}
+
+impl ImpactLedger {
+    pub(crate) fn record(&mut self, path: impl Into<PathBuf>, changed_lines: usize) {
+        let path = path.into();
+        if let Some(existing) = self
+            .files
+            .keys()
+            .find(|k| paths::same_rel_path(k, &path))
+            .cloned()
+        {
+            self.files.insert(existing, changed_lines);
+        } else {
+            self.files.insert(path, changed_lines);
+        }
+    }
+
+    /// Projects `(total_files, total_lines)` if `path` were updated to `changed_lines` against its checkpoint.
+    /// Existing files in the ledger are replaced rather than double-counted.
+    pub(crate) fn project(&self, path: &Path, changed_lines: usize) -> (usize, usize) {
+        self.project_inner(None, path, changed_lines)
+    }
+
+    /// Context-aware variant of [`Self::project`] that normalizes stored paths against `project`.
+    pub(crate) fn project_for(
+        &self,
+        project: &Path,
+        path: &Path,
+        changed_lines: usize,
+    ) -> (usize, usize) {
+        self.project_inner(Some(project), path, changed_lines)
+    }
+
+    fn project_inner(
+        &self,
+        project: Option<&Path>,
+        path: &Path,
+        changed_lines: usize,
+    ) -> (usize, usize) {
+        let norm_target = project.map(|p| paths::relative_to_project(p, path)).unwrap_or(path);
+        let mut found = false;
+        let mut total_lines = 0usize;
+        for (existing, &lines) in &self.files {
+            let norm_existing = project
+                .map(|p| paths::relative_to_project(p, existing))
+                .unwrap_or(existing.as_path());
+            if paths::same_rel_path(norm_existing, norm_target) {
+                found = true;
+                total_lines = total_lines.saturating_add(changed_lines);
+            } else {
+                total_lines = total_lines.saturating_add(lines);
+            }
+        }
+        if found {
+            (self.files.len(), total_lines)
+        } else {
+            (self.files.len().saturating_add(1), total_lines.saturating_add(changed_lines))
+        }
+    }
+}
+
+/// A proposed file mutation evaluated by [`check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Proposal {
+    pub path: PathBuf,
+    pub kind: ProposalKind,
+    pub changed_lines: usize,
+    pub is_binary: bool,
+    pub is_generated: bool,
+    pub user_asked: bool,
+    pub min_tier: Option<Tier>,
+}
+
+impl Proposal {
+    pub(crate) fn edit(path: impl Into<PathBuf>, changed_lines: usize) -> Self {
+        Self {
+            path: path.into(),
+            kind: ProposalKind::Edit,
+            changed_lines,
+            is_binary: false,
+            is_generated: false,
+            user_asked: false,
+            min_tier: None,
+        }
+    }
+
+    pub(crate) fn with_kind(mut self, kind: ProposalKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub(crate) fn with_binary(mut self, is_binary: bool) -> Self {
+        self.is_binary = is_binary;
+        self
+    }
+
+    pub(crate) fn with_generated(mut self, is_generated: bool) -> Self {
+        self.is_generated = is_generated;
+        self
+    }
+
+    pub(crate) fn with_user_asked(mut self, user_asked: bool) -> Self {
+        self.user_asked = user_asked;
+        self
+    }
+
+    pub(crate) fn with_min_tier(mut self, min_tier: Tier) -> Self {
+        self.min_tier = Some(min_tier);
+        self
+    }
+}
+
+/// Ensures a tier never drops below `floor`.
+pub(crate) fn no_downgrade(tier: Tier, floor: Tier) -> Tier {
+    tier.max(floor)
+}
+
+/// Pure autonomy gate: evaluates ceiling, §3.1 refusals, and §3.2 escalations with zero IO.
+pub(crate) fn check(ctx: &GateContext, ledger: &ImpactLedger, proposal: &Proposal) -> Verdict {
+    if ctx.ceiling == Tier::ReadOnly {
+        return Verdict::Refuse(ctx.ceiling_reason.unwrap_or(Reason::SwitchOff));
+    }
+
+    if let paths::PathGuard::Refuse(reason) = paths::classify_write_path(&ctx.project, &proposal.path) {
+        return Verdict::Refuse(reason);
+    }
+
+    if proposal.is_binary {
+        return Verdict::Refuse(Reason::Binary);
+    }
+
+    let rel_proposal = paths::relative_to_project(&ctx.project, &proposal.path);
+    if ctx
+        .user_dirty
+        .iter()
+        .any(|d| paths::same_rel_path(paths::relative_to_project(&ctx.project, d), rel_proposal))
+    {
+        return Verdict::Refuse(Reason::DirtyTree);
+    }
+
+    let floor = no_downgrade(ctx.ceiling, proposal.min_tier.unwrap_or(Tier::ReadOnly));
+
+    if proposal.user_asked {
+        return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::UserAsked);
+    }
+
+    if proposal.kind != ProposalKind::Edit
+        || proposal.is_generated
+        || paths::is_escalated_category(rel_proposal)
+    {
+        return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Category);
+    }
+
+    if ledger.failed_checks >= 2 {
+        return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::VerificationFailed);
+    }
+
+    if !ctx.live_agents.is_empty() {
+        return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::LiveAgent);
+    }
+
+    let (projected_files, projected_lines) =
+        ledger.project_for(&ctx.project, rel_proposal, proposal.changed_lines);
+    if projected_files > 1 || projected_lines > 20 {
+        return Verdict::Escalate(no_downgrade(Tier::Delegate, floor), Reason::Budget);
+    }
+
+    if floor >= Tier::Delegate {
+        return Verdict::Escalate(
+            Tier::Delegate,
+            ctx.ceiling_reason.unwrap_or(Reason::Category),
+        );
+    }
+
+    Verdict::Allow(Tier::InPlace)
+}
+
+/// Computes the T0 ceiling from turn-level switches and project preconditions.
+pub(crate) fn evaluate_ceiling(
+    edits_enabled: bool,
+    plan_mode: bool,
+    has_conversation: bool,
+    project_allowed: bool,
+    is_git: bool,
+) -> (Tier, Option<Reason>) {
+    if !edits_enabled {
+        (Tier::ReadOnly, Some(Reason::SwitchOff))
+    } else if plan_mode {
+        (Tier::ReadOnly, Some(Reason::PlanMode))
+    } else if !has_conversation {
+        (Tier::ReadOnly, Some(Reason::NoConversation))
+    } else if !project_allowed {
+        (Tier::ReadOnly, Some(Reason::ProjectNotAllowed))
+    } else if !is_git {
+        (Tier::ReadOnly, Some(Reason::NotGit))
+    } else {
+        (Tier::InPlace, None)
+    }
+}
+
+/// Returns hosted terminal IDs with a live agent inside `project`, matching `assistant::actions::targets`
+/// semantics (L2-1A).
+pub(crate) fn live_agents_in_project(project: &Path, terminals: &[SessionInfo]) -> Vec<String> {
+    let Ok(canon_project) = std::fs::canonicalize(project) else {
+        return Vec::new();
+    };
+    let is_inside = |cwd: &str| -> bool {
+        if cwd.trim().is_empty() {
+            return false;
+        }
+        let Ok(canon_cwd) = std::fs::canonicalize(cwd) else {
+            return false;
+        };
+        canon_cwd.starts_with(&canon_project)
+    };
+
+    terminals
+        .iter()
+        .filter(|s| s.alive)
+        .filter(|s| {
+            if s.program == PROGRAM_SHELL {
+                s.agents
+                    .iter()
+                    .any(|r| r.running() && is_inside(&r.cwd))
+            } else if s.program != PROGRAM_TEST_SHELL {
+                is_inside(&s.cwd)
+            } else {
+                false
+            }
+        })
+        .map(|s| s.id.clone())
+        .collect()
+}

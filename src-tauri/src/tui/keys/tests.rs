@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn s4_ctrl_o_is_chat_only_and_does_not_open_a_terminal() {
+    let mut s = State::default();
+    assert_eq!(s.handle(key(K::Char('o'))), Action::OpenTerminal);
+    assert_eq!(s.handle(kev(K::Char('O'), M::SHIFT)), Action::OpenRawTerminal);
+    assert_eq!(s.handle(kev(K::Char('o'), M::CONTROL)), Action::None);
+    s.focus = Focus::Input;
+    assert_eq!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");
+    assert_eq!(s.handle(ev(K::Char('o'), M::CONTROL, Kind::Repeat)), Action::None);
+    s.modal = Some(Modal::Legend);
+    assert_ne!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");
+}
 use crossterm::event::{KeyCode as K, KeyEventKind as Kind, KeyModifiers as M};
 
 fn ev(code: K, mods: M, kind: Kind) -> KeyEvent {

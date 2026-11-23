@@ -50,6 +50,13 @@ pub(crate) const EMPTY_SUMMARY: &str = "el modelo no devolvió ningún resumen; 
 /// How the first turn of a compacted conversation starts.
 pub(crate) const SUMMARY_PREFIX: &str = "Resumen de la conversación anterior";
 
+/// What `/undo` removed and any files restored from the turn's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoneExchange {
+    pub turns: Vec<AetherTurn>,
+    pub restored_files: Vec<std::path::PathBuf>,
+}
+
 /// What `/compact` did: the conversation it summarised, the new current one, the engine that answered and the new
 /// conversation's turns (its summary).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,13 +165,109 @@ impl Aether {
     /// after it) and returns those lines, oldest first. The only deletion of a stored turn the terminal client makes:
     /// refused while a turn runs, while a question waits (the exchange is still open) and when there is nothing to undo.
     pub fn undo_exchange(&self) -> Result<Vec<AetherTurn>, String> {
+        self.undo_exchange_with_files().map(|u| u.turns)
+    }
+
+    /// `/undo` with checkpoint restoration: if the undone user turn has an edit checkpoint and none of its files
+    /// changed externally since AETHER's edit, restores those files, deletes the exchange, and audits `aether_undo`.
+    /// If any file was modified externally, touches neither files nor conversation and lists the modified files.
+    pub fn undo_exchange_with_files(&self) -> Result<UndoneExchange, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
-        let removed = memory.conversation_undo(&bound.current).map_err(|_| "no se pudo deshacer; no se borró nada".to_owned())?;
-        if removed.is_empty() { return Err(NOTHING_TO_UNDO.to_owned()); }
-        Ok(removed)
+        let last_user_turn_id = memory
+            .conversation_last_user_turn_id(&bound.current)
+            .map_err(|_| "no se pudo leer el último turno".to_owned())?;
+        let Some(turn_id) = last_user_turn_id else {
+            return Err(NOTHING_TO_UNDO.to_owned());
+        };
+
+        let mut restored_files = Vec::new();
+        let mut undo_audit_id: Option<String> = None;
+        if let Some(store) = self.checkpoint_store() {
+            match store.preflight_restore_turn(&*self.runner, &bound.current, turn_id) {
+                Ok(None) => {}
+                Ok(Some(files)) => {
+                    let file_names: Vec<String> = files
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    let payload = super::autonomy_audit_payload("in_place", &file_names, 0, Some("undo"), None, None);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    memory
+                        .audit_insert(&crate::persistence::AuditEntry {
+                            id: id.clone(),
+                            timestamp: crate::collector::now_ms(),
+                            action_kind: "aether_undo".into(),
+                            target_session: file_names.first().map(|s| clean(s, 300)),
+                            payload,
+                            approved_by_user: true,
+                            execution_status: "pending".into(),
+                        })
+                        .map_err(|_| "no se pudo escribir el registro de auditoría; no se deshizo nada".to_owned())?;
+                    undo_audit_id = Some(id.clone());
+
+                    match store.restore_turn(&*self.runner, &bound.current, turn_id) {
+                        Ok(crate::aether::edit::checkpoint::RestoreOutcome::Restored(restored)) => {
+                            restored_files = restored;
+                            self.clear_conversation_failed_checks(&bound.current);
+                        }
+                        Ok(crate::aether::edit::checkpoint::RestoreOutcome::NoCheckpoint) => {}
+                        Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {
+                            let _ = memory.audit_update_status(&id, "failed");
+                            let names: Vec<String> = files
+                                .iter()
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .collect();
+                            return Err(format!(
+                                "no se pudo deshacer porque estos archivos cambiaron después de la edición de AETHER: {}",
+                                names.join(", ")
+                            ));
+                        }
+                        Err(crate::aether::edit::checkpoint::RestoreError::Io(why)) => {
+                            let _ = memory.audit_update_status(&id, "failed");
+                            return Err(format!("no se pudo restaurar el checkpoint: {why}"));
+                        }
+                    }
+                }
+                Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {
+                    let names: Vec<String> = files
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    return Err(format!(
+                        "no se pudo deshacer porque estos archivos cambiaron después de la edición de AETHER: {}",
+                        names.join(", ")
+                    ));
+                }
+                Err(crate::aether::edit::checkpoint::RestoreError::Io(why)) => {
+                    return Err(format!("no se pudo restaurar el checkpoint: {why}"));
+                }
+            }
+        }
+
+        let removed = match memory.conversation_undo(&bound.current) {
+            Ok(removed) if !removed.is_empty() => removed,
+            Ok(_) => {
+                if let Some(id) = undo_audit_id.as_deref() {
+                    let _ = memory.audit_update_status(id, "failed");
+                }
+                return Err(NOTHING_TO_UNDO.to_owned());
+            }
+            Err(_) => {
+                if let Some(id) = undo_audit_id.as_deref() {
+                    let _ = memory.audit_update_status(id, "failed");
+                }
+                return Err("no se pudo deshacer; no se borró nada".to_owned());
+            }
+        };
+
+        if let Some(id) = undo_audit_id.as_deref() {
+            let _ = memory.audit_update_status(id, "ok");
+        }
+
+        Ok(UndoneExchange { turns: removed, restored_files })
     }
 
     /// `/compact`: one explicit model call (the user's provider and model, through the same engine snapshot as a turn)

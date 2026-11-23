@@ -261,3 +261,66 @@ fn a_response_file_or_an_at_sign_in_front_is_never_accepted_but_one_inside_a_val
     ok("cargo test a@1");
     ok("cargo test --features a@1");
 }
+
+#[test]
+fn verify_check_still_rejects_cargo_check_and_clippy() {
+    for cmd in [
+        "cargo check",
+        "cargo check --manifest-path src-tauri/Cargo.toml --lib",
+        "cargo clippy",
+        "cargo clippy --all-targets -- -D warnings",
+    ] {
+        let err = refused(cmd);
+        assert!(err.contains("cargo test"), "{cmd}: {err}");
+    }
+}
+
+#[test]
+fn check_aether_accepts_test_check_and_clippy_with_safe_flags() {
+    for cmd in [
+        "cargo test",
+        "cargo check",
+        "cargo check --manifest-path src-tauri/Cargo.toml --lib",
+        "cargo check --all-targets --offline",
+        "cargo clippy",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo clippy -- -W clippy::all -A dead_code --deny=warnings",
+        "node --test",
+        "npm test",
+        "pnpm test",
+        "pytest",
+        "go test ./...",
+        "dotnet test",
+    ] {
+        let checked = check_aether(cmd).unwrap_or_else(|e| panic!("{cmd:?} was refused: {e}"));
+        assert_eq!(checked.display(), cmd);
+    }
+}
+
+#[test]
+fn check_aether_rejects_mutating_flags_shells_and_metacharacters() {
+    for cmd in [
+        "cargo clippy --fix",
+        "cargo clippy -- --fix",
+        "cargo clippy --allow-dirty",
+        "cargo clippy --allow-staged",
+        "cargo check -- --nocapture",
+        "cargo fix",
+        "cargo run",
+        "cargo fmt",
+        "powershell -c cargo check",
+        "cmd /c cargo clippy",
+        "bash -c 'cargo test'",
+        "cargo check && dir",
+        "cargo check | more",
+        "cargo check; ls",
+        "cargo check > out.txt",
+        "cargo clippy -- -D ../evil",
+    ] {
+        let err = check_aether(cmd).expect_err(&format!("{cmd:?} should be refused"));
+        assert!(
+            err.contains("solo comandos de verificación permitidos"),
+            "{cmd}: {err}"
+        );
+    }
+}

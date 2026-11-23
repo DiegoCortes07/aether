@@ -213,6 +213,31 @@ fn chat() -> Panel {
     panel.with_memory_state("available")
 }
 
+fn tool_detail() -> Panel {
+    struct Editing;
+    impl super::chat::Engine for Editing {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+        fn edits_enabled(&self) -> bool { true }
+    }
+    let (_, plain) = channel();
+    let (tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Editing), plain).seeded(&turns());
+    panel.set_console_events(rx);
+    let start = std::time::Instant::now();
+    for (event, emitted_at, argument) in [
+        (AetherEvent::ToolStart { tool: "read_file".into(), summary: String::new() }, start, None),
+        (AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() }, start + std::time::Duration::from_millis(37), Some("src/tui/chat.rs".into())),
+    ] {
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at, argument, duration_ms: None })).unwrap();
+    }
+    tx.send(crate::aether::ConsoleMessage::Diff("@@ -8,2 +8,2 @@\n contexto\n-anterior\n+nuevo".into())).unwrap();
+    tx.send(crate::aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 0 · 82 ms".into(), body: "Finished dev profile".into(), truncated: false }).unwrap();
+    panel.poll();
+    panel.toggle_tool_detail();
+    panel.with_memory_state("available")
+}
+
 fn rgb(color: Color, default: &str) -> String {
     match color {
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
@@ -324,6 +349,8 @@ fn write_the_preview_page() {
         ("140×44 · detalle · Mensaje con formato", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Message)])),
         ("100×32 · detalle · compacto (escribiendo a AETHER)", detail_scene(100, 32, &typing, "g", &[])),
         ("140×44 · ayuda (? o F1)", scene(140, 44, &legend, true)),
+        ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
+        ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

@@ -182,6 +182,12 @@ impl Aether {
 
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
+        let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && self.turn_edits_frozen() {
+            match call.args.get("handoff").cloned().and_then(|value| serde_json::from_value(value).ok()) {
+                Some(brief) => Some(brief),
+                None => return self.refuse(TOOL, "T3 requiere handoff con objective, context, constraints, format, plan y acceptance; no incluyas evidencia de Rust"),
+            }
+        } else { None };
         let (task, danger) = if explicit {
             (String::new(), Vec::new())
         } else {
@@ -214,6 +220,7 @@ impl Aether {
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
+        if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
         });
@@ -243,9 +250,17 @@ impl Aether {
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
-        let spawned = self.assistant.spawn_approved_mission(&raw, &m.plan)
+        let spawn = || self.assistant.spawn_approved_mission(&raw, &m.plan)
             .map_err(|e| e.message)
             .and_then(|out| out.spawned.ok_or_else(|| "el host no devolvió la terminal nueva".to_owned()));
+        #[cfg(not(test))]
+        let spawned = spawn();
+        #[cfg(test)]
+        let spawned = if self.mock_mission_spawn.load(Ordering::SeqCst) {
+            // Synthetic Git cannot satisfy the independent real-Git approval gate. Mock only this boundary.
+            self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
+                .map_err(|e| e.message)
+        } else { spawn() };
         let hosted = match spawned {
             Ok(hosted) => hosted,
             Err(why) => {

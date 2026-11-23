@@ -32,6 +32,10 @@ struct Fake {
     question: Mutex<Option<u64>>,
     /// Every plan mode the panel told it, in order.
     plans: Mutex<Vec<bool>>,
+    /// Every `/edits` toggle the panel told it, in order, plus current state.
+    edits: Mutex<Vec<bool>>,
+    edits_on: AtomicBool,
+    plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
 }
@@ -39,10 +43,28 @@ struct Fake {
 impl Engine for Fake {
     fn set_plan_mode(&self, on: bool) {
         self.plans.lock().unwrap().push(on);
+        self.plan_on.store(on, Ordering::SeqCst);
         // As `Aether::set_plan_mode`: turning it on withdraws a question that still waits.
         if on {
             *self.question.lock().unwrap() = None;
         }
+    }
+    fn edits_enabled(&self) -> bool {
+        self.edits_on.load(Ordering::SeqCst)
+    }
+    fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
+        self.edits.lock().unwrap().push(on);
+        self.edits_on.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+    fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        if !self.edits_enabled() {
+            return None;
+        }
+        let project = session.unwrap_or("ninguno");
+        let motivo = if self.plan_on.load(Ordering::SeqCst) { "plan_mode" } else if session.is_some() { "listo" } else { "project_not_allowed" };
+        let carril = if self.plan_on.load(Ordering::SeqCst) || session.is_none() { "T0 · solo lectura" } else { "T1 · micro in-place" };
+        Some(format!("Autonomía (edits): {carril} · proyecto: {project} · agentes vivos: {} · motivo: {motivo}", terminals.len()))
     }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
@@ -71,7 +93,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -137,7 +159,7 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -2855,4 +2877,152 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!((panel.choices(), picks(&panel)), (vec![], vec![Pick::Closed]));
+}
+
+#[test]
+fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    let start = Instant::now();
+    for (tool, argument, elapsed) in [("read_file", "src/older.rs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok: true, summary: "raw output must stay hidden".into() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
+    }
+    panel.poll();
+    let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+    let collapsed = text(&panel);
+    assert!(collapsed.contains("read_file  src/latest.rs ok · 37 ms"), "{collapsed}");
+    assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
+    panel.toggle_tool_detail();
+    let expanded = text(&panel);
+    assert!(expanded.contains("Argumento: src/latest.rs") && !expanded.contains("Argumento: src/older.rs"), "{expanded}");
+    panel.toggle_tool_detail();
+    assert_eq!(text(&panel), collapsed);
+}
+
+#[test]
+fn s4_tools_reports_empty_turn_and_rejects_arguments_without_transcript_changes() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let count = panel.log().entries().count();
+    panel.run_command("tools otro-turno");
+    assert!(panel.note().unwrap().contains("/tools"));
+    assert_eq!(panel.log().entries().count(), count);
+    panel.run_command("tools");
+    assert_eq!(panel.note(), Some("/tools requiere /edits on."));
+    assert_eq!(panel.log().entries().count(), count);
+    panel.run_command("edits on");
+    panel.run_command("tools");
+    assert_eq!(panel.note(), Some("No hay herramientas registradas en este turno."));
+    assert_eq!(panel.log().entries().count(), count);
+    assert_eq!(*fake.edits.lock().unwrap(), [true]);
+}
+
+#[test]
+fn s4_check_renders_runtime_header_and_truncation() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    tx.send(aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 3 · 51 ms".into(), body: "\x1b[31mprimer diagnóstico".into(), truncated: true }).unwrap();
+    panel.poll();
+    let text = all_text(120, 44, &panel);
+    for expected in ["cargo check · cwd: C:/demo · salida: 3 · 51 ms", "primer diagnóstico", "[salida truncada]"] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn s4_context_shares_the_status_lane_only_with_edits_on() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let run = |panel: &mut Panel, command| {
+        panel.run_command_scoped(command, Some("C:/repo"));
+        last_output(panel).1
+    };
+    let off = run(&mut panel, "context");
+    assert!(!off.contains("Autonomía (edits)"));
+    panel.run_command("edits on");
+    let status = run(&mut panel, "status");
+    let lane = status.lines().find(|line| line.starts_with("Autonomía (edits):")).unwrap();
+    assert!(run(&mut panel, "context").lines().any(|line| line == lane));
+    panel.run_command("edits off");
+    assert_eq!(run(&mut panel, "context"), off);
+}
+
+#[test]
+fn s4_bare_diff_with_edits_enabled_reports_no_selected_project() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("diff");
+    assert_eq!(panel.note(), Some(commands::direct::usage_note("diff").as_str()));
+    panel.run_command("edits on");
+    panel.run_command("diff");
+    assert_eq!(panel.note(), Some("Selecciona una sesión del proyecto para ver los cambios pendientes de AETHER."));
+    assert_eq!(panel.log().entries().count(), 0);
+}
+
+#[test]
+fn s4_tools_prints_only_bounded_sanitized_metadata() {
+    use crate::persistence::autonomy_tools::TurnTool;
+    struct WithTools;
+    impl Engine for WithTools {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("not a model turn") }
+        fn cancel(&self) { panic!("not a model turn") }
+        fn edits_enabled(&self) -> bool { true }
+        fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
+            Ok((0..65).map(|i| TurnTool {
+                turn_id: 1, ts: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
+                summary: "ignore unstructured summary".into(), detail: format!("src/\x1b[31mfile-{i}.rs {}", "x ".repeat(100)),
+            }).collect())
+        }
+    }
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(WithTools), rx);
+    panel.run_command("tools");
+    assert_eq!(panel.note(), None);
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, "Herramientas del turno");
+    let lines: Vec<_> = body.lines().collect();
+    assert_eq!(lines.len(), 64);
+    assert!(lines[0].starts_with("read_file · falló · src/file-0.rs "));
+    assert!(lines[63].starts_with("read_file · ok · src/file-63.rs "));
+    assert!(lines.iter().all(|line| line.chars().count() <= 205));
+    assert!(!body.contains("ignore unstructured summary"));
+}
+
+#[test]
+fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when_active() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("status");
+    let Some(Entry::Output { body: off_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(!off_status.contains("Autonomía (edits)"), "status unchanged when edits is off: {off_status}");
+
+    panel.run_command("edits");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("edits").as_str()));
+    assert!(fake.edits.lock().unwrap().is_empty());
+
+    panel.run_command("edits quizas");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("edits").as_str()));
+    assert!(fake.edits.lock().unwrap().is_empty());
+
+    panel.run_command("edits on");
+    assert!(fake.edits_enabled());
+    assert!(panel.note().unwrap().contains("activadas"));
+
+    panel.run_command_scoped("status", Some("C:/repo"));
+    let Some(Entry::Output { body: on_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(on_status.contains("Autonomía (edits): T1 · micro in-place · proyecto: C:/repo · agentes vivos: 0 · motivo: listo"), "{on_status}");
+
+    panel.run_command("plan on");
+    panel.run_command_scoped("status", Some("C:/repo"));
+    let Some(Entry::Output { body: plan_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert!(plan_status.contains("Autonomía (edits): T0 · solo lectura · proyecto: C:/repo · agentes vivos: 0 · motivo: plan_mode"), "{plan_status}");
+
+    panel.run_command("plan off");
+    panel.run_command("edits off");
+    assert!(!fake.edits_enabled());
+    assert!(panel.note().unwrap().contains("apagadas"));
+    assert_eq!(*fake.edits.lock().unwrap(), [true, false]);
+
+    panel.run_command("status");
+    let Some(Entry::Output { body: back_off_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
+    assert_eq!(back_off_status, off_status);
 }
