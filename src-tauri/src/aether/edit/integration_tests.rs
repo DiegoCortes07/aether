@@ -584,3 +584,225 @@ fn run_edit_checks_checkpoint_limit_before_writing_and_undo_audits_before_restor
         .expect("aether_undo audit row must exist");
     assert_eq!(undo_row.execution_status, "ok");
 }
+
+fn run_call_json(folder: &Path, command: &str) -> String {
+    serde_json::json!({
+        "say": "propongo verificar",
+        "calls": [{
+            "tool": "run_command",
+            "args": {
+                "folder": folder.to_string_lossy(),
+                "command": command,
+            }
+        }]
+    })
+    .to_string()
+}
+
+#[cfg(windows)]
+#[test]
+fn typo_edit_plus_node_test_takes_two_cards_and_ends_verified() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    std::fs::write(
+        rig.repo.join("pass.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1 + 1, 2); });\n",
+    )
+    .unwrap();
+    run_git(&rig.repo, &["add", "pass.test.mjs"]);
+    run_git(&rig.repo, &["commit", "-m", "add pass test"]);
+
+    let edit_call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 42;");
+    let run_call = run_call_json(&rig.repo, "node --test pass.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit_call, run_call]);
+
+    // Card 1: Op::Edit
+    rig.aether.say("cambia x a 42 y verifica").unwrap();
+    let confirms1 = rig.confirms();
+    assert_eq!(confirms1.len(), 1);
+    assert!(matches!(&confirms1[0], AetherEvent::Confirm { title, .. } if title == "aether_edit"));
+
+    // User approves edit -> post-"sí" continuation enters think() and produces Card 2: Op::Run
+    rig.clear_events();
+    let turn2 = rig.aether.say("sí").unwrap();
+    assert!(turn2.reply.contains("node --test pass.test.mjs"), "{}", turn2.reply);
+    let confirms2 = rig.confirms();
+    assert_eq!(confirms2.len(), 1);
+    let AetherEvent::Confirm { title, parts, .. } = &confirms2[0] else {
+        panic!("expected Op::Run Confirm");
+    };
+    assert_eq!(title, "aether_run");
+    assert!(parts.iter().any(|p| p.text.contains("node --test pass.test.mjs")));
+
+    // User approves run_command -> runs real node --test and ends with verificado: ...
+    let turn3 = rig.aether.say("sí").unwrap();
+    assert!(
+        turn3.reply.ends_with("verificado: node --test pass.test.mjs"),
+        "expected verified footer, got: {}",
+        turn3.reply
+    );
+
+    let audit = rig.memory.audit_list(10);
+    let run_row = audit
+        .iter()
+        .find(|a| a.action_kind == "aether_run")
+        .expect("aether_run audit row must exist");
+    assert_eq!(run_row.execution_status, "ok");
+    assert!(run_row.approved_by_user);
+    assert!(run_row.payload.contains("node --test pass.test.mjs"), "{}", run_row.payload);
+}
+
+#[cfg(windows)]
+#[test]
+fn two_consecutive_failed_checks_trigger_verification_failed_and_escalate_subsequent_edit() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    std::fs::write(
+        rig.repo.join("fail.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('bad', () => { assert.equal(1, 2); });\n",
+    )
+    .unwrap();
+    run_git(&rig.repo, &["add", "fail.test.mjs"]);
+    run_git(&rig.repo, &["commit", "-m", "add fail test"]);
+
+    // 1st failing check: reports verificación fallida without verification_failed escalation
+    let run_call1 = run_call_json(&rig.repo, "node --test fail.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call1]);
+    rig.aether.say("corre el test").unwrap();
+    let fail1 = rig.aether.say("sí").unwrap();
+    assert!(fail1.reply.contains("verificación fallida:"), "{}", fail1.reply);
+    assert!(!fail1.reply.contains("verification_failed"), "{}", fail1.reply);
+
+    // 2nd consecutive failing check: triggers verification_failed + /undo or /mission suggestion
+    let run_call2 = run_call_json(&rig.repo, "node --test fail.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call2]);
+    rig.aether.say("corre el test otra vez").unwrap();
+    let fail2 = rig.aether.say("sí").unwrap();
+    assert!(fail2.reply.contains("verificación fallida:"), "{}", fail2.reply);
+    assert!(fail2.reply.contains("verification_failed"), "{}", fail2.reply);
+    assert!(fail2.reply.contains("/undo") && fail2.reply.contains("/mission"), "{}", fail2.reply);
+
+    let audit = rig.memory.audit_list(15);
+    assert!(
+        audit.iter().any(|a| {
+            a.action_kind == "aether_autonomy_decision"
+                && a.payload.contains("\"reason\":\"verification_failed\"")
+                && a.payload.contains("\"tier\":\"delegate\"")
+        }),
+        "expected verification_failed audit decision: {audit:?}"
+    );
+
+    // Subsequent edit_file must also be escalated with verification_failed
+    let edit_call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit_call, r#"{"say":"escalado"}"#.to_owned()]);
+    rig.clear_events();
+    rig.aether.say("intenta editar").unwrap();
+    assert!(rig.confirms().is_empty());
+    assert!(
+        rig.prompts().last().unwrap().contains("verification_failed"),
+        "expected verification_failed in prompt: {}",
+        rig.prompts().last().unwrap()
+    );
+}
+
+#[test]
+fn run_command_refuses_disallowed_commands_plan_mode_and_switch_off_with_identical_prompt() {
+    let rig = setup_rig(&[], true);
+    for bad_cmd in ["echo hi", "cargo clippy --fix", "powershell -c whoami"] {
+        let call = run_call_json(&rig.repo, bad_cmd);
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"rechazado"}"#.to_owned()]);
+        rig.clear_events();
+        rig.aether.say(&format!("ejecuta {bad_cmd}")).unwrap();
+        assert!(rig.confirms().is_empty(), "unexpected confirm for {bad_cmd}");
+        let last_prompt = rig.prompts().pop().unwrap();
+        assert!(
+            last_prompt.contains("solo comandos de verificación permitidos"),
+            "expected allowlist refusal for {bad_cmd}, got: {last_prompt}"
+        );
+    }
+    let audit = rig.memory.audit_list(20);
+    assert!(
+        audit.iter().any(|a| a.action_kind == "aether_autonomy_decision" && a.payload.contains("cargo clippy --fix")),
+        "expected disallowed command in autonomy decision audit: {audit:?}"
+    );
+
+    // Plan mode with edits == true refuses run_command
+    rig.aether.set_plan_mode(true);
+    let plan_call = run_call_json(&rig.repo, "node --test");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![plan_call, r#"{"say":"plan"}"#.to_owned()]);
+    rig.clear_events();
+    rig.aether.say("corre test en plan").unwrap();
+    assert!(rig.confirms().is_empty());
+    assert!(
+        rig.prompts().last().unwrap().contains("modo plan activo"),
+        "{}",
+        rig.prompts().last().unwrap()
+    );
+
+    // Switch edits == false refuses run_command, writes zero audit rows, and keeps prompt identical
+    let rig_off = setup_rig(&[], false);
+    let audit_before = rig_off.memory.audit_list(50).len();
+    let off_call = run_call_json(&rig_off.repo, "node --test");
+    *rig_off.seq.replies.lock().unwrap() = VecDeque::from(vec![off_call, r#"{"say":"apagado"}"#.to_owned()]);
+    rig_off.aether.say("corre test apagado").unwrap();
+    assert!(!rig_off.prompts()[0].contains("AUTONOMY CONTRACT"));
+    assert!(!rig_off.prompts()[0].contains("\"tool\":\"run_command\""));
+    assert!(rig_off.prompts()[1].contains("switch_off"));
+    assert_eq!(rig_off.memory.audit_list(50).len(), audit_before);
+}
+
+#[test]
+fn advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_autonomy_status_line() {
+    let rig = setup_rig(&[], true);
+    let sub = rig.repo.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // Perform one approved edit at repo root so ledger has src_a.rs pending
+    let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 10;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"listo"}"#.to_owned()]);
+    rig.aether.say("edita src_a").unwrap();
+    rig.aether.say("sí").unwrap();
+
+    // Session opened in subdirectory repo/src with idle/non-alive terminal still sees parent repo ledger
+    let idle_sub = SessionInfo {
+        id: "gs-sub".into(),
+        program: "claude".into(),
+        title: "sub".into(),
+        cwd: sub.to_string_lossy().into_owned(),
+        linked_session_id: None,
+        started_ms: 1,
+        alive: false,
+        exit_code: Some(0),
+        idle_ms: None,
+        agents: vec![],
+    };
+    let line_ledger = rig
+        .aether
+        .autonomy_status_line(Some("gs-sub"), &[idle_sub])
+        .expect("status line");
+    assert!(
+        line_ledger.contains("src_a.rs"),
+        "expected parent repo ledger in status line from subdir cwd: {line_ledger}"
+    );
+
+    // Live agent in subdirectory repo/src is also detected for parent repo
+    let live_sub = SessionInfo {
+        id: "gs-live".into(),
+        program: "claude".into(),
+        title: "live".into(),
+        cwd: sub.to_string_lossy().into_owned(),
+        linked_session_id: None,
+        started_ms: 1,
+        alive: true,
+        exit_code: None,
+        idle_ms: None,
+        agents: vec![],
+    };
+    let line_live = rig
+        .aether
+        .autonomy_status_line(Some("gs-live"), &[live_sub])
+        .expect("status line");
+    assert!(line_live.contains("T3 · delegar"), "{line_live}");
+    assert!(line_live.contains("agentes vivos: 1"), "{line_live}");
+    assert!(line_live.contains("motivo: live_agent"), "{line_live}");
+}

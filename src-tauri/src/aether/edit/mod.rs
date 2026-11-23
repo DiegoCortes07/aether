@@ -16,6 +16,9 @@ mod tests;
 #[cfg(test)]
 mod integration_tests;
 
+#[cfg(test)]
+pub(super) static TEST_RUN_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use crate::terminal::console::PROGRAM_SHELL;
 use crate::terminal::protocol::{SessionInfo, PROGRAM_TEST_SHELL};
 use std::collections::{BTreeMap, BTreeSet};

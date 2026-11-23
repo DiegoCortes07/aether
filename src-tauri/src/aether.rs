@@ -17,7 +17,8 @@ use crate::persistence::verify_receipts::{ReceiptFilter, ReceiptRow, INVALID_INP
 use crate::persistence::agent_digest::{AgentDigestRow, DigestFilter, COMMAND_CHARS, EXCERPT_CHARS, FILE_CHARS, INVALID_INPUT};
 use protocol::{parse_answer, parse_reply, Answer, Call};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -169,6 +170,14 @@ struct EditOp {
     turn_id: i64,
 }
 
+/// A pending bounded verification command waiting for explicit typed confirmation.
+#[derive(Clone)]
+struct RunOp {
+    project: PathBuf,
+    command: String,
+    conversation: String,
+}
+
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
 #[derive(Clone)]
 enum Op {
@@ -191,6 +200,8 @@ enum Op {
     DiscardMission(Box<direct::mission::DiscardOp>),
     /// Bounded in-place micro edit (`edit_file`).
     Edit(Box<EditOp>),
+    /// Bounded verification command (`run_command`).
+    Run(Box<RunOp>),
 }
 
 impl Op {
@@ -207,6 +218,7 @@ impl Op {
             Op::MergeMission(_) => "aether_merge_mission",
             Op::DiscardMission(_) => "aether_discard_mission",
             Op::Edit(_) => "aether_edit",
+            Op::Run(_) => "aether_run",
         }
     }
     fn target(&self) -> String {
@@ -221,10 +233,11 @@ impl Op {
             Op::MergeMission(m) => m.target(),
             Op::DiscardMission(d) => d.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
+            Op::Run(r) => clean(&r.command, 200),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::Edit(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::Edit(_) | Op::Run(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -302,6 +315,10 @@ pub struct Aether {
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
     /// Database `AetherTurn.id` of the user message that opened the active turn.
     current_turn_id: Mutex<Option<i64>>,
+    /// Consecutive failed verification checks keyed by `(conversation, normalized_project_key)`.
+    failed_checks: Mutex<HashMap<(String, String), u8>>,
+    #[cfg(test)]
+    run_timeout: Mutex<Option<Duration>>,
     /// Bumped by "parar todo": anything still waiting to be delivered when it changes is dropped.
     epoch: Arc<AtomicU64>,
     /// When projects were created alone, newest last (they are rationed like the other automatic actions).
@@ -628,6 +645,11 @@ fn op_summary(op: &Op) -> String {
             clean(&e.rel_path.to_string_lossy(), 200),
             e.changed_lines
         ),
+        Op::Run(r) => format!(
+            "ejecutar «{}» en {}",
+            clean(&r.command, 200),
+            clean(&r.project.to_string_lossy(), 200)
+        ),
     }
 }
 
@@ -635,6 +657,11 @@ fn op_summary(op: &Op) -> String {
 fn op_details(op: &Op) -> String {
     match op {
         Op::MergeMission(m) => m.details(),
+        Op::Run(r) => format!(
+            "\nComando: {}\nCarpeta: {}",
+            clean(&r.command, 200),
+            clean(&r.project.to_string_lossy(), 200)
+        ),
         _ => String::new(),
     }
 }
@@ -656,6 +683,11 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
                 e.diff.clone(),
             ),
         ],
+        Op::Run(r) => vec![ConfirmPart::action(format!(
+            "ejecutar «{}» en {}",
+            clean(&r.command, 200),
+            clean(&r.project.to_string_lossy(), 200)
+        ))],
         _ => Vec::new(),
     }
 }
@@ -703,7 +735,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), current_turn_id: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), current_turn_id: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -842,11 +874,65 @@ impl Aether {
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
             let mut slot = self.pending.lock().unwrap();
-            if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_), .. })) {
+            if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_), .. })) {
                 *slot = None;
             }
         }
         Ok(s)
+    }
+
+    fn normalize_git_root(path: &Path) -> PathBuf {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        canon
+            .ancestors()
+            .find(|a| a.join(".git").exists())
+            .map(Path::to_path_buf)
+            .unwrap_or(canon)
+    }
+
+    fn project_key(project: &Path) -> String {
+        let root = Self::normalize_git_root(project);
+        let raw = root.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let slashed = stripped.replace('\\', "/");
+        #[cfg(windows)]
+        {
+            slashed.to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            slashed
+        }
+    }
+
+    fn get_failed_checks(&self, conversation: &str, project: &Path) -> u8 {
+        self.failed_checks
+            .lock()
+            .unwrap()
+            .get(&(conversation.to_owned(), Self::project_key(project)))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn reset_failed_checks(&self, conversation: &str, project: &Path) {
+        self.failed_checks
+            .lock()
+            .unwrap()
+            .remove(&(conversation.to_owned(), Self::project_key(project)));
+    }
+
+    fn increment_failed_checks(&self, conversation: &str, project: &Path) -> u8 {
+        let mut map = self.failed_checks.lock().unwrap();
+        let entry = map
+            .entry((conversation.to_owned(), Self::project_key(project)))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_run_timeout_for_test(&self, timeout: Option<Duration>) {
+        *self.run_timeout.lock().unwrap() = timeout;
     }
 
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
@@ -872,15 +958,34 @@ impl Aether {
                 .map(|t| t.cwd.clone())
                 .or_else(|| self.session_folder(s))
         });
-        let (project_label, project_allowed, is_git, live_agents) = match project_raw.as_deref() {
+        let (project_label, project_allowed, is_git, live_agents, pending_files) = match project_raw.as_deref() {
             Some(raw) => {
                 let allowed = self.git_folder_allowed(raw).is_ok();
-                let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
-                let is_git = canon.ancestors().any(|a| a.join(".git").exists());
-                let live = edit::live_agents_in_project(&canon, terminals);
-                (raw.to_owned(), allowed, is_git, live)
+                let git_root = Self::normalize_git_root(Path::new(raw));
+                let is_git = git_root.join(".git").exists();
+                let live = edit::live_agents_in_project(&git_root, terminals);
+                let pending = if allowed && is_git {
+                    match (self.conversation_key(), self.checkpoint_store()) {
+                        (Some(conv), Some(store)) => store
+                            .reconstruct_ledger(&*self.runner, &git_root, &conv)
+                            .files
+                            .into_iter()
+                            .map(|(p, l)| format!("{} ({l})", p.to_string_lossy().replace('\\', "/")))
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                (
+                    git_root.to_string_lossy().into_owned(),
+                    allowed,
+                    is_git,
+                    live,
+                    pending,
+                )
             }
-            None => ("ninguno".to_owned(), false, false, Vec::new()),
+            None => ("ninguno".to_owned(), false, false, Vec::new(), Vec::new()),
         };
         let (ceiling, ceiling_reason) =
             edit::evaluate_ceiling(true, plan_mode, has_conversation, project_allowed, is_git);
@@ -894,8 +999,13 @@ impl Aether {
         } else {
             ("T1 · micro in-place", "listo")
         };
+        let pending_suffix = if pending_files.is_empty() {
+            String::new()
+        } else {
+            format!(" · pendientes: {}", pending_files.join(", "))
+        };
         Some(format!(
-            "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}",
+            "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}{pending_suffix}",
             live_agents.len()
         ))
     }
@@ -986,7 +1096,7 @@ impl Aether {
             }
         }
         self.state("escuchando");
-        let reply = match self.answer_pending(&user, voice, save_transcript) {
+        let reply = match self.answer_pending(&user, voice, save_transcript, limit, &history, session_id, &engine) {
             Some(r) => r,
             None => match profile_intent::for_turn(text, &history).and_then(|profile| {
                 self.check_profile(profile.as_deref())?;
@@ -1001,11 +1111,21 @@ impl Aether {
     }
 
     /// If a question is pending, the user's own words answer it. `None` = not an answer, carry on.
-    fn answer_pending(&self, user: &str, voice: bool, save_transcript: bool) -> Option<String> {
+    fn answer_pending(
+        &self,
+        user: &str,
+        voice: bool,
+        save_transcript: bool,
+        user_limit: usize,
+        history: &[(String, String)],
+        session_id: Option<&str>,
+        engine: &crate::assistant::engine::EngineSnapshot,
+    ) -> Option<String> {
         let now = crate::collector::now_ms();
         let mut slot = self.pending.lock().unwrap();
         let pending = slot.take()?;
         let answer = parse_answer(user);
+        let mut already_spoken = false;
         let reply = match answer {
             Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
                 *slot = Some(pending);
@@ -1051,10 +1171,37 @@ impl Aether {
             Answer::Yes | Answer::Phrase => {
                 drop(slot);
                 let confirmation = (answer == Answer::Phrase && !pending.danger().is_empty()).then_some(MAX_PHRASE);
-                self.run_pending(pending, confirmation, now)
+                let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
+                let initial_reply = self.run_pending(pending, confirmation, now);
+                if is_edit_op && initial_reply.starts_with("Hecho. ") {
+                    let seed = format!(
+                        "tool: edit_file -> done: {}\n",
+                        initial_reply.trim_start_matches("Hecho. ").trim()
+                    );
+                    if let Ok(continued) = self.think_with_seed(
+                        user,
+                        user_limit,
+                        history,
+                        session_id,
+                        engine,
+                        None,
+                        vec![seed],
+                        2,
+                        true,
+                    ) {
+                        already_spoken = true;
+                        continued
+                    } else {
+                        initial_reply
+                    }
+                } else {
+                    initial_reply
+                }
             }
         };
-        self.speak_turn(&reply, true, save_transcript);
+        if !already_spoken {
+            self.speak_turn(&reply, true, save_transcript);
+        }
         Some(reply)
     }
 
@@ -1093,11 +1240,20 @@ impl Aether {
                     self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: true, summary: clean(&msg, 160) });
                     if matches!(op, Op::Edit(_)) {
                         format!("Hecho. {msg}\n\nEstado: sin verificar")
+                    } else if matches!(op, Op::Run(_)) {
+                        msg
                     } else {
                         format!("Hecho. {msg}")
                     }
                 }
-                Err(why) => { self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: false, summary: clean(&why, 160) }); format!("No pude hacerlo: {why}") }
+                Err(why) => {
+                    self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: false, summary: clean(&why, 160) });
+                    if matches!(op, Op::Run(_)) {
+                        why
+                    } else {
+                        format!("No pude hacerlo: {why}")
+                    }
+                }
             },
         }
     }
@@ -1120,9 +1276,24 @@ impl Aether {
     /// `user_limit`: the characters of the user's message and of its user turns every step carries (`user_chars` of the
     /// engine the turn started with).
     fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>) -> Result<String, AssistantError> {
+        self.think_with_seed(user, user_limit, history, session_id, engine, profile, Vec::new(), MAX_STEPS, false)
+    }
+
+    fn think_with_seed(
+        &self,
+        user: &str,
+        user_limit: usize,
+        history: &[(String, String)],
+        session_id: Option<&str>,
+        engine: &crate::assistant::engine::EngineSnapshot,
+        profile: Option<&str>,
+        initial_results: Vec<String>,
+        max_steps: usize,
+        append_unverified_if_plain_say: bool,
+    ) -> Result<String, AssistantError> {
         let save_transcript = !engine.is_direct_api();
         let finish = |text: &str| self.finish_turn(text, save_transcript);
-        let mut results: Vec<String> = Vec::new();
+        let mut results: Vec<String> = initial_results;
         let mut sources = response::Sources::default();
         let mut omitted = false;
         let mut last_say = String::new();
@@ -1133,10 +1304,10 @@ impl Aether {
         let snapshot = self.snapshot.get();
         let events = self.assistant.events();
         let world = format!("{}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
-        for step in 1..=MAX_STEPS {
+        for step in 1..=max_steps {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
             self.state("pensando");
-            let last = synthesis_only || step == MAX_STEPS;
+            let last = synthesis_only || step == max_steps;
             let limit = engine.input_limit(sticky);
             let notice = "[tool results omitted due to context limit]\n";
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
@@ -1198,7 +1369,10 @@ impl Aether {
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
-                let text = protocol::final_answer(&sources.finish(&said, omitted));
+                let mut text = protocol::final_answer(&sources.finish(&said, omitted));
+                if append_unverified_if_plain_say && !text.contains("Estado: sin verificar") {
+                    text.push_str("\n\nEstado: sin verificar");
+                }
                 self.state("hablando");
                 self.publish_turn_say(text.clone(), true, save_transcript);
                 // What the answer leaves to the user to choose (chat-decision-selector S1b), right after the words it
@@ -1544,6 +1718,7 @@ impl Aether {
             "add_root" => self.add_root(call),
             "list_workspaces" => ToolOutcome::Result(self.roots().join("\n")),
             "edit_file" => self.edit_file_tool(call),
+            "run_command" => self.run_command_tool(call),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
         if let (Some(sources), ToolOutcome::Result(text)) = (sources, &outcome) { sources.record(call, text); }
@@ -2038,9 +2213,9 @@ impl Aether {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
-        if matches!(op, Op::Edit(_)) {
+        if matches!(op, Op::Edit(_) | Op::Run(_)) {
             if !approved {
-                return Err("las ediciones de AETHER requieren tu confirmación explícita; no hice nada".into());
+                return Err("las ediciones y comprobaciones de AETHER requieren tu confirmación explícita; no hice nada".into());
             }
             if !self.edits_enabled() || !self.turn_edits.load(Ordering::SeqCst) {
                 return Err(format!(
@@ -2068,6 +2243,14 @@ impl Aether {
                 None,
                 None,
                 Some(&e.diff_hash),
+            ),
+            Op::Run(r) => autonomy_audit_payload(
+                "in_place",
+                &[],
+                0,
+                None,
+                Some(&r.command),
+                None,
             ),
             _ => String::new(),
         };
@@ -2097,6 +2280,7 @@ impl Aether {
             Op::MergeMission(m) => self.run_merge(m),
             Op::DiscardMission(d) => self.run_discard(d),
             Op::Edit(e) => self.run_edit(e),
+            Op::Run(r) => self.run_command_op(r),
         };
         let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
         result
@@ -2140,15 +2324,106 @@ impl Aether {
             return Err(err);
         }
         let rel_display = e.rel_path.to_string_lossy().replace('\\', "/");
+        self.reset_failed_checks(&e.conversation, &e.project);
         Ok(format!(
             "Edité {} ({} líneas cambiadas).",
             rel_display, planned.changed_lines
         ))
     }
 
+    fn run_command_op(&self, op: &RunOp) -> Result<String, String> {
+        #[cfg(test)]
+        let timeout = *self.run_timeout.lock().unwrap();
+        #[cfg(not(test))]
+        let timeout = None;
+
+        let run = edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop)?;
+        let bounded_output = if run.output.trim().is_empty() {
+            String::new()
+        } else {
+            context::tool_text(&run.output, context::TOOL_RESULT_BYTES)
+        };
+
+        match run.outcome {
+            edit::run::RunOutcome::Passed => {
+                self.reset_failed_checks(&op.conversation, &op.project);
+                if bounded_output.is_empty() {
+                    Ok(format!("Comprobación superada.\n\nverificado: {}", run.command))
+                } else {
+                    Ok(format!("{bounded_output}\n\nverificado: {}", run.command))
+                }
+            }
+            edit::run::RunOutcome::Failed { detail, .. } => {
+                let count = self.increment_failed_checks(&op.conversation, &op.project);
+                let summary = if run.summary.trim().is_empty() {
+                    detail
+                } else {
+                    run.summary
+                };
+                let mut msg = if bounded_output.is_empty() {
+                    format!("verificación fallida: {summary}")
+                } else {
+                    format!("{bounded_output}\n\nverificación fallida: {summary}")
+                };
+                if count >= 2 {
+                    self.record_autonomy_decision_with_command(
+                        "delegate",
+                        &[],
+                        0,
+                        edit::Reason::VerificationFailed,
+                        Some(&op.command),
+                        None,
+                    );
+                    msg.push_str(&format!(
+                        "\n\n{} ({}; usa /undo o /mission para delegar)",
+                        edit::Reason::VerificationFailed.code(),
+                        edit::Reason::VerificationFailed.message()
+                    ));
+                }
+                Err(msg)
+            }
+            edit::run::RunOutcome::TimedOut => {
+                let count = self.increment_failed_checks(&op.conversation, &op.project);
+                let summary = if run.summary.trim().is_empty() {
+                    "tiempo límite agotado".to_owned()
+                } else {
+                    run.summary
+                };
+                let mut msg = if bounded_output.is_empty() {
+                    format!("verificación fallida: {summary}")
+                } else {
+                    format!("{bounded_output}\n\nverificación fallida: {summary}")
+                };
+                if count >= 2 {
+                    self.record_autonomy_decision_with_command(
+                        "delegate",
+                        &[],
+                        0,
+                        edit::Reason::VerificationFailed,
+                        Some(&op.command),
+                        None,
+                    );
+                    msg.push_str(&format!(
+                        "\n\n{} ({}; usa /undo o /mission para delegar)",
+                        edit::Reason::VerificationFailed.code(),
+                        edit::Reason::VerificationFailed.message()
+                    ));
+                }
+                Err(msg)
+            }
+            edit::run::RunOutcome::Stopped => {
+                Err("Comprobación detenida por el usuario.\n\nEstado: sin verificar".to_owned())
+            }
+            edit::run::RunOutcome::UnsupportedPlatform(msg) => Err(msg),
+            edit::run::RunOutcome::NotRun(why) => {
+                Err(format!("No se pudo ejecutar: {why}\n\nEstado: sin verificar"))
+            }
+        }
+    }
+
     fn autonomy_prompt(&self, session_id: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> String {
         const CONTRACT: &str = "\nAUTONOMY CONTRACT:\n- Default is read-only. You may write only through edit_file, and only when the gate allows it.\n- A micro edit changes 1 existing tracked file and at most 20 changed lines (added plus removed), counting this conversation's pending AETHER changes; no dependency, lockfile, CI, infra, build script, agent-instruction, secret or .git path; the file has no uncommitted user changes; no live agent in the project.\n- Anything else must be delegated with dispatch_mission and a handoff (objective, context, constraints, format, plan, acceptance).\n- Never split a larger task into several micro edits, across files or turns, to slip past the gate.\n- If the gate refuses, do not retry the same change through another path; escalate or ask.\n- After an edit, run an allowed check with run_command when one exists. Never claim success without a passing check; say the change is unverified.\n";
-        const CATALOG_LINE: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n";
+        const CATALOG_LINE: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"<allowed check command>\"}}\n";
 
         let has_conversation = self.conversation_key().is_some();
         let plan_mode = self.plan.load(Ordering::SeqCst);
@@ -2166,8 +2441,9 @@ impl Aether {
         });
 
         let status = match project_raw.as_deref().and_then(|raw| self.git_folder_allowed(raw).ok()) {
-            Some(project) => {
-                let is_git = project.ancestors().any(|a| a.join(".git").exists());
+            Some(allowed_path) => {
+                let project = Self::normalize_git_root(&allowed_path);
+                let is_git = project.join(".git").exists();
                 let (ceiling, ceiling_reason) =
                     edit::evaluate_ceiling(true, plan_mode, has_conversation, true, is_git);
                 if ceiling == edit::Tier::ReadOnly {
@@ -2255,6 +2531,18 @@ impl Aether {
         reason: edit::Reason,
         diff_hash: Option<&str>,
     ) {
+        self.record_autonomy_decision_with_command(tier, files, lines, reason, None, diff_hash);
+    }
+
+    fn record_autonomy_decision_with_command(
+        &self,
+        tier: &str,
+        files: &[String],
+        lines: usize,
+        reason: edit::Reason,
+        command: Option<&str>,
+        diff_hash: Option<&str>,
+    ) {
         let Some(memory) = self.assistant.memory() else {
             return;
         };
@@ -2274,7 +2562,7 @@ impl Aether {
             &safe_files,
             lines,
             Some(reason.code()),
-            None,
+            command,
             diff_hash,
         );
         let _ = memory.audit_insert(&crate::persistence::AuditEntry {
@@ -2286,6 +2574,106 @@ impl Aether {
             approved_by_user: false,
             execution_status: "ok".into(),
         });
+    }
+
+    fn run_command_tool(&self, call: &Call) -> ToolOutcome {
+        if !self.turn_edits_frozen() {
+            return self.refuse(
+                "run_command",
+                &format!(
+                    "{} ({})",
+                    edit::Reason::SwitchOff.code(),
+                    edit::Reason::SwitchOff.message()
+                ),
+            );
+        }
+
+        let folder = call.text("folder");
+        let command = call.text("command");
+        if folder.trim().is_empty() || command.trim().is_empty() {
+            return self.refuse("run_command", "faltan «folder» y «command»");
+        }
+
+        let Some(conversation) = self.conversation_key() else {
+            self.record_autonomy_decision_with_command(
+                "read_only",
+                &[],
+                0,
+                edit::Reason::NoConversation,
+                Some(&command),
+                None,
+            );
+            return self.refuse(
+                "run_command",
+                &format!(
+                    "{} ({})",
+                    edit::Reason::NoConversation.code(),
+                    edit::Reason::NoConversation.message()
+                ),
+            );
+        };
+
+        let Ok(mut project) = self.git_folder_allowed(&folder) else {
+            self.record_autonomy_decision_with_command(
+                "read_only",
+                &[],
+                0,
+                edit::Reason::ProjectNotAllowed,
+                Some(&command),
+                None,
+            );
+            return self.refuse(
+                "run_command",
+                &format!(
+                    "{} ({})",
+                    edit::Reason::ProjectNotAllowed.code(),
+                    edit::Reason::ProjectNotAllowed.message()
+                ),
+            );
+        };
+
+        if let Ok((top_code, top_out)) = self
+            .runner
+            .run("git", &["rev-parse".into(), "--show-toplevel".into()], &project)
+        {
+            if top_code == 0 {
+                let top_trimmed = top_out.trim();
+                if !top_trimmed.is_empty() {
+                    if let Ok(top_allowed) = self.git_folder_allowed(top_trimmed) {
+                        project = top_allowed;
+                    }
+                }
+            }
+        }
+
+        let checked = match crate::verify::allowlist::check_aether(&command) {
+            Ok(c) => c,
+            Err(why) => {
+                let reason = if why.contains("ruta") || why.contains("archivo") {
+                    edit::Reason::Path
+                } else {
+                    edit::Reason::Category
+                };
+                self.record_autonomy_decision_with_command(
+                    "read_only",
+                    &[],
+                    0,
+                    reason,
+                    Some(&command),
+                    None,
+                );
+                return self.refuse("run_command", &why);
+            }
+        };
+
+        self.ask_op(
+            Op::Run(Box::new(RunOp {
+                project,
+                command: checked.display(),
+                conversation,
+            })),
+            vec![],
+        )
     }
 
     fn edit_file_tool(&self, call: &Call) -> ToolOutcome {
@@ -2331,7 +2719,15 @@ impl Aether {
         let Some(conversation) = self.conversation_key() else {
             return refuse_audited("read_only", &[], 0, edit::Reason::NoConversation, None);
         };
-        let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(0);
+        let Some(turn_id) = *self.current_turn_id.lock().unwrap() else {
+            return refuse_audited(
+                "read_only",
+                &[],
+                0,
+                edit::Reason::NoConversation,
+                Some("sin turno persistido para checkpoint"),
+            );
+        };
 
         let Ok(mut project) = self.git_folder_allowed(&folder) else {
             return refuse_audited("read_only", &[], 0, edit::Reason::ProjectNotAllowed, None);
@@ -2400,10 +2796,11 @@ impl Aether {
         };
 
         let store = self.checkpoint_store();
-        let ledger = store
+        let mut ledger = store
             .as_ref()
             .map(|s| s.reconstruct_ledger(&*self.runner, &project, &conversation))
             .unwrap_or_default();
+        ledger.failed_checks = self.get_failed_checks(&conversation, &project);
 
         let Ok(modified) = edit::checkpoint::git_modified_paths(&*self.runner, &project) else {
             return refuse_audited("read_only", &[canon_rel_str], 0, edit::Reason::DirtyTree, None);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-static TEST_SERIAL: Mutex<()> = Mutex::new(());
+use super::TEST_RUN_SERIAL as TEST_SERIAL;
 
 fn temp_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
