@@ -938,3 +938,97 @@ fn advisory_a3_edit_file_refuses_when_no_turn_id_persisted() {
         crate::aether::ToolOutcome::Ask(q) => panic!("expected refusal, got Ask({q:?})"),
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn run_command_long_summary_preserves_footers_on_pass_and_double_fail() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    std::fs::write(
+        rig.repo.join("long_summary_pass.test.mjs"),
+        "import test from 'node:test';\ntest('s', () => { for (let i = 0; i < 30; i++) console.log('test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; #' + i); });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rig.repo.join("long_summary_fail.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('f', () => { for (let i = 0; i < 15; i++) console.log('test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; #' + i); assert.fail('boom'); });\n",
+    )
+    .unwrap();
+    run_git(&rig.repo, &["add", "long_summary_pass.test.mjs", "long_summary_fail.test.mjs"]);
+    run_git(&rig.repo, &["commit", "-m", "add long summary tests"]);
+
+    let pass_call = run_call_json(&rig.repo, "node --test long_summary_pass.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![pass_call]);
+    rig.aether.say("corre pass largo").unwrap();
+    rig.clear_events();
+    rig.aether.say("sí").unwrap();
+    let say_pass = rig
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            AetherEvent::Say { text, is_final: true } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("final Say on pass");
+    assert!(
+        say_pass.contains("verificado: node --test long_summary_pass.test.mjs"),
+        "{say_pass}"
+    );
+    assert!(rig
+        .aether
+        .history()
+        .pop()
+        .unwrap()
+        .text
+        .contains("verificado: node --test long_summary_pass.test.mjs"));
+
+    for _ in 0..2 {
+        let fail_call = run_call_json(&rig.repo, "node --test long_summary_fail.test.mjs");
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![fail_call]);
+        rig.aether.say("corre fail largo").unwrap();
+        rig.clear_events();
+        rig.aether.say("sí").unwrap();
+    }
+    let say_fail = rig
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            AetherEvent::Say { text, is_final: true } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("final Say on 2nd fail");
+    assert!(say_fail.contains("verificación fallida:"), "{say_fail}");
+    assert!(say_fail.contains("verification_failed"), "{say_fail}");
+    let last_hist = rig.aether.history().pop().unwrap().text;
+    assert!(last_hist.contains("verification_failed"), "{last_hist}");
+}
+
+#[test]
+fn run_command_audit_redacts_secret_filenames_glued_to_shell_metacharacters() {
+    let rig = setup_rig(&[], true);
+    for bad_cmd in [
+        "sh -c \"cat .env;echo ok\"",
+        r#"sh -c "cat .env;OUT=../demo""#,
+        "echo $(cat .env)",
+        "cat server.key|head",
+        "powershell -c \"type auth.json)\"",
+    ] {
+        let call = run_call_json(&rig.repo, bad_cmd);
+        *rig.seq.replies.lock().unwrap() =
+            VecDeque::from(vec![call, r#"{"say":"no"}"#.to_owned()]);
+        rig.aether.say("intenta").unwrap();
+    }
+    let audit = rig.memory.audit_list(30);
+    for forbidden in [".env", "server.key", "auth.json"] {
+        assert!(
+            !audit.iter().any(|a| a.payload.contains(forbidden)),
+            "secret token `{forbidden}` leaked into audit: {audit:?}"
+        );
+    }
+}

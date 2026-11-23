@@ -2381,46 +2381,59 @@ impl Aether {
             context::tool_text(&run.output, context::TOOL_RESULT_BYTES)
         };
 
-        // Keep the full message under `speak_turn`'s 2,000-char cap (leaving room for `Hecho. ` / error prefix)
+        // Keep the full message strictly under `speak_turn`'s 2,000-char cap (leaving room for `Hecho. ` / error prefix)
         // so Rust's verification footer (`verificado:` / `verificación fallida:` / `verification_failed`) and
         // `duration_ms` are never truncated from `AetherEvent::Say` or saved history.
         let format_bounded = |header: &str, body: &str, footer: &str| -> String {
             const MAX_SAY_CHARS: usize = 1_880;
-            let fixed_chars = header.chars().count() + footer.chars().count() + 4;
+            let footer_chars = footer.chars().count();
+            if footer_chars >= MAX_SAY_CHARS {
+                return footer.chars().take(MAX_SAY_CHARS).collect();
+            }
+            let max_header_chars = MAX_SAY_CHARS.saturating_sub(footer_chars + 4).min(360);
+            let bounded_header: String = if header.chars().count() > max_header_chars {
+                let take = max_header_chars.saturating_sub(1);
+                format!("{}…", header.chars().take(take).collect::<String>())
+            } else {
+                header.to_owned()
+            };
+            let fixed_chars = bounded_header.chars().count() + footer_chars + 4;
             let body_budget = MAX_SAY_CHARS.saturating_sub(fixed_chars);
             let trimmed_body = body.trim();
             if trimmed_body.is_empty() || body_budget == 0 {
-                return format!("{header}\n\n{footer}");
+                return format!("{bounded_header}\n\n{footer}");
             }
             let body_chars = trimmed_body.chars().count();
             if body_chars <= body_budget {
-                format!("{header}\n{trimmed_body}\n\n{footer}")
+                format!("{bounded_header}\n{trimmed_body}\n\n{footer}")
             } else {
                 const MARKER: &str = "\n[salida truncada]";
                 let keep = body_budget.saturating_sub(MARKER.chars().count());
                 let slice: String = trimmed_body.chars().take(keep).collect();
-                format!("{header}\n{slice}{MARKER}\n\n{footer}")
+                format!("{bounded_header}\n{slice}{MARKER}\n\n{footer}")
             }
         };
 
-        let header = if run.summary.trim().is_empty() {
-            format!("Comando: {} ({} ms)", run.command, run.duration_ms)
-        } else {
-            format!("Comando: {} ({} ms) · {}", run.command, run.duration_ms, run.summary.trim())
-        };
+        let bounded_summary = clean(run.summary.trim(), 220);
+        let base_header = format!("Comando: {} ({} ms)", run.command, run.duration_ms);
 
         match run.outcome {
             edit::run::RunOutcome::Passed => {
                 self.reset_failed_checks(&op.conversation, &op.project);
+                let header = if bounded_summary.is_empty() {
+                    base_header
+                } else {
+                    format!("{base_header} · {bounded_summary}")
+                };
                 let footer = format!("verificado: {}", run.command);
                 Ok(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Failed { detail, .. } => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
-                let summary = if run.summary.trim().is_empty() {
-                    detail
+                let summary = if bounded_summary.is_empty() {
+                    clean(detail.trim(), 220)
                 } else {
-                    run.summary
+                    bounded_summary
                 };
                 let mut footer = format!("verificación fallida: {summary}");
                 if count >= 2 {
@@ -2438,14 +2451,14 @@ impl Aether {
                         edit::Reason::VerificationFailed.message()
                     ));
                 }
-                Err(format_bounded(&header, &raw_output, &footer))
+                Err(format_bounded(&base_header, &raw_output, &footer))
             }
             edit::run::RunOutcome::TimedOut => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
-                let summary = if run.summary.trim().is_empty() {
+                let summary = if bounded_summary.is_empty() {
                     "tiempo límite agotado".to_owned()
                 } else {
-                    run.summary
+                    bounded_summary
                 };
                 let mut footer = format!("verificación fallida: {summary}");
                 if count >= 2 {
@@ -2463,11 +2476,11 @@ impl Aether {
                         edit::Reason::VerificationFailed.message()
                     ));
                 }
-                Err(format_bounded(&header, &raw_output, &footer))
+                Err(format_bounded(&base_header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Stopped => {
                 Err(format_bounded(
-                    &header,
+                    &base_header,
                     "",
                     "Comprobación detenida por el usuario.\n\nEstado: sin verificar",
                 ))
@@ -2593,21 +2606,31 @@ impl Aether {
     }
 
     fn sanitize_command_for_audit(command: &str, hide_paths: bool) -> String {
+        let is_shell_delim = |c: char| {
+            matches!(
+                c,
+                ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '$' | ',' | '"' | '\'' | '{' | '}' | '[' | ']'
+            )
+        };
+        let is_unsafe_atom = |atom: &str| -> bool {
+            !atom.is_empty()
+                && (Self::is_secret_or_unsafe_for_audit(atom)
+                    || (hide_paths && (atom.contains(['/', '\\']) || atom.contains(".."))))
+        };
         command
             .split_whitespace()
             .map(|tok| {
-                let unquoted = tok.trim_matches(['"', '\'']);
+                let unquoted = tok.trim_matches(is_shell_delim);
                 if let Some((k, v)) = unquoted.split_once('=') {
-                    let v_unq = v.trim_matches(['"', '\'']);
-                    if Self::is_secret_or_unsafe_for_audit(v_unq)
-                        || (hide_paths && (v_unq.contains(['/', '\\']) || v_unq.contains("..")))
-                    {
+                    // Validate the key before preserving it: shell text may precede '='.
+                    if k.split(is_shell_delim).any(is_unsafe_atom) {
+                        return "[redacted]".to_owned();
+                    }
+                    if v.split(is_shell_delim).any(is_unsafe_atom) {
                         return format!("{k}=[redacted]");
                     }
                 }
-                if Self::is_secret_or_unsafe_for_audit(unquoted)
-                    || (hide_paths && (unquoted.contains(['/', '\\']) || unquoted.contains("..")))
-                {
+                if tok.split(is_shell_delim).any(is_unsafe_atom) {
                     "[redacted]".to_owned()
                 } else {
                     tok.to_owned()
