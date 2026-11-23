@@ -5520,9 +5520,9 @@ impl chat::Engine for Cancels {
 }
 
 /// terminal-manager S8: Esc on the radar filter clears the filter and never dismisses AETHER's pending confirmation; with
-/// no filter Esc dismisses it as before.
+/// no filter Esc leaves it alone too: only the explicit cancel (Ctrl+X) discards a live proposal.
 #[test]
-fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation() {
+fn esc_never_dismisses_a_pending_confirmation_and_ctrl_x_still_does() {
     let run = |keys: Vec<Event>| {
         let cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5541,7 +5541,11 @@ fn esc_on_the_radar_filter_clears_it_and_never_dismisses_a_pending_confirmation(
     let (cancels, _) = run(vec![press(KeyCode::Char('f')), press(KeyCode::Char('x')), press(KeyCode::Enter), press(KeyCode::Esc)]);
     assert_eq!(cancels, 0, "a kept filter took it too");
     let (cancels, _) = run(vec![press(KeyCode::Esc)]);
-    assert_eq!(cancels, 1, "with no filter Esc dismisses the confirmation, as it always did");
+    assert_eq!(cancels, 0, "with no filter Esc leaves the live proposal alone");
+    let (cancels, _) = run(vec![press(KeyCode::Esc), press(KeyCode::Esc)]);
+    assert_eq!(cancels, 0, "and so does a second Esc");
+    let (cancels, _) = run(vec![Event::Key(key(KeyCode::Char('x'), KeyModifiers::CONTROL, KeyEventKind::Press))]);
+    assert_eq!(cancels, 1, "Ctrl+X is the explicit cancel and keeps discarding it");
 }
 
 /// terminal-manager S12: the loop sends every frame in the active theme; the default one is the frame as drawn.

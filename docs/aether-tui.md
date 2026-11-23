@@ -2433,7 +2433,8 @@ says `↓ N nuevos` (N entries); returning to the bottom, or sending a message, 
 navigation) stays a command, as before. Typed text is never intercepted (S14): `q`, `j`, `m` are just letters in the input.
 `Esc` leaves chat input focus for Radar, preserving the draft and allowing the active response to keep streaming.
 With command suggestions visible, the first Esc hides them and the next leaves focus. Modal and secret entry dismissal
-still take precedence. An unanswered confirmation (after its turn ends) is dismissed, never accepted.
+still take precedence. Esc never dismisses a live proposal or confirmation: it stays on screen and answerable until it expires or
+the user cancels it explicitly with Ctrl+X; no key that is not an answer ever accepts it.
 `Ctrl+X` explicitly cancels the running turn (`Aether::cancel_turn`) or pending confirmation in navigation or input focus,
 except inside a modal or protected secret entry.
 Plain Up/Down in ordinary message input browse the last 100 accepted messages in this process, clamping at the oldest;
@@ -2995,7 +2996,7 @@ question before it stores it, so nothing is decided while a turn runs):
   no longer says it waits for an answer (`asking` ends, so the state pill, `/clear` and typed writes agree), and the
   queue goes on.
 - Answered with «sí», «no» or the phrase: the card keeps what it asked and its selector, the button of that answer lit
-  and the others dim. Cancelled (Esc, Ctrl+X), moved past or replaced: only what it asked.
+  and the others dim. Cancelled (Ctrl+X), moved past or replaced: only what it asked.
 - An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
   «no»»), and its keys stay text.
 
@@ -3198,7 +3199,7 @@ query. The radar's top border says ` filtro «<query>» · N de M ` (sessions sh
 border counts what is shown, and a filter that leaves nothing reads «sin coincidencias». The selection always stays on
 a row the filter shows (the nearest one, by the radar's selection rule). The telemetry bar keeps counting the whole
 radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
-key machine's query to the board after every key, and its Esc rule for a pending confirmation comes after the filter's.
+key machine's query to the board after every key, and Esc, after the filter, leaves a pending confirmation alone (only Ctrl+X cancels it).
 
 **Quick jumps (`keys.rs` rule 17).** Ctrl+1 … Ctrl+9 select the n-th hosted terminal in the radar's order (the order
 the radar lists them with nothing folded; a folded project unfolds), from navigation and from the input alike, never

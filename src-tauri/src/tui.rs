@@ -2133,20 +2133,9 @@ where
                     let size = terminal.size().map_err(io::Error::other)?;
                     state.help_bounds = help_bounds(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref());
                 }
-                // Esc dismisses a pending confirmation, never a running response. The key machine
-                // still owns modal/secret/preview/window dismissal and focus restoration.
-                let mut cancelled = false;
-                let closes_window = state.window && state.focus == Focus::Navigation;
-                // ...and the radar filter (terminal-manager S8): Esc clears it first, being typed or kept.
-                let clears_filter = state.focus == Focus::Navigation && state.filter_query().is_some();
-                // ...and the chat search (terminal-manager S14): Esc closes it, never a question.
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && state.find_query().is_none() && !closes_window && !clears_filter {
-                    if let Some(panel) = panel.as_mut() {
-                        if panel.asking() && !panel.busy() {
-                            cancelled = panel.escape();
-                        }
-                    }
-                }
+                // Esc never discards a live proposal nor cancels a running response: it only leaves focus, closes
+                // modals/search/filter/windows (the key machine owns all of that). Ctrl+X (or Ctrl+C on an empty input)
+                // is the explicit cancel (`Action::CancelTurn`), so a proposal the user did not mean to drop survives.
                 // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
@@ -2177,8 +2166,6 @@ where
                 } else {
                     action
                 };
-                // A cancel from navigation focus changes no key state, but its note must be drawn now.
-                let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The radar filter the key machine holds (terminal-manager S8), before a Move walks what it left.
                 let filtered = board.set_filter(state.filter_query(), crate::collector::now_ms());
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Ctrl+N
