@@ -266,6 +266,7 @@ struct Followup { task: String, /// Delivered without the user's yes in this cha
     automatic: bool }
 
 mod launch_selection;
+mod open_question;
 pub(crate) use launch_selection::{Approval as LaunchApproval, View as LaunchSelection};
 
 enum Pending {
@@ -353,6 +354,8 @@ pub struct Aether {
     creates: Mutex<Vec<u64>>,
     turn: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    /// How the last questions closed (cancelled, denied, dropped, confirmed), for the model's next prompt.
+    ledger: open_question::Ledger,
     select_launch_model: AtomicBool,
     launch_reset: AtomicU64,
     #[cfg(test)]
@@ -812,7 +815,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -924,6 +927,7 @@ impl Aether {
     pub fn forget(&self) {
         self.launch_reset.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
+        self.ledger.clear();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.emit(AetherEvent::Cleared);
     }
@@ -1167,6 +1171,7 @@ impl Aether {
     fn take_pending(&self) -> Option<Pending> {
         let taken = self.pending.lock().unwrap().take();
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
+        if let Some(pending) = &taken { self.note_closed("se descartó (cancelación, parada o una nueva petición)", pending); }
         taken
     }
 
@@ -1291,11 +1296,13 @@ impl Aether {
             Answer::Other => {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
+                self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
                 return None;
             }
             Answer::No => {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
+                self.note_closed("el usuario dijo «no»", &pending);
                 "Cancelado. No hice nada.".to_owned()
             }
             Answer::Yes if !pending.danger().is_empty() => {
@@ -1311,6 +1318,7 @@ impl Aether {
                 let confirmation = (answer == Answer::Phrase && !pending.danger().is_empty()).then_some(MAX_PHRASE);
                 let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
                 let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
+                self.note_closed(if now > pending.expires_at() { "caducó (más de un minuto) sin confirmar y no se hizo" } else { "el usuario confirmó y se ejecutó" }, &pending);
                 let initial_reply = self.run_pending(pending, confirmation, now);
                 let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
                     .is_some_and(|(project, reason)| project == checked && *reason == edit::Reason::VerificationFailed));
@@ -1645,7 +1653,7 @@ impl Aether {
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
-        format!("{}{}", snapshot.label(), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        format!("{}{}{}", snapshot.label(), self.open_question_text(now), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }

@@ -860,9 +860,17 @@ impl Nav {
     /// Keeps the state inside what `model` has now: the cursor on a sub-agent that exists, no sheet of one that left.
     pub(super) fn reconcile(&mut self, model: &Model) {
         self.cursor = self.cursor.min(model.subs.len().saturating_sub(1));
-        if self.sub.as_ref().is_some_and(|id| !model.subs.iter().any(|s| &s.id == id)) {
+        if self.sub.is_some() && self.opened(model).is_none() {
             (self.sub, self.scroll) = (None, 0);
         }
+    }
+
+    /// The sub-agent whose sheet is open. Ids are not unique (the engine masks a hash-like id, such as a UUID, with the
+    /// same text for all of them), so the one at the list position it was opened from comes first, as long as it still
+    /// has that id; if the list moved under it, the first one with its id.
+    fn opened<'a>(&self, model: &'a Model) -> Option<&'a Sub> {
+        let id = self.sub.as_ref()?;
+        model.subs.get(self.cursor).filter(|s| &s.id == id).or_else(|| model.subs.iter().find(|s| &s.id == id))
     }
 }
 
@@ -1136,7 +1144,7 @@ struct Sheet {
 fn sheet(model: &Model, nav: &Nav, width: usize) -> Sheet {
     let room = width.saturating_sub(1).max(1);
     let plain = |head: Vec<Line<'static>>, body: Vec<Line<'static>>| Sheet { head, body, owners: Vec::new(), foot: None, from_end: false };
-    let sub = nav.sub.as_ref().and_then(|id| model.subs.iter().find(|s| &s.id == id));
+    let sub = nav.opened(model);
     match (nav.pane, sub) {
         (None, _) => plain(Vec::new(), Vec::new()),
         // The header stays on top of its own sheet, then the facts the panel used to list.
@@ -1216,7 +1224,7 @@ impl Open {
 /// Where the user is, for the title of the panel: `Detalle › Subagentes › Explore`. `None` in the overview.
 fn crumbs(model: &Model, nav: &Nav) -> Option<String> {
     let mut path = format!("Detalle › {}", title(nav.pane?));
-    if let Some(sub) = nav.sub.as_ref().and_then(|id| model.subs.iter().find(|s| &s.id == id)) {
+    if let Some(sub) = nav.opened(model) {
         path.push_str(&format!(" › {}", sub.role));
     }
     Some(path)

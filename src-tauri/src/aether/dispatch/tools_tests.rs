@@ -1734,3 +1734,54 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
 }
+
+/// The model of the next turn reads what is open and what just closed about a launch: the agent, the model and the
+/// whole task. Without it a «dale, inicia al agente» (not a plain yes: it drops the question) leaves AETHER asking for a
+/// task the user already gave.
+#[test]
+fn a_launch_question_open_or_just_closed_stays_in_what_the_model_reads_next_turn() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let task = "Investiga si existe el manual de usuario del módulo de inducciones";
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "task": task}))]);
+    r.aether.say("inicia un agente que investigue el manual").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    let world = r.aether.world();
+    assert!(world.contains("Pregunta abierta") && world.contains(task) && world.contains("falta elegir modelo"), "{world}");
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    let world = r.aether.world();
+    assert!(world.contains("Pregunta abierta") && world.contains(task) && world.contains("claude-opus-5-5"), "{world}");
+    // Not a plain yes: the question is dropped and the model answers; it must still know what was dropped.
+    r.model(&[DONE.into()]);
+    r.aether.say("dale, inicia al agente").unwrap();
+    let world = r.aether.world();
+    assert!(!world.contains("Pregunta abierta"), "{world}");
+    assert!(world.contains("se descartó") && world.contains(task) && world.contains("claude-opus-5-5"), "{world}");
+}
+
+#[test]
+fn cancelled_denied_and_confirmed_launches_are_each_said_to_the_model_and_forget_wipes_them() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    let propose = |task: &str| {
+        r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "task": task}))]);
+        r.aether.say("inicia un agente").unwrap();
+        let view = r.aether.launch_selection().unwrap();
+        r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+        view
+    };
+    let view = propose("tarea uno");
+    assert!(r.aether.cancel_launch_selection(&view.id));
+    let world = r.aether.world();
+    assert!(world.contains("canceló con Esc") && world.contains("tarea uno") && !world.contains("Pregunta abierta"), "{world}");
+    propose("tarea dos");
+    r.aether.say("no").unwrap();
+    assert!(r.aether.world().contains("dijo «no»") && r.aether.world().contains("tarea dos"));
+    propose("tarea tres");
+    r.model(&[DONE.into()]);
+    r.aether.say("sí").unwrap();
+    assert!(r.aether.world().contains("confirmó") && r.aether.world().contains("tarea tres"));
+    r.aether.forget();
+    let world = r.aether.world();
+    assert!(!world.contains("tarea uno") && !world.contains("tarea dos") && !world.contains("tarea tres"), "{world}");
+}

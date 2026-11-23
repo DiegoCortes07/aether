@@ -46,6 +46,21 @@ pub(super) struct Selection {
     pub expires_at: u64,
 }
 
+impl Selection {
+    /// What is being asked, before the model is chosen: the program and, when there is one, the whole task.
+    pub(super) fn summary(&self) -> String {
+        let (program, _) = self.request.options();
+        match &self.request {
+            Request::Agent { then, .. } => {
+                let task = then.as_ref().map(|t| format!(" y pasarle esta tarea: «{}»", clean(&t.task, 800))).unwrap_or_default();
+                format!("iniciar {program} (falta elegir modelo){task}")
+            }
+            Request::Mission(_) => format!("lanzar una misión con {program} (falta elegir modelo)"),
+            Request::Delegation(_) => format!("delegar una tarea a {program} (falta elegir modelo)"),
+        }
+    }
+}
+
 impl Aether {
     pub(crate) fn enable_launch_selection(&self) { self.select_launch_model.store(true, Ordering::SeqCst); }
 
@@ -84,6 +99,7 @@ impl Aether {
         let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
+        if let Some(old) = &old { self.note_closed("se reemplazó por otra propuesta", old); }
         ToolOutcome::Ask(CHOOSE.into())
     }
 
@@ -115,6 +131,7 @@ impl Aether {
         let taken = slot.take();
         drop(slot);
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
+        if let Some(pending) = &taken { self.note_closed("el usuario canceló con Esc", pending); }
         true
     }
 
