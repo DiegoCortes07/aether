@@ -47,8 +47,8 @@ Five open checks from §9 step 1:
 | T0a | S0 (pure `aether::edit` module: gate, path guards, live-agent helper, unit tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (RED 0/11 -> GREEN 12/12 incl. verifier B1/B2 fix) | f7986e6, 3e4b6fa |
 | T0b | S0 (`AutonomySettings.edits`, turn freeze, prompt byte-identical test, `/edits on\|off`, `/status`, docs) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (all Phase 0 tests green; see L3) | 308ce53 |
 | T1a | S1 (`patch.rs`, `checkpoint.rs`, ledger reconstruction, Phase 0 advisories in `paths.rs`/`mod.rs`, TDD unit tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (RED 13/24 -> GREEN 24/24) | 2b8099f |
-| T1b | S1 (`edit_file`, `Op::Edit`, diff card, `RULES` block, `aether_edit`/`aether_autonomy_decision` audit, `/undo`, `"sin verificar"`, fake-model integration tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (31/31 `aether::edit` + 18/18 conversation + 18/18 commands + prompt/switch/status tests green) | e3c76af |
-| T1c | S1 (Phase 1 docs, tracker, full verification + independent `gentle-ai-verify` for `Risk: item 1, 2`) | inline + verifier | in_progress | - |
+| T1b | S1 (`edit_file`, `Op::Edit`, diff card, `RULES` block, `aether_edit`/`aether_autonomy_decision` audit, `/undo`, `"sin verificar"`, fake-model integration tests) | delegated (`gentle-ai-worker`, context backstop > 150k) | done (35/35 `aether::edit` + 18/18 conversation + 18/18 commands + `--bins` green; verifier B1–B5 fixed) | e3c76af, 1d0ea59 |
+| T1c | S1 (Phase 1 docs, tracker, full verification + independent `gentle-ai-verify` for `Risk: item 1, 2`) | inline + verifier | done (`gentle-ai-verify` PASS) | af67d07 |
 | T2 | S2 (Phase 2: `run_command` and verification) | pending (future session) | pending | - |
 | T3 | S3 (Phase 3: T3 escalation and handoff) | pending (future session) | pending | - |
 | T4 | S4 (Phase 4: TUI UX) | pending (future session) | pending | - |
@@ -71,3 +71,20 @@ Route evidence: Context backstop (> 150k parent tokens) fired after Step 1 explo
     - Scoped recheck (`3e4b6fa`): **PASS (S0 met, zero open blockers)**.
     - Advisories recorded for Phase 1 hardening: (1) avoid blocking `self.session_folder(s)` IPC in `autonomy_status_line` when `edits == true` by resolving from the passed cached `terminals` slice, and support subdirectories inside a git repo (`workspace::worktree_project` / ancestor walk for `.git`); (2) strip Windows `\\?\` verbatim prefix in `paths::norm_components` / `relative_to_project`; (3) run `check()` on `canon_file.strip_prefix(&canon_project)` in Phase 1 so in-project symlinks to `Cargo.toml`/`build.rs` cannot bypass §3.2; (4) normalize `ctx.user_dirty` and `ledger.files` relative to `ctx.project`; (5) scan full `bytes.contains(&0)` in `is_binary_bytes`; (6) assert `turn_edits_frozen()` immediately after mid-turn `set_edits_enabled(false)`.
 - **L4 (2026-11-22, user authorization to continue into Phase 1):** User replied "continua" after Phase 0 delivery. Starting Phase 1 (T1a -> T1b -> T1c) on `aether/autonomia-acotada`; Phase 2 (`run_command` and post-"yes" turn continuation) stays deferred until Phase 1 is verified and reviewed.
+- **L5 (2026-11-22, Phase 1 verification evidence & advisories):**
+  - T1a (`2b8099f`): TDD RED 13/24 -> GREEN 24/24 in `aether::edit` (`patch.rs`, `checkpoint.rs`, ledger reconstruction, Phase 0 advisories).
+  - T1b (`e3c76af`) + Docs (`af67d07`) + Verifier B1–B5 fix (`1d0ea59`):
+    - `cargo test --manifest-path src-tauri/Cargo.toml --lib aether::edit` -> `ok. 35 passed; 0 failed; 0 ignored` (unit + patch + checkpoint + 10 fake-model integration tests).
+    - `cargo test --manifest-path src-tauri/Cargo.toml --lib tui::chat::panel::conversation::tests` -> `ok. 18 passed; 0 failed`.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --lib prompt_is_byte` -> `ok. 2 passed; 0 failed`.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --lib edits_switch` -> `ok. 2 passed; 0 failed`.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --lib tui::commands::tests` -> `ok. 18 passed; 0 failed`.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --bins` -> `exit 0` (also fixed `#[cfg(test)]` on `turn_edits_frozen` so non-test builds compile cleanly).
+  - Independent `gentle-ai-verify` (`Risk: item 1, 2`):
+    - Initial sweep (`2aa3ce7..af67d07`) found 5 blockers (`B1` stale ledger resurrection / `dirty_tree`, `B2` `/edits off` pending `Op::Edit` guard, `B3` pre-validation secret path audit redaction, `B4` backup-before-write in `run_edit` and fail-closed audit-before-restore in `/undo`, `B5` same-line multi-replace diff, blank-line replacement, and CRLF bare `\r`).
+    - All 5 blockers fixed + regression tests committed in `1d0ea59`.
+    - Scoped recheck (`1d0ea59`): **PASS (S1 met, 0 open blockers)**.
+  - Non-blocking advisories recorded for Phase 2 hardening:
+    - `A1`: normalize subdirectory `cwd` to git top-level in `autonomy_status_line` / `autonomy_prompt` so sessions opened in `repo/src` see ledger/live agents recorded at `repo`.
+    - `A2`: fail closed (instead of returning empty `Vec`) when `git status` fails in `git_modified_paths` (e.g. `.git/index.lock`).
+    - `A3`: when `save_transcript == false` (direct API engine), `current_turn_id` falls back to `0`; guard against checkpoint collisions or disallow edits when no turn id is persisted.
