@@ -44,9 +44,26 @@ fn autonomy_slice_handoff_has_bounded_rust_fields() {
     let partial = md.split_once("## partial_diff\n\n").unwrap().1.trim_end_matches('\n');
     assert!(partial.len() <= 4096 && partial.contains("[truncado]"));
     assert!(Handoff::build(brief("ok"), &m, id, &project, Some((Path::new(".env"), "secret"))).is_err());
-    assert!(serde_json::from_str::<HandoffBrief>(r#"{"objective":"a","context":"b","constraints":"c","format":"d","plan":"e","acceptance":"f","files_read":"spoof"}"#).is_err());
-    let parsed = serde_json::from_str::<HandoffBrief>(r#"{"objective":"a","context":"b","constraints":"c","format":"d","plan":"line 1\nline 2","acceptance":"f"}"#).unwrap();
-    assert_eq!(parsed.plan, "line 1\nline 2");
+    // Evidence the model writes is never read, so it cannot reach the handoff; the six fields keep their lines.
+    let spoofed = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":"b","constraints":"c","format":"d","plan":"line 1\nline 2","acceptance":"f","files_read":"- spoof.rs","partial_diff":"+spoof"}})).unwrap();
+    assert_eq!(spoofed.plan, "line 1\nline 2");
+    assert!(!Handoff::build(spoofed, &m, id, &project, None).unwrap().markdown().contains("spoof"));
+}
+
+#[test]
+fn autonomy_slice_brief_says_what_is_missing_instead_of_one_same_refusal() {
+    let missing = |args: serde_json::Value| HandoffBrief::from_args(&args).err().expect("refused");
+    let why = missing(serde_json::json!({"task":"Fix it","handoff":{"context":"b","format":"d"}}));
+    assert!(why.starts_with("al handoff le falta constraints, plan, acceptance: "), "the task is the objective: {why}");
+    // A field written empty is accepted as before; only one that was never written is missing.
+    let empty = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":"","constraints":"","format":"","plan":"","acceptance":""}})).unwrap();
+    assert_eq!((empty.objective.as_str(), empty.constraints.as_str(), empty.acceptance.as_str()), ("a", "", ""));
+    assert!(why.contains(r#""handoff":{"objective":"…","context":"…","constraints":"…","format":"…","plan":"…","acceptance":"…"}"#) && why.ends_with("no se lanzó nada"), "{why}");
+    assert!(missing(serde_json::json!({"task":"Fix it","handoff":"just prose"})).starts_with("al handoff le falta context, constraints, format, plan, acceptance: "));
+    assert!(missing(serde_json::json!({})).starts_with("al handoff le falta objective, context, "));
+    // A list or a nested object is its lines; a number is its digits.
+    let read = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":7,"constraints":["c1"," c2 ",""],"format":"d","plan":{"first":"x","then":["y","z"]},"acceptance":true}})).unwrap();
+    assert_eq!((read.context.as_str(), read.constraints.as_str(), read.plan.as_str(), read.acceptance.as_str()), ("7", "c1\nc2", "first: x\nthen: y\nz", "true"));
 }
 
 #[test]

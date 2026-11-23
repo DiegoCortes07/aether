@@ -540,6 +540,95 @@ fn autonomy_t3_second_failed_check_continues_to_confirmation() {
     assert_eq!(rig.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
 }
 
+/// A T3 turn whose model answers with `steps`: the arguments of a `dispatch_mission` call (the repository and the
+/// program are added here) or, with a `say`, a whole reply. Also returns where the approved handoff is written.
+fn t3_rig(steps: &[serde_json::Value]) -> (EditRig, PathBuf) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let replies: Vec<String> = steps.iter().map(|step| {
+        if step.get("say").is_some() { return step.to_string(); }
+        let mut args = step.clone();
+        args["repo"] = repo.to_string_lossy().into_owned().into();
+        args["program"] = "claude".into();
+        serde_json::json!({"calls":[{"tool":"dispatch_mission","args":args}]}).to_string()
+    }).collect();
+    let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let rig = rig_with_runner(root.clone(), repo, root.join("checkpoints"), &replies, true, runner);
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    let mut settings = rig.memory.settings();
+    settings.auto_spawn = true;
+    settings.auto_message = true;
+    rig.memory.set_settings(&settings, 2).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    let base = root.join("agent-radar");
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(base.clone()));
+    (rig, base)
+}
+
+// 2026-11-23: five `dispatch_mission` calls in a row were refused with one same sentence, whatever shape the model tried.
+#[test]
+fn autonomy_t3_handoff_is_read_from_the_shapes_models_send() {
+    let six = |plan: serde_json::Value| serde_json::json!({
+        "objective":"Fix the retry","context":"Dispatch is refused","constraints":["Keep the API","No new deps"],
+        "format":"Report","plan":plan,"acceptance":"Tests pass"
+    });
+    let nested = six("Diagnose".into());
+    let mut asked = nested.clone();
+    asked["constraints"] = "Keep the API\nNo new deps".into();
+    let mut spoofed = six(serde_json::json!(["Diagnose", "Then fix"]));
+    spoofed["files_read"] = "SPOOFED_EVIDENCE".into();
+    spoofed["partial_diff"] = "SPOOFED_EVIDENCE".into();
+    let mut flat = nested.clone();
+    flat["task"] = "Fix it".into();
+    for (shape, args) in [
+        ("the object asked for", serde_json::json!({"task":"Fix it","handoff":asked})),
+        ("a list in a field", serde_json::json!({"task":"Fix it","handoff":nested})),
+        ("lists, and evidence only Rust may write", serde_json::json!({"task":"Fix it","handoff":spoofed})),
+        ("the object as a JSON string", serde_json::json!({"task":"Fix it","handoff":nested.to_string()})),
+        ("the six fields next to the task", flat),
+        ("no task", serde_json::json!({"handoff":nested})),
+        ("an instruction and the rest in handoff", serde_json::json!({
+            "instruction":{"objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API\nNo new deps","format":"Report"},
+            "handoff":{"plan":"Diagnose","acceptance":"Tests pass"}
+        })),
+        ("a task longer than a first instruction", serde_json::json!({"task":"Fix it ".repeat(400),"handoff":nested})),
+    ] {
+        let (rig, base) = t3_rig(&[args]);
+        let proposed = rig.aether.say("Arregla el reintento").unwrap().reply;
+        let told = rig.prompts().last().and_then(|prompt| prompt.split_once("dispatch_mission -> ").map(|(_, result)| result.chars().take(300).collect::<String>())).unwrap_or_default();
+        assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{shape}: {proposed} ({told})");
+        assert!(!base.exists(), "{shape}: nothing is written before the user's yes");
+        let reply = rig.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with("Hecho."), "{shape}: {reply}");
+        let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+        let md = std::fs::read_to_string(entry.path()).unwrap();
+        for text in ["Fix the retry", "Dispatch is refused", "Keep the API\nNo new deps", "Report", "Diagnose", "Tests pass"] {
+            assert!(md.contains(text), "{shape}: «{text}» is missing in {md}");
+        }
+        assert!(!md.contains("SPOOFED_EVIDENCE"), "{shape}: {md}");
+    }
+}
+
+#[test]
+fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_on_it() {
+    let partial = serde_json::json!({"task":"Fix it","handoff":{"objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report"}});
+    let mut whole = partial.clone();
+    whole["handoff"]["plan"] = "Diagnose".into();
+    whole["handoff"]["acceptance"] = "Tests pass".into();
+    let (rig, base) = t3_rig(&[partial, serde_json::json!({"say":"No se pudo lanzar la misión."}), whole]);
+    let proposed = rig.aether.say("Arregla el reintento").unwrap().reply;
+    let prompts = rig.prompts();
+    assert_eq!(prompts.len(), 3, "the refused call, the answer that gives up, and the call again");
+    assert!(prompts[1].contains("refused: al handoff le falta plan, acceptance"), "the refusal names the fields: {}", prompts[1]);
+    assert!(prompts[1].contains(r#""handoff":{"objective":"…""#), "and shows the call to send: {}", prompts[1]);
+    assert!(!prompts[1].contains("stands refused") && prompts[2].contains("dispatch_mission stands refused"), "{}", prompts[2]);
+    assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{proposed}");
+    assert!(!proposed.contains("No se pudo") && !base.exists());
+}
+
 fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {
     serde_json::json!({
         "say": "propongo editar",

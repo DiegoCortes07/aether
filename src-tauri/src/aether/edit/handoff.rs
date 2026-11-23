@@ -9,8 +9,11 @@ const MAX_DIFF: usize = 4 * 1024;
 const MAX_HANDOFF: usize = 8 * 1024;
 const CLIPPED: &str = "\n[truncado]";
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The fields the model writes, in the order of the handoff; `files_read` and `partial_diff` are Rust's.
+const FIELDS: [&str; 6] = ["objective", "context", "constraints", "format", "plan", "acceptance"];
+/// The call a refusal shows, so the next one has the shape and not only the names.
+const SHAPE: &str = r#""handoff":{"objective":"…","context":"…","constraints":"…","format":"…","plan":"…","acceptance":"…"}"#;
+
 pub(crate) struct HandoffBrief {
     pub objective: String,
     pub context: String,
@@ -18,6 +21,56 @@ pub(crate) struct HandoffBrief {
     pub format: String,
     pub plan: String,
     pub acceptance: String,
+}
+
+impl HandoffBrief {
+    /// The brief of a `dispatch_mission` call, read from the shapes models really send. 2026-11-23: five calls in a row
+    /// were refused with one same sentence that named no cause, so the model changed the shape blindly and gave up.
+    ///
+    /// Each field is taken from `handoff` (an object, or that object written as a JSON string), else from the call's
+    /// own arguments, else from `instruction`, which names four of them alike; a list or a nested object is its lines,
+    /// a missing objective is the task, and a field written empty stays empty. Nothing else is read, so evidence the model writes (`files_read`,
+    /// `partial_diff`) cannot reach the handoff. A refusal names exactly the fields still missing and shows the call.
+    pub(crate) fn from_args(args: &serde_json::Value) -> Result<Self, String> {
+        let handoff = match args.get("handoff") {
+            Some(serde_json::Value::String(text)) => serde_json::from_str::<serde_json::Value>(text).ok(),
+            other => other.cloned(),
+        };
+        let sources = [handoff.as_ref(), Some(args), args.get("instruction")];
+        // A field the model wrote and left empty is its own to leave empty, as it always was; only one it never wrote
+        // is missing.
+        let mut found = FIELDS.map(|name| {
+            let written: Vec<&serde_json::Value> = sources.iter().flatten().filter_map(|source| source.get(name)).collect();
+            written.iter().find_map(|value| text_of(value)).or_else(|| (!written.is_empty()).then(String::new))
+        });
+        if found[0].as_deref().unwrap_or_default().is_empty() {
+            if let Some(task) = args.get("task").and_then(text_of) { found[0] = Some(task); }
+        }
+        let missing: Vec<&str> = FIELDS.iter().zip(&found).filter(|(_, text)| text.is_none()).map(|(name, _)| *name).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "al handoff le falta {}: vuelve a llamar a dispatch_mission ahora con los mismos repo y task y con handoff como objeto dentro de args, un texto en cada campo: {SHAPE}; no se lanzó nada",
+                missing.join(", "),
+            ));
+        }
+        let [objective, context, constraints, format, plan, acceptance] = found.map(Option::unwrap_or_default);
+        Ok(Self { objective, context, constraints, format, plan, acceptance })
+    }
+}
+
+/// What a field says, whatever JSON the model wrote it in: a text, a scalar, or the lines of a list or an object. None
+/// when it says nothing.
+fn text_of(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let lines = |parts: Vec<String>| parts.join("\n");
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.trim().to_owned(),
+        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        Value::Array(items) => lines(items.iter().filter_map(text_of).collect()),
+        Value::Object(fields) => lines(fields.iter().filter_map(|(name, value)| text_of(value).map(|text| format!("{name}: {text}"))).collect()),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 #[derive(Clone)]

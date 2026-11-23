@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{diff, models, router, watch, worktree};
+use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
 use crate::aether::{record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
@@ -183,15 +184,25 @@ impl Aether {
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
         let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && self.turn_edits_frozen() {
-            match call.args.get("handoff").cloned().and_then(|value| serde_json::from_value(value).ok()) {
-                Some(brief) => Some(brief),
-                None => return self.refuse(TOOL, "T3 requiere handoff con objective, context, constraints, format, plan y acceptance; no incluyas evidencia de Rust"),
+            match HandoffBrief::from_args(&call.args) {
+                Ok(brief) => Some(brief),
+                Err(why) => return self.refuse(TOOL, &why),
             }
         } else { None };
         let (task, danger) = if explicit {
             (String::new(), Vec::new())
         } else {
-            match self.first_task(TOOL, &call.text("task")) {
+            // With a handoff the agent is told to read it and the task is never typed: it only names the mission (its
+            // agent, its slug). So it is the objective when the model sent none, and it is cut, never refused, when long.
+            let first = match &brief {
+                Some(brief) => {
+                    let task = crate::assistant::actions::clean_message(&call.text("task"));
+                    let task = if task.is_empty() { crate::assistant::actions::clean_message(&brief.objective) } else { task };
+                    task.chars().take(crate::aether::FIRST_TASK_CHARS).collect::<String>()
+                }
+                None => call.text("task"),
+            };
+            match self.first_task(TOOL, &first) {
                 Ok((task, danger, _)) => (task, danger),
                 Err(refused) => return refused,
             }

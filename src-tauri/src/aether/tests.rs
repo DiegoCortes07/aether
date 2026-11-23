@@ -2179,6 +2179,39 @@ fn a_recommendation_with_no_launch_after_it_is_asked_once_more_and_a_plain_answe
     assert_eq!(out.reply, "Claude Code es el indicado para eso.", "no launch was announced, so nothing is added");
 }
 
+// 2026-11-23: «no puede ser que falle al despachar una misión, no lo reintente y se resigne a no hacer el trabajo».
+#[test]
+fn a_turn_that_ends_on_a_refused_launch_is_asked_once_more_and_the_corrected_call_runs() {
+    let refused = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
+    let gives_up = r#"{"say":"No pude lanzarlo."}"#;
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([refused.clone(), gives_up.to_owned(), start_call(&folder, "arregla los tests")]);
+    let q = b.aether.say("arregla los tests con un agente").unwrap().reply;
+    assert!(q.contains("iniciar claude en ") && q.contains("«arregla los tests»"), "the launch card, not the resignation: {q}");
+    let prompts = b.seq.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "the refused call, the answer that gives up, and one more step");
+    assert!(!prompts[1].contains("stands refused") && prompts[2].contains("dispatch_mission stands refused"), "{}", prompts[2]);
+    assert!(!b.says().iter().any(|s| s.contains("No pude lanzarlo")), "the resignation never reached the chat: {:?}", b.says());
+    // Once, never in a loop: a model that gives up again is answered as before, with the refused launch named.
+    let r = rig(&[&refused, gives_up], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    assert_eq!(r.prompts().len(), 3);
+    assert!(out.reply.starts_with("No pude lanzarlo.") && out.reply.contains("No se ejecutó: dispatch_mission"), "{}", out.reply);
+    // An answer that asks the user something is theirs to answer, refused launch or not.
+    let r = rig(&[&refused, r#"{"say":"Esa carpeta no está en tus raíces: ¿la añado?"}"#], none());
+    r.aether.say("arréglalo con un agente").unwrap();
+    assert_eq!(r.prompts().len(), 2);
+    // A launch that did run this turn is never asked for again: a second call could start a second agent.
+    let on = AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };
+    let b = build(vec![], on);
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([refused, start_call(&folder, "arregla los tests"), r#"{"say":"Lo lancé con Claude Code."}"#.to_owned()]);
+    let out = b.aether.say("arregla los tests con un agente").unwrap().reply;
+    assert!(out.starts_with("Lo lancé con Claude Code."), "{out}");
+    assert_eq!(b.seq.prompts.lock().unwrap().len(), 3, "no step is added after a launch that ran");
+}
+
 #[test]
 fn calls_past_the_cap_of_a_step_are_told_to_the_model_and_an_action_among_them_that_never_runs_is_named() {
     let list = r#"{"tool":"list_workspaces","args":{}}"#;

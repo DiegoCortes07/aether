@@ -643,6 +643,13 @@ const OUT_OF_STEPS: &str = "se acabaron los pasos de este turno";
 /// lanzamiento», and no card). Outside `<tool_results>`: it is AETHER's own word, not data from the machine.
 const LAUNCH_NUDGE: &str = "[AETHER: your last reply ended this turn without calling start_agent or dispatch_mission, so no agent was launched and the user saw no launch card; that reply was not shown. If the user asked for work to be done, call the launch tool now, in this reply: Radar asks the user to confirm, you never do. Reply with \"say\" and no calls only when the user asked for a recommendation alone or you need an answer of theirs first, and then do not say or imply that an agent was, is being or will be launched.]\n";
 
+/// What the model is told, once per turn, when it ends the turn while a launch it called stands refused (2026-11-23:
+/// `dispatch_mission` refused, then «no se pudo», and the work was never handed over). A refusal says what to change,
+/// so the answer that gives up is not shown and the model gets one more step with the refusal in front of it.
+fn refused_launch_nudge(tool: &str) -> String {
+    format!("[AETHER: your last reply ended this turn while {tool} stands refused, so no agent was launched; that reply was not shown. A refusal is not the end of the work: its reason is in the tool results. If it names something in your call (a missing field, a format, a length, a path), correct exactly that and call {tool} again now, in this reply. Reply with \"say\" and no calls only when it names something only the user or Radar can change, and then say plainly what blocks the launch and the one thing the user can do about it.]\n")
+}
+
 /// What the answer carries when it still announces a launch no call of the turn asked for.
 const NOT_LAUNCHED: &str = "No se lanzó ningún agente en este turno: no llegó ninguna orden de lanzamiento a Radar. Dime «lánzalo» y lo pido ahora.";
 
@@ -1512,6 +1519,10 @@ impl Aether {
         // A launch only announced (`LAUNCH_NUDGE`): whether a launch tool was called this turn, whether a recommendation
         // came back, and whether the model was already asked once more.
         let (mut launch_called, mut recommended, mut nudged) = (false, false, false);
+        // A turn that ends on a refused launch (`refused_launch_nudge`): whether a launch of the turn did run (then nothing
+        // is asked again: a second call could start a second agent), whether the model was already asked once more, and
+        // the words for the step that asks.
+        let (mut launched, mut retried, mut retry_note) = (false, false, String::new());
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
         let snapshot = self.snapshot.get();
@@ -1528,7 +1539,9 @@ impl Aether {
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
             let progress = progress_block(step, &notes);
-            let nudge = if nudged { LAUNCH_NUDGE } else { "" };
+            // The refusal is said on the step right after the answer that gave up, never on later ones (it would go stale).
+            let retry = std::mem::take(&mut retry_note);
+            let nudge = if !retry.is_empty() { retry.as_str() } else if nudged { LAUNCH_NUDGE } else { "" };
             let autonomy = if self.turn_edits_frozen() {
                 self.autonomy_prompt(session_id, &snapshot.terminals)
             } else {
@@ -1606,6 +1619,15 @@ impl Aether {
                     last_say = said;
                     continue;
                 }
+                // Nor is a refused launch the end of the work: one more step, with the refusal in front of the model. Never
+                // after a launch that did run this turn, and never to get around a security block.
+                let refused = unrun.iter().find(|(tool, why)| LAUNCH_TOOLS.contains(&tool.as_str()) && why != OUT_OF_STEPS && !why.starts_with("Bloqueado por seguridad"));
+                if let Some((tool, _)) = refused.filter(|_| !launched && !last && !retried && !said.contains('?') && reply.choices().is_empty() && !self.plan.load(Ordering::SeqCst)) {
+                    retried = true;
+                    retry_note = refused_launch_nudge(tool);
+                    last_say = said;
+                    continue;
+                }
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 let said = unrun_note(said, &unrun);
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
@@ -1664,6 +1686,7 @@ impl Aether {
                             unrun.retain(|(t, _)| *t != tool);
                             if let Some(why) = text.strip_prefix("refused: ") { unrun.push((tool, clean(why, 160))); }
                         }
+                        launched |= LAUNCH_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ");
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
@@ -2892,7 +2915,10 @@ impl Aether {
             }
         };
 
-        format!("{CONTRACT}{CATALOG_LINE}{status}For T3 use dispatch_mission with repo, task and handoff: {{objective, context, constraints, format, plan, acceptance}} (all strings). Do not supply files_read or partial_diff.\n")
+        // The call itself, not only its field names: 2026-11-23, «handoff: {…} (all strings)» was read as six arguments
+        // next to the task, and every call of the turn was refused.
+        const T3_CALL: &str = "For T3 call dispatch_mission with repo, task (one short line that names the work) and handoff, a JSON object inside args with one plain text per field: {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"…\",\"task\":\"…\",\"handoff\":{\"objective\":\"…\",\"context\":\"…\",\"constraints\":\"…\",\"format\":\"…\",\"plan\":\"…\",\"acceptance\":\"…\"}}}. Radar adds files_read and partial_diff itself; never write them. If the call is refused, change exactly what the refusal names and call it again in the same turn.\n";
+        format!("{CONTRACT}{CATALOG_LINE}{status}{T3_CALL}")
     }
 
     fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
