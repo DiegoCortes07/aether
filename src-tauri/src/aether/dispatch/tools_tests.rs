@@ -218,6 +218,19 @@ fn launch_handoff_through_tui_keys_and_mock_spawn() {
 }
 
 #[test]
+fn launch_picker_stays_open_past_the_selection_deadline_while_it_is_on_screen() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "opus", "no_task": true}))]);
+    let aether = r.aether.clone();
+    crate::tui::test_launch_picker_outlives_deadline(r.aether.clone(), rx, move || {
+        if let Some(crate::aether::Pending::Selection(s)) = aether.pending.lock().unwrap().as_mut() { s.expires_at = crate::collector::now_ms() + 100; }
+    });
+    assert!(r.host.launches.lock().unwrap().is_empty(), "nothing is launched by keeping the picker open");
+}
+
+#[test]
 fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
     let (tx, rx) = std::sync::mpsc::channel();
     let (entered_tx, entered) = std::sync::mpsc::channel();

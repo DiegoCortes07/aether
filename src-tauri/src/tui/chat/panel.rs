@@ -177,6 +177,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
+    /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
+    fn hold_launch_selection(&self, _id: &str) {}
     /// The characters of a message the engine reads now (`aether::user_chars`): a longer one is cut there, and the chat
     /// says so when it is sent. Reads the engine settings: called on the UI thread. `None`: the engine never cuts.
     fn message_chars(&self) -> Option<usize> { None }
@@ -250,6 +252,7 @@ impl Engine for aether::Aether {
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { aether::Aether::choose_launch_model(self, id, model) }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
+    fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
         aether::Aether::set_plan_mode(self, on)
     }
@@ -1178,6 +1181,10 @@ impl Panel {
 
     pub(in crate::tui) fn launch_selection(&self) -> Option<aether::LaunchSelection> {
         self.engine.as_ref()?.launch_selection()
+    }
+
+    pub(in crate::tui) fn hold_launch_selection(&self, id: &str) {
+        if let Some(engine) = &self.engine { engine.hold_launch_selection(id); }
     }
 
     pub(in crate::tui) fn choose_launch_model(&mut self, id: &str, model: &str) {

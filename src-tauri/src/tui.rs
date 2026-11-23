@@ -2517,7 +2517,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -2538,6 +2538,8 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
 }
 
 fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
+    // An open picker keeps its request alive: the 60 s deadline is for a question nobody sees, not for a chooser on screen.
+if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     let selection = panel.launch_selection();
     if let Some(open) = picker.launch_id() {
         // The worker can store the approval before it finishes; keep Esc with the picker until join.

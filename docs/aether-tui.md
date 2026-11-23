@@ -1780,6 +1780,7 @@ that the method calls with `Some(deepseek_ready)`; desktop JSON is unchanged and
 - Esc (or `q`) goes back to step 1 with the cursor on the provider you came from; Esc in step 1 closes. A click outside the modal closes the whole picker. Nothing is saved until a model (or `auto`) is chosen.
 - A mouse click on a row moves the cursor to it in either step (Enter chooses), through the window the last frame drew; the wheel moves the cursor.
 - The picker never spawns a CLI: the table is static.
+- A picker opened for a launch (`start_agent`, `dispatch_mission`) never closes by itself: while it is on screen every tick renews the 60 s deadline of its request (`Aether::hold_launch_selection`), so it waits for Enter or Esc. An unseen request (no TUI, or one hidden behind another modal) still expires after 60 s.
 - The input row's key legend (`PROVEEDOR j k mover Enter elegir Esc cerrar`) reads «Esc cerrar» in step 1 and «Esc volver» in step 2 (where Esc steps back to the providers).
 
 **Without a chat (no database).** The terminal builds no providers and opens no Memory, so DeepSeek's readiness is unchecked: `auto`, `deepseek`

@@ -42,6 +42,26 @@ pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<Aet
     assert!(aether.question_expires().is_none());
 }
 
+/// The picker is on screen, so the selection behind it must not run out under the user's hands: `age` leaves it a few
+/// milliseconds from its deadline, and the picker, ticked more often than that deadline, is still there with its selection
+/// well after the deadline would have passed.
+pub(crate) fn test_launch_picker_outlives_deadline(aether: Arc<Aether>, events: Receiver<AetherEvent>, age: impl Fn()) {
+    let mut panel = Panel::new(aether.clone(), events);
+    panel.submit("Crea un agente Claude sin tarea");
+    until(|| { panel.poll(); !panel.busy() });
+    let mut state = State::default();
+    let mut picker = Picker::default();
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    let id = picker.launch_id().map(str::to_owned).expect("the picker is open");
+    age();
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(40));
+        sync_launch_picker(&mut state, &mut picker, &panel, true);
+        assert!(state.modal.is_some() && picker.launch_id() == Some(id.as_str()), "the picker closed by itself");
+    }
+    assert!(panel.launch_selection().is_some_and(|s| s.id == id), "the request is still waiting for the user's choice");
+}
+
 pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, cancel: bool) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea un agente Claude sin tarea");

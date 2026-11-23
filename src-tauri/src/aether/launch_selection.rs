@@ -112,6 +112,16 @@ impl Aether {
         }
     }
 
+    /// Renews the deadline of the selection `id` while its picker is on screen, so the chooser stays until the user
+    /// decides. A selection that already ran out, or is another one, is left as it is: nothing is brought back.
+    pub(crate) fn hold_launch_selection(&self, id: &str) {
+        let mut slot = self.pending.lock().unwrap();
+        let now = crate::collector::now_ms();
+        if let Some(Pending::Selection(s)) = slot.as_mut() {
+            if s.view.id == id && s.expires_at >= now { s.expires_at = now + QUESTION_MS; }
+        }
+    }
+
     /// The TUI pulls the card from the live slot, not from a queue that can outlive the request.
     pub(crate) fn launch_approval(&self) -> Option<Approval> {
         let slot = self.pending.lock().unwrap();
