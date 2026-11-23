@@ -245,6 +245,7 @@ fn check_with_scope(command: &str, scope: Scope) -> Result<Checked, String> {
     }
     let extra = &rest[fixed_len..];
     let mut after_separator = false;
+    let mut seen_manifest_path = false;
     let mut i = 0;
     while i < extra.len() {
         let arg = extra[i];
@@ -276,6 +277,23 @@ fn check_with_scope(command: &str, scope: Scope) -> Result<Checked, String> {
         let Some((_, values)) = options(program, sub, after_separator).iter().find(|(known, _)| *known == name) else {
             return Err(format!("la opción `{}` no está permitida para `{}`", name.chars().take(40).collect::<String>(), program.name()));
         };
+        if program == Program::Cargo && name == "--manifest-path" {
+            if seen_manifest_path {
+                return Err("solo se admite un `--manifest-path`".to_string());
+            }
+            seen_manifest_path = true;
+            let mp_val = match inline {
+                Some(v) => v,
+                None => extra.get(i).copied().unwrap_or(""),
+            };
+            let trimmed = mp_val.trim_end_matches(['/', '\\']);
+            let has_normal = std::path::Path::new(trimmed)
+                .components()
+                .any(|c| matches!(c, std::path::Component::Normal(_)));
+            if trimmed.is_empty() || trimmed == "." || mp_val.ends_with(['/', '\\']) || !has_normal {
+                return Err("la ruta de `--manifest-path` debe señalar un archivo Cargo.toml dentro del proyecto".to_string());
+            }
+        }
         if let Some(allowed) = values {
             let value = match inline {
                 Some(value) => value,

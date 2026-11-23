@@ -34,8 +34,7 @@ pub(crate) struct CommandRun {
     pub summary_truncated: bool,
 }
 
-/// Reuses the project's existing `target` directory for Cargo checks to avoid cold compiles (§4.5).
-pub(crate) fn resolve_target_dir(project: &Path, checked: &Checked) -> Option<PathBuf> {
+fn extract_manifest_path(checked: &Checked) -> Option<&str> {
     if checked.program != Program::Cargo {
         return None;
     }
@@ -44,17 +43,46 @@ pub(crate) fn resolve_target_dir(project: &Path, checked: &Checked) -> Option<Pa
     while let Some(arg) = iter.next() {
         if arg == "--manifest-path" {
             manifest_path = iter.next().map(String::as_str);
-            break;
-        }
-        if let Some(val) = arg.strip_prefix("--manifest-path=") {
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
             manifest_path = Some(val);
-            break;
         }
     }
-    let base = match manifest_path {
+    manifest_path
+}
+
+/// Reuses the project's existing `target` directory for Cargo checks to avoid cold compiles (§4.5).
+/// Always stays strictly inside `project`, even for `.`, `./`, empty, or malformed manifest paths.
+pub(crate) fn resolve_target_dir(project: &Path, checked: &Checked) -> Option<PathBuf> {
+    if checked.program != Program::Cargo {
+        return None;
+    }
+    let base = match extract_manifest_path(checked) {
         Some(mp) => {
-            let joined = project.join(mp);
-            joined.parent().map(Path::to_path_buf).unwrap_or_else(|| project.to_path_buf())
+            let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+            let mut safe = true;
+            for comp in Path::new(mp).components() {
+                match comp {
+                    std::path::Component::Normal(p) => normal_parts.push(p),
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe || normal_parts.is_empty() {
+                project.to_path_buf()
+            } else {
+                // Drop the manifest file name (`Cargo.toml`) so only parent subdirectories inside `project` remain.
+                normal_parts.pop();
+                let mut dir = project.to_path_buf();
+                for seg in normal_parts {
+                    dir.push(seg);
+                }
+                dir
+            }
         }
         None => project.to_path_buf(),
     };
@@ -89,6 +117,20 @@ pub(crate) fn run_allowed_with_scratch(
     stop: &AtomicBool,
 ) -> Result<CommandRun, String> {
     let checked = allowlist::check_aether(command)?;
+
+    // Fail closed if `--manifest-path` traverses a symlink escaping `project`.
+    if let Some(mp) = extract_manifest_path(&checked) {
+        let candidate = project.join(mp);
+        if candidate.exists() || std::fs::symlink_metadata(&candidate).is_ok() {
+            let canon_proj = std::fs::canonicalize(project)
+                .map_err(|_| "no se pudo resolver la ruta del proyecto".to_owned())?;
+            let canon_mp = std::fs::canonicalize(&candidate)
+                .map_err(|_| "la ruta de `--manifest-path` no se pudo resolver dentro del proyecto".to_owned())?;
+            if !canon_mp.starts_with(&canon_proj) {
+                return Err("la ruta de `--manifest-path` sale del proyecto".to_owned());
+            }
+        }
+    }
 
     if stop.load(Ordering::SeqCst) {
         return Ok(CommandRun {

@@ -921,6 +921,13 @@ impl Aether {
             .remove(&(conversation.to_owned(), Self::project_key(project)));
     }
 
+    pub(in crate::aether) fn clear_conversation_failed_checks(&self, conversation: &str) {
+        self.failed_checks
+            .lock()
+            .unwrap()
+            .retain(|(conv, _), _| conv != conversation);
+    }
+
     fn increment_failed_checks(&self, conversation: &str, project: &Path) -> u8 {
         let mut map = self.failed_checks.lock().unwrap();
         let entry = map
@@ -931,6 +938,7 @@ impl Aether {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_run_timeout_for_test(&self, timeout: Option<Duration>) {
         *self.run_timeout.lock().unwrap() = timeout;
     }
@@ -1136,6 +1144,7 @@ impl Aether {
                 // The question stays open for a typed answer.
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
+                let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -1144,6 +1153,8 @@ impl Aether {
                     format!("Por seguridad, lo peligroso solo lo autorizo si lo escribes: teclea exactamente {MAX_PHRASE}. Por voz solo puedes decir «no».")
                 } else if save {
                     "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if autonomy_op {
+                    "Por seguridad, editar archivos o ejecutar comprobaciones solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if typed {
                     "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
@@ -2224,6 +2235,32 @@ impl Aether {
                     edit::Reason::SwitchOff.message()
                 ));
             }
+            if self.plan.load(Ordering::SeqCst) {
+                return Err(format!(
+                    "{} ({})",
+                    edit::Reason::PlanMode.code(),
+                    edit::Reason::PlanMode.message()
+                ));
+            }
+            let proj = match op {
+                Op::Edit(e) => &e.project,
+                Op::Run(r) => &r.project,
+                _ => unreachable!(),
+            };
+            if self.git_folder_allowed(&proj.to_string_lossy()).is_err() {
+                return Err(format!(
+                    "{} ({})",
+                    edit::Reason::ProjectNotAllowed.code(),
+                    edit::Reason::ProjectNotAllowed.message()
+                ));
+            }
+            if !proj.join(".git").exists() {
+                return Err(format!(
+                    "{} ({})",
+                    edit::Reason::NotGit.code(),
+                    edit::Reason::NotGit.message()
+                ));
+            }
         }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
@@ -2338,20 +2375,45 @@ impl Aether {
         let timeout = None;
 
         let run = edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop)?;
-        let bounded_output = if run.output.trim().is_empty() {
+        let raw_output = if run.output.trim().is_empty() {
             String::new()
         } else {
             context::tool_text(&run.output, context::TOOL_RESULT_BYTES)
         };
 
+        // Keep the full message under `speak_turn`'s 2,000-char cap (leaving room for `Hecho. ` / error prefix)
+        // so Rust's verification footer (`verificado:` / `verificación fallida:` / `verification_failed`) and
+        // `duration_ms` are never truncated from `AetherEvent::Say` or saved history.
+        let format_bounded = |header: &str, body: &str, footer: &str| -> String {
+            const MAX_SAY_CHARS: usize = 1_880;
+            let fixed_chars = header.chars().count() + footer.chars().count() + 4;
+            let body_budget = MAX_SAY_CHARS.saturating_sub(fixed_chars);
+            let trimmed_body = body.trim();
+            if trimmed_body.is_empty() || body_budget == 0 {
+                return format!("{header}\n\n{footer}");
+            }
+            let body_chars = trimmed_body.chars().count();
+            if body_chars <= body_budget {
+                format!("{header}\n{trimmed_body}\n\n{footer}")
+            } else {
+                const MARKER: &str = "\n[salida truncada]";
+                let keep = body_budget.saturating_sub(MARKER.chars().count());
+                let slice: String = trimmed_body.chars().take(keep).collect();
+                format!("{header}\n{slice}{MARKER}\n\n{footer}")
+            }
+        };
+
+        let header = if run.summary.trim().is_empty() {
+            format!("Comando: {} ({} ms)", run.command, run.duration_ms)
+        } else {
+            format!("Comando: {} ({} ms) · {}", run.command, run.duration_ms, run.summary.trim())
+        };
+
         match run.outcome {
             edit::run::RunOutcome::Passed => {
                 self.reset_failed_checks(&op.conversation, &op.project);
-                if bounded_output.is_empty() {
-                    Ok(format!("Comprobación superada.\n\nverificado: {}", run.command))
-                } else {
-                    Ok(format!("{bounded_output}\n\nverificado: {}", run.command))
-                }
+                let footer = format!("verificado: {}", run.command);
+                Ok(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Failed { detail, .. } => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
@@ -2360,11 +2422,7 @@ impl Aether {
                 } else {
                     run.summary
                 };
-                let mut msg = if bounded_output.is_empty() {
-                    format!("verificación fallida: {summary}")
-                } else {
-                    format!("{bounded_output}\n\nverificación fallida: {summary}")
-                };
+                let mut footer = format!("verificación fallida: {summary}");
                 if count >= 2 {
                     self.record_autonomy_decision_with_command(
                         "delegate",
@@ -2374,13 +2432,13 @@ impl Aether {
                         Some(&op.command),
                         None,
                     );
-                    msg.push_str(&format!(
+                    footer.push_str(&format!(
                         "\n\n{} ({}; usa /undo o /mission para delegar)",
                         edit::Reason::VerificationFailed.code(),
                         edit::Reason::VerificationFailed.message()
                     ));
                 }
-                Err(msg)
+                Err(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::TimedOut => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
@@ -2389,11 +2447,7 @@ impl Aether {
                 } else {
                     run.summary
                 };
-                let mut msg = if bounded_output.is_empty() {
-                    format!("verificación fallida: {summary}")
-                } else {
-                    format!("{bounded_output}\n\nverificación fallida: {summary}")
-                };
+                let mut footer = format!("verificación fallida: {summary}");
                 if count >= 2 {
                     self.record_autonomy_decision_with_command(
                         "delegate",
@@ -2403,16 +2457,20 @@ impl Aether {
                         Some(&op.command),
                         None,
                     );
-                    msg.push_str(&format!(
+                    footer.push_str(&format!(
                         "\n\n{} ({}; usa /undo o /mission para delegar)",
                         edit::Reason::VerificationFailed.code(),
                         edit::Reason::VerificationFailed.message()
                     ));
                 }
-                Err(msg)
+                Err(format_bounded(&header, &raw_output, &footer))
             }
             edit::run::RunOutcome::Stopped => {
-                Err("Comprobación detenida por el usuario.\n\nEstado: sin verificar".to_owned())
+                Err(format_bounded(
+                    &header,
+                    "",
+                    "Comprobación detenida por el usuario.\n\nEstado: sin verificar",
+                ))
             }
             edit::run::RunOutcome::UnsupportedPlatform(msg) => Err(msg),
             edit::run::RunOutcome::NotRun(why) => {
@@ -2534,6 +2592,31 @@ impl Aether {
         self.record_autonomy_decision_with_command(tier, files, lines, reason, None, diff_hash);
     }
 
+    fn sanitize_command_for_audit(command: &str, hide_paths: bool) -> String {
+        command
+            .split_whitespace()
+            .map(|tok| {
+                let unquoted = tok.trim_matches(['"', '\'']);
+                if let Some((k, v)) = unquoted.split_once('=') {
+                    let v_unq = v.trim_matches(['"', '\'']);
+                    if Self::is_secret_or_unsafe_for_audit(v_unq)
+                        || (hide_paths && (v_unq.contains(['/', '\\']) || v_unq.contains("..")))
+                    {
+                        return format!("{k}=[redacted]");
+                    }
+                }
+                if Self::is_secret_or_unsafe_for_audit(unquoted)
+                    || (hide_paths && (unquoted.contains(['/', '\\']) || unquoted.contains("..")))
+                {
+                    "[redacted]".to_owned()
+                } else {
+                    tok.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn record_autonomy_decision_with_command(
         &self,
         tier: &str,
@@ -2556,13 +2639,14 @@ impl Aether {
                 .cloned()
                 .collect()
         };
+        let safe_command = command.map(|c| Self::sanitize_command_for_audit(c, hide_paths));
         let target_session = safe_files.first().map(|s| clean(s, 300));
         let payload = autonomy_audit_payload(
             tier,
             &safe_files,
             lines,
             Some(reason.code()),
-            command,
+            safe_command.as_deref(),
             diff_hash,
         );
         let _ = memory.audit_insert(&crate::persistence::AuditEntry {
@@ -2613,7 +2697,7 @@ impl Aether {
             );
         };
 
-        let Ok(mut project) = self.git_folder_allowed(&folder) else {
+        let Ok(project) = self.git_folder_allowed(&folder) else {
             self.record_autonomy_decision_with_command(
                 "read_only",
                 &[],
@@ -2632,19 +2716,52 @@ impl Aether {
             );
         };
 
-        if let Ok((top_code, top_out)) = self
+        let project = match self
             .runner
             .run("git", &["rev-parse".into(), "--show-toplevel".into()], &project)
         {
-            if top_code == 0 {
-                let top_trimmed = top_out.trim();
-                if !top_trimmed.is_empty() {
-                    if let Ok(top_allowed) = self.git_folder_allowed(top_trimmed) {
-                        project = top_allowed;
+            Ok((0, top_out)) if !top_out.trim().is_empty() => {
+                match self.git_folder_allowed(top_out.trim()) {
+                    Ok(top_allowed) if top_allowed.join(".git").exists() => top_allowed,
+                    _ => {
+                        self.record_autonomy_decision_with_command(
+                            "read_only",
+                            &[],
+                            0,
+                            edit::Reason::NotGit,
+                            Some(&command),
+                            None,
+                        );
+                        return self.refuse(
+                            "run_command",
+                            &format!(
+                                "{} ({})",
+                                edit::Reason::NotGit.code(),
+                                edit::Reason::NotGit.message()
+                            ),
+                        );
                     }
                 }
             }
-        }
+            _ => {
+                self.record_autonomy_decision_with_command(
+                    "read_only",
+                    &[],
+                    0,
+                    edit::Reason::NotGit,
+                    Some(&command),
+                    None,
+                );
+                return self.refuse(
+                    "run_command",
+                    &format!(
+                        "{} ({})",
+                        edit::Reason::NotGit.code(),
+                        edit::Reason::NotGit.message()
+                    ),
+                );
+            }
+        };
 
         let checked = match crate::verify::allowlist::check_aether(&command) {
             Ok(c) => c,

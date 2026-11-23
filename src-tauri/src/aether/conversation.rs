@@ -211,6 +211,7 @@ impl Aether {
                     match store.restore_turn(&*self.runner, &bound.current, turn_id) {
                         Ok(crate::aether::edit::checkpoint::RestoreOutcome::Restored(restored)) => {
                             restored_files = restored;
+                            self.clear_conversation_failed_checks(&bound.current);
                         }
                         Ok(crate::aether::edit::checkpoint::RestoreOutcome::NoCheckpoint) => {}
                         Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {

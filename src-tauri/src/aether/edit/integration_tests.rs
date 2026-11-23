@@ -806,3 +806,135 @@ fn advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_auton
     assert!(line_live.contains("agentes vivos: 1"), "{line_live}");
     assert!(line_live.contains("motivo: live_agent"), "{line_live}");
 }
+
+#[test]
+fn run_command_refuses_non_git_folder_redacts_secret_paths_and_cancels_on_edits_off_and_voice() {
+    let rig = setup_rig(&[], true);
+
+    // B2: non-git allowed folder must be refused with not_git
+    let non_git = rig.root.join("plain_dir");
+    std::fs::create_dir_all(&non_git).unwrap();
+    rig.memory
+        .aether_add_root(&rig.root.to_string_lossy(), 1)
+        .unwrap();
+    let call_non_git = run_call_json(&non_git, "node --test");
+    *rig.seq.replies.lock().unwrap() =
+        VecDeque::from(vec![call_non_git, r#"{"say":"no git"}"#.to_owned()]);
+    rig.clear_events();
+    rig.aether.say("corre test sin git").unwrap();
+    assert!(rig.confirms().is_empty(), "non-git folder must not confirm Op::Run");
+    assert!(
+        rig.prompts().last().unwrap().contains("not_git"),
+        "expected not_git refusal: {}",
+        rig.prompts().last().unwrap()
+    );
+
+    // B4: secret path in rejected command must not leak into audit payload
+    let secret_cmd = run_call_json(&rig.repo, "cat ../../.ssh/id_rsa");
+    *rig.seq.replies.lock().unwrap() =
+        VecDeque::from(vec![secret_cmd, r#"{"say":"bloqueado"}"#.to_owned()]);
+    rig.aether.say("lee clave").unwrap();
+    let audit = rig.memory.audit_list(20);
+    assert!(
+        !audit
+            .iter()
+            .any(|a| a.payload.contains(".ssh") || a.payload.contains("id_rsa")),
+        "secret path leaked into audit: {audit:?}"
+    );
+
+    // Pending Op::Run rejects voice "sí" with accurate copy and is cancelled by /edits off
+    let ok_call = run_call_json(&rig.repo, "node --test");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![ok_call]);
+    rig.clear_events();
+    rig.aether.say("corre test").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+
+    let voice_turn = rig.aether.say_with("sí", true).unwrap();
+    assert!(
+        voice_turn.reply.contains("teclado") && voice_turn.reply.contains("comprobaciones"),
+        "{}",
+        voice_turn.reply
+    );
+
+    rig.aether.set_edits_enabled(false).unwrap();
+    let audit_before = rig.memory.audit_list(50).len();
+    rig.aether.say("sí").unwrap();
+    assert!(
+        !rig.memory
+            .audit_list(50)
+            .into_iter()
+            .take(rig.memory.audit_list(50).len().saturating_sub(audit_before))
+            .any(|a| a.action_kind == "aether_run"),
+        "pending Op::Run must not execute after /edits off"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn run_command_large_output_preserves_verified_footer_and_duration_in_say_event_and_history() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    std::fs::write(
+        rig.repo.join("big.test.mjs"),
+        "import test from 'node:test';\ntest('big', () => { for (let i = 0; i < 200; i++) console.log('line-' + i + '-' + 'x'.repeat(30)); });\n",
+    )
+    .unwrap();
+    run_git(&rig.repo, &["add", "big.test.mjs"]);
+    run_git(&rig.repo, &["commit", "-m", "add big test"]);
+
+    let call = run_call_json(&rig.repo, "node --test big.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call]);
+    rig.aether.say("corre big").unwrap();
+    rig.clear_events();
+    let turn = rig.aether.say("sí").unwrap();
+
+    let say_final = rig
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            AetherEvent::Say { text, is_final: true } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("final Say event");
+    assert!(
+        say_final.contains("verificado: node --test big.test.mjs"),
+        "Say truncated footer: {say_final}"
+    );
+    assert!(say_final.contains("ms"), "expected duration_ms in output: {say_final}");
+    assert!(
+        turn.reply.contains("verificado: node --test big.test.mjs"),
+        "{}",
+        turn.reply
+    );
+    let last_hist = rig.aether.history().pop().expect("saved history turn");
+    assert!(
+        last_hist.text.contains("verificado: node --test big.test.mjs"),
+        "history truncated footer: {}",
+        last_hist.text
+    );
+}
+
+#[test]
+fn advisory_a3_edit_file_refuses_when_no_turn_id_persisted() {
+    let rig = setup_rig(&[], true);
+    // Call edit_file directly without going through say_scoped_with_origin so current_turn_id is None
+    let call = crate::aether::protocol::Call {
+        tool: "edit_file".into(),
+        args: serde_json::json!({
+            "folder": rig.repo.to_string_lossy(),
+            "path": "src_a.rs",
+            "edits": [{"old": "let x = 1;", "new": "let x = 2;"}]
+        }),
+    };
+    rig.aether.turn_edits.store(true, std::sync::atomic::Ordering::SeqCst);
+    let out = rig.aether.run_tool(&call, 4_000);
+    match out {
+        crate::aether::ToolOutcome::Result(text) => {
+            assert!(text.contains("no_conversation"), "expected no_conversation refusal: {text}");
+        }
+        crate::aether::ToolOutcome::Ask(q) => panic!("expected refusal, got Ask({q:?})"),
+    }
+}

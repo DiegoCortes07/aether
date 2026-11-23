@@ -2,7 +2,7 @@ use super::run::{default_scratch_dir, resolve_target_dir, run_allowed_with_scrat
 use crate::verify::allowlist;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::TEST_RUN_SERIAL as TEST_SERIAL;
@@ -246,4 +246,39 @@ fn concurrent_run_is_rejected_while_another_check_is_in_progress() {
 
     let _ = std::fs::remove_dir_all(&project);
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn resolve_target_dir_never_escapes_project_on_dot_empty_or_duplicate_manifest_path() {
+    let project = Path::new("C:/workspace/repo");
+    for cmd in [
+        "cargo check --manifest-path .",
+        "cargo check --manifest-path ./",
+        "cargo check --manifest-path=",
+        "cargo check --manifest-path . --manifest-path src-tauri/Cargo.toml",
+        "cargo check --manifest-path src-tauri/Cargo.toml --manifest-path Cargo.toml",
+    ] {
+        assert!(
+            allowlist::check_aether(cmd).is_err(),
+            "allowlist should reject malformed or duplicate manifest-path: {cmd:?}"
+        );
+    }
+
+    // Even if a Checked struct were constructed directly with dot/empty manifest paths,
+    // resolve_target_dir must never escape `project`.
+    for args in [
+        vec!["check".into(), "--manifest-path".into(), ".".into()],
+        vec!["check".into(), "--manifest-path".into(), "./".into()],
+        vec!["check".into(), "--manifest-path=".into()],
+        vec!["check".into(), "--manifest-path".into(), "Cargo.toml".into()],
+        vec!["check".into(), "--manifest-path".into(), "src-tauri/Cargo.toml".into()],
+    ] {
+        let checked = allowlist::Checked { program: allowlist::Program::Cargo, args };
+        let target = resolve_target_dir(project, &checked).expect("cargo target_dir");
+        assert!(
+            target.starts_with(project),
+            "target_dir escaped project for {:?}: {target:?}",
+            checked.args
+        );
+    }
 }
