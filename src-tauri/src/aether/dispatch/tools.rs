@@ -166,7 +166,7 @@ impl Aether {
             "profiles": if r.program == "gentle-shell" { profiles.iter().map(|p| serde_json::json!({
                 "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
             })).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile)",
+            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission",
         }).to_string())
     }
 

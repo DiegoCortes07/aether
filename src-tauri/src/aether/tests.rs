@@ -2124,6 +2124,92 @@ fn a_refused_action_that_later_runs_leaves_no_note_and_read_only_refusals_never_
     assert!(!out.reply.contains("No se ejecutó"), "{}", out.reply);
 }
 
+// ---------- a launch that is only announced (2026-11-23: «no lo lanzaste») ----------
+
+/// The answer of the transcript: three read-only tools, then this, and no launch card.
+const PROMISE: &str = r#"{"say":"Encargo el arreglo a Claude Code en una misión aislada en su rama. Radar te pedirá confirmar el lanzamiento."}"#;
+
+#[test]
+fn an_answer_that_announces_a_launch_without_the_tool_is_asked_once_more_and_then_launches() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([PROMISE.to_owned(), start_call(&folder, "arregla los tests")]);
+    let q = b.aether.say("arregla los tests con un agente").unwrap().reply;
+    assert!(q.contains("iniciar claude en ") && q.contains("«arregla los tests»"), "Radar's own question, not the promise: {q}");
+    let prompts = b.seq.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "one more step, with the reminder");
+    assert!(!prompts[0].contains("no agent was launched") && prompts[1].contains("no agent was launched"), "{}", prompts[1]);
+    assert!(!b.says().iter().any(|s| s.contains("Radar te pedirá")), "the promise never reached the chat: {:?}", b.says());
+    assert!(b.host.log.lock().unwrap().is_empty(), "and nothing starts before the user's yes");
+}
+
+#[test]
+fn a_launch_still_only_announced_after_the_reminder_is_named_as_not_launched() {
+    let r = rig(&[PROMISE], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    assert_eq!(r.prompts().len(), 2, "asked once more, never in a loop");
+    assert!(out.reply.starts_with("Encargo el arreglo a Claude Code"), "{}", out.reply);
+    assert!(out.reply.ends_with("\n\nNo se lanzó ningún agente en este turno: no llegó ninguna orden de lanzamiento a Radar. Dime «lánzalo» y lo pido ahora."), "{}", out.reply);
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_answer_that_announces_no_launch_or_asks_the_user_ends_the_turn_as_before() {
+    for say in [
+        "Hay 3 agentes activos y ninguno necesita atención.",
+        "El agente de Claude Code ya terminó el encargo que le diste.",
+        "¿Qué tarea quieres que haga el agente?",
+        "Puedo encargar el arreglo a Claude Code: ¿lo lanzo en una misión aislada?",
+    ] {
+        let r = rig(&[&serde_json::json!({"say": say}).to_string()], none());
+        assert_eq!(r.aether.say("¿cómo va todo?").unwrap().reply, say);
+        assert_eq!(r.prompts().len(), 1, "{say}");
+    }
+}
+
+#[test]
+fn a_recommendation_with_no_launch_after_it_is_asked_once_more_and_a_plain_answer_then_stands() {
+    let recommend = call("recommend_agent", r#"{"task":"arregla los tests del radar"}"#);
+    let r = rig(&[&recommend, r#"{"say":"Claude Code es el indicado para eso."}"#], none());
+    let out = r.aether.say("¿qué agente uso para arreglar los tests?").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3, "the recommendation, the answer, and the answer again after the reminder");
+    assert!(prompts[1].contains("recommend_agent -> ") && !prompts[1].contains("no agent was launched"), "{}", prompts[1]);
+    assert!(prompts[2].contains("no agent was launched"), "{}", prompts[2]);
+    assert_eq!(out.reply, "Claude Code es el indicado para eso.", "no launch was announced, so nothing is added");
+}
+
+#[test]
+fn calls_past_the_cap_of_a_step_are_told_to_the_model_and_an_action_among_them_that_never_runs_is_named() {
+    let list = r#"{"tool":"list_workspaces","args":{}}"#;
+    let four = format!(r#"{{"say":"","calls":[{list},{list},{list},{{"tool":"dispatch_mission","args":{{"repo":"C:/no-root","task":"arregla los tests"}}}}]}}"#);
+    let r = rig(&[&four, r#"{"say":"Listo."}"#], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    let result = &r.prompts()[1];
+    assert!(result.contains("not run: only the first 3 calls of a step run. Left out: dispatch_mission."), "{result}");
+    assert!(out.reply.contains("No se ejecutó: dispatch_mission — quedó fuera del paso (solo corren 3 llamadas por paso)."), "{}", out.reply);
+    // The model calls it again on its own step: it runs (here, to its refusal), and the cap is no longer the reason.
+    let again = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
+    let r = rig(&[&four, &again, r#"{"say":"Listo."}"#], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    assert!(r.prompts()[2].contains("dispatch_mission -> refused: "), "{}", r.prompts()[2]);
+    assert!(out.reply.contains("No se ejecutó: dispatch_mission") && !out.reply.contains("quedó fuera del paso"), "{}", out.reply);
+}
+
+#[test]
+fn an_action_called_on_the_last_step_is_named_as_not_run() {
+    // Nine steps of reading, then the launch on the step that takes no calls.
+    let read = call("list_workspaces", "{}");
+    let launch = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
+    let mut replies = vec![read.as_str(); MAX_STEPS - 1];
+    replies.push(&launch);
+    let r = rig(&replies, none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    assert_eq!(r.prompts().len(), MAX_STEPS);
+    assert!(out.reply.contains("No se ejecutó: dispatch_mission — se acabaron los pasos de este turno."), "{}", out.reply);
+    assert!(r.host.log.lock().unwrap().is_empty());
+}
+
 #[test]
 fn a_model_that_never_stops_calling_tools_is_cut_after_a_few_steps() {
     let r = rig(&[r#"{"say":"","calls":[{"tool":"list_workspaces","args":{}}]}"#], none());

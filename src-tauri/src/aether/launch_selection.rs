@@ -94,7 +94,8 @@ impl Aether {
         let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
-            return ToolOutcome::Result(STALE.into());
+            // A refusal, so the answer names the launch that did not happen (`unrun_note`).
+            return ToolOutcome::Result(format!("refused: {STALE}"));
         }
         let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
         drop(slot);

@@ -409,7 +409,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - To build something new: create_project, then start_agent with a concrete first instruction, and create_github_repo only when the user asks for GitHub. Names: letters, digits, dot, dash, underscore (no spaces).
 - For an agent task (message_agent, start_agent, dispatch_mission), send instruction instead of text/task: extract a concrete objective, relevant supplied context, constraints and the expected output format. Remove the chat greeting, routing words and filler; preserve scope, prohibitions, paths, identifiers and literal snippets. Do not invent facts or requirements. Do not copy the whole turn into a field. Use only the fields that apply. For an explicitly quoted stand-alone instruction to be sent unchanged, use instruction with only verbatim (the exact contents of the user's quote); if a literal snippet is part of a larger task, preserve it inside the appropriate field. Never send instruction alongside no_task.
 - For an explicit launch profile use the exact user spelling, even after asking for the task. Do not substitute a recommended or default profile.
-- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement. You never merge, integrate or discard a mission and have no tool for it: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation; mission_status says when one was merged or discarded. Nothing else is merged into the user's tree.
+- To hand work on an existing repository to an agent without touching the user's tree, use dispatch_mission: a worktree of its own next to the repository on a new aether/ branch, the agent started there and its task typed once it is ready. Call recommend_agent first when the user did not name the agent, and say why that agent. recommend_agent only suggests: it launches nothing and shows no card, so call dispatch_mission (or start_agent) in the same turn, as soon as its result is back. Never end a turn saying that you launch, hand over or delegate work unless that turn already made the launch tool call: a launch is a call, never a sentence. Describe it as \"aislado en su rama\", never as a sandbox or as safe: it shares refs, config and hooks with the repository. Report a mission's changes only from mission_status or its own announcement. You never merge, integrate or discard a mission and have no tool for it: only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation; mission_status says when one was merged or discarded. Nothing else is merged into the user's tree.
 - The user chooses the agent's model; you only suggest (no elijas tú el modelo: if the user names one, use exactly that). start_agent and dispatch_mission take optional \"model\", \"effort\" and \"profile\" (profile only with program gentle-shell). Model names depend on the program: claude (e.g. opus = claude-opus-5-5, sonnet, haiku), codex (exact ids such as gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna; a word that several ids share, such as astra or sol, is refused as ambiguous), agy = Antigravity (Gemini and Claude models whose id carries the effort, e.g. hydrogen = gemini-4-hydrogen-high; never pass a separate effort), opencode and gentle-shell (any plain model name). If the user names a model and no program, leave program empty: Radar picks the program that serves it. Effort is one of the model's levels (e.g. low, medium, high, xhigh, max). When unsure of a name, call recommend_agent: it returns validModels, efforts, a suggested model and, for Gentle Shell, the saved profiles. A wrong name is refused with the valid ones: read the refusal and tell the user in one sentence what to pick. Never promise a model Radar did not confirm in its question.
 - Agents are controlled from this chat. terminal_agents (read-only) says which agents the terminal host runs (alive or exit code, cwd = terminal folder, workingDirectory = active agent folder, linked session, mission with repository and worktree). Use workingDirectory to answer where an agent works, not the project or terminal folder; mission.repository is its source repository, not its working folder. With target (or mission), it also returns the last lines of that agent's output: use it for \"qué te respondió\" and, as the live pulse next to Git (Staff Engineer diagnosis), for \"cómo va\" and \"qué está haciendo\"; it is never the only source for those. To delegate or follow up with an active agent (\"dile a X que ...\"), use message_agent on that same target or id de misión o su slug; do not start, stop or restart it for a follow-up. Use terminal_agents to resolve the selected session to its live t- ref when needed. If the agent seems to wait at a question, read its output first; use text only for a short direct answer (e.g. sí), never a formatted task to answer a permission prompt. Radar applies its existing confirmation and ownership rules. To start a session, use start_agent (an existing local folder by its absolute path: the one the user names, any folder they say; Radar itself asks the user before a start outside the working roots and the folders its terminals work in) or dispatch_mission (a worktree); to end one, stop_agent.
 - Ocultar y borrar agentes también se hace desde este chat. Ocultar (\"oculta el agente X\", \"ya no quiero ver Y\", \"quítalo de la vista\") es reversible: hide_agent se ejecuta sin confirmación, el agente deja de verse en el escritorio, la terminal y mis listas, y no se borra nada; unhide_agent lo vuelve a mostrar y hidden_agents (solo lectura) responde \"qué tengo oculto\". Borrar (\"borra Z\") es irreversible para lo que Radar guardó de él (sus registros, resúmenes de herramientas y recibos de verificación): delete_agent siempre pide confirmación y, si el agente corre en una terminal de Radar, también la detiene; un agente externo (creado en otro lado del PC) solo se olvida en Radar. Borrar no borra archivos de otras herramientas (transcripciones, configuración) ni toca procesos que Radar no inició. Identifica al agente con un id de sesión de agent_tree, una terminal t-... de terminal_agents o el id o slug de una misión; nunca inventes ids. Si el usuario solo quiere dejar de verlo, ofrece ocultar antes que borrar. Los agentes ocultos no salen en session_list, agent_status, last_failure ni verification_status; si el usuario pregunta por uno y das su id exacto, la respuesta trae hidden:true: dile que está oculto y que unhide_agent lo vuelve a mostrar.
@@ -628,6 +628,41 @@ fn unrun_note(said: String, unrun: &[(String, String)]) -> String {
         .map(|(tool, why)| format!("No se ejecutó: {tool} — {}.", why.trim().trim_end_matches('.')))
         .collect();
     format!("{}\n\n{}", said.trim_end(), lines.join("\n"))
+}
+
+/// The tools that start an agent: nothing else puts a launch card in front of the user.
+const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
+
+/// Why an action call the loop never ran is named in the answer (`unrun_note`): it came after the calls a step runs, or
+/// on the step that takes none. 2026-11-23: a fourth call, the launch, was dropped without a word to the model or the user.
+fn over_step_cap() -> String { format!("quedó fuera del paso (solo corren {MAX_CALLS_PER_STEP} llamadas por paso)") }
+const OUT_OF_STEPS: &str = "se acabaron los pasos de este turno";
+
+/// What the model is told, once per turn, when it ends the turn on a launch it only announced, or right after a
+/// recommendation with no launch (2026-11-23: «Encargo el arreglo a Claude Code… Radar te pedirá confirmar el
+/// lanzamiento», and no card). Outside `<tool_results>`: it is AETHER's own word, not data from the machine.
+const LAUNCH_NUDGE: &str = "[AETHER: your last reply ended this turn without calling start_agent or dispatch_mission, so no agent was launched and the user saw no launch card; that reply was not shown. If the user asked for work to be done, call the launch tool now, in this reply: Radar asks the user to confirm, you never do. Reply with \"say\" and no calls only when the user asked for a recommendation alone or you need an answer of theirs first, and then do not say or imply that an agent was, is being or will be launched.]\n";
+
+/// What the answer carries when it still announces a launch no call of the turn asked for.
+const NOT_LAUNCHED: &str = "No se lanzó ningún agente en este turno: no llegó ninguna orden de lanzamiento a Radar. Dime «lánzalo» y lo pido ahora.";
+
+/// Whether `text` tells the user that AETHER is handing work to an agent now or is about to (first person, present or
+/// future): a sentence with one of those verbs and something that is launched, or one saying Radar will ask. A past
+/// «lancé» is left alone (it may be an earlier turn's), and so is «el encargo» or «su despacho», the nouns.
+fn announces_launch(text: &str) -> bool {
+    const VERBS: [&str; 17] = ["lanzo", "lanzare", "lanzando", "encargo", "encargare", "delego", "delegare", "despacho", "despachare", "arranco", "arrancare", "iniciare", "pasare", "launching", "dispatching", "delegating", "encargando"];
+    const NOUN_TOO: [&str; 2] = ["encargo", "despacho"];
+    const DETERMINERS: [&str; 14] = ["el", "un", "su", "este", "ese", "del", "al", "mi", "tu", "cada", "otro", "primer", "nuevo", "mismo"];
+    const LAUNCHED: [&str; 11] = ["agente", "agentes", "mision", "misiones", "claude", "codex", "opencode", "antigravity", "agy", "gentle", "worktree"];
+    const RADAR_ASKS: [&str; 2] = ["pedira", "preguntara"];
+    dispatch::router::fold(text).split(['.', '\n', ';', '!']).any(|sentence| {
+        let words: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
+        let verb = words.iter().enumerate().any(|(i, w)| {
+            VERBS.contains(w) && !(NOUN_TOO.contains(w) && i > 0 && DETERMINERS.contains(&words[i - 1]))
+        });
+        (verb && has(&LAUNCHED)) || (has(&["radar"]) && has(&RADAR_ASKS))
+    })
 }
 
 /// The user's message, the prompt's last section. A message of one line is the `User:` line it always was (`clean`). One
@@ -1474,6 +1509,9 @@ impl Aether {
         let mut unrun: Vec<(String, String)> = Vec::new();
         let mut reads = read_progress::ReadProgress::default();
         let mut synthesis_only = false;
+        // A launch only announced (`LAUNCH_NUDGE`): whether a launch tool was called this turn, whether a recommendation
+        // came back, and whether the model was already asked once more.
+        let (mut launch_called, mut recommended, mut nudged) = (false, false, false);
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
         let snapshot = self.snapshot.get();
@@ -1490,6 +1528,7 @@ impl Aether {
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
             let progress = progress_block(step, &notes);
+            let nudge = if nudged { LAUNCH_NUDGE } else { "" };
             let autonomy = if self.turn_edits_frozen() {
                 self.autonomy_prompt(session_id, &snapshot.terminals)
             } else {
@@ -1500,7 +1539,7 @@ impl Aether {
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
                 if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
-                    let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}", build_prompt_with(&world, history, user, &text, last, user_limit));
+                    let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}{nudge}", build_prompt_with(&world, history, user, &text, last, user_limit));
                     if prompt.len() <= limit || results.is_empty() {
                         if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(&digest); }
                         break prompt;
@@ -1509,7 +1548,7 @@ impl Aether {
                 results.remove(0);
                 omitted = true;
             };
-            let base = build_prompt_with(&world, history, user, notice, true, user_limit).len() + cut.len() + plan.len() + autonomy.len() + progress.len();
+            let base = build_prompt_with(&world, history, user, notice, true, user_limit).len() + cut.len() + plan.len() + autonomy.len() + progress.len() + nudge.len();
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
@@ -1551,9 +1590,26 @@ impl Aether {
             };
             if reply.calls.is_empty() || last {
                 if delegation_only.is_some() { return Ok(String::new()); }
+                // An action called on the step that takes no calls never runs: the answer names it, as a refused one.
+                for call in reply.calls.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())) {
+                    let tool = clean(&call.tool, 40);
+                    unrun.retain(|(t, _)| *t != tool);
+                    unrun.push((tool, OUT_OF_STEPS.to_owned()));
+                }
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
+                // A launch is a call, never a sentence. An answer that asks the user something is theirs to answer.
+                let unlaunched = !launch_called && !said.contains('?') && reply.choices().is_empty();
+                let announced = unlaunched && announces_launch(&said);
+                if (announced || (unlaunched && recommended)) && !last && !nudged && !self.plan.load(Ordering::SeqCst) {
+                    // Ask once more, saying so; the announcement is not shown, and stands only if nothing better comes.
+                    nudged = true;
+                    last_say = said;
+                    continue;
+                }
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 let said = unrun_note(said, &unrun);
+                let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
+                let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let mut text = protocol::final_answer(&sources.finish(&said, omitted));
@@ -1578,6 +1634,7 @@ impl Aether {
                 if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
                 if reads.already_read(call) { continue; }
                 new_calls = true;
+                launch_called |= LAUNCH_TOOLS.contains(&call.tool.as_str());
                 // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
                 // or its audit row. The model's calls reach the tools only through this loop, so this cannot be bypassed;
                 // the user's typed commands (`run_direct`) do not come here.
@@ -1607,12 +1664,24 @@ impl Aether {
                             unrun.retain(|(t, _)| *t != tool);
                             if let Some(why) = text.strip_prefix("refused: ") { unrun.push((tool, clean(why, 160))); }
                         }
+                        recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
                     ToolOutcome::Ask(question) => return Ok(if delegation_only.is_some() { question } else { finish(&question) }),
                 }
+            }
+            // Calls past the ones a step runs are never dropped in silence: the model is told which, so it can call them
+            // on a step of their own, and an action among them is named in the answer unless it runs later.
+            if let Some(left) = reply.calls.get(MAX_CALLS_PER_STEP..).filter(|left| !left.is_empty()) {
+                for call in left.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())) {
+                    let tool = clean(&call.tool, 40);
+                    if !unrun.iter().any(|(t, _)| *t == tool) { unrun.push((tool, over_step_cap())); }
+                }
+                let names: Vec<String> = left.iter().map(|call| clean(&call.tool, 40)).collect();
+                results.push(format!("[{step}] not run: only the first {MAX_CALLS_PER_STEP} calls of a step run. Left out: {}. Call them in your next reply if they are still needed.\n", names.join(", ")));
+                new_calls = true;
             }
             if !new_calls {
                 results.push("[Repeated session_read pages were skipped; no new transcript evidence was retrieved.]\n".into());
