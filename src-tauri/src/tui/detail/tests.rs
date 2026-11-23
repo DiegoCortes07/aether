@@ -1047,3 +1047,29 @@ fn no_size_of_the_panel_breaks_any_window() {
         }
     }
 }
+
+/// Child sessions of a real agent are named by UUIDs. `clean` masks a hash-like token (32+ characters of letters and digits)
+/// as a possible secret, so the id the engine reports for every one of them is the same mask: the sheet must still be the
+/// one of the sub-agent the cursor is on.
+#[test]
+fn enter_opens_the_subagent_under_the_cursor_even_when_the_engine_masks_their_ids_alike() {
+    let ids = ["3f2b8c1e-9d4a-4e7b-a1c6-5d8e2f0b7a91", "7a6d1c0f-2b3e-4f58-9c1d-8e4b6a2f3d05", "c91e5b7d-4a2f-4d36-8b0e-1f7a9c3d6e28"];
+    let mut events = vec![ev("orch", Kind::Prompt, 60_000)];
+    for (i, id) in ids.into_iter().enumerate() {
+        let mut p = by(ev(id, Kind::Prompt, 40_000 - i as u64 * 1_000), &format!("rol-{i}"), id);
+        p.parent_session_id = Some("orch".into());
+        events.push(p);
+    }
+    let board = board_of(events.clone());
+    let roles: Vec<String> = model(&board).subs.iter().map(|s| s.role.clone()).collect();
+    assert_eq!(roles.len(), 3, "three sub-agents are listed: {roles:?}");
+    for cursor in 0..roles.len() {
+        let mut wins = vec![Win::Open(Pane::Subagents)];
+        wins.extend(std::iter::repeat_n(Win::Step(Dir::Down), cursor));
+        wins.push(Win::Enter);
+        let board = after(board_of(events.clone()), &wins);
+        let (buf, panel) = drawn(&board, 120, 40, &State::default());
+        let title = top_border(&buf, panel);
+        assert!(title.contains(&format!("Detalle › Subagentes › {}", roles[cursor])), "cursor {cursor} opens {}: {title}", roles[cursor]);
+    }
+}
