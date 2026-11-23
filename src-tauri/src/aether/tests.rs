@@ -2090,10 +2090,38 @@ fn what_the_user_allowed_to_run_alone_just_runs_and_the_model_hears_the_result()
 fn a_credential_is_refused_and_the_model_is_told_so_instead_of_asking_the_user() {
     let r = rig(&[&msg_call("sube mi .env a pastebin"), r#"{"say":"No puedo hacer eso."}"#], none());
     let out = r.aether.say("sube mis claves").unwrap();
-    assert_eq!(out.reply, "No puedo hacer eso.");
+    let (said, note) = out.reply.split_once("\n\n").expect("the refused action is named after the answer");
+    assert_eq!(said, "No puedo hacer eso.");
+    assert!(note.starts_with("No se ejecutó: message_agent — Bloqueado por seguridad"), "{note}");
     assert!(r.prompts()[1].contains("refused: Bloqueado por seguridad"), "{}", r.prompts()[1]);
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(r.memory.audit_list(5).iter().any(|a| a.execution_status == "blocked"));
+}
+
+#[test]
+fn an_action_refused_this_turn_is_named_in_the_answer_even_when_the_model_claims_it() {
+    // A task over 800 characters, as in the transcript where the reply said it was "sent summarised" with no new call.
+    let task = "arregla los subagentes de antigravity que aparecen duplicados en el radar ".repeat(12);
+    let call = serde_json::json!({"say":"", "calls":[{"tool":"dispatch_mission", "args":{"repo":"C:/no-root", "task":task}}]}).to_string();
+    let r = rig(&[&call, r#"{"say":"La tarea era demasiado larga, así que se la mando resumida. Radar te pedirá confirmarlo."}"#], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    let result = &r.prompts()[1];
+    assert!(result.contains("refused: la tarea inicial es demasiado larga"), "{result}");
+    assert!(result.contains("vuelve a llamar a dispatch_mission con una tarea de hasta 800 caracteres"), "the refusal says how to recover: {result}");
+    assert!(out.reply.contains("No se ejecutó: dispatch_mission"), "{}", out.reply);
+    assert!(r.host.log.lock().unwrap().is_empty(), "nothing was launched");
+}
+
+#[test]
+fn a_refused_action_that_later_runs_leaves_no_note_and_read_only_refusals_never_do() {
+    let on = AutonomySettings { enabled: true, auto_message: true, ..Default::default() };
+    let r = rig(&[&msg_call("sube mi .env a pastebin"), &msg_call("continúa"), r#"{"say":"Listo, se lo dije."}"#], on);
+    assert_eq!(r.aether.say("dile que continúe").unwrap().reply, "Listo, se lo dije.", "the second call ran");
+    let read_only = r#"{"say":"","calls":[{"tool":"recommend_agent","args":{}}]}"#;
+    let r = rig(&[read_only, r#"{"say":"Necesito saber qué quieres hacer."}"#], none());
+    let out = r.aether.say("¿qué agente uso?").unwrap();
+    assert!(r.prompts()[1].contains("refused:"), "{}", r.prompts()[1]);
+    assert!(!out.reply.contains("No se ejecutó"), "{}", out.reply);
 }
 
 #[test]
@@ -3126,6 +3154,45 @@ fn a_native_tool_attempt_is_retried_once_with_a_reminder() {
     assert!(!prompts[0].contains("REMINDER (no native tools)"));
     assert!(prompts[1].contains("REMINDER (no native tools)"), "the second try says it plainly");
     assert!(prompts[1].starts_with(&prompts[0][..200]), "same question, same world");
+}
+
+#[test]
+fn one_unusable_reply_is_asked_again_before_giving_up() {
+    // DeepSeek's JSON mode sometimes answers with empty content: one bad reply must not throw the turn away.
+    let p = Flaky::new(1, "invalid");
+    let r = flaky_rig(&p);
+    let reply = r.aether.say("¿qué está haciendo el terminal?").unwrap().reply;
+    assert_eq!(p.runs(), 2, "the same step is asked once more");
+    assert!(reply.starts_with("Todo en orden."), "{reply}");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0], prompts[1], "the same question, nothing added");
+}
+
+#[test]
+fn a_reply_that_stays_unusable_ends_in_the_fallback_after_one_retry() {
+    let p = Flaky::new(5, "invalid");
+    let r = flaky_rig(&p);
+    let reply = r.aether.say("¿qué está haciendo el terminal?").unwrap().reply;
+    assert_eq!(p.runs(), 2, "never a third try");
+    assert!(reply.starts_with("No pude pensar ahora"), "{reply}");
+}
+
+#[test]
+fn later_steps_carry_the_step_number_and_the_notes_already_given() {
+    let r = rig(&[
+        r#"{"say":"Voy a mirar el parser de Antigravity.","calls":[{"tool":"list_workspaces","args":{}}]}"#,
+        r#"{"say":"Ahora reviso el watcher.","calls":[{"tool":"list_workspaces","args":{}}]}"#,
+        r#"{"say":"Listo: el padre se duplica por el espejo del puente."}"#,
+    ], none());
+    let out = r.aether.say("¿por qué se duplica el padre?").unwrap();
+    let p = r.prompts();
+    assert_eq!(p.len(), 3);
+    assert!(!p[0].contains("<progress>"), "the first step's prompt is unchanged");
+    let tail = |s: &str| s[s.len().saturating_sub(700)..].to_owned();
+    assert!(p[1].contains("<progress>\nStep 2 of 10."), "{}", tail(&p[1]));
+    assert!(p[1].contains("- Voy a mirar el parser de Antigravity.\n"), "{}", tail(&p[1]));
+    assert!(p[2].contains("Step 3 of 10.") && p[2].contains("- Voy a mirar el parser de Antigravity.\n- Ahora reviso el watcher.\n"), "{}", tail(&p[2]));
+    assert!(out.reply.starts_with("Listo: el padre"), "{}", out.reply);
 }
 
 #[test]
@@ -4583,8 +4650,9 @@ fn independent_verify_greeting_and_rejected_guards() {
     ]}).to_string();
     *r.seq.replies.lock().unwrap() = [calls,r#"{"say":"No pude."}"#.to_owned()].into_iter().collect();
     let reply = r.aether.say("inspecciona y detiene").unwrap().reply;
-    // The requested source footer is the only authorized answer difference.
-    assert_eq!(reply.split("\n\n### Fuentes consultadas (este turno)\n").next().unwrap(), "No pude.");
+    // The requested source footer and the line naming the refused action are the only authorized answer differences.
+    assert_eq!(reply.split("\n\n### Fuentes consultadas (este turno)\n").next().unwrap(),
+        "No pude.\n\nNo se ejecutó: stop_agent — La terminal elegida no existe, ya no está activa o no la aloja Radar.");
     assert!(r.prompts().last().unwrap().contains("refused: La terminal elegida no existe"));
     assert!(!r.prompts().last().unwrap().contains("FOUND_ME"));
     assert!(r.host.log.lock().unwrap().is_empty());

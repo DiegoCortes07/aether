@@ -452,7 +452,9 @@ fn chat_correction_rejects_legacy_relay_but_preserves_a_short_answer() {
     for raw in ["Oye, dile que vuelva a mirar los fallos", "Vuelve a mirar los fallos"] {
         r.model(&[script(raw), DONE.into()]);
         let reply = r.aether.say("Oye Aether, dile al agente que vuelva a mirar los fallos, por favor.").unwrap().reply;
-        assert_eq!(reply, "Listo.", "raw relay must not reach a write proposal: {raw}");
+        // The model's "Listo." is not left standing alone: the answer says the message was not sent.
+        assert_eq!(reply, "Listo.\n\nNo se ejecutó: message_agent — Para delegar o dar seguimiento usa instruction con un objetivo concreto; text es solo para respuestas directas breves.",
+            "raw relay must not reach a write proposal: {raw}");
         assert!(r.host.log.lock().unwrap().is_empty());
     }
     r.model(&[script("sí")]);

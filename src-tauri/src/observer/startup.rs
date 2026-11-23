@@ -123,8 +123,8 @@ pub(crate) struct Idle {
 pub(crate) fn idle(sink: Sink, capture_text: Arc<AtomicBool>, claude: PathBuf, agy: Vec<PathBuf>, pi: Vec<PathBuf>) -> Idle {
     Idle {
         tailer: Tailer::new(sink.clone(), capture_text.clone(), claude),
-        pi: PiWatcher::new(sink.clone(), capture_text.clone(), pi),
-        agy: AgyWatcher::new(sink, capture_text, agy),
+        agy: AgyWatcher::with_bridge(sink.clone(), capture_text.clone(), agy, crate::agy_watcher::bridge_maps(&pi)),
+        pi: PiWatcher::new(sink, capture_text, pi),
     }
 }
 

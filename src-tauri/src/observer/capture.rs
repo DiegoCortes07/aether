@@ -71,7 +71,7 @@ pub(crate) fn start_with_feed(
     )?;
     #[cfg(test)]
     on_start();
-    let agy = agy_watcher::AgyWatcher::new(sink.clone(), capture_text.clone(), roots.agy);
+    let agy = agy_watcher::AgyWatcher::with_bridge(sink.clone(), capture_text.clone(), roots.agy, agy_watcher::bridge_maps(&roots.pi));
     if replay_agy_recent {
         if let Some(memory) = memory.as_deref() { agy.replay_recent_history(memory); }
     }

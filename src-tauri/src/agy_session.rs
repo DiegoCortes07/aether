@@ -4,6 +4,10 @@ use crate::timeutil::parse_iso_ms;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 
+/// How the pi Antigravity bridge opens the conversation that backs a pi session: its first request carries the pi
+/// session's system prompt. That conversation is the pi session's engine, observed through the pi session itself.
+pub const PI_BRIDGE_MARKER: &str = "[The following is the system prompt of the pi session that spawned this conversation";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgySubagentMeta {
     pub child_conversation: String,
@@ -29,8 +33,8 @@ pub struct AgyParser {
     session: String,
     seen: BTreeSet<u64>,
     floor: Option<u64>,
-    /// Set once the conversation turns out to be Radar's own assistant run: nothing more is emitted.
-    own_inference: bool,
+    /// Set once the conversation turns out to be Radar's own assistant run or a pi-bridge mirror: nothing more is emitted.
+    hidden: bool,
     parent_session_id: Option<String>,
     actor: Option<String>,
     actor_id: Option<String>,
@@ -49,7 +53,7 @@ impl AgyParser {
             session: format!("agy:{conversation}"),
             seen: BTreeSet::new(),
             floor: None,
-            own_inference: false,
+            hidden: false,
             parent_session_id: None,
             actor: None,
             actor_id: None,
@@ -92,8 +96,18 @@ impl AgyParser {
         &self.spawned
     }
 
+    /// True once this conversation emits nothing (Radar's own inference, or a pi-bridge mirror).
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// The watcher learned from the pi bridge's session map that this conversation backs a pi session.
+    pub fn hide(&mut self) {
+        self.hidden = true;
+    }
+
     pub fn attach_meta(&mut self, meta: &AgySubagentMeta, now: u64) -> Option<AgentEvent> {
-        if self.own_inference
+        if self.hidden
             || self.conversation.is_empty()
             || meta.parent_session_id == self.session
         {
@@ -142,7 +156,7 @@ impl AgyParser {
     }
 
     pub fn parse_line(&mut self, line: &str, now: u64, capture: bool) -> Vec<AgentEvent> {
-        if line.len() > 1024 * 1024 || self.own_inference { return vec![]; }
+        if line.len() > 1024 * 1024 || self.hidden { return vec![]; }
         let Ok(v) = serde_json::from_str::<Value>(line) else { return vec![]; };
         let Some(step) = v["step_index"].as_u64() else { return vec![]; };
         let error = v["status"] == "ERROR";
@@ -198,7 +212,7 @@ impl AgyParser {
         let user = (v["source"] == "USER_EXPLICIT" && v["type"] == "USER_INPUT") || subagent_prompt.is_some();
         if let Some((sender, prompt_body)) = subagent_prompt {
             if prompt_body.trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
-                self.own_inference = true;
+                self.hidden = true;
                 return vec![];
             }
             if self.parent_session_id.is_none() {
@@ -214,7 +228,12 @@ impl AgyParser {
             if let Some(s) = v["content"].as_str() {
                 if user_request(s).trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
                     // Radar's assistant starts its prompt with a marker; its sessions must not summarise themselves.
-                    self.own_inference = true;
+                    self.hidden = true;
+                    return vec![];
+                }
+                if is_pi_bridge_request(s) {
+                    // The pi session already shows this work, with its parent, role and project.
+                    self.hidden = true;
                     return vec![];
                 }
                 if let Some((m, eff)) = parse_model_selection(s) {
@@ -418,7 +437,7 @@ fn parse_model_selection(text: &str) -> Option<(String, Option<String>)> {
     split_model_and_effort(raw)
 }
 
-fn safe_conv_id(s: &str) -> bool {
+pub(crate) fn safe_conv_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 160 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -476,6 +495,12 @@ fn parse_subagent_prompt(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((sender, body))
+}
+
+/// A request that opens with the bridge's system prompt, wrapped in the CLI envelope or not (whatever blocks follow it).
+fn is_pi_bridge_request(text: &str) -> bool {
+    let head = text.trim_start();
+    head.strip_prefix("<USER_REQUEST>").unwrap_or(head).trim_start().starts_with(PI_BRIDGE_MARKER)
 }
 
 /// Unwrap only the native prompt envelope, not arbitrary HTML or assistant output.
@@ -637,6 +662,36 @@ mod tests {
             assert!(own.parse_line(answer, 3, capture).is_empty());
             let mut plain = AgyParser::new("user-chat");
             assert_eq!(plain.parse_line(&record(0, &format!("please explain {mark} to me")), 1, capture).len(), 1, "only a prompt that starts with the marker is Radar's own");
+            assert_eq!(plain.parse_line(RESPONSE, 2, capture).len(), 3);
+        }
+    }
+    /// The pi Antigravity bridge backs every pi session that runs a Gemini model with one native conversation. That
+    /// conversation is the pi session's engine, not another agent: the pi session is the record of that work.
+    #[test]
+    fn pi_bridge_mirror_conversations_produce_no_events_at_all() {
+        let record = |step: u64, text: &str| serde_json::json!({"step_index":step,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":text}).to_string();
+        let request = "[The following is the system prompt of the pi session that spawned this conversation: operating instructions plus project context (AGENTS.md files). Apply it for this whole conversation.]\n\nYou are a coding assistant running inside pi, a coding agent harness.\n[END SYSTEM PROMPT]\n\n---\n\nhola, puedes enviar un subagente explorador para simplemente probar?";
+        let enveloped = format!("<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-22T18:36:27-03:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High).\n</USER_SETTINGS_CHANGE>");
+        let notice = "<USER_REQUEST>\nAntigravity background task watcher: no writer observed on task-44, task-39 for a while\n</USER_REQUEST>";
+        let meta = AgySubagentMeta { child_conversation: "mirror".into(), parent_session_id: "agy:other".into(), actor: "Explorer".into(), model: None, effort: None, project: None, brief: None };
+        for capture in [true, false] {
+            for first in [enveloped.as_str(), request] {
+                let mut mirror = AgyParser::new("mirror");
+                assert!(mirror.parse_line(&record(0, first), 1, capture).is_empty(), "the bridge's system prompt is not the user's message");
+                assert!(mirror.is_hidden());
+                assert!(mirror.parse_line(RESPONSE, 2, capture).is_empty(), "the rest of the mirror stays hidden");
+                assert!(mirror.parse_line(&record(5, notice), 3, capture).is_empty(), "bridge notices stay hidden too");
+                assert!(mirror.attach_meta(&meta, 4).is_none());
+            }
+            // The watcher can also learn it from the bridge's own session map (no marker when the bridge sends no system prompt).
+            let mut mapped = AgyParser::new("mapped");
+            mapped.hide();
+            assert!(mapped.parse_line(&record(0, "synthetic"), 1, capture).is_empty());
+            assert!(mapped.parse_line(RESPONSE, 2, capture).is_empty());
+            // A user who quotes the marker is still the user.
+            let mut plain = AgyParser::new("user-chat");
+            assert_eq!(plain.parse_line(&record(0, &format!("por qué veo esto: {request}")), 1, capture).len(), 1);
+            assert!(!plain.is_hidden());
             assert_eq!(plain.parse_line(RESPONSE, 2, capture).len(), 3);
         }
     }
