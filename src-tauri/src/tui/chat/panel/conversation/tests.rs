@@ -467,7 +467,7 @@ fn context_says_what_the_model_sees_now() {
 }
 
 #[test]
-fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inventing_zeros() {
+fn cost_and_usage_show_this_process_spend_per_provider_without_inventing_zeros() {
     use crate::tui::chat::usage_card::{self, CostKind};
     let mut r = rig(&[r#"{"say":"Hola."}"#]);
     r.run("cost");
@@ -476,14 +476,14 @@ fn cost_and_usage_show_this_process_spend_per_provider_and_the_quota_without_inv
     assert_eq!(card.total_usd_micros, None, "no spend is shown as none, not as zeros");
     assert!(card.rows.is_empty());
     assert!(card.active_engine.starts_with("auto (responde agy) · modelo: "), "{card:?}");
-    assert!(card.quota_rows.iter().any(|q| q.label == "Antigravity" && q.detail.contains("sin datos")), "the quota brief the world reads: {:?}", card.quota_rows);
+    assert!(card.provider_totals.is_empty());
     let rendered = usage_card::render(&card, 80)
         .into_iter()
         .map(|l| l.spans.into_iter().map(|s| s.content.into_owned()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(rendered.contains("CONSUMO DE ESTA SESIÓN"), "{rendered}");
-    assert!(!rendered.contains("## Quota"), "the model's header is not shown: {rendered}");
+    assert!(!rendered.contains("CUOTAS CONOCIDAS"), "the quota section is not part of the card: {rendered}");
 
     // What the DeepSeek provider of this chat writes, through the same handle.
     let now = crate::collector::now_ms();

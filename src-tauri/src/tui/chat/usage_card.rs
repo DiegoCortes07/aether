@@ -4,7 +4,7 @@
 //! - Hero summary: estimated API spend, token totals, and token-weighted global cache hit bar.
 //! - Per-provider / per-model breakdown with constellation brand glyphs, eighth-block cache hit bars,
 //!   compact human token formatting, latency, and estimated USD cost (or `plan` for CLI subscriptions).
-//! - Known provider quotas footer.
+//! - Per-provider rollup (calls, token-weighted cache hit, estimated cost) summing each provider's models.
 //!
 //! Pure data (`UsageCard`) + pure rendering (`render`), using only `theme::*` and `universe::*`
 //! tokens so runtime theme repainting (`constelación`, `alto-contraste`, `claro`) stays intact.
@@ -89,12 +89,19 @@ pub(in crate::tui) struct ProviderRow {
     pub(in crate::tui) peak_upper_bound: bool,
 }
 
-/// One parsed line from the quota brief.
+/// One provider's rollup over all of its model rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::tui) struct QuotaLine {
-    pub(in crate::tui) provider_key: String,
-    pub(in crate::tui) label: String,
-    pub(in crate::tui) detail: String,
+pub(in crate::tui) struct ProviderTotal {
+    pub(in crate::tui) provider: String,
+    /// How many model rows were summed.
+    pub(in crate::tui) models: usize,
+    pub(in crate::tui) calls: u64,
+    /// Token-weighted cache hit over the provider's valid `(input, cache_read)` pairs, in basis points.
+    pub(in crate::tui) cache_hit_bps: Option<u16>,
+    /// Calls with valid paired `(input, cache_read)` counts.
+    pub(in crate::tui) cache_hit_calls: u64,
+    /// Sum of the models' estimated USD; `Plan` when it only has subscription rows; `NoData` otherwise.
+    pub(in crate::tui) cost: CostKind,
 }
 
 /// Complete, width-independent usage snapshot rendered by `/usage` and `/cost`.
@@ -116,18 +123,14 @@ pub(in crate::tui) struct UsageCard {
     /// Total estimated USD across direct API providers in micro-dollars.
     pub(in crate::tui) total_usd_micros: Option<u64>,
     pub(in crate::tui) has_plan_calls: bool,
-    pub(in crate::tui) quota_rows: Vec<QuotaLine>,
+    /// One rollup per provider, most expensive first.
+    pub(in crate::tui) provider_totals: Vec<ProviderTotal>,
 }
 
 impl UsageCard {
     /// Builds a structured usage card from the process's DeepSeek spend log, unified provider
-    /// usage log, active engine line, and optional quota brief.
-    pub(in crate::tui) fn build(
-        deepseek: &[(String, AetherSpend)],
-        providers: &[ProviderUsage],
-        engine: &str,
-        quota: Option<&str>,
-    ) -> Self {
+    /// usage log, and active engine line.
+    pub(in crate::tui) fn build(deepseek: &[(String, AetherSpend)], providers: &[ProviderUsage], engine: &str) -> Self {
         let active_engine = clean(engine.strip_prefix("Proveedor: ").unwrap_or(engine), 80);
         let active_provider_key = detect_provider_key(&active_engine);
 
@@ -141,6 +144,8 @@ impl UsageCard {
         let mut paired_input: u128 = 0;
         let mut paired_read: u128 = 0;
         let mut global_cache_pairs: u64 = 0;
+        // Per provider: paired input, paired cache reads and calls with a valid pair.
+        let mut provider_pairs: BTreeMap<String, (u128, u128, u64)> = BTreeMap::new();
 
         for p in providers {
             if p.totals.calls == 0 {
@@ -158,6 +163,7 @@ impl UsageCard {
                     paired_input = paired_input.saturating_add(u128::from(inp));
                     paired_read = paired_read.saturating_add(u128::from(read));
                     global_cache_pairs = global_cache_pairs.saturating_add(p.totals.cache_hit_calls);
+                    add_pair(&mut provider_pairs, &p.provider, inp, read, p.totals.cache_hit_calls);
                 }
             }
             let t = &p.totals;
@@ -190,6 +196,7 @@ impl UsageCard {
                 paired_input = paired_input.saturating_add(u128::from(s.input));
                 paired_read = paired_read.saturating_add(u128::from(s.cache_hit));
                 global_cache_pairs = global_cache_pairs.saturating_add(s.calls);
+                add_pair(&mut provider_pairs, "deepseek", s.input, s.cache_hit, s.calls);
             }
             rows.push(ProviderRow {
                 provider: "deepseek".to_owned(),
@@ -245,7 +252,7 @@ impl UsageCard {
         let global_cache_hit_bps = (global_cache_pairs > 0 && paired_input > 0)
             .then(|| pct_to_bps(paired_read as f64 * 100.0 / paired_input as f64));
 
-        let quota_rows = parse_quota_rows(quota);
+        let provider_totals = rollup_providers(&rows, &provider_pairs);
 
         Self {
             active_engine,
@@ -262,7 +269,7 @@ impl UsageCard {
             global_cache_pairs,
             total_usd_micros,
             has_plan_calls,
-            quota_rows,
+            provider_totals,
         }
     }
 
@@ -275,10 +282,8 @@ impl UsageCard {
             row.provider = one_line(std::mem::take(&mut row.provider));
             row.model = one_line(std::mem::take(&mut row.model));
         }
-        for q in &mut self.quota_rows {
-            q.provider_key = one_line(std::mem::take(&mut q.provider_key));
-            q.label = one_line(std::mem::take(&mut q.label));
-            q.detail = one_line(std::mem::take(&mut q.detail));
+        for total in &mut self.provider_totals {
+            total.provider = one_line(std::mem::take(&mut total.provider));
         }
         self
     }
@@ -319,19 +324,13 @@ pub(in crate::tui) fn render(card: &UsageCard, inner: usize) -> Vec<Line<'static
         }
     }
 
-    // 5. Known quotas section.
-    out.push(box_divider(card_w));
-    out.push(card_line(vec![Span::styled("CUOTAS CONOCIDAS", surface().fg(theme::MUTED).add_modifier(Modifier::BOLD))], body_w, pad_x));
-    if card.quota_rows.is_empty() {
-        out.push(card_line(
-            vec![Span::styled("Sin datos de cuota en esta sesión.", surface().fg(theme::MUTED))],
-            body_w,
-            pad_x,
-        ));
-    } else {
-        let max_label = card.quota_rows.iter().map(|q| cells(&q.label)).max().unwrap_or(0).min(14);
-        for q in &card.quota_rows {
-            render_quota_row(q, max_label, body_w, pad_x, &mut out);
+    // 5. Per-provider rollup: the models' rows above, summed.
+    if !card.provider_totals.is_empty() {
+        out.push(box_divider(card_w));
+        out.push(card_line(vec![Span::styled("RESUMEN POR PROVEEDOR", surface().fg(theme::MUTED).add_modifier(Modifier::BOLD))], body_w, pad_x));
+        let label_w = card.provider_totals.iter().map(|t| cells(provider_label(&t.provider))).max().unwrap_or(0).min(14);
+        for total in &card.provider_totals {
+            render_provider_total(total, label_w, body_w, pad_x, &mut out);
         }
     }
 
@@ -487,17 +486,10 @@ fn render_provider_row(row: &ProviderRow, body_w: usize, pad_x: usize, out: &mut
             meta.push_str(&format!(" ({c}/{n})"));
         }
     }
-    let cost_span = match row.cost {
-        CostKind::EstimatedUsd(micros) => {
-            Span::styled(format!("≈ {}", fmt_usd(micros)), surface().fg(theme::GOLD).add_modifier(Modifier::BOLD))
-        }
-        CostKind::Plan => Span::styled(" plan ", Style::new().fg(theme::LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)),
-        CostKind::NoData => Span::styled("sin datos", surface().fg(theme::MUTED)),
-    };
     let right_spans = vec![
         Span::styled(meta, surface().fg(theme::MUTED)),
         Span::styled("  ", surface()),
-        cost_span,
+        cost_span(row.cost),
     ];
 
     let left_w = spans_width(&left_spans);
@@ -577,40 +569,64 @@ fn provider_token_detail(row: &ProviderRow) -> String {
     }
 }
 
-fn render_quota_row(q: &QuotaLine, max_label: usize, body_w: usize, pad_x: usize, out: &mut Vec<Line<'static>>) {
-    let who = provider_identity(&q.provider_key);
-    let label_pad = pad_right(&clip(&q.label, max_label.max(1)), max_label.max(1));
-    let prefix = vec![
-        Span::styled(format!("{} ", who.icon), surface().fg(who.color).add_modifier(Modifier::BOLD)),
-        Span::styled(label_pad, surface().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
-        Span::styled("  ", surface()),
-    ];
-    let prefix_w = spans_width(&prefix);
-    let avail = body_w.saturating_sub(prefix_w);
-    if avail >= 14 && cells(&q.detail) <= avail {
-        let mut spans = prefix;
-        spans.push(Span::styled(q.detail.clone(), surface().fg(theme::NEUTRAL)));
-        out.push(card_line(spans, body_w, pad_x));
-    } else if avail >= 14 {
-        let wrapped = last::wrap(&q.detail, avail);
-        for (i, w) in wrapped.into_iter().enumerate() {
-            if i == 0 {
-                let mut spans = prefix.clone();
-                spans.push(Span::styled(w, surface().fg(theme::NEUTRAL)));
-                out.push(card_line(spans, body_w, pad_x));
-            } else {
-                out.push(card_line(
-                    vec![Span::styled(" ".repeat(prefix_w), surface()), Span::styled(w, surface().fg(theme::NEUTRAL))],
-                    body_w,
-                    pad_x,
-                ));
-            }
+fn cost_span(cost: CostKind) -> Span<'static> {
+    match cost {
+        CostKind::EstimatedUsd(micros) => {
+            Span::styled(format!("≈ {}", fmt_usd(micros)), surface().fg(theme::GOLD).add_modifier(Modifier::BOLD))
         }
+        CostKind::Plan => Span::styled(" plan ", Style::new().fg(theme::LAVENDER).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)),
+        CostKind::NoData => Span::styled("sin datos", surface().fg(theme::MUTED)),
+    }
+}
+
+/// `◈ DeepSeek  caché ███▌░░  26%   3 llamadas · 2 modelos        ≈ $0.0042`; on narrow panes the cost stays on the
+/// name's line and the cache bar and the counts drop to the lines below.
+fn render_provider_total(total: &ProviderTotal, label_w: usize, body_w: usize, pad_x: usize, out: &mut Vec<Line<'static>>) {
+    let who = provider_identity(&total.provider);
+    let label_w = label_w.max(1);
+    let left = vec![Span::styled(
+        format!("{} {}", who.icon, pad_right(&clip(provider_label(&total.provider), label_w), label_w)),
+        surface().fg(who.color).add_modifier(Modifier::BOLD),
+    )];
+    let bar_w = if body_w >= 96 { 16 } else if body_w >= 62 { BAR_CELLS } else { 6 };
+    let mut cache = vec![Span::styled("caché ", surface().fg(theme::MUTED))];
+    cache.extend(cache_bar(total.cache_hit_bps, bar_w));
+    cache.push(Span::styled(" ", surface()));
+    cache.push(cache_pct_label(total.cache_hit_bps));
+    let mut meta = fmt_calls(total.calls);
+    if total.models > 1 {
+        meta.push_str(&format!(" · {} modelos", total.models));
+    }
+    let meta = Span::styled(meta, surface().fg(theme::MUTED));
+    let cost = cost_span(total.cost);
+
+    let (left_w, cache_w, meta_w, cost_w) = (spans_width(&left), spans_width(&cache), cells(&meta.content), cells(&cost.content));
+    if left_w + 2 + cache_w + 3 + meta_w + 2 + cost_w <= body_w {
+        let gap = body_w - left_w - 2 - cache_w - 3 - meta_w - cost_w;
+        let mut line = left;
+        line.push(Span::styled("  ", surface()));
+        line.extend(cache);
+        line.push(Span::styled("   ", surface()));
+        line.push(meta);
+        line.push(Span::styled(" ".repeat(gap), surface()));
+        line.push(cost);
+        out.push(card_line(line, body_w, pad_x));
+        return;
+    }
+    let gap = body_w.saturating_sub(left_w + cost_w).max(1);
+    let mut head = left;
+    head.push(Span::styled(" ".repeat(gap), surface()));
+    head.push(cost);
+    out.push(card_line(head, body_w, pad_x));
+    let mut line2 = vec![Span::styled("  ", surface())];
+    line2.extend(cache);
+    if spans_width(&line2) + 3 + meta_w <= body_w {
+        line2.push(Span::styled("   ", surface()));
+        line2.push(meta);
+        out.push(card_line(line2, body_w, pad_x));
     } else {
-        out.push(card_line(prefix, body_w, pad_x));
-        for w in last::wrap(&q.detail, body_w.saturating_sub(2).max(1)) {
-            out.push(card_line(vec![Span::styled("  ", surface()), Span::styled(w, surface().fg(theme::NEUTRAL))], body_w, pad_x));
-        }
+        out.push(card_line(line2, body_w, pad_x));
+        out.push(card_line(vec![Span::styled("  ", surface()), meta], body_w, pad_x));
     }
 }
 
@@ -877,37 +893,50 @@ fn detect_provider_key(engine: &str) -> String {
     "auto".to_owned()
 }
 
-fn parse_quota_rows(quota: Option<&str>) -> Vec<QuotaLine> {
-    let Some(text) = quota else { return Vec::new() };
-    text.lines()
-        .skip(1)
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|row| {
-            let (label, detail) = match row.split_once(':') {
-                Some((l, d)) => (l.trim().to_owned(), d.trim().to_owned()),
-                None => (String::new(), row.to_owned()),
-            };
-            let provider_key = quota_provider_key(&label);
-            QuotaLine { provider_key, label, detail }
-        })
-        .collect()
+fn add_pair(pairs: &mut BTreeMap<String, (u128, u128, u64)>, provider: &str, input: u64, read: u64, calls: u64) {
+    let acc = pairs.entry(provider.to_owned()).or_default();
+    acc.0 = acc.0.saturating_add(u128::from(input));
+    acc.1 = acc.1.saturating_add(u128::from(read));
+    acc.2 = acc.2.saturating_add(calls);
 }
 
-fn quota_provider_key(label: &str) -> String {
-    let lower = label.to_ascii_lowercase();
-    if lower.contains("claude") || lower.contains("anthropic") {
-        "claude".to_owned()
-    } else if lower.contains("codex") || lower.contains("openai") {
-        "codex".to_owned()
-    } else if lower.contains("antigravity") || lower.contains("agy") || lower.contains("gemini") {
-        "agy".to_owned()
-    } else if lower.contains("deepseek") {
-        "deepseek".to_owned()
-    } else if lower.contains("opencode") {
-        "opencode".to_owned()
-    } else {
-        String::new()
+/// Sums the (already sorted) model rows per provider; the cache rate is weighted by tokens, never a mean of rates.
+fn rollup_providers(rows: &[ProviderRow], pairs: &BTreeMap<String, (u128, u128, u64)>) -> Vec<ProviderTotal> {
+    let mut by_provider: BTreeMap<&str, ProviderTotal> = BTreeMap::new();
+    for row in rows {
+        let total = by_provider.entry(&row.provider).or_insert_with(|| ProviderTotal {
+            provider: row.provider.clone(),
+            models: 0,
+            calls: 0,
+            cache_hit_bps: None,
+            cache_hit_calls: 0,
+            cost: CostKind::NoData,
+        });
+        total.models += 1;
+        total.calls = total.calls.saturating_add(row.calls);
+        total.cost = merge_cost(total.cost, row.cost);
+    }
+    let mut totals: Vec<ProviderTotal> = by_provider.into_values().collect();
+    for total in &mut totals {
+        if let Some(&(input, read, calls)) = pairs.get(&total.provider) {
+            total.cache_hit_calls = calls;
+            total.cache_hit_bps = (calls > 0 && input > 0).then(|| pct_to_bps(read as f64 * 100.0 / input as f64));
+        }
+    }
+    totals.sort_by(|a, b| {
+        let usd = |t: &ProviderTotal| match t.cost { CostKind::EstimatedUsd(u) => u, _ => 0 };
+        usd(b).cmp(&usd(a)).then_with(|| b.calls.cmp(&a.calls)).then_with(|| a.provider.cmp(&b.provider))
+    });
+    totals
+}
+
+/// Estimated USD wins over `Plan`, which wins over `NoData`; two estimates add up.
+fn merge_cost(a: CostKind, b: CostKind) -> CostKind {
+    match (a, b) {
+        (CostKind::EstimatedUsd(x), CostKind::EstimatedUsd(y)) => CostKind::EstimatedUsd(x.saturating_add(y)),
+        (CostKind::EstimatedUsd(x), _) | (_, CostKind::EstimatedUsd(x)) => CostKind::EstimatedUsd(x),
+        (CostKind::Plan, _) | (_, CostKind::Plan) => CostKind::Plan,
+        _ => CostKind::NoData,
     }
 }
 
@@ -1050,14 +1079,16 @@ mod tests {
 
     #[test]
     fn empty_session_shows_clean_empty_state_without_inventing_zeros() {
-        let card = UsageCard::build(&[], &[], "Proveedor: auto (responde agy) · modelo: gemini", None);
+        let card = UsageCard::build(&[], &[], "Proveedor: auto (responde agy) · modelo: gemini");
         assert_eq!(card.total_calls, 0);
         assert_eq!(card.total_usd_micros, None);
         assert_eq!(card.global_cache_hit_bps, None);
         let text = rendered_text(&card, 80);
         assert!(text.contains("CONSUMO DE ESTA SESIÓN"), "{text}");
         assert!(text.contains("Sin llamadas registradas en esta sesión todavía."), "{text}");
-        assert!(text.contains("Sin datos de cuota en esta sesión."), "{text}");
+        assert!(card.provider_totals.is_empty());
+        assert!(!text.contains("CUOTAS CONOCIDAS"), "the quota section is gone: {text}");
+        assert!(!text.contains("RESUMEN POR PROVEEDOR"), "no rollup without calls: {text}");
         assert!(!text.contains("$0.0000"), "never invent a zero dollar spend: {text}");
     }
 
@@ -1089,7 +1120,7 @@ mod tests {
             model: "deepseek-flash".into(),
             totals: ds_totals,
         }];
-        let card = UsageCard::build(&spend, &providers, "Proveedor: deepseek · modelo: deepseek-flash", None);
+        let card = UsageCard::build(&spend, &providers, "Proveedor: deepseek · modelo: deepseek-flash");
         assert_eq!(card.rows.len(), 1, "merged into one row, never duplicated");
         assert_eq!(card.rows[0].calls, 2);
         assert_eq!(card.rows[0].cost, CostKind::EstimatedUsd(1_038));
@@ -1129,8 +1160,7 @@ mod tests {
             ProviderUsage { provider: "openai-api".into(), model: "gpt-6.2-sol".into(), totals: openai },
             ProviderUsage { provider: "agy".into(), model: "gemini-4-neon-medium".into(), totals: agy },
         ];
-        let quota = Some("## Quota\nClaude Code: 5h 18% · 7d 12%\nCodex: 5h 6%\n");
-        let card = UsageCard::build(&[], &providers, "Proveedor: anthropic-api", quota);
+        let card = UsageCard::build(&[], &providers, "Proveedor: anthropic-api");
         assert_eq!(card.rows.len(), 3);
         // Anthropic API is most expensive -> sorted first.
         assert_eq!(card.rows[0].provider, "anthropic-api");
@@ -1141,7 +1171,7 @@ mod tests {
         assert_eq!(card.rows[2].cost, CostKind::Plan);
         // Weighted global cache hit: (8000 + 2000) / (10000 + 4000) = 71.43% -> 7143 bps.
         assert_eq!(card.global_cache_hit_bps, Some(7_143));
-        assert_eq!(card.quota_rows.len(), 2);
+        assert_eq!(card.provider_totals.len(), 3);
 
         let wide = rendered_text(&card, 84);
         assert!(wide.contains("Anthropic API"), "{wide}");
@@ -1149,8 +1179,8 @@ mod tests {
         assert!(wide.contains("AGY"), "{wide}");
         assert!(wide.contains("plan"), "{wide}");
         assert!(wide.contains("71%"), "{wide}");
-        assert!(wide.contains("Claude Code"), "{wide}");
-        assert!(!wide.contains("## Quota"), "{wide}");
+        assert!(wide.contains("RESUMEN POR PROVEEDOR"), "{wide}");
+        assert!(!wide.contains("CUOTAS CONOCIDAS"), "{wide}");
 
         // Narrow terminal renders cleanly without panic or overflow.
         let narrow_lines = render(&card, 40);
@@ -1165,12 +1195,78 @@ mod tests {
     }
 
     #[test]
+    fn provider_rollup_sums_models_weights_cache_by_tokens_and_prices_each_provider() {
+        let usage = |input, read, output| Usage {
+            input: Some(input),
+            output: Some(output),
+            cache_read: Some(read),
+            cache_miss: Some(input - read),
+            ..Usage::default()
+        };
+        let mut flash = UsageTotals::default();
+        flash.add(&usage(1_000, 900, 100));
+        let mut pro = UsageTotals::default();
+        pro.add(&usage(3_000, 300, 100));
+        pro.add(&usage(1_000, 100, 100));
+        let mut agy = UsageTotals::default();
+        agy.add(&Usage { output: Some(400), ..Usage::default() });
+        let providers = [
+            ProviderUsage { provider: "deepseek".into(), model: "deepseek-flash".into(), totals: flash },
+            ProviderUsage { provider: "deepseek".into(), model: "deepseek-v4-pro".into(), totals: pro },
+            ProviderUsage { provider: "agy".into(), model: "gemini-4-neon-medium".into(), totals: agy },
+        ];
+        let card = UsageCard::build(&[], &providers, "Proveedor: deepseek");
+
+        assert_eq!(card.rows.len(), 3, "the per-model rows stay");
+        assert_eq!(card.provider_totals.len(), 2);
+        let ds = &card.provider_totals[0];
+        assert_eq!((ds.provider.as_str(), ds.models, ds.calls), ("deepseek", 2, 3));
+        // Token-weighted over both models: (900 + 400) / (1000 + 4000) = 26%, not the 50% mean of the two rates.
+        assert_eq!(ds.cache_hit_bps, Some(2_600));
+        assert_eq!(ds.cache_hit_calls, 3);
+        let row_sum: u64 = card
+            .rows
+            .iter()
+            .filter(|r| r.provider == "deepseek")
+            .map(|r| match r.cost {
+                CostKind::EstimatedUsd(u) => u,
+                _ => 0,
+            })
+            .sum();
+        assert!(row_sum > 0);
+        assert_eq!(ds.cost, CostKind::EstimatedUsd(row_sum));
+        let agy = &card.provider_totals[1];
+        assert_eq!((agy.provider.as_str(), agy.models, agy.calls), ("agy", 1, 1));
+        assert_eq!(agy.cache_hit_bps, None, "no paired counts is a dash, never 0%");
+        assert_eq!(agy.cost, CostKind::Plan);
+        assert_eq!(card.global_cache_hit_bps, ds.cache_hit_bps, "the only provider with pairs sets the global rate");
+
+        for width in [128, 84, 40] {
+            let text = rendered_text(&card, width);
+            assert!(text.contains("RESUMEN POR PROVEEDOR"), "{width}: {text}");
+            assert!(text.contains("2 modelos"), "{width}: {text}");
+            assert!(text.contains("26%"), "{width}: {text}");
+            assert!(!text.contains("CUOTAS CONOCIDAS"), "{width}: {text}");
+            for line in render(&card, width) {
+                assert!(line.width() <= width + 1, "{width}: line exceeded the card: {}", line.width());
+            }
+        }
+        let summary: Vec<String> = rendered_text(&card, 84)
+            .lines()
+            .skip_while(|l| !l.contains("RESUMEN POR PROVEEDOR"))
+            .map(str::to_owned)
+            .collect();
+        assert!(summary.iter().any(|l| l.contains("DeepSeek") && l.contains("≈ $")), "{summary:?}");
+        assert!(summary.iter().any(|l| l.contains("AGY") && l.contains("plan")), "{summary:?}");
+    }
+
+    #[test]
     fn partial_coverage_and_overflow_are_disclosed_and_formatting_is_compact() {
         let mut t = UsageTotals::default();
         t.add(&Usage { input: Some(100), output: Some(u64::MAX), cache_read: Some(20), elapsed_ms: Some(500), ..Usage::default() });
         t.add(&Usage { output: Some(1), cache_read: Some(99), ..Usage::default() });
         let providers = [ProviderUsage { provider: "deepseek".into(), model: "deepseek-flash".into(), totals: t }];
-        let card = UsageCard::build(&[], &providers, "x", None);
+        let card = UsageCard::build(&[], &providers, "x");
         assert_eq!(card.rows[0].output, Metric::Overflowed);
         assert_eq!(card.rows[0].cache_hit_bps, Some(2_000));
         assert_eq!(card.rows[0].cache_hit_calls, 1);
