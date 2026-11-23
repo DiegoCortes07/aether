@@ -38,6 +38,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/mission <repo> <tarea>` | Dispatches a mission: a worktree of its own next to the repository, on a new `aether/` branch, with the recommended agent and the task | Yes, always |
 | `/missions` | Lists the missions of this session: agent, terminal, branch, state and diff | No |
 | `/diff <misión>` | The diff of one mission (by id or slug), read now inside its worktree | No |
+| `/diff` | Con `/edits on`, muestra el diff pendiente de AETHER respaldado por un checkpoint en el proyecto de la sesión seleccionada. Incluye una edición de AETHER ya preparada en el índice; si el archivo tiene cambios externos, no los atribuye a AETHER. | No |
 | `/merge <misión>` | Integrates the mission's committed branch into the branch it started from with `git merge --no-ff --no-edit`, in the source repository, which must be clean and on that branch; exactly the commit the card showed, aborted on conflict, never pushed; the mission's branch and worktree stay | Yes, always |
 | `/discard <misión>` | Deletes the mission's worktree and branch (only those). Refused while any terminal runs in the worktree (its agent, a restarted one, or any other); the card says what would be deleted and lost, gitignored files included, and losing commits, uncommitted work or ignored files that no build makes again needs the exact dangerous-action phrase | Yes, always |
 | `/recommend <tarea>` | Suggests the agent and model for a task, with the reason; only a suggestion | No |
@@ -68,10 +69,13 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/hide <agente>` | Takes an agent off the radar, the desktop and AETHER's lists until `/unhide` (AETHER's `hide_agent`; `d` in the radar on a session Radar only observes). A view flag: nothing is erased and no process or file is touched. The agent is a session id, a hosted terminal (`t-…`) or a mission's id or slug | No (reversible) |
 | `/unhide <agente>` | Shows a hidden agent again (AETHER's `unhide_agent`). What `delete_agent` forgot of a deleted one is not recovered | No |
 | `/hidden` | Lists the agents that are hidden or deleted, newest first, with how to show one again (AETHER's `hidden_agents`) | No |
+| `/tools` | Con `/edits on`, muestra hasta las últimas 64 herramientas registradas del turno actual, con su estado y detalle acotado. No muestra salida cruda. En el foco de chat, Ctrl+O alterna el detalle de la última herramienta sin afectar `o`/`O` de navegación. | No |
 | `/edits on\|off` | Enables or disables AETHER's bounded micro-edits (off by default). `/edits on` sets `edits` and `enabled` without touching other autonomy switches; `/edits off` turns off only `edits`. Audited as `autonomy_settings`. See [aether-autonomy.md](aether-autonomy.md) | No |
 | `/theme [nombre]` | Bare, lists the themes («constelación», «alto-contraste», «claro») with the one in use marked; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
 | `/keys` | Opens the help window with the legend of the radar and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
 | `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
+
+Con `/edits on`, `/status` y `/context` incluyen el carril, los archivos y líneas pendientes de AETHER y el identificador del último checkpoint de la conversación y el proyecto seleccionado. La barra muestra `EDITA` con el interruptor activo, excepto en modo plan.
 
 ## The agent commands
 

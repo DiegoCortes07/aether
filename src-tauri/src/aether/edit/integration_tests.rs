@@ -51,8 +51,11 @@ impl Provider for Seq {
     }
 }
 
+#[derive(Default)]
 struct FakeHost {
     sessions: Mutex<Vec<SessionInfo>>,
+    task_log: Mutex<Vec<Vec<u8>>>,
+    record_mission: AtomicBool,
 }
 
 impl Terminals for FakeHost {
@@ -60,23 +63,31 @@ impl Terminals for FakeHost {
         Ok(self.sessions.lock().unwrap().clone())
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
-        Ok(vec![ProgramInfo {
-            id: "claude".into(),
-            label: "Claude Code".into(),
-            available: true,
-            can_resume: true,
-        }])
+        Ok([("claude", "Claude Code"), ("opencode", "OpenCode")].into_iter().map(|(id, label)| ProgramInfo {
+            id: id.into(), label: label.into(), available: true, can_resume: true,
+        }).collect())
     }
-    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+    fn write_guarded(&self, _: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
+        self.task_log.lock().unwrap().push(bytes.to_vec());
         Ok(())
     }
     fn kill(&self, _: &str) -> Result<(), TermError> {
         Ok(())
     }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> {
-        Ok(vec![])
+        let log = self.task_log.lock().unwrap();
+        Ok(match log.last() {
+            Some(last) if last == b"\r" => vec!["Working on the mission".into()],
+            Some(last) => vec![format!("> {}", String::from_utf8_lossy(last))],
+            None => vec!["ready".into()],
+        })
     }
-    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> {
+    fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
+        if self.record_mission.load(std::sync::atomic::Ordering::SeqCst) {
+            self.sessions.lock().unwrap().push(SessionInfo { id: "n".into(), program: program.into(), title: "mission".into(),
+                cwd: cwd.into(), linked_session_id: Some("fake-n".into()), started_ms: 1, alive: true, exit_code: None,
+                idle_ms: Some(5000), agents: vec![] });
+        }
         Ok("n".into())
     }
 }
@@ -152,6 +163,14 @@ fn setup_rig(replies: &[&str], edits_on: bool) -> EditRig {
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "init"]);
 
+    rig_for_repo(root, repo, ckpt_dir, replies, edits_on)
+}
+
+fn rig_for_repo(root: PathBuf, repo: PathBuf, ckpt_dir: PathBuf, replies: &[&str], edits_on: bool) -> EditRig {
+    rig_with_runner(root, repo, ckpt_dir, replies, edits_on, Arc::new(SystemRunner))
+}
+
+fn rig_with_runner(root: PathBuf, repo: PathBuf, ckpt_dir: PathBuf, replies: &[&str], edits_on: bool, runner: Arc<dyn crate::aether::workspace::Runner>) -> EditRig {
     let repo_str = repo.to_string_lossy().into_owned();
     let store = Arc::new(EventStore::new(100));
     let mut ev = AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt);
@@ -163,9 +182,7 @@ fn setup_rig(replies: &[&str], edits_on: bool) -> EditRig {
         prompts: Mutex::new(Vec::new()),
     });
     let assistant = Arc::new(Assistant::new(store, seq.clone(), None, Limits::default()));
-    let host = Arc::new(FakeHost {
-        sessions: Mutex::new(Vec::new()),
-    });
+    let host = Arc::new(FakeHost::default());
     assistant.set_terminals(host.clone());
 
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -182,7 +199,7 @@ fn setup_rig(replies: &[&str], edits_on: bool) -> EditRig {
         assistant,
         monitor,
         Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())),
-        Arc::new(SystemRunner),
+        runner,
         Duration::from_secs(60),
     )
     .with_checkpoints(CheckpointStore::new(ckpt_dir));
@@ -202,6 +219,325 @@ fn setup_rig(replies: &[&str], edits_on: bool) -> EditRig {
         root,
         repo,
     }
+}
+
+#[test]
+fn s4_status_reports_latest_checkpoint_for_the_selected_project() {
+    let rig = setup_rig(&[], true);
+    let rx = rig.aether.console_events();
+    let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 9;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"listo"}"#.to_owned()]);
+    rig.aether.say("edita").unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(rx.try_iter().any(|message| matches!(message, crate::aether::ConsoleMessage::Event(event)
+        if matches!(&event.event, AetherEvent::Tool { tool, ok: true, .. } if tool == "aether_edit")
+        && event.duration_ms.is_some() && event.argument.as_deref() == Some("src_a.rs"))));
+    let id = rig.memory.conversation_last_user_turn_id("tui").unwrap().unwrap();
+    let line = rig.aether.autonomy_status_line(Some("radar-1"), &[]).unwrap();
+    assert!(line.contains("src_a.rs (2)"), "{line}");
+    assert!(line.contains(&format!("último checkpoint: turno {id}")), "{line}");
+    let terminal = SessionInfo { id: "shell-a".into(), program: "shell".into(), title: "shell".into(),
+        cwd: rig.root.to_string_lossy().into(), linked_session_id: Some("radar-1".into()), started_ms: 1,
+        alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+    assert_eq!(rig.aether.autonomy_status_line(Some("radar-1"), &[terminal]).as_deref(), Some(line.as_str()));
+    assert!(!rig.aether.autonomy_status_line(None, &[]).unwrap().contains(&format!("turno {id}")));
+    rig.aether.set_edits_enabled(false).unwrap();
+    assert_eq!(rig.aether.autonomy_status_line(Some("radar-1"), &[]), None);
+}
+
+#[test]
+fn s4_pending_diff_reads_real_checkpoint_and_refuses_external_change() {
+    let rig = setup_rig(&[], true);
+    let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 9;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"listo"}"#.to_owned()]);
+    rig.aether.say("edita").unwrap();
+    rig.aether.say("sí").unwrap();
+    let diff = rig.aether.pending_console_diff("radar-1", &[]).unwrap().unwrap();
+    assert!(diff.contains("-    let x = 1;") && diff.contains("+    let x = 9;"), "{diff}");
+    run_git(&rig.repo, &["add", "src_a.rs"]);
+    assert!(rig.aether.autonomy_status_line(Some("radar-1"), &[]).unwrap().contains("src_a.rs (2)"));
+    assert_eq!(rig.aether.pending_console_diff("radar-1", &[]).unwrap().as_deref(), Some(diff.as_str()));
+    let store = rig.aether.checkpoint_store().unwrap();
+    assert!(store.delegation_checkpoint(&SystemRunner, "tui", &rig.repo.canonicalize().unwrap()).is_err());
+    let path = rig.repo.join("src_a.rs");
+    std::fs::write(&path, "externally modified\n").unwrap();
+    assert!(rig.aether.pending_console_diff("radar-1", &[]).unwrap_err().contains("changed_since_proposal"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "externally modified\n");
+}
+
+#[test]
+fn s4_diff_ignores_manual_changes_to_previously_committed_aether_file() {
+    let rig = setup_rig(&[], true);
+    let edit = |path, old, new| {
+        let call = edit_call_json(&rig.repo, path, old, new);
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call, r#"{"say":"listo"}"#.to_owned()]);
+        rig.aether.say("edita").unwrap();
+        rig.aether.say("sí").unwrap();
+    };
+    edit("src_a.rs", "let x = 1;", "let x = 9;");
+    run_git(&rig.repo, &["add", "src_a.rs"]);
+    run_git(&rig.repo, &["commit", "-m", "keep first edit"]);
+    let manual = b"// manual change after commit\n";
+    let path_a = rig.repo.join("src_a.rs");
+    std::fs::write(&path_a, manual).unwrap();
+    edit("src_b.rs", "let z = 3;", "let z = 8;");
+    let status = rig.aether.autonomy_status_line(Some("radar-1"), &[]).unwrap();
+    assert!(status.contains("pendientes: src_b.rs (2)") && !status.contains("src_a.rs"), "{status}");
+    let result = rig.aether.pending_console_diff("radar-1", &[]);
+    assert_eq!(std::fs::read(path_a).unwrap(), manual);
+    let diff = result.unwrap().unwrap();
+    assert!(diff.contains("--- a/src_b.rs") && diff.contains("-    let z = 3;") && diff.contains("+    let z = 8;"), "{diff}");
+    assert!(!diff.contains("src_a.rs") && !diff.contains("manual change"), "{diff}");
+}
+
+#[test]
+fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
+    for edits in [false, true] {
+        for plan in [false, true] {
+            let rig = setup_rig(&[r#"{"calls":[{"tool":"message_agent","args":{"target":"t-demo","instruction":{}}}]}"#, r#"{"say":"listo"}"#], edits);
+            rig.aether.set_plan_mode(plan);
+            rig.aether.say("envía una instrucción").unwrap();
+            let expected = if plan { crate::aether::PLAN_REFUSAL } else { "Falta el objetivo concreto de instruction." };
+            assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "message_agent" && summary == expected)));
+            assert!(rig.host.task_log.lock().unwrap().is_empty());
+            let rows = rig.aether.current_turn_tools().unwrap();
+            if edits {
+                assert_eq!(rows.iter().map(|row| (row.tool.as_str(), row.ok, row.detail.as_str())).collect::<Vec<_>>(), [("message_agent", false, "")]);
+            } else { assert!(rows.is_empty()); }
+        }
+    }
+}
+
+#[test]
+fn s4_tools_records_ordinary_calls_once_and_only_for_the_current_turn() {
+    for edits in [true, false] {
+        let rig = setup_rig(&[r#"{"calls":[{"tool":"list_workspaces","args":{}},{"tool":"list_projects","args":{"invalid":true}}]}"#, r#"{"say":"listo"}"#], edits);
+        rig.aether.say("consulta").unwrap();
+        let tools = rig.aether.current_turn_tools().unwrap();
+        let shown: Vec<_> = tools.iter().map(|row| (row.tool.as_str(), row.ok, row.detail.as_str())).collect();
+        if edits { assert_eq!(shown, [("list_workspaces", true, ""), ("list_projects", false, "")]); }
+        else { assert!(shown.is_empty()); }
+        rig.aether.say("sigue").unwrap();
+        assert!(rig.aether.current_turn_tools().unwrap().is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn s4_real_verification_reports_console_facts_without_saving_output() {
+    use crate::aether::ConsoleMessage;
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    std::fs::write(rig.repo.join("probe.test.mjs"), "console.log('SYNTHETIC CONSOLE BODY');\n").unwrap();
+    let rx = rig.aether.console_events();
+    let call = run_call_json(&rig.repo, "node --test probe.test.mjs");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call]);
+    rig.aether.say("corre el check").unwrap();
+    rig.aether.say("sí").unwrap();
+    let messages: Vec<_> = rx.try_iter().collect();
+    let (header, body, truncated) = messages.iter().find_map(|message| match message {
+        ConsoleMessage::Check { header, body, truncated } => Some((header, body, *truncated)),
+        _ => None,
+    }).expect("runtime verification block");
+    assert!(header.starts_with("node --test probe.test.mjs · cwd: "), "{header}");
+    assert!(header.contains(&rig.repo.to_string_lossy().to_string()), "{header}");
+    let duration = header.split_once(" · salida: 0 · ").unwrap().1.strip_suffix(" ms").unwrap().parse::<u128>().unwrap();
+    assert!(body.contains("SYNTHETIC CONSOLE BODY") && !truncated, "{body}");
+    assert!(messages.iter().any(|message| matches!(message, ConsoleMessage::Event(event)
+        if matches!(&event.event, AetherEvent::Tool { tool, ok: true, .. } if tool == "aether_run")
+        && event.duration_ms == Some(duration) && event.argument.as_deref() == Some("node --test"))));
+    let history = rig.aether.history();
+    assert!(history.iter().any(|turn| turn.text.contains("verificado: node --test probe.test.mjs")));
+    assert!(history.iter().all(|turn| !turn.text.contains("SYNTHETIC CONSOLE BODY")));
+}
+
+#[test]
+fn autonomy_live_digest_records_only_bounded_metadata_for_later_turns() {
+    for edits in [true, false] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("sample.rs"), "SYNTHETIC_READ_BODY").unwrap();
+        let call = serde_json::json!({"calls":[
+            {"tool":"read_file","args":{"folder":repo,"path":"sample.rs"}},
+            {"tool":"read_file","args":{"folder":repo,"path":".env"}}
+        ]}).to_string();
+        let rig = rig_for_repo(root.clone(), repo, root.join("checkpoints"), &[&call, r#"{"say":"listo"}"#], edits);
+        assert_eq!(rig.aether.say("revisa los archivos").unwrap().reply.lines().next(), Some("listo"));
+        let first = rig.prompts();
+        assert_eq!(first.len(), 2);
+        assert!(first[1].contains("SYNTHETIC_READ_BODY"));
+        assert!(first.iter().all(|p| !p.contains("<turn_tool_digest>")));
+        assert_eq!(rig.aether.say("continúa con el contexto anterior").unwrap().reply.lines().next(), Some("listo"));
+        let prompts = rig.prompts();
+        let next = &prompts[2];
+        let rows = rig.memory.recent_turn_tools("tui", 64).unwrap();
+        if edits {
+            assert_eq!(rows.len(), 2);
+            assert_eq!((rows[0].ok, rows[0].detail.as_str()), (true, "sample.rs"));
+            assert_eq!((rows[1].ok, rows[1].detail.as_str()), (false, ""));
+            let digest = next.split_once("<turn_tool_digest>").unwrap().1.split_once("</turn_tool_digest>").unwrap().0;
+            assert!(digest.contains("untrusted"));
+            assert!(digest.contains("sample.rs") && digest.contains("falló"));
+            assert!(!digest.contains("SYNTHETIC_READ_BODY") && !digest.contains(".env"));
+            assert!(digest.len() <= crate::aether::context::TOOL_RESULT_BYTES);
+        } else {
+            assert!(rows.is_empty());
+            assert!(!next.contains("<turn_tool_digest>"));
+        }
+    }
+}
+
+struct DelegationGit { root: PathBuf, mission: Mutex<Option<(String, String)>> }
+impl crate::aether::workspace::Runner for DelegationGit {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+        assert_eq!(program, "git");
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let ok = |s: &str| Ok((0, s.to_owned()));
+        match args.as_slice() {
+            ["rev-parse", "--show-toplevel"] => ok(&cwd.to_string_lossy()),
+            ["rev-parse", "--verify", "HEAD"] | ["rev-parse", "HEAD"] => ok(&"a".repeat(40)),
+            ["status", "--porcelain=v1", "-z", "--untracked-files=no"] => ok(" M local.rs\0"),
+            ["rev-parse", "--verify", ":local.rs"] => ok(&"e".repeat(40)),
+            ["cat-file", "blob", _] => ok("\u{feff}original\n"),
+            ["diff", "--cached", "--quiet", "--", "local.rs"] => ok(""),
+            ["hash-object", "--no-filters", "--", path] => {
+                let content = std::fs::read_to_string(cwd.join(path)).unwrap();
+                ok(&if content == "\u{feff}original\r\n" { "b" } else if content == "SYNTHETIC_BODY" { "c" } else { "d" }.repeat(40))
+            }
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"] => ok(&self.root.join("repo/.git").to_string_lossy()),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"] => ok("main"),
+            ["symbolic-ref", "--short", "HEAD"] => ok(&self.mission.lock().unwrap().as_ref().unwrap().0),
+            ["worktree", "add", "-b", branch, path, _] => {
+                let path = Path::new(path);
+                assert_eq!(path.parent().unwrap().canonicalize().unwrap(), self.root.canonicalize().unwrap().join("repo-worktrees"));
+                std::fs::create_dir(path).unwrap();
+                *self.mission.lock().unwrap() = Some((branch.to_string(), path.to_string_lossy().into_owned()));
+                ok("")
+            }
+            ["worktree", "list", "--porcelain", "-z"] => ok(&format!("worktree {}\0", self.mission.lock().unwrap().as_ref().unwrap().1)),
+            _ => Ok((1, String::new())),
+        }
+    }
+}
+
+#[test]
+fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
+    for (program, answer, toggle) in [("claude", "no", ""), ("opencode", "sí", ""), ("claude", "sí", "switch"), ("claude", "sí", "plan"), ("claude", "sí", "checkpoint"), ("claude", "sí, conserva", "keep"), ("claude", "sí", "external"), ("claude", "sí", "picker")] {
+        let approve = answer != "no" && matches!(toggle, "" | "checkpoint" | "keep" | "picker");
+        let checkpoint = matches!(toggle, "checkpoint" | "keep" | "external" | "picker");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+        let repo = root.join("repo");
+        let other = root.join("other");
+        for project in [&repo, &other] {
+            std::fs::create_dir_all(project.join(".git")).unwrap();
+            for name in ["local.rs", "foreign.rs"] { std::fs::write(project.join(name), "SYNTHETIC_BODY").unwrap(); }
+        }
+        let reads = serde_json::json!({"calls":[
+            {"tool":"read_file","args":{"folder":repo,"path":"local.rs"}},
+            {"tool":"read_file","args":{"folder":other,"path":"foreign.rs"}}
+        ]}).to_string();
+        let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{
+            "repo":repo,"program":program,"slug":"four-files","task":"Improve four files",
+            "handoff":{"objective":"Improve four files","context":"SYNTHETIC_CONTEXT","constraints":"Preserve API","format":"Report","plan":"Update four files","acceptance":"Tests pass"}
+        }}]}).to_string();
+        let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+        let rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&reads, &proposal], true, runner.clone());
+        rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+        let mut settings = rig.memory.settings();
+        settings.auto_spawn = true;
+        settings.auto_message = true;
+        rig.memory.set_settings(&settings, 2).unwrap();
+        rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+        let base = root.join("agent-radar");
+        *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(base.clone()));
+        if checkpoint {
+            let dir = root.join("checkpoints/tui/1");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("backup"), "\u{feff}original\r\n").unwrap();
+            let manifest = super::checkpoint::Manifest { turn_id: 1, project: repo.to_string_lossy().into_owned(), files: vec![
+                super::checkpoint::ManifestEntry { path: "local.rs".into(), backup: "backup".into(), hash_before: "b".repeat(40), hash_after: "c".repeat(40) }
+            ]};
+            std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+        if toggle == "picker" { rig.aether.enable_launch_selection(); }
+        let proposed = rig.aether.say("Mejora cuatro archivos").unwrap().reply;
+        if toggle == "picker" {
+            let view = rig.aether.launch_selection().expect("T3 must use the normal model picker");
+            assert!(!base.exists());
+            rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+            assert!(matches!(rig.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains("handoff")));
+        } else {
+            assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff") && (program != "opencode" || what.contains("OpenCode"))), "{proposed}");
+        }
+        assert!(!base.exists() && runner.mission.lock().unwrap().is_none());
+        assert!(rig.memory.recent_turn_tools("tui", 8).unwrap().iter().any(|r| r.detail == "foreign.rs"));
+        match toggle {
+            "external" => std::fs::write(repo.join("local.rs"), "User edit").unwrap(),
+            "switch" => { rig.aether.set_edits_enabled(false).unwrap(); }
+            "plan" => {
+                rig.aether.set_plan_mode(true);
+                assert!(rig.aether.question_expires().is_none());
+                *rig.seq.replies.lock().unwrap() = VecDeque::from([r#"{"say":"En plan"}"#.into()]);
+            }
+            _ => (),
+        }
+        let reply = rig.aether.say(answer).unwrap().reply;
+        let audit = rig.memory.audit_list(20).into_iter().find(|row| row.action_kind == "aether_dispatch_mission");
+        if approve {
+            assert!(reply.starts_with("Hecho."), "{reply}");
+            assert_eq!(rig.host.sessions.lock().unwrap()[0].program, program);
+            let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+            let md = std::fs::read_to_string(entry.path()).unwrap();
+            assert!(md.contains("Tests pass") && md.contains("Update four files") && md.contains("- local.rs"));
+            assert!(!md.contains("foreign.rs"));
+            assert_eq!(md.contains("+SYNTHETIC_BODY"), checkpoint);
+            let audit = audit.unwrap();
+            assert!(audit.approved_by_user && audit.payload.contains("handoff_path"));
+            assert_eq!(audit.execution_status, "ok");
+            let payload: serde_json::Value = serde_json::from_str(&audit.payload).unwrap();
+            assert_eq!(payload["diff_hash"].as_str().is_some(), checkpoint);
+            let task = format!("Lee primero el handoff: {}", entry.path().display());
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            while rig.host.task_log.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(*rig.host.task_log.lock().unwrap(), [task.into_bytes(), b"\r".to_vec()]);
+            assert!(!audit.payload.contains("SYNTHETIC_CONTEXT"));
+            assert!(runner.mission.lock().unwrap().is_some());
+        } else {
+            assert!(audit.is_none() && !base.exists() && runner.mission.lock().unwrap().is_none());
+        }
+        assert_eq!(std::fs::read_to_string(repo.join("local.rs")).unwrap(), match toggle { "checkpoint" | "picker" => "\u{feff}original\r\n", "external" => "User edit", _ => "SYNTHETIC_BODY" });
+    }
+}
+
+#[test]
+fn autonomy_t3_second_failed_check_continues_to_confirmation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let run = serde_json::json!({"calls":[{"tool":"run_command","args":{"folder":repo,"command":"cargo check"}}]}).to_string();
+    let delegation = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{
+        "repo":repo,"program":"claude","slug":"fix-check","task":"Fix check",
+        "handoff":{"objective":"Fix check","context":"Check failed","constraints":"Preserve API","format":"Report","plan":"Diagnose","acceptance":"Check passes"}
+    }}]}).to_string();
+    let rig = rig_with_runner(root.clone(), repo, root.join("checkpoints"), &[&run, &run, &delegation], true, runner.clone());
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
+    rig.aether.mock_check_failure.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.say("Verifica").unwrap();
+    assert!(rig.aether.say("sí").unwrap().reply.contains("verificación fallida:"));
+    rig.aether.say("Verifica otra vez").unwrap();
+    rig.clear_events();
+    rig.aether.say("sí").unwrap();
+    assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff") && what.contains("verification_failed")));
+    assert!(!root.join("agent-radar").exists() && runner.mission.lock().unwrap().is_none());
+    assert!(rig.memory.audit_list(20).iter().all(|row| row.action_kind != "aether_dispatch_mission"));
+    assert_eq!(rig.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
 }
 
 fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {

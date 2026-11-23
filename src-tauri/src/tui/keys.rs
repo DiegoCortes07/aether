@@ -343,6 +343,7 @@ pub(crate) enum Action {
     ModalClose,
     /// A chat scroll key (rule 6).
     ChatScroll(Scroll),
+    ToggleToolDetail,
     /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
     /// text) also folds or unfolds its group, like Space.
     Pick { line: usize, fold: bool },
@@ -1139,6 +1140,9 @@ impl State {
             && matches!(key.code, KeyCode::Char('x' | 'X'))
         {
             return Action::CancelTurn;
+        }
+        if self.focus == Focus::Input && self.search.is_none() && is_ctrl(key, 'o') {
+            return if key.kind == KeyEventKind::Press { Action::ToggleToolDetail } else { Action::None };
         }
         match self.focus {
             Focus::Navigation => self.navigation_key(key),

@@ -167,6 +167,7 @@ impl Panel {
         });
         lines.push(self.question_line());
         lines.push(self.plan_line());
+        lines.extend(self.autonomy_details(session));
         self.note = None;
         self.print(("Contexto".to_owned(), lines.join("\n")));
     }

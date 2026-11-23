@@ -72,6 +72,26 @@ fn run(events: Vec<Event>) -> (usize, usize) {
 }
 
 #[test]
+fn s4_edita_pill_obeys_plan_precedence() {
+    struct Edits(bool);
+    impl chat::Engine for Edits {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+        fn edits_enabled(&self) -> bool { self.0 }
+    }
+    for (edits, plan) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut panel = Panel::new(std::sync::Arc::new(Edits(edits)), rx);
+        if plan { panel.run_command_scoped("plan on", None); }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render_hud(f, None, &Content::default(), Some(&panel), Rect::new(0, 0, 120, 1))).unwrap();
+        let buffer = screen(&terminal);
+        assert_eq!(buffer.contains("EDITA"), edits && !plan, "{buffer}");
+        assert_eq!(buffer.contains("PLAN"), plan, "{buffer}");
+    }
+}
+
+#[test]
 fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.

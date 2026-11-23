@@ -149,6 +149,20 @@ impl ConfirmPart {
 
 pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 
+/// Local TUI delivery metadata, not part of the public or serialized event.
+pub(crate) enum ConsoleMessage {
+    Event(ConsoleEvent),
+    Diff(String),
+    Check { header: String, body: String, truncated: bool },
+}
+
+pub(crate) struct ConsoleEvent {
+    pub event: AetherEvent,
+    pub emitted_at: std::time::Instant,
+    pub argument: Option<String>,
+    pub duration_ms: Option<u128>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOutcome {
@@ -192,6 +206,7 @@ enum Op {
     Publish(Box<git_tools::publish::Publish>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
+    Delegate(Box<autonomy_tools::Delegation>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
     DeleteAgent(Box<visibility::Agent>),
     /// The user's typed `/merge`: a mission's committed branch into the clean branch it started from. Never the model's.
@@ -213,7 +228,7 @@ impl Op {
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
             Op::Publish(_) => "aether_git_publish",
-            Op::Dispatch(_) => "aether_dispatch_mission",
+            Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
             Op::DiscardMission(_) => "aether_discard_mission",
@@ -229,6 +244,7 @@ impl Op {
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
+            Op::Delegate(m) => m.mission.id.clone(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
             Op::MergeMission(m) => m.target(),
             Op::DiscardMission(d) => d.target(),
@@ -284,6 +300,7 @@ mod memory;
 mod response;
 mod projects;
 mod snapshot;
+mod autonomy_tools;
 mod context;
 pub mod latency;
 #[cfg(test)]
@@ -313,8 +330,16 @@ pub struct Aether {
     turn_edits: AtomicBool,
     /// Checkpoint store for per-turn in-place edit backups and `/undo`.
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
+    handoff_store: Mutex<Option<edit::handoff::HandoffStore>>,
+    #[cfg(test)]
+    mock_mission_spawn: AtomicBool,
+    #[cfg(test)]
+    mock_check_failure: AtomicBool,
+    delegation_reads: Mutex<Vec<(PathBuf, String)>>,
+    delegation_reason: Mutex<Option<(PathBuf, edit::Reason)>>,
     /// Database `AetherTurn.id` of the user message that opened the active turn.
     current_turn_id: Mutex<Option<i64>>,
+    console_events: Mutex<Option<std::sync::mpsc::Sender<ConsoleMessage>>>,
     /// Consecutive failed verification checks keyed by `(conversation, normalized_project_key)`.
     failed_checks: Mutex<HashMap<(String, String), u8>>,
     #[cfg(test)]
@@ -637,6 +662,10 @@ fn op_summary(op: &Op) -> String {
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Publish(p) => p.summary(),
         Op::Dispatch(m) => m.summary(),
+        Op::Delegate(m) => {
+            let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
+            format!("Delegación con handoff ({}): {}.{restore}", m.reason.code(), m.mission.summary())
+        }
         Op::DeleteAgent(a) => visibility::summary(a),
         Op::MergeMission(m) => m.summary(),
         Op::DiscardMission(d) => d.summary(),
@@ -671,6 +700,7 @@ fn op_details(op: &Op) -> String {
 fn op_parts(op: &Op) -> Vec<ConfirmPart> {
     match op {
         Op::Dispatch(m) => m.parts(),
+        Op::Delegate(m) => m.mission.parts(),
         Op::MergeMission(m) => m.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
@@ -735,7 +765,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), current_turn_id: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -783,12 +813,35 @@ impl Aether {
         self.conversation.lock().unwrap().as_ref().map(|b| b.current.clone())
     }
 
+    /// The in-process console replaces its plain event receiver before the first turn.
+    pub(crate) fn console_events(&self) -> std::sync::mpsc::Receiver<ConsoleMessage> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.console_events.lock().unwrap() = Some(tx);
+        rx
+    }
+
     fn emit(&self, e: AetherEvent) {
+        self.emit_console(e, None, None);
+    }
+
+    fn emit_console(&self, e: AetherEvent, argument: Option<String>, duration_ms: Option<u128>) {
         if matches!(&e, AetherEvent::Say { text, .. } | AetherEvent::SayDelta { text } if !text.trim().is_empty()) {
             self.latency.observe(false);
         }
-        (self.sink)(&e);
+        let console = self.console_events.lock().unwrap();
+        if let Some(console) = console.as_ref() {
+            let _ = console.send(ConsoleMessage::Event(ConsoleEvent { event: e, emitted_at: std::time::Instant::now(), argument, duration_ms }));
+        } else {
+            drop(console);
+            (self.sink)(&e);
+        }
     }
+    fn emit_console_block(&self, block: impl FnOnce() -> ConsoleMessage) {
+        if let Some(console) = self.console_events.lock().unwrap().as_ref() {
+            let _ = console.send(block());
+        }
+    }
+
     fn state(&self, state: &'static str) { self.emit(AetherEvent::State { state }); }
 
     fn speak_turn(&self, text: &str, is_final: bool, save_transcript: bool) {
@@ -943,6 +996,24 @@ impl Aether {
         *self.run_timeout.lock().unwrap() = timeout;
     }
 
+    fn console_project_folder(&self, row: &str, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
+        let row = row.trim();
+        if row.is_empty() { return None; }
+        let hosted = row.strip_prefix("t-");
+        if hosted.is_none() {
+            if let Some(project) = self.assistant.events().into_iter().rev().find(|event| {
+                event.session_id == row && event.project.as_deref().is_some_and(|path| !path.trim().is_empty())
+            }).and_then(|event| event.project) { return Some(project); }
+        }
+        let snapshot = self.snapshot.get();
+        let terminal = terminals.iter().chain(&snapshot.terminals).find(|terminal| {
+            hosted.map_or_else(|| terminal.linked_session_id.as_deref() == Some(row), |id| terminal.id == id)
+        })?;
+        crate::assistant::actions::targets(std::slice::from_ref(terminal)).into_iter().next()
+            .map(|target| target.cwd).filter(|path| !path.trim().is_empty())
+            .or_else(|| (!terminal.cwd.trim().is_empty()).then(|| terminal.cwd.clone()))
+    }
+
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
     pub(crate) fn autonomy_status_line(
         &self,
@@ -954,32 +1025,26 @@ impl Aether {
         }
         let has_conversation = self.conversation_key().is_some();
         let plan_mode = self.plan_mode();
-        let project_raw = session.and_then(|s| {
-            terminals
-                .iter()
-                .find(|t| {
-                    !t.cwd.trim().is_empty()
-                        && (t.id == s
-                            || format!("t-{}", t.id) == s
-                            || t.linked_session_id.as_deref() == Some(s))
-                })
-                .map(|t| t.cwd.clone())
-                .or_else(|| self.session_folder(s))
-        });
-        let (project_label, project_allowed, is_git, live_agents, pending_files) = match project_raw.as_deref() {
+        let project_raw = session.and_then(|row| self.console_project_folder(row, terminals));
+        let (project_label, project_allowed, is_git, live_agents, pending_files, checkpoint) = match project_raw.as_deref() {
             Some(raw) => {
                 let allowed = self.git_folder_allowed(raw).is_ok();
                 let git_root = Self::normalize_git_root(Path::new(raw));
                 let is_git = git_root.join(".git").exists();
                 let live = edit::live_agents_in_project(&git_root, terminals);
+                let mut checkpoint = "ninguno".to_owned();
                 let pending = if allowed && is_git {
                     match (self.conversation_key(), self.checkpoint_store()) {
-                        (Some(conv), Some(store)) => store
-                            .reconstruct_ledger(&*self.runner, &git_root, &conv)
-                            .files
-                            .into_iter()
-                            .map(|(p, l)| format!("{} ({l})", p.to_string_lossy().replace('\\', "/")))
-                            .collect::<Vec<_>>(),
+                        (Some(conv), Some(store)) => {
+                            checkpoint = match store.latest_turn(&conv, &git_root) {
+                                Ok(Some(id)) => format!("turno {id}"),
+                                Ok(None) => "ninguno".into(),
+                                Err(_) => "no disponible".into(),
+                            };
+                            store.reconstruct_ledger(&*self.runner, &git_root, &conv).files.into_iter()
+                                .map(|(p, l)| format!("{} ({l})", p.to_string_lossy().replace('\\', "/")))
+                                .collect::<Vec<_>>()
+                        },
                         _ => Vec::new(),
                     }
                 } else {
@@ -991,9 +1056,10 @@ impl Aether {
                     is_git,
                     live,
                     pending,
+                    checkpoint,
                 )
             }
-            None => ("ninguno".to_owned(), false, false, Vec::new(), Vec::new()),
+            None => ("ninguno".to_owned(), false, false, Vec::new(), Vec::new(), "ninguno".into()),
         };
         let (ceiling, ceiling_reason) =
             edit::evaluate_ceiling(true, plan_mode, has_conversation, project_allowed, is_git);
@@ -1013,7 +1079,7 @@ impl Aether {
             format!(" · pendientes: {}", pending_files.join(", "))
         };
         Some(format!(
-            "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}{pending_suffix}",
+            "Autonomía (edits): {tier_label} · proyecto: {project_label} · agentes vivos: {} · motivo: {reason_label}{pending_suffix} · último checkpoint: {checkpoint}",
             live_agents.len()
         ))
     }
@@ -1088,6 +1154,8 @@ impl Aether {
         let turn_edits = memory.as_ref().is_some_and(|m| m.settings().effective().edits);
         self.turn_edits.store(turn_edits, Ordering::SeqCst);
         *self.current_turn_id.lock().unwrap() = None;
+        self.delegation_reads.lock().unwrap().clear();
+        *self.delegation_reason.lock().unwrap() = None;
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let key = self.conversation_key();
         let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
@@ -1131,8 +1199,18 @@ impl Aether {
     ) -> Option<String> {
         let now = crate::collector::now_ms();
         let mut slot = self.pending.lock().unwrap();
-        let pending = slot.take()?;
-        let answer = parse_answer(user);
+        let mut pending = slot.take()?;
+        let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
+        let answer = if let Pending::Op { op: Op::Delegate(m), .. } = operation {
+            m.keep = false;
+            if m.checkpoint.is_some() && user.eq_ignore_ascii_case("sí, conserva") {
+                m.keep = !voice;
+                Answer::Yes
+            } else if m.checkpoint.is_some() && user.strip_suffix(", conserva") == Some(MAX_PHRASE) {
+                m.keep = !voice;
+                Answer::Phrase
+            } else { parse_answer(user) }
+        } else { parse_answer(user) };
         let mut already_spoken = false;
         let reply = match answer {
             Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
@@ -1183,7 +1261,10 @@ impl Aether {
                 drop(slot);
                 let confirmation = (answer == Answer::Phrase && !pending.danger().is_empty()).then_some(MAX_PHRASE);
                 let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
+                let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
                 let initial_reply = self.run_pending(pending, confirmation, now);
+                let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
+                    .is_some_and(|(project, reason)| project == checked && *reason == edit::Reason::VerificationFailed));
                 if is_edit_op && initial_reply.starts_with("Hecho. ") {
                     let seed = format!(
                         "tool: edit_file -> done: {}\n",
@@ -1199,12 +1280,24 @@ impl Aether {
                         vec![seed],
                         2,
                         true,
+                        None,
                     ) {
                         already_spoken = true;
                         continued
                     } else {
                         initial_reply
                     }
+                } else if let Some(project) = escalate_project {
+                    let question = self.think_with_seed(
+                        "The second verification failed. Propose dispatch_mission with a handoff for this repository, or stop.",
+                        user_limit, history, session_id, engine, None,
+                        vec![format!("tool: run_command -> verification_failed; repository: {}\n", project.display())],
+                        2, false, Some(&project),
+                    ).unwrap_or_default();
+                    let text = if question.is_empty() { initial_reply } else { format!("{initial_reply}\n\n{question}") };
+                    self.publish_turn_say(text.clone(), true, save_transcript);
+                    already_spoken = true;
+                    text
                 } else {
                     initial_reply
                 }
@@ -1246,9 +1339,18 @@ impl Aether {
                     format!("No pude hacerlo: {}", e.message)
                 }
             },
-            Pending::Op { op, .. } => match self.run_op(&op, true) {
+            Pending::Op { op, .. } => {
+                let mut duration = None;
+                let result = self.run_op_measured(&op, true, &mut duration);
+                let argument = if self.turn_edits_frozen() { match &op {
+                    Op::Edit(edit) if result.is_ok() => crate::persistence::autonomy_tools::metadata_path(&edit.project, &edit.rel_path).ok(),
+                    Op::Run(run) => crate::persistence::autonomy_tools::check_label(&run.command).ok(),
+                    _ => None,
+                }} else { None };
+                let (ok, summary) = match &result { Ok(msg) => (true, msg), Err(why) => (false, why) };
+                self.emit_console(AetherEvent::Tool { tool: op.kind().into(), ok, summary: clean(summary, 160) }, argument, duration);
+                match result {
                 Ok(msg) => {
-                    self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: true, summary: clean(&msg, 160) });
                     if matches!(op, Op::Edit(_)) {
                         format!("Hecho. {msg}\n\nEstado: sin verificar")
                     } else if matches!(op, Op::Run(_)) {
@@ -1258,12 +1360,12 @@ impl Aether {
                     }
                 }
                 Err(why) => {
-                    self.emit(AetherEvent::Tool { tool: op.kind().into(), ok: false, summary: clean(&why, 160) });
                     if matches!(op, Op::Run(_)) {
                         why
                     } else {
                         format!("No pude hacerlo: {why}")
                     }
+                }
                 }
             },
         }
@@ -1287,7 +1389,7 @@ impl Aether {
     /// `user_limit`: the characters of the user's message and of its user turns every step carries (`user_chars` of the
     /// engine the turn started with).
     fn think(&self, user: &str, user_limit: usize, history: &[(String, String)], session_id: Option<&str>, engine: &crate::assistant::engine::EngineSnapshot, profile: Option<&str>) -> Result<String, AssistantError> {
-        self.think_with_seed(user, user_limit, history, session_id, engine, profile, Vec::new(), MAX_STEPS, false)
+        self.think_with_seed(user, user_limit, history, session_id, engine, profile, Vec::new(), MAX_STEPS, false, None)
     }
 
     fn think_with_seed(
@@ -1301,9 +1403,12 @@ impl Aether {
         initial_results: Vec<String>,
         max_steps: usize,
         append_unverified_if_plain_say: bool,
+        delegation_only: Option<&Path>,
     ) -> Result<String, AssistantError> {
         let save_transcript = !engine.is_direct_api();
-        let finish = |text: &str| self.finish_turn(text, save_transcript);
+        // The failed-check continuation may return a real approval question, but the caller
+        // owns the final verification report. Never publish model prose on that path.
+        let finish = |text: &str| if delegation_only.is_some() { String::new() } else { self.finish_turn(text, save_transcript) };
         let mut results: Vec<String> = initial_results;
         let mut sources = response::Sources::default();
         let mut omitted = false;
@@ -1315,6 +1420,7 @@ impl Aether {
         let snapshot = self.snapshot.get();
         let events = self.assistant.events();
         let world = format!("{}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
+        let digest = self.prior_tool_digest();
         for step in 1..=max_steps {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
             self.state("pensando");
@@ -1333,8 +1439,11 @@ impl Aether {
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
                 if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
-                    let prompt = format!("{}{plan}{autonomy}", build_prompt_with(&world, history, user, &text, last, user_limit));
-                    if prompt.len() <= limit || results.is_empty() { break prompt; }
+                    let mut prompt = format!("{}{plan}{autonomy}", build_prompt_with(&world, history, user, &text, last, user_limit));
+                    if prompt.len() <= limit || results.is_empty() {
+                        if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(&digest); }
+                        break prompt;
+                    }
                 }
                 results.remove(0);
                 omitted = true;
@@ -1376,6 +1485,7 @@ impl Aether {
                 }
             };
             if reply.calls.is_empty() || last {
+                if delegation_only.is_some() { return Ok(String::new()); }
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 // The final message replaces the streamed draft. Use the same complete text for
@@ -1394,7 +1504,7 @@ impl Aether {
             }
             if !reply.say.trim().is_empty() {
                 last_say = reply.say.clone();
-                if save_transcript { self.speak_turn(&reply.say, false, true); }
+                if save_transcript && delegation_only.is_none() { self.speak_turn(&reply.say, false, true); }
             }
             let mut new_calls = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
@@ -1405,7 +1515,13 @@ impl Aether {
                 // or its audit row. The model's calls reach the tools only through this loop, so this cannot be bypassed;
                 // the user's typed commands (`run_direct`) do not come here.
                 let outcome = if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
-                    self.refuse(&clean(&call.tool, 40), PLAN_REFUSAL)
+                    self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL)
+                } else if delegation_only.is_some_and(|expected| {
+                    call.tool != "dispatch_mission" || call.flag("no_task")
+                        || !self.git_folder_allowed(&call.text("repo"))
+                            .is_ok_and(|p| edit::paths::same_rel_path(&p, expected))
+                }) {
+                    self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado")
                 } else {
                     let mut call = call.clone();
                     let bound = profile.map_or(Ok(()), |name| profile_intent::bind(&mut call, name));
@@ -1414,7 +1530,7 @@ impl Aether {
                             self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
                             self.run_tool_recorded(&call, per_result.saturating_sub(128), Some(&mut sources))
                         }
-                        Err(why) => self.refuse(&clean(&call.tool, 40), &why),
+                        Err(why) => self.refuse_before_dispatch(&call.tool, &why),
                     }
                 };
                 match outcome {
@@ -1423,7 +1539,7 @@ impl Aether {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
-                    ToolOutcome::Ask(question) => return Ok(finish(&question)),
+                    ToolOutcome::Ask(question) => return Ok(if delegation_only.is_some() { question } else { finish(&question) }),
                 }
             }
             if !new_calls {
@@ -1664,7 +1780,8 @@ impl Aether {
         let memory=self.assistant.memory();
         let result=crate::assistant::lookups::local::run(&lookup,&self.known_projects(),memory.as_deref());
         if let Some(sources) = sources { sources.local(&call.tool, result.ok); }
-        self.emit(AetherEvent::Tool{tool:call.tool.clone(),ok:result.ok,summary:result.summary});
+        let argument = self.record_local_tool(&lookup, result.ok, result.outside_reads);
+        self.emit_console(AetherEvent::Tool { tool: call.tool.clone(), ok: result.ok, summary: result.summary }, argument, None);
         if result.outside_reads>0 {self.emit(AetherEvent::OutsideRead{count:result.outside_reads});}
         ToolOutcome::Result(result.text)
     }
@@ -1673,7 +1790,25 @@ impl Aether {
     #[cfg(test)]
     fn run_tool(&self, call: &Call, budget: usize) -> ToolOutcome { self.run_tool_recorded(call, budget, None) }
 
+    fn catalog_tool(name: &str) -> Option<&'static str> {
+        match name {
+            "edit_file" => Some("edit_file"),
+            "run_command" => Some("run_command"),
+            _ => RULES.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool)).find(|tool| *tool == name),
+        }
+    }
+
+    fn refuse_before_dispatch(&self, tool: &str, why: &str) -> ToolOutcome {
+        if self.turn_edits_frozen() {
+            if let Some(name) = Self::catalog_tool(tool) {
+                self.record_autonomy_tool(false, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+            }
+        }
+        self.refuse(&clean(tool, 40), why)
+    }
+
     fn run_tool_recorded(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>) -> ToolOutcome {
+        let mut observed_ok = None;
         let outcome = match call.tool.as_str() {
             "session_list" | "session_read" | "source_coverage" => {
                 self.state("investigando");
@@ -1693,6 +1828,7 @@ impl Aether {
                 };
                 let (text, logs) = self.assistant.lookup(&[lookup]);
                 let log = logs.first();
+                observed_ok = Some(log.is_some_and(|l| l.ok));
                 if let Some(sources) = sources.as_deref_mut() { sources.local(&call.tool, log.is_some_and(|l| l.ok)); }
                 self.emit(AetherEvent::Tool {
                     tool: call.tool.clone(),
@@ -1732,6 +1868,16 @@ impl Aether {
             "run_command" => self.run_command_tool(call),
             other => ToolOutcome::Result(format!("refused: unknown tool {}", clean(other, 40))),
         };
+        if self.turn_edits_frozen() && !matches!(call.tool.as_str(), "read_file" | "list_dir" | "search") {
+            // Local lookups record validated path metadata themselves. An edit/check that asks for
+            // confirmation is recorded by its execution path, not a second time as a proposal.
+            let awaits_autonomy_approval = matches!(call.tool.as_str(), "edit_file" | "run_command") && matches!(&outcome, ToolOutcome::Ask(_));
+            let name = (!awaits_autonomy_approval).then(|| Self::catalog_tool(&call.tool)).flatten();
+            if let Some(name) = name {
+                let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
+                self.record_autonomy_tool(ok, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+            }
+        }
         if let (Some(sources), ToolOutcome::Result(text)) = (sources, &outcome) { sources.record(call, text); }
         outcome
     }
@@ -2221,6 +2367,10 @@ impl Aether {
     /// everything again before that row (`merge_ready`, `discard_ready`): a check that stops them runs nothing and,
     /// like any refusal, writes no row.
     fn run_op(&self, op: &Op, approved: bool) -> Result<String, String> {
+        self.run_op_measured(op, approved, &mut None)
+    }
+
+    fn run_op_measured(&self, op: &Op, approved: bool, duration: &mut Option<u128>) -> Result<String, String> {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
@@ -2267,12 +2417,14 @@ impl Aether {
         }
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         match op {
+            Op::Delegate(m) => self.delegation_ready(m, approved)?,
             Op::MergeMission(m) => self.merge_ready(m)?,
             Op::DiscardMission(d) => self.discard_ready(d)?,
             _ => {}
         }
         let id = uuid::Uuid::new_v4().to_string();
         let payload = match op {
+            Op::Delegate(m) => m.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
                 &[e.rel_path.to_string_lossy().replace('\\', "/")],
@@ -2313,13 +2465,20 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
+            Op::Delegate(m) => self.run_delegation(m),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
             Op::MergeMission(m) => self.run_merge(m),
             Op::DiscardMission(d) => self.run_discard(d),
-            Op::Edit(e) => self.run_edit(e),
-            Op::Run(r) => self.run_command_op(r),
+            Op::Edit(e) => {
+                let start = std::time::Instant::now();
+                let result = self.run_edit(e);
+                *duration = Some(start.elapsed().as_millis());
+                result
+            }
+            Op::Run(r) => self.run_command_op(r, duration),
         };
         let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
+        self.record_autonomy_op_result(op, result.is_ok());
         result
     }
 
@@ -2360,6 +2519,9 @@ impl Aether {
             );
             return Err(err);
         }
+        if self.turn_edits_frozen() {
+            self.emit_console_block(|| ConsoleMessage::Diff(crate::assistant::redact(&planned.diff)));
+        }
         let rel_display = e.rel_path.to_string_lossy().replace('\\', "/");
         self.reset_failed_checks(&e.conversation, &e.project);
         Ok(format!(
@@ -2368,17 +2530,44 @@ impl Aether {
         ))
     }
 
-    fn run_command_op(&self, op: &RunOp) -> Result<String, String> {
+    fn run_command_op(&self, op: &RunOp, duration: &mut Option<u128>) -> Result<String, String> {
         #[cfg(test)]
         let timeout = *self.run_timeout.lock().unwrap();
         #[cfg(not(test))]
         let timeout = None;
 
-        let run = edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop)?;
-        let raw_output = if run.output.trim().is_empty() {
+        let execute = || edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop);
+        #[cfg(not(test))]
+        let run = execute()?;
+        #[cfg(test)]
+        let run = if self.mock_check_failure.load(Ordering::SeqCst) {
+            edit::run::CommandRun { command: op.command.clone(), cwd: op.project.clone(),
+                outcome: edit::run::RunOutcome::Failed { exit_code: Some(1), detail: "check failed".into() },
+                duration_ms: 1, output: String::new(), total_bytes: 0, truncated: false,
+                summary: "check failed".into(), summary_truncated: false }
+        } else { execute()? };
+        if matches!(&run.outcome, edit::run::RunOutcome::Passed | edit::run::RunOutcome::Failed { .. } | edit::run::RunOutcome::TimedOut | edit::run::RunOutcome::Stopped) {
+            *duration = Some(u128::from(run.duration_ms));
+        }
+        // Console output is transient. Only the verification message is saved in conversation history.
+        if self.turn_edits_frozen() {
+            self.emit_console_block(|| {
+                use edit::run::RunOutcome;
+                let exit = match &run.outcome {
+                    RunOutcome::Passed => Some(0),
+                    RunOutcome::Failed { exit_code, .. } => *exit_code,
+                    _ => None,
+                };
+                let exit = exit.map_or_else(|| "sin código".into(), |code| code.to_string());
+                let timing = duration.map_or_else(|| "sin duración".into(), |ms| format!("{ms} ms"));
+                let header = format!("{} · cwd: {} · salida: {exit} · {timing}", clean(&run.command, 300), clean(&run.cwd.to_string_lossy(), 300));
+                ConsoleMessage::Check { header, body: crate::assistant::redact(&run.output), truncated: run.truncated }
+            });
+        }
+        let raw_output = if self.console_events.lock().unwrap().is_some() || run.output.trim().is_empty() {
             String::new()
         } else {
-            context::tool_text(&run.output, context::TOOL_RESULT_BYTES)
+            context::tool_text(&crate::assistant::redact(&run.output), context::TOOL_RESULT_BYTES)
         };
 
         // Keep the full message strictly under `speak_turn`'s 2,000-char cap (leaving room for `Hecho. ` / error prefix)
@@ -2430,6 +2619,7 @@ impl Aether {
             }
             edit::run::RunOutcome::Failed { detail, .. } => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
+                if count == 2 { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
                 let summary = if bounded_summary.is_empty() {
                     clean(detail.trim(), 220)
                 } else {
@@ -2455,6 +2645,7 @@ impl Aether {
             }
             edit::run::RunOutcome::TimedOut => {
                 let count = self.increment_failed_checks(&op.conversation, &op.project);
+                if count == 2 { *self.delegation_reason.lock().unwrap() = Some((op.project.clone(), edit::Reason::VerificationFailed)); }
                 let summary = if bounded_summary.is_empty() {
                     "tiempo límite agotado".to_owned()
                 } else {
@@ -2556,7 +2747,7 @@ impl Aether {
             }
         };
 
-        format!("{CONTRACT}{CATALOG_LINE}{status}")
+        format!("{CONTRACT}{CATALOG_LINE}{status}For T3 use dispatch_mission with repo, task and handoff: {{objective, context, constraints, format, plan, acceptance}} (all strings). Do not supply files_read or partial_diff.\n")
     }
 
     fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
@@ -3014,6 +3205,7 @@ impl Aether {
                 )
             }
             edit::Verdict::Escalate(_, reason) => {
+                *self.delegation_reason.lock().unwrap() = Some((project.clone(), reason));
                 self.record_autonomy_decision(
                     "delegate",
                     &[canon_rel_str.clone()],
@@ -3048,7 +3240,7 @@ impl Aether {
                         reason.message()
                     )
                 };
-                self.refuse("edit_file", &msg)
+                self.refuse("edit_file", &format!("{msg}. Propón dispatch_mission con handoff para confirmar la delegación; si hay un checkpoint pendiente, resuélvelo primero."))
             }
             edit::Verdict::Allow(edit::Tier::InPlace) | edit::Verdict::Allow(_) => {
                 let hash_before =
@@ -3341,6 +3533,19 @@ fn verification_answer(rows: &[ReceiptRow], page_filled: bool, budget: usize, hi
         if caps != (0, 0) { caps = (caps.0 / 2, caps.1 / 2); continue; }
         if keep == 0 { return answer; }
         keep -= 1;
+    }
+}
+
+impl ToolOutcome {
+    /// Interpret the dispatcher’s own envelopes, never nested tool data or raw output.
+    fn dispatch_succeeded(&self) -> bool {
+        let Self::Result(text) = self else { return true; }; // A proposal was successfully dispatched, not executed.
+        if text.starts_with("refused:") { return false; }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else { return true; };
+        value.get("error").is_none_or(serde_json::Value::is_null)
+            && !matches!(value.get("state").and_then(serde_json::Value::as_str), Some("refused" | "unavailable" | "offline" | "partial" | "error" | "failed"))
+            && value.get("exitCode").and_then(serde_json::Value::as_i64).is_none_or(|code| code == 0)
+            && value.get("ok").and_then(serde_json::Value::as_bool) != Some(false)
     }
 }
 

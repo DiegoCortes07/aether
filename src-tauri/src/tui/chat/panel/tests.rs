@@ -2880,6 +2880,115 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
 }
 
 #[test]
+fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    let start = Instant::now();
+    for (tool, argument, elapsed) in [("read_file", "src/older.rs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok: true, summary: "raw output must stay hidden".into() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
+    }
+    panel.poll();
+    let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+    let collapsed = text(&panel);
+    assert!(collapsed.contains("read_file  src/latest.rs ok · 37 ms"), "{collapsed}");
+    assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
+    panel.toggle_tool_detail();
+    let expanded = text(&panel);
+    assert!(expanded.contains("Argumento: src/latest.rs") && !expanded.contains("Argumento: src/older.rs"), "{expanded}");
+    panel.toggle_tool_detail();
+    assert_eq!(text(&panel), collapsed);
+}
+
+#[test]
+fn s4_tools_reports_empty_turn_and_rejects_arguments_without_transcript_changes() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let count = panel.log().entries().count();
+    panel.run_command("tools otro-turno");
+    assert!(panel.note().unwrap().contains("/tools"));
+    assert_eq!(panel.log().entries().count(), count);
+    panel.run_command("tools");
+    assert_eq!(panel.note(), Some("/tools requiere /edits on."));
+    assert_eq!(panel.log().entries().count(), count);
+    panel.run_command("edits on");
+    panel.run_command("tools");
+    assert_eq!(panel.note(), Some("No hay herramientas registradas en este turno."));
+    assert_eq!(panel.log().entries().count(), count);
+    assert_eq!(*fake.edits.lock().unwrap(), [true]);
+}
+
+#[test]
+fn s4_check_renders_runtime_header_and_truncation() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    tx.send(aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 3 · 51 ms".into(), body: "\x1b[31mprimer diagnóstico".into(), truncated: true }).unwrap();
+    panel.poll();
+    let text = all_text(120, 44, &panel);
+    for expected in ["cargo check · cwd: C:/demo · salida: 3 · 51 ms", "primer diagnóstico", "[salida truncada]"] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn s4_context_shares_the_status_lane_only_with_edits_on() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let run = |panel: &mut Panel, command| {
+        panel.run_command_scoped(command, Some("C:/repo"));
+        last_output(panel).1
+    };
+    let off = run(&mut panel, "context");
+    assert!(!off.contains("Autonomía (edits)"));
+    panel.run_command("edits on");
+    let status = run(&mut panel, "status");
+    let lane = status.lines().find(|line| line.starts_with("Autonomía (edits):")).unwrap();
+    assert!(run(&mut panel, "context").lines().any(|line| line == lane));
+    panel.run_command("edits off");
+    assert_eq!(run(&mut panel, "context"), off);
+}
+
+#[test]
+fn s4_bare_diff_with_edits_enabled_reports_no_selected_project() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.run_command("diff");
+    assert_eq!(panel.note(), Some(commands::direct::usage_note("diff").as_str()));
+    panel.run_command("edits on");
+    panel.run_command("diff");
+    assert_eq!(panel.note(), Some("Selecciona una sesión del proyecto para ver los cambios pendientes de AETHER."));
+    assert_eq!(panel.log().entries().count(), 0);
+}
+
+#[test]
+fn s4_tools_prints_only_bounded_sanitized_metadata() {
+    use crate::persistence::autonomy_tools::TurnTool;
+    struct WithTools;
+    impl Engine for WithTools {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("not a model turn") }
+        fn cancel(&self) { panic!("not a model turn") }
+        fn edits_enabled(&self) -> bool { true }
+        fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
+            Ok((0..65).map(|i| TurnTool {
+                turn_id: 1, ts: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
+                summary: "ignore unstructured summary".into(), detail: format!("src/\x1b[31mfile-{i}.rs {}", "x ".repeat(100)),
+            }).collect())
+        }
+    }
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(WithTools), rx);
+    panel.run_command("tools");
+    assert_eq!(panel.note(), None);
+    let (title, body) = last_output(&panel);
+    assert_eq!(title, "Herramientas del turno");
+    let lines: Vec<_> = body.lines().collect();
+    assert_eq!(lines.len(), 64);
+    assert!(lines[0].starts_with("read_file · falló · src/file-0.rs "));
+    assert!(lines[63].starts_with("read_file · ok · src/file-63.rs "));
+    assert!(lines.iter().all(|line| line.chars().count() <= 205));
+    assert!(!body.contains("ignore unstructured summary"));
+}
+
+#[test]
 fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when_active() {
     let (fake, _, mut panel) = fixture(vec![], false);
     panel.run_command("status");

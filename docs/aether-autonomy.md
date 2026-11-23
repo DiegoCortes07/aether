@@ -17,13 +17,20 @@ La **Fase 2** completa la ejecución y verificación acotada de AETHER detrás d
 - **Encadenamiento post-«sí» en 2 tarjetas (§4.3):** tras aprobar `Op::Edit`, Rust re-entra una vez en `think` inyectando el resultado de `edit_file` para que el modelo pueda pedir `run_command` (segunda tarjeta `Op::Run`). Si el modelo responde sin verificación, Rust añade `\n\nEstado: sin verificar`.
 - **Pie de verificación y `verification_failed`:**
   - Si `Op::Run` pasa: resetea el contador de fallos seguidos (`failed_checks`) y termina con la línea en Rust `verificado: <comando>`.
-  - Si `Op::Run` falla o agota tiempo: incrementa `failed_checks` para `(conversación, proyecto)` y añade `verificación fallida: <resumen>`. A partir de 2 fallos seguidos (o al intentar otro `edit_file` con `failed_checks >= 2`), audita `verification_failed` en `aether_autonomy_decision` y sugiere `/undo` o `/mission` (en Fase 3 pasará a tarjeta de delegación).
+  - Si `Op::Run` falla o agota tiempo: incrementa `failed_checks` para `(conversación, proyecto)` y añade `verificación fallida: <resumen>`. A partir de 2 fallos seguidos (o al intentar otro `edit_file` con `failed_checks >= 2`), audita `verification_failed` en `aether_autonomy_decision`. En el segundo fallo, reanuda el modelo durante un máximo de dos pasos que solo permiten proponer `dispatch_mission` con handoff en ese repositorio. Nunca autoriza ni lanza una misión automáticamente.
 - **Checkpoint y `/undo`:** copia por turno en `%LOCALAPPDATA%\agent-radar\aether\checkpoints\<conversación>\<turno>\` con `manifest.json` (`path`, `hash_before`, `hash_after` vía `git hash-object --no-filters`), tope de 10 archivos / 5 MiB por turno y retención de 20 turnos. `/undo` restaura los archivos y elimina el intercambio si ningún archivo cambió externamente (auditado como `aether_undo`); si algún archivo cambió, no toca ni archivos ni conversación y los lista.
 - **Ledger acumulativo y raíz Git:** reconstruido desde los manifiestos de checkpoint y `git status`, normalizando subdirectorios `cwd` hasta la raíz `.git` para que sesiones abiertas en subcarpetas vean el mismo ledger y agentes vivos.
 - **Prompt y auditoría:** con `edits` apagado el prompt, herramientas y auditoría siguen siendo idénticos byte a byte a `main`. Con `edits` activo se inyectan `AUTONOMY CONTRACT`, `edit_file`, `run_command` y la línea de estado; se auditan `aether_edit`, `aether_run`, `aether_autonomy_decision` y `aether_undo`.
-- **Fases pendientes (no implementadas aún):**
-  - **Fase 3:** escalado a T3 con tarjeta de delegación y archivo de handoff fuera del repo.
+- **Fases pendientes de integración:**
+  - **Fase 3:** la delegación con handoff requiere confirmación. La integración de checkpoint admite un único archivo pendiente con una cadena de hashes verificable; otras situaciones se rechazan.
   - **Fase 4:** bloques `Entry::Tool` enriquecidos, `Ctrl+O`, `/tools`, `/diff` sin argumento y pill `EDITA`.
+
+## Fase 3: registro de herramientas, digest y base del handoff
+
+- `aether_turn_tools` conserva hasta 64 registros por turno de usuario persistido. Los resúmenes son estados fijos; el detalle solo admite rutas relativas validadas del proyecto activo o el nombre y subcomando fijo de un verificador permitido. No guarda argumentos arbitrarios, salidas ni contenido de archivos. Al borrar el turno se borran sus registros.
+- Con `/edits on` y un turno persistido, AETHER registra las consultas locales y el resultado de las ediciones y comprobaciones ejecutadas tras la aprobación. Las lecturas externas o rechazadas no guardan su ruta. El prompt del siguiente turno puede incluir los metadatos recientes de esa conversación como datos no confiables, con un máximo de 12 000 bytes y solo si caben en el contexto. Con el interruptor apagado no se registra ni se añade el digest.
+- El borrador aporta `objective`, `context`, `constraints`, `format`, `plan` y `acceptance`. Rust incorpora las lecturas correctas del turno (`files_read`) y admite el diff que aporte la futura integración con el checkpoint (`partial_diff`). El diff tiene un máximo de 4 KiB y el Markdown completo de 8 KiB; los cortes se indican con `[truncado]`.
+- El almacén usa la misma base local que verify: `%LOCALAPPDATA%\agent-radar\aether\handoffs\<mission-id>.md`, fuera del proyecto, sin sobrescribir un handoff existente. Con `/edits on`, el despacho del modelo exige un `handoff` con esos seis campos. Solo tras el «sí» y el registro en `aether_dispatch_mission` escribe el archivo y entrega `Lee primero el handoff: <ruta>` mediante el transporte existente. Las lecturas pertenecen al repo de la misión. OpenCode sigue disponible; L14 solo exime su prueba de acceso al handoff. Si hay una edición pendiente de AETHER en esa conversación y ese proyecto, la tarjeta indica que se revertirá por defecto. Escribe «sí, conserva» para aprobar sin revertir. Si la tarjeta exige la frase de seguridad, añade `, conserva` a esa frase para conservar. Rust deriva el diff del checkpoint, registra su hash sin filtros en la auditoría y vuelve a validar los hashes y el índice antes de auditar y antes de restaurar. Si el índice guarda LF y la copia guarda CRLF, comprueba esa equivalencia sin filtros y restaura los bytes originales, incluido el BOM. Cuando se usa el selector de modelo habitual, la elección conserva el handoff y el checkpoint exactos; sigue haciendo falta confirmar la tarjeta. No cambia `MissionRequest`.
 
 ## Carriles (T0 / T1 / T3)
 
@@ -89,3 +96,12 @@ La función pura `aether::edit::check` es monotónica: nadie puede bajar de carr
 - `/edits off` pone `edits = false` sin modificar `enabled`.
 - Todo cambio queda registrado en `action_audit_log` con `action_kind = 'autonomy_settings'`.
 - Al iniciar cada turno en `Aether::say_scoped_with_origin`, `effective().edits` se congela una sola vez para ese turno (`turn_edits`), de modo que un cambio en la base de datos a mitad de turno no altera el permiso del turno en curso.
+
+## Herramientas en el chat
+
+- La fila de herramienta muestra el argumento cuando hay metadatos seguros y la duración cuando el motor observó el inicio y el fin. Si faltan los tiempos, no se estima la duración.
+- Con el foco en el chat, Ctrl+O alterna el detalle de la última herramienta. Las teclas `o` y `O` conservan su función en navegación.
+- Con `/edits on`, `/tools` consulta como máximo 64 registros del último turno de usuario de la conversación actual. No vuelca contenido de archivos, salida cruda ni credenciales.
+- La barra muestra `EDITA` cuando el interruptor está activo, salvo en modo `PLAN`. `/status` y `/context` comparten el carril, los archivos y líneas pendientes, y el identificador del último checkpoint conservado de la conversación y el proyecto seleccionado. Si no hay ninguno o no se puede consultar, lo indican. Con `edits` apagado esas líneas no aparecen.
+- Después de aplicar una edición, el diff aparece en el transcript: verde para adiciones, rojo para eliminaciones y atenuado para contexto. La vista ocupa hasta 200 filas y avisa si corta el diff. Esto no cambia la tarjeta de aprobación.
+- El bloque de verificación muestra comando, directorio, código de salida cuando existe y duración observada. La salida se redacta, se acota y se muestra solo en el transcript en memoria de la consola, con aviso cuando se trunca.

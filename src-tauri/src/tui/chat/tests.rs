@@ -128,8 +128,8 @@ fn events_are_applied_in_arrival_order() {
         log.entries().cloned().collect::<Vec<_>>(),
         [
             Entry::Aether { text: "miro el radar".into(), is_final: false },
-            Entry::Tool { tool: "session_list".into(), ok: true },
-            Entry::Tool { tool: "read_file".into(), ok: false },
+            Entry::Tool { tool: "session_list".into(), ok: true, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
+            Entry::Tool { tool: "read_file".into(), ok: false, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
             Entry::Aether { text: "listo".into(), is_final: true },
         ]
     );
@@ -199,6 +199,32 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
     assert!(text.iter().all(|l| cells(l) <= 22), "{text:?}");
     assert!(text.iter().any(|l| l.trim() == "done"), "{text:?}");
     assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
+}
+
+#[test]
+fn s4_inline_diff_colors_and_caps_physical_rows() {
+    let mut log = Log::default();
+    let body = format!("-old\n+new\n context\n{}", "+extra\n".repeat(205));
+    log.push_diff(&body);
+    let lines = rows(&log, 48, 220);
+    let colors = |needle| lines.iter().flat_map(|line| &line.spans).find(|span| span.content.trim() == needle).and_then(|span| span.style.fg);
+    assert_eq!(colors("-old"), Some(theme::RUBY));
+    assert_eq!(colors("+new"), Some(theme::EMERALD));
+    assert_eq!(colors("context"), Some(MUTED));
+    assert_eq!(plain(&lines).iter().filter(|line| line.contains("+extra")).count(), 196);
+    assert!(plain(&lines).last().unwrap().contains("diff truncado"));
+}
+
+#[test]
+fn s4_diff_hunk_markers_are_not_file_headers() {
+    let mut log = Log::default();
+    log.push_diff("--- a/doc.md\n+++ b/doc.md\n@@ -1 +1 @@\n--- old\n+++ new");
+    let lines = rows(&log, 48, 10);
+    let color = |text| lines.iter().flat_map(|line| &line.spans).find(|s| s.content.trim() == text).unwrap().style.fg;
+    assert_eq!(color("--- a/doc.md"), Some(MUTED));
+    assert_eq!(color("+++ b/doc.md"), Some(MUTED));
+    assert_eq!(color("--- old"), Some(theme::RUBY));
+    assert_eq!(color("+++ new"), Some(theme::EMERALD));
 }
 
 #[test]

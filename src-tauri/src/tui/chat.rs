@@ -189,7 +189,9 @@ pub(super) enum Entry {
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
     /// the model nor stored with the conversation.
     Options { labels: Vec<String>, pick: Pick },
-    Tool { tool: String, ok: bool },
+    Tool { tool: String, ok: bool, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
+    Diff(String),
+    Check { header: String, body: String, truncated: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
     /// the engine gave only `what`, which is then all the card says. `answered` is the button of its selector the
     /// user's answer lit (chat-decision-selector S2d; 0 is the first), once it was answered with one.
@@ -212,6 +214,26 @@ pub(super) enum Entry {
 
 /// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
 pub(crate) const OUTPUT_CHARS: usize = 16_000;
+
+pub(super) fn tool_ui_text(text: &str, cap: usize) -> String {
+    let clean = last::sanitize_head(text, last::MAX_CHARS);
+    let clean = crate::assistant::redact(&clean).replace('\n', " ");
+    let mut chars = clean.chars();
+    let mut head: String = chars.by_ref().take(cap).collect();
+    if chars.next().is_some() && cap > 0 {
+        head.pop();
+        head.push('…');
+    }
+    head
+}
+
+fn tool_cell_clip(text: &str, width: usize) -> String {
+    if width == 0 { return String::new(); }
+    if cells(text) <= width { return text.to_owned(); }
+    let head = last::wrap(text, width.saturating_sub(1).max(1)).into_iter().next().unwrap_or_default();
+    if width == 1 || cells(&head) >= width { return "…".into(); }
+    format!("{head}…")
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Log {
@@ -352,7 +374,10 @@ impl Log {
             Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
-            Entry::Tool { tool, ok } => Entry::Tool { tool: clean(tool).replace('\n', " "), ok },
+            Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => Entry::Tool {
+                tool: clean(tool).replace('\n', " "), ok, summary: tool_ui_text(&summary, 80),
+                detail: tool_ui_text(&detail, 240), duration_ms, expanded,
+            },
             // The model's words: only what the engine's rule offers, cleaned like every text of the log.
             Entry::Options { labels, pick } => Entry::Options { labels: option_labels(&labels), pick },
             Entry::Confirm { title, what, danger, parts, answered } => Entry::Confirm {
@@ -368,6 +393,7 @@ impl Log {
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
             Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
+            Entry::Diff(_) | Entry::Check { .. } => entry,
         };
         self.push_clean(entry);
     }
@@ -412,6 +438,39 @@ impl Log {
         true
     }
 
+    pub(super) fn push_diff(&mut self, diff: &str) {
+        self.drop_draft();
+        self.push_clean(Entry::Diff(last::sanitize_head(diff, OUTPUT_CHARS)));
+    }
+
+    pub(super) fn push_check(&mut self, header: &str, body: &str, truncated: bool) {
+        self.drop_draft();
+        let body = crate::assistant::redact(body);
+        let limit = 4_000;
+        self.push_clean(Entry::Check {
+            header: tool_ui_text(header, 720),
+            body: last::sanitize_head(&body, limit),
+            truncated: truncated || body.chars().count() > limit,
+        });
+    }
+
+    pub(super) fn complete_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
+        self.drop_draft();
+        if let Some(expanded) = self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Tool { expanded, .. } => Some(expanded), _ => None,
+        }) { *expanded = false; }
+        self.push(Entry::Tool {
+            tool: tool.into(), ok, summary: argument.unwrap_or_default().into(),
+            detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false,
+        });
+    }
+
+    pub(super) fn toggle_tool_detail(&mut self) -> bool {
+        let Some(Entry::Tool { expanded, .. }) = self.entries.iter_mut().rev().find(|entry| matches!(entry, Entry::Tool { .. })) else { return false; };
+        *expanded = !*expanded;
+        true
+    }
+
     /// Applies one engine event; true when the log changed. `State` is not conversation.
     pub(super) fn apply(&mut self, event: &AetherEvent) -> bool {
         match event {
@@ -440,10 +499,7 @@ impl Log {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
-            AetherEvent::Tool { tool, ok, .. } => {
-                self.drop_draft();
-                self.push(Entry::Tool { tool: tool.clone(), ok: *ok });
-            }
+            AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
@@ -1101,16 +1157,57 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
                 Line::from(spans)
             }).collect()
         }
-        Entry::Tool { tool, ok } => {
-            // A quiet chip (tui-constelacion S6): only a failure is worth a word after it. The chip and that word must
-            // fit: a long tool name is cut.
-            let after = if *ok { 0 } else { 1 + cells(TOOL_FAILED) };
-            let name = last::wrap(tool, inner.saturating_sub(INDENT + 2 + after).max(1)).into_iter().next().unwrap_or_default();
+        Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => {
+            let status = if *ok { "ok" } else { TOOL_FAILED };
+            let tail = match duration_ms {
+                Some(ms) => format!(" {status} · {ms} ms"),
+                None if !*ok || !summary.is_empty() => format!(" {status}"),
+                None => String::new(),
+            };
+            let width = inner.saturating_sub(INDENT);
+            let tail = tool_cell_clip(&tail, width.saturating_sub(3));
+            let name = tool_cell_clip(tool, width.saturating_sub(2 + cells(&tail)));
+            let hint_width = width.saturating_sub(2 + cells(&name) + cells(&tail) + 1);
+            let hint = tool_cell_clip(summary, hint_width);
             let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))];
-            if !*ok {
-                spans.extend([Span::styled(" ", base()), Span::styled(TOOL_FAILED, base().fg(theme::RUBY))]);
+            if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), muted)); }
+            if !tail.is_empty() {
+                // Keep the separating space outside of the status style.
+                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), if *ok { muted } else { base().fg(theme::RUBY) })]);
             }
-            vec![Line::from(spans)]
+            let mut rows = vec![Line::from(spans)];
+            if *expanded && width > 0 {
+                let detail = if detail.is_empty() { "Sin detalle registrado." } else { detail };
+                rows.extend(last::wrap(detail, width).into_iter().map(|line| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(line, muted)])));
+            }
+            rows
+        }
+        Entry::Diff(diff) => {
+            let width = inner.saturating_sub(INDENT).max(1);
+            let mut in_hunk = false;
+            let mut lines = diff.lines().flat_map(|line| {
+                if line.starts_with("diff --git ") { in_hunk = false; }
+                if line.starts_with("@@ ") { in_hunk = true; }
+                let color = if !in_hunk && (line.starts_with("+++ ") || line.starts_with("--- ")) { MUTED }
+                    else if line.starts_with('+') { theme::EMERALD }
+                    else if line.starts_with('-') { theme::RUBY }
+                    else { MUTED };
+                last::wrap(line, width).into_iter().map(move |text| (text, color))
+            });
+            let mut rows: Vec<_> = lines.by_ref().take(200).collect();
+            if lines.next().is_some() {
+                rows.pop();
+                rows.push((tool_cell_clip("[diff truncado]", width), MUTED));
+            }
+            rows.into_iter().map(|(text, color)| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(color))])).collect()
+        }
+        Entry::Check { header, body, truncated } => {
+            let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
+            let width = inner.saturating_sub(INDENT).max(1);
+            for text in last::wrap(body, width).into_iter().chain(truncated.then(|| tool_cell_clip("[salida truncada]", width))) {
+                lines.push(Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, muted)]));
+            }
+            lines
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),

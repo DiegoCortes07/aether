@@ -2931,6 +2931,14 @@ is running (`State::busy`) before every key. Tests that script the loop through 
 which that test source turns into a confirmed quit (`scripted_quit`, tests only); the tests of the keys themselves hand
 the real key over.
 
+## Autonomía acotada en el chat (S4)
+
+Las filas de herramientas muestran el estado y, cuando el motor dispone de evidencia, un resumen seguro del argumento y la duración observada. Con foco en el chat, Ctrl+O abre o cierra el detalle de la última herramienta; `o` y `O` mantienen su función en navegación. `/tools` lista los metadatos acotados del turno actual con `/edits on`, sin guardar salidas crudas.
+
+El diff de una edición aplicada aparece en el transcript: adiciones en verde, eliminaciones en rojo y contexto y cabeceras atenuados. Se muestran hasta 200 filas, con aviso de truncado. El bloque de comprobación muestra comando, directorio, código de salida y duración si están disponibles, más una salida acotada. `/diff` sin argumento consulta el cambio respaldado por el checkpoint del proyecto seleccionado, aunque el usuario lo haya preparado en el índice; un cambio externo en el archivo impide atribuirlo a AETHER. `/diff <misión>` conserva su comportamiento.
+
+La barra muestra `EDITA` si las ediciones están activadas y no está activo `PLAN`. Con ediciones activadas, `/status` y `/context` muestran el carril, los archivos y líneas pendientes y el último checkpoint del proyecto y la conversación seleccionados.
+
 ## Chat behaviour: queue, cards, tool in use, status bar, plan mode (terminal-manager T5a; S14)
 
 **Long and multi-line messages (fix-paste-and-terminal-keys).** AETHER used to keep the first 2,000 characters of a

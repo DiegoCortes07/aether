@@ -247,6 +247,10 @@ pub(super) fn bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, 
 /// ruby under `CRITICAL_SHARE`; a DeepSeek balance is named only once it is spent. What does not fit goes in this order:
 /// the version, Engram's address, the quotas, the sentence, «en línea».
 pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, width: usize) -> Line<'static> {
+    status_bar_with_edits(model, stats, memory, chat, false, width)
+}
+
+pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, edits: bool, width: usize) -> Line<'static> {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
         None => (Signal::None, NO_READING, false),
@@ -258,6 +262,9 @@ pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<
     if chat.plan {
         named.push(Span::raw(" "));
         named.push(theme::pill(PLAN, theme::LAVENDER));
+    } else if edits {
+        named.push(Span::raw(" "));
+        named.push(theme::pill("EDITA", theme::LAVENDER));
     }
     if !observer_well {
         let (reading, accent) = signal.reading();

@@ -64,6 +64,22 @@ Route evidence: Context backstop (> 150k parent tokens) fired after Step 1 explo
 
 ## Log
 
+- **L24 (S4 corrections):** Four initial blockers fixed with RED10/4→GREEN14. Recheck passed linked project and structural colors, uncovered distinct stale-checkpoint ownership and predispatch-refusal recording branches. Added regressions; RED14/2→GREEN16 and prompt2 passed. Full job15 result: 4187 passed,5 failed,15 ignored (2 project cards,3 mouse); no baseline attribution. S4 scoped recheck and visual PNG remain pending.
+
+- **L23 (S4 independent review FAIL):** `mwsrfpcq-17-5yio` source review found staged /diff failure, linked-shell project mismatch for checkpoint, missing ordinary tool records (/tools), and hunk lines resembling headers miscolored. Repro tests supplied; no independent test execution. docs/aether-tui.md also needs §8 update. Parent full suite job15 running; fixes queued after build. S4 not complete.
+
+- **L22 (human-approved compile-only exception):** Human selected "Sí, adaptación de compilación": add empty/default new fields to the two existing Entry::Tool literals at tui/chat/tests.rs:131–132, preserving assertions and expected behavior. This narrow exception resolves §4.9's restriction against existing-test edits; immutable brief unchanged. S4 first slice currently uncompiled pending this adaptation and a new-test closure correction. Before synthetic HTML captured; no PNG proof yet.
+
+- **L21 (Phase4 starts):** job14 dispatch/prompt/binaries chain exit0. Phase3 implemented with focused checks passing, but independent verification unavailable and global suite unresolved, so not marked done. Proceed to independently authorized Phase4 TUI extension.
+
+- **L20 (dispatch fixture evidence):** job13 foundation passed, dispatch failed111/112 on routine authorization. Worker reproduced Ask with fixture in AppData; unchanged test/guards pass with TEMP/TMP in ignored target. No source fix or baseline attribution. job14 runs dispatch with compatible fixture root, then prompt/bins. Phase4 map prepared; no UI edits yet.
+
+- **L19 (integrated regression fixed):** job-12 failed 57/58 edit tests: second-failure model prose replaced Rust verification footer. Worker corrected flow without changing regression; GREEN edit suite 59/59, prompt2/2, second-failure1/1. New real-Git CRLF/BOM byte-exact restore and external newline-edit refusal passed. job-13 runs remaining foundation/dispatch/binary checks. Independent review unavailable; Phase3 not accepted yet.
+
+- **L18 (T3 integration implemented, not accepted):** Confirm/cancel, handoff fake-host delivery, cross-project filtering, default checkpoint restore/typed `sí, conserva`, switch/plan guards, existing model picker, diff_hash and bounded second-failure continuation implemented. Focused worker RED/GREEN tests passed; CRLF/BOM proof currently uses mocked Git and needs real-Git coverage. Parent job-12 launched edit/foundation/dispatch/prompt/binary checks. Full acceptance and independent review remain pending; prior verifier was unavailable, not retried. OpenCode support preserved (L14 waived probe only).
+
+- **L17 (Phase3 partial):** Workers implemented bounded tool persistence/handoff foundation (4 RED/GREEN tests) and live recording/next-turn untrusted digest (1 RED/GREEN test; 2 prompt compatibility tests passed). Changes uncommitted. Independent verifier unavailable, not retried. Actual delegation confirmation, cancellation, revert/keep, checkpoint-derived diff and handoff dispatch remain pending. Phase3 NOT complete. B3/B4 correction committed `d150ee0`.
+
 - **L16 (full-suite result):** job-11 `cargo test --manifest-path src-tauri/Cargo.toml` exit 101: 4119 passed, 53 failed, 15 ignored. Current default TEMP environment; root/path and TUI failures listed in retained job log. Not established pre-existing by differential baseline. B4 focused and independent proof stands; full acceptance remains open. Continue authorized Phase3 while retaining full-suite failures as verification debt.
 
 - **L15 (B4 closed):** Added exact assignment-key regression; job-9 RED exit 101 confirmed leaked `.env`. Key is now checked before preservation. job-10 GREEN exit 0 for regression, edit suite, allowlist, prompt byte compatibility, edits switch. Independent scoped verifier `mwsn7a8s-o-geyj` PASS for B4; B3 already passed. Full-suite acceptance remains pending. No Phase2 completion claim.
