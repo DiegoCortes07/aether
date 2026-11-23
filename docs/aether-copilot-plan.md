@@ -79,7 +79,7 @@ Aether es una aplicación de escritorio que ya hace tres cosas reales:
 2. **Aloja** terminales persistentes ConPTY que sobreviven al cierre de la UI, con detección del agente que corre dentro, escritura protegida al dueño de la sesión y un Job Object por sesión que permite matar su árbol de procesos.
 3. **Conversa y actúa** mediante AETHER, un asistente residente con un modelo del mundo reconstruido en cada turno (incluida la cuota que reporta cada proveedor, con fuente y confianza), herramientas acotadas, confirmaciones decididas en Rust, cancelación por turno y auditoría.
 
-Lo que **no** hace hoy, y este plan resuelve: no tiene concepto de **misión**, no crea **worktrees**, no ejecuta agentes en **modo headless**, no prepara **briefings** (la primera tarea de `start_agent` es una línea de 800 caracteres como máximo), no **verifica** el resultado de forma independiente, no **revisa ni entrega** ramas, no guarda **histórico ni pronóstico** de cuota, no **correlaciona** sesiones entre sí más allá de colisiones de archivos y no tiene un **protocolo de fracaso** para misiones que se cuelgan.
+Lo que **no** hace hoy, y este plan resuelve: no tiene concepto de **misión**, no crea **worktrees**, no ejecuta agentes en **modo headless**, no prepara **briefings** (la primera tarea de `start_agent` es una línea de 2000 caracteres como máximo), no **verifica** el resultado de forma independiente, no **revisa ni entrega** ramas, no guarda **histórico ni pronóstico** de cuota, no **correlaciona** sesiones entre sí más allá de colisiones de archivos y no tiene un **protocolo de fracaso** para misiones que se cuelgan.
 
 ### 1.2 Qué debe llegar a ser
 
@@ -227,7 +227,7 @@ Esta sección describe lo que el repositorio **ya tiene**, con nombres reales. S
 
 | Módulo | Ruta | Qué hace hoy | Qué le falta para el copiloto |
 |---|---|---|---|
-| Cerebro de AETHER | `src-tauri/src/aether.rs` | Turno, historial, modelo del mundo, catálogo de herramientas, confirmaciones en Rust, `stop_all`, `cancel_turn` (cancelación por turno), voz. `start_agent` lanza un agente **interactivo** y le teclea la primera tarea (una línea, 800 caracteres como máximo) desde un hilo aparte (`deliver_later`), así que el turno no espera al agente | Concepto de misión, ejecución headless, briefing estructurado, verificación, seguimiento del resultado |
+| Cerebro de AETHER | `src-tauri/src/aether.rs` | Turno, historial, modelo del mundo, catálogo de herramientas, confirmaciones en Rust, `stop_all`, `cancel_turn` (cancelación por turno), voz. `start_agent` lanza un agente **interactivo** y le teclea la primera tarea (una línea, 2000 caracteres como máximo) desde un hilo aparte (`deliver_later`), así que el turno no espera al agente | Concepto de misión, ejecución headless, briefing estructurado, verificación, seguimiento del resultado |
 | Modelo del mundo | `src-tauri/src/aether/world.rs` | Eventos, terminales, programas, alertas, ajustes, raíces, auditoría, memoria, **cuota reportada por proveedor** (`quota`, con fuente y confianza) y **límites de observación** | Misiones, estado de verificación, cobertura en runtime |
 | Cuota para el mundo | `src-tauri/src/aether/quota.rs` | Resume la cuota de cada proveedor con fuente y confianza; la ausencia queda `sin datos` | Histórico y pronóstico |
 | Workspace | `src-tauri/src/aether/workspace.rs` | `create_project` (README, `.gitignore`, `git init`, primer commit), repo GitHub, push inicial, `Runner` endurecido | `worktree add`, rama por misión, snapshot, limpieza, comprobación de commit base |
@@ -322,7 +322,7 @@ Esta tabla es el corazón del plan. Cada hueco tiene ID, estado comprobado en es
 | G-01 | No existe entidad `Mission` | Abierto: no hay tabla, struct ni comando con ese nombre | F1 |
 | G-02 | El estado de una sesión se deduce del último evento, no de evidencia de misión | Abierto: `monitor.rs` y `world.rs` no tienen concepto de misión | F1 |
 | G-03 | No se crean worktrees | Abierto: `workspace.rs` solo tiene `create_project`, repo y push | F1 |
-| G-04 | No se prepara briefing estructurado | Abierto: `start_agent` envía una tarea de una línea y 800 caracteres como máximo | F1 |
+| G-04 | No se prepara briefing estructurado | Abierto: `start_agent` envía una tarea de una línea y 2000 caracteres como máximo | F1 |
 | G-05 | Nadie sigue el resultado de un trabajo despachado | Parcial: el turno ya no espera al agente (`deliver_later` corre en un hilo aparte), pero no existe una unidad de trabajo con estado y resultado. `aether_cancel` corta un turno; no resuelve este hueco | F1 |
 | G-06 | No hay verificación independiente | Abierto: el resultado del agente es la única fuente | F1 |
 | G-07 | No hay diff ni entrega | Abierto: no existe comando de diff, de entrega ni de merge | F1 (entrega), F4 (merge) |

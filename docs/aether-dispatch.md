@@ -223,7 +223,7 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 
 ## A mission, step by step
 
-1. **Checks, before anything exists.** The task gets the same checks as `start_agent` (one clean line, no leading `!`, at most 800 characters, the danger classifier).
+1. **Checks, before anything exists.** The task gets the same checks as `start_agent` (one clean line, no leading `!`, at most 2000 characters — the limit of any message typed into an agent; past 800 it needs the user's yes — and the danger classifier).
    - The repository must be a working root or inside one, be its own git top level and have at least one commit. A project registered as a root can dispatch to its sibling `<repo>-worktrees/<slug>` without adding the parent folder as a root.
    - The slug comes from the task when it is not given. It is `[a-z0-9-]`, at most 40 characters.
    - The target folder and branch must not exist yet.

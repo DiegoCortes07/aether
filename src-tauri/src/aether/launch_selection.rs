@@ -195,7 +195,7 @@ impl Aether {
 pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>) -> String {
     let what = what_it_does(proposal, target);
     match (then, note) {
-        (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, 800)),
+        (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, super::FIRST_TASK_CHARS)),
         (None, Some(note)) => format!("{what} {note}"),
         _ => what,
     }

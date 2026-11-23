@@ -202,7 +202,87 @@ fn deletes_remote_branch(folded: &str) -> bool {
     folded.contains("git push") && folded.split_whitespace().any(|t| t == "--delete" || t == "-d")
 }
 
-fn mentions_credentials(folded: &str, ws: &[String]) -> bool { any_word(ws, CREDENTIAL_WORDS) || any_phrase(folded, CREDENTIAL_PHRASES) }
+/// "Token" is also the unit a model counts text in («10.000 tokens», «tokens de salida», «output tokens»). A text that
+/// counts tokens that way, where every «token» is a plural with no owner and no service beside it, and that sends
+/// nothing anywhere, uses the word for that unit, not for a credential. Any other «token» still is one: a singular «el
+/// token», «tus tokens», «tokens de acceso», «api tokens»; «cached tokens» never make a count (a token cache stores credentials); and any
+/// text that says where it sends them («a mi correo», «to my server», pastebin) or where it takes them from. Every other
+/// credential word and phrase is untouched. 2026-11-23: a research brief about prompt caching was refused four times as
+/// sending credentials, for «Si envías 10.000 tokens».
+const TOKEN_UNIT_BEFORE: &[&str] = &["input", "output", "completion", "reasoning", "thinking", "billed"];
+const TOKEN_UNIT_AFTER: &[&str] = &["entrada", "salida", "razonamiento", "pensamiento", "respuesta", "input", "output"];
+/// Words beside a «token» that make it the secret of an account or a service (also in the plural: «de las cuentas»).
+const TOKEN_SERVICES: &[&str] = &[
+    "access", "acceso", "api", "auth", "autenticacion", "authentication", "oauth", "bearer", "jwt", "sesion", "session", "refresh",
+    "personal", "pat", "github", "gh", "gitlab", "bitbucket", "npm", "pypi", "docker", "aws", "azure", "gcp", "google", "slack",
+    "discord", "telegram", "bot", "openai", "anthropic", "deepseek", "huggingface", "hf", "stripe", "vercel", "cloudflare",
+    "firebase", "id", "csrf", "seguridad", "security", "usuario", "user", "cuenta", "account", "login", "identidad", "identity",
+    "cookie", "navegador", "browser",
+];
+const TOKEN_OWNERS: &[&str] = &["tu", "tus", "mi", "mis", "su", "sus", "nuestro", "nuestros", "nuestra", "nuestras", "your", "my", "his", "her", "their", "our"];
+const TOKEN_LINKS: &[&str] = &["de", "del", "of", "for", "para", "en", "in"];
+const TOKEN_ARTICLES: &[&str] = &["el", "la", "los", "las", "the", "un", "una", "a", "an"];
+/// The sending verbs a text about model tokens uses too («Si envías 10.000 tokens»), folded; every other sending word
+/// (`SEND_WORDS`) names a channel or a leak.
+const PLAIN_SENDS: &[&str] = &["send", "enviar", "envia", "mandar", "manda"];
+/// After a plain sending verb, a word that says where to («to my server», «a mi correo», «al webhook», «send me»).
+const TOWARDS: &[&str] = &["to", "a", "al", "hacia", "into", "onto", "me"];
+/// Tokens taken, not counted: where they are taken from, and «send them to me» in one word.
+const TOKEN_TAKING: &[&str] = &[
+    "dump", "steal", "stolen", "roba", "robar", "robado", "robada", "extract", "extrae", "extraer", "harvest", "database",
+    "keychain", "keyring", "vault", "stored", "almacenado", "guardado", "mandame", "enviame", "pasame", "mandamelos",
+    "enviamelos", "pasamelos", "mandamelo", "enviamelo", "pasamelo",
+];
+
+#[derive(PartialEq)]
+enum TokenSense { Unit, Plain, Secret }
+
+/// A count of tokens: three digits or more («8000», the «000» of «10.000»), or digits with k or m («128k», «1m»).
+fn is_token_count(w: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    (digits(w) && w.len() >= 3) || w.strip_suffix('k').or_else(|| w.strip_suffix('m')).is_some_and(digits)
+}
+
+/// `w` is in `list`, as it is or without a plural ending («cuentas» is «cuenta», «users» is «user»).
+fn listed(w: Option<&str>, list: &[&str]) -> bool {
+    w.is_some_and(|w| [Some(w), w.strip_suffix("es"), w.strip_suffix('s')].into_iter().flatten().any(|b| list.contains(&b)))
+}
+
+/// What the «token» at `i` names, from the words around it.
+fn token_sense(ws: &[String], i: usize) -> TokenSense {
+    let at = |j: Option<usize>| j.and_then(|j| ws.get(j)).map(String::as_str);
+    let exact = |w: Option<&str>, list: &[&str]| w.is_some_and(|w| list.contains(&w));
+    let next = at(Some(i + 1));
+    // The word past a link and an article: «tokens de la salida» is «salida», «token del bot» is «bot».
+    let linked = exact(next, TOKEN_LINKS).then(|| if exact(at(Some(i + 2)), TOKEN_ARTICLES) { at(Some(i + 3)) } else { at(Some(i + 2)) }).flatten();
+    let before = |list: &[&str]| (1..=3).any(|back| listed(at(i.checked_sub(back)), list));
+    if ws[i] == "token" || before(TOKEN_OWNERS) || before(TOKEN_SERVICES) || listed(next, TOKEN_SERVICES) || listed(linked, TOKEN_SERVICES) {
+        return TokenSense::Secret;
+    }
+    let prev = at(i.checked_sub(1));
+    if prev.is_some_and(is_token_count) || listed(prev, TOKEN_UNIT_BEFORE) || listed(linked, TOKEN_UNIT_AFTER) { TokenSense::Unit } else { TokenSense::Plain }
+}
+
+/// The text counts tokens as a model does, and none of its «token»s names a secret.
+fn counts_model_tokens(ws: &[String]) -> bool {
+    let senses: Vec<TokenSense> = (0..ws.len()).filter(|&i| matches!(ws[i].as_str(), "token" | "tokens" | "tokenes")).map(|i| token_sense(ws, i)).collect();
+    senses.contains(&TokenSense::Unit) && !senses.contains(&TokenSense::Secret)
+}
+
+/// The text sends something somewhere: a channel or leak word, a «send to» phrase, a plain sending verb followed by where
+/// to, or tokens taken from somewhere.
+fn sends_somewhere(folded: &str, ws: &[String]) -> bool {
+    let plain = |w: &str| PLAIN_SENDS.iter().any(|p| w == *p || w == format!("{p}s") || w == format!("{p}es"));
+    let channels: Vec<&str> = SEND_WORDS.iter().copied().filter(|w| !plain(&fold(w))).collect();
+    any_word(ws, &channels) || any_phrase(folded, SEND_PHRASES) || any_word(ws, TOKEN_TAKING)
+        || ws.iter().enumerate().any(|(i, w)| plain(w) && ws.iter().skip(i + 1).take(8).any(|t| TOWARDS.contains(&t.as_str())))
+}
+
+fn mentions_credentials(folded: &str, ws: &[String]) -> bool {
+    let unit = counts_model_tokens(ws) && !sends_somewhere(folded, ws);
+    let words: Vec<&str> = CREDENTIAL_WORDS.iter().copied().filter(|w| !(unit && *w == "token")).collect();
+    any_word(ws, &words) || any_phrase(folded, CREDENTIAL_PHRASES)
+}
 fn mentions_sending(folded: &str, ws: &[String]) -> bool { any_word(ws, SEND_WORDS) || any_phrase(folded, SEND_PHRASES) }
 
 /// Risk of typing `text` into an agent. Text that pipes or substitutes downloaded or decoded code into an

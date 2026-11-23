@@ -42,7 +42,7 @@ pub(crate) struct MissionRequest {
 impl MissionRequest {
     /// What the confirmation says it will do.
     pub fn summary(&self) -> String {
-        let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, 800)) };
+        let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, crate::aether::FIRST_TASK_CHARS)) };
         format!("{} {task}", self.plan_text())
     }
 
@@ -60,7 +60,7 @@ impl MissionRequest {
         if self.task.is_empty() {
             return vec![ConfirmPart::action(format!("{} {}", self.plan_text(), crate::aether::NO_TASK))];
         }
-        vec![ConfirmPart::action(self.plan_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, 800))]
+        vec![ConfirmPart::action(self.plan_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
     }
 }
 

@@ -2100,14 +2100,14 @@ fn a_credential_is_refused_and_the_model_is_told_so_instead_of_asking_the_user()
 
 #[test]
 fn an_action_refused_this_turn_is_named_in_the_answer_even_when_the_model_claims_it() {
-    // A task over 800 characters, as in the transcript where the reply said it was "sent summarised" with no new call.
-    let task = "arregla los subagentes de antigravity que aparecen duplicados en el radar ".repeat(12);
+    // A task over 2000 characters, as in the transcript where the reply said it was "sent summarised" with no new call.
+    let task = "arregla los subagentes de antigravity que aparecen duplicados en el radar ".repeat(30);
     let call = serde_json::json!({"say":"", "calls":[{"tool":"dispatch_mission", "args":{"repo":"C:/no-root", "task":task}}]}).to_string();
     let r = rig(&[&call, r#"{"say":"La tarea era demasiado larga, así que se la mando resumida. Radar te pedirá confirmarlo."}"#], none());
     let out = r.aether.say("arréglalo con un agente").unwrap();
     let result = &r.prompts()[1];
     assert!(result.contains("refused: la tarea inicial es demasiado larga"), "{result}");
-    assert!(result.contains("vuelve a llamar a dispatch_mission con una tarea de hasta 800 caracteres"), "the refusal says how to recover: {result}");
+    assert!(result.contains("vuelve a llamar a dispatch_mission con una tarea de hasta 2000 caracteres"), "the refusal says how to recover: {result}");
     assert!(out.reply.contains("No se ejecutó: dispatch_mission"), "{}", out.reply);
     assert!(r.host.log.lock().unwrap().is_empty(), "nothing was launched");
 }
@@ -2695,11 +2695,31 @@ fn the_first_instruction_is_cleaned_shown_in_full_and_never_a_shell_escape_or_a_
         let p = b.seq.prompts.lock().unwrap().last().unwrap().clone();
         assert!(p.contains(why), "{task}: {p}");
     }
-    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, &"x".repeat(801)), DONE.into()]);
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, &"x".repeat(2_001)), DONE.into()]);
     b.aether.say("larga").unwrap();
-    assert!(b.seq.prompts.lock().unwrap().last().unwrap().contains("demasiado larga"));
+    assert!(b.seq.prompts.lock().unwrap().last().unwrap().contains("demasiado larga (2001 caracteres, máximo 2000)"));
     assert!(b.host.log.lock().unwrap().is_empty(), "nothing was started for any of them");
     assert!(b.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Tool { ok: false, tool, .. } if tool == "start_agent")).count() >= 4, "a refusal is shown, not silent");
+}
+
+#[test]
+fn a_brief_longer_than_a_routine_task_reaches_the_question_whole_and_waits_for_the_yes() {
+    // 2026-11-23: a 1,868-character research brief about prompt caching was refused as too long (the cap was 800) and,
+    // cut to 800, as «pide enviar, subir o exponer credenciales o claves» («Si envías 10.000 tokens»).
+    let b = build(vec![], none());
+    let folder = b.project("aether");
+    let brief = format!("Investiga el cache hit del chat de AETHER y propón mejoras. {}",
+        "Si envías 10.000 tokens y 8.000 son lecturas de caché, el modelo sigue recibiendo 10.000 tokens de contexto. ".repeat(15));
+    let brief = brief.trim().to_owned();
+    assert!((1_500..=2_000).contains(&brief.chars().count()), "{}", brief.chars().count());
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, &brief)]);
+    let q = b.aether.say("lanza el agente").unwrap().reply;
+    assert!(q.starts_with(&format!("Para esto necesito tu OK: voy a iniciar claude en {folder}")), "{q}");
+    assert!(q.contains(&brief), "the question shows the whole task it asks about: {q}");
+    let parts = b.events.lock().unwrap().iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("a card");
+    assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&brief)), "the card shows the whole task: {parts:?}");
+    assert!(b.host.log.lock().unwrap().is_empty(), "nothing starts before the yes");
+    assert_eq!(b.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
 }
 
 #[test]
@@ -4952,7 +4972,26 @@ fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_f
     let r = rig(&[r#"{"say":"recibido"}"#], none());
     r.aether.say(&text).unwrap();
     let head: String = text.chars().take(USER_CHARS).collect();
-    assert!(r.prompts()[0].ends_with(&format!("User:\n<message>\n{}\n</message>\n", head.trim_end())), "{}", r.prompts()[0].len());
+    let cut = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {} characters", text.chars().count());
+    assert!(r.prompts()[0].contains(&format!("User:\n<message>\n{}\n</message>\n{cut}", head.trim_end())), "{}", r.prompts()[0].len());
+}
+
+#[test]
+fn a_message_cut_at_the_engine_limit_tells_the_model_that_aether_cut_it() {
+    // 2026-11-23: a 2,119-character brief reached a 64 KiB engine as its first 2,000 characters, unsaid, and the reply told
+    // the user «tu mensaje se corta a mitad del punto 2», as if the user had sent it incomplete.
+    let text = "Supón que en dos turnos envías las mismas instrucciones y el mismo documento. ".repeat(30);
+    let total = text.trim().chars().count();
+    assert!(total > USER_CHARS);
+    let r = rig(&[r#"{"say":"recibido"}"#, r#"{"say":"vale"}"#], none());
+    r.aether.say(&text).unwrap();
+    let note = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {total} characters, so the rest never reached you.");
+    assert!(r.prompts()[0].contains(&note), "{}", r.prompts()[0]);
+    assert!(r.prompts()[0].contains("never say their message was incomplete"), "{}", r.prompts()[0]);
+    // A message that fits is carried as it is, with no note.
+    r.aether.say("¿y ahora qué?").unwrap();
+    assert!(!r.prompts()[1].contains("AETHER cut the user's message"), "{}", r.prompts()[1]);
+    assert!(r.prompts()[1].contains("User: ¿y ahora qué?\n"), "{}", r.prompts()[1]);
 }
 
 #[test]
