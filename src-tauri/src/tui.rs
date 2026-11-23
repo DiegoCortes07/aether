@@ -2133,20 +2133,9 @@ where
                     let size = terminal.size().map_err(io::Error::other)?;
                     state.help_bounds = help_bounds(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref());
                 }
-                // Esc dismisses a pending confirmation, never a running response. The key machine
-                // still owns modal/secret/preview/window dismissal and focus restoration.
-                let mut cancelled = false;
-                let closes_window = state.window && state.focus == Focus::Navigation;
-                // ...and the radar filter (terminal-manager S8): Esc clears it first, being typed or kept.
-                let clears_filter = state.focus == Focus::Navigation && state.filter_query().is_some();
-                // ...and the chat search (terminal-manager S14): Esc closes it, never a question.
-                if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && state.modal.is_none() && state.secret.is_none() && state.preview().is_none() && state.search_view().is_none() && state.find_query().is_none() && !closes_window && !clears_filter {
-                    if let Some(panel) = panel.as_mut() {
-                        if panel.asking() && !panel.busy() {
-                            cancelled = panel.escape();
-                        }
-                    }
-                }
+                // Esc never discards a live proposal nor cancels a running response: it only leaves focus, closes
+                // modals/search/filter/windows (the key machine owns all of that). Ctrl+X (or Ctrl+C on an empty input)
+                // is the explicit cancel (`Action::CancelTurn`), so a proposal the user did not mean to drop survives.
                 // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
@@ -2177,8 +2166,6 @@ where
                 } else {
                     action
                 };
-                // A cancel from navigation focus changes no key state, but its note must be drawn now.
-                let action = if cancelled && action == Action::None { Action::Redraw } else { action };
                 // The radar filter the key machine holds (terminal-manager S8), before a Move walks what it left.
                 let filtered = board.set_filter(state.filter_query(), crate::collector::now_ms());
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Ctrl+N
@@ -2530,7 +2517,7 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
@@ -2551,6 +2538,8 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
 }
 
 fn sync_launch_picker(state: &mut State, picker: &mut Picker, panel: &Panel, room: bool) -> bool {
+    // An open picker keeps its request alive: the 60 s deadline is for a question nobody sees, not for a chooser on screen.
+if let Some(open) = picker.launch_id() { panel.hold_launch_selection(open); }
     let selection = panel.launch_selection();
     if let Some(open) = picker.launch_id() {
         // The worker can store the approval before it finishes; keep Esc with the picker until join.

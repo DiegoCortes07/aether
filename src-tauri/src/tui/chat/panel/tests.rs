@@ -437,7 +437,7 @@ fn explicit_cancel_also_discards_an_unanswered_confirmation() {
 }
 
 #[test]
-fn esc_dispatch_dismisses_pending_confirmation_but_modal_esc_never_accepts_it() {
+fn esc_dispatch_never_dismisses_pending_confirmation_nor_does_modal_esc_accept_it() {
     for leave_modal in [false, true] {
         let (fake, tx, mut panel) = fixture(vec![], false);
         tx.send(AetherEvent::Confirm { title: "Crear".into(), what: "synthetic action".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
@@ -446,7 +446,7 @@ fn esc_dispatch_dismisses_pending_confirmation_but_modal_esc_never_accepts_it() 
         if leave_modal { script.push(press(KeyCode::Esc)); }
         script.push(ctrl_c());
         run(script, panel);
-        assert_eq!(fake.cancels.load(Ordering::SeqCst), usize::from(leave_modal));
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 0, "Esc never discards the live proposal (leave_modal: {leave_modal})");
         assert!(fake.said.lock().unwrap().is_empty(), "dismissal never submits an approval");
     }
 }

@@ -3803,6 +3803,34 @@ fn tool_names(r: &Rig) -> Vec<String> {
 }
 
 #[test]
+fn agent_status_time_window_and_refusals() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let now = crate::collector::now_ms();
+    for (seq, hours) in [(0, 60), (1, 30), (2, 29), (3, 2)] {
+        let mut row = evidence_row(Source::Claude, "session-a", None, seq, 0, "cargo test", Some(1), &[]);
+        row.timestamp_ms = now - hours * 3_600_000;
+        r.memory.agent_store_insert(&row, now, AgentDigestPolicy::default()).unwrap();
+    }
+    for tool in ["agent_status", "last_failure"] {
+        let result = evidence(&r, tool, serde_json::json!({"sinceHoursAgo":48,"untilHoursAgo":24}));
+        let seq: Vec<_> = result["rows"].as_array().unwrap().iter().map(|v| v["sequence"].as_u64().unwrap()).collect();
+        assert_eq!(seq, vec![2, 1]);
+        assert_eq!(evidence(&r, tool, serde_json::json!({}))["rows"].as_array().unwrap().len(), 4);
+        // A model that writes its optional bounds as null means «no bound», as it does for limit and source.
+        assert_eq!(evidence(&r, tool, serde_json::json!({"sinceHoursAgo":null,"untilHoursAgo":null}))["rows"].as_array().unwrap().len(), 4);
+        // Older than the retention is clamped to it, never refused: the whole store is what 720 h reaches.
+        assert_eq!(evidence(&r, tool, serde_json::json!({"sinceHoursAgo":100000}))["rows"].as_array().unwrap().len(), 4);
+        for bad in [serde_json::json!("secret"), serde_json::json!(-1), serde_json::json!(1.5)] {
+            let result = evidence(&r, tool, serde_json::json!({"sinceHoursAgo":bad}));
+            assert_eq!(result["state"], "refused");
+            assert_eq!(result["reason"], "time bounds must be non-negative integers");
+        }
+        assert_eq!(evidence(&r, tool, serde_json::json!({"sinceHoursAgo":1,"untilHoursAgo":2}))["reason"], "sinceHoursAgo must be greater than or equal to untilHoursAgo");
+        assert_eq!(evidence(&r, tool, serde_json::json!({"unknown":"secret"}))["reason"], EVIDENCE_BAD_ARGUMENT);
+    }
+}
+
+#[test]
 fn agent_status_tool_without_args_uses_the_default_page_and_rules_point_at_what_exists() {
     // A model that omits `args` is asking for the default page; refusing it would be a self-inflicted trap.
     let r = rig(&[r#"{"say":"ok"}"#], none());

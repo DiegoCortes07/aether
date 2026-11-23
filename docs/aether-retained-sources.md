@@ -45,6 +45,8 @@ The historically verified harness at `src-tauri/tests/verification/aether_bridge
 
 ## Coverage is not omniscience
 
+`agent_status` and `last_failure` accept optional `sinceHoursAgo` and `untilHoursAgo` integer bounds, capped at 720 hours. The older bound is inclusive and the newer bound exclusive; for yesterday use 48 and 24 respectively. These bounds narrow retained derived evidence, not transcript coverage.
+
 The additive `digestCoverage` field on `source_coverage` and `agent_status` describes **last-known observed streams**, separately from the unchanged capability fields. Settings uses the read-only `digest_coverage` command to show Claude Code, Codex, Pi/Gentle Shell, OpenCode and Antigravity. Opening Settings reads the existing worker snapshot only: no transcript reads, model calls or new background polling.
 
 Each source reports `status` and `observedStreams`. Status is the most restrictive observed verdict: `unavailable`, `stalled`, `limited`, `partial`, then `complete`. No observed stream (including startup, missing worker or an unreadable snapshot) gives `status: null` / “Sin datos”, never an invented successful run. The count is observed streams, **not failures**. The map does not guarantee freshness or include every skipped/unlisted session; even `complete` applies only to the streams represented. `agent_status` scopes this coverage to its source/session/actor filters and accepts `claude`, `codex`, `pi`, `opencode` and `agy`; insufficient context budget yields an explicit unavailable coverage marker. IDs and raw reader-error messages never enter the coverage summary.

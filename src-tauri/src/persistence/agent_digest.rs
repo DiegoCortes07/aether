@@ -82,6 +82,8 @@ pub struct DigestFilter<'a> {
     pub source: Option<Source>,
     pub session_id: Option<&'a str>,
     pub actor_id: Option<&'a str>,
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
 }
 impl<'a> DigestFilter<'a> {
     /// The unfiltered view: identical to `DigestFilter::default()`.
@@ -201,6 +203,14 @@ impl Memory {
         if let Some(actor_id) = filter.actor_id {
             clauses.push("actor_id = ?");
             binds.push(Value::Text(actor_id.to_owned()));
+        }
+        if let Some(since) = filter.since_ms {
+            clauses.push("timestamp_ms >= ?");
+            binds.push(Value::Integer(since.min(i64::MAX as u64) as i64));
+        }
+        if let Some(until) = filter.until_ms {
+            clauses.push("timestamp_ms < ?");
+            binds.push(Value::Integer(until.min(i64::MAX as u64) as i64));
         }
         if failures_only { clauses.push(FAILURE_CONDITION); }
         // Zero rows requested needs neither the lock nor a prepared statement.

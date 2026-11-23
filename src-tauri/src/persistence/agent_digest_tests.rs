@@ -487,6 +487,19 @@ fn sequences(rows: &[AgentDigestRow]) -> Vec<u64> {
 }
 
 #[test]
+fn agent_digest_query_time_window_narrows_inclusive_exclusive() {
+    let m = Memory::open_in_memory().unwrap();
+    for (sequence, age) in [(0, 300), (1, 200), (2, 100)] {
+        insert(&m, &stream_row(Source::Claude, "session-a", None, sequence, NOW - age, Some(1), &[]));
+    }
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), 100).unwrap().len(), 3);
+    let filter = DigestFilter { since_ms: Some(NOW - 200), until_ms: Some(NOW - 100), session_id: Some("session-a"), ..DigestFilter::all() };
+    assert_eq!(sequences(&m.agent_digest_status(filter, 100).unwrap()), vec![1]);
+    let missing = DigestFilter { session_id: Some("missing"), ..filter };
+    assert!(m.agent_digest_status(missing, 100).unwrap().is_empty());
+}
+
+#[test]
 fn agent_digest_query_status_orders_newest_first_and_bounds_limit() {
     let m = Memory::open_in_memory().unwrap();
     // Arrival order is not event age: the newest row is inserted second, not last.
@@ -522,7 +535,7 @@ fn agent_digest_query_status_filters_by_source_session_and_actor() {
     assert_eq!(count(DigestFilter { session_id: Some("session-a"), ..DigestFilter::all() }), 3);
     assert_eq!(count(DigestFilter { actor_id: Some("actor-a"), ..DigestFilter::all() }), 2);
     let narrowed = m.agent_digest_status(DigestFilter { source: Some(Source::Claude),
-        session_id: Some("session-a"), actor_id: Some("actor-b") }, 100).unwrap();
+        session_id: Some("session-a"), actor_id: Some("actor-b"), ..DigestFilter::all() }, 100).unwrap();
     assert_eq!(narrowed.len(), 1);
     assert_eq!(narrowed[0].pointer.actor_id.as_deref(), Some("actor-b"));
     assert_eq!(narrowed[0].pointer.source, Source::Claude);
