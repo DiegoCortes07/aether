@@ -437,3 +437,150 @@ fn switch_off_forbids_writes_keeps_prompt_identical_and_plan_mode_refuses_edit_f
     assert!(rig_plan.confirms().is_empty());
     assert!(std::fs::read_to_string(rig_plan.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
 }
+
+#[test]
+fn post_commit_or_manual_user_edit_is_protected_as_dirty_tree_and_never_resurrected_in_ledger() {
+    // Part A: AETHER edits src_a.rs, user commits, then user makes a manual uncommitted edit -> dirty_tree
+    let rig = setup_rig(&[], true);
+    let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call]);
+    rig.aether.say("edita").unwrap();
+    rig.aether.say("sí").unwrap();
+
+    run_git(&rig.repo, &["add", "src_a.rs"]);
+    run_git(&rig.repo, &["commit", "-m", "commit aether edit"]);
+
+    std::fs::write(
+        rig.repo.join("src_a.rs"),
+        "fn alpha() {\n    let x = 99;\n    let y = 2;\n}\n",
+    )
+    .unwrap();
+
+    let call_after_commit = edit_call_json(&rig.repo, "src_a.rs", "let x = 99;", "let x = 100;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call_after_commit, r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("edita tras commit").unwrap();
+    assert!(
+        rig.prompts().last().unwrap().contains("dirty_tree"),
+        "post-commit manual edit must be protected as dirty_tree: {}",
+        rig.prompts().last().unwrap()
+    );
+    assert!(std::fs::read_to_string(rig.repo.join("src_a.rs")).unwrap().contains("let x = 99;"));
+
+    // Part B: AETHER edits src_b.rs, user edits src_b.rs on top without committing -> dirty_tree
+    let call_b = edit_call_json(&rig.repo, "src_b.rs", "fn beta() -> i32 {\n    1\n}", "fn beta() -> i32 {\n    2\n}");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call_b]);
+    rig.aether.say("edita b").unwrap();
+    rig.aether.say("sí").unwrap();
+
+    std::fs::write(
+        rig.repo.join("src_b.rs"),
+        "fn beta() -> i32 {\n    77\n}\n",
+    )
+    .unwrap();
+    let call_b2 = edit_call_json(&rig.repo, "src_b.rs", "77", "88");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call_b2, r#"{"say":"ok"}"#.to_owned()]);
+    rig.aether.say("edita b otra vez").unwrap();
+    assert!(
+        rig.prompts().last().unwrap().contains("dirty_tree"),
+        "manual edit on top of AETHER edit must be protected as dirty_tree: {}",
+        rig.prompts().last().unwrap()
+    );
+    assert!(std::fs::read_to_string(rig.repo.join("src_b.rs")).unwrap().contains("77"));
+}
+
+#[test]
+fn turning_edits_off_cancels_pending_edit_and_prevalidation_refusal_hides_secret_paths() {
+    let rig = setup_rig(&[], true);
+    let call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 9;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![call]);
+    rig.aether.say("propón cambio").unwrap();
+    assert_eq!(rig.confirms().len(), 1);
+
+    // Turning /edits off must cancel the pending Op::Edit so "sí" cannot apply it.
+    rig.aether.set_edits_enabled(false).unwrap();
+    let audit_before = rig.memory.audit_list(50).len();
+    let turn2 = rig.aether.say("sí").unwrap();
+    assert!(
+        std::fs::read_to_string(rig.repo.join("src_a.rs"))
+            .unwrap()
+            .contains("let x = 1;"),
+        "disk file must remain untouched after /edits off; reply={}",
+        turn2.reply
+    );
+    assert!(
+        !rig.memory
+            .audit_list(50)
+            .into_iter()
+            .take(rig.memory.audit_list(50).len().saturating_sub(audit_before))
+            .any(|a| a.action_kind == "aether_edit"),
+        "no aether_edit audit row may be written after /edits off"
+    );
+
+    // Re-enable edits and test pre-validation refusal (ProjectNotAllowed) with a secret path.
+    rig.aether.set_edits_enabled(true).unwrap();
+    let outside = rig.root.join("outside_repo");
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret_call = edit_call_json(&outside, "../../.ssh/id_rsa", "a", "b");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![secret_call, r#"{"say":"rechazado"}"#.to_owned()]);
+    rig.aether.say("edita fuera").unwrap();
+
+    let audit = rig.memory.audit_list(50);
+    assert!(
+        audit.iter().any(|a| a.action_kind == "aether_autonomy_decision" && a.payload.contains("project_not_allowed")),
+        "expected project_not_allowed audit decision: {audit:?}"
+    );
+    assert!(
+        !audit.iter().any(|a| {
+            a.payload.contains(".ssh")
+                || a.payload.contains("id_rsa")
+                || a.target_session.as_deref().unwrap_or("").contains(".ssh")
+        }),
+        "secret path must never appear in audit: {audit:?}"
+    );
+}
+
+#[test]
+fn run_edit_checks_checkpoint_limit_before_writing_and_undo_audits_before_restoring() {
+    let rig = setup_rig(&[], true);
+
+    // Part A: Create a tracked file > 5 MiB with short leading lines so the diff fits in the card,
+    // ensuring run_edit hits the 5 MiB checkpoint limit BEFORE touching disk.
+    let big_path = rig.repo.join("big.txt");
+    let big_content = format!("head\nctx1\nctx2\nctx3\nctx4\n{}\ntail\n", "a".repeat(5 * 1024 * 1024 + 64));
+    std::fs::write(&big_path, &big_content).unwrap();
+    run_git(&rig.repo, &["add", "big.txt"]);
+    run_git(&rig.repo, &["commit", "-m", "big"]);
+
+    let big_call = edit_call_json(&rig.repo, "big.txt", "head", "HEAD");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![big_call]);
+    rig.aether.say("edita big").unwrap();
+    let turn2 = rig.aether.say("sí").unwrap();
+    assert!(
+        turn2.reply.contains("5 MiB") || turn2.reply.contains("límite"),
+        "expected checkpoint limit error, got: {}",
+        turn2.reply
+    );
+    assert!(
+        std::fs::read_to_string(&big_path).unwrap().starts_with("head\n"),
+        "big.txt must remain untouched when checkpoint limit fails"
+    );
+
+    // Part B: Normal edit + /undo verifies aether_undo audit row with execution_status == "ok".
+    let ok_call = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 42;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![ok_call]);
+    rig.aether.say("edita normal").unwrap();
+    rig.aether.say("sí").unwrap();
+    assert!(std::fs::read_to_string(rig.repo.join("src_a.rs")).unwrap().contains("let x = 42;"));
+
+    let undone = rig.aether.undo_exchange_with_files().unwrap();
+    assert_eq!(undone.restored_files, vec![PathBuf::from("src_a.rs")]);
+    assert!(std::fs::read_to_string(rig.repo.join("src_a.rs")).unwrap().contains("let x = 1;"));
+
+    let undo_row = rig
+        .memory
+        .audit_list(20)
+        .into_iter()
+        .find(|a| a.action_kind == "aether_undo")
+        .expect("aether_undo audit row must exist");
+    assert_eq!(undo_row.execution_status, "ok");
+}

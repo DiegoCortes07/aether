@@ -21,6 +21,18 @@ pub(crate) struct PlannedEdit {
     pub diff: String,
 }
 
+fn split_logical_lines(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = s.strip_suffix('\n').unwrap_or(s);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    trimmed
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
 fn normalize_to_crlf(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
@@ -149,12 +161,19 @@ pub(crate) fn plan_edit(
         return Err(Reason::NoChange);
     }
 
-    let file_lines: Vec<&str> = text.lines().collect();
+    let file_lines = split_logical_lines(text);
     let rel_display = rel_path.to_string_lossy().replace('\\', "/");
     let mut diff = format!("--- a/{rel_display}\n+++ b/{rel_display}\n");
     let mut total_changed = 0usize;
     let mut line_delta: isize = 0;
 
+    struct LineSpanGroup<'a> {
+        line_start_byte: usize,
+        line_end_byte: usize,
+        edits: Vec<&'a MatchedEdit>,
+    }
+
+    let mut groups: Vec<LineSpanGroup<'_>> = Vec::with_capacity(matched.len());
     for m in &matched {
         let line_start_byte = text[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end_byte = if m.end > m.start && text.as_bytes()[m.end - 1] == b'\n' {
@@ -162,24 +181,40 @@ pub(crate) fn plan_edit(
         } else {
             text[m.end..]
                 .find('\n')
-                .map(|i| m.end + i)
+                .map(|i| m.end + i + 1)
                 .unwrap_or(text.len())
         };
+        if let Some(last) = groups.last_mut() {
+            if last.line_end_byte > line_start_byte {
+                last.line_end_byte = last.line_end_byte.max(line_end_byte);
+                last.edits.push(m);
+                continue;
+            }
+        }
+        groups.push(LineSpanGroup {
+            line_start_byte,
+            line_end_byte,
+            edits: vec![m],
+        });
+    }
 
-        let old_start_line = text[..line_start_byte]
+    for g in groups {
+        let old_start_line = text[..g.line_start_byte]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
-        let old_hunk_lines: Vec<&str> = text[line_start_byte..line_end_byte].lines().collect();
+        let old_hunk_lines = split_logical_lines(&text[g.line_start_byte..g.line_end_byte]);
         let old_end_line = old_start_line + old_hunk_lines.len();
 
-        let new_slice = format!(
-            "{}{}{}",
-            &text[line_start_byte..m.start],
-            m.new_text,
-            &text[m.end..line_end_byte]
-        );
-        let new_hunk_lines: Vec<&str> = new_slice.lines().collect();
+        let mut new_slice = String::new();
+        let mut pos = g.line_start_byte;
+        for m in &g.edits {
+            new_slice.push_str(&text[pos..m.start]);
+            new_slice.push_str(&m.new_text);
+            pos = m.end;
+        }
+        new_slice.push_str(&text[pos..g.line_end_byte]);
+        let new_hunk_lines = split_logical_lines(&new_slice);
 
         let min_len = old_hunk_lines.len().min(new_hunk_lines.len());
         let mut prefix = 0;

@@ -822,7 +822,6 @@ impl Aether {
     }
 
     /// Whether bounded micro-edits were enabled at the start of the active turn.
-    #[cfg(test)]
     pub(crate) fn turn_edits_frozen(&self) -> bool {
         self.turn_edits.load(Ordering::SeqCst)
     }
@@ -841,6 +840,12 @@ impl Aether {
             s.edits = false;
         }
         m.set_settings(&s, crate::collector::now_ms())?;
+        if !on {
+            let mut slot = self.pending.lock().unwrap();
+            if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_), .. })) {
+                *slot = None;
+            }
+        }
         Ok(s)
     }
 
@@ -2033,8 +2038,17 @@ impl Aether {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
-        if matches!(op, Op::Edit(_)) && !approved {
-            return Err("las ediciones de AETHER requieren tu confirmación explícita; no hice nada".into());
+        if matches!(op, Op::Edit(_)) {
+            if !approved {
+                return Err("las ediciones de AETHER requieren tu confirmación explícita; no hice nada".into());
+            }
+            if !self.edits_enabled() || !self.turn_edits.load(Ordering::SeqCst) {
+                return Err(format!(
+                    "{} ({})",
+                    edit::Reason::SwitchOff.code(),
+                    edit::Reason::SwitchOff.message()
+                ));
+            }
         }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
@@ -2105,9 +2119,8 @@ impl Aether {
         let planned = edit::patch::plan_edit(&e.rel_path, &bytes, &e.edits)
             .map_err(|r| format!("{} ({})", r.code(), r.message()))?;
         let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(e.turn_id);
-        edit::patch::write_atomic(&e.canon_path, &planned.new_bytes)?;
-        let hash_after = edit::checkpoint::hash_file(&*self.runner, &e.project, &e.canon_path)?;
-        if let Err(err) = store.record_before_and_after(
+        let hash_after = edit::checkpoint::hash_bytes(&*self.runner, &e.project, &planned.new_bytes)?;
+        let prev_hash_after = store.record_before_and_after_tracked(
             &e.project,
             &e.conversation,
             turn_id,
@@ -2115,8 +2128,15 @@ impl Aether {
             &bytes,
             e.hash_before.clone(),
             hash_after,
-        ) {
-            let _ = edit::patch::write_atomic(&e.canon_path, &bytes);
+        )?;
+        if let Err(err) = edit::patch::write_atomic(&e.canon_path, &planned.new_bytes) {
+            store.revert_entry(
+                &e.project,
+                &e.conversation,
+                turn_id,
+                &e.rel_path,
+                prev_hash_after.as_deref(),
+            );
             return Err(err);
         }
         let rel_display = e.rel_path.to_string_lossy().replace('\\', "/");
@@ -2192,6 +2212,41 @@ impl Aether {
         format!("{CONTRACT}{CATALOG_LINE}{status}")
     }
 
+    fn is_secret_or_unsafe_for_audit(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("\\\\")
+            || trimmed.starts_with("//")
+            || trimmed.contains("..")
+            || trimmed.contains(':')
+        {
+            return true;
+        }
+        let path = std::path::Path::new(trimmed);
+        if crate::assistant::lookups::denied_anywhere(path) {
+            return true;
+        }
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Normal(os_name) => {
+                    let name = os_name.to_string_lossy();
+                    let bytes = name.as_bytes();
+                    if bytes.windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit()) {
+                        return true;
+                    }
+                    if crate::assistant::lookups::secret_dir(&name)
+                        || crate::assistant::lookups::secretish(&name)
+                    {
+                        return true;
+                    }
+                }
+                std::path::Component::ParentDir | std::path::Component::Prefix(_) => return true,
+                std::path::Component::CurDir | std::path::Component::RootDir => {}
+            }
+        }
+        false
+    }
+
     fn record_autonomy_decision(
         &self,
         tier: &str,
@@ -2207,13 +2262,13 @@ impl Aether {
         let safe_files: Vec<String> = if hide_paths {
             Vec::new()
         } else {
-            files.to_vec()
+            files
+                .iter()
+                .filter(|p| !Self::is_secret_or_unsafe_for_audit(p))
+                .cloned()
+                .collect()
         };
-        let target_session = if hide_paths {
-            None
-        } else {
-            safe_files.first().map(|s| clean(s, 300))
-        };
+        let target_session = safe_files.first().map(|s| clean(s, 300));
         let payload = autonomy_audit_payload(
             tier,
             &safe_files,
@@ -2274,22 +2329,22 @@ impl Aether {
         };
 
         let Some(conversation) = self.conversation_key() else {
-            return refuse_audited("read_only", &[path], 0, edit::Reason::NoConversation, None);
+            return refuse_audited("read_only", &[], 0, edit::Reason::NoConversation, None);
         };
         let turn_id = self.current_turn_id.lock().unwrap().unwrap_or(0);
 
         let Ok(mut project) = self.git_folder_allowed(&folder) else {
-            return refuse_audited("read_only", &[path], 0, edit::Reason::ProjectNotAllowed, None);
+            return refuse_audited("read_only", &[], 0, edit::Reason::ProjectNotAllowed, None);
         };
 
         let Ok((top_code, top_out)) = self
             .runner
             .run("git", &["rev-parse".into(), "--show-toplevel".into()], &project)
         else {
-            return refuse_audited("read_only", &[path], 0, edit::Reason::NotGit, None);
+            return refuse_audited("read_only", &[], 0, edit::Reason::NotGit, None);
         };
         if top_code != 0 {
-            return refuse_audited("read_only", &[path], 0, edit::Reason::NotGit, None);
+            return refuse_audited("read_only", &[], 0, edit::Reason::NotGit, None);
         }
         let top_trimmed = top_out.trim();
         if !top_trimmed.is_empty() {

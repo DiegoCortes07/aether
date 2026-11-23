@@ -184,11 +184,51 @@ impl Aether {
         };
 
         let mut restored_files = Vec::new();
+        let mut undo_audit_id: Option<String> = None;
         if let Some(store) = self.checkpoint_store() {
-            match store.restore_turn(&*self.runner, &bound.current, turn_id) {
-                Ok(crate::aether::edit::checkpoint::RestoreOutcome::NoCheckpoint) => {}
-                Ok(crate::aether::edit::checkpoint::RestoreOutcome::Restored(files)) => {
-                    restored_files = files;
+            match store.preflight_restore_turn(&*self.runner, &bound.current, turn_id) {
+                Ok(None) => {}
+                Ok(Some(files)) => {
+                    let file_names: Vec<String> = files
+                        .iter()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .collect();
+                    let payload = super::autonomy_audit_payload("in_place", &file_names, 0, Some("undo"), None, None);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    memory
+                        .audit_insert(&crate::persistence::AuditEntry {
+                            id: id.clone(),
+                            timestamp: crate::collector::now_ms(),
+                            action_kind: "aether_undo".into(),
+                            target_session: file_names.first().map(|s| clean(s, 300)),
+                            payload,
+                            approved_by_user: true,
+                            execution_status: "pending".into(),
+                        })
+                        .map_err(|_| "no se pudo escribir el registro de auditoría; no se deshizo nada".to_owned())?;
+                    undo_audit_id = Some(id.clone());
+
+                    match store.restore_turn(&*self.runner, &bound.current, turn_id) {
+                        Ok(crate::aether::edit::checkpoint::RestoreOutcome::Restored(restored)) => {
+                            restored_files = restored;
+                        }
+                        Ok(crate::aether::edit::checkpoint::RestoreOutcome::NoCheckpoint) => {}
+                        Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {
+                            let _ = memory.audit_update_status(&id, "failed");
+                            let names: Vec<String> = files
+                                .iter()
+                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                .collect();
+                            return Err(format!(
+                                "no se pudo deshacer porque estos archivos cambiaron después de la edición de AETHER: {}",
+                                names.join(", ")
+                            ));
+                        }
+                        Err(crate::aether::edit::checkpoint::RestoreError::Io(why)) => {
+                            let _ = memory.audit_update_status(&id, "failed");
+                            return Err(format!("no se pudo restaurar el checkpoint: {why}"));
+                        }
+                    }
                 }
                 Err(crate::aether::edit::checkpoint::RestoreError::ExternallyModified(files)) => {
                     let names: Vec<String> = files
@@ -206,24 +246,24 @@ impl Aether {
             }
         }
 
-        let removed = memory.conversation_undo(&bound.current).map_err(|_| "no se pudo deshacer; no se borró nada".to_owned())?;
-        if removed.is_empty() { return Err(NOTHING_TO_UNDO.to_owned()); }
+        let removed = match memory.conversation_undo(&bound.current) {
+            Ok(removed) if !removed.is_empty() => removed,
+            Ok(_) => {
+                if let Some(id) = undo_audit_id.as_deref() {
+                    let _ = memory.audit_update_status(id, "failed");
+                }
+                return Err(NOTHING_TO_UNDO.to_owned());
+            }
+            Err(_) => {
+                if let Some(id) = undo_audit_id.as_deref() {
+                    let _ = memory.audit_update_status(id, "failed");
+                }
+                return Err("no se pudo deshacer; no se borró nada".to_owned());
+            }
+        };
 
-        if !restored_files.is_empty() {
-            let file_names: Vec<String> = restored_files
-                .iter()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .collect();
-            let payload = super::autonomy_audit_payload("in_place", &file_names, 0, Some("undo"), None, None);
-            let _ = memory.audit_insert(&crate::persistence::AuditEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                timestamp: crate::collector::now_ms(),
-                action_kind: "aether_undo".into(),
-                target_session: file_names.first().map(|s| clean(s, 300)),
-                payload,
-                approved_by_user: true,
-                execution_status: "ok".into(),
-            });
+        if let Some(id) = undo_audit_id.as_deref() {
+            let _ = memory.audit_update_status(id, "ok");
         }
 
         Ok(UndoneExchange { turns: removed, restored_files })

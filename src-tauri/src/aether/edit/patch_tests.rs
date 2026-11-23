@@ -202,3 +202,63 @@ fn write_atomic_succeeds_and_leaves_no_temp_files_on_success_or_lock_failure() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_edit_same_line_multi_replace_blank_line_and_crlf_diff_hygiene() {
+    // 1. Same-line multi-replace: 1 removed + 1 added = 2 changed lines, one clean + line
+    let same_line = plan_edit(
+        Path::new("src/add.rs"),
+        b"fn add(a: i32, b: i32) {}\n",
+        &[
+            EditReplacement {
+                old: "a: i32".into(),
+                new: "x: i32".into(),
+            },
+            EditReplacement {
+                old: "b: i32".into(),
+                new: "y: i32".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(same_line.changed_lines, 2);
+    assert!(
+        same_line.diff.contains("+fn add(x: i32, y: i32) {}"),
+        "diff was:\n{}",
+        same_line.diff
+    );
+
+    // 2. Empty-line replacement: line2 -> "" preserves blank line and counts 1 removed + 1 added = 2
+    let blank_line = plan_edit(
+        Path::new("src/lines.txt"),
+        b"line1\nline2\nline3\n",
+        &[EditReplacement {
+            old: "line2".into(),
+            new: String::new(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(blank_line.new_bytes, b"line1\n\nline3\n");
+    assert_eq!(blank_line.changed_lines, 2);
+    assert!(
+        blank_line.diff.contains("-line2\n+\n"),
+        "diff was:\n{}",
+        blank_line.diff
+    );
+
+    // 3. CRLF diff hygiene: no bare '\r' characters in diff
+    let crlf = plan_edit(
+        Path::new("win.txt"),
+        b"uno\r\ndos\r\ntres\r\n",
+        &[EditReplacement {
+            old: "dos".into(),
+            new: "DOS".into(),
+        }],
+    )
+    .unwrap();
+    assert!(
+        !crlf.diff.contains('\r'),
+        "diff must not contain bare CR: {:?}",
+        crlf.diff
+    );
+}

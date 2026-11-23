@@ -150,6 +150,28 @@ impl CheckpointStore {
         hash_before: String,
         hash_after: String,
     ) -> Result<(), String> {
+        self.record_before_and_after_tracked(
+            project,
+            conversation,
+            turn_id,
+            rel_path,
+            original_bytes,
+            hash_before,
+            hash_after,
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn record_before_and_after_tracked(
+        &self,
+        project: &Path,
+        conversation: &str,
+        turn_id: i64,
+        rel_path: &Path,
+        original_bytes: &[u8],
+        hash_before: String,
+        hash_after: String,
+    ) -> Result<Option<String>, String> {
         let conv = sanitize_segment(conversation)?;
         let turn_dir = self.turn_dir(conv, turn_id)?;
         std::fs::create_dir_all(&turn_dir)
@@ -170,11 +192,13 @@ impl CheckpointStore {
         };
 
         let key = norm_rel_key(paths::relative_to_project(project, rel_path));
+        let mut prev_hash_after = None;
         if let Some(existing) = manifest
             .files
             .iter_mut()
             .find(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key)))
         {
+            prev_hash_after = Some(existing.hash_after.clone());
             existing.hash_after = hash_after;
         } else {
             if manifest.files.len() + 1 > MAX_FILES_PER_TURN {
@@ -213,7 +237,50 @@ impl CheckpointStore {
         patch::write_atomic(&manifest_path, json.as_bytes())?;
 
         self.prune_old_turns(conv);
-        Ok(())
+        Ok(prev_hash_after)
+    }
+
+    pub(crate) fn revert_entry(
+        &self,
+        project: &Path,
+        conversation: &str,
+        turn_id: i64,
+        rel_path: &Path,
+        prev_hash_after: Option<&str>,
+    ) {
+        let Ok(turn_dir) = self.turn_dir(conversation, turn_id) else {
+            return;
+        };
+        let manifest_path = turn_dir.join("manifest.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            return;
+        };
+        let Ok(mut manifest) = serde_json::from_str::<Manifest>(&raw) else {
+            return;
+        };
+        let key = norm_rel_key(paths::relative_to_project(project, rel_path));
+        if let Some(prev) = prev_hash_after {
+            if let Some(entry) = manifest
+                .files
+                .iter_mut()
+                .find(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key)))
+            {
+                entry.hash_after = prev.to_owned();
+            }
+        } else if let Some(pos) = manifest
+            .files
+            .iter()
+            .position(|e| paths::same_rel_path(Path::new(&e.path), Path::new(&key)))
+        {
+            let removed = manifest.files.remove(pos);
+            let _ = std::fs::remove_file(turn_dir.join(&removed.backup));
+        }
+
+        if manifest.files.is_empty() {
+            let _ = std::fs::remove_dir_all(&turn_dir);
+        } else if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+            let _ = patch::write_atomic(&manifest_path, json.as_bytes());
+        }
     }
 
     fn prune_old_turns(&self, conv: &str) {
@@ -240,6 +307,46 @@ impl CheckpointStore {
         for (_, dir) in turns.into_iter().take(remove_count) {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    pub(crate) fn preflight_restore_turn(
+        &self,
+        runner: &dyn Runner,
+        conversation: &str,
+        turn_id: i64,
+    ) -> Result<Option<Vec<PathBuf>>, RestoreError> {
+        let turn_dir = self
+            .turn_dir(conversation, turn_id)
+            .map_err(RestoreError::Io)?;
+        let manifest_path = turn_dir.join("manifest.json");
+        if !manifest_path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| RestoreError::Io(format!("no se pudo leer manifest: {e}")))?;
+        let manifest: Manifest = serde_json::from_str(&raw)
+            .map_err(|e| RestoreError::Io(format!("manifest corrupto: {e}")))?;
+
+        let project = PathBuf::from(&manifest.project);
+        let mut externally_modified = Vec::new();
+        let mut files = Vec::with_capacity(manifest.files.len());
+        for entry in &manifest.files {
+            let rel = Path::new(&entry.path);
+            let abs = project.join(rel);
+            let current_hash = if abs.is_file() {
+                hash_file(runner, &project, rel).ok()
+            } else {
+                None
+            };
+            if current_hash.as_deref() != Some(entry.hash_after.as_str()) {
+                externally_modified.push(PathBuf::from(&entry.path));
+            }
+            files.push(PathBuf::from(&entry.path));
+        }
+        if !externally_modified.is_empty() {
+            return Err(RestoreError::ExternallyModified(externally_modified));
+        }
+        Ok(Some(files))
     }
 
     pub(crate) fn restore_turn(
@@ -319,8 +426,13 @@ impl CheckpointStore {
             .collect();
         turns.sort_by_key(|(id, _)| *id);
 
-        // Oldest -> newest: retain the earliest backup per modified file for this project.
-        let mut earliest: Vec<(PathBuf, PathBuf)> = Vec::new();
+        // Oldest -> newest: retain the earliest backup and latest hash_after per modified file for this project.
+        struct TrackedFile {
+            rel: PathBuf,
+            earliest_backup: PathBuf,
+            latest_hash_after: String,
+        }
+        let mut tracked: Vec<TrackedFile> = Vec::new();
         for (_, turn_dir) in turns {
             let manifest_path = turn_dir.join("manifest.json");
             let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
@@ -334,31 +446,43 @@ impl CheckpointStore {
             }
             for entry in manifest.files {
                 let rel = PathBuf::from(&entry.path);
-                if !earliest
-                    .iter()
-                    .any(|(existing, _)| paths::same_rel_path(existing, &rel))
+                if let Some(existing) = tracked
+                    .iter_mut()
+                    .find(|t| paths::same_rel_path(&t.rel, &rel))
                 {
-                    earliest.push((rel, turn_dir.join(&entry.backup)));
+                    existing.latest_hash_after = entry.hash_after;
+                } else {
+                    tracked.push(TrackedFile {
+                        rel,
+                        earliest_backup: turn_dir.join(&entry.backup),
+                        latest_hash_after: entry.hash_after,
+                    });
                 }
             }
         }
 
-        if earliest.is_empty() {
+        if tracked.is_empty() {
             return ledger;
         }
 
         let dirty_paths = git_modified_paths(runner, project);
-        for (rel, backup_path) in earliest {
+        for item in tracked {
             if !dirty_paths
                 .iter()
-                .any(|d| paths::same_rel_path(d, &rel))
+                .any(|d| paths::same_rel_path(d, &item.rel))
             {
                 continue;
             }
-            let Ok(backup_raw) = std::fs::read_to_string(&backup_path) else {
+            let Ok(current_hash) = hash_file(runner, project, &project.join(&item.rel)) else {
                 continue;
             };
-            let Ok(current_raw) = std::fs::read_to_string(project.join(&rel)) else {
+            if current_hash != item.latest_hash_after {
+                continue;
+            }
+            let Ok(backup_raw) = std::fs::read_to_string(&item.earliest_backup) else {
+                continue;
+            };
+            let Ok(current_raw) = std::fs::read_to_string(project.join(&item.rel)) else {
                 continue;
             };
             let changed = patch::count_changed_lines_between(
@@ -366,7 +490,7 @@ impl CheckpointStore {
                 strip_bom(&current_raw),
             );
             if changed > 0 {
-                ledger.record(rel, changed);
+                ledger.record(item.rel, changed);
             }
         }
 
