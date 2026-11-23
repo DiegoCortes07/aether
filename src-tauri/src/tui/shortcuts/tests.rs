@@ -139,6 +139,9 @@ fn the_digits_and_the_click_of_the_chats_selector_are_in_the_table() {
     let digits = about("1 / 2 / 3", ENTRADA);
     assert!(digits.contains("entrada vacía") && digits.contains("selector") && digits.contains("peligrosa"), "{digits}");
     assert!(about("clic", RADAR_Y_ENTRADA).contains("botón del selector"));
+    // From the radar the same digits choose, instead of opening a detail window.
+    let radar = about("1 / 2 / 3", RADAR);
+    assert!(radar.contains("selector") && radar.contains("en vez de abrir la ventana"), "{radar}");
     // The card's own keys are still listed (keys rule 18).
     assert!(listed("y", ENTRADA) && listed("n", ENTRADA));
 }

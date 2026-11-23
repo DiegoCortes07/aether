@@ -53,7 +53,7 @@
 //! - The options a final answer of the model leaves to the user (`AetherEvent::Options`, `Entry::Options`): at most three
 //!   labels, drawn right under the answer they belong to. Choosing one sends its label as the user's next message.
 //!
-//! With the input focused and empty, `1`, `2` and `3` choose a button (`keys` rule 25); a left click on one chooses it
+//! With the input focused and empty, or from the radar, `1`, `2` and `3` choose a button (`keys` rule 25); a left click on one chooses it
 //! whatever the focus (`mouse::act_choosing`, over `Panel::buttons`). Both need the button on screen in the last frame
 //! (`Panel::choices_on_screen`), and both are the `Submit` of a typed line, so there is one way to answer. Only the
 //! newest selector is ever open, and options that arrive while a card of Radar's waits are shown closed. A selector

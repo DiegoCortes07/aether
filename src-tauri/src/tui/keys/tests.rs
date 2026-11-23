@@ -2992,12 +2992,48 @@ fn the_digit_of_a_button_that_is_not_on_screen_is_typed_text() {
 }
 
 #[test]
-fn with_a_selector_open_the_radar_keeps_its_digits_ctrl_digit_still_jumps_and_y_and_n_still_answer() {
-    // «a key that sends a message is never taken from the radar»: in navigation `1`–`4` and `0` are the detail windows.
-    for (digit, pane) in [('1', Pane::Subagents), ('2', Pane::Activity), ('3', Pane::Files), ('4', Pane::Message), ('0', Pane::Session)] {
+fn the_digits_of_a_selector_on_screen_answer_from_the_radar_too_and_the_others_keep_the_detail_windows() {
+    // An open question is answered where the user is (as `y` and `n` of rule 18): from the radar `1` and `2` send.
+    for (digit, sent) in [('1', "sí"), ('2', "no")] {
+        let mut s = State::default();
+        s.choices = card_choices();
+        assert_eq!(s.handle(ch(digit)), Action::Submit(sent.into()), "{digit}");
+        assert_eq!(s.focus, Focus::Navigation, "{digit}: answering leaves the user in the radar");
+    }
+    // «Otra respuesta» sends nothing: it takes the user to the input, as `i` would.
+    let mut s = State::default();
+    s.choices = card_choices();
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    assert!(s.focus == Focus::Input && s.input.is_empty());
+    // A dangerous card from the radar: `1` only focuses the input (the phrase is typed), `2` says «no».
+    let mut s = State::default();
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
+    assert_eq!(s.handle(ch('1')), Action::FocusInput);
+    let mut s = State::default();
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
+    assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
+    // A digit with no button keeps its detail window (rule 9): `4` and `0` always, `3` of a two-button selector.
+    for (digit, pane) in [('4', Pane::Message), ('0', Pane::Session)] {
         let mut s = State::default();
         s.choices = card_choices();
         assert_eq!(s.handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit}");
+    }
+    let mut s = State::default();
+    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
+    assert_eq!(s.handle(ch('3')), Action::Window(Win::Open(Pane::Files)));
+    // A button the last frame did not show is not chosen: a digit chooses only what a click could.
+    let mut s = State::default();
+    s.choices = vec![None, Some(Choice::Send("no".into())), None];
+    assert_eq!(s.handle(ch('1')), Action::Window(Win::Open(Pane::Subagents)));
+    assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
+    // With a detail window open the window owns the digits, as it owns `y` and `n`.
+    let mut s = State::default();
+    s.choices = card_choices();
+    s.window = true;
+    assert_eq!(s.handle(ch('1')), State { window: true, ..State::default() }.handle(ch('1')));
+    // No selector open: the radar's digits are the detail windows, as always.
+    for (digit, pane) in [('1', Pane::Subagents), ('2', Pane::Activity), ('3', Pane::Files), ('4', Pane::Message), ('0', Pane::Session)] {
+        assert_eq!(State::default().handle(ch(digit)), Action::Window(Win::Open(pane)), "{digit}");
     }
     // Ctrl+1 is the jump of rule 17 from the empty input too, and the card's own keys are what they were (rule 18).
     let mut s = typing();

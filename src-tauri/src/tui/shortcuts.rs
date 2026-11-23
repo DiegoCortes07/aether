@@ -75,6 +75,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),
     row("1 – 4", RADAR, "abrir Subagentes, Actividad, Archivos o Mensaje"),
+    row("1 / 2 / 3", RADAR, "con un selector abierto y a la vista en el chat: elegir ese botón en vez de abrir la ventana, sin ir al chat («Otra respuesta» y la frase de una peligrosa llevan a la entrada)"),
     row("0", RADAR, "abrir la hoja «Sesión»"),
     row("Home / End", RADAR, "primer o último mensaje del chat"),
     row("Esc", VENTANA, "volver un nivel"),

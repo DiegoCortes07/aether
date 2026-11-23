@@ -3085,8 +3085,11 @@ No key and no click ever authorizes a dangerous action: its phrase is typed by t
 - Keys (keys rule 25): with the input focused and EMPTY, `1`, `2` and `3` choose that button, when the last frame
   showed it (at least one of its cells on screen: `Panel::choices_on_screen`): a digit chooses only what a click
   could. A digit with no button, or whose button is scrolled out of view, or with text already typed, in command mode
-  or with AltGr, is typed text as before. In navigation the digits keep their detail windows: a key that sends a
-  message is never taken from the radar. `y` and `n` still answer a card, wherever the view is, as they always did.
+  or with AltGr, is typed text as before. In navigation, with no detail window open, the same digits choose too (a
+  question is answered where the user is, as `y` and `n` are): «Sí», «No» and an option send and leave the user in
+  the radar, «Otra respuesta» and «Escribir la frase» take them to the input. There a digit with no button on screen
+  (`4`, `0`, `3` of a two-button selector, a button scrolled out of view) still opens its detail window, and `1`–`3`
+  open theirs again once the selector closes. `y` and `n` still answer a card, wherever the view is.
 - Mouse (mouse rule 4, `mouse::act_choosing`): a left click on a button chooses it, whatever the focus, with a
   terminal attached too. The loop asks the chat for the cells the last frame drew each button on (`Panel::buttons`,
   from the same cached layout the selection uses); a click anywhere else in the chat focuses the input as before,

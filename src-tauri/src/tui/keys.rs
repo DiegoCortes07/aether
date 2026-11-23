@@ -35,7 +35,8 @@
 //!    Tab or Enter, then Enter. Every character is still text (S14).
 //!
 //! 9. Detail windows (S4), in navigation focus only: `1`, `2`, `3`, `4` open Subagentes, Actividad, Archivos and Mensaje, and
-//!    `0` the «Sesión» sheet (`Action::Window`). While a window is on screen (`State::window`) Esc goes back one level
+//!    `0` the «Sesión» sheet (`Action::Window`); while the chat shows an open selector, the digits of its buttons
+//!    choose them instead (rule 25). While a window is on screen (`State::window`) Esc goes back one level
 //!    and does nothing else, and Up/Down, `j`/`k`, PageUp/PageDown and Enter act on the window instead of the radar and
 //!    the chat. Input focus, the modal, the command preview and the secret entry keep every key they had: there a digit
 //!    is text, or nothing.
@@ -166,9 +167,11 @@
 //!    typing it and Enter would; one that only gives the input the focus (`Choice::Focus`: «Otra respuesta», and
 //!    «Escribir la frase» of a dangerous card, whose phrase no key ever writes) is `FocusInput`, and nothing is typed.
 //!    A digit with no button (`3` of a two-button selector, `0`, `4`…) or whose button is scrolled out of view, any
-//!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus the digits keep rule 9 (the detail
-//!    windows): a key that sends a message is never taken from the radar. Ctrl+digit is still the jump of rule 17, and
-//!    rule 18's `y` and `n` are what they were.
+//!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus with no detail window
+//!    open the same digits choose too, whatever draft the input keeps: an open question is answered where the user is,
+//!    as rule 18's `y` and `n` are, and `Choice::Focus` takes them to the input as `i` would. There a digit with no
+//!    button on screen keeps rule 9 (the detail windows), which `1`, `2` and `3` get back once the selector closes.
+//!    Ctrl+digit is still the jump of rule 17, and rule 18's `y` and `n` are what they were.
 //!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
@@ -725,6 +728,21 @@ impl State {
         self.history_draft = None;
         self.typing_run = false;
         Some(action)
+    }
+
+    /// Rule 25 in navigation focus: the digit of a button of the chat's open selector that is on screen chooses it,
+    /// whatever draft the input keeps. A button that sends is `Submit` and the user stays in the radar; one that only
+    /// focuses the input takes them there, as `i` would. `None`: no such button on screen, so the key is the radar's.
+    fn radar_choice(&mut self, code: KeyCode) -> Option<Action> {
+        let KeyCode::Char(c) = code else { return None };
+        let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
+        Some(match self.choices.get(button)?.as_ref()? {
+            Choice::Send(text) => Action::Submit(text.clone()),
+            Choice::Focus => {
+                self.focus = Focus::Input;
+                Action::FocusInput
+            }
+        })
     }
 
     /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.
@@ -1419,6 +1437,10 @@ impl State {
             };
             if let Some(answer) = answer {
                 return Action::Submit(answer.to_owned());
+            }
+            // Rule 25 from the radar too: the digit of a button the chat shows chooses it, before rule 9's windows.
+            if let Some(action) = self.radar_choice(key.code) {
+                return action;
             }
         }
         match key.code {

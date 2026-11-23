@@ -2645,11 +2645,14 @@ fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the
     // With text typed, and for a digit with no button, the digit is text.
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 3"), "{said:?}\n{frame}");
-    // From the radar a digit is never a message; a click chooses, once: the answered selector takes no second one.
+    // From the radar the digit of a button on screen sends it too (keys rule 25), and one with no button sends nothing.
     let (frame, said) = selector_run(events(), None, vec![]);
     assert!(said.is_empty());
-    let (_, said) = selector_run(events(), None, vec![Some(press(KeyCode::Char('1')))]);
+    let (_, said) = selector_run(events(), None, vec![None, Some(press(KeyCode::Char('1')))]);
+    assert_eq!(said, ["Publicar ahora"]);
+    let (_, said) = selector_run(events(), None, vec![None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty(), "{said:?}");
+    // A click chooses, once: the answered selector takes no second one.
     let first = frame_cell(&frame, "1  Publicar ahora");
     let (after, said) = selector_run(events(), None, vec![left_press(first), None, None]);
     assert_eq!(said, ["Publicar ahora"]);
