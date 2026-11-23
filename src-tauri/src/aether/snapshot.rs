@@ -94,7 +94,7 @@ impl Snapshot {
                     }
                 }
                 let digests = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    assistant.memory().ok_or_else(|| "unavailable".to_owned())?.agent_digest_status(DigestFilter { source: None, session_id: None, actor_id: None }, 100)
+                    assistant.memory().ok_or_else(|| "unavailable".to_owned())?.agent_digest_status(DigestFilter::all(), 100)
                 })).unwrap_or_else(|_| Err("unavailable".into()));
                 {
                     let mut data = state.data.lock().unwrap_or_else(|e| e.into_inner());

@@ -210,7 +210,7 @@ fn a_hidden_agent_has_no_digest_or_receipt_rows_in_the_open_lists_and_the_others
     failing_digest(&m, "gone");
     failing_digest(&m, "kept");
     m.hide_agent("gone", 5).unwrap();
-    let open = || DigestFilter { source: None, session_id: None, actor_id: None };
+    let open = || DigestFilter::all();
     let status = digest_sessions(m.agent_digest_status(open(), 50).unwrap());
     assert!(!status.is_empty() && status.iter().all(|s| s == "kept"), "{status:?}");
     let failures = digest_sessions(m.agent_digest_last_failure(open(), 50).unwrap());
@@ -226,12 +226,12 @@ fn naming_a_hidden_agent_exactly_still_reads_its_rows_and_nothing_is_erased() {
     let m = Memory::open_in_memory().unwrap();
     stored(&m, "gone");
     m.hide_agent("gone", 5).unwrap();
-    let named = DigestFilter { source: None, session_id: Some("gone"), actor_id: None };
+    let named = DigestFilter { session_id: Some("gone"), ..DigestFilter::all() };
     assert_eq!(m.agent_digest_status(named, 50).unwrap().len(), 1);
     assert_eq!(m.verify_receipts(ReceiptFilter { session_id: Some("gone"), project: None }, 50).unwrap().len(), 1);
     assert_eq!((rows(&m, "agent_digest", "gone"), rows(&m, "verify_receipts", "gone")), (1, 1));
     m.unhide_agent("gone").unwrap();
-    assert_eq!(m.agent_digest_status(DigestFilter { source: None, session_id: None, actor_id: None }, 50).unwrap().len(), 1);
+    assert_eq!(m.agent_digest_status(DigestFilter::all(), 50).unwrap().len(), 1);
 }
 
 #[test]
