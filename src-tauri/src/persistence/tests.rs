@@ -1,6 +1,45 @@
 use super::*;
 use crate::model::Agent;
 
+#[test]
+fn autonomy_slice_metadata_is_scoped_and_rejects_invalid_input() {
+    use super::autonomy_tools::ToolMetadata::*;
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_add_turn("one", "user", "first", 1).unwrap();
+    m.conversation_add_turn("two", "user", "second", 2).unwrap();
+    let one = m.conversation_last_user_turn_id("one").unwrap().unwrap();
+    let two = m.conversation_last_user_turn_id("two").unwrap().unwrap();
+    m.record_turn_tool(one, 10, true, Check("cargo check --lib")).unwrap();
+    m.record_turn_tool(two, 11, false, Other("search")).unwrap();
+    let rows = m.recent_turn_tools("one", usize::MAX).unwrap();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!((r.turn_id, r.ts, r.kind.as_str(), r.tool.as_str(), r.ok, r.summary.as_str(), r.detail.as_str()),
+        (one, 10, "check", "run_command", true, "ok", "cargo check"));
+    assert_eq!(m.record_turn_tool(0, 10, true, Other("search")).unwrap_err(), "turn_id inválido para herramienta");
+    assert!(m.record_turn_tool(two + 1, 10, true, Other("search")).is_err());
+    assert!(m.record_turn_tool(one, u64::MAX, true, Other("search")).is_err());
+    assert!(m.record_turn_tool(one, 10, true, Check("sh -c hidden")).is_err());
+    assert!(m.record_turn_tool(one, 10, true, Read { project: Path::new("."), path: Path::new("src/.env") }).is_err());
+    assert_eq!(m.turn_tools(one).unwrap(), rows);
+    m.conversation_undo("one").unwrap();
+    assert!(m.turn_tools(one).unwrap().is_empty());
+    assert_eq!(m.turn_tools(two).unwrap().len(), 1);
+}
+
+#[test]
+fn autonomy_slice_metadata_caps_rows_per_turn() {
+    use super::autonomy_tools::ToolMetadata::Other;
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_add_turn("one", "user", "first", 1).unwrap();
+    let id = m.conversation_last_user_turn_id("one").unwrap().unwrap();
+    for ts in 0..70 { m.record_turn_tool(id, ts, true, Other("search")).unwrap(); }
+    let rows = m.turn_tools(id).unwrap();
+    assert_eq!(rows.len(), 64);
+    assert_eq!((rows[0].ts, rows[63].ts), (6, 69));
+    assert_eq!(m.recent_turn_tools("one", 2).unwrap(), rows[62..]);
+}
+
 fn ev(session: &str, project: Option<&str>, kind: Kind, ts: u64) -> AgentEvent {
     let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);
     e.project = project.map(str::to_owned);

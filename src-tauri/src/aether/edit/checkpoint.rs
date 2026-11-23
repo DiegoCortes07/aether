@@ -37,6 +37,76 @@ pub(crate) enum RestoreError {
     Io(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DelegationCheckpoint {
+    pub path: PathBuf,
+    before: String,
+    pub after: String,
+    turns: (i64, i64),
+    backup: Vec<u8>,
+}
+
+impl DelegationCheckpoint {
+    fn ready(&self, runner: &dyn Runner, project: &Path) -> Result<PathBuf, String> {
+        use crate::persistence::autonomy_tools::metadata_path;
+        let target = self.unchanged_target(runner, project)?;
+        let path = metadata_path(project, &self.path)?;
+        let index = format!(":{path}");
+        let (code, baseline) = runner.run("git", &["rev-parse".into(), "--verify".into(), index], project)?;
+        let args = ["diff", "--cached", "--quiet", "--", &path].map(str::to_owned);
+        // The index may store LF while the checkpoint stores the exact checkout bytes.
+        // Compare only the known CRLF normalization; do not invoke arbitrary Git filters.
+        let matches_index = code == 0 && (baseline.trim() == self.before || {
+            let before = std::str::from_utf8(&self.backup).map_err(|_| "backup de checkpoint no es texto")?;
+            if before.contains("\r\n") {
+                let args = ["cat-file", "blob", baseline.trim()].map(str::to_owned);
+                runner.run("git", &args, project).is_ok_and(|(code, blob)| code == 0 && blob == before.replace("\r\n", "\n"))
+            } else { false }
+        });
+        if !matches_index || runner.run("git", &args, project)?.0 != 0 {
+            return Err("changed_since_proposal: el archivo del checkpoint cambió".into());
+        }
+        Ok(target)
+    }
+
+    fn unchanged_target(&self, runner: &dyn Runner, project: &Path) -> Result<PathBuf, String> {
+        use crate::persistence::autonomy_tools::metadata_path;
+        let path = metadata_path(project, &self.path)?;
+        let target = paths::validate_existing_file_on_disk(project, &self.path).map_err(|r| r.code())?;
+        if !paths::same_rel_path(Path::new(&path), &self.path) || hash_file(runner, project, &self.path)? != self.after {
+            return Err("changed_since_proposal: el archivo del checkpoint cambió".into());
+        }
+        Ok(target)
+    }
+
+    pub fn restore(&self, runner: &dyn Runner, project: &Path) -> Result<(), String> {
+        let target = self.ready(runner, project)?;
+        patch::write_atomic(&target, &self.backup)
+    }
+
+    pub fn diff(&self, runner: &dyn Runner, project: &Path) -> Result<(String, usize), String> {
+        self.ready(runner, project)?;
+        self.read_diff(runner, project)
+    }
+
+    fn read_diff(&self, runner: &dyn Runner, project: &Path) -> Result<(String, usize), String> {
+        let target = self.unchanged_target(runner, project)?;
+        if !std::fs::metadata(&target).is_ok_and(|m| m.len() <= MAX_BYTES_PER_TURN) { return Err("archivo de checkpoint demasiado grande".into()); }
+        let after = std::fs::read_to_string(target).map_err(|_| "archivo de checkpoint no disponible")?;
+        self.unchanged_target(runner, project)?;
+        let before = std::str::from_utf8(&self.backup).map_err(|_| "backup de checkpoint no es texto")?;
+        let (a, b): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
+        let head = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+        let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+        let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+        let mut diff = format!("--- a/{0}\n+++ b/{0}\n@@ -{1},{2} +{1},{3} @@\n", self.path.display(), head + 1, a.len(), b.len());
+        for (prefix, lines) in [('-', a), ('+', b)] {
+            for line in lines { diff.push(prefix); diff.push_str(line); diff.push('\n'); }
+        }
+        Ok((diff, a.len() + b.len()))
+    }
+}
+
 pub(crate) fn hash_file(runner: &dyn Runner, project: &Path, file: &Path) -> Result<String, String> {
     let raw = file.to_string_lossy();
     // Git for Windows rejects verbatim `\\?\C:\...` prefixes produced by `fs::canonicalize`.
@@ -68,7 +138,15 @@ pub(crate) fn hash_file(runner: &dyn Runner, project: &Path, file: &Path) -> Res
 pub(crate) fn hash_bytes(runner: &dyn Runner, project: &Path, bytes: &[u8]) -> Result<String, String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!("aether-hash-{}-{seq}.tmp", std::process::id()));
+    #[cfg(not(test))]
+    let scratch = std::env::temp_dir();
+    #[cfg(test)]
+    let scratch = {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests");
+        std::fs::create_dir_all(&path).map_err(|_| "no se pudo preparar directorio temporal para hash")?;
+        path
+    };
+    let tmp_path = scratch.join(format!("aether-hash-{}-{seq}-{}.tmp", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::write(&tmp_path, bytes)
         .map_err(|e| format!("no se pudo escribir archivo temporal para hash: {e}"))?;
     let res = hash_file(runner, project, &tmp_path);
@@ -307,6 +385,99 @@ impl CheckpointStore {
         for (_, dir) in turns.into_iter().take(remove_count) {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Latest retained nonempty checkpoint for this conversation and project, even if the tree is now clean.
+    pub(crate) fn latest_turn(&self, conversation: &str, project: &Path) -> Result<Option<i64>, String> {
+        let entries = match std::fs::read_dir(self.root.join(sanitize_segment(conversation)?)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.to_string()),
+        };
+        let mut latest = None;
+        for entry in entries {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let Some(id) = entry.file_name().to_str().and_then(|name| name.parse::<i64>().ok()).filter(|id| *id > 0) else { continue; };
+            if latest.is_some_and(|previous| previous >= id) { continue; }
+            if !entry.file_type().map_err(|err| err.to_string())?.is_dir() { continue; }
+            let path = entry.path().join("manifest.json");
+            let meta = std::fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+            if !meta.is_file() || meta.len() > 64 * 1024 { return Err("checkpoint inválido".into()); }
+            let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+            let manifest: Manifest = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
+            if manifest.turn_id != id { return Err("checkpoint inválido".into()); }
+            if paths::same_rel_path(Path::new(&manifest.project), project) && !manifest.files.is_empty() {
+                latest = Some(id);
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn delegation_checkpoint(&self, runner: &dyn Runner, conversation: &str, project: &Path) -> Result<Option<DelegationCheckpoint>, String> {
+        let plan = self.pending_checkpoint(runner, conversation, project, None)?;
+        if let Some(plan) = &plan { plan.ready(runner, project)?; }
+        Ok(plan)
+    }
+
+    pub(crate) fn pending_diff(&self, runner: &dyn Runner, conversation: &str, project: &Path) -> Result<Option<String>, String> {
+        let owned = self.aether_modified_paths(runner, project, conversation);
+        // If nothing remains owned, still diagnose a stale dirty checkpoint, but never display it.
+        let filter = (!owned.is_empty()).then_some(&owned);
+        let Some(plan) = self.pending_checkpoint(runner, conversation, project, filter)? else { return Ok(None); };
+        if owned.is_empty() {
+            plan.unchanged_target(runner, project)?;
+            return Ok(None);
+        }
+        plan.read_diff(runner, project).map(|(diff, _)| Some(diff))
+    }
+
+    fn pending_checkpoint(&self, runner: &dyn Runner, conversation: &str, project: &Path, owned: Option<&BTreeSet<PathBuf>>) -> Result<Option<DelegationCheckpoint>, String> {
+        let entries = match std::fs::read_dir(self.root.join(sanitize_segment(conversation)?)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("no se pudieron comprobar los checkpoints".into()),
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|_| "no se pudieron comprobar los checkpoints")?;
+            let Some(id) = entry.file_name().to_str().and_then(|s| s.parse::<i64>().ok()) else { continue; };
+            let raw = std::fs::read_to_string(entry.path().join("manifest.json")).map_err(|_| "checkpoint no disponible")?;
+            let manifest: Manifest = serde_json::from_str(&raw).map_err(|_| "checkpoint inválido")?;
+            if manifest.turn_id != id { return Err("checkpoint inválido".into()); }
+            if paths::same_rel_path(Path::new(&manifest.project), project) {
+                candidates.extend(manifest.files.into_iter().map(|f| (id, entry.path(), f)));
+            }
+        }
+        if candidates.is_empty() { return Ok(None); }
+        let dirty = git_modified_paths(runner, project)?;
+        candidates.retain(|(_, _, f)| {
+            let path = Path::new(&f.path);
+            dirty.iter().any(|p| paths::same_rel_path(p, path))
+                && owned.is_none_or(|files| files.iter().any(|p| paths::same_rel_path(p, path)))
+        });
+        candidates.sort_by_key(|(id, _, _)| *id);
+        let Some((latest_id, _, latest)) = candidates.last() else { return Ok(None); };
+        let path = PathBuf::from(&latest.path);
+        if candidates.iter().any(|(_, _, f)| !paths::same_rel_path(Path::new(&f.path), &path)) {
+            return Err("hay varios archivos de checkpoint pendientes; no se pueden restaurar como una sola edición".into());
+        }
+        let mut oldest = candidates.last().unwrap();
+        for earlier in candidates.iter().rev().skip(1) {
+            if earlier.2.hash_after != oldest.2.hash_before { break; }
+            oldest = earlier;
+        }
+        let (first_id, dir, first) = oldest;
+        let root = self.root.canonicalize().map_err(|_| "base de checkpoints no disponible")?;
+        let backup_name = Path::new(sanitize_segment(&first.backup)?);
+        let backup = dir.join(backup_name);
+        if !std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES_PER_TURN)
+            || !std::fs::canonicalize(&backup).is_ok_and(|p| p.starts_with(&root))
+            || hash_file(runner, project, &backup)? != first.hash_before {
+            return Err("backup de checkpoint inválido".into());
+        }
+        let plan = DelegationCheckpoint { path, before: first.hash_before.clone(), after: latest.hash_after.clone(),
+            turns: (*first_id, *latest_id), backup: std::fs::read(backup).map_err(|_| "backup no disponible")? };
+        Ok(Some(plan))
     }
 
     pub(crate) fn preflight_restore_turn(

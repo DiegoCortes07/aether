@@ -2,6 +2,9 @@
 #![allow(dead_code)] // Phase 0 pure module; T0b/Phase 1 wire callers in aether.rs.
 
 pub mod checkpoint;
+pub(crate) mod handoff;
+#[cfg(test)]
+mod handoff_tests;
 pub mod patch;
 pub mod paths;
 pub mod run;

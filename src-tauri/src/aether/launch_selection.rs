@@ -25,6 +25,7 @@ pub(crate) struct Approval {
 pub(super) enum Request {
     Agent { raw: RawProposal, then: Option<Followup>, no_task: bool },
     Mission(Box<dispatch::tools::MissionRequest>),
+    Delegation(Box<autonomy_tools::Delegation>),
 }
 
 impl Request {
@@ -32,6 +33,7 @@ impl Request {
         match self {
             Self::Agent { raw, .. } => (&raw.payload, &raw.launch),
             Self::Mission(m) => (&m.program, &m.launch),
+            Self::Delegation(m) => (&m.mission.program, &m.mission.launch),
         }
     }
 }
@@ -153,10 +155,20 @@ impl Aether {
                 let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[]);
                 (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, parts, expires_at)
             }
-            Request::Mission(m) => {
-                m.launch = launch;
-                self.mission_repo_allowed(&m.plan.repo)?;
-                let op = Op::Dispatch(m.clone());
+            Request::Mission(_) | Request::Delegation(_) => {
+                let op = match request {
+                    Request::Mission(mut m) => {
+                        m.launch = launch;
+                        self.mission_repo_allowed(&m.plan.repo)?;
+                        Op::Dispatch(m)
+                    }
+                    Request::Delegation(mut m) => {
+                        m.mission.launch = launch;
+                        self.delegation_ready(&m, true)?;
+                        Op::Delegate(m)
+                    }
+                    Request::Agent { .. } => unreachable!(),
+                };
                 let what = format!("{}{}", op_summary(&op), op_details(&op));
                 let expires_at = crate::collector::now_ms() + QUESTION_MS;
                 let title = op.kind().into();

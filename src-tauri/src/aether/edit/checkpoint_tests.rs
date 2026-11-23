@@ -64,6 +64,51 @@ fn hash_file_uses_no_filters_so_crlf_only_change_changes_hash() {
 }
 
 #[test]
+fn delegation_checkpoint_restores_raw_bom_and_crlf_with_real_git() {
+    use crate::aether::workspace::Runner;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/aether-autonomy-tests")
+        .join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let runner = SystemRunner;
+    let git = |args: &[&str]| {
+        let (code, out) = runner.run("git", &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), &repo).unwrap();
+        assert_eq!(code, 0, "git {args:?}: {out}");
+        out
+    };
+    git(&["init"]);
+    git(&["config", "core.autocrlf", "true"]);
+    let path = Path::new("sample.txt");
+    let file = repo.join(path);
+    let before = b"\xef\xbb\xbforiginal\r\n";
+    let after = b"\xef\xbb\xbfupdated\r\n";
+    std::fs::write(&file, before).unwrap();
+    git(&["add", "--", "sample.txt"]);
+    git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"]);
+    assert_eq!(git(&["cat-file", "blob", ":sample.txt"]).as_bytes(), b"\xef\xbb\xbforiginal\n");
+    let before_hash = hash_file(&runner, &repo, path).unwrap();
+    assert_ne!(before_hash, git(&["rev-parse", "--verify", ":sample.txt"]).trim());
+    std::fs::write(&file, after).unwrap();
+    let after_hash = hash_file(&runner, &repo, path).unwrap();
+    let store = CheckpointStore::new(root.join("checkpoints"));
+    store.record_before_and_after(&repo, "tui", 1, path, before, before_hash, after_hash).unwrap();
+    let checkpoint = store.delegation_checkpoint(&runner, "tui", &repo).unwrap().unwrap();
+    let (diff, lines) = checkpoint.diff(&runner, &repo).unwrap();
+    assert_eq!(lines, 2);
+    assert!(diff.contains("-\u{feff}original\n") && diff.contains("+\u{feff}updated\n"));
+    let external = b"\xef\xbb\xbfupdated\n";
+    std::fs::write(&file, external).unwrap();
+    assert!(checkpoint.restore(&runner, &repo).unwrap_err().contains("changed_since_proposal"));
+    assert_eq!(std::fs::read(&file).unwrap(), external);
+    std::fs::write(&file, after).unwrap();
+    checkpoint.restore(&runner, &repo).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(store.delegation_checkpoint(&runner, "tui", &repo).unwrap().is_none());
+}
+
+#[test]
 fn checkpoint_backup_restore_and_refuse_on_external_modification() {
     let repo = init_repo("restore", "false");
     let ckpt_root = temp_dir("ckpt_store");
