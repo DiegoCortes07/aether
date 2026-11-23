@@ -465,7 +465,9 @@ impl CheckpointStore {
             return ledger;
         }
 
-        let dirty_paths = git_modified_paths(runner, project);
+        let Ok(dirty_paths) = git_modified_paths(runner, project) else {
+            return ledger;
+        };
         for item in tracked {
             if !dirty_paths
                 .iter()
@@ -554,18 +556,22 @@ impl CheckpointStore {
     }
 }
 
-pub(crate) fn git_modified_paths(runner: &dyn Runner, project: &Path) -> Vec<PathBuf> {
+pub(crate) fn git_modified_paths(
+    runner: &dyn Runner,
+    project: &Path,
+) -> Result<Vec<PathBuf>, String> {
     let args = vec![
         "status".to_owned(),
         "--porcelain=v1".to_owned(),
         "-z".to_owned(),
         "--untracked-files=no".to_owned(),
     ];
-    let Ok((code, out)) = runner.run("git", &args, project) else {
-        return Vec::new();
-    };
-    if code != 0 || out.is_empty() {
-        return Vec::new();
+    let (code, out) = runner.run("git", &args, project)?;
+    if code != 0 {
+        return Err(format!("git status falló (código {code}): {}", out.trim()));
+    }
+    if out.is_empty() {
+        return Ok(Vec::new());
     }
     let sep = if out.contains('\0') { '\0' } else { '\n' };
     let mut paths = Vec::new();
@@ -584,5 +590,5 @@ pub(crate) fn git_modified_paths(runner: &dyn Runner, project: &Path) -> Vec<Pat
         }
         paths.push(PathBuf::from(&rec[3..]));
     }
-    paths
+    Ok(paths)
 }

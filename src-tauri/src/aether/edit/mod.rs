@@ -4,10 +4,13 @@
 pub mod checkpoint;
 pub mod patch;
 pub mod paths;
+pub mod run;
 #[cfg(test)]
 mod checkpoint_tests;
 #[cfg(test)]
 mod patch_tests;
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

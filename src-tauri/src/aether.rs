@@ -2405,7 +2405,9 @@ impl Aether {
             .map(|s| s.reconstruct_ledger(&*self.runner, &project, &conversation))
             .unwrap_or_default();
 
-        let modified = edit::checkpoint::git_modified_paths(&*self.runner, &project);
+        let Ok(modified) = edit::checkpoint::git_modified_paths(&*self.runner, &project) else {
+            return refuse_audited("read_only", &[canon_rel_str], 0, edit::Reason::DirtyTree, None);
+        };
         let user_dirty: std::collections::BTreeSet<PathBuf> = modified
             .into_iter()
             .filter(|p| {

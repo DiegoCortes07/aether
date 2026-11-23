@@ -239,3 +239,17 @@ fn reconstruct_ledger_accumulates_survives_restart_and_drops_on_commit_or_discar
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&ckpt_root);
 }
+
+#[test]
+fn git_modified_paths_fails_closed_when_git_status_fails() {
+    struct FailingRunner;
+    impl crate::aether::workspace::Runner for FailingRunner {
+        fn run(&self, _program: &str, _args: &[String], _cwd: &Path) -> Result<(i32, String), String> {
+            Ok((128, "fatal: Unable to create '.git/index.lock': File exists.".to_owned()))
+        }
+    }
+
+    let err = super::checkpoint::git_modified_paths(&FailingRunner, Path::new("."))
+        .expect_err("git status failure must fail closed");
+    assert!(err.contains("git status falló"), "{err}");
+}

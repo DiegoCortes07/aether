@@ -63,10 +63,20 @@ const CARGO: &[Opt] = &[
     ("--features", None), ("-F", None), ("--all-features", None), ("--no-default-features", None), ("--exclude", None), ("--no-fail-fast", None),
     ("--manifest-path", None), ("-j", None), ("--jobs", None), ("-q", None), ("--quiet", None),
 ];
+const CARGO_CHECK: &[Opt] = &[
+    ("--offline", None), ("--locked", None), ("--frozen", None), ("--release", None), ("-r", None), ("--workspace", None), ("-p", None),
+    ("--package", None), ("--lib", None), ("--bins", None), ("--bin", None), ("--tests", None), ("--test", None), ("--doc", None),
+    ("--all-targets", None), ("--features", None), ("-F", None), ("--all-features", None), ("--no-default-features", None), ("--exclude", None),
+    ("--no-fail-fast", None), ("--manifest-path", None), ("-j", None), ("--jobs", None), ("-q", None), ("--quiet", None),
+];
 /// What `cargo test` passes on to the test harness after `--`.
 const CARGO_AFTER: &[Opt] = &[
     ("--exact", None), ("--nocapture", None), ("--test-threads", None), ("--ignored", None), ("--include-ignored", None), ("--skip", None),
     ("--show-output", None), ("--quiet", None), ("-q", None),
+];
+/// Read-only lint-level flags `cargo clippy` accepts after `--` (never `--fix`).
+const CLIPPY_AFTER: &[Opt] = &[
+    ("-D", None), ("-W", None), ("-A", None), ("-F", None), ("--deny", None), ("--warn", None), ("--allow", None), ("--forbid", None),
 ];
 const NODE: &[Opt] = &[
     ("--test-name-pattern", None), ("--test-skip-pattern", None), ("--test-only", None), ("--test-concurrency", None), ("--test-timeout", None),
@@ -91,6 +101,19 @@ const DOTNET: &[Opt] = &[
     ("-v", Some(VERBOSITY)), ("--verbosity", Some(VERBOSITY)),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Verify,
+    Aether,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoSub {
+    Test,
+    Check,
+    Clippy,
+}
+
 /// The fixed words that must follow the program.
 fn fixed(program: Program) -> &'static [&'static str] {
     match program {
@@ -100,22 +123,39 @@ fn fixed(program: Program) -> &'static [&'static str] {
     }
 }
 
+fn cargo_sub(word: Option<&str>, scope: Scope) -> Option<CargoSub> {
+    match (scope, word) {
+        (_, Some("test")) => Some(CargoSub::Test),
+        (Scope::Aether, Some("check")) => Some(CargoSub::Check),
+        (Scope::Aether, Some("clippy")) => Some(CargoSub::Clippy),
+        _ => None,
+    }
+}
+
 /// The options a runner accepts, before and after its `--` (where it has one).
-fn options(program: Program, after_separator: bool) -> &'static [Opt] {
-    match (program, after_separator) {
-        (Program::Cargo, false) => CARGO,
-        (Program::Cargo, true) => CARGO_AFTER,
-        (Program::Npm | Program::Pnpm, false) => NPM,
-        (Program::Npm | Program::Pnpm, true) => SCRIPT_AFTER,
-        (Program::Node, _) => NODE,
-        (Program::Pytest, _) => PYTEST,
-        (Program::Go, _) => GO,
-        (Program::Dotnet, _) => DOTNET,
+fn options(program: Program, cargo_sub: Option<CargoSub>, after_separator: bool) -> &'static [Opt] {
+    match (program, cargo_sub, after_separator) {
+        (Program::Cargo, Some(CargoSub::Check | CargoSub::Clippy), false) => CARGO_CHECK,
+        (Program::Cargo, Some(CargoSub::Clippy), true) => CLIPPY_AFTER,
+        (Program::Cargo, _, false) => CARGO,
+        (Program::Cargo, _, true) => CARGO_AFTER,
+        (Program::Npm | Program::Pnpm, _, false) => NPM,
+        (Program::Npm | Program::Pnpm, _, true) => SCRIPT_AFTER,
+        (Program::Node, _, _) => NODE,
+        (Program::Pytest, _, _) => PYTEST,
+        (Program::Go, _, _) => GO,
+        (Program::Dotnet, _, _) => DOTNET,
     }
 }
 
 /// Whether a runner has a `--` that hands the rest to what it runs.
-fn has_separator(program: Program) -> bool { matches!(program, Program::Cargo | Program::Npm | Program::Pnpm) }
+fn has_separator(program: Program, cargo_sub: Option<CargoSub>) -> bool {
+    match program {
+        Program::Cargo => !matches!(cargo_sub, Some(CargoSub::Check)),
+        Program::Npm | Program::Pnpm => true,
+        _ => false,
+    }
+}
 
 fn program_of(word: &str) -> Option<Program> {
     [Program::Cargo, Program::Node, Program::Npm, Program::Pnpm, Program::Pytest, Program::Go, Program::Dotnet].into_iter().find(|p| p.name() == word)
@@ -158,6 +198,16 @@ fn check_value(arg: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn check(command: &str) -> Result<Checked, String> {
+    check_with_scope(command, Scope::Verify)
+}
+
+/// AETHER command allowlist: everything `check` accepts plus `cargo check` and `cargo clippy` (read-only).
+pub fn check_aether(command: &str) -> Result<Checked, String> {
+    check_with_scope(command, Scope::Aether)
+        .map_err(|why| format!("solo comandos de verificación permitidos: {why}"))
+}
+
+fn check_with_scope(command: &str, scope: Scope) -> Result<Checked, String> {
     if command.chars().count() > MAX_COMMAND_CHARS {
         return Err(format!("el comando es demasiado largo (máximo {MAX_COMMAND_CHARS} caracteres)"));
     }
@@ -173,15 +223,27 @@ pub fn check(command: &str) -> Result<Checked, String> {
         return Err(format!("`{}` no está en la lista de ejecutores permitidos (cargo, node, npm, pnpm, pytest, go, dotnet)", first.chars().take(40).collect::<String>()));
     };
     let rest = &words[1..];
-    let fixed = fixed(program);
-    if rest.len() < fixed.len() || rest[..fixed.len()] != *fixed {
-        let expected = if fixed.is_empty() { program.name().to_string() } else { format!("{} {}", program.name(), fixed.join(" ")) };
-        return Err(format!("solo se admite `{expected}` con argumentos sencillos"));
-    }
+    let (fixed_len, sub) = if program == Program::Cargo {
+        let Some(sub) = cargo_sub(rest.first().copied(), scope) else {
+            let expected = match scope {
+                Scope::Verify => "solo se admite `cargo test` con argumentos sencillos",
+                Scope::Aether => "solo se admite `cargo test`, `cargo check` o `cargo clippy` con argumentos sencillos",
+            };
+            return Err(expected.to_string());
+        };
+        (1, Some(sub))
+    } else {
+        let fixed = fixed(program);
+        if rest.len() < fixed.len() || rest[..fixed.len()] != *fixed {
+            let expected = if fixed.is_empty() { program.name().to_string() } else { format!("{} {}", program.name(), fixed.join(" ")) };
+            return Err(format!("solo se admite `{expected}` con argumentos sencillos"));
+        }
+        (fixed.len(), None)
+    };
     if rest.len() > MAX_ARGS {
         return Err(format!("demasiados argumentos (máximo {MAX_ARGS})"));
     }
-    let extra = &rest[fixed.len()..];
+    let extra = &rest[fixed_len..];
     let mut after_separator = false;
     let mut i = 0;
     while i < extra.len() {
@@ -191,7 +253,7 @@ pub fn check(command: &str) -> Result<Checked, String> {
             return Err(format!("un argumento es demasiado largo (máximo {MAX_ARG_CHARS} caracteres)"));
         }
         if arg == "--" {
-            if !has_separator(program) || after_separator {
+            if !has_separator(program, sub) || after_separator {
                 return Err("`--` no se admite aquí".to_string());
             }
             after_separator = true;
@@ -211,7 +273,7 @@ pub fn check(command: &str) -> Result<Checked, String> {
             Some((name, value)) => (name, Some(value)),
             None => (arg, None),
         };
-        let Some((_, values)) = options(program, after_separator).iter().find(|(known, _)| *known == name) else {
+        let Some((_, values)) = options(program, sub, after_separator).iter().find(|(known, _)| *known == name) else {
             return Err(format!("la opción `{}` no está permitida para `{}`", name.chars().take(40).collect::<String>(), program.name()));
         };
         if let Some(allowed) = values {
