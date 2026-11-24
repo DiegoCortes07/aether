@@ -1814,7 +1814,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true };
+    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
@@ -1822,7 +1822,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
 
 fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::LaunchOptions, recommended: Option<Recommended>, in_words: bool) -> super::tools::MissionRequest {
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words }
+    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None }
 }
 
 fn options(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {

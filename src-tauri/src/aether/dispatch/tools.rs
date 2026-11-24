@@ -46,6 +46,33 @@ pub(crate) struct MissionRequest {
     /// No launch choice is shown for this request (the desktop): its card is the only place the recommendation is
     /// seen, so it also says that the answer may name another model, effort or profile.
     pub in_words: bool,
+    /// A mission with a handoff: what it is asked and why, from the handoff's brief. Its `task` only points to the file.
+    pub motive: Option<Motive>,
+}
+
+/// What a mission with a handoff is asked (the handoff's objective) and why (its context).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Motive {
+    pub objective: String,
+    pub why: String,
+}
+
+/// Characters kept of a mission's objective and of its reason: what a handoff section keeps.
+const MOTIVE_CHARS: usize = 480;
+
+/// The mission as AETHER records it at the launch and explains it later: what it was asked (the handoff's objective,
+/// else the task typed to the agent without AETHER's closing line) and why (the handoff's context; a typed task has none).
+fn brief_of(m: &MissionRequest, created_ms: u64) -> crate::persistence::MissionBrief {
+    let typed = m.task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).unwrap_or(&m.task);
+    let (objective, why) = match &m.motive {
+        Some(motive) => (motive.objective.as_str(), Some(motive.why.as_str())),
+        None => (typed, None),
+    };
+    crate::persistence::MissionBrief {
+        id: m.id.clone(), created_ms, slug: m.plan.slug.clone(), branch: m.plan.branch.clone(),
+        worktree: m.plan.path.to_string_lossy().into_owned(),
+        objective: clean(objective, MOTIVE_CHARS), why: why.map(|w| clean(w, MOTIVE_CHARS)).filter(|w| !w.is_empty()),
+    }
 }
 
 impl MissionRequest {
@@ -387,7 +414,7 @@ impl Aether {
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
         let task = if brief.is_none() { with_finish(task) } else { task };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing };
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
@@ -437,14 +464,18 @@ impl Aether {
             }
         };
         self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
+        let started_ms = now_ms();
         {
             let mut missions = self.missions.lock().unwrap();
-            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms: now_ms(), settled: None, merged: None, discarded: false });
+            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, merged: None, discarded: false });
             while missions.len() > MAX_KEPT {
                 let Some(i) = missions.iter().position(|x| x.settled.is_some()) else { break };
                 missions.remove(i);
             }
         }
+        // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
+        // a store that cannot take the row never undoes a launch that already happened.
+        if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         let delivered = Arc::new(AtomicBool::new(false));

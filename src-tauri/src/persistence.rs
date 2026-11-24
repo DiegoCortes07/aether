@@ -34,6 +34,10 @@ pub use hidden::{DeleteReport, Hidden, HiddenAgent, read_hidden_ids};
 pub(crate) mod ledger;
 #[cfg(test)]
 mod ledger_tests;
+pub(crate) mod missions;
+#[cfg(test)]
+mod missions_tests;
+pub use missions::MissionBrief;
 pub(crate) mod spend;
 #[cfg(test)]
 mod spend_tests;
@@ -135,6 +139,15 @@ CREATE TABLE IF NOT EXISTS aether_roots (
 CREATE TABLE IF NOT EXISTS aether_launch_folders (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aether_mission_briefs (
+  mission_id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  slug TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  worktree TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  why TEXT
 );
 CREATE TABLE IF NOT EXISTS decision_ledger (
   reference TEXT PRIMARY KEY,
@@ -980,12 +993,13 @@ impl Memory {
         Ok(removed)
     }
 
-    /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation) and live counters.
+    /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation), the
+    /// recorded missions and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

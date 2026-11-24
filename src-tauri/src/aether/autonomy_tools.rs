@@ -102,6 +102,9 @@ impl Aether {
             let checkpoint = self.pending_delegation_checkpoint(conversation.as_deref(), &project)?;
             let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
             let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
+            // The agent is typed only a pointer to the handoff, which is never read back: what it is asked and why are
+            // kept with the mission, so AETHER can say them later (handoff dc46ac).
+            let motive = super::dispatch::tools::Motive { objective: brief.objective.clone(), why: brief.context.clone() };
             let handoff = match turn {
                 Some(turn) => {
                     let memory = self.assistant.memory().ok_or("memoria no disponible")?;
@@ -131,6 +134,7 @@ impl Aether {
                 return Err("ruta de handoff no válida para la tarea".into());
             }
             op.mission.task = task;
+            op.mission.motive = Some(motive);
             self.delegation_ready(&op, true)?;
             Ok(op)
         };
