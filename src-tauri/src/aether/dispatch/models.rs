@@ -5,6 +5,10 @@
 //! docs/aether-dispatch.md): Opus designs and orchestrates, Sonnet writes code, Haiku explores cheaply; Astra is the
 //! rigorous backend and Terra the cheap coder, Luna explores; Hydrogen (Gemini through agy) is for fast docs and
 //! searches. A model is only ever suggested when the static catalog (`assistant::models`) lists it.
+//!
+//! Gentle Shell profiles follow docs/aether-agent-routing-decisions.md: `opus-sonnet-deepseek` by default,
+//! `claude-gemini` for high risk and diff review, `opus-deepseek-fleet` for long sessions and documentation, each with
+//! the derivation by remaining quota the document lists.
 use super::router::{fold, Kind};
 use crate::aether::quota::QuotaRemaining;
 use crate::assistant::models;
@@ -13,16 +17,33 @@ use crate::terminal::gentle_profiles::ProfileInfo;
 
 /// What the work asks of the model, beyond the kind of task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role { Design, Explore, Docs, Code(Kind) }
+pub enum Role { Design, Explore, Docs, Review, HighRisk, LongSession, Code(Kind) }
 
 const DESIGN: &[&str] = &["arquitectura", "arquitecto", "architecture", "orquesta", "orquestar", "orquestacion", "planifica", "planificar", "estrategia", "especificacion", "spec"];
 const EXPLORE: &[&str] = &["explora", "explorar", "exploracion", "explore", "inspecciona", "inspeccionar", "reconocimiento", "mapea", "mapear"];
 
-/// The role of a task: design and exploration words first, otherwise what its kind says.
+/// Words that make backend work high risk: concurrency, persisted data, security (docs/aether-agent-routing-decisions.md).
+const HIGH_RISK: &[&str] = &[
+    "concurrencia", "concurrency", "concurrente", "deadlock", "mutex", "seguridad", "security", "permisos", "permissions",
+    "credenciales", "credentials", "secretos", "secrets", "autenticacion", "auth", "migracion", "migraciones", "migration",
+    "persistencia", "persistidos",
+];
+
+/// The role of a task: design and exploration words first, then what its kind says. A review is a review; backend work
+/// and refactors that name concurrency, persisted data or security are high risk; a refactor is a long session.
 pub fn role(task: &str, kind: Kind) -> Role {
     let text = fold(task);
     let has = |list: &[&str]| text.split(|c: char| !c.is_alphanumeric()).any(|w| list.contains(&w));
-    if has(DESIGN) { Role::Design } else if has(EXPLORE) { Role::Explore } else if kind == Kind::Docs { Role::Docs } else { Role::Code(kind) }
+    if has(DESIGN) { return Role::Design; }
+    if has(EXPLORE) { return Role::Explore; }
+    match kind {
+        Kind::Review => Role::Review,
+        Kind::Backend | Kind::Refactor if has(HIGH_RISK) => Role::HighRisk,
+        Kind::Refactor => Role::LongSession,
+        Kind::Docs => Role::Docs,
+        Kind::Search => Role::Explore,
+        other => Role::Code(other),
+    }
 }
 
 /// A suggestion for the launch: a model, or a Gentle Shell profile, and why.
@@ -38,26 +59,58 @@ fn model(engine: &str, name: &str, why: &str) -> Advice {
     Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}") }
 }
 
-/// The profiles to try for a role, best first (docs/aether-gentle-shell-profiles.md, "Catálogo detallado").
+/// The profiles to try for a role, best first. The lists are the "Gentle Shell profile by available quota" tables of
+/// docs/aether-agent-routing-decisions.md (the catalog is docs/aether-gentle-shell-profiles.md); the first one whose
+/// providers all have quota left wins, so each list is also the derivation order.
 fn preferred_profiles(role: Role) -> (&'static [&'static str], &'static str) {
     match role {
         Role::Design => (
             &["opus-sonnet-deepseek", "claude-gemini", "openai-gemini", "deepseek-gemini", "solo-gemini"],
             "Opus diseña y Sonnet o Gemini programan, con subagentes multi-proveedor",
         ),
-        Role::Explore | Role::Docs => (
+        Role::Explore => (
             &["opus-deepseek-fleet", "deepseek-only", "deepseek-gemini", "solo-gemini", "claude-gemini", "openai-gemini"],
             "consulta o exploración larga al coste mínimo",
         ),
-        Role::Code(Kind::Backend) => (
-            &["opus-sonnet-deepseek", "astra-deepseek-hybrid", "claude-gemini", "openai-gemini", "deepseek-gemini", "solo-gemini"],
-            "backend riguroso: Opus o Astra al mando con subagentes multi-proveedor",
+        // Two judges of different families: Gemini 4 Neon and Opus 5.5. The two Anthropic + OpenAI rows of the
+        // document cannot be told apart by quota alone, so the first one saved wins.
+        Role::Review | Role::HighRisk => (
+            &["claude-gemini", "openai-anthropic-latest", "opus-sol-cross", "openai-gemini", "deepseek-gemini", "solo-gemini"],
+            if role == Role::Review { "revisión de un diff: dos jueces de familias distintas (Neon y Opus)" } else { "alto riesgo (concurrencia, datos persistidos o seguridad): verificación con dos familias de modelos" },
+        ),
+        Role::LongSession | Role::Docs => (
+            &[
+                "opus-deepseek-fleet", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced", "opus-terra-economy",
+                "astra-terra-balanced", "deepseek-only", "solo-gemini",
+            ],
+            if role == Role::Docs { "documentación o presentaciones: sesión larga de un hilo al coste mínimo" } else { "sesión larga de un solo hilo: Opus orquesta y DeepSeek absorbe el trabajo" },
         ),
         Role::Code(_) => (
-            &["opus-sonnet-deepseek", "opus-terra-deepseek", "claude-gemini", "openai-gemini", "deepseek-gemini", "solo-gemini"],
-            "feature nueva: Opus diseña, Sonnet, Terra o Gemini programan",
+            &[
+                "opus-sonnet-deepseek", "opus-terra-deepseek", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced",
+                "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "solo-gemini",
+            ],
+            "trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan",
         ),
     }
+}
+
+/// Profiles that are the cheap version of their family and keep working while a provider is only low (under 15 %):
+/// `opus-terra-*` only needs Opus to talk, and `sol-deepseek-economy` is what the document picks when OpenAI is low.
+/// They are skipped only when that provider is out. The rest need every provider above the low threshold.
+const LOW_QUOTA_OK: &[(&str, Agent)] = &[
+    ("opus-terra-deepseek", Agent::Claude),
+    ("opus-terra-economy", Agent::Claude),
+    ("sol-deepseek-economy", Agent::Codex),
+];
+
+/// Whether `agent` rules `profile` out: low or out, or only out for the profiles of [`LOW_QUOTA_OK`].
+fn blocks(profile: &ProfileInfo, agent: Agent, quota: &QuotaRemaining) -> bool {
+    let name = crate::terminal::gentle_profiles::canonical_name(&profile.name);
+    if LOW_QUOTA_OK.contains(&(name, agent)) {
+        return quota.remaining(agent).is_some_and(|pct| pct <= 0.0);
+    }
+    quota.is_exhausted(agent)
 }
 
 /// Providers a Gentle Shell profile relies on, from its canonical name and orchestrator/worker models.
@@ -131,18 +184,20 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
     match program {
         "claude" => match role {
             Role::Design => model("claude", "claude-opus-5-5", "diseño y orquestación"),
+            Role::Review | Role::HighRisk | Role::LongSession => model("claude", "claude-opus-5-5", "revisión, alto riesgo y sesiones largas piden el modelo más fuerte"),
             Role::Explore | Role::Docs => model("claude", "claude-haiku-5-5", "exploración y documentación baratas"),
             Role::Code(_) => model("claude", "claude-sonnet-5-5", "programar"),
         },
         "codex" => match role {
-            Role::Design | Role::Code(Kind::Backend) => model("openai", "gpt-6-astra", "backend riguroso y diseño"),
+            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Code(Kind::Backend) => model("openai", "gpt-6-astra", "backend riguroso, revisión y diseño"),
             Role::Explore | Role::Docs => model("openai", "gpt-6-luna", "exploración barata"),
             Role::Code(_) => model("openai", "gpt-6.1-terra", "escribir código barato"),
         },
         "agy" => match role {
             Role::Docs => model("agy", "gemini-4-hydrogen-medium", "documentación y búsquedas rápidas"),
             Role::Explore => model("agy", "gemini-4-hydrogen-low", "exploración rápida"),
-            Role::Design | Role::Code(_) => model("agy", "gemini-4-argon-high", "trabajo de código con Gemini"),
+            Role::Review => model("agy", "gemini-4-neon-xhigh", "revisión de un diff con Gemini 4 Neon al máximo"),
+            Role::Design | Role::HighRisk | Role::LongSession | Role::Code(_) => model("agy", "gemini-4-neon-high", "trabajo de código con Gemini 4 Neon"),
         },
         "gentle-shell" => {
             if profiles.is_empty() {
@@ -155,7 +210,7 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
             for candidate_name in wanted {
                 let Some(profile) = profiles.iter().find(|p| p.name == *candidate_name) else { continue };
                 let providers = profile_providers(profile);
-                let exhausted: Vec<Agent> = providers.iter().copied().filter(|a| quota.is_exhausted(*a)).collect();
+                let exhausted: Vec<Agent> = providers.iter().copied().filter(|a| blocks(profile, *a, quota)).collect();
                 if exhausted.is_empty() {
                     chosen = Some(profile);
                     break;

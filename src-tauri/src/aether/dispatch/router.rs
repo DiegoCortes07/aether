@@ -1,16 +1,19 @@
 //! Which agent fits a task. Pure: the task text and the programs the host reports go in, a suggestion comes out.
 //! The user always has the last word (ADR-02: "el usuario elige y Aether sugiere").
 //!
-//! The rule of thumb (odd/tasks/aether-dispatch.md, S1): Claude Code for interface work (UI, TUI, frontend),
-//! Gentle Shell and then Codex for rigorous backend work (TDD, Rust, APIs), Antigravity (agy) for documentation and
-//! quick searches. Only programs the host can actually start are suggested; when the ideal one is missing the next
-//! one in that kind's order is used, and the reason says so.
+//! The chains are the ones decided on 2026-11-23 (docs/aether-agent-routing-decisions.md): Gentle Shell and Claude
+//! Code always come first (which of the two depends on the kind of work), Antigravity (agy) is third, Codex is fourth
+//! and OpenCode is last. Only programs the host can actually start are suggested; when the ideal one is missing the
+//! next one in that kind's chain is used, and the reason says so.
+//!
+//! "Available" here means the program can be started (`spawnable`), not that its subscription is active; whether the
+//! router should also look at the remaining quota is an open question (see docs/aether-dispatch.md).
 use crate::assistant::actions::spawnable;
 use crate::terminal::protocol::ProgramInfo;
 
 /// What kind of work a task is, as far as its words tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Frontend, Backend, Docs, General }
+pub enum Kind { Frontend, Backend, Refactor, Docs, Search, Review, General }
 
 /// A suggested program and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,24 +37,36 @@ const FRONTEND: &[&str] = &[
 const BACKEND: &[&str] = &[
     "tdd", "test", "tests", "prueba", "pruebas", "rust", "cargo", "crate", "backend", "back", "api", "servidor",
     "server", "endpoint", "sql", "sqlite", "migracion", "concurrencia", "riguroso", "rigurosa", "parser", "tauri",
-    "database", "refactor", "refactoriza", "unitarias", "integracion",
+    "database", "unitarias", "integracion",
 ];
+const REFACTOR: &[&str] = &["refactor", "refactoriza", "refactorizar", "refactorizacion", "refactorizaciones"];
+const REVIEW: &[&str] = &["revisa", "revisar", "revision", "review", "diff", "juzga", "juzgar", "audita", "auditar", "auditoria"];
 const DOCS: &[&str] = &[
-    "doc", "docs", "documenta", "documentar", "documentacion", "readme", "busca", "buscar", "busqueda", "encuentra",
-    "investiga", "investigar", "resume", "resumen", "explica", "explicar", "markdown", "search", "find", "research",
-    "document", "documentation", "summarize", "donde",
+    "doc", "docs", "documenta", "documentar", "documentacion", "readme", "resume", "resumen", "explica", "explicar",
+    "markdown", "document", "documentation", "summarize", "presentacion", "presentaciones", "slides", "deck", "pptx",
+];
+const SEARCH: &[&str] = &[
+    "busca", "buscar", "busqueda", "encuentra", "investiga", "investigar", "search", "find", "research", "donde",
 ];
 /// Words that name the interface outright count twice: "una TUI en Rust con tests" is still TUI work.
 const FRONTEND_STRONG: &[&str] = &["ui", "tui", "frontend", "interfaz", "interface"];
+/// Words that ask for a review count twice too: "revisa los tests del backend" is a review, not backend work.
+const REVIEW_STRONG: &[&str] = &["revisa", "revisar", "revision", "review", "diff", "juzga", "juzgar"];
 /// Phrases of more than one word.
 const BACKEND_PHRASES: &[&str] = &["base de datos"];
 
+/// The chain of each kind, best first (docs/aether-agent-routing-decisions.md, "Agent chains per task"). Gentle Shell
+/// and Claude Code come first, Codex fourth and OpenCode last; the chains of documentation, quick search and review
+/// stop where the decision stops (a program outside the chain is only used when nothing in it can start).
 fn order(kind: Kind) -> &'static [&'static str] {
     match kind {
-        Kind::Frontend => &["claude", "opencode", "codex", "gentle-shell", "agy"],
-        Kind::Backend => &["gentle-shell", "codex", "claude", "opencode", "agy"],
-        Kind::Docs => &["agy", "claude", "opencode", "codex", "gentle-shell"],
-        Kind::General => &["claude", "codex", "gentle-shell", "opencode", "agy"],
+        Kind::Frontend => &["claude", "gentle-shell", "agy", "codex", "opencode"],
+        Kind::Backend | Kind::Refactor => &["gentle-shell", "claude", "agy", "codex", "opencode"],
+        Kind::Docs => &["claude", "gentle-shell", "agy", "codex"],
+        Kind::Search => &["claude", "agy"],
+        Kind::Review => &["gentle-shell", "claude", "agy", "codex"],
+        // Not in the decision table: the same rules (Claude first, Gentle Shell second, Codex fourth, OpenCode last).
+        Kind::General => &["claude", "gentle-shell", "agy", "codex", "opencode"],
     }
 }
 
@@ -79,24 +94,36 @@ pub(crate) fn fold(text: &str) -> String {
     }).collect()
 }
 
-/// The kind with the most matching words. Ties go to the interface first (a TUI in Rust is still a TUI), then to
-/// the backend (rigor over speed); documentation wins only on its own.
+/// The kind with the most matching words. Ties go to the interface first (a TUI in Rust is still a TUI), then to a
+/// review, a refactor and the backend (rigor over speed); documentation and search win only on their own.
 pub fn classify(task: &str) -> Kind {
     let text = fold(task);
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let count = |list: &[&str]| words.iter().filter(|w| list.contains(w)).count();
-    let front = count(FRONTEND) + count(FRONTEND_STRONG);
     let back = count(BACKEND) + BACKEND_PHRASES.iter().filter(|p| text.contains(*p)).count();
-    let docs = count(DOCS);
-    if front == 0 && back == 0 && docs == 0 { return Kind::General; }
-    if front >= back && front >= docs { Kind::Frontend } else if back >= docs { Kind::Backend } else { Kind::Docs }
+    // Declaration order is the tie-break order. `max_by_key` keeps the last maximum, so it scans the list reversed.
+    let scores = [
+        (Kind::Frontend, count(FRONTEND) + count(FRONTEND_STRONG)),
+        (Kind::Review, count(REVIEW) + count(REVIEW_STRONG)),
+        (Kind::Refactor, count(REFACTOR)),
+        (Kind::Backend, back),
+        (Kind::Docs, count(DOCS)),
+        (Kind::Search, count(SEARCH)),
+    ];
+    match scores.iter().rev().max_by_key(|(_, n)| *n) {
+        Some((kind, n)) if *n > 0 => *kind,
+        _ => Kind::General,
+    }
 }
 
 fn why(kind: Kind) -> &'static str {
     match kind {
         Kind::Frontend => "el encargo es de interfaz (UI, TUI o frontend)",
         Kind::Backend => "el encargo es de backend riguroso (TDD, Rust, API o pruebas)",
-        Kind::Docs => "el encargo es de documentación o búsqueda rápida",
+        Kind::Refactor => "el encargo es un refactor grande",
+        Kind::Docs => "el encargo es de documentación o presentaciones",
+        Kind::Search => "el encargo es una búsqueda rápida",
+        Kind::Review => "el encargo es revisar un diff",
         Kind::General => "el encargo es general y no indica un tipo de trabajo concreto",
     }
 }

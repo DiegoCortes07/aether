@@ -114,9 +114,31 @@ and idle time as observations, not execution evidence.
 |---------|------------------------|--------------------------|--------------------|---------------|-------------|
 | Claude Code | Opus 5.5 | Sonnet 5.5 | Sonnet 5.5 | Haiku 5.5 | Haiku 5.5 |
 | Codex | Astra | Astra | Terra | Luna | Luna |
-| Antigravity | Gemini 4 Argon (high) | Argon (high) | Argon (high) | Hydrogen (medium) | Hydrogen (low) |
+| Antigravity | Gemini 4 Neon (high) | Neon (high) | Neon (high) | Hydrogen (medium) | Hydrogen (low) |
 | OpenCode | no catalog: its configured model | | | | |
-| Gentle Shell | profile `opus-sonnet-deepseek` | `opus-sonnet-deepseek`, then `astra-deepseek-hybrid` | `opus-sonnet-deepseek`, then `opus-terra-deepseek` | `opus-deepseek-fleet`, then `deepseek-only` | same as docs |
+| Gentle Shell | profile `opus-sonnet-deepseek` | `opus-sonnet-deepseek` | `opus-sonnet-deepseek` | `opus-deepseek-fleet` | `opus-deepseek-fleet`, then `deepseek-only` |
+
+Three more roles come from the kind of task (`dispatch/router.rs`) and its words (decisions of 2026-11-23, `docs/aether-agent-routing-decisions.md`):
+
+| Role | When | Claude Code | Codex | Antigravity | Gentle Shell profile |
+|------|------|-------------|-------|-------------|----------------------|
+| Diff review | review words (revisa, review, diff, juzga) | Opus 5.5 | Astra | Neon (xhigh) | `claude-gemini` |
+| High risk | backend work or a refactor that names concurrency, persisted data (migración, persistencia) or security (seguridad, permisos, credenciales) | Opus 5.5 | Astra | Neon (high) | `claude-gemini` |
+| Long session | a refactor with none of those words; documentation also uses the fleet profile | Opus 5.5 | Astra | Neon (high) | `opus-deepseek-fleet` |
+
+Quick search (a `Search` kind) is the exploration role: Claude Code with Haiku, or agy with Hydrogen (low).
+
+### Gentle Shell profile by remaining quota
+
+The profile is the first one of its list that is saved and whose providers all have quota left (`models::preferred_profiles`, `advise_with_quota`). A provider with 15 % or less remaining is low (`quota::LOW_QUOTA_PERCENT`) and rules a profile out, except for the cheap profiles that keep working while it is only low: `opus-terra-deepseek` and `opus-terra-economy` with Anthropic, `sol-deepseek-economy` with OpenAI. Those are ruled out only when the provider is out (0 %). A provider with no reading is never ruled out.
+
+| Work | Order tried |
+|------|-------------|
+| Normal (code) | `opus-sonnet-deepseek`, `opus-terra-deepseek`, `astra-deepseek-hybrid`, `sol-deepseek-economy`, `opus-sonnet-balanced`, `opus-terra-economy`, `astra-terra-balanced`, `deepseek-only`, `solo-gemini` |
+| High risk and diff review | `claude-gemini`, `openai-anthropic-latest`, `opus-sol-cross`, `openai-gemini`, `deepseek-gemini`, `solo-gemini` |
+| Long session and docs | `opus-deepseek-fleet`, then the order of normal work from `astra-deepseek-hybrid` on |
+
+The two rows of the decisions that need Anthropic and OpenAI without Gemini (`openai-anthropic-latest` when Gemini is low, `opus-sol-cross` when there is no Gemini or DeepSeek) cannot be told apart by quota, so the first one that is saved wins. Not done: low-usage mode (only when the user asks for it explicitly) and the checks of `profiles.json` for the `astra-*` profiles (pending task 4 of the decisions).
 
 Gentle Shell only gets a profile that is really saved on this machine (`gentle_profiles`); with none saved, or none of the preferred ones, no profile is suggested and the reason lists what exists. The result also carries `validModels`, the model's `efforts` and, for Gentle Shell, the saved profiles with their orchestrator model.
 
@@ -206,20 +228,25 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 
 ## Which agent (router)
 
-`src-tauri/src/aether/dispatch/router.rs` is a pure function over the task's words and the host's `programs()` list.
+`src-tauri/src/aether/dispatch/router.rs` is a pure function over the task's words and the host's `programs()` list. The chains are the ones decided on 2026-11-23 (`docs/aether-agent-routing-decisions.md`): Gentle Shell and Claude Code come first, Antigravity third, Codex fourth and OpenCode last. An arrow means "if the previous program cannot start".
 
-| Kind of task | Words (examples) | Order tried |
-|--------------|------------------|-------------|
-| Interface | ui, tui, frontend, css, pantalla, componente, diseño | Claude Code, OpenCode, Codex, Gentle Shell, agy |
-| Rigorous backend | tdd, test, pruebas, rust, cargo, backend, api, servidor | Gentle Shell, Codex, Claude Code, OpenCode, agy |
-| Docs or quick search | documenta, readme, busca, investiga, resume | agy, Claude Code, OpenCode, Codex, Gentle Shell |
-| No signal | — | Claude Code first |
+| Kind of task | Words (examples) | Chain |
+|--------------|------------------|-------|
+| Interface | ui, tui, frontend, css, pantalla, componente, diseño | Claude Code → Gentle Shell → agy → Codex → OpenCode |
+| Rigorous backend | tdd, test, pruebas, rust, cargo, backend, api, servidor | Gentle Shell → Claude Code → agy → Codex → OpenCode |
+| Large refactor | refactor, refactoriza | Gentle Shell → Claude Code → agy → Codex → OpenCode |
+| Docs and presentations | documenta, readme, resume, slides, presentación | Claude Code → Gentle Shell → agy → Codex |
+| Quick search | busca, encuentra, investiga, dónde | Claude Code → agy |
+| Diff review | revisa, review, diff, juzga | Gentle Shell → Claude Code → agy → Codex |
+| No signal | — | Claude Code → Gentle Shell → agy → Codex → OpenCode (not in the decision table: the same rules) |
 
 - Accents and case are ignored.
-- Words that name the interface outright (ui, tui, frontend, interfaz) count twice, so "una TUI en Rust con tests" is interface work.
-- Ties go to the interface, then to the backend.
-- Only programs that are available and are not a bare shell are suggested. When the ideal one is missing, the reason says so.
+- Words that name the interface outright (ui, tui, frontend, interfaz) count twice, so "una TUI en Rust con tests" is interface work. Review words (revisa, review, diff…) count twice as well, so "revisa los tests del backend" is a review.
+- Ties go to the interface, then to a review, a refactor and the backend; documentation and search win only on their own.
+- Only programs that can be started and are not a bare shell are suggested. When the ideal one is missing, the reason says so. A program outside the chain (the chains of docs, search and review stop early) is used only when nothing in the chain can start.
 - A `program` the user names always wins (ADR-02: the user chooses, Aether suggests). It still has to be startable.
+
+**Open question (decision 3 of the routing decisions, not decided).** "Available" in the router means the program can be started (its executable is on `PATH`, `terminal/protocol.rs`), not that its subscription is active, while the decision says "subscriptions decide". Whether the router should also read the remaining quota (`quota::remaining_from_brief`) and skip an agent whose subscription is not active is still open. Today only the Gentle Shell profile choice looks at quota (see "Gentle Shell profile by remaining quota").
 
 ## A mission, step by step
 
