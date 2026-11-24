@@ -189,6 +189,10 @@ busca con PATH y PATHEXT, así npm o pnpm (archivos .cmd) funcionan sin shell.
 
 Caché: en los pasos de cargo, si sccache está en PATH y RUSTC_WRAPPER no está definida, el
 paso corre con RUSTC_WRAPPER=sccache y la salida lo indica. \"verify.cache\": false lo evita.
+
+Semáforo: las ejecuciones de verificación comparten un semáforo entre procesos (1 ranura por
+defecto, configurable con AETHER_BUILD_SLOTS y AETHER_BUILD_SEMAPHORE_DIR) para no saturar
+la máquina. Si todas las ranuras están ocupadas, avisa en stderr mientras espera.
 ";
 
 const CONFIG_HELP: &str = "\
@@ -639,6 +643,17 @@ fn verify_list_command(repo: &Path, level: Level, as_json: bool) -> Result<i32, 
 /// stderr, which keeps stdout for a JSON document.
 fn print_verify_event(event: &Event, to_stderr: bool) {
     match event {
+        Event::Waiting { holder_pid, holder_label, .. } => {
+            let detail = match (holder_pid, holder_label.filter(|label| !label.is_empty())) {
+                (Some(pid), Some(label)) => format!("ranura ocupada por PID {pid}, {label}"),
+                (Some(pid), None) => format!("ranura ocupada por PID {pid}"),
+                (None, _) => "ranura ocupada".to_owned(),
+            };
+            eprintln!("Esperando turno de compilación ({detail})...");
+        }
+        Event::Acquired { slot, waited } => {
+            eprintln!("Turno de compilación obtenido (ranura {slot}, espera {:.1}s).", waited.as_secs_f64());
+        }
         Event::StepStarted { index, total, step, accelerator } => {
             let mut text = format!("[{}/{total}] {} (en {})\n", index + 1, step.command_line(), step.cwd_label());
             if let Some(accelerator) = accelerator {

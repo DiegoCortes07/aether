@@ -424,3 +424,72 @@ fn list_says_when_steps_are_detected_and_fails_when_there_are_none() {
     assert!(detected.stdout.contains("  1. go test ./... (en .)"), "{}", detected.stdout);
     assert_eq!(verify(&sandbox, &repo, &["--list", "--list"]).code, 2);
 }
+
+#[test]
+fn verify_waits_visibly_when_build_semaphore_slot_is_held_and_propagates_held_env() {
+    let sandbox = Sandbox::new();
+    let repo = repo_with_config(&sandbox, r#"{ "verify": { "full": [ { "run": "git --version" } ] } }"#);
+    let sem_dir = sandbox.path("sem-verify");
+
+    // Hold slot-0 in the test process, launch `aether-worktrees verify`, then release after 300ms.
+    let holder_opts = aether_worktrees::semaphore::Options {
+        dir: sem_dir.clone(),
+        slots: 1,
+        label: "busy-agent".to_owned(),
+        poll_interval: Duration::from_millis(40),
+        reminder_interval: Duration::from_secs(10),
+        corrupt_grace: Duration::from_secs(5),
+        already_held: None,
+    };
+    let guard = aether_worktrees::semaphore::acquire(&holder_opts, &mut |_| {}).unwrap();
+
+    let mut command = sandbox.tool();
+    command
+        .env("AETHER_BUILD_SEMAPHORE_DIR", &sem_dir)
+        .env("AETHER_BUILD_SLOTS", "1")
+        .env_remove("AETHER_BUILD_SEMAPHORE_HELD")
+        .args(["verify", "--repo", path_arg(&repo.dir)]);
+
+    let child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(guard);
+
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("Esperando turno de compilación (ranura ocupada por PID {}, busy-agent)...", std::process::id())),
+        "expected visible waiting message in stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("Turno de compilación obtenido (ranura 0, espera "), "expected acquired message in stderr:\n{stderr}");
+}
+
+#[test]
+fn verify_sets_aether_build_semaphore_held_for_child_steps() {
+    let sandbox = Sandbox::new();
+    let sem_dir = sandbox.path("sem-nested");
+    // Run a nested `aether-worktrees verify` inside a step; without AETHER_BUILD_SEMAPHORE_HELD this would deadlock on 1 slot.
+    let inner_repo = sandbox.init_repo("inner", "trunk");
+    inner_repo.commit_file("a.txt", "1\n", "only commit");
+    inner_repo.config(r#"{ "verify": { "full": [ { "run": "git --version" } ] } }"#);
+
+    let bin = env!("CARGO_BIN_EXE_aether-worktrees").replace('\\', "/");
+    let inner_path = path_arg(&inner_repo.dir).replace('\\', "/");
+    let outer_repo = sandbox.init_repo("outer", "trunk");
+    outer_repo.commit_file("b.txt", "1\n", "only commit");
+    outer_repo.config(&format!(
+        r#"{{ "verify": {{ "full": [ {{ "run": ["{bin}", "verify", "--repo", "{inner_path}"] }} ] }} }}"#
+    ));
+
+    let mut command = sandbox.tool();
+    command
+        .env("AETHER_BUILD_SEMAPHORE_DIR", &sem_dir)
+        .env("AETHER_BUILD_SLOTS", "1")
+        .env_remove("AETHER_BUILD_SEMAPHORE_HELD")
+        .args(["verify", "--repo", path_arg(&outer_repo.dir)]);
+
+    let run = common::run(&mut command);
+    assert_eq!(run.code, 0, "nested verify should not deadlock:\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    assert!(!run.stderr.contains("Esperando turno"), "nested verify should reuse held slot:\n{}", run.stderr);
+}

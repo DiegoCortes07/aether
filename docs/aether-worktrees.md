@@ -588,6 +588,30 @@ Los aceleradores son otra tabla por tipo de proyecto (`ACCELERATORS` en
 
 Una `RUSTC_WRAPPER` ya definida, aunque esté vacía, se respeta.
 
+## Semáforo de compilación entre procesos
+
+`aether-worktrees verify` (y también `scripts/verify.mjs`) coordinan sus ejecuciones con
+un semáforo compartido en toda la máquina para evitar que varios agentes o worktrees
+compilen a la vez y saturen la memoria.
+
+- **Ranuras**: por defecto `1` (`slot-0.lock` .. `slot-{N-1}.lock`). Se ajusta con
+  `AETHER_BUILD_SLOTS` (entero positivo).
+- **Directorio**: `AETHER_BUILD_SEMAPHORE_DIR` si está definida; si no,
+  `%LOCALAPPDATA%\aether\build-semaphore` en Windows (respaldo temporal
+  `aether-build-semaphore`) o `${XDG_CACHE_HOME:-$HOME/.cache}/aether/build-semaphore` en
+  Unix (respaldo `/tmp/aether-build-semaphore`).
+- **Espera visible**: cuando todas las ranuras están ocupadas, se imprime en `stderr`
+  `Esperando turno de compilación (ranura ocupada por PID <pid>, <etiqueta>)...` al
+  empezar y periódicamente (~10 s), y al obtener turno
+  `Turno de compilación obtenido (ranura <slot>, espera <X.X>s).`.
+- **Recuperación automática**: si el PID registrado en el archivo de bloqueo ya no existe
+  (proceso caído), o si el archivo está corrupto/vacío con más de 5 s de antigüedad, el
+  bloqueo se limpia y se reutiliza la ranura.
+- **Reentrada sin interbloqueo**: al adquirir una ranura se propaga
+  `AETHER_BUILD_SEMAPHORE_HELD=<ruta>` a los procesos hijos; una invocación anidada (por
+  ejemplo `aether-worktrees verify` ejecutando `node scripts/verify.mjs`) detecta esa
+  variable y reutiliza el turno sin bloquearse.
+
 ## Códigos de salida
 
 | Código | Cuándo |
