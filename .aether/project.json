@@ -1,0 +1,12 @@
+{
+  "base": "main",
+  "integrate": {
+    "strategy": "merge",
+    "regenerable": [".codegraph", ".atl", "src-tauri/gen", "src-tauri/.tmp"]
+  },
+  "verify": {
+    "quick": [ { "run": "node scripts/verify.mjs quick" } ],
+    "full": [ { "run": "node scripts/verify.mjs full" } ],
+    "timeoutSecs": 2700
+  }
+}

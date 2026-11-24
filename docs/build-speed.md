@@ -1,0 +1,113 @@
+# Velocidad de compilación y pruebas
+
+Qué se midió, qué se cambió y cuánto se ahorra. Todas las cifras son ejecuciones reales del 2026-11-23/24 en la misma
+máquina (Windows 11, 12 hilos, 16 GB, `jobs = 3` en `~/.cargo/config.toml`) y en el mismo worktree recién creado,
+con otros agentes abiertos pero sin otra compilación de Aether en marcha.
+
+## Resumen
+
+| Qué esperas | Antes | Después | Ahorro |
+| --- | --- | --- | --- |
+| Primera compilación de los tests en un worktree nuevo | 288 s | 149 s (con caché compartida) · 228 s (sin ella) | −48 % · −21 % |
+| Recompilar los tests tras cambiar una línea | 61 s | 20 s | −67 % |
+| `cargo check` tras cambiar una línea | 17,7 s | 12,8 s | −28 % |
+| Primer `cargo check` del worktree | 207 s | 88 s | −57 % |
+| Compilar los binarios (dev) tras los tests | 108 s | 42 s | −61 % |
+| Comprobación rápida completa tras cambiar una línea (`verify.mjs quick`) | no existía | 14 s | — |
+
+Lo que **no** cambió: ejecutar la suite (`cargo test --lib`, 4.239 tests) sigue tardando unos 220 s, y los tests de la
+interfaz 7 s.
+
+## Dónde se iba el tiempo
+
+Compilación en frío de los tests, 288 s, según el informe `--timings` de Cargo:
+
+| Tramo | Tiempo | Qué es |
+| --- | --- | --- |
+| 467 dependencias | 141 s | Se recompilaban enteras en cada worktree: cada uno tiene su propio `target`. |
+| Crate propio (tests) | 145 s | Un único crate de unas 159.000 líneas; se paga siempre, entero, ante cualquier cambio. |
+
+Otros hallazgos:
+
+- **Los worktrees compilaban sin los ajustes rápidos.** El `src-tauri/.cargo/config.toml` con el linker rápido y la
+  información de depuración reducida existía solo en el checkout principal, porque estaba excluido de git
+  (`.git/info/exclude`). Cada worktree de misión usaba `link.exe` y depuración completa.
+- **Unos 42 GB de `target` duplicados** en 8 worktrees (entre 4,1 y 10 GB cada uno), más 22 GB en el principal.
+- **Un `cargo test` normal falla decenas de tests** en Windows: la suite crea repositorios en el directorio temporal
+  y rechaza uno bajo `AppData` o dentro de otro repositorio. Cada agente perdía ciclos distinguiendo esos fallos de
+  los suyos.
+- Frontend: no hay empaquetado; `npm ci` 2,8 s y `npm test` 7,4 s. No es un cuello de botella.
+
+## Qué se cambió
+
+| Cambio | Dónde | Efecto medido |
+| --- | --- | --- |
+| Depuración reducida: `line-tables-only` en el crate, ninguna en dependencias | `src-tauri/Cargo.toml`, `[profile.dev]` | Junto con el linker: el crate propio pasa de 145 s a 85 s en frío, y el incremental de 61 s a 20 s. Los pánicos y backtraces conservan archivo y línea; se pierde inspeccionar variables en un depurador. |
+| Linker `rust-lld` | `src-tauri/.cargo/config.toml`, ahora versionado | Ídem. Solo se aplica al compilar desde `src-tauri`: CI compila desde la raíz y no cambia de linker. |
+| Caché de compilación compartida (`sccache` 0.19.0) | La usa `scripts/verify.mjs` si está instalada | Un worktree nuevo compila las dependencias en 74 s en vez de 150 s (240 aciertos de 357). |
+| Un solo comando de verificación con su entorno | `scripts/verify.mjs quick\|full`, `.aether/project.json` | Fija `TEMP` junto al checkout, así la suite no falla por la ubicación del temporal. |
+
+### Por qué `sccache` y no un `target` compartido
+
+Un `CARGO_TARGET_DIR` (o `build.build-dir`) común a todos los worktrees también comparte las dependencias, pero Cargo
+bloquea ese directorio durante toda la compilación: dos worktrees compilando a la vez se esperan uno al otro
+(«Blocking waiting for file lock on build directory»). El bloqueo fino (`-Z fine-grain-locking`) sigue siendo
+inestable en Cargo 1.99. `sccache` guarda cada dependencia compilada por separado y no bloquea nada: cada worktree
+conserva su `target` y los builds en paralelo no se estorban.
+
+Límites de `sccache`, medidos aquí:
+
+- No guarda el crate propio (se compila de forma incremental) ni los crates que enlazan (binarios, macros
+  procedimentales): 87 de 452 llamadas no son cacheables.
+- La clave incluye todas las variables `CARGO_*`. Con `CARGO_TARGET_DIR` en el entorno no acierta nunca (18 de 357
+  en la primera prueba); usa el `target` por defecto o `--target-dir`.
+- La caché ocupa 1,1 GB tras dos compilaciones completas; el máximo por defecto es 10 GB.
+
+## Cómo usarlo
+
+```sh
+node scripts/verify.mjs quick      # mientras trabajas: comprueba tipos de los dos crates y los tests de scripts
+node scripts/verify.mjs full       # antes de integrar: lo que ejecuta CI
+node scripts/verify.mjs full -- --lib aether::dispatch   # solo los tests del módulo que tocaste
+```
+
+`aether-worktrees verify --quick|--full` ejecuta lo mismo (lo lee de `.aether/project.json`), y `aether-worktrees
+integrate` corre la verificación completa antes de integrar cada rama.
+
+**Tests por área afectada.** El proyecto es un solo crate, así que no hay «tests por crate»: el filtro es el módulo
+(`-- --lib aether::dispatch`, `-- --lib tui::`). El crate nuevo `crates/aether-worktrees` sí es independiente: compila
+en 6 s y su suite tarda entre 15 s y 90 s según la carga de la máquina.
+
+**Activar `sccache` para todo Cargo** (opcional; hoy solo lo usa `verify.mjs`):
+
+```toml
+# ~/.cargo/config.toml
+[build]
+rustc-wrapper = "sccache"
+```
+
+No se dejó activado en global a propósito: una terminal abierta antes de instalarlo no lo tiene en su `PATH`, y con
+esa línea todas sus compilaciones fallarían. Actívalo cuando no haya agentes compilando. Se desinstala con
+`winget uninstall Mozilla.sccache`.
+
+## Otros tipos de proyecto
+
+Nada de lo anterior está atado a Rust en la herramienta: `aether-worktrees verify` ejecuta los pasos `quick` y `full`
+que declare `.aether/project.json`, o los detecta por tipo de proyecto (Cargo, npm/pnpm/yarn/bun, Go, pytest, dotnet;
+ver `docs/aether-worktrees.md`). Un proyecto pnpm ya comparte su almacén de paquetes entre worktrees; lo que necesita
+es declarar su comprobación rápida (`pnpm run typecheck`) y completa (`pnpm test`).
+
+## Lo que queda sin resolver
+
+- **El crate monolítico.** 85 s de los 149 s de un worktree nuevo, y los 20 s de cada cambio, son el crate propio.
+  Partirlo en crates (por ejemplo `terminal`, `tui`, `aether`) permitiría recompilar y probar solo lo afectado. Es
+  una refactorización grande y no se hizo.
+- **Dos tests fallan en `main` sin ningún cambio**, así que la verificación completa no puede salir en verde:
+  `aether::tests::staff_engineer_answer_goes_from_product_to_detail` y
+  `aether::edit::integration_tests::advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_autonomy_status_line`.
+- **La ejecución de la suite (220 s)** no se analizó test a test (`cargo-nextest` no está instalado y el informe de
+  tiempos de `cargo test` es inestable).
+- **Compilación release / Tauri de escritorio** (`scripts/build-desktop.ps1`): no se midió.
+- **CI** no cambia de linker ni usa caché; solo recibe el perfil de depuración reducido.
+- **El checkout principal** tiene un `src-tauri/.cargo/config.toml` local sin versionar. Al integrar esta rama, git
+  se negará a sobrescribirlo: bórralo antes (su `jobs = 5` puede ir a `~/.cargo/config.toml`).
