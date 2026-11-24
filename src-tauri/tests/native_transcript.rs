@@ -272,3 +272,66 @@ fn oversize_incomplete_and_malformed_sources_are_explicit() {
     assert!(warnings.contains("1 malformed record omitted"), "{warnings}");
     assert!(warnings.contains("incomplete final record"), "{warnings}");
 }
+
+#[test]
+fn claude_session_over_16_mib_of_images_streams_and_builds_timeline() {
+    let fx = Fx::new();
+    let img_blob = "A".repeat(2 * 1024 * 1024);
+    let mut rows = vec![
+        json!({"type":"user","timestamp":"2026-11-24T12:42:51Z","cwd":"C:/work/ppt","message":{"role":"user","content":"edita el ppt local"}}),
+    ];
+    for i in 0..9 {
+        rows.push(json!({
+            "type":"user",
+            "timestamp": format!("2026-11-24T12:45:{i:02}Z"),
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("tu_{i}"),"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data": img_blob}}]}]},
+            "toolUseResult":{"type":"image","file":{"base64": img_blob, "type":"image/png"}}
+        }));
+    }
+    rows.push(json!({"type":"assistant","timestamp":"2026-11-24T12:47:33Z","message":{"role":"assistant","content":[{"type":"text","text":"script clonador listo y probado"}]}}));
+    let claude = fx.claude(S1, &rows);
+    assert!(std::fs::metadata(&claude).unwrap().len() > 16 * 1024 * 1024, "fixture must exceed 16 MiB raw");
+
+    let store = fx.store();
+    let (records, last) = read_all(&store, "claude", S1, None, 16384);
+    assert_eq!(last["state"], "available");
+    assert_eq!(records.len(), rows.len());
+    let serialized = serde_json::to_string(&records).unwrap();
+    assert!(serialized.contains("edita el ppt local"));
+    assert!(serialized.contains("script clonador listo y probado"));
+    assert!(!serialized.contains(&"A".repeat(1024)), "base64 image payload must be omitted");
+
+    let (timeline, _) = store.timeline("claude", S1, None).unwrap().expect("timeline must succeed over 16 MiB raw images");
+    let idx = timeline.page(&agent_radar_lib::session_timeline::Request {
+        view: agent_radar_lib::session_timeline::View::Index,
+        kinds: Vec::new(),
+        from: None,
+        to: None,
+        query: None,
+        at: None,
+        at_char: None,
+        tail: false,
+        page_chars: 8000,
+    });
+    let idx_text = serde_json::to_string(&idx).unwrap();
+    assert!(idx_text.contains("edita el ppt local"), "{idx_text}");
+    assert!(idx_text.contains("script clonador listo y probado"), "{idx_text}");
+}
+
+#[test]
+fn claude_subagents_are_listed_for_parent_session_by_full_or_short_id() {
+    let fx = Fx::new();
+    let _parent = fx.claude(S1, &[json!({"type":"user","timestamp":"2026-11-24T12:45:00Z","message":{"role":"user","content":"parent"}})]);
+    let _child = fx.claude_child(S1, "ac9b832559d51361e", &[
+        json!({"type":"user","timestamp":"2026-11-24T12:45:10Z","message":{"role":"user","content":"map assets"}}),
+        json!({"type":"assistant","timestamp":"2026-11-24T12:48:00Z","message":{"role":"assistant","content":[{"type":"text","text":"informe v5 leido"}]}}),
+    ]);
+    let store = fx.store();
+    let subs_full = store.subagents("claude", S1);
+    assert_eq!(subs_full.len(), 1, "{subs_full:?}");
+    assert_eq!(subs_full[0]["actorId"], "ac9b832559d51361e");
+    let subs_short = store.subagents("claude", &S1[..8]);
+    assert_eq!(subs_short.len(), 1, "{subs_short:?}");
+    assert_eq!(subs_short[0]["actorId"], "ac9b832559d51361e");
+    assert!(store.subagents("codex", S2).is_empty());
+}

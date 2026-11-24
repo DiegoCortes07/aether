@@ -5,10 +5,14 @@ use crate::pi_transcript::{network, regular, resolve_session, safe_id, sanitize,
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::session_timeline::{Format, Timeline};
-use std::{collections::HashSet, fs, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
+use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 
 const MAX_FILES: usize = 4096;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Filtered retained text kept in memory per transcript (images and opaque blobs are stripped per line before counting).
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Raw on-disk ceiling so visual sessions with base64 screenshots still stream while runaway files stay bounded.
+const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGE: usize = 16_384;
 const WITHHELD: &str = "[sensitive tool result withheld]";
 const TOO_LARGE: &str = "sin datos: retained source exceeds the 16 MiB read limit";
@@ -179,12 +183,14 @@ impl NativeTranscriptStore {
             if let Some(actor) = actor_id { v["actorId"] = json!(actor); }
             v
         };
-        let bytes = match self.load(source, session_id, actor_id)? {
-            Loaded::Bytes(bytes, _) => bytes,
-            Loaded::NoRoot => return Ok(unavailable(source, "no retained source directory for this agent")),
-            Loaded::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
+        let (text, malformed, incomplete) = match self.open(source, session_id, actor_id)? {
+            Opened::File(file, _) => match filtered_jsonl_stream(source, file)? {
+                Streamed::Ok(res) => res,
+                Streamed::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
+            },
+            Opened::NoRoot => return Ok(unavailable(source, "no retained source directory for this agent")),
+            Opened::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
         };
-        let (text, malformed, incomplete) = filtered_jsonl(source, &bytes);
         if offset > text.len() || !text.is_char_boundary(offset) || hash(&text[..offset]) != prefix { return Err("invalid or stale cursor".into()); }
         let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
         let eof = end == text.len();
@@ -197,17 +203,15 @@ impl NativeTranscriptStore {
         Ok(session(if text.is_empty() { "empty" } else { "available" }, &text[offset..end], next, eof, warnings))
     }
 
-    /// The bytes of the one retained file `session_id` (and `actor_id`) names, with what identifies that version of it.
-    fn load(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Loaded, String> {
-        let Some((entries, _)) = self.scan(source) else { return Ok(Loaded::NoRoot) };
+    /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
+    fn open(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Opened, String> {
+        let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
         let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
         let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
         let len = file.metadata().map_err(|_| "source unreadable")?.len();
-        if len > MAX_BYTES { return Ok(Loaded::TooLarge); }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "source unreadable")?;
-        Ok(Loaded::Bytes(bytes, Version { path: found.path, len, modified_ms: found.updated_ms }))
+        if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
+        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: found.updated_ms }))
     }
 
     /// The session as a navigable timeline (`session_timeline`), built from the same filtered records `read` pages.
@@ -222,52 +226,97 @@ impl NativeTranscriptStore {
         };
         if !safe_id(session_id) { return Err("invalid session id or page size".into()); }
         if let Some(actor) = actor_id { if source != NativeSource::Claude || !safe_id(actor) { return Err("invalid actor id".into()); } }
-        let (bytes, version) = match self.load(source, session_id, actor_id)? {
-            Loaded::Bytes(bytes, version) => (bytes, version),
-            Loaded::NoRoot => return Ok(Err(unavailable(source, "no retained source directory for this agent"))),
-            Loaded::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
+        let (file, version) = match self.open(source, session_id, actor_id)? {
+            Opened::File(file, version) => (file, version),
+            Opened::NoRoot => return Ok(Err(unavailable(source, "no retained source directory for this agent"))),
+            Opened::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
         let mut warnings = vec![FILTER_NOTE.to_owned()];
-        // A follow-up reading of the same file (the next page, a search after the index) reuses the parsed timeline.
-        let mut cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, timeline, notes)) = cache.as_ref().filter(|(cached, ..)| *cached == version) {
-            warnings.extend(notes.iter().cloned());
-            return Ok(Ok((timeline.clone(), warnings)));
+        // A follow-up reading of the same unchanged file reuses the parsed timeline without reading disk again.
+        {
+            let cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, timeline, notes)) = cache.as_ref().filter(|(cached, ..)| *cached == version) {
+                warnings.extend(notes.iter().cloned());
+                return Ok(Ok((timeline.clone(), warnings)));
+            }
         }
-        let (text, malformed, incomplete) = filtered_jsonl(source, &bytes);
+        let (text, malformed, incomplete) = match filtered_jsonl_stream(source, file)? {
+            Streamed::Ok(res) => res,
+            Streamed::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
+        };
         let mut notes = Vec::new();
         if malformed > 0 { notes.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
         if incomplete { notes.push("incomplete final record (still being written) not shown".into()); }
         let timeline = Arc::new(Timeline::parse(format, &text, None));
+        let mut cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *cache = Some((version, timeline.clone(), notes.clone()));
         warnings.extend(notes);
         Ok(Ok((timeline, warnings)))
     }
+
+    /// Retained Claude subagent actor IDs belonging to `session_id` (full id or short prefix), newest first.
+    pub fn subagents(&self, source: &str, session_id: &str) -> Vec<Value> {
+        if NativeSource::parse(source).ok() != Some(NativeSource::Claude) || !safe_id(session_id) {
+            return Vec::new();
+        }
+        let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
+        let parent_id = resolve_session(
+            entries.iter().filter(|e| e.actor.is_none()).map(|e| (e.id.clone(), e.id.clone())),
+            session_id,
+        ).unwrap_or_else(|_| session_id.to_owned());
+        let mut children: Vec<&Entry> = entries.iter().filter(|e| e.id == parent_id && e.actor.is_some()).collect();
+        children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
+        children.into_iter().take(20).filter_map(|e| {
+            e.actor.as_deref().map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))
+        }).collect()
+    }
 }
 
-enum Loaded { Bytes(Vec<u8>, Version), NoRoot, TooLarge }
+enum Opened { File(fs::File, Version), NoRoot, TooLarge }
+enum Streamed { Ok((String, usize, bool)), TooLarge }
 /// One version of a retained file: a write changes its length or its modification time.
 #[derive(PartialEq, Eq)]
 struct Version { path: PathBuf, len: u64, modified_ms: u64 }
 /// The last timeline built, with the file version it was built from and the notes of that read.
 static TIMELINE: Mutex<Option<(Version, Arc<Timeline>, Vec<String>)>> = Mutex::new(None);
 
-/// One filtered JSON object per retained record. Filtering runs on parsed values, never on serialized text.
-fn filtered_jsonl(source: NativeSource, bytes: &[u8]) -> (String, usize, bool) {
-    let (mut text, mut malformed, mut calls) = (String::new(), 0usize, HashSet::new());
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let mut lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
-    let tail = lines.pop().unwrap_or_default();
-    let incomplete = !tail.iter().all(u8::is_ascii_whitespace);
-    for line in lines {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+/// Streams one JSONL file line by line, filtering each record before counting against `MAX_BYTES`
+/// so large base64 screenshots are stripped without rejecting the session.
+fn filtered_jsonl_stream(source: NativeSource, file: fs::File) -> Result<Streamed, String> {
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1));
+    let (mut text, mut malformed, mut incomplete, mut calls) = (String::new(), 0usize, false, HashSet::new());
+    let mut buf = Vec::new();
+    let mut first = true;
+    let mut raw_read: u64 = 0;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|_| "source unreadable")?;
+        if n == 0 { break; }
+        raw_read = raw_read.saturating_add(n as u64);
+        if raw_read > MAX_RAW_BYTES { return Ok(Streamed::TooLarge); }
+        let has_nl = buf.ends_with(b"\n");
+        let mut slice: &[u8] = if has_nl { &buf[..buf.len() - 1] } else { &buf[..] };
+        if first {
+            first = false;
+            slice = slice.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(slice);
+        }
+        if !has_nl {
+            if !slice.iter().all(u8::is_ascii_whitespace) { incomplete = true; }
+            break;
+        }
+        let line = slice.strip_suffix(b"\r").unwrap_or(slice);
         if line.iter().all(u8::is_ascii_whitespace) { continue; }
+        if line.len() > MAX_LINE_BYTES { malformed += 1; continue; }
         let Ok(raw) = serde_json::from_slice::<Value>(line) else { malformed += 1; continue };
         let record = match source { NativeSource::Claude => claude(&raw, &mut calls), NativeSource::Codex => codex(&raw, &mut calls), NativeSource::Agy => sanitize(&raw) };
-        text.push_str(&record.to_string());
+        let encoded = record.to_string();
+        if text.len().saturating_add(encoded.len() + 1) > MAX_BYTES {
+            return Ok(Streamed::TooLarge);
+        }
+        text.push_str(&encoded);
         text.push('\n');
     }
-    (text, malformed, incomplete)
+    Ok(Streamed::Ok((text, malformed, incomplete)))
 }
 
 fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
