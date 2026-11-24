@@ -152,6 +152,70 @@ pub fn describe(launch: &LaunchOptions) -> String {
     if parts.is_empty() { String::new() } else { format!(" con {}", parts.join(", ")) }
 }
 
+/// What AETHER recommends for a Gentle Shell launch: the advice `recommend_agent` gives for the same task (the profile,
+/// its orchestrator's model and effort) and why, in one line. It travels with the launch request, so the launch choice
+/// and the confirmation card show it. Nothing is recommended for any other program.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recommended {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub profile: Option<String>,
+    pub reason: String,
+}
+
+impl Recommended {
+    /// Whether `model` is the recommended one, in either spelling of the Antigravity bridge.
+    pub fn is_model(&self, model: &str) -> bool {
+        self.model.as_deref().is_some_and(|r| gentle_profiles::canonical_model(r) == gentle_profiles::canonical_model(model))
+    }
+
+    pub fn is_effort(&self, effort: &str) -> bool {
+        self.effort.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(effort.trim()))
+    }
+
+    pub fn is_profile(&self, profile: &str) -> bool {
+        self.profile.as_deref().is_some_and(|r| gentle_profiles::canonical_name(r) == gentle_profiles::canonical_name(profile))
+    }
+}
+
+/// What a Gentle Shell card says where no launch choice was shown: the card is the only place the recommendation is
+/// seen, and the answer may ask for something else.
+pub const IN_WORDS: &str = "si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar";
+
+/// ` con modelo X (recomendado), esfuerzo Y (recomendado: Z), perfil P (recomendado)`: what a Gentle Shell launch will
+/// start with, always the three. A value nobody chose is said as such («sin perfil», «esfuerzo por defecto»), never
+/// left out; each one is marked when it is the recommended value, and names the recommended one when it is another.
+pub fn describe_gentle(launch: &LaunchOptions, rec: &Recommended) -> String {
+    // A profile without a model or an effort starts with the ones its orchestrator has.
+    let from_profile = launch.profile.as_deref().map(|p| rec.is_profile(p));
+    let said = |chosen: Option<String>, unset: &str, same: bool, recommended: Option<&str>| match (chosen, recommended.map(|r| clean(r, 80))) {
+        (Some(value), _) if same => format!("{value} (recomendado)"),
+        (Some(value), Some(r)) => format!("{value} (recomendado: {r})"),
+        (Some(value), None) => value,
+        (None, _) if from_profile == Some(true) => format!("{unset} (recomendado)"),
+        (None, Some(r)) => format!("{unset} (recomendado: {r})"),
+        (None, None) => unset.to_owned(),
+    };
+    let (unset_model, unset_effort) = if from_profile.is_some() { ("modelo del perfil", "esfuerzo del perfil") } else { ("modelo por defecto", "esfuerzo por defecto") };
+    let model = said(launch.model.as_deref().map(|m| format!("modelo {}", clean(m, 80))), unset_model, launch.model.as_deref().is_some_and(|m| rec.is_model(m)), rec.model.as_deref());
+    let effort = said(launch.effort.as_deref().map(|e| format!("esfuerzo {}", clean(e, 20))), unset_effort, launch.effort.as_deref().is_some_and(|e| rec.is_effort(e)), rec.effort.as_deref());
+    let profile = match (&launch.profile, rec.profile.as_deref().map(|r| clean(r, 60))) {
+        (Some(p), _) if rec.is_profile(p) => format!("perfil {} (recomendado)", clean(p, 60)),
+        (Some(p), Some(r)) => format!("perfil {} (recomendado: {r})", clean(p, 60)),
+        (Some(p), None) => format!("perfil {}", clean(p, 60)),
+        (None, Some(r)) => format!("sin perfil (recomendado: {r})"),
+        (None, None) => "sin perfil".to_owned(),
+    };
+    format!(" con {model}, {effort}, {profile}")
+}
+
+/// What follows a Gentle Shell launch on its card: why that is recommended and, with `in_words` (no launch choice was
+/// shown), that the answer may name another model, effort or profile. Empty when there is nothing to add.
+pub fn recommendation_note(rec: &Recommended, in_words: bool) -> String {
+    let why = (!rec.reason.trim().is_empty()).then(|| format!("recomendación: {}", clean(&rec.reason, 200)));
+    [why, in_words.then(|| IN_WORDS.to_owned())].into_iter().flatten().collect::<Vec<_>>().join("; ")
+}
+
 /// Why `program` cannot be started now, and what to do: it is not an agent, or it is one whose executable was not found.
 pub fn refuse_program(program: &str, programs: &[ProgramInfo]) -> String {
     let startable: Vec<String> = programs.iter().filter(|p| spawnable(p)).map(|p| format!("{} ({})", clean(&p.label, 40), clean(&p.id, 30))).collect();

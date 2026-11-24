@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{diff, models, router, watch, worktree};
+use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
 use crate::aether::{record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
@@ -36,8 +36,16 @@ pub(crate) struct MissionRequest {
     pub label: String,
     pub reason: String,
     pub task: String,
+    /// Why what the request chose (model, effort, profile) was dropped and is asked again in the launch choice.
+    pub note: Option<String>,
     /// The model, effort and profile the user chose for the agent; empty when none was chosen.
     pub launch: LaunchOptions,
+    /// Gentle Shell only: what `recommend_agent` advises for this task. The launch choice and the card show it beside
+    /// what will launch; it never changes what launches by itself.
+    pub recommended: Option<launch::Recommended>,
+    /// No launch choice is shown for this request (the desktop): its card is the only place the recommendation is
+    /// seen, so it also says that the answer may name another model, effort or profile.
+    pub in_words: bool,
 }
 
 impl MissionRequest {
@@ -47,12 +55,20 @@ impl MissionRequest {
         format!("{} {task}", self.plan_text())
     }
 
-    /// The worktree and the agent started in it, without the task.
+    /// The worktree and the agent started in it, without the task. A Gentle Shell launch always says its model, effort
+    /// and profile against the recommended ones; every other program says only what was chosen, as before.
     fn plan_text(&self) -> String {
+        let (launch, why) = match &self.recommended {
+            Some(rec) => (launch::describe_gentle(&self.launch, rec), match launch::recommendation_note(rec, self.in_words) {
+                note if note.is_empty() => clean(&self.reason, 160),
+                note => format!("{}; {note}", clean(&self.reason, 160)),
+            }),
+            None => (launch::describe(&self.launch), clean(&self.reason, 160)),
+        };
         format!(
-            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({})",
+            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{launch} allí ({why})",
             clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch, short(&self.plan.commit_base),
-            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160),
+            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40),
         )
     }
 
@@ -66,6 +82,21 @@ impl MissionRequest {
 }
 
 /// A worktree refusal with what to do about it.
+/// Gentle Shell, when it can be started and its launch catalog has `model` (a `provider/model` name, in either spelling
+/// of the Antigravity bridge).
+fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::ProgramInfo]) -> Option<String> {
+    let program = crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
+    let canonical = crate::terminal::gentle_profiles::canonical_model(model);
+    (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())
+}
+
+/// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
+pub(super) fn with_finish(task: String) -> String {
+    let line = crate::aether::edit::handoff::FINISH_LINE;
+    if task.is_empty() || task.contains(line) || task.chars().count() + 1 + line.chars().count() > crate::aether::FIRST_TASK_CHARS { return task; }
+    format!("{task} {line}")
+}
+
 fn plan_refusal(why: &str) -> String {
     if why.contains("ningún commit") { return format!("{why}: haz un commit inicial (git commit) y vuelve a pedirlo"); }
     format!("{why}; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo")
@@ -121,18 +152,106 @@ impl Aether {
             Err("esa carpeta no está dentro de tus raíces de trabajo".into())
         }
     }
-}
 
-/// The diff of a mission now, as one sentence.
-fn diff_sentence(plan: &worktree::Plan) -> String {
-    let stop = AtomicBool::new(false);
-    match diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop) {
-        Ok(d) => diff::summary(&d, &plan.commit_base, SUMMARY_FILES),
-        Err(why) => format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)),
+    /// The commit a mission of this run is unchanged from: `folder` is its worktree and it holds no commit and no diff
+    /// since it was created. `None` for any other folder, a mission with changes, or one whose changes cannot be read
+    /// (unknown is never said as "no changes").
+    pub(crate) fn mission_unchanged(&self, folder: &str) -> Option<String> {
+        let wanted = crate::assistant::norm(folder);
+        let plan = self.missions.lock().unwrap().iter().rev()
+            .find(|m| crate::assistant::norm(&m.request.plan.path.to_string_lossy()) == wanted).map(|m| m.request.plan.clone())?;
+        let (_, unchanged) = mission_changes(&plan);
+        unchanged.then(|| short(&plan.commit_base).to_owned())
     }
 }
 
+/// The diff of a mission now, as one sentence.
+fn diff_sentence(plan: &worktree::Plan) -> String { mission_changes(plan).0 }
+
+/// The mission's changes now as one sentence, and whether it has none at all (no commit and no diff since its base).
+/// Changes that cannot be read are not "none".
+fn mission_changes(plan: &worktree::Plan) -> (String, bool) {
+    let stop = AtomicBool::new(false);
+    match diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop) {
+        Ok(d) => (diff::summary(&d, &plan.commit_base, SUMMARY_FILES), d.is_empty()),
+        Err(why) => (format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)), false),
+    }
+}
+
+/// Whether the mission's branch can be integrated as it stands, read with the generic tool's own facts (the crate
+/// `aether-worktrees`: what `aether-worktrees status` shows), against the branch the mission started from. AETHER does
+/// not run the project's verification here: `aether-worktrees integrate` runs it before integrating.
+fn readiness(plan: &worktree::Plan) -> String {
+    use aether_worktrees::{base, status};
+    let facts = base::resolve(&plan.repo, plan.source_branch.as_deref(), None)
+        .and_then(|base| status::of_branch(&plan.repo, &base, &plan.branch).map(|entry| (base, entry)));
+    let (base, entry) = match facts {
+        Ok((base, Some(entry))) => (base, entry),
+        Ok((_, None)) => return "No pude leer el estado de la rama: ya no existe.".to_owned(),
+        Err(why) => return format!("No pude leer si la rama está lista para integrar: {}.", clean(&why, 160)),
+    };
+    let pending = entry.uncommitted.unwrap_or(0);
+    if entry.operation.is_some() {
+        "No está lista para integrar: tiene una operación de git a medias en su worktree.".to_owned()
+    } else if pending > 0 {
+        format!("No está lista para integrar: tiene {pending} {} sin commitear; falta hacer commit.", if pending == 1 { "cambio" } else { "cambios" })
+    } else if entry.ahead == 0 {
+        format!("No hay nada que integrar: la rama no tiene commits que {} no tenga.", clean(&base.branch, 60))
+    } else {
+        let behind = if entry.behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(&base.branch, 60), entry.behind, if entry.behind == 1 { "commit" } else { "commits" }) } else { String::new() };
+        format!(
+            "Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md).",
+            clean(&base.branch, 60), entry.ahead, if entry.ahead == 1 { "commit" } else { "commits" },
+        )
+    }
+}
+
+/// What the mission's final report opens with. A mission with no commit and no diff is never announced as finished
+/// work, however its terminal ended: it says «sin cambios» first, and what was observed after.
+fn settle_headline(verdict: &watch::Settled, changes: &str, unchanged: bool) -> String {
+    if !unchanged { return format!("{}. {changes}", verdict.describe()); }
+    format!("sin cambios. Lo observado: {}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}", verdict.describe())
+}
+
+/// What suits a task once the program is chosen: the one advice `recommend_agent` answers with and a Gentle Shell
+/// launch carries.
+struct Advised {
+    advice: models::Advice,
+    /// The saved Gentle Shell profiles the advice chose among.
+    profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// Gentle Shell is started with a profile: the model and effort at stake are its orchestrator's (the recommended
+    /// profile's, or the active one's when none is recommended). `None` for any other program.
+    leading: Option<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// The effort suggested: the default of the suggested model, or the leading profile's thinking.
+    effort: Option<String>,
+}
+
 impl Aether {
+    fn advise_launch(&self, program: &str, task: &str, kind: router::Kind) -> Advised {
+        let profiles = self.profiles();
+        let quota = self.quota_remaining();
+        let advice = models::advise_with_quota(program, models::role(task, kind), &profiles, &quota);
+        let leading = if program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL {
+            advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active)).cloned()
+        } else { None };
+        let effort: Option<String> = match (launch::engine_for(program), &advice.model) {
+            (Some(e), Some(m)) => crate::assistant::models::default_effort(e, m).map(str::to_owned),
+            _ => leading.as_ref().and_then(|p| p.orchestrator_thinking.clone()),
+        };
+        Advised { advice, profiles, leading, effort }
+    }
+
+    /// What a Gentle Shell launch for `task` carries to its choice and its card: the recommended profile, its
+    /// orchestrator's model and effort, and why. `None` for every other program: nothing is recommended at launch.
+    pub(in crate::aether) fn recommended_launch(&self, program: &str, task: &str, kind: router::Kind) -> Option<launch::Recommended> {
+        if program != crate::terminal::protocol::PROGRAM_GENTLE_SHELL { return None; }
+        let Advised { advice, leading, effort, .. } = self.advise_launch(program, task, kind);
+        Some(launch::Recommended {
+            model: leading.and_then(|p| p.orchestrator_model).map(|m| crate::terminal::gentle_profiles::canonical_model(&m)),
+            effort, profile: advice.profile, reason: advice.reason,
+        })
+    }
+
     /// `recommend_agent`: which agent fits a task, among the ones the host can start, and which model (or Gentle Shell
     /// profile) suits it. Read-only. A `program` the user named is kept; the model is only ever a suggestion.
     pub(in crate::aether) fn recommend_agent(&self, call: &Call) -> ToolOutcome {
@@ -147,29 +266,19 @@ impl Aether {
         } else {
             match router::choose(&named, &task, &programs) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) }
         };
-        let profiles = self.profiles();
-        let quota = self.quota_remaining();
-        let advice = models::advise_with_quota(&r.program, models::role(&task, r.kind), &profiles, &quota);
+        let Advised { advice, profiles, leading, effort } = self.advise_launch(&r.program, &task, r.kind);
+        let leading = leading.as_ref();
         let gentle = r.program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
         let engine = launch::engine_for(&r.program);
         // What the user may choose: every model the launch accepts, each with its own efforts.
         let choices = models::choices(&r.program);
         let valid_models: Vec<&str> = choices.iter().map(|(model, _)| *model).collect();
         let model_efforts: serde_json::Map<String, serde_json::Value> = choices.iter().map(|(model, efforts)| ((*model).to_owned(), serde_json::json!(efforts))).collect();
-        // Gentle Shell is started with a profile: the model and effort at stake are its orchestrator's (the recommended
-        // profile's, or the active one's when none is recommended).
-        let leading = if gentle {
-            advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active))
-        } else { None };
         let orchestrator = leading.map(|p| serde_json::json!({ "profile": p.name, "model": p.orchestrator_model, "effort": p.orchestrator_thinking }));
         let efforts: Vec<&str> = match (engine, &advice.model) {
             (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m),
             _ if gentle => choices.first().map(|(_, efforts)| efforts.clone()).unwrap_or_default(),
             _ => Vec::new(),
-        };
-        let effort: Option<String> = match (engine, &advice.model) {
-            (Some(e), Some(m)) => crate::assistant::models::default_effort(e, m).map(str::to_owned),
-            _ => leading.and_then(|p| p.orchestrator_thinking.clone()),
         };
         let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
         let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
@@ -189,7 +298,7 @@ impl Aether {
                     "recommended": recommended, "reason": recommended.then(|| advice.why.clone()),
                 })
             }).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission",
+            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission. Un lanzamiento de Gentle Shell lleva esta misma recomendación: al confirmar, el usuario ve el modelo, el esfuerzo y el perfil recomendados, marcados, y puede elegir otros; lo que elige es lo que se lanza",
         }).to_string())
     }
 
@@ -234,15 +343,29 @@ impl Aether {
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
-        let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
-        // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex).
+        let (mut model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
+        // Where the user chooses the model before confirming (the TUI), a model, effort or profile that cannot be used
+        // as asked is not a failed launch: the choice opens with nothing preselected and says why.
+        let choosing = authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst);
+        let mut note: Option<String> = None;
+        // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex, a
+        // `provider/model` of Gentle Shell's catalog is Gentle Shell).
         let named = match (call.text("program"), model.trim()) {
-            (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m) { Ok((program, _)) => program.to_owned(), Err(why) => return self.refuse(TOOL, &why) },
+            (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m).map(|(program, _)| program.to_owned()).or_else(|why| gentle_shell_serves(m, &programs).ok_or(why)) {
+                Ok(program) => program,
+                Err(why) if choosing => { note = Some(why); model.clear(); String::new() }
+                Err(why) => return self.refuse(TOOL, &why),
+            },
             (p, _) => p,
         };
         let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
-        let launch = match launch::validate(&pick.program, &model, &effort, &profile) { Ok(l) => l, Err(why) => return self.refuse(TOOL, &why) };
-        if let Err(why) = self.check_profile(launch.profile.as_deref()) { return self.refuse(TOOL, &why); }
+        let validated = launch::validate(&pick.program, &model, &effort, &profile)
+            .and_then(|launch| self.check_profile(launch.profile.as_deref()).map(|()| launch));
+        let launch = match validated {
+            Ok(launch) => launch,
+            Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
+            Err(why) => return self.refuse(TOOL, &why),
+        };
         let slug = match call.text("slug") { s if s.trim().is_empty() => worktree::slugify(&task), s => s.trim().to_owned() };
         // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
         // back, or whose watch ended early, must not hold a slot forever.
@@ -252,7 +375,11 @@ impl Aether {
         if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
+        let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
+        // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
+        // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
+        let task = if brief.is_none() { with_finish(task) } else { task };
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
@@ -323,8 +450,10 @@ impl Aether {
         }
         self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
-            "Creé el worktree {} (rama {}) y lancé {}{} allí. El perfil indicado es el solicitado, no prueba de enlace o ejecución. La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
+            "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
+            // What was asked for is not what runs: the session's own word comes later, from the watch.
+            if m.launch.is_empty() { "" } else { "Eso es lo aprobado, no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
         ))
     }
 
@@ -338,7 +467,17 @@ impl Aether {
         let conversation = self.conversation_key();
         let missions = self.missions.clone();
         let settle = *self.settle.lock().unwrap();
+        let ack = self.launch_ack.lock().unwrap().clone();
+        let approved = effective::Approved::of(&m.launch, &self.profiles());
         std::thread::spawn(move || {
+            // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
+            let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
+                let session = list.iter().find(|s| s.id == hosted)?;
+                let row = session.linked_session_id.as_deref()
+                    .and_then(|id| crate::assistant::session_rows(&assistant.events()).into_iter().find(|r| r.id == id));
+                effective::Observed::from(row.as_ref().and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
+            };
+            let mut running: Option<effective::Observed> = None;
             let say = |text: String| {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
                 sink(&AetherEvent::Say { text, is_final: true });
@@ -356,6 +495,17 @@ impl Aether {
                 let Some(term) = assistant.terminals() else { settle_as("vigilancia interrumpida: sin conexión con las terminales"); return };
                 // A failed listing is not a closed terminal.
                 let Ok(list) = term.list() else { continue };
+                // The effective model is said as soon as the session shows it, and again only if that answer changes
+                // (the extension applied the approved model and another one then answered). Once the session's own
+                // events name a model there is nothing better to wait for.
+                if !running.as_ref().is_some_and(|seen| seen.answered) {
+                    if let Some(now) = observe(&list).filter(|now| running.as_ref() != Some(now)) {
+                        let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
+                        let line = effective::sentence(&approved, Some(&now));
+                        if changed && !line.is_empty() { say(format!("Misión «{}» con {}: {line}", m.plan.slug, clean(&m.label, 40))); }
+                        running = Some(now);
+                    }
+                }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
                 // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
                 if !delivered.load(Ordering::SeqCst) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
@@ -378,13 +528,18 @@ impl Aether {
                 say(format!("Misión «{}» con {}: {}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40), verdict.describe()));
                 return;
             }
+            let merged_already = merged.is_some();
             let integrated = match merged {
                 Some(commit) => format!("su rama se integró en tu árbol con tu /merge (commit {})", short(&commit)),
                 None => "nada se integró en tu árbol".to_owned(),
             };
+            let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
+            let (changes, unchanged) = mission_changes(&m.plan);
+            // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
+            let ready = if unchanged || merged_already { String::new() } else { format!(" {}", readiness(&m.plan)) };
             say(format!(
-                "Misión «{}» con {}: {}. {} Rama {} en {}; {integrated}.",
-                m.plan.slug, clean(&m.label, 40), verdict.describe(), diff_sentence(&m.plan), m.plan.branch, m.plan.path.to_string_lossy(),
+                "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
+                m.plan.slug, clean(&m.label, 40), settle_headline(&verdict, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
         });
     }

@@ -1,0 +1,6 @@
+# Build settings every checkout and worktree of this repository shares (docs/build-speed.md).
+# Machine-specific settings (build jobs, a compiler cache) belong in ~/.cargo/config.toml, not here.
+
+[target.x86_64-pc-windows-msvc]
+# The LLVM linker that ships with the Rust toolchain links the large test binary much faster than link.exe.
+linker = "rust-lld.exe"

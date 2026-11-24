@@ -583,7 +583,7 @@ fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_out
 fn launch_picker() -> Picker {
     Picker::for_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "gentle-shell".into(), models: vec!["a/first".into(), "b/second".into()],
-        preferred: Some("b/second".into()), catalog_available: true,
+        preferred: Some("b/second".into()), catalog_available: true, ..Default::default()
     })
 }
 
@@ -676,4 +676,38 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
     // No selector open: every click is what `act_with` says.
     let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
     assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &[]), Action::FocusInput);
+}
+
+#[test]
+fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head_lines() {
+    use crate::terminal::gentle_profiles::ProfileInfo;
+    let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: None, orchestrator_thinking: None, worker_model: None, active: false };
+    let mut picker = Picker::for_launch(crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "gentle-shell".into(), models: vec!["a/first".into(), "b/second".into()], catalog_available: true,
+        note: Some("el perfil «nope» no existe en Gentle Shell".into()),
+        gentle: Some(crate::aether::GentleLaunchChoice {
+            profiles: vec![profile("alfa-uno"), profile("beta-dos")], efforts: vec![vec!["low".into()], vec!["high".into()]],
+            recommended: crate::assistant::actions::launch::Recommended { profile: Some("beta-dos".into()), reason: "perfil beta-dos: trabajo normal".into(), ..Default::default() },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let rows = models_frame(&picker, 120, 30);
+    for (i, row) in ["alfa-uno", "beta-dos (recomendado)", "sin perfil"].iter().enumerate() {
+        let (x, y) = find(&rows, row);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
+    }
+    // The note and the reason above the rows are not rows; outside the picker a click neither chooses nor cancels.
+    for head in ["el perfil «nope»", "Recomendación: perfil beta-dos"] {
+        let (x, y) = find(&rows, head);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::None, "{head}");
+    }
+    assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::None);
+    // The next step maps its own rows.
+    assert_eq!(picker.launch_enter(), None);
+    let rows = models_frame(&picker, 120, 30);
+    for (i, row) in ["a/first", "b/second"].iter().enumerate() {
+        let (x, y) = find(&rows, row);
+        assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
+    }
 }

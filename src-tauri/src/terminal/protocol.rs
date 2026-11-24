@@ -401,9 +401,20 @@ const RESUME_ID_MAX: usize = 128;
 pub struct ResolvedProgram {
     pub argv: Vec<OsString>,
     pub linked_session_id: Option<String>,
-    /// `(session id, profile)` for a Gentle Shell launch with a profile: the host writes the extension and the one-shot handoff
+    /// Set for a Gentle Shell launch that chose a profile or a model: the host writes the extension and the one-shot handoff
     /// for it (`gentle_extension`) just before the spawn. The resolver itself writes nothing.
-    pub handoff: Option<(String, String)>,
+    pub handoff: Option<LaunchHandoff>,
+}
+
+/// What AETHER's extension must do on the new Gentle Shell session: bind `profile` (so subagents follow it) and put the
+/// orchestrator back on `model`/`effort`, which Gentle Shell replaces with its default profile's at the session's own start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchHandoff {
+    pub session_id: String,
+    pub profile: Option<String>,
+    /// The model the launch runs on: the one chosen, or the profile's orchestrator when none was.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// A third-party CLI the host may start: fixed id, label and executable names. The user
@@ -673,15 +684,14 @@ pub fn resolve_program_launch(
             // session when missing and continues it when it exists).
             let session = resume.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let mut args: Vec<OsString> = vec!["--".into(), "--session-id".into(), session.clone().into()];
-            // A profile also loads AETHER's extension (`-e`), which binds the whole profile to this session so its subagents follow
-            // it; `--model/--thinking` stay as the orchestrator's own fallback. Only the path is computed here.
-            let handoff = match options.profile.as_deref() {
-                Some(profile) => {
-                    args.extend(["-e".into(), super::gentle_extension::extension_path(env)?.into()]);
-                    Some((session.clone(), profile.to_string()))
-                }
-                None => None,
-            };
+            // A profile or a model also loads AETHER's extension (`-e`): it binds the whole profile to this session so its
+            // subagents follow it, and it restores the orchestrator, because Gentle Shell (4.9.0 and later) switches a new
+            // session to its default profile's orchestrator at start whatever `--model/--thinking` say. The flags stay as the
+            // fallback for older versions. Only the path is computed here.
+            let handoff = if options.profile.is_some() || options.model.is_some() {
+                args.extend(["-e".into(), super::gentle_extension::extension_path(env)?.into()]);
+                Some(LaunchHandoff { session_id: session.clone(), profile: options.profile.clone(), model: options.model.clone(), effort: options.effort.clone() })
+            } else { None };
             args.extend(flags);
             Ok(ResolvedProgram { argv: launch(script, args, env), linked_session_id: Some(session), handoff })
         }
@@ -1171,7 +1181,10 @@ mod tests {
         std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &opts(Some("claude-bridge/claude-opus-5-5"), Some("medium")), &gentle_env(&dir)).unwrap();
         let mut want = cmd_prefix(&bin.join("gentle-shell.cmd"));
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
+        // The extension goes before the model flags: it is what keeps the session on that model (see the handoff test below).
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
         assert_eq!(r.argv, want);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1279,7 +1292,8 @@ mod tests {
         want.extend([extension_of(&dir)]);
         want.extend(["--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
         assert_eq!(r.argv, want);
-        assert_eq!(r.handoff, Some((RESUME_ID.to_string(), "work".to_string())));
+        assert_eq!(r.handoff, Some(LaunchHandoff { session_id: RESUME_ID.to_string(), profile: Some("work".to_string()),
+            model: Some("claude-bridge/claude-opus-5-5".to_string()), effort: Some("medium".to_string()) }));
         // A profile without thinking passes only the model.
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("nothink", None, None), &env).unwrap();
         let mut want = cmd_prefix(&script);
@@ -1297,7 +1311,7 @@ mod tests {
         let (dir, _, env) = gentle_with_profiles(PROFILES);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &profile_opts("work", None, None), &env).unwrap();
         let session = r.linked_session_id.clone().unwrap();
-        assert_eq!(r.handoff, Some((session.clone(), "work".to_string())));
+        assert_eq!(r.handoff.as_ref().map(|h| (h.session_id.as_str(), h.profile.as_deref())), Some((session.as_str(), Some("work"))));
         let at = r.argv.iter().position(|a| a == "--session-id").unwrap();
         assert_eq!(r.argv[at + 1], OsString::from(&session));
         assert_eq!(r.argv[at + 2], OsString::from("-e"));
@@ -1305,13 +1319,23 @@ mod tests {
     }
 
     #[test]
-    fn without_a_profile_gentle_shell_argv_has_no_extension_and_no_handoff() {
+    fn a_gentle_shell_model_without_a_profile_also_loads_the_extension_and_hands_over_the_model() {
+        // Regression: Gentle Shell 4.9.0+ replaces `--model/--thinking` with its active profile's orchestrator at the session's
+        // start, so a model-only launch ran on another model. The extension needs the approved model to put it back.
         let (dir, script, env) = gentle_with_profiles(PROFILES);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &opts(Some("openai/gpt-6-astra"), Some("high")), &env).unwrap();
         let mut want = cmd_prefix(&script);
-        want.extend(["--", "--session-id", RESUME_ID, "--model", "openai/gpt-6-astra", "--thinking", "high"].map(OsString::from));
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "openai/gpt-6-astra", "--thinking", "high"].map(OsString::from));
         assert_eq!(r.argv, want);
-        assert_eq!(r.handoff, None);
+        assert_eq!(r.handoff, Some(LaunchHandoff { session_id: RESUME_ID.to_string(), profile: None,
+            model: Some("openai/gpt-6-astra".to_string()), effort: Some("high".to_string()) }));
+        // A model chosen over a profile is the one handed over, in the form Gentle Shell's catalog uses.
+        let both = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &profile_opts("work", Some("antigravity-bridge/gemini-4-neon"), Some("low")), &env).unwrap();
+        let handoff = both.handoff.unwrap();
+        assert_eq!((handoff.profile.as_deref(), handoff.model.as_deref(), handoff.effort.as_deref()), (Some("work"), Some("antigravity/gemini-4-neon"), Some("low")));
+        // No choice at all: Gentle Shell's own defaults apply and nothing of AETHER's is loaded.
         let plain = resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap();
         assert!(!plain.argv.iter().any(|a| a == "-e") && plain.handoff.is_none());
         std::fs::remove_dir_all(&dir).unwrap();

@@ -1,0 +1,619 @@
+# Ver, verificar e integrar worktrees y ramas, en cualquier repositorio git
+
+`aether-worktrees` hace tres cosas: dice **qué ramas y worktrees hay y cómo están
+respecto de la rama base** (`status`), comprueba **si un checkout pasa su
+verificación** (`verify`, rápida o completa) e **integra en la base las ramas
+pendientes, en orden seguro, limpiando después** (`integrate`). No asume `main`, ni
+prefijos `aether/`, ni Rust: la rama base se detecta o se configura, y los pasos de
+verificación salen de un archivo del repositorio o del tipo de proyecto detectado.
+
+`status` y `verify` no modifican el repositorio. `integrate` es una simulación salvo
+que se pida `--apply`.
+
+Es un crate propio (`crates/aether-worktrees`, biblioteca `aether_worktrees` y
+ejecutable `aether-worktrees`), independiente de `src-tauri`: su única dependencia es
+`serde_json` y compila en segundos.
+
+## Inicio rápido
+
+Compila desde la raíz del repositorio (unos 6 s en limpio):
+
+```sh
+cargo build --manifest-path crates/aether-worktrees/Cargo.toml
+```
+
+```powershell
+$cli = '.\crates\aether-worktrees\target\debug\aether-worktrees.exe'
+& $cli status                      # el repositorio del directorio actual
+& $cli status --repo C:\otro\repo  # cualquier otro repositorio
+& $cli verify --list               # qué pasos se ejecutarían
+& $cli verify --quick              # comprobación rápida
+& $cli verify                      # verificación completa
+& $cli integrate                   # el plan de integración, sin cambiar nada
+& $cli integrate --apply           # ejecutarlo
+& $cli --help
+```
+
+En Unix el ejecutable es `./crates/aether-worktrees/target/debug/aether-worktrees`.
+
+| Comando | Qué hace | ¿Modifica el repositorio? |
+|---|---|---|
+| `status [--repo <dir>] [--base <rama>] [--json]` | Lista worktrees y ramas con su estado respecto de la base. | No, ni siquiera refresca el índice. |
+| `verify [--repo <dir>] [--quick \| --full] [--list] [--json]` | Ejecuta (o, con `--list`, solo muestra) los pasos de verificación del checkout. | No por sí mismo; los comandos que ejecuta pueden crear artefactos de compilación. |
+| `integrate [...]` | Muestra el plan de integración y limpieza. | No. |
+| `integrate [...] --apply` | Ejecuta ese plan. | **Sí**: mueve la rama base, puede actualizar las ramas integradas y elimina worktrees y ramas ya mergeadas. |
+| `--help`, `help`, `<comando> --help` | Ayuda completa o de un comando. | No. |
+
+`--repo` admite cualquier directorio dentro de un checkout; sin él se usa el directorio
+actual. Los valores también se aceptan como `--repo=<dir>`.
+
+## `status`
+
+Ejemplo real: un repositorio cuya base es `trunk`, con dos worktrees enlazados y dos
+ramas sin worktree (rutas acortadas a `C:/demo`):
+
+```text
+Base: trunk (rama del worktree principal)
+RAMA      ESTADO      ADELANTADA  DETRÁS  CAMBIOS SIN COMMITEAR  NOTAS  WORKTREE
+trunk     base                 0       0  no                     -      C:/demo/tienda
+pagos     mergeada             0       1  no                     -      C:/demo/tienda-pagos
+carrito   adelantada           2       0  sí (1)                 -      C:/demo/tienda-carrito
+limpieza  mergeada             0       0  -                      -      -
+informes  desfasada            1       1  -                      -      -
+```
+
+La primera línea nombra la rama base y dice cómo se eligió.
+
+| Estado | Significa | En `--json` |
+|---|---|---|
+| `base` | Es la rama base. | `base` |
+| `mergeada` | 0 commits por delante de la base: no tiene nada que integrar. | `merged` |
+| `adelantada` | Tiene commits por delante y la base no se ha movido. | `ahead` |
+| `desfasada` | Tiene commits por delante y la base ha avanzado (hay commits detrás). | `diverged` |
+
+| Columna | Contenido |
+|---|---|
+| `ADELANTADA` / `DETRÁS` | Commits que la base no tiene / commits de la base que le faltan. |
+| `CAMBIOS SIN COMMITEAR` | `no`, `sí (N)`, o `-` si la rama no tiene worktree. N cuenta cada archivo modificado, preparado o sin seguimiento (uno a uno, sin depender de la configuración de git del usuario) más los archivos versionados que git no mira por estar marcados `skip-worktree` o `assume-unchanged`. Es independiente del estado. |
+| `NOTAS` | `merge en curso`, `rebase en curso`, `cherry-pick en curso`, `revert en curso`, `bloqueado`, `cambios ocultos (skip-worktree/assume-unchanged)`, `directorio ausente` (git lo considera *prunable*). |
+| `WORKTREE` | Ruta del checkout, o `-`. |
+
+Orden: la base, luego los worktrees, luego las ramas sin worktree; dentro de cada grupo
+por estado (mergeada, adelantada, desfasada) y después por nombre. Un worktree con
+`HEAD` separado aparece como `(detached <commit>)`. Durante un rebase detenido, git
+separa `HEAD`: la rama sigue mostrándose unida a su worktree, con `rebase en curso`.
+
+"Mergeada" compara commits: una rama integrada con *squash* no aparece como mergeada,
+porque sus commits no están en la base.
+
+### `status --json`
+
+Un único documento en stdout:
+
+```json
+{"repo":"C:/demo/tienda-carrito","base":{"branch":"trunk","source":"main-worktree"},"entries":[ ... ]}
+```
+
+Cada entrada (ejemplo real de `carrito`):
+
+```json
+{"ahead":2,"behind":0,"branch":"carrito","committedAt":"2026-11-23T23:46:08-03:00","detached":false,"dirty":true,"head":"01486cc72bdd61fe985a677e287330a68453960d","lockReason":null,"locked":false,"operation":null,"prunable":false,"state":"ahead","uncommittedChanges":1,"worktree":"C:/demo/tienda-carrito"}
+```
+
+| Campo | Valores |
+|---|---|
+| `branch` / `detached` | Nombre corto de la rama, o `null` con `detached: true`. |
+| `head` / `committedAt` | Commit al que se refieren los recuentos y su fecha de committer (ISO 8601). |
+| `worktree` | Ruta del checkout o `null`. |
+| `state` | `base`, `merged`, `ahead`, `diverged`. |
+| `ahead` / `behind` | Recuentos respecto de la base. |
+| `uncommittedChanges` / `dirty` | Número de cambios (`null` sin worktree o si falta su directorio) y si hay alguno. |
+| `operation` | `merge`, `rebase`, `cherry-pick`, `revert` o `null`. |
+| `hiddenChanges` | Archivos versionados marcados `skip-worktree` (y presentes en disco) o `assume-unchanged`: git no muestra sus cambios. Ya están contados en `uncommittedChanges`. |
+| `locked` / `lockReason` / `prunable` | Estado del worktree según git. |
+| `base.source` | `flag`, `config`, `origin-head`, `init-default-branch`, `main`, `master`, `main-worktree`. |
+
+## Rama base
+
+Se usa la primera regla que aplique; la primera línea de `status` dice cuál fue.
+
+| # | Regla | Si no se cumple |
+|---|---|---|
+| 1 | `--base <rama>` | Error si no existe como rama local. |
+| 2 | `"base"` en `.aether/project.json` | Error si no existe como rama local. |
+| 3 | La rama por defecto del remoto (`refs/remotes/origin/HEAD`) | Se salta si no hay rama local con ese nombre. |
+| 4 | `init.defaultBranch` de git | Se salta si esa rama no existe. |
+| 5 | `main` | Se salta si no existe. |
+| 6 | `master` | Se salta si no existe. |
+| 7 | La rama del worktree principal (o el `HEAD` de un repositorio *bare*) | Error: indícala con `--base`. |
+
+Una elección explícita (reglas 1 y 2) nunca se sustituye por una suposición.
+
+## `verify`
+
+Ejecuta los pasos en orden, sin shell, y se detiene en el primer fallo. `--full` es la
+opción por defecto; `--quick` usa la lista rápida.
+
+| Nivel | Para qué | Ejemplo típico |
+|---|---|---|
+| `--quick` | Saber en poco tiempo si el cambio compila o pasa el análisis estático. | `cargo check`, `tsc --noEmit`, lint |
+| `--full` | La batería completa antes de integrar. | `cargo test`, `npm test` |
+
+Ejemplo real, con pasos detectados (un `package.json` con scripts `lint` y `test`):
+
+```text
+Verificación rápida de C:/demo/tienda (pasos detectados por el tipo de proyecto)
+[1/1] npm run lint (en .)
+
+> lint
+> node --check index.js
+
+
+Resumen:
+  OK  npm run lint (en ., 0.5 s)
+```
+
+Ejemplo real de un fallo, con pasos de `.aether/project.json` (salida de los tests
+abreviada); el código de salida es 1:
+
+```text
+Verificación completa de C:/demo/tienda-carrito (pasos de .aether/project.json)
+[1/3] npm run lint (en .)
+> lint
+> node --check index.js
+[2/3] npm test (en .)
+> test
+> node --test
+✖ el cupón descuenta (1.5474ms)
+✔ suma los precios (0.7063ms)
+...
+Resumen:
+  OK                npm run lint (en ., 0.6 s)
+  FALLÓ (código 1)  npm test (en ., 0.7 s)
+  NO EJECUTADO      git diff --check (en .)
+```
+
+| Línea del resumen | Significa |
+|---|---|
+| `OK` | El paso terminó con código 0. |
+| `FALLÓ (código N)` | Terminó con otro código. `FALLÓ (sin código de salida)`: no se pudo iniciar (programa inexistente, `cwd` ausente o fuera del checkout). |
+| `TIEMPO AGOTADO (N s)` | Superó el tiempo máximo y se mató el proceso. |
+| `NO EJECUTADO` | Un paso anterior falló. |
+
+Si no hay nada que ejecutar, el resultado es propio y **no es un éxito** (código 1):
+
+```text
+No hay verificación configurada (nivel: completa) en C:/demo/vacio.
+No se detectó ningún tipo de proyecto con pasos para este nivel y .aether/project.json no define "verify.full".
+Define los pasos en .aether/project.json; `aether-worktrees --help` muestra el formato.
+```
+
+Cómo se ejecuta cada paso:
+
+- **Sin shell**: no hay expansión de variables, `&&`, tuberías ni redirecciones. Lo que
+  necesite eso va en un script del repositorio.
+- **Programa**: en Windows se busca con `PATH` y `PATHEXT`, así `npm` o `pnpm` (archivos
+  `.cmd`) funcionan sin shell. Un nombre con directorio (`scripts/check`) es relativo al
+  `cwd` del paso.
+- **Entorno**: el heredado más `verify.env`.
+- **Salida**: se muestra mientras corre. La salida estándar del paso va a stdout y la de
+  error a stderr.
+- **Tiempo máximo**: `verify.timeoutSecs` por paso (1800 s por defecto).
+
+### `verify --json`
+
+stdout lleva un único documento; la salida en vivo de los pasos pasa a stderr. Ejemplo real:
+
+```json
+{
+  "level": "quick",
+  "notRun": [],
+  "repo": "C:/demo/tienda-carrito",
+  "result": "passed",
+  "source": "config",
+  "steps": [
+    {
+      "accelerator": null,
+      "command": ["npm", "run", "lint"],
+      "cwd": ".",
+      "durationMs": 607,
+      "exitCode": 0,
+      "outputTail": "> lint\n> node --check index.js",
+      "status": "passed"
+    }
+  ]
+}
+```
+
+| Campo | Valores |
+|---|---|
+| `result` | `passed`, `failed`, `not-configured`. |
+| `source` | `config` (archivo del repositorio), `detected` (tipo de proyecto), `none`. |
+| `steps[].status` | `passed`, `failed`, `timed-out`. |
+| `steps[].exitCode` | Código de salida, o `null` si agotó el tiempo o no se pudo iniciar. |
+| `steps[].outputTail` | Las últimas 30 líneas (4000 caracteres como máximo) de stdout y stderr juntos. |
+| `steps[].accelerator` | `"RUSTC_WRAPPER=sccache"` cuando se aplicó, o `null`. |
+| `notRun[]` | Pasos que no llegaron a ejecutarse (`command`, `cwd`). |
+
+### `verify --list`
+
+Muestra los pasos y de dónde salen, sin ejecutar nada. Código 0, o 1 con el mensaje
+"No hay verificación configurada" si no hay pasos. Ejemplo real:
+
+```text
+Verificación completa de C:/demo/tienda (pasos detectados por el tipo de proyecto):
+  1. npm test (en .)
+No se ha ejecutado nada.
+```
+
+Con `--json`: `{"repo", "level", "source", "listed": true, "steps": [{"command", "cwd"}]}`.
+
+## `integrate`
+
+```text
+aether-worktrees integrate [--repo <dir>] [--base <rama>] [--strategy merge|rebase]
+                           [--verify quick|full|none] [--only <rama>]... [--all-branches]
+                           [--keep] [--discard-ignored] [--dry-run | --apply] [--json]
+```
+
+**Sin `--apply` es una simulación**: muestra el plan y no cambia nada (ni una
+referencia, ni el índice, ni un archivo). `--dry-run` la pide de forma explícita y no
+se puede combinar con `--apply`. `--apply` es la única confirmación; no hay preguntas.
+
+Ejemplo real de la simulación (rutas acortadas a `C:/demo`):
+
+```text
+Plan de integración de C:/demo/tienda (simulación)
+Base: trunk (rama del worktree principal), en C:/demo/tienda
+Estrategia: merge
+Verificación: completa (pasos detectados por el tipo de proyecto del checkout de la rama base)
+  1. npm test (en .)
+Plan, en orden de ejecución:
+ 1. pagos     limpiar   ya está mergeada (0 commits por delante): se eliminan su worktree y su rama
+ 2. carrito   integrar  2 commits por delante
+ 3. buscador  integrar  1 commit por delante; la base avanzó 1 commit: antes se actualiza con merge
+  - borrador  omitir    con cambios sin commitear: haz commit o guarda los cambios antes
+  - trunk     omitir    es la rama base
+1 rama sin worktree queda fuera del plan (añade --all-branches para incluirla).
+No se ha cambiado nada. Usa --apply para ejecutar este plan.
+```
+
+Y el mismo plan ejecutado con `--apply` (salida de los tests abreviada):
+
+```text
+Integración en trunk (estrategia merge, verificación completa)
+pagos: limpiada (worktree y rama eliminados)
+--- carrito (C:/demo/tienda-carrito) ---
+[1/1] npm test (en .)
+✔ suma los precios (0.6489ms)
+carrito: integrada en trunk; worktree y rama eliminados
+--- buscador (C:/demo/tienda-buscador) ---
+[1/1] npm test (en .)
+✔ suma los precios (0.6542ms)
+buscador: integrada en trunk; worktree y rama eliminados
+borrador: omitida: con cambios sin commitear: haz commit o guarda los cambios antes
+trunk: omitida: es la rama base
+Resumen: integradas 2, limpiadas 1, omitidas 2, conflictos 0, verificaciones fallidas 0, fallos 0, no intentadas 0, avisos 0.
+```
+
+### Opciones
+
+| Opción | Efecto | Por defecto |
+|---|---|---|
+| `--repo <dir>` | Cualquier directorio dentro de un checkout del repositorio. | El directorio actual. |
+| `--base <rama>` | Rama base. | El mismo orden de detección que `status`. |
+| `--strategy merge\|rebase` | Cómo se pone al día la rama y cómo entra en la base. | `integrate.strategy` del checkout de la base; si no, `merge`. |
+| `--verify quick\|full\|none` | Verificación previa a cada integración. `none` solo si se pide. | `full` |
+| `--only <rama>` | Solo esa rama; se puede repetir. Un nombre que no es una rama local es un error de uso (código 2). | Todas las del alcance. |
+| `--all-branches` | Incluye las ramas locales sin worktree. | Solo ramas con worktree. |
+| `--keep` | Integra, pero no elimina worktrees ni ramas. | Se limpian. |
+| `--discard-ignored` | Permite eliminar un worktree con archivos ignorados fuera de los directorios regenerables; el plan lista lo que se descarta. Un repositorio anidado fuera de un directorio regenerable sigue impidiéndolo. | No se elimina. |
+| `--dry-run` | La simulación, pedida de forma explícita. Con `--apply` es un error de uso (código 2). | Es el comportamiento por defecto. |
+| `--apply` | Ejecuta el plan. | Simulación. |
+| `--json` | Un único documento JSON en stdout. | Texto. |
+
+### El plan
+
+| Acción | Cuándo | Qué hace `--apply` |
+|---|---|---|
+| `limpiar` | La rama ya está mergeada (0 commits por delante). | Elimina su worktree y su rama. No integra nada. |
+| `integrar` | Tiene commits que la base no tiene, su worktree está limpio y no hay nada en curso. | Los seis pasos de abajo. |
+| `omitir` | Ver la lista siguiente. | Nada: no se toca. |
+
+Se omite, con su motivo:
+
+- la rama base;
+- la rama del worktree principal (no se puede eliminar);
+- un worktree con `HEAD` separado;
+- un worktree con cambios sin commitear, versionados o sin seguimiento
+  ("haz commit o guarda los cambios antes"). Se buscan sin depender de la configuración
+  de git del usuario (`status.showUntrackedFiles=no` no los esconde);
+- un worktree con archivos versionados marcados `skip-worktree` o `assume-unchanged`
+  ("con cambios ocultos por skip-worktree/assume-unchanged: ..."): git no muestra sus
+  cambios, así que cuentan como cambios sin commitear;
+- un worktree con un merge, rebase, cherry-pick o revert en curso;
+- un worktree bloqueado o cuyo directorio falta;
+- una rama mergeada cuyo worktree tiene archivos ignorados que se perderían o un
+  repositorio anidado (ver "Archivos ignorados");
+- una rama mergeada cuyo worktree es el directorio desde el que se ejecuta la herramienta;
+- con `--keep`, las ramas ya mergeadas (no hay nada que integrar ni se limpia nada);
+- una rama sin worktree nombrada con `--only` pero sin `--all-branches`.
+
+**Orden seguro**: primero las limpiezas (no pueden entrar en conflicto), luego las ramas
+solo adelantadas, luego las desfasadas; dentro de cada grupo por fecha del último
+commit (la más antigua primero) y después por nombre. Las omitidas se listan al final.
+
+### Qué hace `--apply` con cada rama a integrar
+
+1. **Vuelve a leer sus datos**: la base se mueve con cada integración. Si la rama ya
+   quedó integrada por una anterior, solo se limpia. Si ahora tiene cambios sin
+   commitear o una operación en curso, la ejecución se detiene sin tocarla.
+2. **La pone al día con la base, en su propio worktree**: `git merge --no-edit <base>`
+   (estrategia `merge`, solo si la base avanzó) o `git rebase <base>` (estrategia
+   `rebase`). Una rama sin worktree (`--all-branches`) usa un worktree temporal bajo el
+   directorio temporal del sistema, que se elimina pase lo que pase.
+3. **Los conflictos nunca se resuelven**: se listan los archivos, se aborta
+   (`git merge --abort` / `git rebase --abort`), se comprueba que la rama y su
+   worktree quedaron como estaban y **la ejecución se detiene**.
+4. **Verificación** en el worktree de la rama. Si un paso falla o agota su tiempo, la
+   ejecución se detiene: la base no cambia y la rama conserva la actualización del
+   paso 2 (es lo que hay que corregir).
+5. **Integra en la base, en el worktree de la base**: `git merge --no-ff --no-edit <rama>`
+   (un commit de merge) con la estrategia `merge`, o `git merge --ff-only <rama>`
+   (avance rápido, historia lineal) con `rebase`. Antes comprueba que la rama no añade
+   ningún archivo que ya exista, sin seguimiento o ignorado, en el worktree de la base
+   (git sobrescribiría en silencio uno ignorado): si lo hay, la ejecución se detiene y
+   nombra los archivos. Si el merge no se puede completar, se aborta y la base queda
+   como estaba.
+6. **Limpia**, salvo con `--keep`: `git worktree remove <ruta>` y `git branch -d <rama>`.
+   Si no se debe (archivos ignorados que se perderían) o no se puede (una rama que git
+   no considera mergeada en su *upstream*), es un **aviso** para esa rama: la
+   integración se mantiene y la ejecución sigue.
+
+### Archivos ignorados
+
+`git worktree remove` solo se niega ante archivos sin seguimiento o modificados. Lo que
+git **ignora** (`.gitignore`, `.git/info/exclude`) se borra con el directorio sin decir
+nada: artefactos de compilación, pero también un `.env`, notas locales o un repositorio
+anidado entero. Por eso, antes de eliminar cualquier worktree (al limpiar una rama
+mergeada y al limpiar tras una integración) se lista lo ignorado:
+
+| Lo ignorado es... | ¿Se elimina el worktree? |
+|---|---|
+| Contenido de un directorio regenerable, incluidos los repositorios git que haya dentro | Sí. Ese contenido se borra con él. |
+| Cualquier otro archivo o directorio | **No.** El plan nombra las rutas (las primeras y cuántas más). Solo con `--discard-ignored`, que lista todo lo que se descarta. |
+| Un repositorio git anidado fuera de un directorio regenerable | **Nunca**, tampoco con `--discard-ignored`. |
+
+Directorios regenerables por defecto: `target`, `node_modules`, `dist`, `build`, `.venv`,
+`venv`, `__pycache__`, `.next`, `.turbo`, `.cache`, `.pytest_cache`, `.mypy_cache`,
+`.gradle` (el nombre vale a cualquier profundidad). Se amplían con
+`"integrate": { "regenerable": ["out", "tools/cache"] }` en el `.aether/project.json`
+**del checkout de la rama base**: un nombre vale a cualquier profundidad, una ruta con
+`/` solo desde la raíz del worktree.
+
+En el plan, una rama mergeada en ese caso pasa a `omitir`:
+
+```text
+  - done  omitir  tiene archivos ignorados que se perderían: .env, vendor/lib (repositorio anidado) (guárdalos, o usa --discard-ignored para descartarlos; un repositorio anidado no se elimina nunca)
+```
+
+Una rama que sí se integra queda `integrada`, con el aviso
+`aviso: no se limpió: tiene archivos ignorados que se perderían: ...`; su worktree y su
+rama se conservan y la ejecución sigue.
+
+Dentro de un directorio regenerable no se busca nada: todo su contenido, repositorios
+incluidos (los fixtures que dejan los tests bajo `target`, las dependencias git de
+`node_modules`), es salida de compilación. La excepción es que el propio directorio
+regenerable sea un repositorio (un clon que casualmente se llama `build`): eso sí
+impide la eliminación. En los demás directorios ignorados se busca un repositorio
+anidado hasta el fondo; uno demasiado grande para comprobarlo impide la eliminación
+como si lo contuviera.
+
+### Informes fieles al estado
+
+- Si `git worktree add` falla después de crear o registrar el worktree temporal (un hook
+  `post-checkout` que falla hace exactamente eso), se elimina lo que quedó y se comprueba
+  con `git worktree list` que no queda nada antes de informar del fallo. Si algo no se
+  pudo eliminar, el mensaje dice qué y dónde.
+- Si `git worktree remove` falla pero el worktree ya no está registrado (en Windows git
+  borra los archivos y su registro, y luego falla con el directorio si otro proceso lo
+  tiene como directorio actual), se informa de lo que pasó: worktree eliminado, quedó el
+  directorio `<ruta>` y hay que borrarlo a mano; la rama se borra con normalidad.
+
+### Qué detiene una ejecución
+
+| Situación | Línea | Cómo queda todo |
+|---|---|---|
+| Conflicto al actualizar | `rama: conflicto: a.txt, b.txt (...)` | Rama y worktree como estaban; base sin tocar. |
+| Verificación fallida | `rama: verificación fallida: <paso> (código N); ...` | Base sin tocar; la rama conserva la actualización con la base. |
+| Fallo de git o datos que cambiaron | `rama: falló: <detalle>` | El detalle dice dónde quedó cada cosa. |
+| Ramas posteriores | `rama: no intentada` | Exactamente como estaban. |
+
+Código de salida 1 en todos esos casos.
+
+`--apply` **se niega a empezar** (código 1, nada cambia) si la rama base no está en
+ningún worktree, o si ese worktree tiene una operación en curso o cambios sin commitear
+en archivos versionados, incluidos los ocultos por `skip-worktree` o `assume-unchanged`.
+Los archivos sin seguimiento o ignorados del worktree de la base no bloquean: no se
+tocan, y si una rama añade un archivo con el mismo nombre la ejecución se detiene antes
+del merge, con la base intacta (paso 5). La simulación avisa de antemano con una línea
+`--apply se negará a empezar: ...`.
+
+Si no hay verificación configurada ni detectada y no se pidió `--verify none`, el plan
+lo dice y `--apply` no integra nada (`rama: no intentada: no hay verificación
+configurada ...`, código 1). Las limpiezas sí se hacen: no integran nada.
+
+### Qué configuración manda
+
+**La del checkout de la rama base** (el worktree donde la base está en checkout). De su
+`.aether/project.json` salen la estrategia, los directorios regenerables y los pasos de
+verificación, o su detección por tipo de proyecto; nunca del archivo de la rama que se
+integra, para que una rama no pueda rebajar su propia verificación. Los pasos **se ejecutan** en el worktree de la
+rama.
+
+La rama base se resuelve como en `status` (desde el checkout al que apunta `--repo`).
+Si el archivo del checkout de esa base nombra otra `base`, es un error: indícala con
+`--base`.
+
+### Garantías
+
+- Nunca hace `push` ni contacta con un remoto (tampoco `fetch` ni `pull`).
+- Nunca usa `--force`, `git branch -D`, `reset --hard`, `clean`, `stash` ni
+  `checkout -f`.
+- Nunca elimina una rama que git no considera mergeada (`git branch -d` decide).
+- Nunca integra ni elimina un worktree con cambios sin commitear: archivos modificados,
+  preparados, sin seguimiento (uno a uno, diga lo que diga la configuración de git) u
+  ocultos por `skip-worktree` / `assume-unchanged`.
+- Nunca elimina un worktree con archivos ignorados fuera de los directorios regenerables,
+  salvo con `--discard-ignored`; y nunca uno con un repositorio anidado fuera de ellos.
+- Nunca sobrescribe un archivo sin seguimiento o ignorado del worktree de la base.
+- La simulación no cambia nada; `--apply` es la única confirmación.
+
+Lo que **sí** se pierde al eliminar un worktree, y conviene saber: el contenido ignorado
+de sus directorios regenerables (compilaciones, dependencias instaladas, cachés, y los
+repositorios git que haya dentro: fixtures de tests, dependencias git) y, con
+`--discard-ignored`, los archivos ignorados que el plan haya listado. Un archivo
+`skip-worktree` que no está en disco (lo normal en un *sparse checkout*) no cuenta como
+cambio: no hay nada local que perder.
+
+Además:
+
+- Una parada deja intactas las ramas y worktrees que no se estaban procesando, y el
+  informe dice con exactitud cómo quedó la que se estaba procesando.
+- Los hooks de git se ejecutan con normalidad; nada espera una respuesta
+  (`GIT_EDITOR=true`, `GIT_TERMINAL_PROMPT=0`, `GIT_MERGE_AUTOEDIT=no`).
+
+Los tests comprueban estas garantías trazando cada comando git que emite la
+herramienta (`GIT_TRACE2_EVENT`) contra una lista de comandos permitidos.
+
+### `integrate --json`
+
+Un único documento en stdout (con `--apply`, la salida de la verificación va a stderr):
+
+| Campo | Valores |
+|---|---|
+| `applied` / `completed` | Si se ejecutó, y si terminó sin detenerse ni negarse. |
+| `base` | `branch`, `source` (como en `status`), `worktree`. |
+| `strategy` | `merge` o `rebase`. |
+| `verify` | `level` (`quick`, `full`, `none`), `source` (`config`, `detected`, `none`), `steps`. |
+| `blockers` | Motivos por los que `--apply` se niega a empezar. |
+| `outOfScope` | Ramas sin worktree que quedaron fuera. |
+| `entries[].action` | `cleanup`, `integrate`, `skip`. |
+| `entries[].result` | Simulación: `planned`, `skipped`. Con `--apply`: `integrated`, `cleaned`, `skipped`, `conflict`, `verification-failed`, `failed`, `not-attempted`, `not-cleaned`. |
+| `entries[].ignoredFiles` / `nestedRepositories` | Rutas ignoradas (fuera de directorios regenerables) y repositorios anidados que eliminar el worktree borraría. |
+| `entries[].cleanup` / `cleanupDetail` | `done`, `kept` (se conserva a propósito), `blocked` (archivos ignorados o repositorio anidado), `failed` (git se negó), `none`; y su detalle. |
+| `entries[]` (resto) | `branch`, `worktree`, `head`, `ahead`, `behind`, `reason`, `detail`, `conflictedFiles`, `verification` (el mismo informe que `verify --json`). |
+| `summary` | Recuentos por resultado (solo con `--apply`). |
+
+## Archivo de configuración: `.aether/project.json`
+
+Opcional, en la raíz del checkout al que apunta `--repo` (cada worktree lee el suyo);
+`integrate` usa siempre el del checkout de la rama base.
+Todas las claves son opcionales. Un archivo mal formado es un error que nombra el
+archivo y el problema (sintaxis, tipo incorrecto, clave desconocida): nunca se ignora.
+
+```json
+{
+  "base": "main",
+  "integrate": { "strategy": "merge", "regenerable": ["out", ".tmp"] },
+  "verify": {
+    "quick": [ { "run": "cargo check --lib --tests", "cwd": "src-tauri" } ],
+    "full":  [ { "run": "cargo test --lib", "cwd": "src-tauri" }, { "run": ["npm", "test"] } ],
+    "env": { "NOMBRE": "valor" },
+    "timeoutSecs": 1800,
+    "cache": true
+  }
+}
+```
+
+| Clave | Tipo | Efecto | Por defecto |
+|---|---|---|---|
+| `base` | texto | Rama base del repositorio (regla 2). | Detección (reglas 3 a 7). |
+| `integrate.strategy` | `"merge"` o `"rebase"` | Estrategia de `integrate` cuando no se pasa `--strategy` (se lee del checkout de la base). | `"merge"` |
+| `integrate.regenerable` | lista de textos | Directorios (nombres, o rutas relativas con `/`) cuyo contenido ignorado se puede regenerar, además de los habituales: no impiden eliminar un worktree. Se rechazan las rutas absolutas y `..`. Se lee del checkout de la base. | Solo los habituales. |
+| `verify.quick` | lista de pasos | Sustituye a los pasos rápidos detectados. | Detección. |
+| `verify.full` | lista de pasos | Sustituye a los pasos completos detectados. | Detección. |
+| `verify.env` | objeto texto → texto | Variables que se añaden al entorno de cada paso. | Ninguna. |
+| `verify.timeoutSecs` | entero mayor que 0 | Tiempo máximo de cada paso. | `1800` |
+| `verify.cache` | booleano | `false` impide los aceleradores de caché. | `true` |
+
+Cada paso es un objeto:
+
+| Clave | Tipo | Detalle |
+|---|---|---|
+| `run` (obligatoria) | texto o lista de textos | El texto se separa por espacios; un tramo `"entre comillas dobles"` conserva sus espacios (dentro de JSON: `\"`). No hay escapes ni expansión. La lista se usa tal cual. |
+| `cwd` | texto | Directorio relativo al checkout. Se rechazan las rutas absolutas y `..`, y un enlace que salga del checkout. Sin `cwd`, la raíz. |
+
+`quick` y `full` se sustituyen por separado: si el archivo define solo `quick`, `full`
+sigue saliendo de la detección. Una lista vacía (`[]`) significa "no hay pasos": el
+resultado es "no hay verificación configurada", no un éxito.
+
+## Detección por tipo de proyecto
+
+Cuando un nivel no está en la configuración, se buscan archivos marcadores en la raíz
+del checkout **y en sus subdirectorios inmediatos** (un nivel; se ignoran los ocultos y
+`node_modules`, `target`, `dist`, `build`, `vendor`, `.venv`). Cada paso corre en el
+directorio de su marcador: primero la raíz y luego los subdirectorios por nombre.
+
+| Marcador | Rápida | Completa |
+|---|---|---|
+| `Cargo.toml` | `cargo check --all-targets` | `cargo test` |
+| `package.json` | `<gestor> run typecheck` o, si no existe, `<gestor> run lint` | `<gestor> test` |
+| `go.mod` | `go vet ./...` | `go test ./...` |
+| `pyproject.toml` o `pytest.ini` | — | `python -m pytest` |
+| `*.sln` o `*.csproj` | `dotnet build` | `dotnet test` |
+
+Para `package.json`:
+
+| Regla | Detalle |
+|---|---|
+| Gestor | Por lockfile: `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn, `bun.lockb` o `bun.lock` → bun; sin lockfile, npm. Un subdirectorio sin lockfile propio usa el de la raíz. |
+| Scripts | Solo se usan los que existen. `test` no cuenta si es el marcador de posición de npm (`no test specified`). |
+| bun | La completa es `bun run test`, porque `bun test` ejecuta el runner propio de bun e ignora el script. |
+
+Un proyecto que solo tiene pasos completos (Python, o un `package.json` sin `typecheck`
+ni `lint`) no tiene verificación rápida: `--quick` lo dice en vez de pasar.
+
+La detección es una tabla en `crates/aether-worktrees/src/detect.rs` (`RULES`): añadir
+un tipo de proyecto es añadir una fila.
+
+## Caché de compilación
+
+Los aceleradores son otra tabla por tipo de proyecto (`ACCELERATORS` en
+`src/verify.rs`). Hoy tiene una fila:
+
+| Pasos | Condición | Efecto |
+|---|---|---|
+| Los que ejecutan `cargo` | `sccache` está en `PATH`, `RUSTC_WRAPPER` no está definida (ni en el entorno ni en `verify.env`) y la configuración no dice `"cache": false` | El paso corre con `RUSTC_WRAPPER=sccache` y la salida lo indica (`caché: RUSTC_WRAPPER=sccache`). |
+
+Una `RUSTC_WRAPPER` ya definida, aunque esté vacía, se respeta.
+
+## Códigos de salida
+
+| Código | Cuándo |
+|---|---|
+| 0 | Correcto. `verify`: todos los pasos pasaron (`--list`: hay pasos). `integrate`: simulación mostrada, o `--apply` hizo todo lo que no estaba omitido (un aviso de limpieza no cambia el código). |
+| 1 | `verify`: un paso falló, agotó su tiempo o no hay verificación configurada. `integrate --apply`: se detuvo (conflicto, verificación fallida, fallo de git, datos que cambiaron) o se negó a empezar o a integrar. Cualquier comando: no se pudo leer el repositorio o su configuración (no es un repositorio git, la rama base no existe, `.aether/project.json` mal formado). El mensaje va a stderr. |
+| 2 | Uso incorrecto: comando u opción desconocidos, valor ausente o no válido, opción repetida, `--quick` con `--full`, `--dry-run` con `--apply`, `--only` con un nombre que no es una rama local. stdout queda vacío y stderr remite a `--help`. |
+
+## Límites conocidos
+
+- Las ramas remotas no se listan: solo worktrees y ramas locales.
+- La detección mira un nivel de subdirectorios. Un proyecto más profundo (por ejemplo
+  `crates/aether-worktrees`) necesita su paso en `.aether/project.json`.
+- Un espacio de trabajo con varios marcadores ejecuta un paso por cada uno; si eso
+  duplica trabajo, define los pasos en la configuración.
+- Al agotar el tiempo, en Windows se termina el árbol de procesos del paso; en otros
+  sistemas solo el proceso directo.
+- Un repositorio anidado en un directorio ignorado que no es regenerable impide eliminar
+  el worktree, también con `--discard-ignored`: hay que moverlo o borrarlo a mano. Dentro
+  de un directorio regenerable no impide nada y se borra con él.
+- `status` y `integrate` listan cada archivo sin seguimiento: en un checkout con miles de
+  ellos el recuento es alto y la lectura algo más lenta.
+- La estrategia `rebase` reescribe los commits de la rama. Si la rama tiene un
+  *upstream* que ya no la contiene, `git branch -d` la conserva y se informa como aviso.
+- En la detección de pasos de `integrate` se usan los archivos marcadores del checkout
+  de la base: un subproyecto que solo existe en la rama no se verifica hasta que esté
+  en la configuración.
+- La verificación de una rama sin worktree se ejecuta en un worktree temporal recién
+  creado, sin cachés de compilación previas.

@@ -4,6 +4,7 @@
 //! never does on its own. See docs/aether-dispatch.md and odd/tasks/aether-dispatch.md.
 pub(crate) mod control;
 pub(crate) mod diff;
+pub(crate) mod effective;
 pub(crate) mod integrate;
 pub(crate) mod models;
 pub(crate) mod router;

@@ -38,6 +38,19 @@ crossterm = "0.29"
 vt100 = "0.18"
 # A copied image pasted into the TUI's input is saved as a PNG (src/tui/clipboard/dib.rs); already in the lock through tauri.
 png = "0.18"
+# The generic worktree status and integration tool (crates/aether-worktrees): a mission's report says whether its branch
+# is ready to integrate with the same facts `aether-worktrees status` reads.
+aether-worktrees = { path = "../crates/aether-worktrees" }
 
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+# Faster local builds (docs/build-speed.md has the measurements). The test profile inherits these.
+[profile.dev]
+# Panics and backtraces keep file and line numbers; only inspecting variables in a debugger is lost. The test binary is
+# far smaller to write and link.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Dependencies need no debug info at all.
+debug = false

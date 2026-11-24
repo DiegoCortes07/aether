@@ -239,7 +239,7 @@ fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused
     r.aether.missions.lock().unwrap().push(Mission {
         request: MissionRequest {
             id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
-            program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), launch: Default::default(),
+            program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), note: None, launch: Default::default(), recommended: None, in_words: false,
         },
         hosted: "h9".into(), started_ms: 1, settled: None, merged: None, discarded: false,
     });

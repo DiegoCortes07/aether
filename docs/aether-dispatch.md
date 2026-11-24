@@ -59,7 +59,7 @@ A user's typed `/new` may open an agent without a task: `run_direct` sends `star
 
 ## Choosing the model, effort and profile
 
-**TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
+**TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice (for Gentle Shell: profile, model and effort) before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
 
 The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mission` accept three optional arguments, checked **before** the user is asked anything (`assistant/actions/launch.rs`):
 
@@ -73,9 +73,38 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 
 - A word that only one catalog name contains ("haiku", "6.2-astra") is that model; several matches are listed, never guessed ("hydrogen" lists the four ids; "astra" lists `gpt-6.2-astra` and `gpt-6-astra`).
 - A model with no `program` picks the program that serves it: "opus" starts Claude Code, "6.2-astra" Codex, "gemini-4-hydrogen-high" Antigravity.
-- The confirmation names the program, model, effort and profile. The audit row of the start repeats them.
+- The confirmation names the program, model, effort and profile. The audit row of the start repeats them. For Gentle Shell the confirmation always says the three, against what is recommended (next section).
 - Execution goes through the host's `spawn_launch`. With no choice it is the plain `spawn` it always was.
 - A host built before `spawn_launch` answers `host_outdated`: AETHER says so instead of starting the agent on another model.
+
+### Gentle Shell: the launch carries the recommendation, and the user chooses the three
+
+A Gentle Shell launch (`dispatch_mission`, its handoff delegation, and `start_agent` where the launch choice is on) computes in Rust the advice `recommend_agent` gives for the same task and program, and carries it with the request (`launch::Recommended`: the recommended profile, its orchestrator's model and thinking, and the one-line reason). The model does not have to pass it along. Nothing is recommended at launch for any other program: their choice and their card are unchanged.
+
+**The launch choice (TUI).** Three steps of the same picker; Enter keeps the row under the cursor and opens the next, Esc cancels the whole request at any step, and one confirmation card follows the third:
+
+| Step | Title | Rows |
+|------|-------|------|
+| 1 | `Perfil de inicio · Gentle Shell (1/3)` | Every saved profile as `<name> · <orchestrator model> · <thinking>`, then `sin perfil`. Above them: `Recomendación: <reason>`. |
+| 2 | `Modelo de inicio · Gentle Shell (2/3)` | The launch catalog. Above them: `Perfil: <chosen>`. |
+| 3 | `Esfuerzo de inicio · Gentle Shell (3/3)` | The levels the chosen model accepts, then `por defecto` (`por defecto (el del perfil: <thinking>)` when the chosen profile has a thinking level: with a profile and no effort the host starts with the profile's). Above them: `Perfil: <chosen>` and `Modelo: <chosen>`. |
+
+- The recommended row of each step is marked ` (recomendado)`; the row the request itself asked for is marked ` (solicitado)`. A row that is both carries both marks.
+- Preselection: what the request asked for; where it asked for nothing, what the profile just chosen brings (its orchestrator's model and thinking, only when the request named no model); else the recommended value; else `sin perfil` / the first model / `por defecto`. So Enter through the three steps launches what was asked for, completed with the recommendation.
+- Why the request's own choice was dropped (`View.note`: an unknown model, a profile that is not saved) is drawn above the rows of every step, also in the one-step picker of the other programs.
+- While the choice is open the chat says «Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.» (the other programs keep «Elige el modelo del agente antes de confirmar su inicio.»).
+
+**The engine API.** `Aether::choose_launch(id, model, effort, profile)`: for `effort` and `profile`, `None` keeps the request's own value, `Some("")` is none and `Some(x)` sets it. `choose_launch_model(id, model)` is `choose_launch(id, model, None, None)` and behaves as before. Validation is the request's own: the model against the catalog («El modelo no está disponible para este agente.»), the effort against the levels the catalog confirms for that model («El catálogo no confirma que ese modelo admita el esfuerzo solicitado.»), the profile against the saved ones (`check_profile`), then `launch::validate`. **What the user chose is what the card says and what the host is asked to launch.**
+
+**The confirmation card.** A Gentle Shell card always says the model, the effort and the profile that will launch, each marked when it is the recommended value, or naming the recommended one when it differs, then why that is recommended:
+
+```text
+… y lanzar Gentle Shell con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado) allí (<why this agent>; recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan) con la tarea «…»
+```
+
+A value nobody chose is said, never left out: `sin perfil`, `modelo por defecto`, `esfuerzo por defecto`; with a profile and no model or effort, `modelo del perfil` and `esfuerzo del perfil` (the host fills them from the profile's orchestrator), marked ` (recomendado)` when that profile is the recommended one.
+
+Where there is no launch choice (the desktop, a typed command that still asks), the card of `dispatch_mission` is the only place the recommendation is seen: it shows what the request asked for against the recommended values and ends its reason with «si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar». The recommendation is said, never applied by itself: a «sí» launches exactly what the card says will launch, and an answer in words makes the model call `dispatch_mission` again with the `model`, `effort` and `profile` the user named. The plain (no choice) card of `start_agent` is unchanged.
 
 ### Requested profile versus confirmed binding
 
@@ -105,6 +134,30 @@ or a later message is sent once the binding is confirmed. A message the profile 
 del perfil…»), not that the agent refused it. A successful write reports text sent, not
 acceptance by the agent, work performed or task completion. The status/diff tools likewise treat output
 and idle time as observations, not execution evidence.
+
+### Approved model versus effective model
+
+What a launch was approved with is not what the session runs on: Gentle Shell 4.9.0 and later switches a new
+session to its default profile's orchestrator at start (`docs/aether-gentle-shell-profiles.md`). So the reply to a
+mission launch that chose a model, effort or profile says «Eso es lo aprobado, no una comprobación», and the
+mission watch then reports what the session itself says:
+
+| Evidence, in order | Where it comes from |
+| --- | --- |
+| The model and effort the session's own events name (a model that answered) | the radar feed, through the terminal's linked session |
+| What AETHER's extension read from the live session after putting the approved orchestrator back | `<session-id>.ack.json`, field `orchestrator` (Gentle Shell only) |
+
+- Said once, as soon as it is known: «Misión «slug» con Gentle Shell: Modelo efectivo de la sesión: … ; es lo aprobado.»
+- A difference is a warning that names both sides and, when the extension gave one, the reason: «⚠ La sesión NO
+  corre en lo aprobado: aprobaste X y corre en Y. Motivo: …». It is said again only if the answer changes (the
+  extension applied the model and another one then answered).
+- The mission's final report repeats the sentence; when nothing was ever observed it says «Aún no pude comprobar en
+  qué modelo corre la sesión (aprobado: X).»
+- A profile launch is compared with that profile's orchestrator; `opus` matches any Opus version; a missing provider
+  prefix or the `antigravity-bridge/` spelling is not a difference.
+- Scope: missions (`dispatch_mission`). A plain `start_agent` launch still reports only what was requested.
+
+Both sources are the agent's own word, not proof of what a provider served.
 
 ## Which model (recommendation table)
 
@@ -156,6 +209,28 @@ A recommendation never launches anything; it is what the user reads before choos
 | `profiles` | Gentle Shell only: every saved profile (orchestrator, thinking, worker, active). The recommended one has `recommended: true` and a short `reason`, also given as `profileReason`. |
 
 Every listed model, effort and profile is one `start_agent` and `dispatch_mission` accept (`launch::validate`); `/recommend` prints the same fields as text.
+
+`recommend_agent` itself still launches nothing. A Gentle Shell launch carries the same advice with it (`orchestrator.model`, `effort`, `profile` and `modelReason` of this answer, computed again by the launch for its own task): the launch choice and the confirmation card show it marked «recomendado», and the user picks another model, effort or profile there. See "Gentle Shell: the launch carries the recommendation, and the user chooses the three".
+
+## A launch that waits is not a launch that failed
+
+A tool call has three ends, and a screen shows each differently:
+
+| End | Event | TUI row | Desktop step |
+| --- | --- | --- | --- |
+| Result | `tool` with `ok: true` | `dispatch_mission ok · 361 ms` | `✓ …` |
+| Refusal or error | `tool` with `ok: false` | `dispatch_mission falló · 361 ms` (ruby) | `✕ …` |
+| A question only the user can answer | `toolWaiting` | `dispatch_mission esperando confirmación` (amber, no duration) | `⏳ dispatch_mission: esperando confirmación` |
+
+The waiting row says what it waits for: «esperando confirmación» (a card follows), «esperando tu elección» (the
+launch choice opens) or «esperando tu respuesta» (a plain question). It is emitted once per call, before the card,
+and only for a call of the model: a typed command asks with its card alone.
+
+Where the user chooses the model before confirming (the TUI), a `dispatch_mission` whose model, effort or profile
+cannot be used as asked no longer fails: the choice opens with nothing preselected and its reason on top («No conozco
+el modelo …», «el perfil … no existe …»). A model named with no program resolves its program first, including a
+`provider/model` of Gentle Shell's catalog (`antigravity/gemini-4-neon` is a Gentle Shell launch). Without the choice
+(the desktop) the same request is still refused with its reason: nothing is launched on a guess.
 
 ## Refusals
 
@@ -289,6 +364,26 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 
    Quiet at what looks like a question (a permission prompt) is not "finished". AETHER says once that the agent seems to be waiting for an answer and keeps watching. Only "parar todo" ends the watch; cancelling a chat turn does not. A mission holds one of the 3 slots only while its terminal is still alive.
 7. **Report.** AETHER says the diff, read inside the worktree only through `verify::git`: the commits since the base, plus uncommitted and untracked files. AETHER merges nothing; the announcement says when the user's own `/merge` already integrated the branch, or `/discard` removed it. `mission_status` gives the same diff on demand.
+
+   **A mission with no commit and no diff is never reported as finished work.** Its report opens with «sin cambios» and then says what was observed («Misión «slug» con X: sin cambios. Lo observado: el agente terminó; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar.»). In the terminal UI, the card of a session that closes its turn in such a worktree is amber and reads «○ X cerró su turno sin cambios», with «la misión sigue en <commit>: sin commits ni diff, nada que revisar ni integrar» under it, instead of the gold «✔ X terminó su tarea». An uncommitted file already counts as a change. Changes that cannot be read are never said as "no changes". Only missions of the current run are known this way; any other folder keeps the ordinary card.
+
+## A mission ends ready to integrate, and says so
+
+Every mission is told how to leave its work, in AETHER's own fixed words (the model writes none of them):
+
+- A mission with a handoff file gets a `## finish` section after `acceptance`: commit everything on the branch in small Conventional Commits, run the project's verification and leave it green (the steps of `.aether/project.json` when the repository has one: `verify.quick` while working, `verify.full` at the end; otherwise the project's tests), integrate and publish nothing, and close the answer with one line: `RAMA LISTA PARA INTEGRAR: sí`, `RAMA LISTA PARA INTEGRAR: no` plus what is missing, or `SIN CAMBIOS` plus the reason.
+- A mission typed straight into the agent gets the same as one closing line after its task («Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto …»). It is part of the task the confirmation card shows, so what is approved is what is typed. A task too long to hold it is typed as it is.
+
+The final report then says whether the branch can be integrated as it stands, read with the generic tool's own facts (the crate `aether-worktrees`, the same reading `aether-worktrees status` gives against the branch the mission started from):
+
+| State of the mission's branch | The report says |
+| --- | --- |
+| Commits of its own, clean tree | «Lista para integrar en main: 2 commits, árbol limpio. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar» |
+| Uncommitted or untracked files | «No está lista para integrar: tiene 1 cambio sin commitear; falta hacer commit.» |
+| A merge or rebase left half-way | «No está lista para integrar: tiene una operación de git a medias en su worktree.» |
+| No commit and no diff | the report opens with «sin cambios» (above) and says nothing about integrating |
+
+AETHER never claims a verification it did not run: the gate is `aether-worktrees integrate`, which runs the project's verification on each branch before integrating it and is the tool to integrate missions and any other worktree (`docs/aether-worktrees.md`). `/merge` and `/discard` keep working as before for a single mission.
 
 ## Decisions and limits
 

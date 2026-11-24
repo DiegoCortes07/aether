@@ -189,7 +189,9 @@ pub(super) enum Entry {
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
     /// the model nor stored with the conversation.
     Options { labels: Vec<String>, pick: Pick },
-    Tool { tool: String, ok: bool, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
+    /// `waiting`: what the call stopped at when it ended in a question for the user (a card, a choice): neither done nor
+    /// failed. Its words are the engine's (`AetherEvent::ToolWaiting`).
+    Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
     Diff(String),
     Check { header: String, body: String, truncated: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
@@ -199,7 +201,10 @@ pub(super) enum Entry {
     Notice(String),
     /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
     /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
-    Done { who: String, project: String },
+    ///
+    /// `unchanged`: the session worked in a mission's worktree and left no commit and no diff since this commit. Then
+    /// there is no finished task to announce: the card says «sin cambios» and is not gold.
+    Done { who: String, project: String, unchanged: Option<String> },
     /// A root session closed its turn but only paused: it waits for `what` («espera 2 subagentes», a process in the
     /// background) and goes on by itself (chat-prompts-y-estado S3, S4). One quiet row, apart from `Done`'s card, so a
     /// pause never reads as a finished task. Never sent to the model nor stored with the conversation.
@@ -374,8 +379,8 @@ impl Log {
             Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
-            Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => Entry::Tool {
-                tool: clean(tool).replace('\n', " "), ok, summary: tool_ui_text(&summary, 80),
+            Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => Entry::Tool {
+                tool: clean(tool).replace('\n', " "), ok, waiting: waiting.map(|words| tool_ui_text(&words, 40)), summary: tool_ui_text(&summary, 80),
                 detail: tool_ui_text(&detail, 240), duration_ms, expanded,
             },
             // The model's words: only what the engine's rule offers, cleaned like every text of the log.
@@ -388,7 +393,9 @@ impl Log {
                 answered,
             },
             Entry::Notice(t) => Entry::Notice(clean(t)),
-            Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
+            Entry::Done { who, project, unchanged } => Entry::Done {
+                who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), unchanged: unchanged.map(|base| tool_ui_text(&base, 12)),
+            },
             Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
@@ -460,9 +467,16 @@ impl Log {
             Entry::Tool { expanded, .. } => Some(expanded), _ => None,
         }) { *expanded = false; }
         self.push(Entry::Tool {
-            tool: tool.into(), ok, summary: argument.unwrap_or_default().into(),
+            tool: tool.into(), ok, waiting: None, summary: argument.unwrap_or_default().into(),
             detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false,
         });
+    }
+
+    /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
+    /// carries no duration (the call is not over).
+    pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
+        self.complete_tool(tool, true, argument, None);
+        if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
 
     pub(super) fn toggle_tool_detail(&mut self) -> bool {
@@ -500,6 +514,7 @@ impl Log {
                 } else { self.push(entry); }
             },
             AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
+            AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
@@ -1082,15 +1097,22 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
 
 /// The card of a root session that finished its task: a gold bar on every row, the check and who finished in bold, the
 /// project under it. It is the only gold in the chat, so it reads as news at a glance.
-fn done_lines(who: &str, project: &str, inner: usize) -> Vec<Line<'static>> {
-    let accent = theme::GOLD;
+///
+/// `unchanged` (the commit a mission's worktree is still at, with no diff): the turn closed and left no result. That is
+/// not a finished task, so the card is amber, has no check and says «sin cambios».
+fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -> Vec<Line<'static>> {
+    let accent = if unchanged.is_some() { theme::AMBER } else { theme::GOLD };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
-    let head = format!("✔ {who} terminó su tarea");
+    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✔ {who} terminó su tarea") };
     let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&head, room).into_iter().map(|l| vec![Span::styled(l, on.fg(accent).add_modifier(Modifier::BOLD))]).collect();
     if !project.is_empty() {
         rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+    }
+    if let Some(base) = unchanged {
+        let detail = format!("la misión sigue en {base}: sin commits ni diff, nada que revisar ni integrar");
+        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
     }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
     rows.into_iter().map(|row| {
@@ -1157,12 +1179,13 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
                 Line::from(spans)
             }).collect()
         }
-        Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => {
+        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => {
             let status = if *ok { "ok" } else { TOOL_FAILED };
-            let tail = match duration_ms {
-                Some(ms) => format!(" {status} · {ms} ms"),
-                None if !*ok || !summary.is_empty() => format!(" {status}"),
-                None => String::new(),
+            let tail = match (waiting, duration_ms) {
+                (Some(words), _) => format!(" {words}"),
+                (None, Some(ms)) => format!(" {status} · {ms} ms"),
+                (None, None) if !*ok || !summary.is_empty() => format!(" {status}"),
+                (None, None) => String::new(),
             };
             let width = inner.saturating_sub(INDENT);
             let tail = tool_cell_clip(&tail, width.saturating_sub(3));
@@ -1173,7 +1196,8 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
             if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), muted)); }
             if !tail.is_empty() {
                 // Keep the separating space outside of the status style.
-                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), if *ok { muted } else { base().fg(theme::RUBY) })]);
+                let style = if waiting.is_some() { base().fg(theme::AMBER) } else if *ok { muted } else { base().fg(theme::RUBY) };
+                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), style)]);
             }
             let mut rows = vec![Line::from(spans)];
             if *expanded && width > 0 {
@@ -1211,7 +1235,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
-        Entry::Done { who, project } => done_lines(who, project, inner),
+        Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {

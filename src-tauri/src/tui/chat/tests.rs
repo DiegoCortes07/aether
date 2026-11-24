@@ -128,8 +128,8 @@ fn events_are_applied_in_arrival_order() {
         log.entries().cloned().collect::<Vec<_>>(),
         [
             Entry::Aether { text: "miro el radar".into(), is_final: false },
-            Entry::Tool { tool: "session_list".into(), ok: true, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
-            Entry::Tool { tool: "read_file".into(), ok: false, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
+            Entry::Tool { tool: "session_list".into(), ok: true, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
+            Entry::Tool { tool: "read_file".into(), ok: false, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
             Entry::Aether { text: "listo".into(), is_final: true },
         ]
     );
@@ -1004,4 +1004,17 @@ fn the_buttons_of_the_open_selector_are_found_where_the_conversation_draws_them(
     log.set_card(Card::Closed);
     log.answer_card(Some(1));
     assert!(drawn(&log, 100).1.is_empty(), "an answered card takes no click");
+}
+
+#[test]
+fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_failed() {
+    let mut log = Log::default();
+    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
+    let lines = rows(&log, 60, 10);
+    let text = plain(&lines);
+    assert_eq!(text, ["    dispatch_mission  esperando confirmación"]);
+    assert!(!text[0].contains("falló") && !text[0].contains(" ok"), "{text:?}");
+    // Amber, the colour of something pending: not the ruby of a failure nor the muted grey of a finished call.
+    let status = lines[0].spans.last().unwrap();
+    assert_eq!((status.content.as_ref(), status.style.fg, status.style.bg), ("esperando confirmación", Some(theme::AMBER), Some(NIGHT)));
 }

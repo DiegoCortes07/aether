@@ -164,6 +164,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn cancel(&self);
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
+    /// The commit a mission of this run is unchanged from, when `folder` is its worktree and it holds no commit and no
+    /// diff since it was created; `None` for any other folder or a mission with changes. Runs git: brief, blocking.
+    fn mission_unchanged(&self, _folder: &str) -> Option<String> { None }
     /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
     /// the turn thread. The default engine has none.
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
@@ -176,6 +179,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<(), String> { Err(NO_DIRECT.into()) }
+    /// The profile, the model and the effort chosen together (a Gentle Shell launch): `None` keeps the request's own value, `Some("")` is none.
+    fn choose_launch(&self, _id: &str, _model: &str, _effort: Option<&str>, _profile: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
     fn hold_launch_selection(&self, _id: &str) {}
@@ -236,6 +241,7 @@ impl Engine for aether::Aether {
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
+    fn mission_unchanged(&self, folder: &str) -> Option<String> { aether::Aether::mission_unchanged(self, folder) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
     }
@@ -251,6 +257,7 @@ impl Engine for aether::Aether {
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { aether::Aether::choose_launch_model(self, id, model) }
+    fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<(), String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
@@ -1187,11 +1194,19 @@ impl Panel {
         if let Some(engine) = &self.engine { engine.hold_launch_selection(id); }
     }
 
-    pub(in crate::tui) fn choose_launch_model(&mut self, id: &str, model: &str) {
+    /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
+    /// it (a Gentle Shell launch; an empty one is "none").
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, model: &str, rest: Option<(&str, &str)>) {
         if self.turn.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
-        let (id, model) = (id.to_owned(), model.to_owned());
-        self.start(engine, STATE_HEARD, move |engine| Ok(Finished { note: engine.choose_launch_model(&id, &model).err(), ..Finished::default() }));
+        let (id, model, rest) = (id.to_owned(), model.to_owned(), rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned())));
+        self.start(engine, STATE_HEARD, move |engine| {
+            let chosen = match &rest {
+                Some((effort, profile)) => engine.choose_launch(&id, &model, Some(effort), Some(profile)),
+                None => engine.choose_launch_model(&id, &model),
+            };
+            Ok(Finished { note: chosen.err(), ..Finished::default() })
+        });
     }
 
     pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {
@@ -1550,7 +1565,7 @@ impl Panel {
     /// A root session finished its task (`finished`): a card of its own at the bottom of the conversation, and the view
     /// with it. Not a message: the model never sees it and `/retry` is unaffected.
     pub(in crate::tui) fn note_done(&mut self, who: &str, project: &str) {
-        self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned() });
+        self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged: None });
         self.rendered.take();
     }
 
@@ -1558,6 +1573,14 @@ impl Panel {
     /// saying what (`what`: «espera 2 subagentes»), never the card of a finished task. Not a message either.
     pub(in crate::tui) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
         self.log.note_paused(who, project, what);
+        self.rendered.take();
+    }
+
+    /// A root session closed its turn with nothing pending. `folder` is where it works: when that is a mission's worktree
+    /// with no commit and no diff, the turn left no result, so the card says «sin cambios» instead of a finished task.
+    pub(in crate::tui) fn note_finished(&mut self, who: &str, project: &str, folder: Option<&str>) {
+        let unchanged = folder.and_then(|folder| self.engine.as_ref().and_then(|engine| engine.mission_unchanged(folder)));
+        self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged });
         self.rendered.take();
     }
 
@@ -1801,7 +1824,12 @@ impl Panel {
                     }
                     event => {
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
-                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                        // A call that stopped at a question keeps what its live row said it acts on.
+                        let acted_on = match (&event, &self.using) {
+                            (AetherEvent::ToolWaiting { tool, .. }, Some((using, hint))) if using == tool && !hint.is_empty() => Some(hint.clone()),
+                            _ => None,
+                        };
+                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                             changed |= self.using.take().is_some();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
@@ -1819,6 +1847,11 @@ impl Panel {
                                 .and_then(|((_, start), end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
                             self.log.complete_tool(tool, *ok, argument.as_deref(), measured.or(duration));
+                            changed = true;
+                        } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
+                            // Not over, so no duration: the call waits for the user, it did not fail.
+                            self.tool_started = None;
+                            self.log.wait_tool(tool, summary, argument.as_deref().or(acted_on.as_deref()));
                             changed = true;
                         } else {
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {

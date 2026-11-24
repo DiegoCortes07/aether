@@ -4,6 +4,9 @@
 //! spawns no CLI). The picker never saves anything itself: the loop applies the choice through `Panel` and closes it.
 //! A third mode (T6, S6) is the effort modal of a bare `/effort`: the same step machinery, frame and window over the levels of one model
 //! (`Picker::for_efforts`), with its own title and keys; Esc closes it (there is no step 1 to go back to).
+//! A fourth mode is the launch choice of a pending `start_agent` or `dispatch_mission` (`Picker::for_launch`): the models of the
+//! program in one step or, for Gentle Shell, its profile, model and effort in three (`Flow`), with what is recommended and what
+//! the request asked for marked. It chooses nothing by itself either: Enter on its last step hands the loop a `Launch`.
 //!
 //! The terminal has no providers and no Memory, so two facts are deliberately unknown here: DeepSeek's readiness
 //! (read as «Disponibilidad no comprobada.», never «Sin clave.») and the current selection (fixed copy, no «(actual)»).
@@ -55,6 +58,98 @@ struct ModelRow {
     display: Cow<'static, str>,
     /// The first model of the table: what the provider uses when none is saved.
     default: bool,
+    /// A launch choice: what AETHER recommends for the task (« (recomendado)»).
+    recommended: bool,
+}
+
+/// What Enter on the last step of a launch picker hands the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Launch {
+    pub(super) model: String,
+    /// The effort and the profile chosen beside the model (a Gentle Shell launch; an empty one is "none"). `None`: only the
+    /// model was chosen, and the rest stays as the request asked.
+    pub(super) rest: Option<(String, String)>,
+}
+
+/// The keys of a launch choice's step that another step follows, in its bottom border (as wide as the last step's).
+const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
+/// The most lines a launch choice draws above its rows.
+const HEAD_LINES: usize = 5;
+/// The profile row that starts Gentle Shell with no profile, and the effort row that leaves the effort to the model.
+const NO_PROFILE: &str = "sin perfil";
+const DEFAULT_EFFORT: &str = "por defecto";
+const RECOMMENDED: &str = " (recomendado)";
+const REQUESTED: &str = " (solicitado)";
+
+/// A Gentle Shell launch choice: three steps of the same modal (profile, model, effort), each with its recommended row and
+/// the row the request asked for marked. The cursor of each step starts on what the request asked for, else on what the
+/// profile just chosen brings (its orchestrator's model and thinking, when the request named no model), else on the
+/// recommended value: Enter through the three launches exactly that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Flow {
+    id: String,
+    label: String,
+    models: Vec<String>,
+    choice: crate::aether::GentleLaunchChoice,
+    /// Why what the request chose was dropped, above every step.
+    note: Option<String>,
+    /// Chosen in the steps already passed: the profile (empty for none), then the model.
+    profile: Option<String>,
+    model: Option<String>,
+}
+
+impl Flow {
+    fn profile_info(&self) -> Option<&crate::terminal::gentle_profiles::ProfileInfo> {
+        let name = self.profile.as_deref().filter(|p| !p.is_empty())?;
+        self.choice.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// The step that is open, with its cursor on the preselected row.
+    fn step(&self) -> ModelStep {
+        use crate::terminal::gentle_profiles::canonical_model;
+        let (asked, rec) = (&self.choice.asked, &self.choice.recommended);
+        let row = |name: &str, display: String, recommended: bool| ModelRow { name: name.to_owned().into(), display: display.into(), default: false, recommended };
+        let said = |profile: &str| if profile.is_empty() { NO_PROFILE.to_owned() } else { profile.to_owned() };
+        // `wanted`: the rows to start on, best first. `last`: with none of them listed the step starts on its last row
+        // (no profile, the default effort) instead of its first.
+        let (n, title, rows, saved, wanted, last, about): (u8, &str, Vec<ModelRow>, Option<String>, [Option<String>; 3], bool, Vec<String>) = match (&self.profile, &self.model) {
+            (None, _) => {
+                let mut rows: Vec<ModelRow> = self.choice.profiles.iter().map(|p| {
+                    let orchestrator: Vec<String> = [p.orchestrator_model.as_deref().map(canonical_model), p.orchestrator_thinking.clone()].into_iter().flatten().collect();
+                    let display = std::iter::once(p.name.clone()).chain(orchestrator).collect::<Vec<_>>().join(" · ");
+                    row(&p.name, display, rec.is_profile(&p.name))
+                }).collect();
+                rows.push(row("", NO_PROFILE.into(), false));
+                let about = (!rec.reason.trim().is_empty()).then(|| format!("Recomendación: {}", rec.reason.trim())).into_iter().collect();
+                (1, "Perfil", rows, asked.profile.clone(), [asked.profile.clone(), rec.profile.clone(), None], true, about)
+            }
+            (Some(profile), None) => {
+                let rows = self.models.iter().map(|m| row(m, m.clone(), rec.is_model(m))).collect();
+                let orchestrator = self.profile_info().and_then(|p| p.orchestrator_model.as_deref().map(canonical_model));
+                (2, "Modelo", rows, asked.model.clone(), [asked.model.clone(), orchestrator, rec.model.clone()], false, vec![format!("Perfil: {}", said(profile))])
+            }
+            (Some(profile), Some(model)) => {
+                let levels = self.models.iter().position(|m| m == model).and_then(|i| self.choice.efforts.get(i)).cloned().unwrap_or_default();
+                let mut rows: Vec<ModelRow> = levels.iter().map(|l| row(l, l.clone(), rec.is_effort(l))).collect();
+                // With a profile and no effort the host starts with the profile's thinking: the row says so.
+                let unset = match self.profile_info().and_then(|p| p.orchestrator_thinking.as_deref()) {
+                    Some(thinking) => format!("{DEFAULT_EFFORT} (el del perfil: {thinking})"),
+                    None => DEFAULT_EFFORT.to_owned(),
+                };
+                rows.push(row("", unset, false));
+                // The profile's thinking goes with its orchestrator: a model the request named keeps the recommended effort.
+                let thinking = self.profile_info().filter(|_| asked.model.is_none()).and_then(|p| p.orchestrator_thinking.clone());
+                (3, "Esfuerzo", rows, asked.effort.clone(), [asked.effort.clone(), thinking, rec.effort.clone()], true, vec![format!("Perfil: {}", said(profile)), format!("Modelo: {model}")])
+            }
+        };
+        let cursor = wanted.into_iter().flatten().filter(|w| !w.is_empty()).find_map(|w| rows.iter().position(|r| r.name == w))
+            .unwrap_or(if last { rows.len() - 1 } else { 0 });
+        ModelStep {
+            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), effort: None,
+            launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/3)", self.label))),
+            note: self.note.clone(), about, more: n < 3,
+        }
+    }
 }
 
 /// Step 2: the models of one engine, its saved model (the «(actual)» one) and where the cursor and the visible window are.
@@ -70,7 +165,15 @@ struct ModelStep {
     /// `Some` when this step is the effort modal (T6): its title. The rows are then the levels of one model (`name` is the level,
     /// or `default`), not models: the same frame, window, cursor and click mapping, with its own title, keys and row text.
     effort: Option<String>,
+    /// `Some` when this step is a launch choice: the pending request's id and the step's title.
     launch: Option<(String, String)>,
+    /// A launch choice: why what the request chose was dropped, drawn above the rows.
+    note: Option<String>,
+    /// A launch choice of several steps: what this step is about (the recommendation's reason, what was already chosen),
+    /// drawn above the rows.
+    about: Vec<String>,
+    /// A launch choice of several steps: Enter here opens the next one instead of choosing.
+    more: bool,
 }
 
 /// What the modal shows and where its cursor is. `chose` only makes the fixed footer appear.
@@ -86,6 +189,8 @@ pub(super) struct Picker {
     notice: Option<String>,
     /// `Some` while step 2 is open.
     models: Option<ModelStep>,
+    /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
+    flow: Option<Flow>,
 }
 
 impl Default for Picker {
@@ -97,7 +202,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None }
     }
 
     /// The engines of step 1.
@@ -116,20 +221,26 @@ impl Picker {
         }
         let in_model = models::effort_is_in_model(engine);
         let default = default.filter(|_| !in_model);
-        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { name: (*l).into(), display: (*l).into(), default: default == Some(*l) }).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { name: (*l).into(), display: (*l).into(), default: default == Some(*l), recommended: false }).collect();
         if !in_model {
-            rows.push(ModelRow { name: DEFAULT_ROW.into(), display: DEFAULT_ROW.into(), default: false });
+            rows.push(ModelRow { name: DEFAULT_ROW.into(), display: DEFAULT_ROW.into(), default: false, recommended: false });
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title), launch: None };
-        Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step) })
+        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title), launch: None, note: None, about: Vec::new(), more: false };
+        Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step), flow: None })
     }
 
+    /// The launch choice of a pending request: the models of its program in one step or, for Gentle Shell, the profile, the
+    /// model and the effort in three (`Flow`). What the request asked for is marked « (solicitado)» and starts under the cursor.
     pub(super) fn for_launch(view: crate::aether::LaunchSelection) -> Self {
         let label = crate::assistant::actions::launch::label(&view.program);
+        if let Some(choice) = view.gentle {
+            let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, profile: None, model: None };
+            return Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(flow.step()), flow: Some(flow) };
+        }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
-        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { display: id.clone().into(), name: id.into(), default: false }).collect();
+        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { display: id.clone().into(), name: id.into(), default: false, recommended: false }).collect();
         let cursor = view.preferred.as_deref().and_then(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
         let notice = if !view.catalog_available {
             Some("Catálogo no disponible para este agente.".into())
@@ -137,17 +248,40 @@ impl Picker {
             rows.is_empty().then(|| "No hay modelos disponibles para este agente.".into())
         };
         let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), effort: None,
-            launch: Some((view.id, format!("Modelo de inicio · {label}"))) };
-        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step) }
+            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: Vec::new(), more: false };
+        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None }
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
         Some(&self.models.as_ref()?.launch.as_ref()?.0)
     }
 
+    /// The model the launch choice stands on: the row under the cursor of its model step, the model already chosen once
+    /// a Gentle Shell choice is past it, none before it.
+    #[cfg(test)]
     pub(super) fn launch_model(&self) -> Option<&str> {
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
-        Some(step.rows.get(step.cursor)?.name.as_ref())
+        match &self.flow {
+            Some(Flow { profile: None, .. }) => None,
+            Some(Flow { model: Some(model), .. }) => Some(model),
+            _ => Some(step.rows.get(step.cursor)?.name.as_ref()),
+        }
+    }
+
+    /// Enter in a launch choice. On its last step: what to launch. On an earlier step of a Gentle Shell choice: the row
+    /// under the cursor is kept, the next step opens with its own preselection, and nothing is chosen yet.
+    pub(super) fn launch_enter(&mut self) -> Option<Launch> {
+        let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
+        let name = step.rows.get(step.cursor)?.name.to_string();
+        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None }) };
+        match (&flow.profile, &flow.model) {
+            (None, _) => flow.profile = Some(name),
+            (Some(_), None) => flow.model = Some(name),
+            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())) }),
+        }
+        self.models = Some(flow.step());
+        self.notice = None;
+        None
     }
 
     /// Rows of the step that is open.
@@ -162,6 +296,7 @@ impl Picker {
         self.chose = false;
         self.notice = None;
         self.models = None;
+        self.flow = None;
     }
 
     /// The engine under the cursor of step 1.
@@ -189,13 +324,13 @@ impl Picker {
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
     /// False, and nothing changes, for an engine without models (`auto`).
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
-        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { name: m.name.into(), display: m.display.into(), default: i == 0 }).collect();
+        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { name: m.name.into(), display: m.display.into(), default: i == 0, recommended: false }).collect();
         if rows.is_empty() {
             return false;
         }
         let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
         let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: None, launch: None });
+        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: None, launch: None, note: None, about: Vec::new(), more: false });
         self.chose = false;
         self.notice = None;
         true
@@ -262,6 +397,15 @@ impl Picker {
         self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
     }
 
+    /// The lines above the rows of a launch choice: why what the request chose was dropped (true: drawn as a warning), then
+    /// what the step is about. At most `HEAD_LINES`, so the rows always keep room.
+    fn head_lines(&self, width: usize) -> Vec<(String, bool)> {
+        let Some(step) = self.models.as_ref().filter(|m| m.launch.is_some()) else { return Vec::new() };
+        let note = step.note.iter().flat_map(|text| wrap(text, width)).map(|line| (line, true));
+        let about = step.about.iter().flat_map(|text| wrap(text, width)).map(|line| (line, false));
+        note.chain(about).take(HEAD_LINES).collect()
+    }
+
     fn selection(&self) -> String {
         match &self.current {
             Some(c) => format!("Selección actual: {c}"),
@@ -269,10 +413,11 @@ impl Picker {
         }
     }
 
-    /// Lines of text under the rows: step 1 has the selection copy and the notice, step 2 only the notice.
+    /// Lines of text besides the rows: step 1 has the selection copy and the notice under them, step 2 only the notice; a
+    /// launch choice also has its head lines above them.
     fn extra_lines(&self, inner: usize) -> usize {
         let selection = if self.models.is_some() { 0 } else { wrap(&self.selection(), inner).len() };
-        selection + self.notice_lines(inner).len()
+        selection + self.notice_lines(inner).len() + self.head_lines(inner).len()
     }
 
     /// One text line per row of the open step. Step 1: gutter, label, «(actual)» only for a known selection, availability.
@@ -283,8 +428,9 @@ impl Picker {
             let gutter = if i == step.cursor { CURSOR } else { "  " };
             let default = if m.default { " (predeterminado)" } else { "" };
             if step.launch.is_some() {
-                let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (solicitado)" } else { "" };
-                return format!("{gutter}{}{mark}", m.display);
+                let recommended = if m.recommended { RECOMMENDED } else { "" };
+                let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { REQUESTED } else { "" };
+                return format!("{gutter}{}{recommended}{mark}", m.display);
             }
             let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (actual)" } else { "" };
             if step.effort.is_some() {
@@ -391,7 +537,7 @@ fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
         parts.push(format!("▼ {below} más"));
     }
     parts.push(if step.launch.is_some() {
-        if step.rows.is_empty() { "Esc cancela" } else { "Enter elige · Esc cancela" }
+        if step.rows.is_empty() { "Esc cancela" } else if step.more { LAUNCH_NEXT_HINT } else { "Enter elige · Esc cancela" }
     } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT }.to_owned());
     // The rows of the effort modal are the efforts themselves: there is no list to add.
     if let Some(row) = step.rows.get(step.cursor).filter(|_| step.effort.is_none() && step.launch.is_none()) {
@@ -421,10 +567,12 @@ fn title(picker: &Picker) -> String {
     }
 }
 
-/// How many model rows fit inside the modal `area` (the notice, when there is one, keeps its lines); at least one.
+/// How many model rows fit inside the modal `area` (the notice and a launch choice's head lines, when there are any, keep
+/// their lines); at least one.
 fn capacity(picker: &Picker, area: Rect) -> usize {
     let inner = theme::block(TITLE).inner(area);
-    usize::from(inner.height).saturating_sub(picker.notice_lines(usize::from(inner.width)).len()).max(1)
+    let width = usize::from(inner.width);
+    usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + picker.head_lines(width).len()).max(1)
 }
 
 /// First model row drawn when `cap` fit: the window moves only when the cursor leaves it, so moving back up does not shift the list.
@@ -443,7 +591,8 @@ pub(super) fn row_at(picker: &Picker, modal: Rect, at: ratatui::layout::Position
     if !inner.contains(at) {
         return None;
     }
-    let visual = usize::from(at.y - inner.y);
+    // The head lines of a launch choice sit above its rows and are not rows.
+    let visual = usize::from(at.y - inner.y).checked_sub(picker.head_lines(usize::from(inner.width)).len())?;
     match &picker.models {
         None => (visual < picker.rows.len()).then_some(visual),
         Some(step) => {
@@ -543,9 +692,10 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let mut lines: Vec<Line> = match &picker.models {
         Some(step) => {
             let top = window_top(step, capacity(picker, area));
-            let lines: Vec<Line> = (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect();
-            border = Some(models_border(step, top, lines.len()));
-            lines
+            let rows: Vec<Line> = (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect();
+            border = Some(models_border(step, top, rows.len()));
+            let head = picker.head_lines(inner).into_iter().map(|(l, warn)| Line::styled(l, Style::new().fg(if warn { theme::AMBER } else { theme::MUTED })));
+            head.chain(rows).collect()
         }
         None => {
             let mut lines: Vec<Line> = (0..picker.rows.len()).map(|i| row_line(picker, i, inner)).collect();

@@ -3,16 +3,37 @@ use super::*;
 use crate::assistant::actions::IssuedProposal;
 use crate::terminal::{launch_models, protocol::LaunchOptions};
 
-pub(super) const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
+const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
+/// The same for a Gentle Shell launch, whose choice is the three.
+const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 const STALE: &str = "La solicitud de inicio ya no está pendiente.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct View {
     pub id: String,
     pub program: String,
     pub models: Vec<String>,
     pub preferred: Option<String>,
     pub catalog_available: bool,
+    /// Why what the request chose was dropped (an unknown model, an effort the model does not take, a profile that is
+    /// not saved): the choice opens instead of a refusal and says this above its list.
+    pub note: Option<String>,
+    /// Gentle Shell only: the profile and the effort are chosen beside the model. `None` for every other program (the
+    /// model alone is chosen, as before) and when there is no model to choose.
+    pub gentle: Option<GentleChoice>,
+}
+
+/// What a Gentle Shell launch chooses besides the model, and what marks each choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GentleChoice {
+    /// The saved profiles, as the launch validates them.
+    pub profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// The levels each of `View::models` accepts, in the same order; none where the catalog confirms none.
+    pub efforts: Vec<Vec<String>>,
+    /// What the request itself asked for (« (solicitado)»): the preselection where it asked for something.
+    pub asked: LaunchOptions,
+    /// What AETHER recommends for the task (« (recomendado)»): the preselection where the request asked for nothing.
+    pub recommended: launch::Recommended,
 }
 
 #[derive(Clone, Debug)]
@@ -23,12 +44,26 @@ pub(crate) struct Approval {
 
 #[derive(Clone)]
 pub(super) enum Request {
-    Agent { raw: RawProposal, then: Option<Followup>, no_task: bool },
+    Agent { raw: RawProposal, then: Option<Followup>, no_task: bool, recommended: Option<launch::Recommended> },
     Mission(Box<dispatch::tools::MissionRequest>),
     Delegation(Box<autonomy_tools::Delegation>),
 }
 
 impl Request {
+    /// What AETHER recommends for this launch, when it is a Gentle Shell one.
+    fn recommended(&self) -> Option<&launch::Recommended> {
+        match self {
+            Self::Agent { recommended, .. } => recommended.as_ref(),
+            Self::Mission(m) => m.recommended.as_ref(),
+            Self::Delegation(m) => m.mission.recommended.as_ref(),
+        }
+    }
+
+    /// Why what the request chose was dropped, when it was (`dispatch_mission` with the launch choice available).
+    fn note(&self) -> Option<String> {
+        match self { Self::Mission(m) => m.note.clone(), Self::Delegation(m) => m.mission.note.clone(), Self::Agent { .. } => None }
+    }
+
     fn options(&self) -> (&str, &LaunchOptions) {
         match self {
             Self::Agent { raw, .. } => (&raw.payload, &raw.launch),
@@ -47,16 +82,20 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
+    pub(super) fn choose_text(&self) -> &'static str { if self.view.gentle.is_some() { CHOOSE_GENTLE } else { CHOOSE } }
+
     /// What is being asked, before the model is chosen: the program and, when there is one, the whole task.
     pub(super) fn summary(&self) -> String {
         let (program, _) = self.request.options();
+        let missing = if self.view.gentle.is_some() { "falta elegir perfil, modelo y esfuerzo" } else { "falta elegir modelo" };
         match &self.request {
             Request::Agent { then, .. } => {
                 let task = then.as_ref().map(|t| format!(" y pasarle esta tarea: «{}»", clean(&t.task, 800))).unwrap_or_default();
-                format!("iniciar {program} (falta elegir modelo){task}")
+                format!("iniciar {program} ({missing}){task}")
             }
-            Request::Mission(_) => format!("lanzar una misión con {program} (falta elegir modelo)"),
-            Request::Delegation(_) => format!("delegar una tarea a {program} (falta elegir modelo)"),
+            Request::Mission(_) => format!("lanzar una misión con {program} ({missing})"),
+            Request::Delegation(_) => format!("delegar una tarea a {program} ({missing})"),
         }
     }
 }
@@ -64,8 +103,8 @@ impl Selection {
 impl Aether {
     pub(crate) fn enable_launch_selection(&self) { self.select_launch_model.store(true, Ordering::SeqCst); }
 
-    fn selected_profile(&self, options: &LaunchOptions) -> Option<crate::terminal::gentle_profiles::ProfileInfo> {
-        let name = crate::terminal::gentle_profiles::canonical_name(options.profile.as_deref()?);
+    fn saved_profile(&self, name: Option<&str>) -> Option<crate::terminal::gentle_profiles::ProfileInfo> {
+        let name = crate::terminal::gentle_profiles::canonical_name(name?);
         self.profiles().into_iter().find(|p| p.name == name)
     }
 
@@ -74,10 +113,13 @@ impl Aether {
     }
 
     pub(super) fn stage_launch(&self, request: Request, danger: Vec<String>, epoch: (u64, u64)) -> ToolOutcome {
+        use crate::terminal::gentle_profiles::{canonical_model, canonical_name};
         let (program, options) = request.options();
-        let profile = self.selected_profile(options);
-        let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model)).map(|m| {
-            if program == "gentle-shell" { crate::terminal::gentle_profiles::canonical_model(&m) } else { m }
+        let gentle_shell = program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
+        let profiles = if options.profile.is_some() || gentle_shell { self.profiles() } else { Vec::new() };
+        let profile = options.profile.as_deref().map(canonical_name).and_then(|name| profiles.iter().find(|p| p.name == name));
+        let preferred = options.model.clone().or_else(|| profile.and_then(|p| p.orchestrator_model.clone())).map(|m| {
+            if gentle_shell { canonical_model(&m) } else { m }
         });
         #[cfg(test)]
         let fixture = self.launch_fixture.lock().unwrap().clone();
@@ -91,7 +133,23 @@ impl Aether {
         let catalog_available = catalog.is_some();
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
-        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available };
+        let note = request.note();
+        // Gentle Shell with something to choose: the profile and the effort are chosen too, each against what the
+        // request asked for and what is recommended for the task.
+        let gentle = if gentle_shell && !models.is_empty() {
+            Some(GentleChoice {
+                efforts: catalog.iter().map(|c| c.efforts.iter().flatten().map(|e| (*e).to_owned()).collect()).collect(),
+                asked: LaunchOptions {
+                    model: options.model.as_deref().map(canonical_model).filter(|m| models.contains(m)),
+                    effort: options.effort.clone(),
+                    profile: profile.map(|p| p.name.clone()),
+                },
+                recommended: request.recommended().cloned().unwrap_or_default(),
+                profiles,
+            })
+        } else { None };
+        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note: note.clone(), gentle };
+        let choose = if view.gentle.is_some() { CHOOSE_GENTLE } else { CHOOSE };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
@@ -101,7 +159,8 @@ impl Aether {
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old { self.note_closed("se reemplazó por otra propuesta", old); }
-        ToolOutcome::Ask(CHOOSE.into())
+        self.waiting_row(WAITING_CHOICE);
+        ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose.into() })
     }
 
     pub(crate) fn launch_selection(&self) -> Option<View> {
@@ -146,7 +205,14 @@ impl Aether {
         true
     }
 
-    pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> {
+    /// The model alone: the effort and the profile stay the request's own.
+    pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { self.choose_launch(id, model, None, None) }
+
+    /// The user's choice for the pending launch `id`: what the card then says and what the yes launches. For `effort`
+    /// and `profile`, `None` keeps the request's own value, `Some("")` is none and `Some(x)` sets it. Everything is
+    /// validated as the request's own choice is: the model against the catalog, the effort against the levels the
+    /// catalog confirms for that model, the profile against the saved ones.
+    pub(crate) fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<(), String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         let epoch = self.launch_epoch();
         let (mut request, mut danger, chosen_model, inferred_effort, levels) = {
@@ -162,16 +228,21 @@ impl Aether {
             (s.request.clone(), s.danger.clone(), choice.id.clone(), inferred, choice.efforts.clone())
         };
         let (program, options) = request.options();
-        let mut effort = options.effort.clone().or(inferred_effort);
-        let profile = options.profile.as_deref();
-        self.check_profile(profile)?;
-        effort = effort.or_else(|| self.selected_profile(options).and_then(|p| p.orchestrator_thinking));
+        let chosen = |text: &str| Some(text.trim().to_owned()).filter(|t| !t.is_empty());
+        let profile: Option<String> = match profile { Some(p) => chosen(p), None => options.profile.clone() };
+        self.check_profile(profile.as_deref())?;
+        let effort: Option<String> = match effort {
+            Some(e) => chosen(&e.to_ascii_lowercase()),
+            // Not chosen here: the request's own, else what the model's spelling carries, else the profile's.
+            None => options.effort.clone().or(inferred_effort).or_else(|| self.saved_profile(profile.as_deref()).and_then(|p| p.orchestrator_thinking)),
+        };
         if effort.as_deref().is_some_and(|e| !levels.as_ref().is_some_and(|levels| levels.contains(&e))) {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
-        let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.unwrap_or_default())?;
+        let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
         let (pending, title, what, parts, expires_at) = match &mut request {
-            Request::Agent { raw, then, no_task } => {
+            Request::Agent { raw, then, no_task, recommended } => {
+                let recommended = recommended.as_ref();
                 raw.launch = launch;
                 let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
                 let Some(IssuedProposal { token, proposal, target_label, danger: gate, expires_at, .. }) = proposal else {
@@ -179,8 +250,8 @@ impl Aether {
                 };
                 for risk in gate { if !danger.contains(&risk) { danger.push(risk); } }
                 let title = clean(&proposal.title, 120);
-                let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK));
-                let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[]);
+                let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), recommended);
+                let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[], recommended);
                 (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, parts, expires_at)
             }
             Request::Mission(_) | Request::Delegation(_) => {
@@ -220,8 +291,9 @@ impl Aether {
     }
 }
 
-pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>) -> String {
-    let what = what_it_does(proposal, target);
+/// `recommended`: what AETHER advises for a Gentle Shell start whose choice was just made; `None` anywhere else.
+pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>, recommended: Option<&launch::Recommended>) -> String {
+    let what = start_text(proposal, target, recommended);
     match (then, note) {
         (Some(t), _) => format!("{what} y pasarle esta tarea: «{}»", clean(&t.task, super::FIRST_TASK_CHARS)),
         (None, Some(note)) => format!("{what} {note}"),

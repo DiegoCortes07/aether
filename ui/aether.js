@@ -476,6 +476,9 @@
       } else if (e.type === 'tool') {
         addMessage('aether', `${e.ok ? '✓' : '✕'} ${String(e.summary || e.tool || '')}`, e.ok ? 'tool' : 'tool-bad');
         s.entity.boost = 0.12;
+      } else if (e.type === 'toolWaiting') {
+        // The call stopped at a question for the user (its card follows): a step that waits, never a failed one.
+        addMessage('aether', `⏳ ${String(e.tool || '')}: ${String(e.summary || '')}`, 'tool');
       } else if (e.type === 'outsideRead') {
         const turn = exchanges(s.thread).at(-1);
         if (!turn || !Number.isSafeInteger(e.count) || e.count <= 0) return;
