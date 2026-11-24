@@ -1,0 +1,16 @@
+error: linking with `rust-lld.exe` failed: exit code: 1
+  |
+  = note: "rust-lld.exe" "-flavor" "link" "/NOLOGO" "C:\\Users\\diego\\AppData\\Local\\Temp\\gpYKJqWE\\gaY6D1cY\\tmp.IjtAZow9DI\\rustcmNHNnZ\\symbols.o" "<3 object files omitted>" "<sysroot>\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib/{libtest-*,libgetopts-*,librustc_std_workspace_std-*,libstd-*,libpanic_unwind-*,libcfg_if-*,libwindows_link-*,librustc_demangle-*,libstd_detect-*,libhashbrown-*,librustc_std_workspace_alloc-*,libunwind-*,librustc_std_workspace_core-*,liballoc-*,libcore-*,libcompiler_builtins-*}.rlib" "kernel32.lib" "kernel32.lib" "kernel32.lib" "kernel32.lib" "ntdll.lib" "userenv.lib" "ws2_32.lib" "dbghelp.lib" "/defaultlib:msvcrt" "/NXCOMPAT" "/OUT:readiness.exe" "/OPT:REF,NOICF" "/DEBUG" "/PDBALTPATH:%_PDB%" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\intrinsic.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\liballoc.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libcore.natvis" "/NATVIS:<sysroot>\\lib\\rustlib\\etc\\libstd.natvis"
+  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: rust-lld: error: could not open 'kernel32.lib': no such file or directory
+          rust-lld: error: could not open 'kernel32.lib': no such file or directory
+          rust-lld: error: could not open 'kernel32.lib': no such file or directory
+          rust-lld: error: could not open 'kernel32.lib': no such file or directory
+          rust-lld: error: could not open 'ntdll.lib': no such file or directory
+          rust-lld: error: could not open 'userenv.lib': no such file or directory
+          rust-lld: error: could not open 'ws2_32.lib': no such file or directory
+          rust-lld: error: could not open 'dbghelp.lib': no such file or directory
+          
+
+error: aborting due to 1 previous error
+

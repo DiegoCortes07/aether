@@ -1,0 +1,206 @@
+[
+  {
+    "test": "aether::direct::tests::a_typed_start_with_no_task_opens_once_without_confirmation_and_types_nothing stdout ----",
+    "cause": "\nthread 'aether::direct::tests::a_typed_start_with_no_task_opens_once_without_confirmation_and_types_nothing' (40568) panicked at src\\aether\\direct\\tests.rs:453:5:\nAsked(\"Para esto necesito tu OK: voy a iniciar codex en C:\\\\Users\\\\diego\\\\AppData\\\\Local\\\\Temp\\\\gpYKJqWE\\\\aether-dispatch-test-f9658af4-588d-4b7f-9570-8d54ec492145\\\\proj sin tarea (se abre en reposo y le escribes tú). ¿Lo hago? (responde sí o no)\")\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was' (19784) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_discard_is_checked_again_after_the_yes_and_never_deletes_what_is_not_the_missions_own stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_discard_is_checked_again_after_the_yes_and_never_deletes_what_is_not_the_missions_own' (38956) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_git_failure_is_reported_whole_instead_of_cut_at_160_characters stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_git_failure_is_reported_whole_instead_of_cut_at_160_characters' (20636) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_merge_into_a_branch_other_than_main_keeps_gits_own_message stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_merge_into_a_branch_other_than_main_keeps_gits_own_message' (36176) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_spoken_yes_never_merges_or_discards_and_says_so_in_its_own_words stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_spoken_yes_never_merges_or_discards_and_says_so_in_its_own_words' (33736) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_says_so stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_says_so' (2916) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::a_mission_merged_while_its_agent_ran_is_announced_as_integrated_when_it_ends stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::a_mission_merged_while_its_agent_ran_is_announced_as_integrated_when_it_ends' (26472) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::an_ignored_file_inside_a_tracked_build_folder_is_work_that_would_be_lost_and_needs_the_exact_phrase stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::an_ignored_file_inside_a_tracked_build_folder_is_work_that_would_be_lost_and_needs_the_exact_phrase' (27568) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_sees_the_agent_a_restart_started_in_the_missions_worktree stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_sees_the_agent_a_restart_started_in_the_missions_worktree' (30600) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_is_refused_while_the_agent_runs stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_is_refused_while_the_agent_runs' (14968) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_that_would_lose_commits_or_uncommitted_work_needs_the_exact_phrase stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_that_would_lose_commits_or_uncommitted_work_needs_the_exact_phrase' (29596) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_with_nothing_to_lose_takes_a_plain_yes_and_deletes_only_that_missions_worktree_and_branch stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_with_nothing_to_lose_takes_a_plain_yes_and_deletes_only_that_missions_worktree_and_branch' (16008) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_names_the_gitignored_files_it_deletes_and_one_that_cannot_be_regenerated_needs_the_exact_phrase stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_names_the_gitignored_files_it_deletes_and_one_that_cannot_be_regenerated_needs_the_exact_phrase' (21064) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_waits_for_every_terminal_working_inside_the_worktree_but_not_for_a_folder_next_to_it stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_waits_for_every_terminal_working_inside_the_worktree_but_not_for_a_folder_next_to_it' (35424) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::discard_whose_only_ignored_files_are_build_output_takes_a_plain_yes_and_says_they_can_be_regenerated stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::discard_whose_only_ignored_files_are_build_output_takes_a_plain_yes_and_says_they_can_be_regenerated' (32552) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_refuses_a_source_with_tracked_changes_on_another_branch_or_mid_operation_but_not_for_untracked_files stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_refuses_a_source_with_tracked_changes_on_another_branch_or_mid_operation_but_not_for_untracked_files' (19900) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_refuses_an_unknown_mission_a_branch_with_nothing_new_and_uncommitted_work stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_refuses_an_unknown_mission_a_branch_with_nothing_new_and_uncommitted_work' (36132) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_without_the_model stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_without_the_model' (35324) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_and_discard_are_typed_commands_only_the_model_can_neither_run_nor_propose_them stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_and_discard_are_typed_commands_only_the_model_can_neither_run_nor_propose_them' (11300) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_moves_during_the_merge stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_moves_during_the_merge' (25428) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::worktrees_says_a_discarded_mission_is_gone_instead_of_listing_its_deleted_folder stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::worktrees_says_a_discarded_mission_is_gone_instead_of_listing_its_deleted_folder' (32136) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::mission::merge_warns_while_the_agent_runs_and_refuses_a_mission_that_did_not_record_its_branch stdout ----",
+    "cause": "\nthread 'aether::direct::tests::mission::merge_warns_while_the_agent_runs_and_refuses_a_mission_that_did_not_record_its_branch' (23328) panicked at src\\aether\\direct\\tests\\mission.rs:13:5:\nassertion failed: matches!(r.direct(\"dispatch_mission\",\n    serde_json::json!({\n        \"repo\": r.repo(), \"task\": \"agrega un test\", \"slug\": slug\n    })), Direct::Answer(text) if text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::direct::tests::work::a_cancel_before_a_command_does_not_stop_it_and_the_project_card_keeps_its_guards stdout ----",
+    "cause": "\nthread 'aether::direct::tests::work::a_cancel_before_a_command_does_not_stop_it_and_the_project_card_keeps_its_guards' (38336) panicked at src\\aether\\direct\\tests\\work.rs:283:5:\nassertion `left == right` failed: a cancelled turn before does not make the command partial: {\"note\":\"sin datos: consulta incompleta o no disponible\",\"origin\":\"local:project\",\"state\":\"refused\"}\n  left: String(\"refused\")\n right: \"available\"\n"
+  },
+  {
+    "test": "aether::direct::tests::typed_safe_launch_uses_explicit_authorization_without_autonomy stdout ----",
+    "cause": "\nthread 'aether::direct::tests::typed_safe_launch_uses_explicit_authorization_without_autonomy' (34080) panicked at src\\aether\\direct\\tests.rs:234:5:\nAsked(\"Para esto necesito tu OK: voy a iniciar codex en C:\\\\Users\\\\diego\\\\AppData\\\\Local\\\\Temp\\\\gpYKJqWE\\\\aether-dispatch-test-5c7054b0-50ce-4624-b059-d81b3af4d46e\\\\proj y pasarle esta tarea: «revisa el README». ¿Lo hago? (responde sí o no)\")\n"
+  },
+  {
+    "test": "aether::direct::tests::typed_safe_mission_uses_explicit_authorization_without_autonomy stdout ----",
+    "cause": "\nthread 'aether::direct::tests::typed_safe_mission_uses_explicit_authorization_without_autonomy' (38116) panicked at src\\aether\\direct\\tests.rs:223:5:\nAsked(\"Para esto necesito tu OK: voy a crear un worktree aislado en C:\\\\Users\\\\diego\\\\AppData\\\\Local\\\\Temp\\\\gpYKJqWE\\\\aether-dispatch-test-aa6bb663-f5c9-4f0a-a8a5-3e5afcb48424\\\\proj-worktrees\\\\typed-safe (rama aether/typed-safe-63c0ac, desde el commit a76d75f de C:\\\\Users\\\\diego\\\\AppData\\\\Local\\\\Temp\\\\gpYKJqWE\\\\aether-dispatch-test-aa6bb663-f5c9-4f0a-a8a5-3e5afcb48424\\\\proj; los cambios sin commitear de tu árbol no entran) y lanzar Codex allí (Codex: el encargo es de backend riguroso (TDD, Rust, API o pruebas) (el ideal, Gentle Shell, no está disponible)) con la tarea «agrega un test». ¿Lo hago? (responde sí o no)\")\n"
+  },
+  {
+    "test": "aether::direct::tests::work::worktrees_list_the_missions_and_the_repositorys_own_worktrees_through_the_guards stdout ----",
+    "cause": "\nthread 'aether::direct::tests::work::worktrees_list_the_missions_and_the_repositorys_own_worktrees_through_the_guards' (4352) panicked at src\\aether\\direct\\tests\\work.rs:203:47:\nthe repository's worktrees\n"
+  },
+  {
+    "test": "aether::dispatch::tools_tests::routine_model_mission_uses_saved_autonomy_but_not_unknown_destination_scope stdout ----",
+    "cause": "\nthread 'aether::dispatch::tools_tests::routine_model_mission_uses_saved_autonomy_but_not_unknown_destination_scope' (38640) panicked at src\\aether\\dispatch\\tools_tests.rs:155:13:\nassertion failed: matches!(out, ToolOutcome::Result(ref text) if\n    text.contains(\"Creé el worktree\"))\n"
+  },
+  {
+    "test": "aether::tests::first_request_local_autocrlf_overrides_synthetic_global stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_local_autocrlf_overrides_synthetic_global' (36028) panicked at src\\aether\\tests.rs:579:101:\nmissing fixture-branch: "
+  },
+  {
+    "test": "aether::tests::first_request_reads_packed_branch_tip_without_loose_ref stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_reads_packed_branch_tip_without_loose_ref' (10420) panicked at src\\aether\\tests.rs:613:84:\nmissing fixture-branch: "
+  },
+  {
+    "test": "aether::tests::first_request_reports_ordinary_autocrlf_status_without_false_changes stdout ----",
+    "cause": "synthetic original-Git oracle status=\"M changed.txt\\n?? notes.md\\n?? untracked.txt\"; autocrlf=\"true\"; attributes=\"same.txt: text: unspecified\\nsame.txt: eol: unspecified\\nsame.txt: filter: unspecified\"\n\nthread 'aether::tests::first_request_reports_ordinary_autocrlf_status_without_false_changes' (3800) panicked at src\\aether\\tests.rs:363:9:\nmissing fixture-branch: "
+  },
+  {
+    "test": "aether::tests::first_request_uses_discovered_system_autocrlf_without_false_change stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_uses_discovered_system_autocrlf_without_false_change' (38292) panicked at src\\aether\\tests.rs:511:9:\nmissing fixture-branch: "
+  },
+  {
+    "test": "aether::tests::first_request_uses_isolated_global_autocrlf_without_false_change stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_uses_isolated_global_autocrlf_without_false_change' (13772) panicked at src\\aether\\tests.rs:439:9:\nmissing fixture-branch: "
+  },
+  {
+    "test": "aether::tests::dropping_aether_joins_blocked_git_lane_after_release stdout ----",
+    "cause": "\nthread 'aether::tests::dropping_aether_joins_blocked_git_lane_after_release' (11944) panicked at src\\aether\\tests.rs:920:5:\nGit lane did not reach gate\n"
+  },
+  {
+    "test": "aether::workspace::tests::a_working_root_must_be_absolute_local_and_not_the_system_or_the_whole_home stdout ----",
+    "cause": "\nthread 'aether::workspace::tests::a_working_root_must_be_absolute_local_and_not_the_system_or_the_whole_home' (31704) panicked at src\\aether\\workspace\\tests.rs:314:5:\nassertion failed: root_is_acceptable(&base.to_string_lossy()).is_ok()\n"
+  },
+  {
+    "test": "aether::workspace::tests::project_refuses_an_approved_root_replaced_by_a_symlink stdout ----",
+    "cause": "\nthread 'aether::workspace::tests::project_refuses_an_approved_root_replaced_by_a_symlink' (37540) panicked at src\\aether\\workspace\\tests.rs:263:64:\ncalled `Result::unwrap()` on an `Err` value: \"esa carpeta es del sistema o una raíz de disco\"\n"
+  },
+  {
+    "test": "aether::tests::background_git_refreshes_head_and_status_for_later_public_turn stdout ----",
+    "cause": "\nthread 'aether::tests::background_git_refreshes_head_and_status_for_later_public_turn' (35436) panicked at src\\aether\\tests.rs:774:5:\nassertion failed: r.aether.project_state.wait_for_facts(&key, Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::first_request_does_not_claim_custom_filter_changes_as_precise stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_does_not_claim_custom_filter_changes_as_precise' (39908) panicked at src\\aether\\tests.rs:633:5:\nassertion failed: r.aether.project_state.wait_for_facts(&r.folder.to_string_lossy(),\n    Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::first_request_does_not_publish_revoked_root_git_observations stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_does_not_publish_revoked_root_git_observations' (36540) panicked at src\\aether\\tests.rs:802:5:\nassertion failed: r.aether.project_state.wait_for_root(&key, Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::first_request_includes_idle_project_git_facts stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_includes_idle_project_git_facts' (18344) panicked at src\\aether\\tests.rs:744:5:\nGit snapshot did not warm\n"
+  },
+  {
+    "test": "aether::tests::first_request_labels_stale_git_while_refresh_is_blocked stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_labels_stale_git_while_refresh_is_blocked' (32100) panicked at src\\aether\\tests.rs:824:5:\nassertion failed: r.aether.project_state.wait_for_facts(&key, Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::first_request_marks_custom_filter_coverage_unknown_with_empty_status stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_marks_custom_filter_coverage_unknown_with_empty_status' (30968) panicked at src\\aether\\tests.rs:684:5:\nGit snapshot did not warm\n"
+  },
+  {
+    "test": "aether::tests::first_request_selects_saved_root_without_agent_events stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_selects_saved_root_without_agent_events' (20332) panicked at src\\aether\\tests.rs:979:5:\nassertion failed: r.aether.project_state.wait_for_facts(&folder.to_string_lossy(),\n    Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::first_request_with_replaced_root_withholds_old_git_facts stdout ----",
+    "cause": "\nthread 'aether::tests::first_request_with_replaced_root_withholds_old_git_facts' (29188) panicked at src\\aether\\tests.rs:866:5:\nassertion failed: r.aether.project_state.wait_for_root(&key, Duration::from_secs(15))\n"
+  },
+  {
+    "test": "aether::tests::background_git_config_pin_allows_concurrent_local_config_write stdout ----",
+    "cause": "\nthread 'aether::tests::background_git_config_pin_allows_concurrent_local_config_write' (29784) panicked at src\\aether\\tests.rs:1055:5:\nbackground observer did not acquire the local config handle\n"
+  },
+  {
+    "test": "observer::build_id::tests::the_build_id_is_the_digest_of_the_source_tree_it_was_built_from stdout ----",
+    "cause": "\nthread 'observer::build_id::tests::the_build_id_is_the_digest_of_the_source_tree_it_was_built_from' (19444) panicked at src\\observer\\build_id\\tests.rs:28:5:\nassertion `left == right` failed\n  left: \"ca9169ab7462d188\"\n right: \"b7b547404e36a297\"\n"
+  },
+  {
+    "test": "tui::chat::panel::direct::tests::new_starts_in_the_folder_typed_or_the_radar_row_and_otherwise_refuses_with_the_usage stdout ----",
+    "cause": "\nthread 'tui::chat::panel::direct::tests::new_starts_in_the_folder_typed_or_the_radar_row_and_otherwise_refuses_with_the_usage' (37416) panicked at src\\tui\\chat\\panel\\direct\\tests.rs:205:5:\nassertion failed: !r.panel.asking()\n"
+  },
+  {
+    "test": "tui::chat::panel::direct::tests::new_takes_an_existing_folder_without_the_at_and_opens_the_agent_without_a_task_when_none_is_typed stdout ----",
+    "cause": "\nthread 'tui::chat::panel::direct::tests::new_takes_an_existing_folder_without_the_at_and_opens_the_agent_without_a_task_when_none_is_typed' (39524) panicked at src\\tui\\chat\\panel\\direct\\tests.rs:229:5:\nassertion failed: !r.panel.asking()\n"
+  },
+  {
+    "test": "tui::chat::panel::direct::tests::work::alerts_worktrees_project_and_memory_print_what_aether_reads_without_writing stdout ----",
+    "cause": "\nthread 'tui::chat::panel::direct::tests::work::alerts_worktrees_project_and_memory_print_what_aether_reads_without_writing' (39396) panicked at src\\tui\\chat\\panel\\direct\\tests.rs:127:18:\nnot an output: Error(\"Esa carpeta no está en tus raíces de trabajo ni entre los proyectos que Radar vio; no la leí. Uso: /project [carpeta]\")\n"
+  },
+  {
+    "test": "tui::chat::panel::direct::tests::work::profile_chooses_the_gentle_shell_profile_of_new_for_this_run_and_never_for_another_program stdout ----",
+    "cause": "\nthread 'tui::chat::panel::direct::tests::work::profile_chooses_the_gentle_shell_profile_of_new_for_this_run_and_never_for_another_program' (14492) panicked at src\\tui\\chat\\panel\\direct\\tests\\work.rs:177:5:\nassertion failed: !r.panel.asking()\n"
+  },
+  {
+    "test": "tui::tests::terminal_management::n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it stdout ----",
+    "cause": "\nthread 'tui::tests::terminal_management::n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it' (2000) panicked at src\\tui\\tests.rs:5151:13:\nstuck with 2 steps left\n\n\nfailures:\n    aether::direct::tests::a_typed_start_with_no_task_opens_once_without_confirmation_and_types_nothing\n    aether::direct::tests::mission::a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was\n    aether::direct::tests::mission::a_discard_is_checked_again_after_the_yes_and_never_deletes_what_is_not_the_missions_own\n    aether::direct::tests::mission::a_git_failure_is_reported_whole_instead_of_cut_at_160_characters\n    aether::direct::tests::mission::a_merge_into_a_branch_other_than_main_keeps_gits_own_message"
+  }
+]
