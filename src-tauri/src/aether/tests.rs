@@ -3123,6 +3123,23 @@ fn staff_engineer_answer_avoids_plumbing_and_defensive_templates() {
 }
 
 #[test]
+fn concise_by_default_and_expands_clearly_when_user_asks_for_explanation() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("Default to concise, concrete answers: give the direct conclusion and the key verified facts in a few crisp lines or bullets"));
+    assert!(rules.contains("Only expand into a fuller explanation when the user asks you to explain, break down, compare, or go deep on something"));
+    assert!(rules.contains("structure it clearly so it is genuinely easy to understand rather than dumping raw detail"));
+}
+
+#[test]
+fn audit_rules_require_text_inspection_subagent_checks_and_thread_consistency() {
+    let rules = delivered_status_guidance();
+    assert!(rules.contains("The index is a map, not the whole truth: before stating that a key command, script, edit, render or test had no output or did not happen"));
+    assert!(rules.contains(r#"inspect those entries with "view":"text" and "at":<entry>"#));
+    assert!(rules.contains("read that subagent's timeline with session_read using the same sessionId and its actorId"));
+    assert!(rules.contains("Carry forward verified facts already confirmed earlier in this same conversation; do not contradict them in a follow-up"));
+}
+
+#[test]
 fn aether_speaks_as_a_staff_engineer_who_summarises_and_proposes_the_next_step() {
     let r = RULES.to_lowercase();
     for phrase in [
