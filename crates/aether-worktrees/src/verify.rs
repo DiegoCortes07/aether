@@ -1,0 +1,416 @@
+//! Runs the quick or full verification steps of a checkout: in order, without a shell, each
+//! under a timeout, stopping at the first failure.
+use crate::{
+    config::{ProjectConfig, Step},
+    detect::{self, ProjectKind},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    env,
+    ffi::{OsStr, OsString},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Per-step limit when the config sets none.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
+/// How much of a step's output its result keeps.
+const TAIL_LINES: usize = 30;
+const TAIL_CHARS: usize = 4000;
+/// How long to keep reading after a step ends: a background process it left behind may hold
+/// the output pipes open forever.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Quick,
+    Full,
+}
+
+impl Level {
+    pub fn token(self) -> &'static str {
+        match self {
+            Level::Quick => "quick",
+            Level::Full => "full",
+        }
+    }
+}
+
+/// Where the steps of a plan came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanSource {
+    /// The repository's config file.
+    Config,
+    /// Marker files of a known project type.
+    Detected,
+    /// Neither gave any step.
+    None,
+}
+
+impl PlanSource {
+    pub fn token(self) -> &'static str {
+        match self {
+            PlanSource::Config => "config",
+            PlanSource::Detected => "detected",
+            PlanSource::None => "none",
+        }
+    }
+}
+
+/// What a verification run will do, before anything is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub level: Level,
+    pub source: PlanSource,
+    pub steps: Vec<Step>,
+    /// Variables added to the inherited environment of every step.
+    pub env: BTreeMap<String, String>,
+    pub timeout: Duration,
+    /// Whether cache accelerators may be applied.
+    pub cache: bool,
+}
+
+/// Builds the plan for `level`: the config's steps for that level when it lists them, otherwise
+/// the steps detected from the checkout's marker files. Each level is decided on its own.
+pub fn plan(checkout: &Path, config: &ProjectConfig, level: Level) -> Plan {
+    let configured = match level {
+        Level::Quick => config.verify.quick.clone(),
+        Level::Full => config.verify.full.clone(),
+    };
+    let (steps, source) = match configured {
+        Some(steps) => (steps, PlanSource::Config),
+        None => {
+            let detection = detect::detect(checkout);
+            (if level == Level::Quick { detection.quick } else { detection.full }, PlanSource::Detected)
+        }
+    };
+    Plan {
+        level,
+        source: if steps.is_empty() { PlanSource::None } else { source },
+        steps,
+        env: config.verify.env.clone(),
+        timeout: Duration::from_secs(config.verify.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+        cache: config.verify.cache.unwrap_or(true),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+impl StepStatus {
+    pub fn token(self) -> &'static str {
+        match self {
+            StepStatus::Passed => "passed",
+            StepStatus::Failed => "failed",
+            StepStatus::TimedOut => "timed-out",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepResult {
+    pub step: Step,
+    pub status: StepStatus,
+    /// Absent when the step timed out, was ended by a signal or could not be started.
+    pub exit_code: Option<i32>,
+    pub duration: Duration,
+    /// `NAME=value` of the cache accelerator applied to this step, if any.
+    pub accelerator: Option<String>,
+    /// The last lines the step printed (stdout and stderr together).
+    pub output_tail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    /// There was nothing to run. Never treated as a pass.
+    NotConfigured,
+}
+
+impl Outcome {
+    pub fn token(self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::NotConfigured => "not-configured",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub level: Level,
+    pub source: PlanSource,
+    /// Steps that ran, in order; the last one is the failure when the run failed.
+    pub steps: Vec<StepResult>,
+    /// Steps skipped because an earlier one failed.
+    pub not_run: Vec<Step>,
+}
+
+impl Report {
+    pub fn outcome(&self) -> Outcome {
+        if self.steps.is_empty() && self.not_run.is_empty() {
+            Outcome::NotConfigured
+        } else if self.not_run.is_empty() && self.steps.iter().all(|step| step.status == StepStatus::Passed) {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        }
+    }
+}
+
+/// Progress of a run, delivered on the calling thread as it happens.
+pub enum Event<'a> {
+    StepStarted { index: usize, total: usize, step: &'a Step, accelerator: Option<&'a str> },
+    /// One line of the step's output, without its line break.
+    Output { line: &'a str, from_stderr: bool },
+    StepFinished { result: &'a StepResult },
+}
+
+/// Runs the plan in the checkout whose top level is `checkout`.
+pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Report {
+    let mut report = Report { level: plan.level, source: plan.source, steps: Vec::new(), not_run: Vec::new() };
+    for (index, step) in plan.steps.iter().enumerate() {
+        let accelerator = accelerator_for_step(step, plan);
+        let applied = accelerator.map(|accelerator| format!("{}={}", accelerator.variable, accelerator.value));
+        observer(Event::StepStarted { index, total: plan.steps.len(), step, accelerator: applied.as_deref() });
+        let result = run_step(checkout, step, plan, accelerator, applied, observer);
+        observer(Event::StepFinished { result: &result });
+        let passed = result.status == StepStatus::Passed;
+        report.steps.push(result);
+        if !passed {
+            report.not_run = plan.steps[index + 1..].to_vec();
+            break;
+        }
+    }
+    report
+}
+
+/// A way to make one project type's steps faster by pointing an environment variable at a tool
+/// that is installed. Supporting another type means adding a row to [`ACCELERATORS`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct Accelerator {
+    pub kind: ProjectKind,
+    /// Program names (without extension) whose steps this applies to.
+    pub programs: &'static [&'static str],
+    /// Executable that must be on `PATH`.
+    pub tool: &'static str,
+    /// Variable set for the step; never overridden when it is already set.
+    pub variable: &'static str,
+    pub value: &'static str,
+}
+
+pub const ACCELERATORS: &[Accelerator] =
+    &[Accelerator { kind: ProjectKind::Cargo, programs: &["cargo"], tool: "sccache", variable: "RUSTC_WRAPPER", value: "sccache" }];
+
+/// Decides whether a step that runs `program` gets a cache accelerator: only when caching is
+/// enabled, the accelerator's variable is not already set (even to an empty value, which is how
+/// a user turns a wrapper off) and its tool is installed.
+pub fn accelerator_for(
+    program: &str,
+    cache_enabled: bool,
+    variable_is_set: &dyn Fn(&str) -> bool,
+    tool_is_installed: &dyn Fn(&str) -> bool,
+) -> Option<&'static Accelerator> {
+    if !cache_enabled {
+        return None;
+    }
+    let name = Path::new(program).file_stem().and_then(OsStr::to_str).unwrap_or(program).to_ascii_lowercase();
+    ACCELERATORS
+        .iter()
+        .find(|accelerator| accelerator.programs.contains(&name.as_str()) && !variable_is_set(accelerator.variable) && tool_is_installed(accelerator.tool))
+}
+
+fn accelerator_for_step(step: &Step, plan: &Plan) -> Option<&'static Accelerator> {
+    accelerator_for(
+        &step.argv[0],
+        plan.cache,
+        &|variable| effective_env(&plan.env, variable).is_some(),
+        &|tool| find_on_path(tool, effective_env(&plan.env, "PATH").as_deref(), effective_env(&plan.env, "PATHEXT").as_deref()).is_some(),
+    )
+}
+
+/// The value a step will see for `name`: the plan's own variable, else the inherited one.
+/// Names are case-insensitive on Windows, as they are for the process itself.
+fn effective_env(overrides: &BTreeMap<String, String>, name: &str) -> Option<OsString> {
+    let same = |candidate: &str| if cfg!(windows) { candidate.eq_ignore_ascii_case(name) } else { candidate == name };
+    overrides.iter().find(|(candidate, _)| same(candidate)).map(|(_, value)| OsString::from(value)).or_else(|| env::var_os(name))
+}
+
+/// Finds `program` in the directories of `path`. On Windows a name without an extension is
+/// tried with each extension of `pathext`, which is how `npm` and `pnpm` (`.cmd` shims) are
+/// found without a shell.
+pub fn find_on_path(program: &str, path: Option<&OsStr>, pathext: Option<&OsStr>) -> Option<PathBuf> {
+    let names = candidate_names(program, pathext);
+    env::split_paths(path?).filter(|dir| !dir.as_os_str().is_empty()).find_map(|dir| names.iter().map(|name| dir.join(name)).find(|candidate| candidate.is_file()))
+}
+
+fn candidate_names(program: &str, pathext: Option<&OsStr>) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec![program.to_owned()];
+    }
+    let extensions = pathext.and_then(OsStr::to_str).filter(|list| !list.trim().is_empty()).unwrap_or(".COM;.EXE;.BAT;.CMD");
+    // A bare `npm` must never match npm's extensionless shell script, only `npm.cmd`.
+    let mut names = if Path::new(program).extension().is_some() { vec![program.to_owned()] } else { Vec::new() };
+    names.extend(extensions.split(';').map(str::trim).filter(|extension| !extension.is_empty()).map(|extension| format!("{program}{extension}")));
+    names
+}
+
+/// The executable to start for a step. A bare name is searched on the step's `PATH`; a name
+/// with a directory part is taken relative to the step's directory. `None` leaves the lookup
+/// to the operating system.
+fn resolve_program(program: &str, cwd: &Path, plan: &Plan) -> Option<PathBuf> {
+    let pathext = effective_env(&plan.env, "PATHEXT");
+    if program.contains(['/', '\\']) {
+        let direct = if Path::new(program).is_absolute() { PathBuf::from(program) } else { cwd.join(program) };
+        let (dir, name) = (direct.parent()?, direct.file_name()?.to_str()?);
+        return candidate_names(name, pathext.as_deref()).into_iter().map(|name| dir.join(name)).find(|candidate| candidate.is_file()).or(Some(direct));
+    }
+    if cfg!(windows) {
+        return find_on_path(program, effective_env(&plan.env, "PATH").as_deref(), pathext.as_deref());
+    }
+    None
+}
+
+fn run_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>, applied: Option<String>, observer: &mut dyn FnMut(Event)) -> StepResult {
+    let started = Instant::now();
+    let mut tail = Tail::default();
+    let mut deliver = |from_stderr: bool, line: String, tail: &mut Tail| {
+        observer(Event::Output { line: &line, from_stderr });
+        tail.push(line);
+    };
+
+    let (status, exit_code) = match start_step(checkout, step, plan, accelerator) {
+        // A step that cannot even start explains why where its output would have been.
+        Err(problem) => {
+            deliver(true, problem, &mut tail);
+            (StepStatus::Failed, None)
+        }
+        Ok(mut child) => {
+            let (sender, lines) = mpsc::channel::<(bool, String)>();
+            forward_lines(child.stdout.take(), false, sender.clone());
+            forward_lines(child.stderr.take(), true, sender);
+
+            let deadline = started + plan.timeout;
+            let mut timed_out = false;
+            let exit = loop {
+                match lines.recv_timeout(Duration::from_millis(50)) {
+                    Ok((from_stderr, line)) => deliver(from_stderr, line, &mut tail),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // Both pipes are closed but the process has not exited yet: wait without spinning.
+                    Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(20)),
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_tree(&mut child);
+                    break child.wait().ok();
+                }
+            };
+            let drain_until = Instant::now() + DRAIN_GRACE;
+            while let Ok((from_stderr, line)) = lines.recv_timeout(drain_until.saturating_duration_since(Instant::now())) {
+                deliver(from_stderr, line, &mut tail);
+            }
+
+            match (timed_out, exit.and_then(|status| status.code())) {
+                (true, _) => (StepStatus::TimedOut, None),
+                (false, Some(0)) => (StepStatus::Passed, Some(0)),
+                (false, code) => (StepStatus::Failed, code),
+            }
+        }
+    };
+    StepResult { step: step.clone(), status, exit_code, duration: started.elapsed(), accelerator: applied, output_tail: tail.text() }
+}
+
+/// Starts the step's process with piped output, or says why it cannot be started.
+fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>) -> Result<Child, String> {
+    let cwd = if step.cwd.is_empty() { checkout.to_path_buf() } else { checkout.join(&step.cwd) };
+    if !cwd.is_dir() {
+        return Err(format!("no existe el directorio {} del paso (cwd) dentro del checkout", step.cwd_label()));
+    }
+    // The config already refuses `..`; this also catches a link that leads outside.
+    let inside = match (cwd.canonicalize(), checkout.canonicalize()) {
+        (Ok(cwd), Ok(checkout)) => cwd.starts_with(&checkout),
+        _ => false,
+    };
+    if !inside {
+        return Err(format!("el directorio {} del paso (cwd) queda fuera del checkout", step.cwd_label()));
+    }
+
+    let program = resolve_program(&step.argv[0], &cwd, plan).unwrap_or_else(|| PathBuf::from(&step.argv[0]));
+    let mut command = Command::new(&program);
+    command.args(&step.argv[1..]).current_dir(&cwd).envs(&plan.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(accelerator) = accelerator {
+        command.env(accelerator.variable, accelerator.value);
+    }
+    command.spawn().map_err(|error| format!("no se pudo ejecutar {}: {error}", step.argv[0]))
+}
+
+/// Sends every line of `stream` to `sender` from its own thread. Output that is not UTF-8
+/// (tools that print in the console's legacy code page) is converted lossily, never dropped.
+fn forward_lines(stream: Option<impl Read + Send + 'static>, from_stderr: bool, sender: Sender<(bool, String)>) {
+    let Some(stream) = stream else { return };
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&bytes);
+            if sender.send((from_stderr, line.trim_end_matches(['\r', '\n']).to_owned())).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Ends the step and the processes it started. On Windows `taskkill /T` walks the process
+/// tree (a `.cmd` shim always has children); elsewhere only the direct child is signalled.
+fn kill_tree(child: &mut Child) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// The last lines of a step's output.
+#[derive(Default)]
+struct Tail {
+    lines: VecDeque<String>,
+}
+
+impl Tail {
+    fn push(&mut self, line: String) {
+        if self.lines.len() == TAIL_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    fn text(&self) -> String {
+        let text = self.lines.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+        // Blank lines at either end say nothing; indentation of the first line is kept.
+        let text = text.trim_end().trim_start_matches('\n');
+        let excess = text.chars().count().saturating_sub(TAIL_CHARS);
+        text.chars().skip(excess).collect()
+    }
+}
