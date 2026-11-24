@@ -241,6 +241,59 @@ fn the_recommendation_names_the_agent_the_model_and_that_it_is_only_a_suggestion
 }
 
 #[test]
+fn the_recommendation_names_its_task_and_what_the_user_may_choose() {
+    let answer = json!({
+        "state": "recommendation", "program": "claude", "label": "Claude Code", "reason": "interfaz", "fallback": false,
+        "task": "arregla el CSS del menú", "promptSummary": "arregla el CSS del menú",
+        "model": "claude-sonnet-5-5", "effort": "medium", "profile": null, "modelReason": "programar", "efforts": ["low", "medium", "high"],
+        "validModels": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        "modelEfforts": {"claude-opus-5-5": ["low", "max"], "claude-sonnet-5-5": ["low", "medium", "high"], "claude-haiku-5-5": []},
+    }).to_string();
+    let (_, body) = ok("recommend arregla").present(&answer).unwrap();
+    assert_eq!(body.lines().collect::<Vec<_>>(), [
+        "Tarea y prompt que se enviará: «arregla el CSS del menú»",
+        "Agente: Claude Code (claude) — interfaz",
+        "Modelo sugerido: claude-sonnet-5-5 — programar",
+        "Esfuerzo sugerido: medium",
+        "Esfuerzos: low, medium, high",
+        "Modelos que puedes elegir: claude-opus-5-5 (low, max) · claude-sonnet-5-5 (low, medium, high) · claude-haiku-5-5",
+        "Es una sugerencia: /new <programa> [carpeta] [tarea] inicia el que elijas.",
+    ]);
+    // A long request: its name, then the summary of what the agent would be sent.
+    let long = json!({"state": "recommendation", "program": "codex", "label": "Codex", "reason": "backend", "task": "implementa el parser…", "promptSummary": "implementa el parser de facturas con TDD y cubre…", "model": null, "modelReason": "el suyo"}).to_string();
+    let (_, body) = ok("recommend implementa").present(&long).unwrap();
+    assert_eq!(body.lines().take(2).collect::<Vec<_>>(), ["Tarea: «implementa el parser…»", "Prompt que se enviará (resumen): «implementa el parser de facturas con TDD y cubre…»"]);
+}
+
+#[test]
+fn a_gentle_shell_recommendation_shows_the_orchestrator_and_every_profile() {
+    let answer = json!({
+        "state": "recommendation", "program": "gentle-shell", "label": "Gentle Shell", "reason": "TDD", "fallback": false,
+        "task": "implementa el parser", "promptSummary": "implementa el parser",
+        "model": null, "effort": "medium", "profile": "opus-sonnet-deepseek", "profileReason": "backend riguroso", "modelReason": "perfil opus-sonnet-deepseek: backend riguroso",
+        "efforts": ["low", "medium"], "validModels": ["claude-bridge/claude-opus-5-5"], "modelEfforts": {"claude-bridge/claude-opus-5-5": ["low", "medium"]},
+        "orchestrator": {"profile": "opus-sonnet-deepseek", "model": "claude-bridge/claude-opus-5-5", "effort": "medium"},
+        "profiles": [
+            {"name": "deepseek-only", "orchestrator": "deepseek/deepseek-v4-pro", "thinking": null, "worker": "deepseek/deepseek-flash", "active": true, "recommended": false, "reason": null},
+            {"name": "opus-sonnet-deepseek", "orchestrator": "claude-bridge/claude-opus-5-5", "thinking": "medium", "worker": null, "active": false, "recommended": true, "reason": "backend riguroso"},
+        ],
+    }).to_string();
+    let (_, body) = ok("recommend implementa").present(&answer).unwrap();
+    assert_eq!(body.lines().collect::<Vec<_>>(), [
+        "Tarea y prompt que se enviará: «implementa el parser»",
+        "Agente: Gentle Shell (gentle-shell) — TDD",
+        "Perfil de Gentle Shell sugerido: opus-sonnet-deepseek — backend riguroso",
+        "Orquestador: claude-bridge/claude-opus-5-5 · esfuerzo medium",
+        "Esfuerzos del orquestador: low, medium",
+        "Modelos que puedes elegir: claude-bridge/claude-opus-5-5 (low, medium)",
+        "Perfiles que puedes elegir:",
+        "  · deepseek-only — orquestador deepseek/deepseek-v4-pro · worker deepseek/deepseek-flash · activo",
+        "  ★ opus-sonnet-deepseek — orquestador claude-bridge/claude-opus-5-5 (medium) · recomendado: backend riguroso",
+        "Es una sugerencia: /new <programa> [carpeta] [tarea] inicia el que elijas.",
+    ]);
+}
+
+#[test]
 fn help_lists_every_command_of_the_table_and_points_to_the_shortcuts() {
     let (title, body) = help_text();
     assert_eq!(title, "Comandos");
