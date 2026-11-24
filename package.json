@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build:desktop": "powershell -ExecutionPolicy Bypass -File ./scripts/build-desktop.ps1",
-    "test": "node --test ui/*.test.cjs",
+    "test": "node --test ui/*.test.cjs scripts/aether-profile-extension.test.cjs",
     "smoke:app": "node scripts/smoke-app.mjs",
     "test:smoke": "node --test scripts/smoke-app.test.mjs"
   },

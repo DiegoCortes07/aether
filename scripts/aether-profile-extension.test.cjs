@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const SCRATCH = 'C:/Users/diego/Aether-test-temp';
+const SCRATCH = require('node:os').tmpdir();
 const path = require('node:path');
 
 const SOURCE = 'src-tauri/src/terminal/gentle_extension/aether-profile.ts';
@@ -50,7 +50,7 @@ function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, has
   const pi = {on(name, fn) { hooks[name] = fn; }, appendEntry(type, data) { appended.push([type, data]); }};
   const ctx = {hasUI, sessionManager: {getSessionId: () => sessionId, getBranch: () => appended.map(([customType, data]) => ({type: 'custom', customType, data}))}, ui: {notify: (text, level) => notices.push([text, level])}};
   const start = async (reason = 'startup') => { await hooks.session_start({type: 'session_start', reason}, ctx); };
-  return {launch, handoff, appended, notices, hooks, pi, start, file: id => path.join(launch, `${id}.json`)};
+  return {launch, handoff, appended, notices, hooks, pi, ctx, start, file: id => path.join(launch, `${id}.json`)};
 }
 
 const LAUNCH = 'bbbbbbbb-0000-4000-8000-000000000002';
@@ -283,3 +283,118 @@ test('preset multi-provider Gemini profiles bind and normalize antigravity-bridg
   }]]);
 });
 
+
+const SONNET = {provider: 'claude-bridge', id: 'claude-sonnet-5-5'};
+const NEON = {provider: 'antigravity', id: 'gemini-4-neon'};
+const CATALOG = [SONNET, NEON, {provider: 'claude-bridge', id: 'claude-opus-5-5'}];
+
+// The session as Gentle Shell (4.9.0 and later) leaves it at its own start: already switched to the active profile's orchestrator,
+// whatever `--model/--thinking` said.
+function live(env, {model = SONNET, thinking = 'high', catalog = CATALOG, authenticated = true, registry = true, setModel} = {}) {
+  const state = {model, thinking, switched: [], levels: []};
+  env.pi.setModel = setModel || (async next => {
+    state.switched.push(`${next.provider}/${next.id}`);
+    if (!authenticated) return false;
+    state.model = next;
+    return true;
+  });
+  env.pi.getThinkingLevel = () => state.thinking;
+  env.pi.setThinkingLevel = level => { state.levels.push(level); state.thinking = level; };
+  Object.defineProperty(env.ctx, 'model', {get: () => state.model});
+  if (registry) env.ctx.modelRegistry = {find: (provider, id) => catalog.find(m => m.provider === provider && m.id === id)};
+  return state;
+}
+
+const readAck = env => JSON.parse(fs.readFileSync(path.join(env.launch, `${SESSION}.ack.json`), 'utf8'));
+
+test('a profile launch gets its approved orchestrator back after Gentle Shell switched it at start, and the acknowledgement names the effective one', async t => {
+  const env = setup(t, {profiles: JSON.stringify({active: 'claude-only-balanced', profiles: {'codex-only': ROUTING}})});
+  const state = live(env);
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING,
+    orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'medium'}});
+  await env.start();
+  assert.deepEqual(state.switched, ['antigravity/gemini-4-neon']);
+  assert.deepEqual(state.levels, ['medium']);
+  assert.deepEqual(state.model, NEON);
+  const ack = readAck(env);
+  assert.equal(ack.state, 'bound');
+  assert.deepEqual(ack.modelProfiles, ROUTING);
+  assert.deepEqual(ack.orchestrator, {state: 'applied', model: 'antigravity/gemini-4-neon', thinking: 'medium'});
+  assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
+  assert.deepEqual(env.notices, []);
+});
+
+test('a launch with a model and no profile binds nothing and still gets its model back', async t => {
+  const env = setup(t);
+  const state = live(env);
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), orchestrator: {model: 'antigravity/gemini-4-neon'}});
+  await env.start();
+  assert.deepEqual(state.switched, ['antigravity/gemini-4-neon']);
+  assert.deepEqual(state.levels, [], 'no effort was chosen, so the level is left alone');
+  assert.deepEqual(env.appended, [], 'no profile, no session record');
+  const ack = readAck(env);
+  assert.deepEqual(ack, {version: 1, launchId: LAUNCH, sessionId: SESSION, createdMs: ack.createdMs, state: 'no_profile',
+    orchestrator: {state: 'applied', model: 'antigravity/gemini-4-neon', thinking: 'high'}});
+  assert.equal(fs.existsSync(env.file(SESSION)), false, 'the handoff is consumed');
+  assert.deepEqual(env.notices, []);
+});
+
+test('a session already on the approved model and effort is not switched again', async t => {
+  const env = setup(t);
+  const state = live(env, {model: NEON, thinking: 'medium'});
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'medium'}});
+  await env.start();
+  assert.deepEqual([state.switched, state.levels], [[], []]);
+  assert.deepEqual(readAck(env).orchestrator, {state: 'applied', model: 'antigravity/gemini-4-neon', thinking: 'medium'});
+});
+
+test('an approved model that cannot be applied leaves the session as it is, says why with a fixed code and tells the user', async t => {
+  for (const [options, wanted, reason] of [
+    [{}, {model: 'antigravity/not-in-catalog'}, 'unknown_model'],
+    [{authenticated: false}, {model: 'antigravity/gemini-4-neon'}, 'no_auth'],
+    [{registry: false}, {model: 'antigravity/gemini-4-neon'}, 'registry_unavailable'],
+    [{setModel: async () => { throw new Error('private provider text'); }}, {model: 'antigravity/gemini-4-neon'}, 'switch_failed'],
+    [{}, {model: 'no-slash'}, 'bad_orchestrator'],
+    [{}, {model: 'antigravity/gemini-4-neon', thinking: 'ludicrous'}, 'bad_orchestrator'],
+    [{}, 'antigravity/gemini-4-neon', 'bad_orchestrator'],
+  ]) {
+    const env = setup(t);
+    const state = live(env, options);
+    (await load()).default(env.pi);
+    env.handoff(SESSION, {sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), orchestrator: wanted});
+    await env.start();
+    const ack = readAck(env);
+    assert.deepEqual(ack.orchestrator, {state: 'failed', reason, model: 'claude-bridge/claude-sonnet-5-5', thinking: 'high'}, reason);
+    assert.deepEqual(state.model, SONNET, reason);
+    assert.equal(JSON.stringify(ack).includes('private provider text'), false);
+    assert.equal(env.notices.length, 1, reason);
+    assert.match(env.notices[0][0], /^AETHER: esta sesión no quedó en el modelo aprobado/);
+  }
+});
+
+test('a profile that was not bound never touches the orchestrator', async t => {
+  const env = setup(t, {profiles: JSON.stringify({profiles: {}})});
+  const state = live(env);
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING,
+    orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'medium'}});
+  await env.start();
+  assert.deepEqual([state.switched, state.levels], [[], []]);
+  const ack = readAck(env);
+  assert.equal(ack.state, 'failed');
+  assert.equal(ack.orchestrator, undefined);
+});
+
+test('a thinking level the session refuses is reported and the model switch is kept', async t => {
+  const env = setup(t);
+  const state = live(env);
+  env.pi.setThinkingLevel = () => { throw new Error('private'); };
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'low'}});
+  await env.start();
+  assert.deepEqual(state.model, NEON);
+  assert.deepEqual(readAck(env).orchestrator, {state: 'failed', reason: 'thinking_failed', model: 'antigravity/gemini-4-neon', thinking: 'high'});
+});

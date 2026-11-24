@@ -2,8 +2,12 @@
 // profile it writes a one-shot handoff `%LOCALAPPDATA%\agent-radar\launch\<session-id>.json` = {"profile":"<name>","createdMs":<n>}.
 // On that session's start (within 5 minutes of the handoff) this binds the WHOLE profile to the session by appending the documented `gentle-pi.session-profile/v1`
 // record (the same one "Use in this session" writes), so subagents follow it too. It reads profiles.json, never writes it, and
-// writes no global Gentle Shell file. Any mismatch binds nothing. Plain JavaScript on purpose: Pi loads it through jiti and
-// scripts/aether-profile-extension.test.cjs imports the source as is.
+// writes no global Gentle Shell file. Any mismatch binds nothing.
+// The handoff may also carry {"orchestrator":{"model":"<provider>/<id>","thinking":"<level>"}}, with or without a profile: the
+// model and effort the launch was approved with. Gentle Shell 4.9.0 and later switches a new session to its default profile's
+// orchestrator at its own start, replacing `--model/--thinking`; after binding, this puts the approved ones back and reports in
+// the acknowledgement (`<session-id>.ack.json`, field `orchestrator`) what the session really runs on.
+// Plain JavaScript on purpose: Pi loads it through jiti and scripts/aether-profile-extension.test.cjs imports the source as is.
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -162,7 +166,55 @@ function notify(ctx, text) {
   }
 }
 
-function bind(pi, ctx) {
+// What the session runs right now, as `provider/id` and a thinking level (each only when known).
+function effective(pi, ctx) {
+  const out = {};
+  try {
+    const model = ctx && ctx.model;
+    if (model && typeof model.provider === 'string' && typeof model.id === 'string') out.model = `${model.provider}/${model.id}`;
+    const level = typeof pi.getThinkingLevel === 'function' ? pi.getThinkingLevel() : undefined;
+    if (typeof level === 'string') out.thinking = level;
+  } catch {
+    // Unknown stays unreported.
+  }
+  return out;
+}
+
+// Puts the session back on the orchestrator the launch approved. Gentle Shell (4.9.0 and later) switches a new session to its
+// default profile's orchestrator at its own start, which replaces `--model/--thinking`; extensions run in load order and `-e`
+// loads last, so this runs after that switch. Failures keep the session as it is and are reported with a fixed code.
+async function orchestrate(pi, ctx, wanted) {
+  const failed = reason => ({state: 'failed', reason, ...effective(pi, ctx)});
+  const slash = isRecord(wanted) && typeof wanted.model === 'string' && MODEL_ID.test(wanted.model) ? wanted.model.indexOf('/') : -1;
+  if (slash <= 0 || slash === wanted.model.length - 1) return failed('bad_orchestrator');
+  if (wanted.thinking !== undefined && !THINKING.includes(wanted.thinking)) return failed('bad_orchestrator');
+  const provider = wanted.model.slice(0, slash);
+  const id = wanted.model.slice(slash + 1);
+  const registry = ctx && ctx.modelRegistry;
+  if (!registry || typeof registry.find !== 'function' || typeof pi.setModel !== 'function') return failed('registry_unavailable');
+  const current = ctx.model;
+  if (!current || current.provider !== provider || current.id !== id) {
+    const model = registry.find(provider, id);
+    if (!model) return failed('unknown_model');
+    let switched;
+    try {
+      switched = await pi.setModel(model);
+    } catch {
+      return failed('switch_failed');
+    }
+    if (!switched) return failed('no_auth');
+  }
+  if (wanted.thinking !== undefined && effective(pi, ctx).thinking !== wanted.thinking) {
+    try {
+      pi.setThinkingLevel(wanted.thinking);
+    } catch {
+      return failed('thinking_failed');
+    }
+  }
+  return {state: 'applied', ...effective(pi, ctx)};
+}
+
+async function start(pi, ctx) {
   const manager = ctx && ctx.sessionManager;
   const sessionId = manager && typeof manager.getSessionId === 'function' ? manager.getSessionId() : undefined;
   const local = process.env.LOCALAPPDATA;
@@ -181,47 +233,60 @@ function bind(pi, ctx) {
   }
   // Legacy handoffs still bind, but only host-minted, identity-bearing requests can acknowledge a launch.
   const acknowledged = isRecord(request) && typeof request.launchId === 'string' && SESSION_ID.test(request.launchId);
+  // A launch that chose a model and no profile has nothing to bind: only its orchestrator is restored.
+  const unbound = acknowledged && request.profile === undefined && request.orchestrator !== undefined;
   let bound;
+  let orchestrator;
   let reason = 'unexpected'; // Why a launch stayed unbound: a fixed code for the failed ACK, never error text.
   try {
     const age = isRecord(request) && typeof request.createdMs === 'number' ? Date.now() - request.createdMs : NaN;
     if (!(age <= MAX_AGE_MS && age >= -MAX_FUTURE_MS)) { reason = 'expired'; return; }
     if (acknowledged && request.sessionId !== sessionId) { reason = 'wrong_session'; return; }
-    const name = request.profile;
-    if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) { reason = 'bad_profile'; return; }
-    let routing;
-    try {
-      const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
-      const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
-      if (profiles && Object.hasOwn(profiles, name)) {
-        routing = modelProfiles(profiles[name]);
-      } else if (profiles && Object.hasOwn(PRESET_PROFILES, name)) {
-        routing = modelProfiles(PRESET_PROFILES[name]);
+    if (!unbound) {
+      const name = request.profile;
+      if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) { reason = 'bad_profile'; return; }
+      let routing;
+      try {
+        const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
+        const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
+        if (profiles && Object.hasOwn(profiles, name)) {
+          routing = modelProfiles(profiles[name]);
+        } else if (profiles && Object.hasOwn(PRESET_PROFILES, name)) {
+          routing = modelProfiles(PRESET_PROFILES[name]);
+        }
+      } catch {
+        routing = acknowledged && Object.hasOwn(PRESET_PROFILES, name) ? modelProfiles(PRESET_PROFILES[name]) : undefined;
       }
-    } catch {
-      routing = acknowledged && Object.hasOwn(PRESET_PROFILES, name) ? modelProfiles(PRESET_PROFILES[name]) : undefined;
+      if (!routing) {
+        reason = 'unknown_profile';
+        notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);
+        return;
+      }
+      if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) { reason = 'routing_changed'; return; }
+      const data = {kind: 'bind', origin: 'user', name, modelProfiles: routing};
+      const beforeCount = acknowledged ? manager.getBranch().length : 0;
+      pi.appendEntry(CUSTOM_TYPE, data);
+      if (acknowledged) {
+        const branch = manager.getBranch();
+        reason = 'append_unconfirmed';
+        if (branch.length !== beforeCount + 1) return;
+        const entry = branch.at(-1);
+        if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isDeepStrictEqual(entry.data, data)) return;
+        bound = routing;
+      }
     }
-    if (!routing) {
-      reason = 'unknown_profile';
-      notify(ctx, `AETHER: no pude aplicar el perfil "${name}" a esta sesión.`);
-      return;
-    }
-    if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) { reason = 'routing_changed'; return; }
-    const data = {kind: 'bind', origin: 'user', name, modelProfiles: routing};
-    const beforeCount = acknowledged ? manager.getBranch().length : 0;
-    pi.appendEntry(CUSTOM_TYPE, data);
-    if (acknowledged) {
-      const branch = manager.getBranch();
-      reason = 'append_unconfirmed';
-      if (branch.length !== beforeCount + 1) return;
-      const entry = branch.at(-1);
-      if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isDeepStrictEqual(entry.data, data)) return;
-      bound = routing;
+    if (acknowledged && request.orchestrator !== undefined) {
+      orchestrator = await orchestrate(pi, ctx, request.orchestrator);
+      if (orchestrator.state !== 'applied') {
+        notify(ctx, `AETHER: esta sesión no quedó en el modelo aprobado${typeof orchestrator.model === 'string' ? `; sigue en ${orchestrator.model}` : ''}.`);
+      }
     }
   } finally {
     if (acknowledged) {
-      const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile,
-        createdMs: Date.now(), state: bound ? 'bound' : 'failed', ...(bound ? {modelProfiles: bound} : {reason})};
+      const settled = unbound && orchestrator !== undefined;
+      const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile, createdMs: Date.now(),
+        state: bound ? 'bound' : settled ? 'no_profile' : 'failed',
+        ...(bound ? {modelProfiles: bound} : settled ? {} : {reason}), ...(orchestrator ? {orchestrator} : {})};
       const target = path.join(local, 'agent-radar', 'launch', `${sessionId}.ack.json`);
       const tmp = `${target}.${randomUUID()}.tmp`;
       try {
@@ -230,15 +295,15 @@ function bind(pi, ctx) {
       } finally {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       }
-      if (!bound) notify(ctx, 'AETHER: el enlace del perfil no se confirmó; la tarea debe quedar retenida.');
+      if (!bound && !settled) notify(ctx, 'AETHER: el enlace del perfil no se confirmó; la tarea debe quedar retenida.');
     }
   }
 }
 
 export default function (pi) {
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', async (_event, ctx) => {
     try {
-      bind(pi, ctx);
+      await start(pi, ctx);
     } catch {
       notify(ctx, 'AETHER: no pude aplicar el perfil a esta sesión.');
     }

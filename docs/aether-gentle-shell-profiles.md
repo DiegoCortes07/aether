@@ -192,12 +192,25 @@ El selector de inicio del chat de la TUI muestra para Gentle Shell el catálogo 
 ### Cómo AETHER activa un perfil
 AETHER lanza Gentle Shell con un perfil **solo para esa terminal** y sin escribir ningún archivo global de Gentle Shell (ni `active` de `profiles.json`, ni `settings.json`, ni `subagents.json`, ni pins de repositorio). Lo hace en dos capas:
 
-1. **Orquestador (flags de pi).** Lee `profiles.json` (solo lectura), toma el `orchestrator` del perfil y arranca `gentle-shell.cmd -- --session-id <id> -e <extensión> --model <modelo> --thinking <nivel>`. Un `model`/`effort` explícito en el mismo lanzamiento tiene prioridad sobre el del perfil. Estos flags siguen siendo el respaldo del orquestador.
+1. **Orquestador (flags de pi).** Lee `profiles.json` (solo lectura), toma el `orchestrator` del perfil y arranca `gentle-shell.cmd -- --session-id <id> -e <extensión> --model <modelo> --thinking <nivel>`. Un `model`/`effort` explícito en el mismo lanzamiento tiene prioridad sobre el del perfil. Estos flags son solo el respaldo para versiones antiguas: desde Gentle Shell 4.9.0 no bastan (ver «El orquestador aprobado se repone al arrancar», más abajo).
 2. **Perfil completo, subagentes incluidos (extensión por lanzamiento).** No existe un `/gentle:profiles use <nombre>`; la vía equivalente a «Use in this session» es el registro de sesión documentado `gentle-pi.session-profile/v1` con `{"kind":"bind","origin":"user","name":<perfil>,"modelProfiles":<enrutamiento del perfil>}`. AETHER lo escribe así:
    - El binario lleva embebida la extensión `src-tauri/src/terminal/gentle_extension/aether-profile.ts` y la copia (solo si cambió) a `%LOCALAPPDATA%agent-radargentle-shellaether-profile.ts`. Se carga con `-e` solo en ese lanzamiento; no se instala en la configuración de Gentle Shell.
    - Justo antes de arrancar, el host deja un *handoff* de un solo uso `%LOCALAPPDATA%agent-radarlaunch<session-id>.json` = `{"profile":"<nombre>","createdMs":<n>}` (escritura atómica, nombres validados, solo en ese directorio).
    - En `session_start` la extensión calcula el id de sesión, lee y **borra** el handoff (por eso las sesiones hijas de los subagentes, con otro id, nunca se enlazan), ignora uno de más de 5 min (Gentle Shell tarda entre 9 y 48 s en llegar a `session_start` y más con la máquina cargada; 60 s descartaba lanzamientos reales), relee `profiles.json` (solo lectura), valida nombre y rutas (un registro inválido bloquearía los lanzamientos de subagentes, así que jamás se escribe uno) y añade el registro `bind` con `pi.appendEntry`. Ante cualquier discrepancia no enlaza nada y avisa con una línea.
    - Si no se puede preparar la extensión o el handoff (ruta con metacaracteres de `cmd`, disco), el lanzamiento se **rechaza** (`extension_unavailable`) en lugar de arrancar con subagentes en otro modelo.
+
+### El orquestador aprobado se repone al arrancar
+
+**Qué pasaba.** Desde gentle-pi 4.9.0 (instalado aquí el 2026-11-19), una sesión nueva cambia su orquestador al del perfil por defecto en su propio arranque (`extensions/gentle-ai.ts`, `switchLiveOrchestrator`). El perfil por defecto es el fijado en el repo, si lo hay, y si no el `active` de `profiles.json`. Ese cambio pisa `--model/--thinking`. Resultado observado: lanzamientos aprobados con `antigravity/gemini-4-neon`, `claude-opus-5-5` o `gpt-6-astra` corrieron todos en `claude-bridge/claude-sonnet-5-5` (orquestador de `claude-only-balanced`, el perfil activo). La extensión no estaba rota: enlazaba el perfil para los subagentes, pero nunca fijó el orquestador.
+
+**Qué hace AETHER ahora.**
+
+- El handoff lleva también el orquestador aprobado: `"orchestrator": {"model": "<proveedor>/<id>", "thinking": "<nivel>"}`. Es el modelo elegido en el lanzamiento o, si no se eligió ninguno, el del perfil.
+- Un lanzamiento con modelo y **sin** perfil también carga la extensión y deja handoff (antes solo llevaba `--model`). Sin modelo ni perfil no se carga nada: valen los valores por defecto de Gentle Shell.
+- En `session_start`, después de enlazar el perfil, la extensión repone el modelo con `pi.setModel` y el nivel con `pi.setThinkingLevel`. Las extensiones corren en orden de carga y `-e` va la última, así que esto ocurre después del cambio de Gentle Shell (en las sesiones reales, el cambio a sonnet queda registrado entre 1 y 2 s antes que nuestro registro `bind`).
+- El acuse `<session-id>.ack.json` añade `"orchestrator": {"state": "applied" | "failed", "reason": <código>, "model": ..., "thinking": ...}` con lo que la sesión corre de verdad tras el intento. Para un lanzamiento sin perfil, el `state` del acuse es `no_profile`.
+- Si el modelo no se puede aplicar, la sesión se queda como estaba, la extensión avisa en la terminal y el acuse lleva un código fijo: `unknown_model` (no está en el catálogo), `no_auth` (proveedor sin credenciales), `registry_unavailable`, `switch_failed`, `thinking_failed` o `bad_orchestrator`.
+- El modelo solo no retiene la tarea inicial: lo que la retiene sigue siendo el enlace del perfil. La diferencia entre lo aprobado y lo efectivo se informa (ver `docs/aether-dispatch.md`).
 
 **Verificado (ejecutando código real de Pi y gentle-pi 4.8.0, sin red ni credenciales, en directorios temporales):**
 - `-e` acepta un `.ts` plano: Pi lo carga con jiti (documentado en `docs/extensions.md`; la sonda lo cargó con jiti).
@@ -206,7 +219,9 @@ AETHER lanza Gentle Shell con un perfil **solo para esa terminal** y sin escribi
 
 **Inferido (leyendo el código, no probado de extremo a extremo):**
 - Pi **no escribe el archivo de sesión hasta el primer mensaje del usuario**; un registro añadido en `session_start` solo está en memoria y gentle-pi no lo acepta sin corroboración en disco. La sonda lo mostró: antes del primer mensaje la autoridad figura *no disponible*; tras el primer mensaje (Pi vuelca todas las entradas) queda enlazada. Como los subagentes se lanzan durante un turno, ya después de ese volcado, debería bastar. No hay que re-añadir el registro en otro evento.
-- El orden de carga: `-e` se fusiona antes que los paquetes, así que la extensión debería ir primero; el lector de gentle-pi es «independiente del orden de carga» y se relee en cada lanzamiento, y su `session_start` no añade registros de inicio, por lo que no debería pisar el nuestro.
+- El lector de gentle-pi es «independiente del orden de carga» y se relee en cada lanzamiento, por lo que el `session_start` de Gentle Shell no pisa nuestro registro `bind`.
+
+**Corregido el 2026-11-23:** aquí se suponía que `-e` se cargaba antes que los paquetes. Las sesiones reales muestran lo contrario: el `session_start` de Gentle Shell corre antes que el de la extensión.
 
 **No verificado:**
 - Un arranque real de `gentle-shell.cmd` con `-e` (hacerlo exige un modelo/credenciales, así que no se probó). La ventana del handoff es de 5 min: en arranques observados, Gentle Shell tardó entre 9 y 48 s en llegar a `session_start` tras crearse el archivo de sesión; con el perfil `codex-only` (2026-11-17), la terminal se quedó quieta a los 4 s y el acuse `bound` llegó a los 44 s. Por eso la tarea inicial espera el acuse en vez de descartarse, y el acuse a tiempo vale para una escritura posterior (`docs/aether-dispatch.md`).
