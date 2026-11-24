@@ -110,3 +110,47 @@ fn gentle_shell_derives_across_gemini_profiles_when_provider_quota_is_low() {
     let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &only_gemini);
     assert_eq!(pick.profile.as_deref(), Some("solo-gemini"));
 }
+
+#[test]
+fn every_suggestion_carries_a_short_reason_of_its_own() {
+    use super::models::advise_with_quota;
+    use crate::aether::quota::QuotaRemaining;
+    assert_eq!(advise("claude", Role::Design, &[]).why, "diseño y orquestación");
+    let pick = advise("gentle-shell", Role::Code(Kind::Backend), &[profile("opus-sonnet-deepseek")]);
+    assert_eq!(pick.why, "backend riguroso: Opus o Astra al mando con subagentes multi-proveedor");
+    assert!(pick.reason.contains(&pick.why), "the long reason still says it: {}", pick.reason);
+    // A profile reached because another one ran out of quota says so, briefly.
+    let presets = crate::terminal::gentle_profiles::preset_profiles();
+    let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
+    let derived = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude);
+    assert_eq!(derived.profile.as_deref(), Some("openai-gemini"));
+    assert!(derived.why.ends_with("; evita Claude por cuota baja"), "{}", derived.why);
+    assert!(derived.why.chars().count() <= 120, "short enough for one line: {}", derived.why);
+    // Nothing recommended, nothing to explain.
+    assert!(advise("gentle-shell", Role::Design, &[]).why.is_empty());
+    assert!(advise("opencode", Role::Design, &[]).why.is_empty());
+}
+
+#[test]
+fn every_offered_model_and_effort_is_one_the_launch_accepts() {
+    use super::models::choices;
+    use crate::assistant::actions::launch::validate;
+    for program in ["claude", "codex", "agy", "gentle-shell"] {
+        let offered = choices(program);
+        assert!(!offered.is_empty(), "{program}");
+        for (model, efforts) in &offered {
+            assert!(validate(program, model, "", "").is_ok(), "{program} {model}");
+            for effort in efforts {
+                assert!(validate(program, model, effort, "").is_ok(), "{program} {model} {effort}: an offered choice must be startable");
+            }
+        }
+    }
+    let ids = |program: &str| choices(program).into_iter().map(|(model, _)| model).collect::<Vec<_>>();
+    assert_eq!(ids("claude"), models::names("claude"), "the catalog's own order, default first");
+    assert_eq!(ids("gentle-shell"), crate::terminal::launch_models::gentle_shell_names());
+    assert!(choices("claude").iter().any(|(model, efforts)| *model == "claude-opus-5-5" && efforts.contains(&"high")));
+    assert!(choices("gentle-shell").iter().all(|(_, efforts)| efforts.contains(&"xhigh")));
+    // Antigravity carries the effort in the model id, and OpenCode takes any plain model name.
+    assert!(choices("agy").iter().all(|(_, efforts)| efforts.is_empty()));
+    assert!(choices("opencode").is_empty() && choices("shell").is_empty());
+}

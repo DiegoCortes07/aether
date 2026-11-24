@@ -150,24 +150,46 @@ impl Aether {
         let profiles = self.profiles();
         let quota = self.quota_remaining();
         let advice = models::advise_with_quota(&r.program, models::role(&task, r.kind), &profiles, &quota);
+        let gentle = r.program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
         let engine = launch::engine_for(&r.program);
-        let efforts: Vec<&str> = match (engine, &advice.model) { (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m), _ => Vec::new() };
-        let valid_models = if r.program == "gentle-shell" {
-            crate::terminal::launch_models::gentle_shell_names().to_vec()
-        } else {
-            engine.map(crate::assistant::models::names).unwrap_or_default()
+        // What the user may choose: every model the launch accepts, each with its own efforts.
+        let choices = models::choices(&r.program);
+        let valid_models: Vec<&str> = choices.iter().map(|(model, _)| *model).collect();
+        let model_efforts: serde_json::Map<String, serde_json::Value> = choices.iter().map(|(model, efforts)| ((*model).to_owned(), serde_json::json!(efforts))).collect();
+        // Gentle Shell is started with a profile: the model and effort at stake are its orchestrator's (the recommended
+        // profile's, or the active one's when none is recommended).
+        let leading = if gentle {
+            advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active))
+        } else { None };
+        let orchestrator = leading.map(|p| serde_json::json!({ "profile": p.name, "model": p.orchestrator_model, "effort": p.orchestrator_thinking }));
+        let efforts: Vec<&str> = match (engine, &advice.model) {
+            (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m),
+            _ if gentle => choices.first().map(|(_, efforts)| efforts.clone()).unwrap_or_default(),
+            _ => Vec::new(),
         };
+        let effort: Option<String> = match (engine, &advice.model) {
+            (Some(e), Some(m)) => crate::assistant::models::default_effort(e, m).map(str::to_owned),
+            _ => leading.and_then(|p| p.orchestrator_thinking.clone()),
+        };
+        let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
         let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) });
         ToolOutcome::Result(serde_json::json!({
             "state": "recommendation", "program": r.program, "label": r.label, "kind": format!("{:?}", r.kind).to_lowercase(),
+            // Which request this answers (several may be evaluated at once) and what a launch would send the agent.
+            "task": router::brief(&task, router::TITLE_CHARS), "promptSummary": router::brief(&task, router::SUMMARY_CHARS),
             "reason": r.reason, "fallback": r.fallback,
-            "model": advice.model, "profile": advice.profile, "modelReason": advice.reason, "efforts": efforts,
-            "validModels": valid_models,
-            "profiles": if r.program == "gentle-shell" { profiles.iter().map(|p| serde_json::json!({
-                "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
-            })).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission",
+            "model": advice.model, "effort": effort, "profile": advice.profile, "profileReason": profile_reason, "modelReason": advice.reason, "efforts": efforts,
+            "validModels": valid_models, "modelEfforts": model_efforts,
+            "orchestrator": orchestrator,
+            "profiles": if gentle { profiles.iter().map(|p| {
+                let recommended = advice.profile.as_deref() == Some(p.name.as_str());
+                serde_json::json!({
+                    "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
+                    "recommended": recommended, "reason": recommended.then(|| advice.why.clone()),
+                })
+            }).collect::<Vec<_>>() } else { Vec::new() },
+            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission",
         }).to_string())
     }
 

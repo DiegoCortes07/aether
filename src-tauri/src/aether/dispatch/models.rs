@@ -31,11 +31,37 @@ pub struct Advice {
     pub model: Option<String>,
     pub profile: Option<String>,
     pub reason: String,
+    /// The same reason in a few words, without the name it is about: what marks the recommended choice in a list.
+    /// Empty when nothing is recommended.
+    pub why: String,
+}
+
+impl Advice {
+    /// Nothing to recommend, and why.
+    fn none(reason: String) -> Self {
+        Advice { model: None, profile: None, reason, why: String::new() }
+    }
 }
 
 fn model(engine: &str, name: &str, why: &str) -> Advice {
     let shown = models::display_name(engine, name).unwrap_or(name);
-    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}") }
+    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}"), why: why.to_owned() }
+}
+
+/// Every model the launch accepts by name for `program`, in the catalog's order, each with the efforts that may be
+/// passed beside it. Antigravity carries its effort in the model id, so none is offered apart; a program without a
+/// catalog (OpenCode takes any plain model name) lists nothing.
+pub fn choices(program: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    use crate::terminal::{launch_models, protocol};
+    if program == protocol::PROGRAM_GENTLE_SHELL {
+        // Only the levels the launch itself accepts: an offered choice must be startable.
+        let efforts: Vec<&str> = launch_models::gentle_shell_efforts().iter().copied().filter(|e| protocol::validate_effort(e).is_ok()).collect();
+        return launch_models::gentle_shell_names().iter().map(|m| (*m, efforts.clone())).collect();
+    }
+    let Some(engine) = crate::assistant::actions::launch::engine_for(program) else { return Vec::new() };
+    models::names(engine).into_iter()
+        .map(|m| (m, if models::effort_is_in_model(engine) { Vec::new() } else { models::efforts_for(engine, m) }))
+        .collect()
 }
 
 /// The profiles to try for a role, best first (docs/aether-gentle-shell-profiles.md, "Catálogo detallado").
@@ -146,7 +172,7 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
         },
         "gentle-shell" => {
             if profiles.is_empty() {
-                return Advice { model: None, profile: None, reason: "no hay perfiles de Gentle Shell guardados: arranca con el suyo por defecto".into() };
+                return Advice::none("no hay perfiles de Gentle Shell guardados: arranca con el suyo por defecto".into());
             }
             let (wanted, why) = preferred_profiles(role);
             let mut skipped_providers: Vec<Agent> = Vec::new();
@@ -187,23 +213,24 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
                         Some(note) => format!("{why} ({note})"),
                         None => why.to_owned(),
                     };
+                    // The short reason names who ran out, without the percentages the long one gives.
+                    let short = if skipped_providers.is_empty() { why.to_owned() } else {
+                        format!("{why}; evita {} por cuota baja", skipped_providers.iter().map(|a| provider_label(*a)).collect::<Vec<_>>().join(", "))
+                    };
                     Advice {
                         model: None,
                         profile: Some(profile.name.clone()),
                         reason: format!("perfil {}: {detail}", profile.name),
+                        why: short,
                     }
                 }
-                None => Advice {
-                    model: None,
-                    profile: None,
-                    reason: format!(
-                        "ninguno de los perfiles recomendados ({}) está guardado; guardados: {}",
-                        wanted.join(", "),
-                        profiles.iter().take(8).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
-                    ),
-                },
+                None => Advice::none(format!(
+                    "ninguno de los perfiles recomendados ({}) está guardado; guardados: {}",
+                    wanted.join(", "),
+                    profiles.iter().take(8).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+                )),
             }
         }
-        _ => Advice { model: None, profile: None, reason: "usa el modelo que ese agente tenga configurado".into() },
+        _ => Advice::none("usa el modelo que ese agente tenga configurado".into()),
     }
 }

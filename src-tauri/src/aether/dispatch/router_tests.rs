@@ -1,4 +1,4 @@
-use super::router::{choose, classify, recommend, Kind};
+use super::router::{brief, choose, classify, recommend, Kind, SUMMARY_CHARS, TITLE_CHARS};
 use crate::terminal::protocol::ProgramInfo;
 
 fn prog(id: &str, label: &str, available: bool) -> ProgramInfo {
@@ -86,4 +86,23 @@ fn accents_and_case_do_not_change_the_kind() {
     assert_eq!(classify("DOCUMENTACIÓN del módulo"), Kind::Docs);
     assert_eq!(classify("documentacion del modulo"), Kind::Docs);
     assert_eq!(classify("Diseño de la Interfaz"), Kind::Frontend);
+}
+
+#[test]
+fn a_task_is_named_on_one_line_and_cut_at_a_word() {
+    assert_eq!(brief("arregla  el\nlogin ", TITLE_CHARS), "arregla el login", "a short task is shown whole, on one line");
+    let long = "revisa por qué se duplican los subagentes de antigravity en el radar y propón un arreglo";
+    assert_eq!(brief(long, 40), "revisa por qué se duplican los…", "never cut inside a word");
+    assert_eq!(brief("arregla el login del panel", 17), "arregla el login…", "a cut that lands on a word's end keeps the word");
+    assert_eq!(brief(&"x".repeat(50), 10), format!("{}…", "x".repeat(9)), "one endless word is cut where it must");
+    assert_eq!(brief(" \n ", TITLE_CHARS), "");
+    assert!(brief(&long.repeat(4), SUMMARY_CHARS).chars().count() <= SUMMARY_CHARS);
+}
+
+#[test]
+fn two_simultaneous_tasks_keep_names_that_tell_them_apart() {
+    let (ui, api) = ("arregla el CSS del menú lateral de ajustes", "implementa el endpoint de facturas con TDD");
+    assert_ne!(brief(ui, TITLE_CHARS), brief(api, TITLE_CHARS));
+    assert_eq!(brief(ui, TITLE_CHARS), ui);
+    assert!(SUMMARY_CHARS > TITLE_CHARS, "the prompt summary says more than the name of the task");
 }

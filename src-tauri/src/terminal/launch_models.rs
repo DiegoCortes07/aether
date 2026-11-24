@@ -40,6 +40,11 @@ pub(crate) fn gentle_shell_names() -> &'static [&'static str] {
     GENTLE_SHELL_MODELS
 }
 
+/// The thinking levels Gentle Shell accepts for any of its models, lowest first.
+pub(crate) fn gentle_shell_efforts() -> &'static [&'static str] {
+    GENTLE_THINKING
+}
+
 /// Called only after the host says the program can run. `None` is an unavailable catalog.
 pub(crate) fn for_program(program: &str) -> Option<Vec<Choice>> {
     if program == super::protocol::PROGRAM_GENTLE_SHELL {
