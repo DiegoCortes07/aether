@@ -18,11 +18,16 @@ test('quick type-checks both crates and runs the standalone script tests; full r
   // The UI suite needs a fixture the Rust suite writes: only full, which ran it just before, includes it.
   assert.deepEqual(quick[2], ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs'], '.']);
   assert.deepEqual(full[2][1], ['test']);
+  const build = steps('build');
+  assert.deepEqual(build, [
+    ['cargo', ['build'], 'src-tauri'],
+    ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+  ]);
   assert.equal(steps('other'), null);
 });
 
 test('the main crate runs from src-tauri, where cargo reads the fast linker config', () => {
-  for (const level of ['quick', 'full']) assert.equal(steps(level)[0][2], 'src-tauri');
+  for (const level of ['quick', 'full', 'build']) assert.equal(steps(level)[0][2], 'src-tauri');
 });
 
 test('the temp folder is next to the checkout, never inside it', () => {

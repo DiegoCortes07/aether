@@ -493,3 +493,56 @@ fn verify_sets_aether_build_semaphore_held_for_child_steps() {
     assert_eq!(run.code, 0, "nested verify should not deadlock:\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(!run.stderr.contains("Esperando turno"), "nested verify should reuse held slot:\n{}", run.stderr);
 }
+
+#[test]
+fn build_command_runs_configured_steps_supports_list_and_treats_empty_steps_as_not_configured() {
+    let sandbox = Sandbox::new();
+    let repo = repo_with_config(
+        &sandbox,
+        r#"{ "build": {
+            "steps": [
+                { "run": "git --version" },
+                { "run": "git rev-parse --show-prefix", "cwd": "sub/dir" }
+            ],
+            "env": { "CUSTOM_BUILD": "yes" }
+        } }"#,
+    );
+
+    let list_text = sandbox.run(&["build", "--list", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(list_text.code, 0, "{}", list_text.stderr);
+    assert!(list_text.stdout.contains("Compilación de "), "{}", list_text.stdout);
+    assert!(list_text.stdout.contains("  1. git --version (en .)"), "{}", list_text.stdout);
+    assert!(list_text.stdout.contains("No se ha ejecutado nada."), "{}", list_text.stdout);
+
+    let list_json = sandbox.run(&["build", "--list", "--json", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(list_json.code, 0, "{}", list_json.stderr);
+    let doc = list_json.json();
+    assert_eq!(doc["level"], "build");
+    assert_eq!(doc["source"], "config");
+    assert_eq!(doc["listed"], true);
+    assert_eq!(doc["steps"].as_array().unwrap().len(), 2);
+
+    let run_text = sandbox.run(&["build", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(run_text.code, 0, "{}", run_text.stderr);
+    assert!(run_text.stdout.contains("Compilación de "), "{}", run_text.stdout);
+    assert!(run_text.stdout.contains("Resumen:"), "{}", run_text.stdout);
+
+    let run_json = sandbox.run(&["build", "--json", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(run_json.code, 0, "{}", run_json.stderr);
+    let doc = run_json.json();
+    assert_eq!(doc["level"], "build");
+    assert_eq!(doc["source"], "config");
+    assert_eq!(doc["result"], "passed");
+    assert_eq!(doc["steps"][1]["outputTail"], "sub/dir/");
+
+    // Empty "steps": [] means no build steps, never treated as a pass.
+    repo.config(r#"{ "build": { "steps": [] } }"#);
+    let empty_text = sandbox.run(&["build", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(empty_text.code, 1);
+    assert!(empty_text.stdout.contains("no hay pasos de compilación configurados") || empty_text.stdout.contains("No hay pasos de compilación configurados"), "{}", empty_text.stdout);
+    let empty_json = sandbox.run(&["build", "--json", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(empty_json.code, 1);
+    assert_eq!(empty_json.json()["level"], "build");
+    assert_eq!(empty_json.json()["source"], "none");
+    assert_eq!(empty_json.json()["result"], "not-configured");
+}

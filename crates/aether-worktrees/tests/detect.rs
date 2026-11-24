@@ -261,3 +261,84 @@ fn without_sccache_on_path_cargo_steps_run_unchanged() {
     assert_eq!(document["steps"][0]["outputTail"], "RUSTC_WRAPPER=[]");
     assert_eq!(document["steps"][0]["accelerator"], Value::Null);
 }
+
+#[test]
+fn build_detects_default_commands_per_project_type_and_respects_config_override() {
+    let sandbox = Sandbox::new();
+    let repo = repo_with_fake_tools(&sandbox);
+    repo.write("package.json", r#"{ "scripts": { "build": "vite build", "test": "vitest" } }"#);
+    repo.write("pnpm-lock.yaml", "");
+    repo.write("backend/Cargo.toml", "[package]\nname = \"backend\"\n");
+    repo.write("svc/go.mod", "module example.invalid/svc\n");
+    repo.write("tools/pyproject.toml", "[project]\nname = \"tools\"\n");
+    repo.write("app/App.csproj", "<Project />\n");
+    // Node package without a build script gets no build step.
+    repo.write("web/package.json", r#"{ "scripts": { "test": "vitest" } }"#);
+
+    let mut tool = sandbox.tool();
+    tool.env("PATH", fake_path(&sandbox.bin_dir())).args(["build", "--json", "--repo", path_arg(&repo.dir)]);
+    let run = common::run(&mut tool);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    let document = run.json();
+    assert_eq!(document["level"], "build");
+    assert_eq!(document["source"], "detected");
+    assert_eq!(document["result"], "passed");
+    assert_eq!(
+        ran(&document),
+        pairs(&[
+            (".", "pnpm run build"),
+            ("app", "dotnet build"),
+            ("backend", "cargo build"),
+            ("svc", "go build ./..."),
+        ])
+    );
+
+    // Config override replaces detected build steps without affecting verify.
+    repo.config(r#"{ "build": { "steps": [ { "run": "git --version" } ] } }"#);
+    let mut tool = sandbox.tool();
+    tool.env("PATH", fake_path(&sandbox.bin_dir())).args(["build", "--json", "--repo", path_arg(&repo.dir)]);
+    let overridden = common::run(&mut tool);
+    assert_eq!(overridden.code, 0, "{}\n{}", overridden.stdout, overridden.stderr);
+    let document = overridden.json();
+    assert_eq!(document["source"], "config");
+    assert_eq!(ran(&document), pairs(&[(".", "git --version")]));
+}
+
+#[test]
+fn python_only_or_node_without_build_script_reports_not_configured_for_build() {
+    let sandbox = Sandbox::new();
+    let repo = repo_with_fake_tools(&sandbox);
+    repo.write("pyproject.toml", "[project]\nname = \"x\"\n");
+    repo.write("web/package.json", r#"{ "scripts": { "test": "vitest", "build": "   " } }"#);
+
+    let mut tool = sandbox.tool();
+    tool.env("PATH", fake_path(&sandbox.bin_dir())).args(["build", "--json", "--repo", path_arg(&repo.dir)]);
+    let run = common::run(&mut tool);
+    assert_eq!(run.code, 1);
+    let document = run.json();
+    assert_eq!(document["level"], "build");
+    assert_eq!(document["source"], "none");
+    assert_eq!(document["result"], "not-configured");
+}
+
+#[test]
+fn cargo_build_steps_use_sccache_unless_build_cache_is_false() {
+    let sandbox = Sandbox::new();
+    let repo = cargo_project(&sandbox, true);
+
+    let mut tool = sandbox.tool();
+    tool.env("PATH", fake_path(&sandbox.bin_dir())).args(["build", "--json", "--repo", path_arg(&repo.dir)]);
+    let on = common::run(&mut tool);
+    assert_eq!(on.code, 0, "{}\n{}", on.stdout, on.stderr);
+    let document = on.json();
+    assert_eq!(command_of(&document["steps"][0]), "cargo build");
+    assert_eq!(document["steps"][0]["outputTail"], "RUSTC_WRAPPER=[sccache]");
+    assert_eq!(document["steps"][0]["accelerator"], "RUSTC_WRAPPER=sccache");
+
+    repo.config(r#"{ "build": { "cache": false } }"#);
+    let mut tool = sandbox.tool();
+    tool.env("PATH", fake_path(&sandbox.bin_dir())).args(["build", "--json", "--repo", path_arg(&repo.dir)]);
+    let off = common::run(&mut tool).json();
+    assert_eq!(off["steps"][0]["outputTail"], "RUSTC_WRAPPER=[]");
+    assert_eq!(off["steps"][0]["accelerator"], Value::Null);
+}

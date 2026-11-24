@@ -21,6 +21,7 @@ const USAGE: &str = "\
 Uso:
   aether-worktrees status [--repo <dir>] [--base <rama>] [--json]
   aether-worktrees verify [--repo <dir>] [--quick | --full] [--list] [--json]
+  aether-worktrees build [--repo <dir>] [--list] [--json]
   aether-worktrees integrate [--repo <dir>] [--base <rama>] [--strategy merge|rebase]
                              [--verify quick|full|none] [--only <rama>]... [--all-branches]
                              [--keep] [--discard-ignored] [--dry-run | --apply] [--json]
@@ -195,6 +196,39 @@ defecto, configurable con AETHER_BUILD_SLOTS y AETHER_BUILD_SEMAPHORE_DIR) para 
 la máquina. Si todas las ranuras están ocupadas, avisa en stderr mientras espera.
 ";
 
+const BUILD_HELP: &str = "\
+aether-worktrees build [--repo <dir>] [--list] [--json]
+
+Ejecuta los pasos de compilación del checkout, en orden y sin shell, y se detiene en el
+primer fallo. Muestra la salida de cada paso mientras corre y termina con una línea de
+resumen por paso.
+
+Opciones:
+  --repo <dir>    Cualquier directorio dentro de un checkout. Por defecto, el directorio actual.
+  --list          Muestra los pasos y de dónde salen (configuración o detección) sin ejecutar
+                  nada. Código 0, o 1 si no hay pasos de compilación configurados.
+  --json          Un único documento JSON en stdout; la salida de los pasos va a stderr.
+  --help          Esta ayuda.
+
+Los pasos salen de \"build.steps\" en .aether/project.json. Si \"build.steps\" no está en la
+configuración, se detecta por archivos marcadores en la raíz del checkout y en sus
+subdirectorios inmediatos (mismos criterios que en verify):
+
+  Marcador                      Compilación
+  Cargo.toml                    cargo build
+  package.json                  <gestor> run build (solo si existe scripts.build)
+  go.mod                        go build ./...
+  pyproject.toml, pytest.ini    -
+  *.sln, *.csproj               dotnet build
+
+Si no hay nada que ejecutar (o \"build.steps\" es []), el resultado es \"no hay pasos de
+compilación configurados\": no es un éxito (código 1).
+
+Comparte con verify el tiempo máximo (\"build.timeoutSecs\", 1800 s por defecto), el entorno
+adicional (\"build.env\"), la caché de compilación (\"build.cache\", sccache por defecto) y
+el semáforo de compilación entre procesos.
+";
+
 const CONFIG_HELP: &str = "\
 Archivo de configuración (opcional): .aether/project.json en la raíz del checkout.
 Todas las claves son opcionales; un archivo mal formado es un error, nunca se ignora.
@@ -205,6 +239,12 @@ Todas las claves son opcionales; un archivo mal formado es un error, nunca se ig
     \"verify\": {
       \"quick\": [ { \"run\": \"cargo check --lib --tests\", \"cwd\": \"src-tauri\" } ],
       \"full\":  [ { \"run\": \"cargo test --lib\", \"cwd\": \"src-tauri\" }, { \"run\": [\"npm\", \"test\"] } ],
+      \"env\": { \"NOMBRE\": \"valor\" },
+      \"timeoutSecs\": 1800,
+      \"cache\": true
+    },
+    \"build\": {
+      \"steps\": [ { \"run\": \"cargo build\", \"cwd\": \"src-tauri\" } ],
       \"env\": { \"NOMBRE\": \"valor\" },
       \"timeoutSecs\": 1800,
       \"cache\": true
@@ -226,9 +266,9 @@ Todas las claves son opcionales; un archivo mal formado es un error, nunca se ig
 
 const EXIT_CODES_HELP: &str = "\
 Códigos de salida:
-  0  correcto (verify: todos los pasos pasaron; integrate: simulación mostrada, o --apply
-     completó todo lo que no estaba omitido)
-  1  verify: un paso falló, agotó su tiempo o no hay verificación configurada;
+  0  correcto (verify/build: todos los pasos pasaron o --list encontró pasos; integrate:
+     simulación mostrada, o --apply completó todo lo que no estaba omitido)
+  1  verify/build: un paso falló, agotó su tiempo o no hay pasos configurados;
      integrate --apply: se detuvo (conflicto, verificación fallida, fallo de git) o se negó;
      cualquier comando: no se pudo leer el repositorio o su configuración
   2  uso incorrecto de la línea de comandos
@@ -236,8 +276,8 @@ Códigos de salida:
 
 fn general_help() -> String {
     format!(
-        "aether-worktrees: estado, verificación e integración de worktrees y ramas, para cualquier repositorio git\n\n\
-         {USAGE}\n{STATUS_HELP}\n{VERIFY_HELP}\n{INTEGRATE_HELP}\n{CONFIG_HELP}\n{EXIT_CODES_HELP}"
+        "aether-worktrees: estado, verificación, compilación e integración de worktrees y ramas, para cualquier repositorio git\n\n\
+         {USAGE}\n{STATUS_HELP}\n{VERIFY_HELP}\n{BUILD_HELP}\n{INTEGRATE_HELP}\n{CONFIG_HELP}\n{EXIT_CODES_HELP}"
     )
 }
 
@@ -281,6 +321,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let help_for = |command: &str| match command {
         "status" => Some(STATUS_HELP),
         "verify" => Some(VERIFY_HELP),
+        "build" => Some(BUILD_HELP),
         "integrate" => Some(INTEGRATE_HELP),
         _ => None,
     };
@@ -304,6 +345,10 @@ fn parse(args: &[String]) -> Result<Request, String> {
             }
             let level = if flags.has("--quick") { Level::Quick } else { Level::Full };
             Ok(Request::Verify { repo: flags.repo(), level, list: flags.has("--list"), json: flags.has("--json") })
+        }
+        "build" => {
+            let flags = Flags::parse(rest, &["--repo"], &["--json", "--list"], &[])?;
+            Ok(Request::Verify { repo: flags.repo(), level: Level::Build, list: flags.has("--list"), json: flags.has("--json") })
         }
         _ => {
             let flags = Flags::parse(rest, &["--repo", "--base", "--strategy", "--verify", "--only"], &["--all-branches", "--keep", "--discard-ignored", "--dry-run", "--apply", "--json"], &["--only"])?;
@@ -509,7 +554,7 @@ fn verify_command(repo: &Path, level: Level, as_json: bool) -> Result<i32, Strin
     let plan = verify::plan(&checkout, &config, level);
 
     if !as_json && plan.source != PlanSource::None {
-        print(&format!("Verificación {} de {} ({})\n", level_name(level), shown(&checkout), steps_origin(plan.source)));
+        print(&format!("{}\n", run_header(&checkout, level, plan.source)));
     }
     // With --json stdout carries only the final document, so live output moves to stderr.
     let report = verify::run(&checkout, &plan, &mut |event| print_verify_event(&event, as_json));
@@ -582,10 +627,17 @@ fn verify_json(checkout: &Path, report: &Report) -> Value {
 }
 
 fn level_name(level: Level) -> &'static str {
-    if level == Level::Quick {
-        "rápida"
-    } else {
-        "completa"
+    match level {
+        Level::Quick => "rápida",
+        Level::Full => "completa",
+        Level::Build => "compilación",
+    }
+}
+
+fn run_header(checkout: &Path, level: Level, source: PlanSource) -> String {
+    match level {
+        Level::Build => format!("Compilación de {} ({})", shown(checkout), steps_origin(source)),
+        Level::Quick | Level::Full => format!("Verificación {} de {} ({})", level_name(level), shown(checkout), steps_origin(source)),
     }
 }
 
@@ -598,6 +650,14 @@ fn steps_origin(source: PlanSource) -> String {
 }
 
 fn not_configured_message(checkout: &Path, level: Level) -> String {
+    if level == Level::Build {
+        return format!(
+            "No hay pasos de compilación configurados en {}.\n\
+             No se detectó ningún tipo de proyecto con pasos de compilación y {CONFIG_FILE} no define \"build.steps\".\n\
+             Define los pasos en {CONFIG_FILE}; `aether-worktrees --help` muestra el formato.\n",
+            shown(checkout)
+        );
+    }
     let key = if level == Level::Quick { "verify.quick" } else { "verify.full" };
     format!(
         "No hay verificación configurada (nivel: {}) en {}.\n\
@@ -629,7 +689,7 @@ fn verify_list_command(repo: &Path, level: Level, as_json: bool) -> Result<i32, 
     } else if plan.source == PlanSource::None {
         print(&not_configured_message(&checkout, level));
     } else {
-        let mut text = format!("Verificación {} de {} ({}):\n", level_name(level), shown(&checkout), steps_origin(plan.source));
+        let mut text = format!("{}:\n", run_header(&checkout, level, plan.source));
         for (index, step) in plan.steps.iter().enumerate() {
             text.push_str(&format!("  {}. {} (en {})\n", index + 1, step.command_line(), step.cwd_label()));
         }

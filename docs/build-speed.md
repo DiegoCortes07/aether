@@ -45,7 +45,7 @@ Otros hallazgos:
 | Depuración reducida: `line-tables-only` en el crate, ninguna en dependencias | `src-tauri/Cargo.toml`, `[profile.dev]` | Junto con el linker: el crate propio pasa de 145 s a 85 s en frío, y el incremental de 61 s a 20 s. Los pánicos y backtraces conservan archivo y línea; se pierde inspeccionar variables en un depurador. |
 | Linker `rust-lld` | `src-tauri/.cargo/config.toml`, ahora versionado | Ídem. Solo se aplica al compilar desde `src-tauri`: CI compila desde la raíz y no cambia de linker. |
 | Caché de compilación compartida (`sccache` 0.19.0) | La usa `scripts/verify.mjs` si está instalada | Un worktree nuevo compila las dependencias en 74 s en vez de 150 s (240 aciertos de 357). |
-| Un solo comando de verificación con su entorno | `scripts/verify.mjs quick\|full`, `.aether/project.json` | Fija `TEMP` junto al checkout, así la suite no falla por la ubicación del temporal. |
+| Un solo comando de verificación y compilación con su entorno | `scripts/verify.mjs quick\|full\|build`, `.aether/project.json` | Fija `TEMP` junto al checkout, así la suite no falla por la ubicación del temporal, y comparte `rust-lld`, `sccache` y el semáforo en `build`. |
 | Semáforo de compilación entre procesos | `scripts/verify.mjs` y `crates/aether-worktrees/src/semaphore.rs` | Limita a 1 compilación/verificación concurrente por defecto con espera visible en `stderr`, sin perder `sccache`. |
 
 ### Por qué `sccache` y no un `target` compartido
@@ -68,11 +68,12 @@ Límites de `sccache`, medidos aquí:
 
 ```sh
 node scripts/verify.mjs quick      # mientras trabajas: comprueba tipos de los dos crates y los tests de scripts
+node scripts/verify.mjs build      # compila los dos crates Rust (con rust-lld, sccache y semáforo)
 node scripts/verify.mjs full       # antes de integrar: lo que ejecuta CI
 node scripts/verify.mjs full -- --lib aether::dispatch   # solo los tests del módulo que tocaste
 ```
 
-`aether-worktrees verify --quick|--full` ejecuta lo mismo (lo lee de `.aether/project.json`), y `aether-worktrees
+`aether-worktrees verify --quick|--full` y `aether-worktrees build` ejecutan lo mismo (lo leen de `.aether/project.json`), y `aether-worktrees
 integrate` corre la verificación completa antes de integrar cada rama.
 
 ### Semáforo de compilación
@@ -110,10 +111,10 @@ esa línea todas sus compilaciones fallarían. Actívalo cuando no haya agentes 
 
 ## Otros tipos de proyecto
 
-Nada de lo anterior está atado a Rust en la herramienta: `aether-worktrees verify` ejecuta los pasos `quick` y `full`
-que declare `.aether/project.json`, o los detecta por tipo de proyecto (Cargo, npm/pnpm/yarn/bun, Go, pytest, dotnet;
+Nada de lo anterior está atado a Rust en la herramienta: `aether-worktrees verify` y `aether-worktrees build` ejecutan los pasos `verify.quick`, `verify.full` y `build.steps`
+que declare `.aether/project.json`, o los detectan por tipo de proyecto (Cargo, npm/pnpm/yarn/bun, Go, pytest, dotnet;
 ver `docs/aether-worktrees.md`). Un proyecto pnpm ya comparte su almacén de paquetes entre worktrees; lo que necesita
-es declarar su comprobación rápida (`pnpm run typecheck`) y completa (`pnpm test`).
+es declarar su comprobación rápida (`pnpm run typecheck`), completa (`pnpm test`) y compilación (`pnpm run build`).
 
 ## Lo que queda sin resolver
 

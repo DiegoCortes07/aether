@@ -30,6 +30,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 pub enum Level {
     Quick,
     Full,
+    Build,
 }
 
 impl Level {
@@ -37,6 +38,7 @@ impl Level {
         match self {
             Level::Quick => "quick",
             Level::Full => "full",
+            Level::Build => "build",
         }
     }
 }
@@ -81,21 +83,31 @@ pub fn plan(checkout: &Path, config: &ProjectConfig, level: Level) -> Plan {
     let configured = match level {
         Level::Quick => config.verify.quick.clone(),
         Level::Full => config.verify.full.clone(),
+        Level::Build => config.build.steps.clone(),
     };
     let (steps, source) = match configured {
         Some(steps) => (steps, PlanSource::Config),
         None => {
             let detection = detect::detect(checkout);
-            (if level == Level::Quick { detection.quick } else { detection.full }, PlanSource::Detected)
+            let detected = match level {
+                Level::Quick => detection.quick,
+                Level::Full => detection.full,
+                Level::Build => detection.build,
+            };
+            (detected, PlanSource::Detected)
         }
+    };
+    let (env, timeout_secs, cache) = match level {
+        Level::Quick | Level::Full => (&config.verify.env, config.verify.timeout_secs, config.verify.cache),
+        Level::Build => (&config.build.env, config.build.timeout_secs, config.build.cache),
     };
     Plan {
         level,
         source: if steps.is_empty() { PlanSource::None } else { source },
         steps,
-        env: config.verify.env.clone(),
-        timeout: Duration::from_secs(config.verify.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
-        cache: config.verify.cache.unwrap_or(true),
+        env: env.clone(),
+        timeout: Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+        cache: cache.unwrap_or(true),
     }
 }
 
@@ -188,7 +200,11 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
         return report;
     }
     let checkout_name = checkout.file_name().and_then(OsStr::to_str).unwrap_or("checkout");
-    let label = format!("aether-worktrees verify {} ({checkout_name})", plan.level.token());
+    let label = if plan.level == Level::Build {
+        format!("aether-worktrees build ({checkout_name})")
+    } else {
+        format!("aether-worktrees verify {} ({checkout_name})", plan.level.token())
+    };
     let guard = match semaphore::acquire(&semaphore::Options::from_env(label), &mut |event| match event {
         WaitEvent::Waiting { holder_pid, holder_label, waited } => {
             observer(Event::Waiting { holder_pid, holder_label, waited });

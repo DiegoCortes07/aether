@@ -3,6 +3,7 @@
 //
 //   node scripts/verify.mjs quick   type-checks both Rust crates and their tests and runs the standalone script tests
 //   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then the UI tests
+//   node scripts/verify.mjs build   compiles both Rust crates
 //
 // Extra arguments after `--` go to the Rust test run of the main crate, to run only what a change touches:
 //   node scripts/verify.mjs full -- --lib aether::dispatch
@@ -46,6 +47,12 @@ export function steps(level, extra = []) {
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
   if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, ui];
+  if (level === 'build') {
+    return [
+      ['cargo', ['build'], 'src-tauri'],
+      ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+    ];
+  }
   return null;
 }
 
@@ -279,7 +286,7 @@ export function acquireBuildSlot(options = {}) {
 function main() {
   const plan = steps(level, extra);
   if (!plan) {
-    console.error('uso: node scripts/verify.mjs quick|full [-- <argumentos de cargo test>]');
+    console.error('uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]');
     return 2;
   }
 
@@ -311,7 +318,7 @@ function main() {
       failed = done.status !== 0;
       report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }
-    console.error(`\nVerificación ${level}:`);
+    console.error(`\n${level === 'build' ? 'Compilación' : `Verificación ${level}`}:`);
     for (const line of report) console.error(`  ${line}`);
     return failed ? 1 : 0;
   } finally {

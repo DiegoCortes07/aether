@@ -28,11 +28,12 @@ impl ProjectKind {
     }
 }
 
-/// The commands of one detected project; either level may be absent.
+/// The commands of one detected project; any level may be absent.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Commands {
     pub quick: Option<Vec<String>>,
     pub full: Option<Vec<String>>,
+    pub build: Option<Vec<String>>,
 }
 
 /// One row of the detection table.
@@ -45,15 +46,27 @@ pub struct Rule {
 }
 
 pub const RULES: &[Rule] = &[
-    Rule { kind: ProjectKind::Cargo, marker: |files| named(files, &["Cargo.toml"]), commands: |_, _| fixed(&["cargo", "check", "--all-targets"], &["cargo", "test"]) },
+    Rule {
+        kind: ProjectKind::Cargo,
+        marker: |files| named(files, &["Cargo.toml"]),
+        commands: |_, _| fixed(&["cargo", "check", "--all-targets"], &["cargo", "test"], &["cargo", "build"]),
+    },
     Rule { kind: ProjectKind::Node, marker: |files| named(files, &["package.json"]), commands: node_commands },
-    Rule { kind: ProjectKind::Go, marker: |files| named(files, &["go.mod"]), commands: |_, _| fixed(&["go", "vet", "./..."], &["go", "test", "./..."]) },
+    Rule {
+        kind: ProjectKind::Go,
+        marker: |files| named(files, &["go.mod"]),
+        commands: |_, _| fixed(&["go", "vet", "./..."], &["go", "test", "./..."], &["go", "build", "./..."]),
+    },
     Rule {
         kind: ProjectKind::Python,
         marker: |files| named(files, &["pyproject.toml", "pytest.ini"]),
-        commands: |_, _| Commands { quick: None, full: Some(words(&["python", "-m", "pytest"])) },
+        commands: |_, _| Commands { quick: None, full: Some(words(&["python", "-m", "pytest"])), build: None },
     },
-    Rule { kind: ProjectKind::Dotnet, marker: |files| with_extension(files, &["sln", "csproj"]), commands: |_, _| fixed(&["dotnet", "build"], &["dotnet", "test"]) },
+    Rule {
+        kind: ProjectKind::Dotnet,
+        marker: |files| with_extension(files, &["sln", "csproj"]),
+        commands: |_, _| fixed(&["dotnet", "build"], &["dotnet", "test"], &["dotnet", "build"]),
+    },
 ];
 
 /// Directories that hold dependencies or build output, never a project of their own.
@@ -73,6 +86,7 @@ pub struct Detection {
     pub projects: Vec<Project>,
     pub quick: Vec<Step>,
     pub full: Vec<Step>,
+    pub build: Vec<Step>,
 }
 
 /// Looks for marker files at the root of the checkout and in its immediate subdirectories
@@ -90,6 +104,7 @@ pub fn detect(root: &Path) -> Detection {
             let commands = (rule.commands)(&path, root);
             detection.quick.extend(commands.quick.map(|argv| Step { argv, cwd: dir.clone() }));
             detection.full.extend(commands.full.map(|argv| Step { argv, cwd: dir.clone() }));
+            detection.build.extend(commands.build.map(|argv| Step { argv, cwd: dir.clone() }));
             detection.projects.push(Project { kind: rule.kind, dir: dir.clone(), marker });
         }
     }
@@ -137,8 +152,8 @@ fn words(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
 }
 
-fn fixed(quick: &[&str], full: &[&str]) -> Commands {
-    Commands { quick: Some(words(quick)), full: Some(words(full)) }
+fn fixed(quick: &[&str], full: &[&str], build: &[&str]) -> Commands {
+    Commands { quick: Some(words(quick)), full: Some(words(full)), build: Some(words(build)) }
 }
 
 /// Lockfile → package manager, in priority order. No lockfile means npm.
@@ -157,7 +172,8 @@ fn node_commands(dir: &Path, root: &Path) -> Commands {
     let has_tests = script("test").is_some_and(|script| !script.contains("no test specified"));
     // `bun test` is bun's own runner and ignores the script, so bun goes through `run`.
     let full = has_tests.then(|| if manager == "bun" { words(&[manager, "run", "test"]) } else { words(&[manager, "test"]) });
-    Commands { quick, full }
+    let build = script("build").map(|_| words(&[manager, "run", "build"]));
+    Commands { quick, full, build }
 }
 
 fn package_manager(dir: &Path) -> Option<&'static str> {

@@ -30,6 +30,12 @@ fn a_missing_file_an_empty_object_and_a_full_file_are_all_accepted() {
             "env": { "NAME": "value" },
             "timeoutSecs": 1800,
             "cache": true
+          },
+          "build": {
+            "steps": [ { "run": "git --version", "cwd": "." }, { "run": ["git", "--version"] } ],
+            "env": { "BUILD_FLAG": "1" },
+            "timeoutSecs": 900,
+            "cache": false
           }
         }"#,
     );
@@ -74,11 +80,22 @@ fn a_malformed_file_is_an_error_that_names_the_file_and_the_problem() {
         (r#"{ "integrate": { "regenerable": [""] } }"#, "integrate.regenerable[0]"),
         (r#"{ "integrate": { "regenerable": ["../outside"] } }"#, "integrate.regenerable[0]"),
         (r#"{ "integrate": { "regenerable": ["/abs"] } }"#, "integrate.regenerable[0]"),
+        (r#"{ "build": [] }"#, "build"),
+        (r#"{ "build": { "steps": {} } }"#, "build.steps"),
+        (r#"{ "build": { "steps": [ {} ] } }"#, "build.steps[0]"),
+        (r#"{ "build": { "steps": [ { "run": "" } ] } }"#, "build.steps[0].run"),
+        (r#"{ "build": { "steps": [ { "run": "git --version", "cwd": "../outside" } ] } }"#, "build.steps[0].cwd"),
+        (r#"{ "build": { "env": { "NAME": 1 } } }"#, "build.env.NAME"),
+        (r#"{ "build": { "env": { "A=B": "1" } } }"#, "build.env.A=B"),
+        (r#"{ "build": { "timeoutSecs": 0 } }"#, "build.timeoutSecs"),
+        (r#"{ "build": { "timeoutSecs": "10" } }"#, "build.timeoutSecs"),
+        (r#"{ "build": { "cache": "yes" } }"#, "build.cache"),
+        (r#"{ "build": { "quick": [] } }"#, "build.quick"),
     ];
     for (content, expected) in cases {
         repo.config(content);
         // Every command reads the file, so every command reports it.
-        for args in [["status", "--json"], ["verify", "--json"]] {
+        for args in [["status", "--json"], ["verify", "--json"], ["build", "--json"]] {
             let run = sandbox.run(&[args[0], args[1], "--repo", path_arg(&repo.dir)]);
             assert_eq!(run.code, 1, "{content} with {args:?} must fail\nstdout: {}", run.stdout);
             assert_eq!(run.stdout, "", "{content}");

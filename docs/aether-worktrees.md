@@ -1,14 +1,15 @@
 # Ver, verificar e integrar worktrees y ramas, en cualquier repositorio git
 
-`aether-worktrees` hace tres cosas: dice **qué ramas y worktrees hay y cómo están
+`aether-worktrees` hace cuatro cosas: dice **qué ramas y worktrees hay y cómo están
 respecto de la rama base** (`status`), comprueba **si un checkout pasa su
-verificación** (`verify`, rápida o completa) e **integra en la base las ramas
-pendientes, en orden seguro, limpiando después** (`integrate`). No asume `main`, ni
-prefijos `aether/`, ni Rust: la rama base se detecta o se configura, y los pasos de
-verificación salen de un archivo del repositorio o del tipo de proyecto detectado.
+verificación** (`verify`, rápida o completa), **compila el proyecto** (`build`) e
+**integra en la base las ramas pendientes, en orden seguro, limpiando después**
+(`integrate`). No asume `main`, ni prefijos `aether/`, ni Rust: la rama base se
+detecta o se configura, y los pasos de verificación y compilación salen de un archivo
+del repositorio o del tipo de proyecto detectado.
 
-`status` y `verify` no modifican el repositorio. `integrate` es una simulación salvo
-que se pida `--apply`.
+`status`, `verify` y `build` no modifican el repositorio de git. `integrate` es una
+simulación salvo que se pida `--apply`.
 
 Es un crate propio (`crates/aether-worktrees`, biblioteca `aether_worktrees` y
 ejecutable `aether-worktrees`), independiente de `src-tauri`: su única dependencia es
@@ -29,6 +30,8 @@ $cli = '.\crates\aether-worktrees\target\debug\aether-worktrees.exe'
 & $cli verify --list               # qué pasos se ejecutarían
 & $cli verify --quick              # comprobación rápida
 & $cli verify                      # verificación completa
+& $cli build --list                # qué pasos de compilación se ejecutarían
+& $cli build                       # compilar el proyecto
 & $cli integrate                   # el plan de integración, sin cambiar nada
 & $cli integrate --apply           # ejecutarlo
 & $cli --help
@@ -40,6 +43,7 @@ En Unix el ejecutable es `./crates/aether-worktrees/target/debug/aether-worktree
 |---|---|---|
 | `status [--repo <dir>] [--base <rama>] [--json]` | Lista worktrees y ramas con su estado respecto de la base. | No, ni siquiera refresca el índice. |
 | `verify [--repo <dir>] [--quick \| --full] [--list] [--json]` | Ejecuta (o, con `--list`, solo muestra) los pasos de verificación del checkout. | No por sí mismo; los comandos que ejecuta pueden crear artefactos de compilación. |
+| `build [--repo <dir>] [--list] [--json]` | Ejecuta (o, con `--list`, solo muestra) los pasos de compilación del checkout. | No por sí mismo; los comandos que ejecuta crean artefactos de compilación. |
 | `integrate [...]` | Muestra el plan de integración y limpieza. | No. |
 | `integrate [...] --apply` | Ejecuta ese plan. | **Sí**: mueve la rama base, puede actualizar las ramas integradas y elimina worktrees y ramas ya mergeadas. |
 | `--help`, `help`, `<comando> --help` | Ayuda completa o de un comando. | No. |
@@ -522,6 +526,12 @@ archivo y el problema (sintaxis, tipo incorrecto, clave desconocida): nunca se i
     "env": { "NOMBRE": "valor" },
     "timeoutSecs": 1800,
     "cache": true
+  },
+  "build": {
+    "steps": [ { "run": "cargo build", "cwd": "src-tauri" } ],
+    "env": { "NOMBRE": "valor" },
+    "timeoutSecs": 1800,
+    "cache": true
   }
 }
 ```
@@ -533,9 +543,13 @@ archivo y el problema (sintaxis, tipo incorrecto, clave desconocida): nunca se i
 | `integrate.regenerable` | lista de textos | Directorios (nombres, o rutas relativas con `/`) cuyo contenido ignorado se puede regenerar, además de los habituales: no impiden eliminar un worktree. Se rechazan las rutas absolutas y `..`. Se lee del checkout de la base. | Solo los habituales. |
 | `verify.quick` | lista de pasos | Sustituye a los pasos rápidos detectados. | Detección. |
 | `verify.full` | lista de pasos | Sustituye a los pasos completos detectados. | Detección. |
-| `verify.env` | objeto texto → texto | Variables que se añaden al entorno de cada paso. | Ninguna. |
-| `verify.timeoutSecs` | entero mayor que 0 | Tiempo máximo de cada paso. | `1800` |
-| `verify.cache` | booleano | `false` impide los aceleradores de caché. | `true` |
+| `verify.env` | objeto texto → texto | Variables que se añaden al entorno de cada paso de verificación. | Ninguna. |
+| `verify.timeoutSecs` | entero mayor que 0 | Tiempo máximo de cada paso de verificación. | `1800` |
+| `verify.cache` | booleano | `false` impide los aceleradores de caché en `verify`. | `true` |
+| `build.steps` | lista de pasos | Sustituye a los pasos de compilación detectados (`[]` significa sin pasos, no es un éxito). | Detección. |
+| `build.env` | objeto texto → texto | Variables que se añaden al entorno de cada paso de compilación. | Ninguna. |
+| `build.timeoutSecs` | entero mayor que 0 | Tiempo máximo de cada paso de compilación. | `1800` |
+| `build.cache` | booleano | `false` impide los aceleradores de caché en `build`. | `true` |
 
 Cada paso es un objeto:
 
@@ -555,13 +569,13 @@ del checkout **y en sus subdirectorios inmediatos** (un nivel; se ignoran los oc
 `node_modules`, `target`, `dist`, `build`, `vendor`, `.venv`). Cada paso corre en el
 directorio de su marcador: primero la raíz y luego los subdirectorios por nombre.
 
-| Marcador | Rápida | Completa |
-|---|---|---|
-| `Cargo.toml` | `cargo check --all-targets` | `cargo test` |
-| `package.json` | `<gestor> run typecheck` o, si no existe, `<gestor> run lint` | `<gestor> test` |
-| `go.mod` | `go vet ./...` | `go test ./...` |
-| `pyproject.toml` o `pytest.ini` | — | `python -m pytest` |
-| `*.sln` o `*.csproj` | `dotnet build` | `dotnet test` |
+| Marcador | Rápida | Completa | Compilación (`build`) |
+|---|---|---|---|
+| `Cargo.toml` | `cargo check --all-targets` | `cargo test` | `cargo build` |
+| `package.json` | `<gestor> run typecheck` o, si no existe, `<gestor> run lint` | `<gestor> test` | `<gestor> run build` (si existe `scripts.build`) |
+| `go.mod` | `go vet ./...` | `go test ./...` | `go build ./...` |
+| `pyproject.toml` o `pytest.ini` | — | `python -m pytest` | — |
+| `*.sln` o `*.csproj` | `dotnet build` | `dotnet test` | `dotnet build` |
 
 Para `package.json`:
 
@@ -590,9 +604,9 @@ Una `RUSTC_WRAPPER` ya definida, aunque esté vacía, se respeta.
 
 ## Semáforo de compilación entre procesos
 
-`aether-worktrees verify` (y también `scripts/verify.mjs`) coordinan sus ejecuciones con
-un semáforo compartido en toda la máquina para evitar que varios agentes o worktrees
-compilen a la vez y saturen la memoria.
+`aether-worktrees verify`, `aether-worktrees build` (y también `scripts/verify.mjs`)
+coordinan sus ejecuciones con un semáforo compartido en toda la máquina para evitar que
+varios agentes o worktrees compilen a la vez y saturen la memoria.
 
 - **Ranuras**: por defecto `1` (`slot-0.lock` .. `slot-{N-1}.lock`). Se ajusta con
   `AETHER_BUILD_SLOTS` (entero positivo).
@@ -616,8 +630,8 @@ compilen a la vez y saturen la memoria.
 
 | Código | Cuándo |
 |---|---|
-| 0 | Correcto. `verify`: todos los pasos pasaron (`--list`: hay pasos). `integrate`: simulación mostrada, o `--apply` hizo todo lo que no estaba omitido (un aviso de limpieza no cambia el código). |
-| 1 | `verify`: un paso falló, agotó su tiempo o no hay verificación configurada. `integrate --apply`: se detuvo (conflicto, verificación fallida, fallo de git, datos que cambiaron) o se negó a empezar o a integrar. Cualquier comando: no se pudo leer el repositorio o su configuración (no es un repositorio git, la rama base no existe, `.aether/project.json` mal formado). El mensaje va a stderr. |
+| 0 | Correcto. `verify` / `build`: todos los pasos pasaron (`--list`: hay pasos). `integrate`: simulación mostrada, o `--apply` hizo todo lo que no estaba omitido (un aviso de limpieza no cambia el código). |
+| 1 | `verify` / `build`: un paso falló, agotó su tiempo o no hay pasos configurados. `integrate --apply`: se detuvo (conflicto, verificación fallida, fallo de git, datos que cambiaron) o se negó a empezar o a integrar. Cualquier comando: no se pudo leer el repositorio o su configuración (no es un repositorio git, la rama base no existe, `.aether/project.json` mal formado). El mensaje va a stderr. |
 | 2 | Uso incorrecto: comando u opción desconocidos, valor ausente o no válido, opción repetida, `--quick` con `--full`, `--dry-run` con `--apply`, `--only` con un nombre que no es una rama local. stdout queda vacío y stderr remite a `--help`. |
 
 ## Límites conocidos

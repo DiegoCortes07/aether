@@ -8,5 +8,9 @@
     "quick": [ { "run": "node scripts/verify.mjs quick" } ],
     "full": [ { "run": "node scripts/verify.mjs full" } ],
     "timeoutSecs": 2700
+  },
+  "build": {
+    "steps": [ { "run": "node scripts/verify.mjs build" } ],
+    "timeoutSecs": 1800
   }
 }

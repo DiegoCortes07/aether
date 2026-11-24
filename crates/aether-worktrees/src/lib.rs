@@ -5,11 +5,11 @@
 //!
 //! - [`git`]: shell-free `git` invocations, the top level of a checkout, the worktree list.
 //! - [`config`]: the optional per-repository file `.aether/project.json`.
-//! - [`detect`]: default verification steps from project marker files.
+//! - [`detect`]: default verification and build steps from project marker files.
 //! - [`base`]: which branch everything is compared against, and why.
 //! - [`status`]: every worktree and branch classified against the base.
 //! - [`semaphore`]: machine-wide cross-process build/verify semaphore.
-//! - [`verify`]: running the quick or full verification steps of a checkout.
+//! - [`verify`]: running the quick, full, or build steps of a checkout.
 //! - [`ignored`]: what removing a worktree would delete without git mentioning it.
 //! - [`integrate`]: planning and applying the integration of branches into the base.
 //! - [`cli`]: the `aether-worktrees` command line.
