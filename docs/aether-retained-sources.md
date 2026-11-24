@@ -35,6 +35,37 @@ For native sources use `claude`, `codex`, `agy` or `opencode`:
 - List limits and text page sizes shrink to the existing `tool_results` byte budget. JSON is serialized whole, never truncated or redacted after serialization. At most six model steps with three calls per step apply; unread pages are not evidence.
 - Missing/limited/error data is **sin datos**, not zero lifetime activity. Source availability is checked by the list/read result, not by the presence of a backend.
 
+## Auditing a long session: index, search, time window
+
+Paging a long session from its start does not reach the work: a Claude Code transcript opens with harness records (in one audited session, 1064 of 2710 records). For Claude Code, Codex and Pi/Gentle Shell sessions `session_read` also reads the session as a timeline of numbered entries (what the user asked, what the agent said, its commands, its edits and what each tool answered). Harness records, command echoes, reminders and reasoning are not entries.
+
+```json
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","view":"index"}}
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","view":"index","kinds":["commit","worktree","git"],"toTs":"2026-11-24T01:14:50-03:00"}}
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","query":"cargo test"}}
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","view":"text","at":195,"pageChars":6000}}
+{"tool":"session_read","args":{"source":"claude","sessionId":"native-id","tail":true}}
+```
+
+| Argument | What it does |
+| --- | --- |
+| `view: "index"` | Only the milestones, one row each: `#entry time kind text`. Kinds: `prompt`, `report` (the agent's closing words of a turn), `edit`, `commit`, `worktree`, `git` (merge, push, rebase, new branch), `test`, `build`, `result` (the line a test or build printed), `fail`, `agent` (a subagent started), `notice`. A run of edits with no other milestone between them is one row |
+| `kinds` | Keeps only those kinds in the index |
+| `fromTs`, `toTs` | A time window, inclusive. ISO-8601 with `Z` or an explicit offset (`2026-11-24T01:14:50-03:00`), or epoch milliseconds. A time with no offset is refused: its zone is never guessed |
+| `query` | The entries whose text or tool output holds every word (case-insensitive); each row shows where it matched |
+| `view: "text"` | The entries themselves from `at` on. The entry `at` names is shown whole, up to the page; the others keep the first 1200 characters of a long body |
+| `at` | The entry number a row starts with. Also how every view continues: pass the returned `next` |
+| `atChar` | With `view: "text"` and `at`: where to go on inside an entry longer than the page. A text page that could not finish the entry `at` names returns `next` (the same entry) and `nextChar`; pass it back as `atChar` |
+| `tail: true` | The end of the session as text. With `source: "pi"` and no `view`, the raw tail above still answers |
+
+- An argument that would have no effect is refused with the reason, never ignored: a search is `query` alone (with `fromTs`/`toTs` and `at`), `kinds` goes only with the index, `tail` only with the text, an empty `query` and an unknown argument are errors.
+- Times in rows are UTC. Each answer carries `entries` (how many the session has) and, with a window, `window`.
+- The first page of an index or a search carries `session.workingDirectories`: the folders the session ran commands, edited files and committed in, with the branch when a command named it (`git worktree add -b`, `git checkout -b`) and `createdByThisSession` for a worktree it made. A session records the folder it was opened in; an agent that makes a worktree and works there only shows it in its commands. `session.note` says so when work happened elsewhere.
+- A `result` or `fail` row quotes the line the command printed. It is not a verdict: a suite behind a pipe exits 0 whatever it printed.
+- A command is classified by what ran, not by text inside a heredoc or inside another command's arguments. Edits of temporary files are in the text and the search but are not milestones.
+- Antigravity and OpenCode records carry no typed tool calls: those sources refuse these arguments and keep their cursor paging. The plain `cursor` paging of every source is unchanged, and `cursor` cannot be combined with these arguments.
+- The parsed timeline of the last session read is reused while its file does not change, so the next page or a search after the index does not parse the transcript again.
+
 ## Verification
 
 Parent canned-provider tests observed RED (four new source-tool cases failed) then GREEN, preserving the legacy Pi calls and existing safety tests. The complete suite passed: 520 Rust tests (two live canaries ignored), 301 UI tests (12 skipped), and release build.

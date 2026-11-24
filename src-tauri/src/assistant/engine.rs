@@ -299,7 +299,10 @@ impl EngineSnapshot {
 
     fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
-        if engine == "deepseek" { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        // The direct APIs take as much as DeepSeek: with the 64 KiB of a CLI engine the rules and the world leave room
+        // for two or three tool results, and an audit of a session lost the rest (deep-session-audit S5).
+        let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
+        if engine == "deepseek" || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         limits
     }
 

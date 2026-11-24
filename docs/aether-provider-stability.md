@@ -13,7 +13,15 @@ A completed model reply uses the same terminal-safe text for the API, final chat
 
 ## Repeated transcript reads
 
-Within one turn, Aether skips a `session_read` if it already retrieved a page for the same source, session, actor, cursor, and tail mode. Failed or unavailable reads do not prevent a corrected call. Changing only `pageChars` does not make a completed page a new read. Advancing cursors and other calls in the same batch still run. If the entire batch is repeats, the next model step must synthesize the evidence already available; calls in that answer are not dispatched.
+Within one turn, Aether skips a `session_read` if it already retrieved a page for the same source, session, actor, cursor, and tail mode. Failed or unavailable reads do not prevent a corrected call. Changing only `pageChars` does not make a completed page a new read. Advancing cursors and other calls in the same batch still run. If the entire batch is repeats, the next model step must synthesize the evidence already available; calls in that answer are not dispatched. An index, a search and a later entry of one session (`view`, `kinds`, `query`, `at`, `fromTs`, `toTs`) are different reads.
+
+## Git reads that already failed
+
+A folder with no repository in it (typically what a merged or discarded mission leaves under `<repo>-worktrees`) answers `git` and `git_status` with `state: "unavailable"`, `reason: "not_a_repository"`, whether the folder exists, and the real worktrees of the repository next to it. Within one turn Aether does not run a git read again when it already failed for a reason a retry cannot change: any git read of a folder that is no repository or is not allowed, and the same command in a folder where git itself refused it. The model is told why the call was not run; another command in a repository that works still runs. If a whole batch is such repeats, the next step must answer with what it has.
+
+## Tool results that no longer fit
+
+A turn keeps the results of its tool calls in every later step. With an engine of the default 64 KiB input budget that is at most three full results; DeepSeek and the direct API engines take 256 KiB and keep four times as much. When the results still do not fit, the oldest are shortened to their start (which names the call and how it went) before any is dropped whole, and the answer's sources say which of the two happened.
 
 ## Verify locally
 

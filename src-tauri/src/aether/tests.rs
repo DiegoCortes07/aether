@@ -5261,3 +5261,402 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     assert!(line_plan.contains("T0 · solo lectura"), "{line_plan}");
     assert!(line_plan.contains("motivo: plan_mode"), "{line_plan}");
 }
+
+// ---- deep-session-audit S1, S4: session_read navigates a long session ------------------------------------------
+
+/// A Claude Code session that opens with harness records and works in a worktree of its own.
+fn long_claude_session(r: &Rig, id: &str) {
+    let record = |v: serde_json::Value| format!("{v}\n");
+    let at = |hms: &str| format!("2026-11-24T{hms}.000Z");
+    let mut text = String::new();
+    for _ in 0..40 { text.push_str(&record(serde_json::json!({"type":"attachment","attachment":{"text":"harness ".repeat(200)}}))); }
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:03:47"),"cwd":"C:\\w\\App","gitBranch":"main","message":{"role":"user","content":"Arregla el lanzamiento lento"}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("02:07:07"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"git worktree add -b feat/launch ../App-worktrees/launch main"}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:07:08"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"Preparing worktree","is_error":false}]}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("02:34:00"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Bash","input":{"command":"cd /c/w/App-worktrees/launch && git commit -q -m \"fix: the launch no longer waits\""}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:34:01"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"","is_error":false}]}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("04:45:54"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"git merge --no-ff feat/launch"}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("04:45:55"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"Merge made by the ort strategy with a ZEPPELIN note","is_error":false}]}})));
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+}
+
+fn read_session(r: &Rig, args: serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args }).unwrap()).unwrap()
+}
+fn page_rows(page: &serde_json::Value) -> Vec<String> {
+    page["rows"].as_array().unwrap_or_else(|| panic!("rows in {page}")).iter().map(|r| r.as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn session_read_indexes_a_long_claude_session_in_one_call_and_says_where_it_worked() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    let page = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index"}));
+    let rows = page_rows(&page);
+    assert_eq!((page["source"].as_str(), page["sessionId"].as_str(), page["view"].as_str()), (Some("claude"), Some(id), Some("index")));
+    assert!(rows[0].contains("02:03:47 prompt Arregla el lanzamiento lento"), "the first row is the user's request, not the harness: {rows:?}");
+    assert!(rows.iter().any(|row| row.contains("commit fix: the launch no longer waits @launch")), "{rows:?}");
+    assert!(!page.to_string().contains("harness harness"), "{page}");
+    let dirs = page["session"]["workingDirectories"].as_array().unwrap();
+    assert!(dirs.iter().any(|d| d["dir"] == "C:/w/App-worktrees/launch" && d["branch"] == "feat/launch" && d["commits"] == 1), "{dirs:?}");
+    assert!(page["warnings"].as_array().is_some_and(|w| !w.is_empty()), "the filter note travels with every reading");
+}
+
+#[test]
+fn session_read_respects_a_time_cut_searches_and_reads_the_end_of_a_claude_session() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    // 01:14:50 in Chile (-03:00) is 04:14:50 UTC: the merge of 04:45 came after the cut.
+    let cut = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index","toTs":"2026-11-24T01:14:50-03:00"}));
+    let rows = page_rows(&cut);
+    assert!(rows.iter().any(|row| row.contains(" commit ")) && !rows.iter().any(|row| row.contains("git merge")), "{rows:?}");
+    assert_eq!(cut["window"]["toTs"], "2026-11-24T04:14:50Z");
+    let found = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"query":"zeppelin"}));
+    assert_eq!((found["view"].as_str(), found["matches"].as_u64()), (Some("search"), Some(1)));
+    let tail = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"tail":true,"pageChars":300}));
+    assert_eq!(tail["view"], "text");
+    assert!(tail["content"].as_str().unwrap().contains("git merge --no-ff feat/launch"), "{tail}");
+    // The short tag World prints names the session too.
+    let short = read_session(&r, serde_json::json!({"source":"claude","sessionId":"b72306a58ab3","view":"index"}));
+    assert_eq!(page_rows(&short), page_rows(&read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index"}))));
+}
+
+#[test]
+fn session_read_indexes_a_pi_session_and_keeps_its_plain_tail_as_it_was() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let records = [
+        serde_json::json!({"type":"session","id":id,"cwd":"C:\\w\\boot"}),
+        serde_json::json!({"type":"message","id":"m1","message":{"role":"user","timestamp":1_795_485_827_000u64,"content":[{"type":"text","text":"Reduce la espera"}]}}),
+        serde_json::json!({"type":"message","id":"m2","message":{"role":"assistant","timestamp":1_795_485_830_000u64,"content":[{"type":"toolCall","id":"k1","name":"bash","arguments":{"command":"npm test"}}]}}),
+        serde_json::json!({"type":"message","id":"m3","message":{"role":"toolResult","timestamp":1_795_485_840_000u64,"toolCallId":"k1","toolName":"bash","isError":true,"content":[{"type":"text","text":"1 failing"}]}}),
+    ];
+    std::fs::write(r.folder.join("pi-index.jsonl"), records.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+    let page = read_session(&r, serde_json::json!({"source":"gentle-shell","sessionId":id,"view":"index"}));
+    let rows = page_rows(&page);
+    assert!(rows[0].contains("prompt Reduce la espera") && rows.iter().any(|row| row.contains(" fail ") && row.contains("1 failing")), "{rows:?}");
+    assert_eq!(page["session"]["workingDirectories"][0]["dir"], "C:/w/boot");
+    // With no view the existing raw tail answers, record for record.
+    let raw = read_session(&r, serde_json::json!({"source":"pi","sessionId":id,"tail":true,"pageChars":400}));
+    assert!(raw.get("view").is_none() && raw["content"].as_str().unwrap().contains("\"toolCallId\":\"k1\""), "{raw}");
+}
+
+#[test]
+fn a_navigable_read_refuses_what_it_cannot_do_with_the_reason() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    let err = |args: serde_json::Value| r.aether.session_tool(&Call { tool: "session_read".into(), args }).unwrap_err();
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"index","fromTs":"2026-11-24T01:14:50"})).contains("offset"));
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"index","cursor":{"offset":1}})).contains("not cursor"));
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"todo"})).contains("invalid view"));
+    assert!(err(serde_json::json!({"source":"opencode","sessionId":id,"view":"index"})).starts_with("unsupported source argument"));
+    // The plain page of every source is what it was.
+    let plain = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"pageChars":200}));
+    assert!(plain.get("view").is_none() && plain["content"].as_str().unwrap().starts_with("{\"attachment\""), "{plain}");
+}
+
+#[test]
+fn an_index_a_search_and_a_later_entry_of_one_session_are_three_reads_not_a_repeated_page() {
+    let mut reads = read_progress::ReadProgress::default();
+    let call = |args: serde_json::Value| Call { tool: "session_read".into(), args };
+    let index = call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index"}));
+    reads.record(&index, r##"{"view":"index","rows":["#0 x"],"state":"available"}"##);
+    assert!(reads.already_read(&index));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","query":"merge"}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index","at":40}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index","toTs":"2026-11-24T04:14:50Z"}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1"}))), "the plain page is another read");
+}
+
+// ---- deep-session-audit S3: a folder that is not a repository, and git calls that keep failing ----------------
+
+const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any of the parent directories): .git";
+
+/// `App` and, next to it, `App-worktrees/left-behind`: the folder a finished mission leaves (no `.git` in it).
+/// git answers "not a repository" there and lists the real worktrees from `App`.
+fn leftover_worktree(r: &mut Rig) -> (std::path::PathBuf, Arc<Cmds>) {
+    let left = r.folder.join("App-worktrees").join("left-behind");
+    std::fs::create_dir_all(r.folder.join("App")).unwrap();
+    std::fs::create_dir_all(left.join(".atl")).unwrap();
+    save_root(r, &r.folder.clone());
+    let cmds = Cmds::new();
+    cmds.answer("git rev-parse --show-toplevel", 128, NOT_A_REPOSITORY);
+    cmds.answer("git worktree list --porcelain", 0, "worktree C:/w/App\nHEAD 1111111\nbranch refs/heads/main\n\nworktree C:/w/App-worktrees/launch\nHEAD 2222222\nbranch refs/heads/feat/launch\n");
+    cmds.answer("git --no-optional-locks", 128, NOT_A_REPOSITORY);
+    Arc::get_mut(&mut r.aether).unwrap().runner = cmds.clone();
+    (left, cmds)
+}
+
+#[test]
+fn git_on_a_folder_a_mission_left_behind_says_it_is_no_repository_and_names_the_real_worktrees() {
+    let mut r = rig(&[r#"{"say":"ok"}"#], none());
+    let (left, _) = leftover_worktree(&mut r);
+    for (tool, args) in [("git", serde_json::json!({"folder": left, "args": ["log", "-n", "5"]})), ("git_status", serde_json::json!({"folder": left}))] {
+        let ToolOutcome::Result(text) = r.aether.run_tool(&Call { tool: tool.into(), args }, 12_000) else { panic!("{tool}") };
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{tool}: {text}"));
+        assert_eq!((v["state"].as_str(), v["reason"].as_str(), v["exists"].as_bool()), (Some("unavailable"), Some("not_a_repository"), Some(true)), "{tool}: {v}");
+        let note = v["note"].as_str().unwrap();
+        assert!(note.contains("existe en disco pero no es un repositorio git ni un worktree") && note.contains("No repitas"), "{tool}: {note}");
+        assert!(v["repository"].as_str().is_some_and(|p| p.ends_with("App")), "{tool}: {v}");
+        assert_eq!((v["worktrees"][1]["path"].as_str(), v["worktrees"][1]["branch"].as_str()), (Some("C:/w/App-worktrees/launch"), Some("feat/launch")), "{tool}: {v}");
+    }
+}
+
+#[test]
+fn a_git_call_that_already_failed_on_a_folder_is_not_run_again_and_the_turn_ends_instead_of_spending_its_steps() {
+    let mut r = rig(&[r#"{"say":"ok"}"#], none());
+    let (left, cmds) = leftover_worktree(&mut r);
+    // A model that insists: the same failing read of the same folder, every step.
+    let insist = serde_json::json!({"say": "Miro el historial.", "calls": [
+        {"tool": "git", "args": {"folder": left, "args": ["log", "-n", "5"]}},
+        {"tool": "git_status", "args": {"folder": left}},
+    ]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([insist]);
+    r.aether.say("qué cambió en esa carpeta").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts.len() <= 3, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
+    let runs = cmds.calls().iter().filter(|line| line.starts_with("git --no-optional-locks")).count();
+    assert_eq!(runs, 1, "the failing command ran once: {:?}", cmds.calls());
+    let last = prompts.last().unwrap();
+    assert!(last.contains("not run: git already failed in this folder this turn"), "{last}");
+    assert!(last.contains("These are all the tool steps you get"), "{last}");
+}
+
+#[test]
+fn a_git_failure_only_stops_the_same_question_about_the_same_folder() {
+    let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
+    let mut failed = failed_git::FailedGit::default();
+    let log = call("git", serde_json::json!({"folder": "C:\\w\\App", "args": ["log", "-n", "5", "nope"]}));
+    failed.record(&log, r#"{"origin":"local:git","state":"available","exitCode":128,"output":"fatal: bad revision"}"#);
+    assert!(failed.blocked(&log).is_some(), "the same command again");
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:/w/App/", "args": ["log", "-n", "5", "nope"]}))).is_some(), "the same folder spelled another way");
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\App", "args": ["log", "-n", "5"]}))).is_none(), "another command in a repository that works");
+    assert!(failed.blocked(&call("git_status", serde_json::json!({"folder": "C:\\w\\App"}))).is_none());
+    // A folder that is no repository answers nothing, whatever is asked.
+    failed.record(&call("git_status", serde_json::json!({"folder": "C:\\w\\Left"})), r#"{"state":"unavailable","reason":"not_a_repository"}"#);
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "c:/w/left", "args": ["diff", "--stat"]}))).is_some());
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\Other", "args": ["diff", "--stat"]}))).is_none());
+    // A success, or another tool, records nothing.
+    failed.record(&call("git", serde_json::json!({"folder": "C:\\w\\Fine", "args": ["status"]})), r#"{"state":"available","exitCode":0,"output":""}"#);
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\Fine", "args": ["status"]}))).is_none());
+    assert!(failed.blocked(&call("read_file", serde_json::json!({"folder": "C:\\w\\Left"}))).is_none());
+}
+
+// ---- deep-session-audit S2, S6: the thread keeps its turns and the session it is reading ----------------------
+
+/// A direct-API provider that answers from a list and remembers every prompt.
+struct ApiSeq(Arc<Seq>);
+impl Provider for ApiSeq {
+    fn name(&self) -> &'static str { "openai-api" }
+    fn model(&self) -> String { "api-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> { self.0.run(prompt, stop, limits) }
+}
+
+fn history_of(prompt: &str) -> &str {
+    let start = prompt.rfind("<history>\n").expect("history");
+    &prompt[start..prompt.rfind("</history>").expect("history end")]
+}
+fn world_of(prompt: &str) -> &str {
+    let start = prompt.rfind("<world>\n").expect("world");
+    &prompt[start..prompt.rfind("</world>").expect("world end")]
+}
+
+#[test]
+fn a_direct_api_conversation_remembers_its_turns_in_memory_and_writes_none_to_disk() {
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    r.memory.aether_add_turn("user", "una misión antigua ya guardada", 5).unwrap();
+    let api = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
+        r#"{"say":"La sesión 32e4e75a hizo ocho commits."}"#.to_owned(), r#"{"say":"En esa misma sesión probó el lanzamiento."}"#.to_owned(), r#"{"say":"Empezamos de nuevo."}"#.to_owned(),
+    ])), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    r.aether.say("qué hizo la sesión 32e4e75a").unwrap();
+    r.aether.say("y en esa misma sesión, qué probó").unwrap();
+    let prompts = api.prompts.lock().unwrap().clone();
+    let second = history_of(&prompts[1]);
+    assert!(second.contains("qué hizo la sesión 32e4e75a") && second.contains("La sesión 32e4e75a hizo ocho commits."), "the turn before is the thread: {second}");
+    let (old, asked) = (second.find("una misión antigua ya guardada").expect("stored turns stay"), second.find("qué hizo la sesión").unwrap());
+    assert!(old < asked, "older stored turns come first: {second}");
+    assert!(!history_of(&prompts[0]).contains("qué hizo la sesión"), "a turn is not its own history");
+    let stored: Vec<String> = r.aether.history().into_iter().map(|turn| turn.text).collect();
+    assert_eq!(stored, ["una misión antigua ya guardada"], "nothing of an API conversation is written to disk");
+    // Forgetting the conversation forgets what was only in memory too.
+    r.aether.forget();
+    r.aether.say("hola otra vez").unwrap();
+    let third = api.prompts.lock().unwrap()[2].clone();
+    assert!(!history_of(&third).contains("32e4e75a"), "{}", history_of(&third));
+}
+
+const CLAUDE_AUDITED: &str = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+const PI_OTHER: &str = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+fn index_reply(source: &str, id: &str) -> String {
+    serde_json::json!({"say": "Leo la sesión.", "calls": [{"tool": "session_read", "args": {"source": source, "sessionId": id, "view": "index"}}]}).to_string()
+}
+fn other_pi_session(r: &Rig) {
+    let records = [
+        serde_json::json!({"type":"session","id":PI_OTHER,"cwd":"C:\\w\\analizar-y-reducir"}),
+        serde_json::json!({"type":"message","id":"m1","message":{"role":"user","timestamp":1_795_485_827_000u64,"content":[{"type":"text","text":"Reduce la espera"}]}}),
+    ];
+    std::fs::write(r.folder.join("pi-other.jsonl"), records.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+}
+
+#[test]
+fn a_follow_up_is_about_the_session_the_thread_is_reading_not_the_one_the_radar_cursor_rests_on() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([index_reply("claude", CLAUDE_AUDITED), r#"{"say":"Hizo un commit."}"#.to_owned(), r#"{"say":"Probó el lanzamiento."}"#.to_owned()]);
+    r.aether.say("audita la sesión 32e4e75a de Claude Code").unwrap();
+    let first = r.prompts()[0].clone();
+    assert!(!first.contains("## Thread focus"), "nothing is in focus before a session is read");
+    // The radar cursor is on another session while the user follows up.
+    r.aether.say_scoped("en esa misma sesión y hasta el mismo corte, qué probó", false, Some("radar-1")).unwrap();
+    let prompt = r.prompts().last().unwrap().clone();
+    let world = world_of(&prompt);
+    let focus = world.find("## Thread focus").expect("the thread's focus is in the world");
+    assert!(world[focus..].contains(CLAUDE_AUDITED) && world[focus..].contains("\"source\":\"claude\""), "{}", &world[focus..]);
+    assert!(world.contains("## Selected session"), "the radar's selection is still shown as what it is");
+    assert!(world[focus..].contains("not the Selected session"), "{}", &world[focus..]);
+}
+
+#[test]
+fn another_session_read_without_the_user_naming_it_is_marked_and_the_focus_only_moves_when_the_user_names_one() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    other_pi_session(&r);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        index_reply("claude", CLAUDE_AUDITED), r#"{"say":"Hizo un commit."}"#.to_owned(),
+        index_reply("pi", PI_OTHER), r#"{"say":"Me desvié."}"#.to_owned(),
+        r#"{"say":"Sigo en la de Claude."}"#.to_owned(),
+        index_reply("pi", PI_OTHER), r#"{"say":"Ahora la de Gentle Shell."}"#.to_owned(),
+        r#"{"say":"Sigo en la de Gentle Shell."}"#.to_owned(),
+    ]);
+    r.aether.say("audita la sesión 32e4e75a de Claude Code").unwrap();
+    // The model drifts to another session on a follow-up that named none.
+    r.aether.say("en esa misma sesión, qué probó").unwrap();
+    let drift = r.prompts()[3].clone();
+    assert!(drift.contains("notThreadFocus") && drift.contains(CLAUDE_AUDITED), "the result says it is another session: {}", &drift[drift.rfind("<tool_results>\n").unwrap()..]);
+    r.aether.say("y qué más").unwrap();
+    let kept = r.prompts()[4].clone();
+    assert!(world_of(&kept)[world_of(&kept).find("## Thread focus").unwrap()..].contains(CLAUDE_AUDITED), "a drift does not move the focus");
+    // The user names the other session: now it is the focus, and its read carries no mark.
+    r.aether.say("ahora mira la sesión 0c1d2e3f4a5b").unwrap();
+    assert!(!r.prompts()[6].contains("notThreadFocus"), "{}", r.prompts()[6]);
+    r.aether.say("y qué más").unwrap();
+    let moved = r.prompts()[7].clone();
+    let world = world_of(&moved);
+    assert!(world[world.find("## Thread focus").unwrap()..].contains(PI_OTHER) && !world.contains(CLAUDE_AUDITED), "{world}");
+}
+
+// ---- deep-session-audit S5: evidence a turn fetched is not dropped whole when the context fills ----------------
+
+/// A Claude Code session of six long prompts, each with a mark of its own.
+fn session_of_long_entries(r: &Rig, id: &str) {
+    let text: String = (0..6).map(|k| format!("{}\n", serde_json::json!({
+        "type": "user", "timestamp": format!("2026-11-24T02:0{k}:00.000Z"), "cwd": "C:\\w\\App",
+        "message": {"role": "user", "content": format!("MARK-{k} {}", "palabra ".repeat(1100))},
+    }))).collect();
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+}
+
+#[test]
+fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_says_so() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    session_of_long_entries(&r, CLAUDE_AUDITED);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..6).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    *r.seq.replies.lock().unwrap() = replies;
+    let reply = r.aether.say("lee las seis entradas de esa sesión").unwrap().reply;
+    let last = r.prompts().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    assert!(results.contains("[1.1] session_read") && results.contains("MARK-0"), "the first read is still there, shortened: {}", &results[..results.len().min(400)]);
+    assert!(results.contains("older result shortened to fit the context"), "and says it was shortened");
+    assert!(results.contains("MARK-5"), "the newest read is whole");
+    assert!(!results.contains("[tool results omitted due to context limit]"), "nothing was dropped whole");
+    assert!(reply.contains("se acortaron para caber en el contexto") && !reply.contains("quedó fuera del contexto"), "{reply}");
+}
+
+#[test]
+fn shortening_keeps_the_start_of_the_oldest_whole_result_and_stops_when_all_are_short() {
+    let mut results = vec![format!("[1.1] git -> {}\n", "a".repeat(5000)), format!("[2.1] git -> {}\n", "b".repeat(5000)), "[3.1] git -> short\n".to_owned()];
+    assert!(context::shorten_oldest(&mut results));
+    assert!(results[0].starts_with("[1.1] git -> aaaa") && results[0].len() < 1000 && results[0].contains("older result shortened"), "{}", results[0]);
+    assert_eq!(results[1].len(), "[2.1] git -> \n".len() + 5000, "one at a time, oldest first");
+    assert!(context::shorten_oldest(&mut results));
+    assert!(results[1].len() < 1000);
+    assert!(!context::shorten_oldest(&mut results), "a short result is left as it is");
+    assert_eq!(results[2], "[3.1] git -> short\n");
+}
+
+#[test]
+fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    assert_eq!(r.aether.message_chars(), USER_CHARS, "a CLI engine keeps the default budget");
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(r.seq.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE);
+    assert_eq!(context::results_budget(crate::assistant::engine::DEEPSEEK_INPUT_BYTES), 4 * context::TOOL_RESULTS_BYTES);
+    assert_eq!(context::results_budget(64 * 1024), context::TOOL_RESULTS_BYTES);
+}
+
+// ---- deep-session-audit, verifier blockers B1-B3 ----------------------------------------------------------------
+
+#[test]
+fn an_engine_of_the_large_budget_gets_every_result_of_the_turn_whole() {
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    session_of_long_entries(&r, CLAUDE_AUDITED);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..6).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lee las seis entradas de esa sesión").unwrap().reply;
+    let last = api.prompts.lock().unwrap().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    for k in 0..6 { assert!(results.contains(&format!("[{}.1] session_read", k + 1)) && results.contains(&format!("MARK-{k} ")), "read {k} reached the model"); }
+    assert!(!results.contains("middle omitted") && !results.contains("older result shortened") && !results.contains("tool results omitted"), "nothing was cut: {} bytes", results.len());
+    assert!(results.len() > context::TOOL_RESULTS_BYTES, "more than the default budget fits: {}", results.len());
+    assert!(!reply.contains("Límite:"), "{reply}");
+}
+
+#[test]
+fn a_navigable_read_refuses_arguments_it_would_otherwise_ignore() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    let err = |mut args: serde_json::Value| {
+        args["source"] = serde_json::json!("claude");
+        args["sessionId"] = serde_json::json!(CLAUDE_AUDITED);
+        r.aether.session_tool(&Call { tool: "session_read".into(), args }).expect_err("refused")
+    };
+    assert!(err(serde_json::json!({"view": "index", "tail": true})).contains("tail"));
+    assert!(err(serde_json::json!({"query": "merge", "kinds": ["commit"]})).contains("kinds"));
+    assert!(err(serde_json::json!({"query": "merge", "tail": true})).contains("tail"));
+    assert!(err(serde_json::json!({"view": "text", "kinds": ["commit"]})).contains("kinds"));
+    assert!(err(serde_json::json!({"query": "   "})).contains("query"));
+    assert!(err(serde_json::json!({"view": "index", "path": "C:\\secret"})).contains("path"));
+    assert!(err(serde_json::json!({"view": "index", "atChar": 10})).contains("atChar"));
+}
+
+#[test]
+fn a_word_that_only_resembles_a_folder_does_not_move_the_focus() {
+    let focus = |source: &str, id: &str| thread::Focus { source: source.into(), session_id: id.into(), actor: None };
+    let (current, other) = (focus("claude", CLAUDE_AUDITED), focus("pi", PI_OTHER));
+    let named = |user: &str, project: &str, current_project: Option<&str>| other.named(user, &current, Some(project), current_project, None);
+    let folder = "C:\\w\\analizar-y-reducir-la-espera-de";
+    assert!(!named("analiza en esa misma sesión y hasta el mismo corte qué probó", folder, None), "«analiza» is a verb, not the folder");
+    assert!(!named("qué hizo aether en esa misma sesión", "C:\\Users\\d\\Aether", None), "a short common name is not a session");
+    assert!(named("ahora mira analizar-y-reducir-la-espera-de", folder, None), "the folder by its whole name");
+    assert!(named("ahora mira la de analizar-y-reducir", folder, None), "or by a long enough start of it");
+    assert!(!named("sigue con reliable-launch", "C:\\w\\reliable-launch", Some("C:\\w\\reliable-launch")), "the folder the focus already works in names nothing new");
+    assert!(named("mira la sesión 0c1d2e3f4a5b", folder, None) && named("y la de gentle shell?", folder, None));
+}

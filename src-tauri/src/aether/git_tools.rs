@@ -276,13 +276,47 @@ impl Aether {
         }
     }
 
+    /// What to say of a folder git finds no repository in (deep-session-audit S3). A folder under `<repo>-worktrees`
+    /// is usually what a merged or discarded mission left behind: the repository next to it still knows its real
+    /// worktrees, so they are listed, and the model is told not to ask this folder again.
+    fn no_repository(&self, dir: &Path) -> Value {
+        let exists = dir.is_dir();
+        let sibling = dir.parent().and_then(|parent| {
+            let name = parent.file_name()?.to_str()?.strip_suffix("-worktrees")?;
+            Some(parent.parent()?.join(name))
+        }).filter(|repo| repo.is_dir()).and_then(|repo| self.git_folder_allowed(&repo.to_string_lossy()).ok());
+        let listed = sibling.as_ref().and_then(|repo| match self.runner.run("git", &["worktree".to_owned(), "list".to_owned(), "--porcelain".to_owned()], repo) {
+            Ok((0, out)) => Some(out),
+            _ => None,
+        });
+        let worktrees: Vec<Value> = listed.as_deref().unwrap_or_default().split("\n\n").filter_map(|block| {
+            let field = |name: &str| block.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+            let path = field("worktree ")?;
+            Some(json!({ "path": crate::assistant::redact(path), "branch": field("branch ").map(|b| crate::assistant::redact(b.trim_start_matches("refs/heads/"))) }))
+        }).take(MAX_BRANCHES).collect();
+        let what = if exists { "existe en disco pero no es un repositorio git ni un worktree: no hay ningún .git en ella ni por encima" } else { "no existe en disco" };
+        let hint = if worktrees.is_empty() { "" } else { " Suele ser la carpeta que dejó una misión ya integrada o descartada: «worktrees» lista los worktrees reales del repositorio vecino con su rama." };
+        json!({
+            "origin": "local:git", "state": "unavailable", "reason": "not_a_repository", "exists": exists,
+            "folder": crate::assistant::redact(&projects::display_path(dir)),
+            "repository": sibling.as_ref().map(|repo| crate::assistant::redact(&projects::display_path(repo))),
+            "worktrees": worktrees,
+            "note": format!("La carpeta {what}.{hint} No repitas git ni git_status sobre ella: la respuesta no va a cambiar. Pregunta por otra carpeta o responde con lo que ya tienes."),
+        })
+    }
+
     /// `git_status` (S1, read-only, plan mode allowed, not behind the investigate switch).
     pub(super) fn git_status_tool(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "git_status";
         self.state("investigando");
         let dir = match self.git_folder(call) { Ok(d) => d, Err(why) => return self.refuse(TOOL, &why) };
         let fetch = call.args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
-        let value = status(&*self.runner, &dir, fetch, &self.stop);
+        let mut value = status(&*self.runner, &dir, fetch, &self.stop);
+        // "Unavailable" is either git not answering or a folder with no repository in it: only the second is said so.
+        if value["state"] == "unavailable" {
+            let top = self.runner.run("git", &["rev-parse".to_owned(), "--show-toplevel".to_owned()], &dir);
+            if matches!(&top, Ok((code, out)) if *code != 0 && not_a_repository(out)) { value = self.no_repository(&dir); }
+        }
         let ok = value["state"] != "unavailable";
         let summary = if ok { format!("estado git de {}", crate::assistant::base_name(&projects::display_path(&dir))) } else { "sin estado git".into() };
         self.emit(super::AetherEvent::Tool { tool: TOOL.into(), ok, summary });
@@ -301,6 +335,10 @@ impl Aether {
         let shown = crate::assistant::clean(&format!("git {}", args.join(" ")), 200);
         if self.stop.load(Ordering::SeqCst) { return self.refuse(TOOL, "cancelado"); }
         match self.runner.run("git", &full, &dir) {
+            Ok((code, out)) if code != 0 && not_a_repository(&out) => {
+                self.emit(super::AetherEvent::Tool { tool: TOOL.into(), ok: false, summary: "la carpeta no es un repositorio git".into() });
+                ToolOutcome::Result(fit(self.no_repository(&dir), budget))
+            }
             Ok((code, out)) => {
                 self.emit(super::AetherEvent::Tool { tool: TOOL.into(), ok: code == 0, summary: shown.clone() });
                 let masked = crate::assistant::redact(&out);
@@ -317,6 +355,9 @@ impl Aether {
         }
     }
 }
+
+/// git's own words for a folder with no repository in it or above it.
+fn not_a_repository(output: &str) -> bool { output.to_ascii_lowercase().contains("not a git repository") }
 
 /// Drops list rows (longest list first) until the answer fits; a cut JSON object would not be an answer.
 fn fit(mut value: Value, budget: usize) -> String {
