@@ -188,14 +188,7 @@ impl Aether {
 
     /// Runs `action` with its audit row written first and closed after; with no audit log nothing runs.
     fn audited<T>(&self, memory: &crate::persistence::Memory, kind: &str, target: &str, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        memory.audit_insert(&AuditEntry {
-            id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: kind.into(), target_session: Some(clean(target, 300)),
-            payload: String::new(), approved_by_user: false, execution_status: "pending".into(),
-        }).map_err(|_| "no se pudo escribir el registro de auditoría; no se ejecutó nada".to_owned())?;
-        let result = action();
-        let _ = memory.audit_update_status(&id, if result.is_ok() { "auto_ok" } else { "failed" });
-        result
+        audited(memory, kind, target, action)
     }
 
     /// A plain result line for the model, with the tool event the chat shows.
@@ -206,6 +199,51 @@ impl Aether {
 }
 
 const NO_STORE: &str = "no hay base de datos de Aether abierta; no se puede ocultar ni borrar nada ahora";
+
+/// Runs `action` with its audit row written first and closed after; with no audit log nothing runs.
+fn audited<T>(memory: &crate::persistence::Memory, kind: &str, target: &str, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    memory.audit_insert(&AuditEntry {
+        id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: kind.into(), target_session: Some(clean(target, 300)),
+        payload: String::new(), approved_by_user: false, execution_status: "pending".into(),
+    }).map_err(|_| "no se pudo escribir el registro de auditoría; no se ejecutó nada".to_owned())?;
+    let result = action();
+    let _ = memory.audit_update_status(&id, if result.is_ok() { "auto_ok" } else { "failed" });
+    result
+}
+
+/// What `hide_all` did with the ids it was given.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct HideAll {
+    /// Flagged hidden now.
+    pub hidden: usize,
+    /// Already hidden before: left as they were.
+    pub already: usize,
+    /// Could not be flagged (an invalid id, or no audit row could be written), with the first reason.
+    pub failed: usize,
+    pub why: Option<String>,
+}
+
+/// Clearing the radar (`/clear`, `D` in the TUI): flags every id hidden, the same reversible view flag `hide_agent`
+/// writes, with the same audit row each. The ids are what the radar lists (`tui::radar::host_row_id`: a session id, or
+/// `t-<id>` for a hosted terminal not yet linked to one), which every listing already filters. Nothing is erased, no
+/// process is touched, nothing is asked; `unhide_agent` takes each one back. Blank and repeated ids are skipped.
+pub(crate) fn hide_all(memory: &crate::persistence::Memory, ids: &[String], now: u64) -> HideAll {
+    let mut done = HideAll::default();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
+        if !seen.insert(id) { continue; }
+        if memory.is_agent_hidden(id) { done.already += 1; continue; }
+        match audited(memory, "aether_hide_agent", id, || memory.hide_agent(id, now)) {
+            Ok(()) => done.hidden += 1,
+            Err(why) => {
+                done.failed += 1;
+                done.why.get_or_insert(why);
+            }
+        }
+    }
+    done
+}
 
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();

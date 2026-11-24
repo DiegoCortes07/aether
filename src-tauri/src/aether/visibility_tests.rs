@@ -111,6 +111,30 @@ fn hiding_an_agent_runs_at_once_audited_and_takes_it_out_of_aethers_listing() {
 }
 
 #[test]
+fn hide_all_flags_every_radar_row_audited_reversible_and_stops_nothing() {
+    use crate::aether::visibility::{hide_all, HideAll};
+    let r = rig();
+    r.session("s-a", "uno");
+    r.session("s-b", "dos");
+    r.memory.hide_agent("s-b", 3).unwrap();
+    *r.host.sessions.lock().unwrap() = vec![terminal("h1", None, true)];
+    let ids: Vec<String> = ["s-a", "s-b", "t-h1", "s-a", " ", ""].into_iter().map(str::to_owned).collect();
+    let done = hide_all(&r.memory, &ids, 7);
+    assert_eq!(done, HideAll { hidden: 2, already: 1, failed: 0, why: None }, "repeats and blanks skipped, the hidden one kept");
+    assert!(r.memory.is_agent_hidden("s-a") && r.memory.is_agent_hidden("t-h1"));
+    assert!(r.memory.hidden_agents().iter().all(|h| !h.deleted), "only hidden, nothing deleted");
+    assert_eq!(r.audit("aether_hide_agent"), vec!["auto_ok", "auto_ok"], "one audit row per flag, as hide_agent writes");
+    assert!(r.killed().is_empty(), "clearing the radar never stops a terminal");
+    assert!(!r.aether.assistant.events().iter().any(|e| e.session_id == "s-a"));
+    // Reversible: `/unhide` takes an unlinked terminal's flag back by its exact `t-` id.
+    let said = r.text("unhide_agent", serde_json::json!({"session": "t-h1"}));
+    assert!(said.starts_with("Volví a mostrar") && !r.memory.is_agent_hidden("t-h1"), "{said}");
+    let invalid = hide_all(&r.memory, &["x\u{7}".to_owned()], 8);
+    assert_eq!((invalid.hidden, invalid.failed), (0, 1));
+    assert!(invalid.why.is_some());
+}
+
+#[test]
 fn hidden_agents_lists_what_is_hidden_and_deleted_with_when() {
     let r = rig();
     assert!(r.text("hidden_agents", serde_json::json!({})).contains("\"rows\":[]"));
