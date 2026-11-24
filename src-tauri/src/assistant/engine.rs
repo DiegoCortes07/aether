@@ -14,7 +14,7 @@
 use super::*;
 use crate::assistant::models;
 
-/// DeepSeek's prompt budget (the model takes far more; AGY's own 64 KiB stays as it is).
+/// Large prompt budget for DeepSeek, direct APIs and AGY (all serve large-context models; Claude/Codex CLIs keep 64 KiB).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
 /// What a turn says when the chosen CLI engine was not wired into this client (the desktop and the terminal wire both).
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
@@ -299,10 +299,10 @@ impl EngineSnapshot {
 
     fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
-        // The direct APIs take as much as DeepSeek: with the 64 KiB of a CLI engine the rules and the world leave room
-        // for two or three tool results, and an audit of a session lost the rest (deep-session-audit S5).
+        // DeepSeek, AGY and the direct APIs all serve large-context models: with 64 KiB the rules and the world leave room
+        // for only two or three tool results, forcing many extra round-trips during a session audit.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
-        if engine == "deepseek" || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        if matches!(engine, "deepseek" | "agy") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         limits
     }
 
@@ -447,7 +447,7 @@ mod tests {
         let (reply, used) = turn.complete("prompt", &AtomicBool::new(false), None);
         assert_eq!(reply.unwrap().response, OK);
         assert_eq!(used, EngineUse { engine: "agy", fell_back_from: Some("deepseek"), reason: Some("sin red".into()) });
-        assert_eq!(turn.input_limit(Some("agy")), Limits::default().input_bytes);
+        assert_eq!(turn.input_limit(Some("agy")), DEEPSEEK_INPUT_BYTES);
         let (reply, used) = turn.complete("prompt", &AtomicBool::new(false), Some("deepseek"));
         assert_eq!(reply.unwrap().model, "old-model");
         assert_eq!(used.engine, "deepseek");
@@ -806,7 +806,7 @@ mod tests {
     fn a_prompt_too_big_for_the_other_engine_is_not_handed_over() {
         let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![Err(("network", "sin red"))]));
         let a = rig(&agy, Some(&ds), "deepseek", true);
-        let big = "x".repeat(Limits::default().input_bytes + 1);
+        let big = "x".repeat(DEEPSEEK_INPUT_BYTES + 1);
         let (r, used) = a.complete_engine(&big, &AtomicBool::new(false), None);
         assert_eq!(r.unwrap_err().code, "network", "the first error stands");
         assert_eq!((used.engine, used.fell_back_from), ("deepseek", None));
@@ -836,13 +836,13 @@ mod tests {
         let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
         let a = rig(&agy, Some(&ds), "deepseek", true);
         assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
-        assert_eq!(a.engine_input_limit(Some("agy")), Limits::default().input_bytes);
+        assert_eq!(a.engine_input_limit(Some("agy")), DEEPSEEK_INPUT_BYTES);
         go(&a, None);
         assert_eq!(*ds.limits.lock().unwrap(), vec![DEEPSEEK_INPUT_BYTES], "the provider receives the engine's own limit");
         let a = rig(&agy, Some(&ds), "agy", true);
-        assert_eq!(a.engine_input_limit(None), Limits::default().input_bytes);
+        assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
         go(&a, None);
-        assert_eq!(*agy.limits.lock().unwrap(), vec![Limits::default().input_bytes]);
+        assert_eq!(*agy.limits.lock().unwrap(), vec![DEEPSEEK_INPUT_BYTES]);
     }
 
     #[test]
