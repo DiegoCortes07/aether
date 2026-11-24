@@ -24,7 +24,7 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
         }
         return Ok(());
     };
-    if call.args.get(field).is_some_and(|value| !value.is_null()) {
+    if call.args.get(field).is_some_and(|value| !value.is_null() && value.as_str().map_or(true, |s| !s.trim().is_empty())) {
         return Err(format!("Usa instruction o {field}, no ambos."));
     }
     let instruction = instruction.as_object().ok_or("instruction debe ser un objeto.")?;

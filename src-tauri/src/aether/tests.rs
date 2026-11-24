@@ -3030,6 +3030,36 @@ fn delivered_status_guidance() -> String {
 }
 
 #[test]
+fn first_request_guidance_distinguishes_future_capability_from_immediate_action() {
+    let request = r#"otro agente que trabaje en lo siguiente para aether, quiero poder decirle a aether "mergea todos los cambios, dejalos en el main" de cualquier proyecto que estemos trabajando, de manera que pueda hacer el merge, y resolver conflictos que ocurran. siempre con las mejores practicas. Utiliza gentle shell con openai"#;
+    let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Entendido."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |_, _| {});
+    // The canned reply only lets the turn finish; assertions concern what the provider received.
+    r.aether.say(request).unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    // The existing single-line prompt sanitizer renders double quotes as single quotes.
+    let (_, user_section) = prompts[0].rsplit_once("\nUser: ").expect("current user message");
+    let expected_request = request.replace('"', "'");
+    assert_eq!(user_section.lines().next(), Some(expected_request.as_str()));
+    let (rules, _) = prompts[0].split_once("\n<world>\n").expect("untrusted world fence");
+    for guidance in [
+        "treat a request for a future product capability as an implementation task, not as a request to perform the described operation now",
+        "Only a command quoted as an example of future input is not immediate authorization. Keep it as an example; preserve explicitly requested implementation or verification commands as instructions.",
+        "preserve the product to change, the full scope, required behavior and quality constraints",
+        "Implementar en Aether la capacidad de ejecutar «mergea todos los cambios, dejalos en el main» en cualquier proyecto en el que esté trabajando el usuario: integrar todos los cambios en main, resolver los conflictos que ocurran y seguir las mejores prácticas. No integrar ahora las ramas pendientes.",
+        "Si añade «Utiliza gentle shell con openai», conserva Gentle Shell con OpenAI como restricción de lanzamiento, no como parte de la funcionalidad. No deduzcas un modelo ni un perfil a partir del nombre de un proveedor.",
+        "For a genuinely immediate operational request, follow the existing tool and confirmation rules",
+        "Risky actions are confirmed with the user by Radar itself.",
+        "For an explicitly quoted stand-alone instruction to be sent unchanged, use instruction with only verbatim (the exact contents of the user's quote)",
+        "only the user's own typed /merge (its committed branch into the clean branch it started from, never pushed) or /discard (deletes its worktree and branch) can, after the user's confirmation",
+        "Without an observed binding, say the active profile is not confirmed",
+    ] {
+        assert!(rules.contains(guidance), "missing delivered guidance: {guidance}");
+    }
+}
+
+#[test]
 fn first_request_guidance_is_approachable_without_empty_introductions() {
     let rules = delivered_status_guidance();
     assert!(rules.contains("Be approachable and empathetic without empty introductory phrases or forced cheerfulness."));
@@ -5676,4 +5706,30 @@ fn a_word_that_only_resembles_a_folder_does_not_move_the_focus() {
     assert!(named("ahora mira la de analizar-y-reducir", folder, None), "or by a long enough start of it");
     assert!(!named("sigue con reliable-launch", "C:\\w\\reliable-launch", Some("C:\\w\\reliable-launch")), "the folder the focus already works in names nothing new");
     assert!(named("mira la sesión 0c1d2e3f4a5b", folder, None) && named("y la de gentle shell?", folder, None));
+}
+
+#[test]
+fn mediation_accepts_empty_task_placeholder_with_instruction_and_rejects_non_empty() {
+    let mut empty = Call {
+        tool: "dispatch_mission".into(),
+        args: serde_json::json!({
+            "repo": r"C:\Users\diego\Aether",
+            "program": "gentle-shell",
+            "task": "",
+            "instruction": { "objective": "Implementar capacidad de merge en Aether." }
+        }),
+    };
+    mediation::prepare(&mut empty, "otro agente para aether").expect("empty task placeholder with instruction");
+    assert_eq!(empty.args["task"], "Objetivo: Implementar capacidad de merge en Aether.");
+
+    let mut conflict = Call {
+        tool: "dispatch_mission".into(),
+        args: serde_json::json!({
+            "repo": r"C:\Users\diego\Aether",
+            "task": "otra tarea",
+            "instruction": { "objective": "Implementar capacidad de merge en Aether." }
+        }),
+    };
+    let err = mediation::prepare(&mut conflict, "otro agente para aether").unwrap_err();
+    assert!(err.contains("Usa instruction o task, no ambos."), "{err}");
 }
