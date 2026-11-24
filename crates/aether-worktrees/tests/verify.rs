@@ -370,3 +370,57 @@ fn the_result_keeps_only_the_tail_of_a_long_output() {
     let last_kept: Vec<&str> = tail.lines().rev().take(3).collect();
     assert_eq!(last_kept, last_printed);
 }
+
+#[test]
+fn list_prints_the_steps_and_where_they_come_from_without_running_anything() {
+    let sandbox = Sandbox::new();
+    // A step that would leave a trace if it ever ran: it creates a branch.
+    let repo = repo_with_config(
+        &sandbox,
+        r#"{ "verify": {
+            "quick": [ { "run": "git --version" } ],
+            "full":  [ { "run": "git update-ref refs/heads/created-by-a-step HEAD" }, { "run": "git status", "cwd": "sub/dir" } ]
+        } }"#,
+    );
+    let before = repo.snapshot(&[repo.dir.as_path()]);
+
+    let text = verify(&sandbox, &repo, &["--list"]);
+    assert_eq!(text.code, 0, "{}", text.stderr);
+    assert_eq!(text.stderr, "");
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    assert!(lines[0].starts_with("Verificación completa") && lines[0].contains("pasos de .aether/project.json"), "{}", text.stdout);
+    assert_eq!(lines[1..], ["  1. git update-ref refs/heads/created-by-a-step HEAD (en .)", "  2. git status (en sub/dir)", "No se ha ejecutado nada."]);
+
+    let json = verify(&sandbox, &repo, &["--list", "--quick", "--json"]);
+    assert_eq!(json.code, 0, "{}", json.stderr);
+    let document = json.json();
+    assert_eq!(document["level"], "quick");
+    assert_eq!(document["source"], "config");
+    assert_eq!(document["listed"], true);
+    assert_eq!(document["steps"], serde_json::json!([{ "command": ["git", "--version"], "cwd": "." }]));
+
+    assert_eq!(before, repo.snapshot(&[repo.dir.as_path()]));
+    assert!(!repo.has_branch("created-by-a-step"));
+}
+
+#[test]
+fn list_says_when_steps_are_detected_and_fails_when_there_are_none() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo", "trunk");
+    repo.commit_file("notes.txt", "nothing to verify\n", "first");
+
+    let none = verify(&sandbox, &repo, &["--list"]);
+    assert_eq!(none.code, 1);
+    assert!(none.stdout.contains("No hay verificación configurada"), "{}", none.stdout);
+    let none_json = verify(&sandbox, &repo, &["--list", "--json"]);
+    assert_eq!(none_json.code, 1);
+    assert_eq!(none_json.json()["source"], "none");
+
+    // A marker file is enough for a default; nothing needs to be installed to list it.
+    repo.write("go.mod", "module example.invalid/x\n");
+    let detected = verify(&sandbox, &repo, &["--list"]);
+    assert_eq!(detected.code, 0, "{}", detected.stderr);
+    assert!(detected.stdout.contains("pasos detectados por el tipo de proyecto"), "{}", detected.stdout);
+    assert!(detected.stdout.contains("  1. go test ./... (en .)"), "{}", detected.stdout);
+    assert_eq!(verify(&sandbox, &repo, &["--list", "--list"]).code, 2);
+}

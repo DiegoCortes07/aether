@@ -34,11 +34,17 @@ fn help_documents_every_command_flag_the_config_file_and_the_detection_table() {
         "adelantada",
         "desfasada",
         "con cambios sin commitear",
+        "aether-worktrees integrate",
+        "--apply",
+        "--only",
+        "--all-branches",
+        "--keep",
+        "--strategy",
+        "--list",
+        "checkout de la rama base",
     ] {
         assert!(help.stdout.contains(expected), "--help does not mention {expected:?}:\n{}", help.stdout);
     }
-    // Nothing unbuilt is advertised.
-    assert!(!help.stdout.contains("aether-worktrees integrate"), "--help advertises a command that does not exist yet");
 }
 
 #[test]
@@ -49,7 +55,7 @@ fn help_is_also_a_subcommand_and_every_subcommand_accepts_it() {
     let word = sandbox.run(&["help"]);
     assert_eq!((word.code, word.stdout.as_str(), word.stderr.as_str()), (0, general.as_str(), ""));
 
-    for subcommand in ["status", "verify"] {
+    for subcommand in ["status", "verify", "integrate"] {
         let help = sandbox.run(&[subcommand, "--help"]);
         assert_eq!(help.code, 0, "{subcommand} --help");
         assert_eq!(help.stderr, "");
@@ -72,7 +78,6 @@ fn usage_errors_exit_2_with_nothing_on_stdout_and_a_pointer_to_help() {
 
     let cases: &[&[&str]] = &[
         &[],
-        &["integrate"],
         &["frobnicate"],
         &["status", "--repo", dir, "--nope"],
         &["status", "--repo", dir, "extra"],
@@ -101,7 +106,7 @@ fn a_directory_outside_any_repository_is_a_runtime_error_not_a_usage_error() {
     // Keep git from walking up into a repository that may contain the temp directory.
     let ceiling = path_arg(&sandbox.root).to_owned();
 
-    for subcommand in ["status", "verify"] {
+    for subcommand in ["status", "verify", "integrate"] {
         let mut tool = sandbox.tool();
         tool.env("GIT_CEILING_DIRECTORIES", &ceiling).args([subcommand, "--repo", path_arg(&plain)]);
         let run = common::run(&mut tool);

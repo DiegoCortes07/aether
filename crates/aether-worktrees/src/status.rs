@@ -2,7 +2,7 @@
 //! Read-only: nothing here writes to the repository, not even an index refresh.
 use crate::{
     base::Base,
-    git::{self, Worktree},
+    git,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -74,6 +74,8 @@ pub struct Entry {
     pub head: Option<String>,
     /// Checkout directory; `None` for a branch that is not checked out anywhere.
     pub worktree: Option<PathBuf>,
+    /// The worktree is the repository's main one (it can never be removed).
+    pub main_worktree: bool,
     pub state: State,
     /// Commits the base lacks.
     pub ahead: u64,
@@ -88,6 +90,8 @@ pub struct Entry {
     pub prunable: bool,
     /// Committer date of `head`, strict ISO 8601.
     pub committed_at: Option<String>,
+    /// The same date as seconds since the Unix epoch, for ordering.
+    pub committed_unix: Option<i64>,
 }
 
 impl Entry {
@@ -116,6 +120,7 @@ impl Entry {
 struct Tip {
     head: String,
     committed_at: String,
+    committed_unix: Option<i64>,
     /// `(ahead, behind)` against the base, when git reported them with the listing.
     counts: Option<(u64, u64)>,
 }
@@ -125,109 +130,137 @@ struct Tip {
 /// Order: the base, then worktrees, then branches without a worktree; inside each group by
 /// state (merged, ahead, diverged) and then by name.
 pub fn collect(repo: &Path, base: &Base) -> Result<Vec<Entry>, String> {
+    gather(repo, base, None)
+}
+
+/// The facts of one local branch, or `None` when there is no such branch. Costs a fraction of
+/// [`collect`]: only that branch's worktree is inspected.
+pub fn of_branch(repo: &Path, base: &Base, branch: &str) -> Result<Option<Entry>, String> {
+    Ok(gather(repo, base, Some(branch))?.into_iter().find(|entry| entry.branch.as_deref() == Some(branch)))
+}
+
+fn gather(repo: &Path, base: &Base, only: Option<&str>) -> Result<Vec<Entry>, String> {
     let base_ref = format!("refs/heads/{}", base.branch);
-    let tips = branch_tips(repo, &base_ref)?;
+    let tips = branch_tips(repo, &base_ref, only)?;
     // Counts by commit: several branches often share a tip (everything already merged).
     let mut counts: HashMap<String, (u64, u64)> = tips.values().filter_map(|tip| Some((tip.head.clone(), tip.counts?))).collect();
     let mut entries = Vec::new();
     let mut attached = Vec::new();
 
-    for worktree in git::worktrees(repo)?.into_iter().filter(|worktree| !worktree.bare) {
+    for (index, worktree) in git::worktrees(repo)?.into_iter().enumerate() {
+        if worktree.bare {
+            continue;
+        }
         let usable = worktree.prunable.is_none() && worktree.path.is_dir();
         let git_dir = if usable { git_dir_of(&worktree.path) } else { None };
-        let operation = git_dir.as_deref().and_then(operation_in_progress);
         // Git detaches HEAD while it rebases; the branch still belongs to this worktree.
         let branch = worktree.branch.clone().or_else(|| git_dir.as_deref().and_then(rebasing_branch));
-        let uncommitted = if usable { uncommitted_changes(&worktree.path) } else { None };
-        let (head, committed_at) = match branch.as_ref().and_then(|branch| tips.get(branch)) {
-            Some(tip) => (Some(tip.head.clone()), Some(tip.committed_at.clone())),
-            None => (worktree.head.clone(), worktree.head.as_deref().and_then(|head| committer_date(repo, head))),
+        if only.is_some() && branch.as_deref() != only {
+            continue;
+        }
+        let (head, committed_at, committed_unix) = match branch.as_ref().and_then(|branch| tips.get(branch)) {
+            Some(tip) => (Some(tip.head.clone()), Some(tip.committed_at.clone()), tip.committed_unix),
+            None => {
+                let (date, unix) = worktree.head.as_deref().and_then(|head| committer_date(repo, head)).unzip();
+                (worktree.head.clone(), date, unix.flatten())
+            }
         };
         attached.extend(branch.clone());
-        entries.push(entry(repo, base, &base_ref, &mut counts, branch, head, committed_at, Some(&worktree), uncommitted, operation)?);
+        entries.push(Entry {
+            branch,
+            head,
+            main_worktree: index == 0,
+            state: State::Merged,
+            ahead: 0,
+            behind: 0,
+            uncommitted: if usable { uncommitted_changes(&worktree.path) } else { None },
+            operation: git_dir.as_deref().and_then(operation_in_progress),
+            locked: worktree.locked.clone(),
+            prunable: !usable,
+            committed_at,
+            committed_unix,
+            worktree: Some(worktree.path),
+        });
     }
     for (branch, tip) in &tips {
         if !attached.contains(branch) {
-            let (head, date) = (Some(tip.head.clone()), Some(tip.committed_at.clone()));
-            entries.push(entry(repo, base, &base_ref, &mut counts, Some(branch.clone()), head, date, None, None, None)?);
+            entries.push(Entry {
+                branch: Some(branch.clone()),
+                head: Some(tip.head.clone()),
+                worktree: None,
+                main_worktree: false,
+                state: State::Merged,
+                ahead: 0,
+                behind: 0,
+                uncommitted: None,
+                operation: None,
+                locked: None,
+                prunable: false,
+                committed_at: Some(tip.committed_at.clone()),
+                committed_unix: tip.committed_unix,
+            });
         }
     }
 
+    for entry in &mut entries {
+        classify(repo, base, &base_ref, &mut counts, entry)?;
+    }
     entries.sort_by(|left, right| {
         (left.group(), left.state).cmp(&(right.group(), right.state)).then_with(|| left.sort_name().cmp(&right.sort_name()))
     });
     Ok(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn entry(
-    repo: &Path,
-    base: &Base,
-    base_ref: &str,
-    counts: &mut HashMap<String, (u64, u64)>,
-    branch: Option<String>,
-    head: Option<String>,
-    committed_at: Option<String>,
-    worktree: Option<&Worktree>,
-    uncommitted: Option<usize>,
-    operation: Option<Operation>,
-) -> Result<Entry, String> {
-    let (ahead, behind) = match &head {
+/// Fills in the counts and the state of an entry whose commit is already known.
+fn classify(repo: &Path, base: &Base, base_ref: &str, counts: &mut HashMap<String, (u64, u64)>, entry: &mut Entry) -> Result<(), String> {
+    if let Some(head) = &entry.head {
         // Not counted with the listing (a detached HEAD, or an older git): count once per commit.
-        Some(head) => match counts.get(head) {
+        (entry.ahead, entry.behind) = match counts.get(head) {
             Some(known) => *known,
             None => {
                 let counted = ahead_behind(repo, base_ref, head)?;
                 counts.insert(head.clone(), counted);
                 counted
             }
-        },
-        None => (0, 0),
-    };
-    let state = if branch.as_deref() == Some(base.branch.as_str()) {
+        };
+    }
+    entry.state = if entry.branch.as_deref() == Some(base.branch.as_str()) {
         State::Base
-    } else if ahead == 0 {
+    } else if entry.ahead == 0 {
         State::Merged
-    } else if behind == 0 {
+    } else if entry.behind == 0 {
         State::Ahead
     } else {
         State::Diverged
     };
-    Ok(Entry {
-        branch,
-        head,
-        worktree: worktree.map(|worktree| worktree.path.clone()),
-        state,
-        ahead,
-        behind,
-        uncommitted,
-        operation,
-        locked: worktree.and_then(|worktree| worktree.locked.clone()),
-        prunable: worktree.is_some_and(|worktree| worktree.prunable.is_some() || !worktree.path.is_dir()),
-        committed_at,
-    })
+    Ok(())
 }
 
 /// Tip commit, committer date and (when git can count them in the same call) the ahead/behind
-/// counts of every local branch, by short name.
-fn branch_tips(repo: &Path, base_ref: &str) -> Result<BTreeMap<String, Tip>, String> {
-    const FIELDS: &str = "--format=%(refname)%09%(objectname)%09%(committerdate:iso-strict)";
+/// counts of every local branch, or of just `only`, by short name.
+fn branch_tips(repo: &Path, base_ref: &str, only: Option<&str>) -> Result<BTreeMap<String, Tip>, String> {
+    const FIELDS: &str = "--format=%(refname)%09%(objectname)%09%(committerdate:iso-strict)%09%(committerdate:unix)";
+    let pattern = only.map_or_else(|| "refs/heads".to_owned(), |branch| format!("refs/heads/{branch}"));
     // One call for every branch instead of one `rev-list` each. The atom needs git 2.41; an
     // older git rejects it and the counts are then computed branch by branch.
-    let counted = git::run(repo, ["for-each-ref", &format!("{FIELDS}%09%(ahead-behind:{base_ref})"), "refs/heads"])?;
-    let listing = if counted.success() { counted.stdout } else { git::stdout_of(repo, &["for-each-ref", FIELDS, "refs/heads"])? };
+    let counted = git::run(repo, ["for-each-ref", &format!("{FIELDS}%09%(ahead-behind:{base_ref})"), &pattern])?;
+    let listing = if counted.success() { counted.stdout } else { git::stdout_of(repo, &["for-each-ref", FIELDS, &pattern])? };
     let mut tips = BTreeMap::new();
     for line in listing.lines() {
         // Ref names cannot contain a tab, so the fields are unambiguous.
         let mut fields = line.trim_end_matches('\r').split('\t');
-        if let (Some(name), Some(head), Some(date)) = (fields.next(), fields.next(), fields.next()) {
+        if let (Some(name), Some(head), Some(date), Some(unix)) = (fields.next(), fields.next(), fields.next(), fields.next()) {
             let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+            // A pattern also matches the refs below it (`a` matches `a/b`): keep the exact one.
+            if only.is_some_and(|only| only != name) {
+                continue;
+            }
             let mut numbers = fields.next().unwrap_or("").split_whitespace().map(str::parse::<u64>);
             let counts = match (numbers.next(), numbers.next()) {
                 (Some(Ok(ahead)), Some(Ok(behind))) => Some((ahead, behind)),
                 _ => None,
             };
-            tips.insert(name.to_owned(), Tip { head: head.to_owned(), committed_at: date.to_owned(), counts });
+            tips.insert(name.to_owned(), Tip { head: head.to_owned(), committed_at: date.to_owned(), committed_unix: unix.parse().ok(), counts });
         }
     }
     Ok(tips)
@@ -246,8 +279,11 @@ fn git_dir_of(worktree: &Path) -> Option<PathBuf> {
     git_dir.is_dir().then_some(git_dir)
 }
 
-fn committer_date(repo: &Path, commit: &str) -> Option<String> {
-    git::stdout_of(repo, &["log", "-1", "--format=%cI", commit]).ok().filter(|date| !date.is_empty())
+/// Committer date of a commit: strict ISO 8601 and seconds since the epoch.
+fn committer_date(repo: &Path, commit: &str) -> Option<(String, Option<i64>)> {
+    let dates = git::stdout_of(repo, &["log", "-1", "--format=%cI%x09%ct", commit]).ok()?;
+    let (iso, unix) = dates.split_once('\t')?;
+    (!iso.is_empty()).then(|| (iso.to_owned(), unix.trim().parse().ok()))
 }
 
 /// `(ahead, behind)` of `commit` against the base: commits only it has, commits only the base has.
@@ -264,6 +300,11 @@ fn ahead_behind(repo: &Path, base_ref: &str, commit: &str) -> Result<(u64, u64),
 fn uncommitted_changes(worktree: &Path) -> Option<usize> {
     let output = git::run(worktree, ["status", "--porcelain"]).ok()?;
     output.success().then(|| output.stdout.lines().filter(|line| !line.trim().is_empty()).count())
+}
+
+/// The git operation left unfinished in the checkout at `worktree`, if any.
+pub fn operation_in(worktree: &Path) -> Option<Operation> {
+    git_dir_of(worktree).as_deref().and_then(operation_in_progress)
 }
 
 fn operation_in_progress(git_dir: &Path) -> Option<Operation> {

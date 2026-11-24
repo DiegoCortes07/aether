@@ -270,3 +270,37 @@ pub fn command_of(step: &Value) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+impl Repo {
+    /// Commits `file` in `dir` with fixed author and committer dates (`2024-03-01T12:00:00Z`
+    /// form), for tests where the order of commits in time matters.
+    pub fn commit_dated(&self, dir: &Path, file: &str, content: &str, message: &str, date: &str) {
+        write_file(&dir.join(file), content);
+        self.git_in(dir, &["add", "--", file]);
+        let mut command = Command::new("git");
+        isolate(&mut command, &self.gitconfig);
+        let output = command
+            .current_dir(dir)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .args(["commit", "-q", "-m", message])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "dated commit failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// True when `refs/heads/<branch>` exists.
+    pub fn has_branch(&self, branch: &str) -> bool {
+        self.try_git_in(&self.dir, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).status.success()
+    }
+
+    /// Adds a linked worktree for a new `branch` starting at `from`, in a sibling directory of
+    /// the repository named after the branch.
+    pub fn add_worktree(&self, branch: &str, from: &str) -> PathBuf {
+        let name: String = branch.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let path = self.dir.parent().unwrap().join(format!("wt-{name}"));
+        self.git(&["worktree", "add", "-q", "-b", branch, path_arg(&path), from]);
+        path
+    }
+}

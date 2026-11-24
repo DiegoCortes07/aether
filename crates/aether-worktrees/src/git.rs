@@ -33,7 +33,7 @@ pub fn command(cwd: &Path) -> Command {
     for name in REPOSITORY_OVERRIDES {
         command.env_remove(name);
     }
-    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env("GIT_OPTIONAL_LOCKS", "0");
+    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env("GIT_MERGE_AUTOEDIT", "no").env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
