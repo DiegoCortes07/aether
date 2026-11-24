@@ -53,7 +53,12 @@ impl Sources {
                 let source = if matches!(source,"pi"|"claude"|"codex"|"agy"|"opencode") { source } else { "sin identificar" };
                 let session = reference(&call.text("sessionId"));
                 self.push(format!("Aether · session_read · {source} · sesión `{session}` · {state}: {}",
-                    if unavailable { "sin página consultada" } else { "página original acotada; no sesión completa" }));
+                    if unavailable { "sin página consultada" } else { match v["view"].as_str() {
+                        Some("index") => "índice de hitos de la sesión; no su contenido completo",
+                        Some("search") => "búsqueda en la sesión; solo las entradas que coinciden",
+                        Some("text") => "entradas de la sesión, acotadas; no sesión completa",
+                        _ => "página original acotada; no sesión completa",
+                    } }));
                 return;
             },
             _ => return,

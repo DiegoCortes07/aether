@@ -5261,3 +5261,114 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     assert!(line_plan.contains("T0 · solo lectura"), "{line_plan}");
     assert!(line_plan.contains("motivo: plan_mode"), "{line_plan}");
 }
+
+// ---- deep-session-audit S1, S4: session_read navigates a long session ------------------------------------------
+
+/// A Claude Code session that opens with harness records and works in a worktree of its own.
+fn long_claude_session(r: &Rig, id: &str) {
+    let record = |v: serde_json::Value| format!("{v}\n");
+    let at = |hms: &str| format!("2026-11-24T{hms}.000Z");
+    let mut text = String::new();
+    for _ in 0..40 { text.push_str(&record(serde_json::json!({"type":"attachment","attachment":{"text":"harness ".repeat(200)}}))); }
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:03:47"),"cwd":"C:\\w\\App","gitBranch":"main","message":{"role":"user","content":"Arregla el lanzamiento lento"}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("02:07:07"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"git worktree add -b feat/launch ../App-worktrees/launch main"}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:07:08"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"Preparing worktree","is_error":false}]}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("02:34:00"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Bash","input":{"command":"cd /c/w/App-worktrees/launch && git commit -q -m \"fix: the launch no longer waits\""}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("02:34:01"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"","is_error":false}]}})));
+    text.push_str(&record(serde_json::json!({"type":"assistant","timestamp":at("04:45:54"),"cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"git merge --no-ff feat/launch"}}]}})));
+    text.push_str(&record(serde_json::json!({"type":"user","timestamp":at("04:45:55"),"cwd":"C:\\w\\App","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"Merge made by the ort strategy with a ZEPPELIN note","is_error":false}]}})));
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+}
+
+fn read_session(r: &Rig, args: serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(&r.aether.session_tool(&Call { tool: "session_read".into(), args }).unwrap()).unwrap()
+}
+fn page_rows(page: &serde_json::Value) -> Vec<String> {
+    page["rows"].as_array().unwrap_or_else(|| panic!("rows in {page}")).iter().map(|r| r.as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn session_read_indexes_a_long_claude_session_in_one_call_and_says_where_it_worked() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    let page = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index"}));
+    let rows = page_rows(&page);
+    assert_eq!((page["source"].as_str(), page["sessionId"].as_str(), page["view"].as_str()), (Some("claude"), Some(id), Some("index")));
+    assert!(rows[0].contains("02:03:47 prompt Arregla el lanzamiento lento"), "the first row is the user's request, not the harness: {rows:?}");
+    assert!(rows.iter().any(|row| row.contains("commit fix: the launch no longer waits @launch")), "{rows:?}");
+    assert!(!page.to_string().contains("harness harness"), "{page}");
+    let dirs = page["session"]["workingDirectories"].as_array().unwrap();
+    assert!(dirs.iter().any(|d| d["dir"] == "C:/w/App-worktrees/launch" && d["branch"] == "feat/launch" && d["commits"] == 1), "{dirs:?}");
+    assert!(page["warnings"].as_array().is_some_and(|w| !w.is_empty()), "the filter note travels with every reading");
+}
+
+#[test]
+fn session_read_respects_a_time_cut_searches_and_reads_the_end_of_a_claude_session() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    // 01:14:50 in Chile (-03:00) is 04:14:50 UTC: the merge of 04:45 came after the cut.
+    let cut = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index","toTs":"2026-11-24T01:14:50-03:00"}));
+    let rows = page_rows(&cut);
+    assert!(rows.iter().any(|row| row.contains(" commit ")) && !rows.iter().any(|row| row.contains("git merge")), "{rows:?}");
+    assert_eq!(cut["window"]["toTs"], "2026-11-24T04:14:50Z");
+    let found = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"query":"zeppelin"}));
+    assert_eq!((found["view"].as_str(), found["matches"].as_u64()), (Some("search"), Some(1)));
+    let tail = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"tail":true,"pageChars":300}));
+    assert_eq!(tail["view"], "text");
+    assert!(tail["content"].as_str().unwrap().contains("git merge --no-ff feat/launch"), "{tail}");
+    // The short tag World prints names the session too.
+    let short = read_session(&r, serde_json::json!({"source":"claude","sessionId":"b72306a58ab3","view":"index"}));
+    assert_eq!(page_rows(&short), page_rows(&read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"view":"index"}))));
+}
+
+#[test]
+fn session_read_indexes_a_pi_session_and_keeps_its_plain_tail_as_it_was() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let records = [
+        serde_json::json!({"type":"session","id":id,"cwd":"C:\\w\\boot"}),
+        serde_json::json!({"type":"message","id":"m1","message":{"role":"user","timestamp":1_795_485_827_000u64,"content":[{"type":"text","text":"Reduce la espera"}]}}),
+        serde_json::json!({"type":"message","id":"m2","message":{"role":"assistant","timestamp":1_795_485_830_000u64,"content":[{"type":"toolCall","id":"k1","name":"bash","arguments":{"command":"npm test"}}]}}),
+        serde_json::json!({"type":"message","id":"m3","message":{"role":"toolResult","timestamp":1_795_485_840_000u64,"toolCallId":"k1","toolName":"bash","isError":true,"content":[{"type":"text","text":"1 failing"}]}}),
+    ];
+    std::fs::write(r.folder.join("pi-index.jsonl"), records.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+    let page = read_session(&r, serde_json::json!({"source":"gentle-shell","sessionId":id,"view":"index"}));
+    let rows = page_rows(&page);
+    assert!(rows[0].contains("prompt Reduce la espera") && rows.iter().any(|row| row.contains(" fail ") && row.contains("1 failing")), "{rows:?}");
+    assert_eq!(page["session"]["workingDirectories"][0]["dir"], "C:/w/boot");
+    // With no view the existing raw tail answers, record for record.
+    let raw = read_session(&r, serde_json::json!({"source":"pi","sessionId":id,"tail":true,"pageChars":400}));
+    assert!(raw.get("view").is_none() && raw["content"].as_str().unwrap().contains("\"toolCallId\":\"k1\""), "{raw}");
+}
+
+#[test]
+fn a_navigable_read_refuses_what_it_cannot_do_with_the_reason() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let id = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+    long_claude_session(&r, id);
+    let err = |args: serde_json::Value| r.aether.session_tool(&Call { tool: "session_read".into(), args }).unwrap_err();
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"index","fromTs":"2026-11-24T01:14:50"})).contains("offset"));
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"index","cursor":{"offset":1}})).contains("not cursor"));
+    assert!(err(serde_json::json!({"source":"claude","sessionId":id,"view":"todo"})).contains("invalid view"));
+    assert!(err(serde_json::json!({"source":"opencode","sessionId":id,"view":"index"})).starts_with("unsupported source argument"));
+    // The plain page of every source is what it was.
+    let plain = read_session(&r, serde_json::json!({"source":"claude","sessionId":id,"pageChars":200}));
+    assert!(plain.get("view").is_none() && plain["content"].as_str().unwrap().starts_with("{\"attachment\""), "{plain}");
+}
+
+#[test]
+fn an_index_a_search_and_a_later_entry_of_one_session_are_three_reads_not_a_repeated_page() {
+    let mut reads = read_progress::ReadProgress::default();
+    let call = |args: serde_json::Value| Call { tool: "session_read".into(), args };
+    let index = call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index"}));
+    reads.record(&index, r##"{"view":"index","rows":["#0 x"],"state":"available"}"##);
+    assert!(reads.already_read(&index));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","query":"merge"}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index","at":40}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index","toTs":"2026-11-24T04:14:50Z"}))));
+    assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1"}))), "the plain page is another read");
+}

@@ -21,6 +21,9 @@ struct Page {
     actor_id: Value,
     cursor: Value,
     tail: bool,
+    /// What a navigable reading asked for (`view`, `at`, `query`, `fromTs`, `toTs`): the index, a search and a later
+    /// entry of one session are different reads.
+    navigation: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ impl Page {
             actor_id: call.args["actorId"].clone(),
             cursor,
             tail,
+            navigation: ["view", "at", "query", "fromTs", "toTs", "kinds"].iter().map(|key| call.args[*key].clone()).collect(),
         })
     }
 }
@@ -59,7 +63,7 @@ impl ReadProgress {
     pub(super) fn record(&mut self, call: &Call, encoded: &str) {
         let Some(page) = Page::from_call(call) else { return };
         let Ok(result) = serde_json::from_str::<Value>(encoded) else { return };
-        if result["content"].is_string() && result["state"] != "unavailable" {
+        if (result["content"].is_string() || result["rows"].is_array()) && result["state"] != "unavailable" {
             self.0.push(page);
         }
     }
