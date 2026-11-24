@@ -72,7 +72,7 @@ async function acknowledged(t, {mutate = () => {}, appendFails = false, claimedO
 
 test('exact codex-only routing is acknowledged only after branch readback, once, without global changes', async t => {
   const {env, ack} = await acknowledged(t);
-  assert.deepEqual(ack, {version: 1, launchId: LAUNCH, sessionId: SESSION, profile: 'codex-only', createdMs: ack.createdMs, state: 'bound', modelProfiles: ROUTING});
+  assert.deepEqual(ack, {version: 1, launchId: LAUNCH, sessionId: SESSION, profile: 'codex-only', createdMs: ack.createdMs, state: 'bound', modelProfiles: ROUTING, published: false});
   assert.ok(Math.abs(Date.now() - ack.createdMs) < 5000);
   assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
   const before = fs.readFileSync(path.join(env.launch, `${SESSION}.ack.json`), 'utf8');
@@ -397,4 +397,96 @@ test('a thinking level the session refuses is reported and the model switch is k
   await env.start();
   assert.deepEqual(state.model, NEON);
   assert.deepEqual(readAck(env).orchestrator, {state: 'failed', reason: 'thinking_failed', model: 'antigravity/gemini-4-neon', thinking: 'high'});
+});
+
+// gentle-pi (Gentle Shell 5) as the extension finds it in the same process: its lifecycle registry with this session's
+// attachment, its binding store, its startup-none set and its observers, all behind its `Symbol.for` keys.
+const GENTLE_KEYS = {
+  lifecycle: Symbol.for('gentle-pi.session-profile.lifecycle'),
+  bindings: Symbol.for('gentle-pi:session-profile-bindings'),
+  startupNone: Symbol.for('gentle-pi:session-profile-startup-none'),
+  observers: Symbol.for('gentle-pi:session-profile-binding-observers'),
+};
+
+function gentlePi(t, env, {version = 1, outcome = 'not-persisted', appends = true} = {}) {
+  t.after(() => { for (const key of Object.values(GENTLE_KEYS)) delete globalThis[key]; });
+  const gentle = {binds: [], observed: [], store: new Map([['other-session-id', {name: 'kept', origin: 'user', modelProfiles: {}}]])};
+  const attachment = {
+    bind(name, modelProfiles) {
+      gentle.binds.push([name, modelProfiles]);
+      if (outcome === 'throws') throw new Error('private gentle-pi error');
+      const data = {kind: 'bind', origin: 'user', name, modelProfiles: structuredClone(modelProfiles)};
+      if (appends) env.appended.push([TYPE, data]); // gentle-pi appends through its own pi.appendEntry
+      return outcome === 'indeterminate'
+        ? {status: 'indeterminate', state: {status: 'indeterminate', reason: 'append-not-corroborated'}}
+        : {status: outcome, state: {status: 'bound', binding: {name, origin: 'user', modelProfiles: structuredClone(modelProfiles)}}};
+    },
+  };
+  const owners = new WeakMap([[env.ctx.sessionManager, {attachment}]]);
+  globalThis[GENTLE_KEYS.lifecycle] = {version, owners, transfers: new Set()};
+  globalThis[GENTLE_KEYS.bindings] = gentle.store;
+  globalThis[GENTLE_KEYS.startupNone] = new Set([SESSION]);
+  globalThis[GENTLE_KEYS.observers] = new Set([id => gentle.observed.push(id)]);
+  // The extension must not append the record itself when gentle-pi binds it.
+  env.pi.appendEntry = () => { throw new Error('appended outside gentle-pi'); };
+  return gentle;
+}
+
+test('with gentle-pi in the process the profile is bound through its attachment and is in force and shown from the start', async t => {
+  for (const outcome of ['not-persisted', 'persisted']) {
+    const env = setup(t, {profiles: JSON.stringify({active: 'claude-only-balanced', profiles: {'codex-only': ROUTING}})});
+    const gentle = gentlePi(t, env, {outcome});
+    const state = live(env);
+    (await load()).default(env.pi);
+    env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING,
+      orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'medium'}});
+    await env.start();
+    assert.deepEqual(gentle.binds, [['codex-only', ROUTING]], outcome);
+    assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]], 'one record, gentle-pi\'s');
+    assert.deepEqual(gentle.store.get(SESSION), {name: 'codex-only', origin: 'user', modelProfiles: ROUTING}, 'what the status card shows');
+    assert.deepEqual(gentle.store.get('other-session-id'), {name: 'kept', origin: 'user', modelProfiles: {}}, 'other sessions untouched');
+    assert.equal(globalThis[GENTLE_KEYS.startupNone].has(SESSION), false);
+    assert.deepEqual(gentle.observed, [SESSION]);
+    const ack = readAck(env);
+    assert.deepEqual([ack.state, ack.published, ack.modelProfiles], ['bound', true, ROUTING], outcome);
+    assert.deepEqual(ack.orchestrator, {state: 'applied', model: 'antigravity/gemini-4-neon', thinking: 'medium'}, 'the approved model, after the bind');
+    assert.deepEqual(state.model, NEON);
+    assert.deepEqual(env.notices, []);
+    for (const key of Object.values(GENTLE_KEYS)) delete globalThis[key];
+  }
+});
+
+test('a selection gentle-pi does not adopt is never acknowledged, publishes nothing and leaves the model alone', async t => {
+  for (const [options, reason] of [[{outcome: 'indeterminate'}, 'not_adopted'], [{outcome: 'throws', appends: false}, 'append_unconfirmed']]) {
+    const env = setup(t, {profiles: JSON.stringify({profiles: {'codex-only': ROUTING}})});
+    const gentle = gentlePi(t, env, options);
+    const state = live(env);
+    (await load()).default(env.pi);
+    env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING,
+      orchestrator: {model: 'antigravity/gemini-4-neon'}});
+    await env.start();
+    const ack = readAck(env);
+    assert.deepEqual([ack.state, ack.reason, 'published' in ack], ['failed', reason, false], reason);
+    assert.equal(gentle.store.has(SESSION), false, reason);
+    assert.deepEqual(gentle.observed, [], reason);
+    assert.deepEqual(state.switched, [], reason);
+    assert.equal(JSON.stringify(ack).includes('private'), false);
+    assert.match(env.notices.at(-1)[0], /el enlace del perfil no se confirmó/);
+    for (const key of Object.values(GENTLE_KEYS)) delete globalThis[key];
+  }
+});
+
+test('a gentle-pi lifecycle of another protocol version is left alone and the record is appended as before', async t => {
+  const env = setup(t, {profiles: JSON.stringify({profiles: {'codex-only': ROUTING}})});
+  const gentle = gentlePi(t, env, {version: 2});
+  const appended = env.appended;
+  env.pi.appendEntry = (type, data) => appended.push([type, data]);
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING});
+  await env.start();
+  assert.deepEqual(gentle.binds, []);
+  assert.deepEqual(appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
+  assert.equal(gentle.store.has(SESSION), false);
+  const ack = readAck(env);
+  assert.deepEqual([ack.state, ack.published], ['bound', false]);
 });
