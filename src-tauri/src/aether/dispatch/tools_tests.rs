@@ -1813,7 +1813,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), launch: Default::default() };
+    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default() };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
@@ -1925,4 +1925,84 @@ fn a_mission_that_ends_before_its_model_is_known_says_it_could_not_check() {
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó"))), "{:?}", r.says());
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó")).unwrap();
     assert!(report.contains("Aún no pude comprobar en qué modelo corre la sesión (aprobado: antigravity/gemini-4-neon)."), "{report}");
+}
+
+fn waiting_rows(r: &Rig) -> Vec<(String, String)> {
+    r.events.lock().unwrap().iter().filter_map(|e| match e { AetherEvent::ToolWaiting { tool, summary } => Some((tool.clone(), summary.clone())), _ => None }).collect()
+}
+fn failed_rows(r: &Rig) -> Vec<String> {
+    r.events.lock().unwrap().iter().filter_map(|e| match e { AetherEvent::Tool { tool, ok: false, summary } => Some(format!("{tool}: {summary}")), _ => None }).collect()
+}
+
+#[test]
+fn a_launch_that_stops_at_its_confirmation_is_a_waiting_row_before_the_card_never_a_failure() {
+    let r = rig();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": "gate"}))]);
+    let q = r.aether.say("lanza una misión").unwrap().reply;
+    assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
+    assert_eq!(waiting_rows(&r), vec![("dispatch_mission".to_owned(), "esperando confirmación".to_owned())]);
+    assert_eq!(failed_rows(&r), Vec::<String>::new());
+    let events = r.events.lock().unwrap().clone();
+    let at = |pred: &dyn Fn(&AetherEvent) -> bool| events.iter().position(pred).unwrap();
+    let (started, waiting, card) = (at(&|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "dispatch_mission")),
+        at(&|e| matches!(e, AetherEvent::ToolWaiting { .. })), at(&|e| matches!(e, AetherEvent::Confirm { .. })));
+    assert!(started < waiting && waiting < card, "the row closes the call and the card follows it: {started} {waiting} {card}");
+    // A typed command has no tool call running: its card comes alone.
+    r.events.lock().unwrap().clear();
+    r.aether.say("no").unwrap();
+    let _ = r.aether.run_direct(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": "typed"}) });
+    assert_eq!(waiting_rows(&r), Vec::<(String, String)>::new());
+}
+
+#[test]
+fn a_launch_that_stops_at_the_choice_of_model_is_a_waiting_row_too() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS", "slug": "pick"}))]);
+    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el modelo del agente antes de confirmar su inicio.");
+    assert_eq!(waiting_rows(&r), vec![("dispatch_mission".to_owned(), "esperando tu elección".to_owned())]);
+    assert_eq!(failed_rows(&r), Vec::<String>::new());
+}
+
+#[test]
+fn a_model_effort_or_profile_that_cannot_be_used_as_asked_opens_the_choice_and_says_why() {
+    for (args, program, why) in [
+        // No program and a model no catalog knows: the task picks the program and the model is chosen.
+        (serde_json::json!({"model": "no-such-model"}), "claude", "No conozco el modelo «no-such-model»."),
+        (serde_json::json!({"program": "codex", "model": "no-such-model"}), "codex", "no-such-model"),
+        (serde_json::json!({"program": "gentle-shell", "profile": "no-such-profile"}), "gentle-shell", "el perfil «no-such-profile» no existe"),
+    ] {
+        let r = rig();
+        r.aether.enable_launch_selection();
+        let mut args = args;
+        args["repo"] = r.repo().into();
+        args["task"] = "arregla el CSS del menú".into();
+        args["slug"] = "choose".into();
+        r.model(&[call("dispatch_mission", args)]);
+        let reply = r.aether.say("lanza una misión").unwrap().reply;
+        assert!(reply.contains(why) && reply.ends_with("Elige el modelo del agente antes de confirmar su inicio."), "{program}: {reply}");
+        let view = r.aether.launch_selection().expect("the choice is open");
+        assert_eq!((view.program.as_str(), view.preferred.as_deref()), (program, None));
+        assert!(view.note.as_deref().is_some_and(|note| note.contains(why)), "{:?}", view.note);
+        assert_eq!(failed_rows(&r), Vec::<String>::new(), "{program}");
+        assert_eq!(waiting_rows(&r).len(), 1, "{program}");
+    }
+    // Without the choice (the desktop) the same request is still refused with its reason: nothing is launched on a guess.
+    let r = rig();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "model": "no-such-model", "task": "arregla el CSS", "slug": "x"})), DONE.into()]);
+    r.aether.say("lanza una misión").unwrap();
+    assert_eq!(failed_rows(&r).len(), 1);
+    assert!(r.aether.launch_selection().is_none());
+}
+
+#[test]
+fn a_gentle_shell_model_named_without_its_program_is_a_gentle_shell_launch() {
+    // The real request: `antigravity/gemini-4-neon` and no program. No Claude, Codex or Antigravity catalog has it.
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "model": "antigravity/gemini-4-neon", "task": "arregla el CSS", "slug": "neon"}))]);
+    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el modelo del agente antes de confirmar su inicio.");
+    let view = r.aether.launch_selection().unwrap();
+    assert_eq!((view.program.as_str(), view.preferred.as_deref(), view.note), ("gentle-shell", Some("antigravity/gemini-4-neon"), None));
+    assert_eq!(failed_rows(&r), Vec::<String>::new());
 }

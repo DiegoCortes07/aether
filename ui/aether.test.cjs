@@ -751,3 +751,13 @@ test('the AETHER view carries agent state transitions across scene refreshes', a
   v.update();
   assert.deepEqual([v.state().scene.bodies[0].from, v.state().scene.bodies[0].changedAt], ['idle', 3]);
 });
+
+test('a tool call that stopped at a confirmation is a waiting step, never a failed one', async () => {
+  const t = view();
+  await t.mount();
+  t.v.onEvent({ type: 'say', text: 'Voy.', final: false });
+  t.v.onEvent({ type: 'toolWaiting', tool: 'dispatch_mission', summary: 'esperando confirmación' });
+  const msgs = t.all('ae-msg').map(m => [m.className.replace('ae-msg ', ''), m.textContent]);
+  assert.deepEqual(msgs, [['ae-note', 'Voy.'], ['ae-tool', '⏳ dispatch_mission: esperando confirmación']]);
+  assert.equal(t.all('ae-tool-bad').length, 0);
+});

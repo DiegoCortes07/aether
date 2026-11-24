@@ -6,13 +6,16 @@ use crate::terminal::{launch_models, protocol::LaunchOptions};
 pub(super) const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
 const STALE: &str = "La solicitud de inicio ya no está pendiente.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct View {
     pub id: String,
     pub program: String,
     pub models: Vec<String>,
     pub preferred: Option<String>,
     pub catalog_available: bool,
+    /// Why what the request chose was dropped (an unknown model, an effort the model does not take, a profile that is
+    /// not saved): the choice opens instead of a refusal and says this above its list.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +32,11 @@ pub(super) enum Request {
 }
 
 impl Request {
+    /// Why what the request chose was dropped, when it was (`dispatch_mission` with the launch choice available).
+    fn note(&self) -> Option<String> {
+        match self { Self::Mission(m) => m.note.clone(), Self::Delegation(m) => m.mission.note.clone(), Self::Agent { .. } => None }
+    }
+
     fn options(&self) -> (&str, &LaunchOptions) {
         match self {
             Self::Agent { raw, .. } => (&raw.payload, &raw.launch),
@@ -91,7 +99,8 @@ impl Aether {
         let catalog_available = catalog.is_some();
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
-        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available };
+        let note = request.note();
+        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note: note.clone() };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
@@ -101,7 +110,8 @@ impl Aether {
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(old) = &old { self.note_closed("se reemplazó por otra propuesta", old); }
-        ToolOutcome::Ask(CHOOSE.into())
+        self.waiting_row(WAITING_CHOICE);
+        ToolOutcome::Ask(match note { Some(why) => format!("{} {CHOOSE}", clean(&why, 400)), None => CHOOSE.into() })
     }
 
     pub(crate) fn launch_selection(&self) -> Option<View> {

@@ -36,6 +36,8 @@ pub(crate) struct MissionRequest {
     pub label: String,
     pub reason: String,
     pub task: String,
+    /// Why what the request chose (model, effort, profile) was dropped and is asked again in the launch choice.
+    pub note: Option<String>,
     /// The model, effort and profile the user chose for the agent; empty when none was chosen.
     pub launch: LaunchOptions,
 }
@@ -66,6 +68,14 @@ impl MissionRequest {
 }
 
 /// A worktree refusal with what to do about it.
+/// Gentle Shell, when it can be started and its launch catalog has `model` (a `provider/model` name, in either spelling
+/// of the Antigravity bridge).
+fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::ProgramInfo]) -> Option<String> {
+    let program = crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
+    let canonical = crate::terminal::gentle_profiles::canonical_model(model);
+    (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())
+}
+
 fn plan_refusal(why: &str) -> String {
     if why.contains("ningún commit") { return format!("{why}: haz un commit inicial (git commit) y vuelve a pedirlo"); }
     format!("{why}; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo")
@@ -234,15 +244,29 @@ impl Aether {
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
-        let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
-        // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex).
+        let (mut model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
+        // Where the user chooses the model before confirming (the TUI), a model, effort or profile that cannot be used
+        // as asked is not a failed launch: the choice opens with nothing preselected and says why.
+        let choosing = authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst);
+        let mut note: Option<String> = None;
+        // A model with no program says which program serves it ("opus" is Claude Code, "6.2-astra" is Codex, a
+        // `provider/model` of Gentle Shell's catalog is Gentle Shell).
         let named = match (call.text("program"), model.trim()) {
-            (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m) { Ok((program, _)) => program.to_owned(), Err(why) => return self.refuse(TOOL, &why) },
+            (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m).map(|(program, _)| program.to_owned()).or_else(|why| gentle_shell_serves(m, &programs).ok_or(why)) {
+                Ok(program) => program,
+                Err(why) if choosing => { note = Some(why); model.clear(); String::new() }
+                Err(why) => return self.refuse(TOOL, &why),
+            },
             (p, _) => p,
         };
         let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
-        let launch = match launch::validate(&pick.program, &model, &effort, &profile) { Ok(l) => l, Err(why) => return self.refuse(TOOL, &why) };
-        if let Err(why) = self.check_profile(launch.profile.as_deref()) { return self.refuse(TOOL, &why); }
+        let validated = launch::validate(&pick.program, &model, &effort, &profile)
+            .and_then(|launch| self.check_profile(launch.profile.as_deref()).map(|()| launch));
+        let launch = match validated {
+            Ok(launch) => launch,
+            Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
+            Err(why) => return self.refuse(TOOL, &why),
+        };
         let slug = match call.text("slug") { s if s.trim().is_empty() => worktree::slugify(&task), s => s.trim().to_owned() };
         // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
         // back, or whose watch ended early, must not hold a slot forever.
@@ -252,7 +276,7 @@ impl Aether {
         if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch };
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message

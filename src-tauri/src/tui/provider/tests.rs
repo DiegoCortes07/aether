@@ -115,7 +115,7 @@ fn launch_picker_renders_the_request_without_a_provider_save_action() {
             let empty = models.is_empty();
             let mut p = Picker::for_launch(crate::aether::LaunchSelection {
                 id: "fixture".into(), program: "gentle-shell".into(), models,
-                preferred: (!empty).then(|| "b/second".into()), catalog_available,
+                preferred: (!empty).then(|| "b/second".into()), catalog_available, ..Default::default()
             });
             let (rows, body, area) = drawn(w, h, &p);
             assert!(area.x >= body.x && area.y >= body.y && area.right() <= body.right() && area.bottom() <= body.bottom());

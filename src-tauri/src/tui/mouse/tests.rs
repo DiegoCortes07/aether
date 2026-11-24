@@ -583,7 +583,7 @@ fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_out
 fn launch_picker() -> Picker {
     Picker::for_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "gentle-shell".into(), models: vec!["a/first".into(), "b/second".into()],
-        preferred: Some("b/second".into()), catalog_available: true,
+        preferred: Some("b/second".into()), catalog_available: true, ..Default::default()
     })
 }
 

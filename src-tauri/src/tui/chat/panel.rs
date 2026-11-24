@@ -1801,7 +1801,12 @@ impl Panel {
                     }
                     event => {
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
-                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
+                        // A call that stopped at a question keeps what its live row said it acts on.
+                        let acted_on = match (&event, &self.using) {
+                            (AetherEvent::ToolWaiting { tool, .. }, Some((using, hint))) if using == tool && !hint.is_empty() => Some(hint.clone()),
+                            _ => None,
+                        };
+                        if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                             changed |= self.using.take().is_some();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
@@ -1819,6 +1824,11 @@ impl Panel {
                                 .and_then(|((_, start), end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
                             self.log.complete_tool(tool, *ok, argument.as_deref(), measured.or(duration));
+                            changed = true;
+                        } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
+                            // Not over, so no duration: the call waits for the user, it did not fail.
+                            self.tool_started = None;
+                            self.log.wait_tool(tool, summary, argument.as_deref().or(acted_on.as_deref()));
                             changed = true;
                         } else {
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {

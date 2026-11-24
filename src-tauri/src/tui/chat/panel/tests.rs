@@ -3026,3 +3026,19 @@ fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when
     let Some(Entry::Output { body: back_off_status, .. }) = panel.log().entries().last().cloned() else { panic!() };
     assert_eq!(back_off_status, off_status);
 }
+
+#[test]
+fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_that_keeps_what_it_acts_on() {
+    // The reported row was «dispatch_mission falló · 361 ms» for a launch that was only waiting for the user.
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    let start = Instant::now();
+    let send = |event: AetherEvent, after: u64| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: start + Duration::from_millis(after), argument: None, duration_ms: None })).unwrap();
+    send(AetherEvent::ToolStart { tool: "dispatch_mission".into(), summary: "C:/proj".into() }, 0);
+    send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 361);
+    panel.poll();
+    let text = screen(80, 24, &panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("dispatch_mission  C:/proj esperando confirmación"), "{text}");
+    assert!(!text.contains("falló") && !text.contains("361 ms") && !text.contains("usando dispatch_mission"), "{text}");
+}

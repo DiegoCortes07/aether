@@ -69,6 +69,10 @@ const QUESTION_MS: u64 = 60_000;
 const BINDING_WAIT_FACTOR: u32 = 5;
 /// What the card of a typed start with no task adds after what it does.
 const NO_TASK: &str = "sin tarea (se abre en reposo y le escribes tú)";
+/// What the row of a tool call says when it stopped at a confirmation card, at a choice, or at a plain question.
+pub(crate) const WAITING_CONFIRMATION: &str = "esperando confirmación";
+pub(crate) const WAITING_CHOICE: &str = "esperando tu elección";
+pub(crate) const WAITING_ANSWER: &str = "esperando tu respuesta";
 
 /// What the screen needs to follow a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -90,6 +94,9 @@ pub enum AetherEvent {
     /// one fixed argument masked and short (`call_hint`: never a message, a task or contents). Its `Tool` follows when
     /// it ends; a screen may show it as the tool in use until then. The desktop ignores it.
     ToolStart { tool: String, summary: String },
+    /// A tool call that ended in a question only the user can answer (a confirmation card, a choice of model): not a
+    /// result and not a failure. It closes the call's `ToolStart`; a screen shows the call as waiting, never as failed.
+    ToolWaiting { tool: String, summary: String },
     /// Files actually read outside known projects during this lookup (delta, not a tool count).
     OutsideRead { count: u64 },
     /// A question that only the user's own words can answer. `what` is all of it in one text. `parts` is the same
@@ -376,6 +383,11 @@ pub struct Aether {
     profile_source: Mutex<Arc<dyn Fn() -> Vec<crate::terminal::gentle_profiles::ProfileInfo> + Send + Sync>>,
     /// Reads what a launched Gentle Shell session acknowledged about its orchestrator (`dispatch::effective`).
     launch_ack: Mutex<dispatch::effective::AckSource>,
+    /// The model's tool call that is running now, until its result or its question (`waiting_row`).
+    call_in_flight: Mutex<Option<String>>,
+    /// Why a launch dropped what its request chose (an unknown model, an effort the model does not take), for the
+    /// choice it opens instead of refusing (`launch_selection::View::note`).
+    launch_note: Mutex<Option<String>>,
     /// Bumped by "parar todo" only (not by cancelling a turn): it ends every mission's watch.
     mission_epoch: Arc<AtomicU64>,
     /// When a mission's agent counts as finished.
@@ -867,7 +879,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1689,7 +1701,12 @@ impl Aether {
                     match bound.and_then(|()| mediation::prepare(&mut call, user)) {
                         Ok(()) => {
                             self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
-                            self.run_tool_recorded(&call, per_result.saturating_sub(128), Some(&mut sources))
+                            *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
+                            let outcome = self.run_tool_recorded(&call, per_result.saturating_sub(128), Some(&mut sources));
+                            // A question that came without a card or a choice of its own still closes the call as waiting.
+                            if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
+                            *self.call_in_flight.lock().unwrap() = None;
+                            outcome
                         }
                         Err(why) => self.refuse_before_dispatch(&call.tool, &why),
                     }
@@ -2328,6 +2345,7 @@ impl Aether {
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));
             let parts = action_parts(&p.proposal, &p.target_label, then.as_ref(), note, &p.screen);
+            self.waiting_row(WAITING_CONFIRMATION);
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
             *self.pending.lock().unwrap() = Some(Pending::Action { token: p.token.clone(), proposal: p.proposal.clone(), danger, expires_at: p.expires_at, then });
@@ -2480,8 +2498,17 @@ impl Aether {
 
     // ---- AETHER's own operations ----------------------------------------------------------------------
 
+    /// Closes the model's running tool call as waiting for the user, once: the call did not fail, it stopped at a
+    /// question. Nothing is emitted when no call is running (a typed command asks with its card alone).
+    fn waiting_row(&self, summary: &str) {
+        if let Some(tool) = self.call_in_flight.lock().unwrap().take() {
+            self.emit(AetherEvent::ToolWaiting { tool, summary: summary.into() });
+        }
+    }
+
     fn ask_op(&self, op: Op, danger: Vec<String>) -> ToolOutcome {
         self.drop_pending();
+        self.waiting_row(WAITING_CONFIRMATION);
         let what = op_summary(&op);
         let question = self.ask_text(&what, &danger);
         let expires_at = crate::collector::now_ms() + QUESTION_MS;

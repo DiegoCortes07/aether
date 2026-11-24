@@ -189,7 +189,9 @@ pub(super) enum Entry {
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
     /// the model nor stored with the conversation.
     Options { labels: Vec<String>, pick: Pick },
-    Tool { tool: String, ok: bool, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
+    /// `waiting`: what the call stopped at when it ended in a question for the user (a card, a choice): neither done nor
+    /// failed. Its words are the engine's (`AetherEvent::ToolWaiting`).
+    Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
     Diff(String),
     Check { header: String, body: String, truncated: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
@@ -374,8 +376,8 @@ impl Log {
             Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
-            Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => Entry::Tool {
-                tool: clean(tool).replace('\n', " "), ok, summary: tool_ui_text(&summary, 80),
+            Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => Entry::Tool {
+                tool: clean(tool).replace('\n', " "), ok, waiting: waiting.map(|words| tool_ui_text(&words, 40)), summary: tool_ui_text(&summary, 80),
                 detail: tool_ui_text(&detail, 240), duration_ms, expanded,
             },
             // The model's words: only what the engine's rule offers, cleaned like every text of the log.
@@ -460,9 +462,16 @@ impl Log {
             Entry::Tool { expanded, .. } => Some(expanded), _ => None,
         }) { *expanded = false; }
         self.push(Entry::Tool {
-            tool: tool.into(), ok, summary: argument.unwrap_or_default().into(),
+            tool: tool.into(), ok, waiting: None, summary: argument.unwrap_or_default().into(),
             detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false,
         });
+    }
+
+    /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
+    /// carries no duration (the call is not over).
+    pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
+        self.complete_tool(tool, true, argument, None);
+        if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
 
     pub(super) fn toggle_tool_detail(&mut self) -> bool {
@@ -500,6 +509,7 @@ impl Log {
                 } else { self.push(entry); }
             },
             AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
+            AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
                 // A new question: the card before it is no longer the open one, and this one is answered with words
@@ -1157,12 +1167,13 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
                 Line::from(spans)
             }).collect()
         }
-        Entry::Tool { tool, ok, summary, detail, duration_ms, expanded } => {
+        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => {
             let status = if *ok { "ok" } else { TOOL_FAILED };
-            let tail = match duration_ms {
-                Some(ms) => format!(" {status} · {ms} ms"),
-                None if !*ok || !summary.is_empty() => format!(" {status}"),
-                None => String::new(),
+            let tail = match (waiting, duration_ms) {
+                (Some(words), _) => format!(" {words}"),
+                (None, Some(ms)) => format!(" {status} · {ms} ms"),
+                (None, None) if !*ok || !summary.is_empty() => format!(" {status}"),
+                (None, None) => String::new(),
             };
             let width = inner.saturating_sub(INDENT);
             let tail = tool_cell_clip(&tail, width.saturating_sub(3));
@@ -1173,7 +1184,8 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
             if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), muted)); }
             if !tail.is_empty() {
                 // Keep the separating space outside of the status style.
-                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), if *ok { muted } else { base().fg(theme::RUBY) })]);
+                let style = if waiting.is_some() { base().fg(theme::AMBER) } else if *ok { muted } else { base().fg(theme::RUBY) };
+                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), style)]);
             }
             let mut rows = vec![Line::from(spans)];
             if *expanded && width > 0 {

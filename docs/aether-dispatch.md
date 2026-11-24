@@ -181,6 +181,26 @@ A recommendation never launches anything; it is what the user reads before choos
 
 Every listed model, effort and profile is one `start_agent` and `dispatch_mission` accept (`launch::validate`); `/recommend` prints the same fields as text.
 
+## A launch that waits is not a launch that failed
+
+A tool call has three ends, and a screen shows each differently:
+
+| End | Event | TUI row | Desktop step |
+| --- | --- | --- | --- |
+| Result | `tool` with `ok: true` | `dispatch_mission ok · 361 ms` | `✓ …` |
+| Refusal or error | `tool` with `ok: false` | `dispatch_mission falló · 361 ms` (ruby) | `✕ …` |
+| A question only the user can answer | `toolWaiting` | `dispatch_mission esperando confirmación` (amber, no duration) | `⏳ dispatch_mission: esperando confirmación` |
+
+The waiting row says what it waits for: «esperando confirmación» (a card follows), «esperando tu elección» (the
+launch choice opens) or «esperando tu respuesta» (a plain question). It is emitted once per call, before the card,
+and only for a call of the model: a typed command asks with its card alone.
+
+Where the user chooses the model before confirming (the TUI), a `dispatch_mission` whose model, effort or profile
+cannot be used as asked no longer fails: the choice opens with nothing preselected and its reason on top («No conozco
+el modelo …», «el perfil … no existe …»). A model named with no program resolves its program first, including a
+`provider/model` of Gentle Shell's catalog (`antigravity/gemini-4-neon` is a Gentle Shell launch). Without the choice
+(the desktop) the same request is still refused with its reason: nothing is launched on a guess.
+
 ## Refusals
 
 Every refusal names its cause and what to do. The causes the user can hit:
