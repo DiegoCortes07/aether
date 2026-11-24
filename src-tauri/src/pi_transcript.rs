@@ -183,13 +183,29 @@ impl TranscriptStore {
         }
         Ok(Page { content: text[start..].to_owned(), next: None, eof: true, warnings, skipped_chars: Some(text[..start].chars().count()) })
     }
-    /// The whole session as sanitized JSONL, one filtered record per line.
-    fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
+    /// The session as a navigable timeline (`session_timeline`), built from the same sanitized records `read` pages.
+    /// The folder comes from the session header: Pi records do not repeat it.
+    pub fn timeline(&self, id: &str) -> Result<(crate::session_timeline::Timeline, Vec<String>), String> {
+        if !safe_id(id) { return Err("invalid session id or page size".into()); }
+        let path = self.resolve(id)?;
+        let cwd = header(&path).ok().and_then(|v| v["cwd"].as_str().map(str::to_owned));
+        let (text, warnings) = self.sanitized_file(&path)?;
+        Ok((crate::session_timeline::Timeline::parse(crate::session_timeline::Format::Pi, &text, cwd.as_deref()), warnings))
+    }
+    /// The one session file `id` names (the full id or the short tag World prints).
+    fn resolve(&self, id: &str) -> Result<PathBuf, String> {
         let headers = self.files()?.into_iter().filter_map(|path| {
             let id = header(&path).ok()?["id"].as_str()?.to_owned();
             Some((id, path))
         });
-        let path = resolve_session(headers, id)?;
+        resolve_session(headers, id)
+    }
+    /// The whole session as sanitized JSONL, one filtered record per line.
+    fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
+        let path = self.resolve(id)?;
+        self.sanitized_file(&path)
+    }
+    fn sanitized_file(&self, path: &Path) -> Result<(String, Vec<String>), String> {
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
         let mut reader = BufReader::new(file.take(MAX_BYTES + 1));
