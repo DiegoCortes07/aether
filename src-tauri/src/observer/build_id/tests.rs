@@ -29,6 +29,13 @@ fn the_build_id_is_the_digest_of_the_source_tree_it_was_built_from() {
 }
 
 #[test]
+fn the_terminal_host_build_id_is_the_digest_of_the_terminal_sources_only() {
+    let terminal = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src").join("terminal");
+    assert_eq!(digest::of_tree(&terminal).unwrap(), crate::terminal::HOST_BUILD_ID);
+    assert_ne!(crate::terminal::HOST_BUILD_ID, BUILD_ID, "a change elsewhere in the app does not make a running host stale");
+}
+
+#[test]
 fn the_digest_changes_with_content_and_with_the_set_of_files() {
     let tree = Tree::new();
     tree.put("a.rs", "one");

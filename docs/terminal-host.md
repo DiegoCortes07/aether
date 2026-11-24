@@ -193,7 +193,7 @@ Los eventos llevan `ev` en su lugar. Los bytes de la terminal van en base64 (alf
 
 | Op | Campos | Resultado |
 |----|--------|-----------|
-| `hello` | `token` | `{pid, version}`; debe ser el primer frame |
+| `hello` | `token` | `{pid, version, build}`; debe ser el primer frame. `build` es el digest de `src/terminal` de la compilación del host (`HOST_BUILD_ID`; un host anterior no lo envía). Antes de un `spawn_launch`, un cliente de otra compilación pide `shutdown` a ese host y arranca el suyo; si el host sigue con terminales vivas, un lanzamiento de Gentle Shell con perfil o modelo se rechaza con `host_stale` (ver `docs/aether-gentle-shell-profiles.md`) |
 | `programs` | | `[{id, label, available, canResume}]`; `canResume` indica que `spawn` acepta `resume` para ese programa (un host anterior no lo envía: se lee como `false`) |
 | `list` | | `[{id, program, title, cwd, linkedSessionId, startedMs, alive, exitCode}]` |
 | `spawn` | `program, cwd, cols?, rows?, title?, resume?` | `{id, linkedSessionId}`; si se omiten las dimensiones, por defecto 120x32; las dimensiones explícitas deben ser enteros entre 2 y 1000. `resume` es el id de una sesión existente que el programa debe continuar (ver Modelo de seguridad); debe ser una cadena (`null` equivale a omitirlo) |

@@ -29,6 +29,9 @@ pub const ENV_ALLOW_TEST_SHELL: &str = "AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL";
 pub const ENV_SHELL_NO_PROFILE: &str = "AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE";
 /// Idle timeout of the host in milliseconds (default 60 000). Used by tests.
 pub const ENV_IDLE_MS: &str = "AGENT_RADAR_TERMINAL_IDLE_MS";
+/// Digest of `src/terminal` (`build.rs`): the host's behaviour. The host reports it in `hello`; a client from another
+/// build replaces an idle host before a launch, so a profile and a model never go through an older extension.
+pub const HOST_BUILD_ID: &str = env!("AETHER_TERMINAL_BUILD_ID");
 
 /// `%LOCALAPPDATA%\agent-radar\terminal-host`, or the `AGENT_RADAR_TERMINAL_DIR` override.
 pub fn base_dir() -> PathBuf {

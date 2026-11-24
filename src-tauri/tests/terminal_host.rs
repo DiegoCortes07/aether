@@ -380,6 +380,54 @@ fn rejected_dimensions_and_shutdown_do_not_accept_work() {
     assert_eq!(reply["ok"], false, "{reply}");
 }
 
+/// A host left running from another build of AETHER, idle: it says `hello` with a build that is not this one, steps down on
+/// `shutdown` (closing its listener and its `host.json`, as the real host does) and records what it was asked.
+fn idle_host_of_another_build(scratch: &Scratch) -> Arc<Mutex<Vec<String>>> {
+    use std::io::BufRead;
+    use serde_json::{json, Value};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let info = HostInfo { pid: 4242, port: listener.local_addr().unwrap().port(), token: "ab".repeat(32), version: 1 };
+    agent_radar_lib::terminal::protocol::write_host_info(&host_file(&scratch.dir), &info).unwrap();
+    let (ops, file) = (Arc::new(Mutex::new(Vec::<String>::new())), host_file(&scratch.dir));
+    let record = ops.clone();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        for line in std::io::BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let op = request["op"].as_str().unwrap_or_default().to_owned();
+            record.lock().unwrap().push(op.clone());
+            let result = if op == "hello" { json!({"pid": 4242, "version": 1, "build": "another-build"}) } else { Value::Null };
+            writeln!(writer, "{}", json!({"rid": request["rid"], "ok": true, "result": result})).unwrap();
+            if op == "shutdown" {
+                let _ = std::fs::remove_file(&file);
+                return; // drops the listener and the connection, like a host process that ends
+            }
+        }
+    });
+    ops
+}
+
+#[test]
+fn an_idle_host_of_another_build_is_replaced_by_this_build_before_a_launch() {
+    use agent_radar_lib::terminal::protocol::LaunchOptions;
+    let scratch = Scratch::new("stale-host");
+    let ops = idle_host_of_another_build(&scratch);
+    let (client, _) = client(&scratch, 60_000);
+    // The test program never starts the user's real Gentle Shell; an idle old host is replaced for any chosen launch.
+    let options = LaunchOptions { model: Some("antigravity/gemini-4-neon".into()), ..Default::default() };
+    let started = client.spawn_launch("test-shell", &scratch.dir.to_string_lossy(), Some("t"), None, &options, 80, 24);
+    // What this build's host answers about a model for the test program is its own business; it is never a stale refusal.
+    if let Err(err) = &started { assert_ne!(err.code, "host_stale", "{err:?}"); }
+    if let Ok(spawned) = &started { let _ = client.kill(&spawned.id); }
+    assert_eq!(*ops.lock().unwrap(), ["hello", "shutdown"], "the old host was asked to step down and nothing else");
+    let host = scratch.host().expect("this build's host wrote its host.json");
+    assert_ne!(host.pid, 4242);
+    assert!(pid_running(host.pid));
+    assert_eq!(client.host_pid(), Some(host.pid), "the launch went to the new host");
+}
+
 #[test]
 fn exit_prunes_oldest_without_removing_live_sessions() {
     let scratch = Scratch::new("cap");
