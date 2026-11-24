@@ -334,3 +334,53 @@ fn worktrees_of_a_bare_repository_are_listed_without_the_bare_entry() {
         .collect();
     assert_eq!(rows, [("trunk", "base", true), ("topic", "ahead", false)]);
 }
+
+/// Verifier blocker B2: what counts as "uncommitted" must not depend on the user's git
+/// configuration, and index flags that hide local edits from `git status` are changes too.
+#[test]
+fn b2_uncommitted_changes_are_seen_whatever_the_git_config_or_the_index_flags_say() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo", "trunk");
+    repo.commit_file("settings.json", "cfg\n", "base");
+    repo.commit_file("gone.txt", "kept only in git\n", "second file");
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    let wip = repo.add_worktree("wip", "trunk");
+    common::write_file(&wip.join("new-module.rs"), "work\n");
+    common::write_file(&wip.join("docs").join("a.md"), "a\n");
+    common::write_file(&wip.join("docs").join("b.md"), "b\n");
+    let tweak = repo.add_worktree("tweak", "trunk");
+    repo.git_in(&tweak, &["update-index", "--skip-worktree", "settings.json"]);
+    common::write_file(&tweak.join("settings.json"), "edit\n");
+    let assumed = repo.add_worktree("assumed", "trunk");
+    repo.git_in(&assumed, &["update-index", "--assume-unchanged", "settings.json"]);
+    common::write_file(&assumed.join("settings.json"), "other edit\n");
+    // What a sparse checkout looks like: flagged skip-worktree and absent from the directory.
+    // There is nothing local to lose, so this one is clean.
+    let sparse = repo.add_worktree("sparse", "trunk");
+    repo.git_in(&sparse, &["update-index", "--skip-worktree", "gone.txt"]);
+    std::fs::remove_file(sparse.join("gone.txt")).unwrap();
+
+    let run = sandbox.run(&["status", "--json", "--repo", path_arg(&repo.dir)]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let document = run.json();
+    // Every untracked file counts, one by one, not one line per directory.
+    assert_eq!(entry(&document, "wip")["uncommittedChanges"], 3);
+    assert_eq!(entry(&document, "wip")["dirty"], true);
+    assert_eq!(entry(&document, "wip")["hiddenChanges"], serde_json::json!([]));
+    for branch in ["tweak", "assumed"] {
+        let flagged = entry(&document, branch);
+        assert_eq!(flagged["dirty"], true, "{flagged}");
+        assert_eq!(flagged["uncommittedChanges"], 1, "{flagged}");
+        assert_eq!(flagged["hiddenChanges"], serde_json::json!(["settings.json"]), "{flagged}");
+    }
+    assert_eq!(entry(&document, "sparse")["dirty"], false);
+    assert_eq!(entry(&document, "sparse")["hiddenChanges"], serde_json::json!([]));
+
+    let table = sandbox.run(&["status", "--repo", path_arg(&repo.dir)]);
+    let row = |branch: &str| cells(table.stdout.lines().find(|line| line.starts_with(branch)).unwrap_or_else(|| panic!("no row for {branch}:\n{}", table.stdout)));
+    assert_eq!(row("wip")[4], "sí (3)");
+    assert_eq!(row("tweak")[4], "sí (1)");
+    assert!(row("tweak")[5].contains("cambios ocultos (skip-worktree/assume-unchanged)"), "{}", table.stdout);
+    assert!(row("assumed")[5].contains("cambios ocultos"), "{}", table.stdout);
+    assert_eq!(row("sparse")[4], "no");
+}

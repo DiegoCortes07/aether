@@ -69,6 +69,11 @@ fn a_malformed_file_is_an_error_that_names_the_file_and_the_problem() {
         (r#"{ "verify": { "timeoutSecs": "10" } }"#, "verify.timeoutSecs"),
         (r#"{ "verify": { "cache": "yes" } }"#, "verify.cache"),
         (r#"{ "verify": { "timeout": 5 } }"#, "timeout"),
+        (r#"{ "integrate": { "regenerable": "out" } }"#, "integrate.regenerable"),
+        (r#"{ "integrate": { "regenerable": ["out", 3] } }"#, "integrate.regenerable[1]"),
+        (r#"{ "integrate": { "regenerable": [""] } }"#, "integrate.regenerable[0]"),
+        (r#"{ "integrate": { "regenerable": ["../outside"] } }"#, "integrate.regenerable[0]"),
+        (r#"{ "integrate": { "regenerable": ["/abs"] } }"#, "integrate.regenerable[0]"),
     ];
     for (content, expected) in cases {
         repo.config(content);

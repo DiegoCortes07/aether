@@ -68,6 +68,9 @@ pub struct ProjectConfig {
     pub base: Option<String>,
     pub strategy: Strategy,
     pub verify: VerifyConfig,
+    /// Extra directories (names or relative paths) whose ignored contents can be regenerated,
+    /// so they never keep a worktree from being removed.
+    pub regenerable: Vec<String>,
 }
 
 /// Reads the config of the checkout whose top level is `checkout`. A missing file is the
@@ -97,13 +100,25 @@ pub fn parse(text: &str) -> Result<ProjectConfig, String> {
     }
     if let Some(value) = root.get("integrate") {
         let integrate = object(value, "\"integrate\"")?;
-        known_keys(integrate, "integrate.", &["strategy"])?;
+        known_keys(integrate, "integrate.", &["strategy", "regenerable"])?;
         if let Some(value) = integrate.get("strategy") {
             config.strategy = match value.as_str() {
                 Some("merge") => Strategy::Merge,
                 Some("rebase") => Strategy::Rebase,
                 _ => return Err(format!("\"integrate.strategy\" debe ser \"merge\" o \"rebase\", no {value}")),
             };
+        }
+        if let Some(value) = integrate.get("regenerable") {
+            let list = value.as_array().ok_or("\"integrate.regenerable\" debe ser una lista de nombres de directorio o rutas relativas")?;
+            for (index, value) in list.iter().enumerate() {
+                let key = format!("integrate.regenerable[{index}]");
+                let text = value.as_str().ok_or_else(|| format!("\"{key}\" debe ser un texto"))?;
+                let path = relative_dir(text).map_err(|problem| format!("\"{key}\": {problem}"))?;
+                if path.is_empty() {
+                    return Err(format!("\"{key}\" debe nombrar un directorio"));
+                }
+                config.regenerable.push(path);
+            }
         }
     }
     if let Some(value) = root.get("verify") {

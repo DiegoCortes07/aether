@@ -95,8 +95,8 @@ impl World {
 /// runs internally (their session id is nested: `parent/child`) are git's own business.
 fn assert_only_safe_git_commands(trace: &Path) {
     let Ok(text) = fs::read_to_string(trace) else { return };
-    const ALLOWED: [&str; 13] =
-        ["rev-parse", "show-ref", "symbolic-ref", "config", "worktree", "for-each-ref", "status", "rev-list", "log", "merge", "rebase", "branch", "diff"];
+    const ALLOWED: [&str; 14] =
+        ["rev-parse", "show-ref", "symbolic-ref", "config", "worktree", "for-each-ref", "status", "ls-files", "rev-list", "log", "merge", "rebase", "branch", "diff"];
     const FORBIDDEN_ARGUMENTS: [&str; 8] = ["--force", "-f", "-D", "--hard", "--no-verify", "--delete", "-M", "-C"];
     for line in text.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
@@ -903,7 +903,6 @@ fn usage_errors_exit_2_and_change_nothing() {
         &["--apply", "--force"],
         &["--apply", "--push"],
         &["--apply", "feature"],
-        &["--dry-run"],
         &["--keep", "--keep"],
         &["--strategy", "merge", "--strategy", "rebase", "--apply"],
     ];
@@ -917,7 +916,7 @@ fn usage_errors_exit_2_and_change_nothing() {
 
     let help = w.sandbox.run(&["integrate", "--help"]);
     assert_eq!(help.code, 0);
-    for expected in ["--apply", "--only", "--all-branches", "--keep", "--strategy", "--verify", "--base", "--json", "--repo"] {
+    for expected in ["--apply", "--only", "--all-branches", "--keep", "--strategy", "--verify", "--base", "--json", "--repo", "--dry-run", "--discard-ignored"] {
         assert!(help.stdout.contains(expected), "integrate --help does not mention {expected}:\n{}", help.stdout);
     }
 }
@@ -986,4 +985,373 @@ fn a_tag_named_like_the_branch_never_gets_merged_in_its_place() {
     assert_eq!(w.parents("refs/heads/trunk")[2], feature_tip);
     assert!(w.repo.dir.join("f.txt").is_file());
     assert!(!w.repo.dir.join("stray.txt").exists(), "the tag was merged instead of the branch");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regressions found by the independent verification of `integrate`.
+// ---------------------------------------------------------------------------------------------
+
+/// Commits a `.gitignore` to the base before any worktree exists.
+fn world_ignoring(config: Option<&str>, patterns: &str) -> World {
+    let w = world(config);
+    w.repo.commit_file(".gitignore", patterns, "ignore rules");
+    w
+}
+
+/// A git repository with one commit of its own, inside `dir`.
+fn nested_repository(w: &World, dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    w.repo.git_in(dir, &["init", "-q"]);
+    common::write_file(&dir.join("x"), "unpushed work\n");
+    w.repo.git_in(dir, &["add", "."]);
+    w.repo.git_in(dir, &["-c", "user.name=Nested", "-c", "user.email=nested@example.invalid", "commit", "-q", "-m", "unpushed"]);
+}
+
+#[test]
+fn b1_cleanup_never_deletes_ignored_files_or_nested_repositories() {
+    let w = world_ignoring(None, ".env\nvendor/\ntarget/\n");
+    // The verifier's reproduction: an ignored secret and an ignored nested repository.
+    let done = w.repo.add_worktree("done", "trunk");
+    common::write_file(&done.join(".env"), "SECRET=1\n");
+    nested_repository(&w, &done.join("vendor").join("lib"));
+    // The same through `.git/info/exclude` instead of a committed `.gitignore`.
+    let excluded = w.repo.add_worktree("excluded", "trunk");
+    common::write_file(&w.repo.dir.join(".git").join("info").join("exclude"), "*.local\n");
+    common::write_file(&excluded.join("notes.local"), "only here\n");
+    // Build output is regenerable: it never blocks.
+    let built = w.repo.add_worktree("built", "trunk");
+    common::write_file(&built.join("target").join("debug").join("app.o"), "object code\n");
+
+    let plan = w.integrate(&["--verify", "none", "--json"]);
+    assert_eq!(plan.code, 0, "{}", plan.stderr);
+    let document = plan.json();
+    assert_eq!(column(&document, "action"), pairs(&[("built", "cleanup"), ("done", "skip"), ("excluded", "skip"), ("trunk", "skip")]));
+    let reason = entry(&document, "done")["reason"].as_str().unwrap();
+    assert!(reason.contains("archivos ignorados que se perderían"), "{reason}");
+    assert!(reason.contains(".env") && reason.contains("vendor/lib (repositorio anidado)"), "{reason}");
+    assert_eq!(entry(&document, "done")["ignoredFiles"], serde_json::json!([".env"]));
+    assert_eq!(entry(&document, "done")["nestedRepositories"], serde_json::json!(["vendor/lib"]));
+    assert!(entry(&document, "excluded")["reason"].as_str().unwrap().contains("notes.local"), "{document}");
+    let text = w.integrate(&["--verify", "none"]);
+    assert!(text.stdout.contains("archivos ignorados que se perderían: .env"), "{}", text.stdout);
+
+    let run = w.integrate(&["--verify", "none", "--apply"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "done").starts_with("done: omitida: tiene archivos ignorados que se perderían"), "{}", run.stdout);
+    assert!(line_of(&run, "excluded").starts_with("excluded: omitida: tiene archivos ignorados"), "{}", run.stdout);
+    assert!(line_of(&run, "built").starts_with("built: limpiada"), "{}", run.stdout);
+
+    assert_eq!(fs::read_to_string(done.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(w.repo.git_in(&done.join("vendor").join("lib"), &["log", "-1", "--format=%s"]), "unpushed");
+    assert_eq!(fs::read_to_string(excluded.join("notes.local")).unwrap(), "only here\n");
+    assert!(w.repo.has_branch("done") && w.repo.has_branch("excluded"));
+    assert!(!built.exists() && !w.repo.has_branch("built"));
+}
+
+#[test]
+fn b1_after_an_integration_ignored_files_keep_the_worktree_as_a_warning() {
+    let w = world_ignoring(Some(PASSING), ".env\n");
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "f.txt", "f\n", "feature");
+    common::write_file(&feature.join(".env"), "SECRET=1\n");
+    let other = w.repo.add_worktree("other", "trunk");
+    w.repo.commit_file_in(&other, "o.txt", "o\n", "other");
+
+    let plan = w.integrate(&[]);
+    assert!(plan.stdout.contains("no se limpiará: tiene archivos ignorados que se perderían: .env"), "{}", plan.stdout);
+
+    let run = w.integrate(&["--apply", "--json"]);
+    // Integrated; the cleanup is a warning and the run goes on to the next branch.
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    let document = run.json();
+    assert_eq!(entry(&document, "feature")["result"], "integrated");
+    assert_eq!(entry(&document, "feature")["cleanup"], "blocked");
+    assert!(entry(&document, "feature")["cleanupDetail"].as_str().unwrap().contains(".env"), "{document}");
+    assert_eq!(entry(&document, "other")["cleanup"], "done");
+    assert_eq!(document["summary"]["warnings"], 1);
+
+    assert!(w.repo.dir.join("f.txt").is_file() && w.repo.dir.join("o.txt").is_file());
+    assert_eq!(fs::read_to_string(feature.join(".env")).unwrap(), "SECRET=1\n");
+    assert!(feature.is_dir() && w.repo.has_branch("feature"));
+    assert!(!other.exists());
+}
+
+#[test]
+fn b1_discard_ignored_is_explicit_lists_what_goes_and_never_deletes_a_nested_repository() {
+    let w = world_ignoring(None, ".env\n*.local\nvendor/\nbuild/\n");
+    let done = w.repo.add_worktree("done", "trunk");
+    common::write_file(&done.join(".env"), "SECRET=1\n");
+    common::write_file(&done.join("notes.local"), "notes\n");
+    let nested = w.repo.add_worktree("nested", "trunk");
+    nested_repository(&w, &nested.join("vendor").join("lib"));
+    // A repository is never regenerable, even in a directory with a regenerable name.
+    let disguised = w.repo.add_worktree("disguised", "trunk");
+    nested_repository(&w, &disguised.join("build"));
+
+    let plan = w.integrate(&["--verify", "none", "--discard-ignored", "--json"]);
+    let document = plan.json();
+    assert_eq!(column(&document, "action"), pairs(&[("done", "cleanup"), ("disguised", "skip"), ("nested", "skip"), ("trunk", "skip")]));
+    // Exactly what will be discarded, by name.
+    let reason = entry(&document, "done")["reason"].as_str().unwrap();
+    assert!(reason.contains("se descartan") && reason.contains(".env") && reason.contains("notes.local"), "{reason}");
+    assert!(entry(&document, "nested")["reason"].as_str().unwrap().contains("vendor/lib (repositorio anidado)"), "{document}");
+    assert!(entry(&document, "disguised")["reason"].as_str().unwrap().contains("build (repositorio anidado)"), "{document}");
+    // Without the flag even the plain ignored files block.
+    assert_eq!(entry(&w.integrate(&["--verify", "none", "--json"]).json(), "done")["action"], "skip");
+
+    let run = w.integrate(&["--verify", "none", "--discard-ignored", "--apply"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "done").starts_with("done: limpiada"), "{}", run.stdout);
+    assert!(!done.exists() && !w.repo.has_branch("done"));
+    for (worktree, repository) in [(&nested, nested.join("vendor").join("lib")), (&disguised, disguised.join("build"))] {
+        assert!(worktree.is_dir());
+        assert_eq!(w.repo.git_in(&repository, &["log", "-1", "--format=%s"]), "unpushed");
+    }
+    assert!(w.repo.has_branch("nested") && w.repo.has_branch("disguised"));
+}
+
+#[test]
+fn b1_the_base_checkout_config_can_name_more_regenerable_directories() {
+    let w = world_ignoring(Some(r#"{ "integrate": { "regenerable": ["out", "tools/cache"] } }"#), "out/\ntools/cache/\ncache/\n");
+    let done = w.repo.add_worktree("done", "trunk");
+    common::write_file(&done.join("out").join("a.bin"), "generated\n");
+    common::write_file(&done.join("tools").join("cache").join("x"), "generated\n");
+    // `cache` alone is not in the list: only the path `tools/cache` is.
+    let other = w.repo.add_worktree("other", "trunk");
+    common::write_file(&other.join("cache").join("kept"), "not declared regenerable\n");
+
+    let run = w.integrate(&["--verify", "none", "--apply"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "done").starts_with("done: limpiada"), "{}", run.stdout);
+    assert!(line_of(&run, "other").contains("omitida: tiene archivos ignorados que se perderían: cache/"), "{}", run.stdout);
+    assert!(!done.exists());
+    assert_eq!(fs::read_to_string(other.join("cache").join("kept")).unwrap(), "not declared regenerable\n");
+}
+
+#[test]
+fn b2_the_dirty_check_ignores_the_users_git_config_and_sees_hidden_index_flags() {
+    // The verifier's reproduction.
+    let w = world(None);
+    w.repo.commit_file("settings.json", "cfg\n", "settings");
+    w.repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    let wip = w.repo.add_worktree("wip", "trunk");
+    common::write_file(&wip.join("new-module.rs"), "work\n");
+    let tweak = w.repo.add_worktree("tweak", "trunk");
+    w.repo.git_in(&tweak, &["update-index", "--skip-worktree", "settings.json"]);
+    common::write_file(&tweak.join("settings.json"), "edit\n");
+    let assumed = w.repo.add_worktree("assumed", "trunk");
+    w.repo.git_in(&assumed, &["update-index", "--assume-unchanged", "settings.json"]);
+    common::write_file(&assumed.join("settings.json"), "other edit\n");
+    // The integrate path: a branch with commits and an untracked draft.
+    let draft = w.repo.add_worktree("draft", "trunk");
+    w.repo.commit_file_in(&draft, "d.txt", "d\n", "draft work");
+    common::write_file(&draft.join("draft.md"), "not committed\n");
+    let tips = [w.tip("wip"), w.tip("tweak"), w.tip("assumed"), w.tip("draft"), w.tip("trunk")];
+
+    let run = w.integrate(&["--verify", "none", "--apply"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "wip").starts_with("wip: omitida: con cambios sin commitear"), "{}", run.stdout);
+    assert!(line_of(&run, "draft").starts_with("draft: omitida: con cambios sin commitear"), "{}", run.stdout);
+    for branch in ["tweak", "assumed"] {
+        let line = line_of(&run, branch);
+        assert!(line.contains("omitida: con cambios ocultos por skip-worktree/assume-unchanged: settings.json"), "{}", run.stdout);
+    }
+
+    assert_eq!(fs::read_to_string(wip.join("new-module.rs")).unwrap(), "work\n");
+    assert_eq!(fs::read_to_string(tweak.join("settings.json")).unwrap(), "edit\n");
+    assert_eq!(fs::read_to_string(assumed.join("settings.json")).unwrap(), "other edit\n");
+    assert_eq!(fs::read_to_string(draft.join("draft.md")).unwrap(), "not committed\n");
+    assert_eq!(tips, [w.tip("wip"), w.tip("tweak"), w.tip("assumed"), w.tip("draft"), w.tip("trunk")]);
+    for branch in ["wip", "tweak", "assumed", "draft"] {
+        assert!(w.repo.has_branch(branch), "{branch} was deleted");
+    }
+}
+
+#[test]
+fn b2_hidden_changes_in_the_base_worktree_refuse_the_run() {
+    let w = world(None);
+    w.repo.commit_file("settings.json", "cfg\n", "settings");
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "settings.json", "from the branch\n", "feature changes settings");
+    w.repo.git(&["update-index", "--skip-worktree", "settings.json"]);
+    common::write_file(&w.repo.dir.join("settings.json"), "local edit hidden from git status\n");
+    let base_before = w.tip("trunk");
+
+    let plan = w.integrate(&["--verify", "none"]);
+    assert!(plan.stdout.contains("--apply se negará a empezar") && plan.stdout.contains("skip-worktree"), "{}", plan.stdout);
+
+    let run = w.integrate(&["--verify", "none", "--apply"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert!(run.stderr.contains("settings.json") && run.stderr.contains("skip-worktree"), "{}", run.stderr);
+    assert_eq!(w.tip("trunk"), base_before);
+    assert_eq!(fs::read_to_string(w.repo.dir.join("settings.json")).unwrap(), "local edit hidden from git status\n");
+    assert!(feature.is_dir() && w.repo.has_branch("feature"));
+}
+
+#[test]
+fn b3_a_temporary_worktree_that_git_registered_before_failing_is_removed() {
+    let w = world(Some(PASSING));
+    let scratch = w.repo.add_worktree("scratch", "trunk");
+    w.repo.commit_file_in(&scratch, "loose.txt", "loose\n", "loose work");
+    w.repo.git(&["branch", "loose", "scratch"]);
+    w.repo.git(&["worktree", "remove", path_arg(&scratch)]);
+    w.repo.git(&["branch", "-f", "scratch", "trunk"]);
+    w.repo.git(&["branch", "-d", "scratch"]);
+    // From here on every checkout "fails": git creates and registers the worktree, then
+    // reports the hook's failure.
+    let hook = w.repo.dir.join(".git").join("hooks").join("post-checkout");
+    common::write_file(&hook, "#!/bin/sh\nexit 1\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (base_before, loose_before) = (w.tip("trunk"), w.tip("loose"));
+
+    let run = w.integrate(&["--apply", "--all-branches"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "loose").starts_with("loose: falló: no se pudo crear el worktree temporal"), "{}", run.stdout);
+    // Nothing of the tool's is left: not in git's list, not on disk, and the branch is free.
+    assert_eq!(w.worktree_paths().len(), 1, "{}", w.repo.git(&["worktree", "list"]));
+    assert_eq!(fs::read_dir(w.tool_tmp()).unwrap().count(), 0, "the temporary worktree was left behind");
+    assert_eq!((w.tip("trunk"), w.tip("loose")), (base_before, loose_before));
+    let status = w.sandbox.run(&["status", "--json", "--repo", path_arg(&w.repo.dir)]).json();
+    assert_eq!(entry(&status, "loose")["worktree"], Value::Null);
+}
+
+/// On Windows a directory that is some process's current directory cannot be deleted: git
+/// removes the files and its own registration and then fails on the directory itself.
+#[cfg(windows)]
+#[test]
+fn b3_a_removal_that_only_left_an_empty_directory_is_reported_as_what_it_is() {
+    let w = world(Some(PASSING));
+    let done = w.repo.add_worktree("done", "trunk");
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "f.txt", "f\n", "feature");
+    let hold = |dir: &Path| std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).current_dir(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut holders = [hold(&done), hold(&feature)];
+
+    let run = w.integrate(&["--apply"]);
+    for holder in &mut holders {
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    for (branch, verb) in [("done", "limpiada"), ("feature", "integrada en trunk")] {
+        let line = line_of(&run, branch);
+        assert!(line.contains(verb) && line.contains("quedó el directorio") && line.contains("bórralo a mano"), "{}", run.stdout);
+        assert!(!line.contains("la rama se conserva"), "{}", run.stdout);
+        assert!(!w.repo.has_branch(branch), "{branch} should have been deleted");
+    }
+    // What the report says is what is there: no registration, an empty directory.
+    assert_eq!(w.worktree_paths().len(), 1);
+    assert_eq!(fs::read_dir(&done).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&feature).unwrap().count(), 0);
+}
+
+#[test]
+fn dry_run_is_accepted_as_the_explicit_form_of_the_default() {
+    let w = world(Some(PASSING));
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "f.txt", "f\n", "feature");
+    let before = w.repo.snapshot(&[w.repo.dir.as_path(), feature.as_path()]);
+
+    let implicit = w.integrate(&[]);
+    let explicit = w.integrate(&["--dry-run"]);
+    assert_eq!(explicit.code, 0, "{}", explicit.stderr);
+    assert_eq!(explicit.stdout, implicit.stdout);
+    assert_eq!(w.integrate(&["--dry-run", "--json"]).json()["applied"], false);
+
+    for args in [["--dry-run", "--apply"], ["--apply", "--dry-run"]] {
+        let both = w.integrate(&args);
+        assert_eq!(both.code, 2, "{args:?}");
+        assert_eq!(both.stdout, "");
+        assert!(both.stderr.contains("--dry-run") && both.stderr.contains("--apply"), "{}", both.stderr);
+    }
+    assert_eq!(before, w.repo.snapshot(&[w.repo.dir.as_path(), feature.as_path()]));
+}
+
+#[test]
+fn an_ignored_file_in_the_base_worktree_is_never_overwritten_by_a_branch_that_tracks_it() {
+    for strategy in ["merge", "rebase"] {
+        let w = world_ignoring(Some(PASSING), "local.cfg\n");
+        // The base worktree holds an ignored file; the branch commits a file of the same name.
+        common::write_file(&w.repo.dir.join("local.cfg"), "only in the base worktree\n");
+        let feature = w.repo.add_worktree("feature", "trunk");
+        common::write_file(&feature.join("local.cfg"), "from the branch\n");
+        w.repo.git_in(&feature, &["add", "-f", "local.cfg"]);
+        w.repo.git_in(&feature, &["commit", "-q", "-m", "track local.cfg"]);
+        let later = w.repo.add_worktree("later", "trunk");
+        w.repo.commit_dated(&later, "l.txt", "l\n", "later", "2030-01-01T12:00:00Z");
+        let (base_before, feature_before) = (w.tip("trunk"), w.tip("feature"));
+
+        let run = w.integrate(&["--apply", "--strategy", strategy]);
+        assert_eq!(run.code, 1, "{strategy}:\n{}\n{}", run.stdout, run.stderr);
+        let line = line_of(&run, "feature");
+        assert!(line.starts_with("feature: falló:") && line.contains("local.cfg") && line.contains("sobrescribiría"), "{}", run.stdout);
+        assert_eq!(line_of(&run, "later"), "later: no intentada");
+        assert_eq!(fs::read_to_string(w.repo.dir.join("local.cfg")).unwrap(), "only in the base worktree\n");
+        assert_eq!((w.tip("trunk"), w.tip("feature")), (base_before, feature_before));
+        assert!(feature.is_dir() && w.repo.has_branch("feature"));
+    }
+}
+
+#[test]
+fn a_tag_named_like_the_base_does_not_break_the_run() {
+    for strategy in ["merge", "rebase"] {
+        let w = world(Some(PASSING));
+        let topic = w.repo.add_worktree("topic", "trunk");
+        w.repo.commit_file_in(&topic, "topic.txt", "t\n", "topic work");
+        // A tag called `trunk` on a commit that belongs to no branch.
+        w.repo.git(&["checkout", "-q", "--detach"]);
+        w.repo.commit_file("stray.txt", "stray\n", "only the tag reaches this");
+        w.repo.git(&["tag", "trunk"]);
+        w.repo.git(&["checkout", "-q", "refs/heads/trunk"]);
+        w.repo.git(&["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        w.repo.commit_file("b.txt", "2\n", "the base moves");
+
+        let run = w.integrate(&["--apply", "--strategy", strategy, "--base", "trunk"]);
+        assert_eq!(run.code, 0, "{strategy}:\n{}\n{}", run.stdout, run.stderr);
+        assert!(line_of(&run, "topic").contains("integrada en trunk"), "{}", run.stdout);
+        assert!(w.repo.dir.join("topic.txt").is_file() && w.repo.dir.join("b.txt").is_file());
+        assert!(!w.repo.dir.join("stray.txt").exists(), "the tag was used instead of the branch");
+        assert!(!topic.exists());
+    }
+}
+
+/// Rule change: a repository inside a regenerable directory is build output or a test fixture
+/// (this project's own tests leave them under `target`; `node_modules` holds git dependencies)
+/// and blocks nothing. Anywhere else a nested repository still keeps its worktree.
+#[test]
+fn a_nested_repository_inside_a_regenerable_directory_does_not_block_a_cleanup() {
+    let w = world_ignoring(Some(r#"{ "integrate": { "regenerable": ["scratch/.tmp"] } }"#), "target/\nnode_modules/\nscratch/.tmp/\nvendor/\n");
+    // Only ignored content: a fixture repository under `target`.
+    let fixtures = w.repo.add_worktree("fixtures", "trunk");
+    nested_repository(&w, &fixtures.join("target").join("fixtures").join("repo"));
+    // A git dependency, and a fixture under a directory the base config declares regenerable.
+    let dependencies = w.repo.add_worktree("dependencies", "trunk");
+    nested_repository(&w, &dependencies.join("node_modules").join("some-package"));
+    nested_repository(&w, &dependencies.join("scratch").join(".tmp").join("test-run").join("repo"));
+    // The same repository under an ignored directory that is not regenerable.
+    let vendored = w.repo.add_worktree("vendored", "trunk");
+    nested_repository(&w, &vendored.join("vendor").join("lib"));
+
+    let plan = w.integrate(&["--verify", "none", "--json"]);
+    assert_eq!(plan.code, 0, "{}", plan.stderr);
+    let document = plan.json();
+    assert_eq!(column(&document, "action"), pairs(&[("dependencies", "cleanup"), ("fixtures", "cleanup"), ("trunk", "skip"), ("vendored", "skip")]));
+    assert_eq!(entry(&document, "fixtures")["nestedRepositories"], serde_json::json!([]));
+    assert_eq!(entry(&document, "vendored")["nestedRepositories"], serde_json::json!(["vendor/lib"]));
+
+    // Elsewhere it still blocks, and `--discard-ignored` never deletes it.
+    let run = w.integrate(&["--verify", "none", "--discard-ignored", "--apply"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert!(line_of(&run, "fixtures").starts_with("fixtures: limpiada"), "{}", run.stdout);
+    assert!(line_of(&run, "dependencies").starts_with("dependencies: limpiada"), "{}", run.stdout);
+    assert!(line_of(&run, "vendored").contains("omitida") && line_of(&run, "vendored").contains("vendor/lib (repositorio anidado)"), "{}", run.stdout);
+
+    assert!(!fixtures.exists() && !dependencies.exists());
+    assert!(!w.repo.has_branch("fixtures") && !w.repo.has_branch("dependencies"));
+    assert_eq!(w.repo.git_in(&vendored.join("vendor").join("lib"), &["log", "-1", "--format=%s"]), "unpushed");
+    assert!(w.repo.has_branch("vendored"));
 }

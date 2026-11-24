@@ -9,6 +9,7 @@
 //! - [`base`]: which branch everything is compared against, and why.
 //! - [`status`]: every worktree and branch classified against the base.
 //! - [`verify`]: running the quick or full verification steps of a checkout.
+//! - [`ignored`]: what removing a worktree would delete without git mentioning it.
 //! - [`integrate`]: planning and applying the integration of branches into the base.
 //! - [`cli`]: the `aether-worktrees` command line.
 pub mod base;
@@ -16,6 +17,7 @@ pub mod cli;
 pub mod config;
 pub mod detect;
 pub mod git;
+pub mod ignored;
 pub mod integrate;
 pub mod status;
 pub mod verify;

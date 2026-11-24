@@ -95,6 +95,7 @@ fn main_worktree_branch(repo: &Path) -> Result<Option<String>, String> {
     if main.branch.is_some() || !main.bare {
         return Ok(main.branch);
     }
-    let head = git::run(&main.path, ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    Ok(head.success().then(|| head.stdout.trim().to_owned()).filter(|branch| !branch.is_empty()))
+    let head = git::run(&main.path, ["symbolic-ref", "--quiet", "HEAD"])?;
+    // The full ref, shortened by hand: `--short` turns ambiguous with a tag of the same name.
+    Ok(head.success().then(|| head.stdout.trim().strip_prefix("refs/heads/").map(str::to_owned)).flatten().filter(|branch| !branch.is_empty()))
 }

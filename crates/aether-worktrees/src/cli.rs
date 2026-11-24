@@ -16,24 +16,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
+
 const USAGE: &str = "\
 Uso:
   aether-worktrees status [--repo <dir>] [--base <rama>] [--json]
   aether-worktrees verify [--repo <dir>] [--quick | --full] [--list] [--json]
   aether-worktrees integrate [--repo <dir>] [--base <rama>] [--strategy merge|rebase]
                              [--verify quick|full|none] [--only <rama>]... [--all-branches]
-                             [--keep] [--apply] [--json]
+                             [--keep] [--discard-ignored] [--dry-run | --apply] [--json]
   aether-worktrees --help            (también `help`; cada comando acepta --help)
 ";
 
 const INTEGRATE_HELP: &str = "\
 aether-worktrees integrate [--repo <dir>] [--base <rama>] [--strategy merge|rebase]
                            [--verify quick|full|none] [--only <rama>]... [--all-branches]
-                           [--keep] [--apply] [--json]
+                           [--keep] [--discard-ignored] [--dry-run | --apply] [--json]
 
 Integra en la rama base las ramas que tienen commits pendientes y limpia las que ya están
-mergeadas, en orden seguro. Sin --apply es una simulación: muestra el plan y no cambia
-nada. --apply es la única confirmación; no hay preguntas.
+mergeadas, en orden seguro. Sin --apply es una simulación (--dry-run la pide de forma
+explícita): muestra el plan y no cambia nada. --apply es la única confirmación; no hay
+preguntas.
 
 Opciones:
   --repo <dir>       Cualquier directorio dentro de un checkout. Por defecto, el actual.
@@ -44,6 +46,10 @@ Opciones:
   --only <rama>      Solo esa rama; se puede repetir. Debe existir como rama local.
   --all-branches     Incluye las ramas locales que no tienen worktree.
   --keep             Integra, pero no elimina worktrees ni ramas.
+  --discard-ignored  Permite eliminar un worktree que tiene archivos ignorados por git fuera
+                     de los directorios regenerables. El plan lista lo que se descarta. Un
+                     repositorio anidado fuera de ellos sigue impidiendo la eliminación.
+  --dry-run          Simulación: es lo que se hace por defecto. No se combina con --apply.
   --apply            Ejecuta el plan.
   --json             Un único documento JSON en stdout.
   --help             Esta ayuda.
@@ -52,8 +58,10 @@ Qué se hace con cada rama:
   limpiar    Ya está mergeada (0 commits por delante): se elimina su worktree y su rama.
   integrar   Tiene commits que la base no tiene, su worktree está limpio y no hay nada en curso.
   omitir     No se toca: la rama base; la rama del worktree principal; un worktree con HEAD
-             separado, con cambios sin commitear, con una operación en curso, bloqueado o sin
-             directorio; el worktree desde el que se ejecuta la herramienta (para limpiarlo).
+             separado, con cambios sin commitear (también los ocultos por skip-worktree o
+             assume-unchanged), con una operación en curso, bloqueado o sin directorio; una
+             rama mergeada cuyo worktree tiene archivos ignorados que se perderían; el
+             worktree desde el que se ejecuta la herramienta (para limpiarlo).
   Por defecto solo cuentan las ramas con worktree; las demás quedan fuera sin --all-branches.
 
 Orden: primero las limpiezas, luego las ramas solo adelantadas, luego las desfasadas; en
@@ -68,23 +76,38 @@ Con --apply, por cada rama a integrar:
   4. Verificación en el worktree de la rama. Si falla, la ejecución se detiene: la base no
      cambia y la rama conserva la actualización del paso 2.
   5. Integración en el worktree de la base: merge con commit de merge (estrategia merge) o
-     avance rápido (estrategia rebase).
-  6. Limpieza, salvo con --keep: `git worktree remove` y `git branch -d`. Si falla es un
-     aviso; la integración se mantiene.
+     avance rápido (estrategia rebase). Antes se comprueba que la rama no añade un archivo
+     que ya existe, sin seguimiento o ignorado, en el worktree de la base; si lo hace, la
+     ejecución se detiene y la base no cambia.
+  6. Limpieza, salvo con --keep: `git worktree remove` y `git branch -d`. Si no se puede o
+     no se debe hacer es un aviso; la integración se mantiene.
+
+Archivos ignorados: `git worktree remove` borra sin avisar lo que git ignora (.gitignore,
+.git/info/exclude). Antes de eliminar un worktree se lista. Lo que está dentro de un
+directorio regenerable (target, node_modules, dist, build, .venv, venv, __pycache__, .next,
+.turbo, .cache, .pytest_cache, .mypy_cache, .gradle, más \"integrate.regenerable\" del
+checkout de la rama base) no impide nada, tampoco un repositorio git que esté ahí dentro
+(fixtures de tests, dependencias git): es salida de compilación. Cualquier otro archivo
+ignorado hace que el worktree NO se elimine: el plan lo dice y nombra las rutas, y solo
+--discard-ignored permite eliminarlo. Un repositorio git anidado fuera de un directorio
+regenerable (o un directorio regenerable que es él mismo un repositorio) lo impide siempre.
 
 Qué configuración manda: la del checkout de la rama base. De su .aether/project.json salen
-la estrategia y los pasos de verificación (o su detección), nunca del archivo de la rama que
-se integra. Los pasos se ejecutan en el worktree de la rama.
+la estrategia, los directorios regenerables y los pasos de verificación (o su detección),
+nunca del archivo de la rama que se integra. Los pasos se ejecutan en el worktree de la rama.
 
 --apply se niega a empezar si la rama base no está en ningún worktree, o si ese worktree
-tiene una operación en curso o cambios sin commitear en archivos versionados. Si no hay
-verificación configurada ni detectada y no se pidió --verify none, no integra nada (las
-limpiezas sí se hacen).
+tiene una operación en curso o cambios sin commitear en archivos versionados (también los
+ocultos por skip-worktree o assume-unchanged). Si no hay verificación configurada ni
+detectada y no se pidió --verify none, no integra nada (las limpiezas sí se hacen).
 
 Garantías: nunca hace push ni contacta con un remoto; nunca usa --force, `branch -D`,
 `reset --hard`, `clean` ni `stash`; nunca elimina una rama que git no considera mergeada;
-nunca integra ni elimina un worktree con cambios sin commitear. Los hooks de git se
-ejecutan con normalidad.
+nunca integra ni elimina un worktree con cambios sin commitear, y los busca sin depender de
+la configuración de git del usuario; nunca elimina un worktree con archivos ignorados fuera
+de los directorios regenerables salvo con --discard-ignored, y nunca uno con un repositorio
+anidado fuera de ellos. Lo que hay dentro de un directorio regenerable, repositorios
+incluidos, sí se borra con el worktree. Los hooks de git se ejecutan con normalidad.
 ";
 
 const STATUS_HELP: &str = "\
@@ -106,6 +129,9 @@ Estados:
   desfasada   commits por delante y la base ha avanzado        (JSON: diverged)
   Aparte, cada worktree indica si está con cambios sin commitear, si tiene una operación
   en curso (merge, rebase, cherry-pick, revert), si está bloqueado o si su directorio falta.
+  Los cambios se cuentan sin depender de la configuración de git: cada archivo sin
+  seguimiento, uno a uno, y también los archivos versionados que git no mira por estar
+  marcados skip-worktree o assume-unchanged (nota \"cambios ocultos\").
 
 Orden: la base, luego los worktrees, luego las ramas sin worktree; dentro de cada grupo
 por estado y después por nombre.
@@ -171,7 +197,7 @@ Todas las claves son opcionales; un archivo mal formado es un error, nunca se ig
 
   {
     \"base\": \"main\",
-    \"integrate\": { \"strategy\": \"merge\" },
+    \"integrate\": { \"strategy\": \"merge\", \"regenerable\": [\"out\", \".tmp\"] },
     \"verify\": {
       \"quick\": [ { \"run\": \"cargo check --lib --tests\", \"cwd\": \"src-tauri\" } ],
       \"full\":  [ { \"run\": \"cargo test --lib\", \"cwd\": \"src-tauri\" }, { \"run\": [\"npm\", \"test\"] } ],
@@ -183,6 +209,9 @@ Todas las claves son opcionales; un archivo mal formado es un error, nunca se ig
 
   base         Rama base del repositorio.
   strategy     \"merge\" (por defecto) o \"rebase\".
+  regenerable  Directorios (nombres o rutas relativas) cuyo contenido ignorado se puede
+               regenerar, además de los habituales: no impiden eliminar un worktree.
+               Solo cuenta la lista del checkout de la rama base.
   run          El comando: un texto que se separa por espacios (\"entre comillas dobles\" se
                conservan los espacios) o una lista de textos. Sin shell ni expansión.
   cwd          Directorio del paso, relativo al checkout; no puede salir de él.
@@ -273,7 +302,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
             Ok(Request::Verify { repo: flags.repo(), level, list: flags.has("--list"), json: flags.has("--json") })
         }
         _ => {
-            let flags = Flags::parse(rest, &["--repo", "--base", "--strategy", "--verify", "--only"], &["--all-branches", "--keep", "--apply", "--json"], &["--only"])?;
+            let flags = Flags::parse(rest, &["--repo", "--base", "--strategy", "--verify", "--only"], &["--all-branches", "--keep", "--discard-ignored", "--dry-run", "--apply", "--json"], &["--only"])?;
             let strategy = match flags.value("--strategy").as_deref() {
                 None => None,
                 Some("merge") => Some(Strategy::Merge),
@@ -293,7 +322,11 @@ fn parse(args: &[String]) -> Result<Request, String> {
                 only: flags.all("--only"),
                 all_branches: flags.has("--all-branches"),
                 keep: flags.has("--keep"),
+                discard_ignored: flags.has("--discard-ignored"),
             };
+            if flags.has("--dry-run") && flags.has("--apply") {
+                return Err("--dry-run y --apply no se pueden usar a la vez".to_owned());
+            }
             Ok(Request::Integrate { repo: flags.repo(), request, apply: flags.has("--apply"), json: flags.has("--json") })
         }
     }
@@ -397,6 +430,7 @@ fn status_json(checkout: &Path, base: &Base, entries: &[Entry]) -> Value {
                 "ahead": entry.ahead,
                 "behind": entry.behind,
                 "uncommittedChanges": entry.uncommitted,
+                "hiddenChanges": entry.hidden,
                 "dirty": entry.dirty(),
                 "operation": entry.operation.map(|operation| operation.token()),
                 "locked": entry.locked.is_some(),
@@ -429,6 +463,7 @@ fn status_table(base: &Base, entries: &[Entry]) -> String {
         let mut notes = Vec::new();
         notes.extend(entry.operation.map(|operation| format!("{} en curso", operation.token())));
         notes.extend(entry.locked.as_ref().map(|_| "bloqueado".to_owned()));
+        notes.extend((!entry.hidden.is_empty()).then(|| "cambios ocultos (skip-worktree/assume-unchanged)".to_owned()));
         notes.extend(entry.prunable.then(|| "directorio ausente".to_owned()));
         rows.push([
             branch,
@@ -757,9 +792,11 @@ fn result_line(result: &EntryResult, base: &str) -> String {
     match result.outcome {
         Outcome::Integrated => {
             let cleanup = match &result.cleanup {
-                Cleanup::Done if result.entry.worktree.is_some() => "; worktree y rama eliminados".to_owned(),
-                Cleanup::Done => "; rama eliminada".to_owned(),
+                Cleanup::Done | Cleanup::DoneWithNote(_) if result.entry.worktree.is_none() => "; rama eliminada".to_owned(),
+                Cleanup::Done => "; worktree y rama eliminados".to_owned(),
+                Cleanup::DoneWithNote(left) => format!("; worktree y rama eliminados; {left}"),
                 Cleanup::Kept(why) => format!("; se conservan worktree y rama ({why})"),
+                Cleanup::Blocked(why) => format!("; aviso: no se limpió: {why}"),
                 Cleanup::Failed(problem) => format!("; aviso: no se pudo limpiar: {problem}"),
                 Cleanup::None => String::new(),
             };
@@ -779,7 +816,7 @@ fn result_line(result: &EntryResult, base: &str) -> String {
 /// Counts per outcome, in the order of the summary line.
 fn summary_counts(report: &integrate::Report) -> [(&'static str, &'static str, usize); 8] {
     let count = |outcome: Outcome| report.results.iter().filter(|result| result.outcome == outcome).count();
-    let warnings = report.results.iter().filter(|result| result.outcome == Outcome::NotCleaned || matches!(result.cleanup, Cleanup::Failed(_))).count();
+    let warnings = report.results.iter().filter(|result| result.outcome == Outcome::NotCleaned || result.cleanup.is_warning()).count();
     [
         ("integrated", "integradas", count(Outcome::Integrated)),
         ("cleaned", "limpiadas", count(Outcome::Cleaned)),
@@ -824,6 +861,8 @@ fn integrate_json(plan: &integrate::Plan, report: Option<&integrate::Report>) ->
                 "verification": result.and_then(|result| result.verification.as_ref()).map(verify_report_json),
                 "cleanup": result.map_or("none", |result| result.cleanup.token()),
                 "cleanupDetail": result.and_then(|result| result.cleanup.detail()),
+                "ignoredFiles": entry.ignored,
+                "nestedRepositories": entry.nested,
             })
         })
         .collect();

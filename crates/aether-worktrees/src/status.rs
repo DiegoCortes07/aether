@@ -81,8 +81,12 @@ pub struct Entry {
     pub ahead: u64,
     /// Commits of the base this entry lacks.
     pub behind: u64,
-    /// Lines of `git status --porcelain`; `None` without a worktree or when its directory is gone.
+    /// Uncommitted changes: what `git status` reports (untracked files one by one) plus the
+    /// hidden ones. `None` without a worktree or when its directory is gone.
     pub uncommitted: Option<usize>,
+    /// Tracked files hidden from `git status` by skip-worktree or assume-unchanged; they are
+    /// counted in `uncommitted`.
+    pub hidden: Vec<String>,
     pub operation: Option<Operation>,
     /// `Some(reason)` when the worktree is locked; the reason may be empty.
     pub locked: Option<String>,
@@ -166,6 +170,7 @@ fn gather(repo: &Path, base: &Base, only: Option<&str>) -> Result<Vec<Entry>, St
             }
         };
         attached.extend(branch.clone());
+        let changes = if usable { local_changes(&worktree.path, true).ok() } else { None };
         entries.push(Entry {
             branch,
             head,
@@ -173,7 +178,8 @@ fn gather(repo: &Path, base: &Base, only: Option<&str>) -> Result<Vec<Entry>, St
             state: State::Merged,
             ahead: 0,
             behind: 0,
-            uncommitted: if usable { uncommitted_changes(&worktree.path) } else { None },
+            uncommitted: changes.as_ref().map(LocalChanges::total),
+            hidden: changes.map_or_else(Vec::new, |changes| changes.hidden),
             operation: git_dir.as_deref().and_then(operation_in_progress),
             locked: worktree.locked.clone(),
             prunable: !usable,
@@ -193,6 +199,7 @@ fn gather(repo: &Path, base: &Base, only: Option<&str>) -> Result<Vec<Entry>, St
                 ahead: 0,
                 behind: 0,
                 uncommitted: None,
+                hidden: Vec::new(),
                 operation: None,
                 locked: None,
                 prunable: false,
@@ -297,9 +304,66 @@ fn ahead_behind(repo: &Path, base_ref: &str, commit: &str) -> Result<(u64, u64),
     }
 }
 
-fn uncommitted_changes(worktree: &Path) -> Option<usize> {
-    let output = git::run(worktree, ["status", "--porcelain"]).ok()?;
-    output.success().then(|| output.stdout.lines().filter(|line| !line.trim().is_empty()).count())
+/// What a checkout holds that is not in a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalChanges {
+    /// Entries `git status` reports: staged, modified, deleted, unmerged and untracked files.
+    pub visible: usize,
+    /// Tracked files whose index entry tells git not to look at them (see [`hidden_changes`]).
+    pub hidden: Vec<String>,
+}
+
+impl LocalChanges {
+    pub fn total(&self) -> usize {
+        self.visible + self.hidden.len()
+    }
+}
+
+/// Counts the uncommitted changes of the checkout at `worktree`.
+///
+/// The answer never depends on the user's git configuration: untracked files are always asked
+/// for one by one (`status.showUntrackedFiles=no` would hide them) and submodules are never
+/// skipped. With `untracked` false only tracked files count, which is the question asked about
+/// the base worktree.
+pub fn local_changes(worktree: &Path, untracked: bool) -> Result<LocalChanges, String> {
+    let mode = if untracked { "--untracked-files=all" } else { "--untracked-files=no" };
+    Ok(LocalChanges { visible: status_entries(worktree, &[mode])?.len(), hidden: hidden_changes(worktree)? })
+}
+
+/// The records of `git status --porcelain -z <extra>` as `(XY, path)`, with nothing quoted.
+pub fn status_entries(worktree: &Path, extra: &[&str]) -> Result<Vec<(String, String)>, String> {
+    let mut args = vec!["status", "--porcelain", "-z", "--ignore-submodules=none"];
+    args.extend(extra);
+    let listing = git::stdout_of(worktree, &args)?;
+    let mut entries = Vec::new();
+    let mut records = listing.split('\0').filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        let Some((code, path)) = record.split_at_checked(2) else { continue };
+        // A rename or a copy is followed by one more record: the path it came from.
+        if code.contains(['R', 'C']) {
+            records.next();
+        }
+        entries.push((code.to_owned(), path.strip_prefix(' ').unwrap_or(path).to_owned()));
+    }
+    Ok(entries)
+}
+
+/// Tracked files that `git status` is told not to look at: index entries flagged
+/// assume-unchanged, and entries flagged skip-worktree whose file is present. Edits to them
+/// are invisible to git, so they count as changes that removing the worktree would lose.
+/// A skip-worktree entry with no file is what a sparse checkout looks like: nothing to lose.
+pub fn hidden_changes(worktree: &Path) -> Result<Vec<String>, String> {
+    let listing = git::stdout_of(worktree, &["ls-files", "-v", "-z"])?;
+    let mut hidden = Vec::new();
+    for record in listing.split('\0') {
+        let Some((tag, path)) = record.split_once(' ') else { continue };
+        let assume_unchanged = tag.chars().all(|letter| letter.is_ascii_lowercase());
+        let skip_worktree = tag.eq_ignore_ascii_case("s");
+        if assume_unchanged || (skip_worktree && fs::symlink_metadata(worktree.join(path)).is_ok()) {
+            hidden.push(path.to_owned());
+        }
+    }
+    Ok(hidden)
 }
 
 /// The git operation left unfinished in the checkout at `worktree`, if any.
