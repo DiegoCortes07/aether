@@ -5446,3 +5446,110 @@ fn a_git_failure_only_stops_the_same_question_about_the_same_folder() {
     assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\Fine", "args": ["status"]}))).is_none());
     assert!(failed.blocked(&call("read_file", serde_json::json!({"folder": "C:\\w\\Left"}))).is_none());
 }
+
+// ---- deep-session-audit S2, S6: the thread keeps its turns and the session it is reading ----------------------
+
+/// A direct-API provider that answers from a list and remembers every prompt.
+struct ApiSeq(Arc<Seq>);
+impl Provider for ApiSeq {
+    fn name(&self) -> &'static str { "openai-api" }
+    fn model(&self) -> String { "api-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> { self.0.run(prompt, stop, limits) }
+}
+
+fn history_of(prompt: &str) -> &str {
+    let start = prompt.rfind("<history>\n").expect("history");
+    &prompt[start..prompt.rfind("</history>").expect("history end")]
+}
+fn world_of(prompt: &str) -> &str {
+    let start = prompt.rfind("<world>\n").expect("world");
+    &prompt[start..prompt.rfind("</world>").expect("world end")]
+}
+
+#[test]
+fn a_direct_api_conversation_remembers_its_turns_in_memory_and_writes_none_to_disk() {
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    r.memory.aether_add_turn("user", "una misión antigua ya guardada", 5).unwrap();
+    let api = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
+        r#"{"say":"La sesión 32e4e75a hizo ocho commits."}"#.to_owned(), r#"{"say":"En esa misma sesión probó el lanzamiento."}"#.to_owned(), r#"{"say":"Empezamos de nuevo."}"#.to_owned(),
+    ])), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    r.aether.say("qué hizo la sesión 32e4e75a").unwrap();
+    r.aether.say("y en esa misma sesión, qué probó").unwrap();
+    let prompts = api.prompts.lock().unwrap().clone();
+    let second = history_of(&prompts[1]);
+    assert!(second.contains("qué hizo la sesión 32e4e75a") && second.contains("La sesión 32e4e75a hizo ocho commits."), "the turn before is the thread: {second}");
+    let (old, asked) = (second.find("una misión antigua ya guardada").expect("stored turns stay"), second.find("qué hizo la sesión").unwrap());
+    assert!(old < asked, "older stored turns come first: {second}");
+    assert!(!history_of(&prompts[0]).contains("qué hizo la sesión"), "a turn is not its own history");
+    let stored: Vec<String> = r.aether.history().into_iter().map(|turn| turn.text).collect();
+    assert_eq!(stored, ["una misión antigua ya guardada"], "nothing of an API conversation is written to disk");
+    // Forgetting the conversation forgets what was only in memory too.
+    r.aether.forget();
+    r.aether.say("hola otra vez").unwrap();
+    let third = api.prompts.lock().unwrap()[2].clone();
+    assert!(!history_of(&third).contains("32e4e75a"), "{}", history_of(&third));
+}
+
+const CLAUDE_AUDITED: &str = "32e4e75a-08da-411d-8d99-b72306a58ab3";
+const PI_OTHER: &str = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+fn index_reply(source: &str, id: &str) -> String {
+    serde_json::json!({"say": "Leo la sesión.", "calls": [{"tool": "session_read", "args": {"source": source, "sessionId": id, "view": "index"}}]}).to_string()
+}
+fn other_pi_session(r: &Rig) {
+    let records = [
+        serde_json::json!({"type":"session","id":PI_OTHER,"cwd":"C:\\w\\analizar-y-reducir"}),
+        serde_json::json!({"type":"message","id":"m1","message":{"role":"user","timestamp":1_795_485_827_000u64,"content":[{"type":"text","text":"Reduce la espera"}]}}),
+    ];
+    std::fs::write(r.folder.join("pi-other.jsonl"), records.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+}
+
+#[test]
+fn a_follow_up_is_about_the_session_the_thread_is_reading_not_the_one_the_radar_cursor_rests_on() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([index_reply("claude", CLAUDE_AUDITED), r#"{"say":"Hizo un commit."}"#.to_owned(), r#"{"say":"Probó el lanzamiento."}"#.to_owned()]);
+    r.aether.say("audita la sesión 32e4e75a de Claude Code").unwrap();
+    let first = r.prompts()[0].clone();
+    assert!(!first.contains("## Thread focus"), "nothing is in focus before a session is read");
+    // The radar cursor is on another session while the user follows up.
+    r.aether.say_scoped("en esa misma sesión y hasta el mismo corte, qué probó", false, Some("radar-1")).unwrap();
+    let prompt = r.prompts().last().unwrap().clone();
+    let world = world_of(&prompt);
+    let focus = world.find("## Thread focus").expect("the thread's focus is in the world");
+    assert!(world[focus..].contains(CLAUDE_AUDITED) && world[focus..].contains("\"source\":\"claude\""), "{}", &world[focus..]);
+    assert!(world.contains("## Selected session"), "the radar's selection is still shown as what it is");
+    assert!(world[focus..].contains("not the Selected session"), "{}", &world[focus..]);
+}
+
+#[test]
+fn another_session_read_without_the_user_naming_it_is_marked_and_the_focus_only_moves_when_the_user_names_one() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    other_pi_session(&r);
+    *r.seq.replies.lock().unwrap() = VecDeque::from([
+        index_reply("claude", CLAUDE_AUDITED), r#"{"say":"Hizo un commit."}"#.to_owned(),
+        index_reply("pi", PI_OTHER), r#"{"say":"Me desvié."}"#.to_owned(),
+        r#"{"say":"Sigo en la de Claude."}"#.to_owned(),
+        index_reply("pi", PI_OTHER), r#"{"say":"Ahora la de Gentle Shell."}"#.to_owned(),
+        r#"{"say":"Sigo en la de Gentle Shell."}"#.to_owned(),
+    ]);
+    r.aether.say("audita la sesión 32e4e75a de Claude Code").unwrap();
+    // The model drifts to another session on a follow-up that named none.
+    r.aether.say("en esa misma sesión, qué probó").unwrap();
+    let drift = r.prompts()[3].clone();
+    assert!(drift.contains("notThreadFocus") && drift.contains(CLAUDE_AUDITED), "the result says it is another session: {}", &drift[drift.rfind("<tool_results>\n").unwrap()..]);
+    r.aether.say("y qué más").unwrap();
+    let kept = r.prompts()[4].clone();
+    assert!(world_of(&kept)[world_of(&kept).find("## Thread focus").unwrap()..].contains(CLAUDE_AUDITED), "a drift does not move the focus");
+    // The user names the other session: now it is the focus, and its read carries no mark.
+    r.aether.say("ahora mira la sesión 0c1d2e3f4a5b").unwrap();
+    assert!(!r.prompts()[6].contains("notThreadFocus"), "{}", r.prompts()[6]);
+    r.aether.say("y qué más").unwrap();
+    let moved = r.prompts()[7].clone();
+    let world = world_of(&moved);
+    assert!(world[world.find("## Thread focus").unwrap()..].contains(PI_OTHER) && !world.contains(CLAUDE_AUDITED), "{world}");
+}

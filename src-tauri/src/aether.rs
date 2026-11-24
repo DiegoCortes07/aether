@@ -45,6 +45,7 @@ pub(crate) mod dispatch;
 pub(crate) mod edit;
 mod read_progress;
 mod failed_git;
+mod thread;
 
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4).
@@ -376,6 +377,8 @@ pub struct Aether {
     /// Which conversation this instance reads and writes. Unset = the desktop's own (`aether_turns`), for good: only a
     /// bound instance (the terminal client) may switch to another conversation of its family (`conversation.rs`).
     conversation: Mutex<Option<conversation::Bound>>,
+    /// What each conversation keeps while the client runs: direct-API turns and the session it is reading.
+    thread: thread::State,
     /// Engram access; writes require a frozen client and typed Pending approval. None opens no socket.
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
@@ -900,7 +903,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -988,7 +991,11 @@ impl Aether {
 
     fn publish_turn_say(&self, text: String, is_final: bool, save_transcript: bool) {
         if save_transcript { self.publish_say(text, is_final); }
-        else if !text.is_empty() { self.emit(AetherEvent::Say { text, is_final }); }
+        else if !text.is_empty() {
+            // Never on disk (docs/aether-providers.md); in memory, so the next turn knows what this one answered.
+            if is_final { self.thread.add_turn(self.conversation_key().as_ref(), "aether", &text, crate::collector::now_ms()); }
+            self.emit(AetherEvent::Say { text, is_final });
+        }
     }
 
     fn publish_say(&self, text: String, is_final: bool) {
@@ -1014,6 +1021,7 @@ impl Aether {
         self.drop_pending();
         self.ledger.clear();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
+        self.thread.clear(self.conversation_key().as_ref());
         self.emit(AetherEvent::Cleared);
     }
 
@@ -1297,8 +1305,12 @@ impl Aether {
         *self.delegation_reason.lock().unwrap() = None;
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let key = self.conversation_key();
-        let history: Vec<(String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
-            .into_iter().map(|t| (t.role, t.text)).collect();
+        // The stored turns and the ones a direct-API engine left in memory, in the order they were said.
+        let mut turns: Vec<(u64, String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), HISTORY_TURNS)).unwrap_or_default()
+            .into_iter().map(|t| (t.ts, t.role, t.text)).collect();
+        turns.extend(self.thread.turns(key.as_ref()));
+        turns.sort_by_key(|(ts, ..)| *ts);
+        let history: Vec<(String, String)> = turns.into_iter().map(|(_, role, text)| (role, text)).collect();
         // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
         let save_transcript = !engine.is_direct_api();
         if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
@@ -1309,6 +1321,8 @@ impl Aether {
                     *self.current_turn_id.lock().unwrap() = m.conversation_last_user_turn_id(conv).ok().flatten();
                 }
             }
+        } else {
+            self.thread.add_turn(key.as_ref(), "user", &user, crate::collector::now_ms());
         }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, voice, save_transcript, limit, &history, session_id, &engine) {
@@ -1576,7 +1590,8 @@ impl Aether {
         let mut sticky: Option<&'static str> = None;
         let snapshot = self.snapshot.get();
         let events = self.assistant.events();
-        let world = format!("{}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
+        let focus = self.thread.focus(self.conversation_key().as_ref()).map(|focus| focus.text()).unwrap_or_default();
+        let world = format!("{}{}{focus}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms()));
         let digest = self.prior_tool_digest();
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         for step in 1..=max_steps {
@@ -1744,6 +1759,7 @@ impl Aether {
                 };
                 match outcome {
                     ToolOutcome::Result(mut text) => {
+                        if call.tool == "session_read" { text = self.note_focus(call, user, session_id, text); }
                         if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
                             let tool = clean(&call.tool, 40);
                             unrun.retain(|(t, _)| *t != tool);
@@ -1789,6 +1805,35 @@ impl Aether {
             }
         }
         Ok(finish("No llegué a una conclusión."))
+    }
+
+    /// Keeps the thread's focus (deep-session-audit S2). The first session a conversation reads is the one it is
+    /// investigating. A read of another session moves the focus only when the user's words name it; otherwise the
+    /// result says it is not the session in focus, so its evidence is never mixed in unannounced.
+    fn note_focus(&self, call: &Call, user: &str, selected: Option<&str>, text: String) -> String {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else { return text };
+        let Some(read) = thread::Focus::of_read(call, &value) else { return text };
+        let key = self.conversation_key();
+        let Some(current) = self.thread.focus(key.as_ref()) else {
+            self.thread.set_focus(key.as_ref(), read);
+            return text;
+        };
+        if current.same(&read) {
+            // The full id replaces the short tag a first read may have used.
+            if read.session_id.len() > current.session_id.len() { self.thread.set_focus(key.as_ref(), read); }
+            return text;
+        }
+        let project = self.assistant.events().into_iter().rev()
+            .find(|e| e.session_id.rsplit(':').next().is_some_and(|id| id == read.session_id || id.ends_with(&read.session_id)))
+            .and_then(|e| e.project);
+        if read.named(user, &current, project.as_deref(), selected) {
+            self.thread.set_focus(key.as_ref(), read);
+            return text;
+        }
+        value["notThreadFocus"] = serde_json::json!(format!(
+            "This is NOT the session this conversation is investigating ({} {}), and the user did not name this one. If you use anything from it, say which session it is and why you read it; for the question asked, read the session in focus.",
+            current.source, current.session_id));
+        value.to_string()
     }
 
     /// Tells the screen which engine answered when it changed, or whenever it was a hop (with the reason).

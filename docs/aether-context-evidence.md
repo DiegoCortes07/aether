@@ -31,3 +31,10 @@ Engram is already wired into the production shared engine. Its canonical project
 `aether::response::tests::terminal_only_and_context_tools_have_different_evidence_for_the_same_answer` holds the answer string fixed while changing the consulted evidence. A terminal-only fixture has no memory/project claims; memory plus derived evidence, original session pages and project metadata have distinct source labels and partial states. End-to-end memory fixtures exercise real engine turns with stubbed Engram, an ephemeral Git repository and successful/refused file reads. They also check that the next casual turn cannot inherit sources.
 
 These fixtures establish different evidence boundaries and a deterministic traceability improvement. They do not measure statistical answer-quality gains from an LLM, establish freshness of old memories, or prove that the model covered every user request. Natural synthesis follows the revised prompt; the engine-owned source footer is deterministic.
+## Thread focus: the session a conversation is reading
+
+The radar selection that travels with a message is where the cursor rests, not what the conversation is about. Once a turn reads a session with `session_read`, that session (its source and id) is the conversation's **focus**: every later prompt carries a `## Thread focus` block next to `## Selected session`, and the rules tell the model that a follow-up («en esa misma sesión», «hasta el mismo corte») means the focus.
+
+- The focus moves only when the user's own words name another session: a fragment of its id (six characters or more), the folder it works in, its harness when that is a different one (Claude, Codex, Gentle Shell, Antigravity, OpenCode), or «la seleccionada» when the radar is on it.
+- A read of another session that the user did not name does not move the focus, and its result carries `notThreadFocus`: the model has to say which session that evidence is from before using it.
+- The focus lives in the running client, per conversation. Clearing the conversation clears it.
