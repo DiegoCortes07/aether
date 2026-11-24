@@ -181,14 +181,19 @@ pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Val
     body
 }
 
+/// Internal error distinguishing DeepSeek JSON-mode empty content (retryable once per DeepSeek docs) from fatal errors.
+enum EmptyContent { Empty, Err(AssistantError) }
+
 /// Reads an answer: the content, never the reasoning; blank content (JSON mode's way of saying "that was not
 /// JSON") is an error. Returns the text and the usage.
 pub fn parse_answer(body: &str) -> Result<(String, Usage), AssistantError> {
-    parse_answer_with_usage(body).map(|(content, usage, _)| (content, usage))
+    parse_answer_with_usage(body)
+        .map(|(content, usage, _)| (content, usage))
+        .map_err(|e| match e { EmptyContent::Empty => invalid(), EmptyContent::Err(err) => err })
 }
 
-fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, Reported), AssistantError> {
-    let v: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, Reported), EmptyContent> {
+    let v: Value = serde_json::from_str(body).map_err(|_| EmptyContent::Err(invalid()))?;
     let choice = &v["choices"][0];
     let message = &choice["message"];
     let finish = choice["finish_reason"].as_str();
@@ -197,14 +202,16 @@ fn parse_answer_with_usage(body: &str) -> Result<(String, Usage, Reported), Assi
         || (!tool_calls.is_null() && !tool_calls.as_array().is_some_and(Vec::is_empty))
         || !message["function_call"].is_null()
     {
-        return Err(fail("tool_use", "DeepSeek intentó usar una herramienta nativa; se descartó la respuesta"));
+        return Err(EmptyContent::Err(fail("tool_use", "DeepSeek intentó usar una herramienta nativa; se descartó la respuesta")));
     }
     match finish {
         Some("stop") => {}
-        Some("length") => return Err(fail("truncated", "DeepSeek alcanzó su límite de generación antes de completar la respuesta")),
-        _ => return Err(invalid()),
+        Some("length") => return Err(EmptyContent::Err(fail("truncated", "DeepSeek alcanzó su límite de generación antes de completar la respuesta"))),
+        _ => return Err(EmptyContent::Err(invalid())),
     }
-    let content = message["content"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(invalid)?;
+    let Some(content) = message["content"].as_str().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Err(EmptyContent::Empty);
+    };
     let (usage, reported) = parse_usage(&v["usage"]);
     Ok((content.to_owned(), usage, reported))
 }
@@ -333,13 +340,26 @@ impl DeepseekProvider {
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         std::thread::spawn(move || {
             let started = Instant::now();
-            let result = (|| {
+            // DeepSeek JSON mode occasionally returns empty content with finish_reason="stop"; retry once automatically
+            // (only before any content delta was emitted and while time remains).
+            let attempt = || -> Result<Answer, EmptyContent> {
                 if streaming {
-                    let resp = send_request(&url, &key, &body, timeout, "text/event-stream")?;
+                    let resp = send_request(&url, &key, &body, timeout, "text/event-stream").map_err(EmptyContent::Err)?;
                     return sse::consume(resp.into_reader(), cap, |chunk| tx.send(Update::Content(chunk)).map_err(|_| cancelled()));
                 }
-                parse_answer_with_usage(&post(&url, &key, &body, timeout, cap)?)
-            })();
+                let raw = post(&url, &key, &body, timeout, cap).map_err(EmptyContent::Err)?;
+                parse_answer_with_usage(&raw)
+            };
+            let result = match attempt() {
+                Ok(ans) => Ok(ans),
+                Err(EmptyContent::Empty) if started.elapsed() < timeout => match attempt() {
+                    Ok(ans) => Ok(ans),
+                    Err(EmptyContent::Empty) => Err(invalid()),
+                    Err(EmptyContent::Err(e)) => Err(e),
+                },
+                Err(EmptyContent::Empty) => Err(invalid()),
+                Err(EmptyContent::Err(e)) => Err(e),
+            };
             let _ = tx.send(Update::Finished(result.map(|answer| (answer, started.elapsed().as_millis() as u64))));
         });
         // Wait in short slices so a cancel is noticed at once; the request thread ends by itself at the timeout.
@@ -871,6 +891,46 @@ mod tests {
         assert_eq!(high.with_model("deepseek-v4-pro").unwrap().effort(), Some("high".to_owned()), "v4-pro accepts it too");
         assert_eq!(high.with_model("not-in-the-table").unwrap().effort(), None, "a model without a table entry has no efforts: dropped, never sent");
         assert_eq!(high.with_model("deepseek-v4-pro").unwrap().model(), "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn empty_json_mode_content_retries_once_and_succeeds() {
+        let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr().to_ip().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for mut rq in http.incoming_requests() {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(rq.as_reader(), &mut text);
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = if n == 0 {
+                    r#"{"choices":[{"finish_reason":"stop","message":{"content":""}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#
+                } else {
+                    r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"say\":\"ok\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+                };
+                let mut resp = tiny_http::Response::from_string(body).with_status_code(200);
+                resp.add_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+                let _ = rq.respond(resp);
+            }
+        });
+        let p = DeepseekProvider::with_base(&base, key(), Arc::new(SpendLog::new()));
+        let reply = run(&p, PROMPT).unwrap();
+        assert_eq!(reply.response, r#"{"say":"ok"}"#);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "must retry once after empty JSON-mode content");
+    }
+
+    #[test]
+    fn sse_done_without_trailing_blank_line_still_completes() {
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"say\\\":\\\"ok\\\"}\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n"
+        );
+        let mut chunks = Vec::new();
+        let (text, _, _) = super::sse::consume(sse_body.as_bytes(), 16 * 1024, |c| { chunks.push(c); Ok(()) }).ok().expect("DONE at EOF without trailing blank line should succeed");
+        assert_eq!(text, r#"{"say":"ok"}"#);
+        assert_eq!(chunks.concat(), r#"{"say":"ok"}"#);
     }
 }
 
