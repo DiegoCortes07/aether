@@ -367,6 +367,24 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 
    **A mission with no commit and no diff is never reported as finished work.** Its report opens with «sin cambios» and then says what was observed («Misión «slug» con X: sin cambios. Lo observado: el agente terminó; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar.»). In the terminal UI, the card of a session that closes its turn in such a worktree is amber and reads «○ X cerró su turno sin cambios», with «la misión sigue en <commit>: sin commits ni diff, nada que revisar ni integrar» under it, instead of the gold «✔ X terminó su tarea». An uncommitted file already counts as a change. Changes that cannot be read are never said as "no changes". Only missions of the current run are known this way; any other folder keeps the ordinary card.
 
+## A mission ends ready to integrate, and says so
+
+Every mission is told how to leave its work, in AETHER's own fixed words (the model writes none of them):
+
+- A mission with a handoff file gets a `## finish` section after `acceptance`: commit everything on the branch in small Conventional Commits, run the project's verification and leave it green (the steps of `.aether/project.json` when the repository has one: `verify.quick` while working, `verify.full` at the end; otherwise the project's tests), integrate and publish nothing, and close the answer with one line: `RAMA LISTA PARA INTEGRAR: sí`, `RAMA LISTA PARA INTEGRAR: no` plus what is missing, or `SIN CAMBIOS` plus the reason.
+- A mission typed straight into the agent gets the same as one closing line after its task («Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto …»). It is part of the task the confirmation card shows, so what is approved is what is typed. A task too long to hold it is typed as it is.
+
+The final report then says whether the branch can be integrated as it stands, read with the generic tool's own facts (the crate `aether-worktrees`, the same reading `aether-worktrees status` gives against the branch the mission started from):
+
+| State of the mission's branch | The report says |
+| --- | --- |
+| Commits of its own, clean tree | «Lista para integrar en main: 2 commits, árbol limpio. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar» |
+| Uncommitted or untracked files | «No está lista para integrar: tiene 1 cambio sin commitear; falta hacer commit.» |
+| A merge or rebase left half-way | «No está lista para integrar: tiene una operación de git a medias en su worktree.» |
+| No commit and no diff | the report opens with «sin cambios» (above) and says nothing about integrating |
+
+AETHER never claims a verification it did not run: the gate is `aether-worktrees integrate`, which runs the project's verification on each branch before integrating it and is the tool to integrate missions and any other worktree (`docs/aether-worktrees.md`). `/merge` and `/discard` keep working as before for a single mission.
+
 ## Decisions and limits
 
 - **Interactive, not headless.** ADR-09 is open and recommends headless. This feature runs the interactive agent in the ConPTY host because that is what was asked for. As a result:

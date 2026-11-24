@@ -40,7 +40,8 @@ fn autonomy_slice_handoff_has_bounded_rust_fields() {
     assert_eq!(md.matches("- lib.rs\n").count(), 1);
     assert!(!md.contains("FILE_CONTENT_NOT_METADATA"));
     assert!(!md.contains("failed.rs"));
-    assert!(md.len() <= 8192);
+    // The fixed closing section is AETHER's and does not count against the limit of what the turn contributed.
+    assert!(md.len() <= 8192 + "## finish\n\n\n\n".len() + FINISH.len());
     let partial = md.split_once("## partial_diff\n\n").unwrap().1.trim_end_matches('\n');
     assert!(partial.len() <= 4096 && partial.contains("[truncado]"));
     assert!(Handoff::build(brief("ok"), &m, id, &project, Some((Path::new(".env"), "secret"))).is_err());
@@ -85,4 +86,26 @@ fn autonomy_slice_store_refuses_invalid_ids_in_tree_and_overwrites() {
     assert_eq!(path, base.join("aether/handoffs/abc123.md"));
     assert!(store.write(&project, "abc123", &handoff).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), handoff.markdown());
+}
+
+#[test]
+fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
+    let project = fixture();
+    fs::create_dir_all(&project).unwrap();
+    let md = Handoff::build_unrecorded(brief("arregla el menú"), &project, None).unwrap().markdown().to_owned();
+    // AETHER's own section, after what the model wrote and before the turn's evidence.
+    let (before, rest) = md.split_once("## finish\n\n").expect("the finish section");
+    assert!(before.contains("## acceptance\n") && rest.contains("## files_read\n"), "{md}");
+    let finish = rest.split_once("\n\n## ").unwrap().0;
+    assert_eq!(finish, FINISH);
+    for part in ["Haz commit de todo tu trabajo en esta rama", "Conventional Commits", "Ejecuta la verificación del proyecto y déjala en verde",
+        "`.aether/project.json`", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS"] {
+        assert!(finish.contains(part), "{part} missing from: {finish}");
+    }
+    // A brief at its largest still fits: the closing words never push a handoff over its limit.
+    assert!(Handoff::build_unrecorded(brief(&"á ".repeat(5000)), &project, None).is_ok());
+    // Nothing in it reads as a dangerous instruction to the launch gate.
+    assert!(matches!(crate::assistant::policy::danger(&md), crate::assistant::policy::Danger::None), "the handoff must not ask for the danger phrase");
+    assert!(matches!(crate::assistant::policy::danger(FINISH_LINE), crate::assistant::policy::Danger::None));
+    fs::remove_dir_all(&project).unwrap();
 }

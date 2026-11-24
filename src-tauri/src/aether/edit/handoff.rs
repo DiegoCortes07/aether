@@ -8,6 +8,15 @@ use std::path::{Path, PathBuf};
 const MAX_DIFF: usize = 4 * 1024;
 const MAX_HANDOFF: usize = 8 * 1024;
 const CLIPPED: &str = "\n[truncado]";
+/// How every mission must leave its work, in AETHER's own fixed words (the model writes none of it): committed, verified
+/// and said in one line, so its branch can be integrated with `aether-worktrees integrate` without guessing.
+pub(crate) const FINISH: &str = "Deja la rama lista para integrar antes de dar la tarea por terminada:\n\
+- Haz commit de todo tu trabajo en esta rama, en commits pequeños con mensajes Conventional Commits. No dejes cambios sin commitear.\n\
+- Ejecuta la verificación del proyecto y déjala en verde: los pasos de `.aether/project.json` si existe (`verify.quick` mientras trabajas, `verify.full` al final); si no, las pruebas del proyecto. Di qué comando ejecutaste y su resultado.\n\
+- No integres la rama ni publiques nada: de eso se encarga el usuario.\n\
+- Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.";
+/// The same, short enough to follow a task typed straight into the agent (a mission with no handoff file).
+pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto (`.aether/project.json` si existe) y cierra con una línea: RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
 
 /// The fields the model writes, in the order of the handoff; `files_read` and `partial_diff` are Rust's.
 const FIELDS: [&str; 6] = ["objective", "context", "constraints", "format", "plan", "acceptance"];
@@ -125,6 +134,10 @@ impl Handoff {
         ] {
             section(&mut markdown, name, &text, 480);
         }
+        // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
+        let before = markdown.len();
+        section(&mut markdown, "finish", FINISH, FINISH.len());
+        let finish = markdown.len() - before;
         let files = paths.into_iter().map(|path| format!("- {path}\n")).collect::<String>();
         section(&mut markdown, "files_read", &files, 960);
         let diff = match partial_diff {
@@ -132,7 +145,8 @@ impl Handoff {
             None => "",
         };
         section(&mut markdown, "partial_diff", diff, MAX_DIFF);
-        if markdown.len() > MAX_HANDOFF { return Err("handoff demasiado grande".into()); }
+        // The limit is on what the model and the turn contributed; the fixed closing section does not count against it.
+        if markdown.len() - finish > MAX_HANDOFF { return Err("handoff demasiado grande".into()); }
         Ok(Self(markdown))
     }
 

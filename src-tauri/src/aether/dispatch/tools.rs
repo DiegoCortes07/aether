@@ -90,6 +90,13 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
     (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())
 }
 
+/// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
+pub(super) fn with_finish(task: String) -> String {
+    let line = crate::aether::edit::handoff::FINISH_LINE;
+    if task.is_empty() || task.contains(line) || task.chars().count() + 1 + line.chars().count() > crate::aether::FIRST_TASK_CHARS { return task; }
+    format!("{task} {line}")
+}
+
 fn plan_refusal(why: &str) -> String {
     if why.contains("ningún commit") { return format!("{why}: haz un commit inicial (git commit) y vuelve a pedirlo"); }
     format!("{why}; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo")
@@ -168,6 +175,34 @@ fn mission_changes(plan: &worktree::Plan) -> (String, bool) {
     match diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop) {
         Ok(d) => (diff::summary(&d, &plan.commit_base, SUMMARY_FILES), d.is_empty()),
         Err(why) => (format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)), false),
+    }
+}
+
+/// Whether the mission's branch can be integrated as it stands, read with the generic tool's own facts (the crate
+/// `aether-worktrees`: what `aether-worktrees status` shows), against the branch the mission started from. AETHER does
+/// not run the project's verification here: `aether-worktrees integrate` runs it before integrating.
+fn readiness(plan: &worktree::Plan) -> String {
+    use aether_worktrees::{base, status};
+    let facts = base::resolve(&plan.repo, plan.source_branch.as_deref(), None)
+        .and_then(|base| status::of_branch(&plan.repo, &base, &plan.branch).map(|entry| (base, entry)));
+    let (base, entry) = match facts {
+        Ok((base, Some(entry))) => (base, entry),
+        Ok((_, None)) => return "No pude leer el estado de la rama: ya no existe.".to_owned(),
+        Err(why) => return format!("No pude leer si la rama está lista para integrar: {}.", clean(&why, 160)),
+    };
+    let pending = entry.uncommitted.unwrap_or(0);
+    if entry.operation.is_some() {
+        "No está lista para integrar: tiene una operación de git a medias en su worktree.".to_owned()
+    } else if pending > 0 {
+        format!("No está lista para integrar: tiene {pending} {} sin commitear; falta hacer commit.", if pending == 1 { "cambio" } else { "cambios" })
+    } else if entry.ahead == 0 {
+        format!("No hay nada que integrar: la rama no tiene commits que {} no tenga.", clean(&base.branch, 60))
+    } else {
+        let behind = if entry.behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(&base.branch, 60), entry.behind, if entry.behind == 1 { "commit" } else { "commits" }) } else { String::new() };
+        format!(
+            "Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md).",
+            clean(&base.branch, 60), entry.ahead, if entry.ahead == 1 { "commit" } else { "commits" },
+        )
     }
 }
 
@@ -341,6 +376,9 @@ impl Aether {
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
         let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
+        // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
+        // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
+        let task = if brief.is_none() { with_finish(task) } else { task };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
@@ -490,14 +528,17 @@ impl Aether {
                 say(format!("Misión «{}» con {}: {}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40), verdict.describe()));
                 return;
             }
+            let merged_already = merged.is_some();
             let integrated = match merged {
                 Some(commit) => format!("su rama se integró en tu árbol con tu /merge (commit {})", short(&commit)),
                 None => "nada se integró en tu árbol".to_owned(),
             };
             let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
             let (changes, unchanged) = mission_changes(&m.plan);
+            // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
+            let ready = if unchanged || merged_already { String::new() } else { format!(" {}", readiness(&m.plan)) };
             say(format!(
-                "Misión «{}» con {}: {}{ran} Rama {} en {}; {integrated}.",
+                "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), settle_headline(&verdict, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
         });

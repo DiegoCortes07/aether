@@ -386,7 +386,7 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     let AetherEvent::Confirm { parts, .. } = r.aether.launch_approval().unwrap().card else { unreachable!() };
     let [plan, sent] = parts.as_slice() else { panic!("{parts:?}") };
     assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("crear un worktree aislado en ") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
-    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == task && sent.label.starts_with("Tarea para "), "{sent:?}");
+    assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == format!("{task} {}", crate::aether::edit::handoff::FINISH_LINE) && sent.label.starts_with("Tarea para "), "{sent:?}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(r.t.root.join("proj-worktrees").exists());
     assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"gpt-6.2-astra\")/None/None"));
@@ -1073,7 +1073,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     let q = r.aether.say("que un agente arregle el CSS del menú en proj").unwrap().reply;
     let worktree = r.t.root.join("proj-worktrees").join("menu-css");
     assert!(q.starts_with("Para esto necesito tu OK: voy a crear un worktree aislado en "), "{q}");
-    for part in [worktree.to_string_lossy().as_ref(), "rama aether/menu-css-", "los cambios sin commitear de tu árbol no entran", "Claude Code", "interfaz", "«arregla el CSS del menú»"] {
+    for part in [worktree.to_string_lossy().as_ref(), "rama aether/menu-css-", "los cambios sin commitear de tu árbol no entran", "Claude Code", "interfaz", "«arregla el CSS del menú Al terminar: haz commit de tu trabajo en esta rama"] {
         assert!(q.contains(part), "{part} missing from: {q}");
     }
     assert!(!worktree.exists() && r.host.log.lock().unwrap().is_empty(), "asking creates nothing");
@@ -1086,7 +1086,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     assert!(worktree.join("README.md").is_file());
     assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/menu-css-"));
     assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 3), "{:?}", r.host.log.lock().unwrap());
-    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), "n1:arregla el CSS del menú".to_string(), "n1:\r".to_string()]);
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {}", crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
     let audit = r.memory.audit_list(20);
     assert!(audit.iter().any(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok"));
     assert!(audit.iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
@@ -2294,4 +2294,50 @@ fn gentle_shell_launch_through_the_three_steps_of_the_tui_picker() {
         "Enter through the three steps launches the preselection: {launches:?}"
     );
     r.aether.stop_all();
+}
+
+#[test]
+fn a_mission_is_typed_with_how_to_leave_its_branch_ready_and_its_report_says_whether_it_is() {
+    let r = rig();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS del menú", "slug": "lista"}))]);
+    let q = r.aether.say("que un agente arregle el CSS").unwrap().reply;
+    // The closing line is part of the task the card shows: what is approved is what is typed.
+    let closing = crate::aether::edit::handoff::FINISH_LINE;
+    assert!(q.contains(&format!("«arregla el CSS del menú {closing}»")), "{q}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Creé el worktree "));
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l == &format!("n1:arregla el CSS del menú {closing}"))), "{:?}", r.host.log.lock().unwrap());
+    let worktree = r.t.root.join("proj-worktrees").join("lista");
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "fix: menu"]);
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «lista»"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «lista»")).unwrap();
+    assert!(report.contains("Lista para integrar en main: 1 commit, árbol limpio."), "{report}");
+    assert!(report.contains("`aether-worktrees integrate` la corre antes de integrar"), "it never claims a verification it did not run: {report}");
+}
+
+#[test]
+fn a_mission_with_uncommitted_work_is_reported_as_not_ready_to_integrate() {
+    let r = rig();
+    assert!(dispatch(&r, "sucia").starts_with("Hecho. Creé el worktree "));
+    let worktree = r.t.root.join("proj-worktrees").join("sucia");
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "fix: menu"]);
+    std::fs::write(worktree.join("notes.md"), "pendiente\n").unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «sucia»"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «sucia»")).unwrap();
+    assert!(report.contains("No está lista para integrar: tiene 1 cambio sin commitear; falta hacer commit."), "{report}");
+    assert!(!report.contains("Lista para integrar"), "{report}");
+}
+
+#[test]
+fn a_task_too_long_for_the_closing_line_is_typed_as_it_is_and_a_mission_with_no_task_gets_none() {
+    let long = "a".repeat(crate::aether::FIRST_TASK_CHARS - 20);
+    assert_eq!(super::tools::with_finish(long.clone()), long);
+    assert_eq!(super::tools::with_finish(String::new()), "");
+    let once = super::tools::with_finish("arregla el menú".into());
+    assert_eq!(super::tools::with_finish(once.clone()), once, "never added twice");
 }
