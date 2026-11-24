@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{diff, models, router, watch, worktree};
+use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
 use crate::aether::{record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
@@ -323,8 +323,10 @@ impl Aether {
         }
         self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
         Ok(format!(
-            "Creé el worktree {} (rama {}) y lancé {}{} allí. El perfil indicado es el solicitado, no prueba de enlace o ejecución. La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
+            "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
+            // What was asked for is not what runs: the session's own word comes later, from the watch.
+            if m.launch.is_empty() { "" } else { "Eso es lo aprobado, no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
         ))
     }
 
@@ -338,7 +340,17 @@ impl Aether {
         let conversation = self.conversation_key();
         let missions = self.missions.clone();
         let settle = *self.settle.lock().unwrap();
+        let ack = self.launch_ack.lock().unwrap().clone();
+        let approved = effective::Approved::of(&m.launch, &self.profiles());
         std::thread::spawn(move || {
+            // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
+            let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
+                let session = list.iter().find(|s| s.id == hosted)?;
+                let row = session.linked_session_id.as_deref()
+                    .and_then(|id| crate::assistant::session_rows(&assistant.events()).into_iter().find(|r| r.id == id));
+                effective::Observed::from(row.as_ref().and_then(|r| r.model.clone()), row.and_then(|r| r.effort.clone()), ack(session))
+            };
+            let mut running: Option<effective::Observed> = None;
             let say = |text: String| {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
                 sink(&AetherEvent::Say { text, is_final: true });
@@ -356,6 +368,17 @@ impl Aether {
                 let Some(term) = assistant.terminals() else { settle_as("vigilancia interrumpida: sin conexión con las terminales"); return };
                 // A failed listing is not a closed terminal.
                 let Ok(list) = term.list() else { continue };
+                // The effective model is said as soon as the session shows it, and again only if that answer changes
+                // (the extension applied the approved model and another one then answered). Once the session's own
+                // events name a model there is nothing better to wait for.
+                if !running.as_ref().is_some_and(|seen| seen.answered) {
+                    if let Some(now) = observe(&list).filter(|now| running.as_ref() != Some(now)) {
+                        let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
+                        let line = effective::sentence(&approved, Some(&now));
+                        if changed && !line.is_empty() { say(format!("Misión «{}» con {}: {line}", m.plan.slug, clean(&m.label, 40))); }
+                        running = Some(now);
+                    }
+                }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
                 // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
                 if !delivered.load(Ordering::SeqCst) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
@@ -382,8 +405,9 @@ impl Aether {
                 Some(commit) => format!("su rama se integró en tu árbol con tu /merge (commit {})", short(&commit)),
                 None => "nada se integró en tu árbol".to_owned(),
             };
+            let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
             say(format!(
-                "Misión «{}» con {}: {}. {} Rama {} en {}; {integrated}.",
+                "Misión «{}» con {}: {}. {}{ran} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), verdict.describe(), diff_sentence(&m.plan), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
         });

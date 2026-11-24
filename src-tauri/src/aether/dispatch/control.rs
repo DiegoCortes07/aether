@@ -50,6 +50,9 @@ impl Aether {
     #[cfg(test)]
     pub(crate) fn set_profile_source(&self, source: std::sync::Arc<dyn Fn() -> Vec<ProfileInfo> + Send + Sync>) { *self.profile_source.lock().unwrap() = source; }
 
+    #[cfg(test)]
+    pub(crate) fn set_launch_ack(&self, source: crate::aether::dispatch::effective::AckSource) { *self.launch_ack.lock().unwrap() = source; }
+
     /// A profile that is not saved is refused naming the ones that are, before the user is asked anything.
     pub(in crate::aether) fn check_profile(&self, name: Option<&str>) -> Result<(), String> {
         let Some(name) = name else { return Ok(()) };

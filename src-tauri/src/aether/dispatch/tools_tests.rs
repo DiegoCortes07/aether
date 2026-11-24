@@ -1869,3 +1869,60 @@ fn cancelled_denied_and_confirmed_launches_are_each_said_to_the_model_and_forget
     let world = r.aether.world();
     assert!(!world.contains("tarea uno") && !world.contains("tarea dos") && !world.contains("tarea tres"), "{world}");
 }
+
+/// Approves a Gentle Shell mission launched with `model` and returns the reply to the «sí».
+fn dispatch_gentle(r: &Rig, slug: &str, model: &str) -> String {
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": model, "task": "arregla el CSS", "slug": slug}))]);
+    let q = r.aether.say("lanza una misión con gentle shell").unwrap().reply;
+    assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
+    r.aether.say("sí").unwrap().reply
+}
+
+fn orchestrator(applied: bool, reason: Option<&str>, model: &str, thinking: &str) -> crate::terminal::gentle_extension::OrchestratorAck {
+    crate::terminal::gentle_extension::OrchestratorAck { applied, reason: reason.map(Into::into), model: Some(model.into()), thinking: Some(thinking.into()), profile: None }
+}
+
+#[test]
+fn a_mission_whose_session_runs_another_model_than_the_approved_one_is_warned_once_and_in_its_report() {
+    // The real incident: gemini-4-neon was approved and Gentle Shell left the session on the active profile's sonnet.
+    let r = rig();
+    r.aether.set_launch_ack(Arc::new(|s: &SessionInfo| (s.id == "n1").then(|| orchestrator(false, Some("no_auth"), "claude-bridge/claude-sonnet-5-5", "high"))));
+    let done = dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
+    assert!(done.contains("lancé Gentle Shell con modelo antigravity/gemini-4-neon"), "{done}");
+    assert!(!done.contains("El perfil indicado es el solicitado"), "the launch reply no longer passes the request off as a check: {done}");
+    assert!(done.contains("En cuanto la sesión arranque te digo en qué modelo corre de verdad"), "{done}");
+    const WARNING: &str = "⚠ La sesión NO corre en lo aprobado: aprobaste antigravity/gemini-4-neon y corre en claude-bridge/claude-sonnet-5-5 · esfuerzo high. Motivo: su proveedor no tiene credenciales configuradas en Gentle Shell.";
+    assert!(wait_for(|| r.says().iter().any(|s| s == &format!("Misión «neon» con Gentle Shell: {WARNING}"))), "{:?}", r.says());
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó"))), "{:?}", r.says());
+    let says = r.says();
+    assert_eq!(says.iter().filter(|s| s.as_str() == format!("Misión «neon» con Gentle Shell: {WARNING}")).count(), 1, "said once while it runs: {says:?}");
+    let report = says.iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó")).unwrap();
+    assert!(report.contains(WARNING), "and again in the final report: {report}");
+}
+
+#[test]
+fn a_mission_whose_session_runs_the_approved_model_says_so_from_the_sessions_own_events() {
+    let r = rig();
+    r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
+    dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert!(!r.says().iter().any(|s| s.contains("Modelo efectivo") || s.contains("NO corre")), "nothing is claimed before the session says it: {:?}", r.says());
+    // The session's own event names the model that answered (without its provider) and the effort.
+    let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-n1", crate::collector::now_ms(), crate::model::Kind::Prompt);
+    event.model = Some("gemini-4-neon".into());
+    event.effort = Some("medium".into());
+    r.store.push(event);
+    assert!(wait_for(|| r.says().iter().any(|s| s == "Misión «neon» con Gentle Shell: Modelo efectivo de la sesión: gemini-4-neon · esfuerzo medium; es lo aprobado.")), "{:?}", r.says());
+}
+
+#[test]
+fn a_mission_that_ends_before_its_model_is_known_says_it_could_not_check() {
+    let r = rig();
+    r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
+    dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó")).unwrap();
+    assert!(report.contains("Aún no pude comprobar en qué modelo corre la sesión (aprobado: antigravity/gemini-4-neon)."), "{report}");
+}

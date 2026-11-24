@@ -106,6 +106,30 @@ del perfil…»), not that the agent refused it. A successful write reports text
 acceptance by the agent, work performed or task completion. The status/diff tools likewise treat output
 and idle time as observations, not execution evidence.
 
+### Approved model versus effective model
+
+What a launch was approved with is not what the session runs on: Gentle Shell 4.9.0 and later switches a new
+session to its default profile's orchestrator at start (`docs/aether-gentle-shell-profiles.md`). So the reply to a
+mission launch that chose a model, effort or profile says «Eso es lo aprobado, no una comprobación», and the
+mission watch then reports what the session itself says:
+
+| Evidence, in order | Where it comes from |
+| --- | --- |
+| The model and effort the session's own events name (a model that answered) | the radar feed, through the terminal's linked session |
+| What AETHER's extension read from the live session after putting the approved orchestrator back | `<session-id>.ack.json`, field `orchestrator` (Gentle Shell only) |
+
+- Said once, as soon as it is known: «Misión «slug» con Gentle Shell: Modelo efectivo de la sesión: … ; es lo aprobado.»
+- A difference is a warning that names both sides and, when the extension gave one, the reason: «⚠ La sesión NO
+  corre en lo aprobado: aprobaste X y corre en Y. Motivo: …». It is said again only if the answer changes (the
+  extension applied the model and another one then answered).
+- The mission's final report repeats the sentence; when nothing was ever observed it says «Aún no pude comprobar en
+  qué modelo corre la sesión (aprobado: X).»
+- A profile launch is compared with that profile's orchestrator; `opus` matches any Opus version; a missing provider
+  prefix or the `antigravity-bridge/` spelling is not a difference.
+- Scope: missions (`dispatch_mission`). A plain `start_agent` launch still reports only what was requested.
+
+Both sources are the agent's own word, not proof of what a provider served.
+
 ## Which model (recommendation table)
 
 `recommend_agent` also suggests a model for the program it picked (`dispatch/models.rs`, pure; only names the catalog lists). The role comes from the task's words: "arquitectura", "orquesta", "planifica" mean design; "explora", "inspecciona" mean exploration; otherwise the kind of task decides.
