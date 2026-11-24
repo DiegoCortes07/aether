@@ -1477,6 +1477,72 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
 }
 
 #[test]
+fn a_recommendation_names_its_task_and_every_model_and_effort_the_user_may_choose() {
+    use crate::assistant::actions::launch;
+    let r = rig();
+    let rec = |task: &str, program: &str| -> serde_json::Value {
+        serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
+    };
+    // Two requests at once: each answer says which one it is for.
+    let ui = rec("arregla el CSS del menú", "");
+    assert_eq!((ui["task"].as_str(), ui["promptSummary"].as_str()), (Some("arregla el CSS del menú"), Some("arregla el CSS del menú")), "{ui}");
+    let long = "implementa el parser de facturas con TDD y cubre los casos de moneda, impuestos y redondeo. ".repeat(4);
+    let api = rec(&long, "codex");
+    let (task, summary) = (api["task"].as_str().unwrap(), api["promptSummary"].as_str().unwrap());
+    assert!(task.chars().count() <= 60 && task.ends_with('…') && task.starts_with("implementa el parser"), "{task}");
+    assert!(summary.chars().count() <= 200 && summary.chars().count() > task.chars().count() && summary.ends_with('…'), "{summary}");
+    // The suggested effort is the model's own, and every model comes with the efforts it accepts.
+    assert_eq!(ui["effort"].as_str(), crate::assistant::models::default_effort("claude", "claude-opus-5-5"), "{ui}");
+    for answer in [&ui, &api, &rec("implementa el parser con TDD", "gentle-shell")] {
+        let program = answer["program"].as_str().unwrap();
+        let models = answer["validModels"].as_array().unwrap();
+        assert!(!models.is_empty(), "{program}");
+        for model in models.iter().map(|m| m.as_str().unwrap()) {
+            let efforts = answer["modelEfforts"][model].as_array().unwrap_or_else(|| panic!("{program} {model} has no efforts entry"));
+            for effort in efforts.iter().map(|e| e.as_str().unwrap()) {
+                assert!(launch::validate(program, model, effort, "").is_ok(), "{program} {model} {effort}: an offered choice must be startable");
+            }
+        }
+    }
+    assert_eq!(ui["modelEfforts"]["claude-sonnet-5-5"], serde_json::json!(crate::assistant::models::efforts_for("claude", "claude-sonnet-5-5")));
+    assert_eq!(ui["orchestrator"], serde_json::Value::Null, "only Gentle Shell has an orchestrator");
+    assert!(ui["note"].as_str().unwrap().contains("no lanza nada"), "it stays a suggestion: {ui}");
+    assert!(r.host.spawned.lock().unwrap().is_empty() && r.host.launches.lock().unwrap().is_empty(), "recommending starts nothing");
+}
+
+#[test]
+fn a_gentle_shell_recommendation_shows_the_orchestrator_and_every_profile_with_the_recommended_one_explained() {
+    use crate::assistant::actions::launch;
+    use crate::terminal::gentle_profiles::ProfileInfo;
+    let r = rig();
+    let rec = |task: &str| -> serde_json::Value {
+        serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
+    };
+    // No saved profile: nothing is invented, and the levels of the orchestrator can still be chosen.
+    let none = rec("implementa el parser con TDD");
+    assert_eq!((&none["orchestrator"], &none["profileReason"], &none["effort"]), (&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::Value::Null), "{none}");
+    assert!(none["efforts"].as_array().unwrap().iter().any(|e| e == "xhigh"), "{none}");
+    r.aether.set_profile_source(Arc::new(|| vec![
+        ProfileInfo { name: "deepseek-only".into(), orchestrator_model: Some("deepseek/deepseek-v4-pro".into()), orchestrator_thinking: None, worker_model: Some("deepseek/deepseek-flash".into()), active: true },
+        ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: Some("claude-bridge/claude-sonnet-5-5".into()), active: false },
+    ]));
+    let gs = rec("implementa el parser con TDD");
+    assert_eq!(gs["profile"], "opus-sonnet-deepseek");
+    assert_eq!(gs["orchestrator"], serde_json::json!({"profile": "opus-sonnet-deepseek", "model": "claude-bridge/claude-opus-5-5", "effort": "medium"}));
+    assert_eq!(gs["effort"], "medium", "the suggested effort is the orchestrator's");
+    let reason = gs["profileReason"].as_str().unwrap();
+    assert!(reason.starts_with("trabajo normal") && reason.chars().count() <= 120, "{reason}");
+    // The whole list, in the saved order; only the recommended one is marked and explained.
+    let profiles = gs["profiles"].as_array().unwrap();
+    assert_eq!(profiles.iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), ["deepseek-only", "opus-sonnet-deepseek"]);
+    assert_eq!((&profiles[0]["recommended"], &profiles[0]["reason"], &profiles[0]["active"]), (&serde_json::json!(false), &serde_json::Value::Null, &serde_json::json!(true)));
+    assert_eq!((&profiles[1]["recommended"], profiles[1]["reason"].as_str()), (&serde_json::json!(true), Some(reason)));
+    assert_eq!((profiles[1]["orchestrator"].as_str(), profiles[1]["thinking"].as_str(), profiles[1]["worker"].as_str()), (Some("claude-bridge/claude-opus-5-5"), Some("medium"), Some("claude-bridge/claude-sonnet-5-5")));
+    // Every profile listed is one the launch accepts.
+    for p in profiles { assert!(launch::validate("gentle-shell", "", "", p["name"].as_str().unwrap()).is_ok(), "{p}"); }
+}
+
+#[test]
 fn every_dispatch_refusal_names_its_cause_and_what_to_do() {
     let r = rig();
     let refusal = |args: serde_json::Value| result(r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args }, 4_000));

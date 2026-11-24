@@ -142,6 +142,23 @@ pub fn recommend(task: &str, programs: &[ProgramInfo]) -> Option<Recommendation>
     Some(Recommendation { program: program.id.clone(), label: program.label.clone(), kind, reason, fallback, chosen: false })
 }
 
+/// Characters of a task named beside its recommendation: enough to tell two requests made at once apart.
+pub const TITLE_CHARS: usize = 60;
+/// Characters of the summary of the prompt a launch would send to the agent.
+pub const SUMMARY_CHARS: usize = 200;
+
+/// `task` on one line, at most `max` characters: a longer one is cut at the end of a word and closed with `…`.
+pub fn brief(task: &str, max: usize) -> String {
+    let line = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max { return line; }
+    let kept = max.saturating_sub(1);
+    let head: String = line.chars().take(kept).collect();
+    // The cut fell inside a word: go back to the last whole one (one endless word is cut where it must).
+    let inside_a_word = line.chars().nth(kept).is_some_and(|c| c != ' ');
+    let whole = match head.rfind(' ') { Some(space) if inside_a_word => &head[..space], _ => head.as_str() };
+    format!("{}…", whole.trim_end())
+}
+
 /// The user's program when they named one (it must be startable), otherwise the recommendation.
 pub fn choose(explicit: &str, task: &str, programs: &[ProgramInfo]) -> Result<Recommendation, String> {
     let explicit = explicit.trim();

@@ -21,6 +21,8 @@ pub(crate) const TAIL_MAX: usize = 60;
 const ROWS: usize = 24;
 /// Characters of one shown field (a title, a folder).
 const FIELD: usize = 120;
+/// Characters of the summary of the prompt a recommendation says would be sent (what `recommend_agent` cuts it to).
+const PROMPT_SUMMARY: usize = 200;
 
 /// One agent command, parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -639,18 +641,78 @@ fn diff_text(value: &Value) -> Option<(String, String)> {
 }
 
 /// `/recommend`: the agent and the model that fit the task, and why. A suggestion: the user chooses.
+/// The text items of an array field (none when it is absent).
+fn words<'a>(value: &'a Value) -> Vec<&'a str> {
+    value.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
+}
+
+/// One saved Gentle Shell profile of a recommendation: its orchestrator (and thinking), its worker, whether it is the
+/// active one, and for the recommended one the short reason.
+fn profile_line(profile: &Value) -> String {
+    let recommended = profile["recommended"].as_bool() == Some(true);
+    let mut parts = Vec::new();
+    if let Some(model) = profile["orchestrator"].as_str() {
+        let thinking = profile["thinking"].as_str().map(|t| format!(" ({})", text(t, 20))).unwrap_or_default();
+        parts.push(format!("orquestador {}{thinking}", text(model, 60)));
+    }
+    if let Some(worker) = profile["worker"].as_str() { parts.push(format!("worker {}", text(worker, 60))); }
+    if profile["active"].as_bool() == Some(true) { parts.push("activo".into()); }
+    if recommended {
+        let reason = field(profile, "reason");
+        parts.push(if reason.is_empty() { "recomendado".into() } else { format!("recomendado: {reason}") });
+    }
+    let name = field(profile, "name");
+    let mark = if recommended { '★' } else { '·' };
+    if parts.is_empty() { format!("  {mark} {name}") } else { format!("  {mark} {name} — {}", parts.join(" · ")) }
+}
+
+/// `/recommend`: which task it answers and what the agent would be sent, the suggested agent, model and effort, then
+/// everything the user may choose instead (models with their efforts and, for Gentle Shell, the orchestrator and
+/// every saved profile with the recommended one explained).
 fn recommend_text(value: &Value) -> (String, String) {
-    let mut lines = vec![format!("Agente: {} ({}) — {}", field(value, "label"), field(value, "program"), field(value, "reason"))];
-    match value["model"].as_str() {
-        Some(model) => lines.push(format!("Modelo sugerido: {} — {}", text(model, 60), field(value, "modelReason"))),
-        None => lines.push(format!("Modelo: el predeterminado del agente — {}", field(value, "modelReason"))),
+    let mut lines = Vec::new();
+    let (task, summary) = (field(value, "task"), value["promptSummary"].as_str().map(|s| text(s, PROMPT_SUMMARY)).unwrap_or_default());
+    match (task.is_empty(), summary.is_empty() || summary == task) {
+        (false, true) => lines.push(format!("Tarea y prompt que se enviará: «{task}»")),
+        (false, false) => lines.extend([format!("Tarea: «{task}»"), format!("Prompt que se enviará (resumen): «{summary}»")]),
+        (true, false) => lines.push(format!("Prompt que se enviará (resumen): «{summary}»")),
+        (true, true) => {}
     }
-    if let Some(profile) = value["profile"].as_str() {
-        lines.push(format!("Perfil de Gentle Shell sugerido: {}", text(profile, 60)));
+    lines.push(format!("Agente: {} ({}) — {}", field(value, "label"), field(value, "program"), field(value, "reason")));
+    let profile = value["profile"].as_str();
+    match (value["model"].as_str(), profile) {
+        (Some(model), _) => lines.push(format!("Modelo sugerido: {} — {}", text(model, 60), field(value, "modelReason"))),
+        // A recommended profile brings its own model: the orchestrator, said below.
+        (None, Some(_)) => {}
+        (None, None) => lines.push(format!("Modelo: el predeterminado del agente — {}", field(value, "modelReason"))),
     }
-    let efforts: Vec<&str> = value["efforts"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if let Some(profile) = profile {
+        let reason = field(value, "profileReason");
+        let reason = if reason.is_empty() { String::new() } else { format!(" — {reason}") };
+        lines.push(format!("Perfil de Gentle Shell sugerido: {}{reason}", text(profile, 60)));
+    }
+    let orchestrator = &value["orchestrator"];
+    if let Some(model) = orchestrator["model"].as_str() {
+        let effort = orchestrator["effort"].as_str().map(|e| format!(" · esfuerzo {}", text(e, 20))).unwrap_or_default();
+        lines.push(format!("Orquestador: {}{effort}", text(model, 60)));
+    } else if let Some(effort) = value["effort"].as_str() {
+        lines.push(format!("Esfuerzo sugerido: {}", text(effort, 20)));
+    }
+    let efforts = words(&value["efforts"]);
     if !efforts.is_empty() {
-        lines.push(format!("Esfuerzos: {}", efforts.join(", ")));
+        let whose = if field(value, "program") == "gentle-shell" { "Esfuerzos del orquestador" } else { "Esfuerzos" };
+        lines.push(format!("{whose}: {}", efforts.join(", ")));
+    }
+    let models: Vec<String> = words(&value["validModels"]).into_iter().map(|model| {
+        let own = words(&value["modelEfforts"][model]);
+        if own.is_empty() { text(model, 60) } else { format!("{} ({})", text(model, 60), own.join(", ")) }
+    }).collect();
+    if !models.is_empty() {
+        lines.push(format!("Modelos que puedes elegir: {}", models.join(" · ")));
+    }
+    if let Some(profiles) = value["profiles"].as_array().filter(|p| !p.is_empty()) {
+        lines.push("Perfiles que puedes elegir:".into());
+        lines.extend(profiles.iter().map(profile_line));
     }
     if value["fallback"].as_bool() == Some(true) {
         lines.push("El agente ideal para esto no está disponible en este equipo; este es el siguiente.".into());

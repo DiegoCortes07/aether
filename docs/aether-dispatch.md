@@ -8,7 +8,7 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 
 | Tool | What it does | Writes |
 |------|--------------|--------|
-| `recommend_agent {task, program?}` | Suggests a program among the ones the host can start, with the reason, plus a model (or Gentle Shell profile) for it | Nothing |
+| `recommend_agent {task, program?}` | Suggests a program among the ones the host can start, with the reason, plus a model and effort (or Gentle Shell profile) for it; names the task and lists every model, effort and profile the user may choose instead | Nothing |
 | `dispatch_mission {repo, task or no_task, program?, model?, effort?, profile?, slug?}` | Plans the worktree, asks once, then creates the worktree, starts the agent there (with the chosen model) and types its task | Worktree and branch, after the user's yes |
 | `mission_status {mission?}` | Each mission of this run (by id or slug): agent, branch, worktree, state and its diff, read now | Nothing |
 | `start_agent {program, folder, task or no_task, model?, effort?, profile?}` | Starts an agent in any existing local folder named by its full path (see "Where an agent may start"), after the user's yes | A terminal, after the user's yes |
@@ -141,6 +141,21 @@ The profile is the first one of its list that is saved and whose providers all h
 The two rows of the decisions that need Anthropic and OpenAI without Gemini (`openai-anthropic-latest` when Gemini is low, `opus-sol-cross` when there is no Gemini or DeepSeek) cannot be told apart by quota, so the first one that is saved wins. Not done: low-usage mode (only when the user asks for it explicitly) and the checks of `profiles.json` for the `astra-*` profiles (pending task 4 of the decisions).
 
 Gentle Shell only gets a profile that is really saved on this machine (`gentle_profiles`); with none saved, or none of the preferred ones, no profile is suggested and the reason lists what exists. The result also carries `validModels`, the model's `efforts` and, for Gentle Shell, the saved profiles with their orchestrator model.
+
+### What the recommendation shows, and what the user may choose
+
+A recommendation never launches anything; it is what the user reads before choosing. Each answer carries:
+
+| Field | Meaning |
+|-------|---------|
+| `task` | The request this recommendation answers, on one line of at most 60 characters. With several requests at once, `recommend_agent` is called once per request and each answer is shown under its own task. |
+| `promptSummary` | A summary (at most 200 characters, cut at a word) of the prompt a launch would send the agent. |
+| `model`, `effort` | The suggested model and its own default effort. Suggestions only: the user's choice wins. |
+| `validModels`, `modelEfforts` | Every model the launch accepts by name, and the efforts each one accepts. Antigravity carries the effort in the model id, so its lists are empty; OpenCode has no catalog. |
+| `orchestrator` | Gentle Shell only: the `profile`, `model` and `effort` of the orchestrator of the recommended profile (of the active one when none is recommended). |
+| `profiles` | Gentle Shell only: every saved profile (orchestrator, thinking, worker, active). The recommended one has `recommended: true` and a short `reason`, also given as `profileReason`. |
+
+Every listed model, effort and profile is one `start_agent` and `dispatch_mission` accept (`launch::validate`); `/recommend` prints the same fields as text.
 
 ## Refusals
 
