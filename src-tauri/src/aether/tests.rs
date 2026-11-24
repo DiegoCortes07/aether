@@ -5372,3 +5372,77 @@ fn an_index_a_search_and_a_later_entry_of_one_session_are_three_reads_not_a_repe
     assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1","view":"index","toTs":"2026-11-24T04:14:50Z"}))));
     assert!(!reads.already_read(&call(serde_json::json!({"source":"claude","sessionId":"s1"}))), "the plain page is another read");
 }
+
+// ---- deep-session-audit S3: a folder that is not a repository, and git calls that keep failing ----------------
+
+const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any of the parent directories): .git";
+
+/// `App` and, next to it, `App-worktrees/left-behind`: the folder a finished mission leaves (no `.git` in it).
+/// git answers "not a repository" there and lists the real worktrees from `App`.
+fn leftover_worktree(r: &mut Rig) -> (std::path::PathBuf, Arc<Cmds>) {
+    let left = r.folder.join("App-worktrees").join("left-behind");
+    std::fs::create_dir_all(r.folder.join("App")).unwrap();
+    std::fs::create_dir_all(left.join(".atl")).unwrap();
+    save_root(r, &r.folder.clone());
+    let cmds = Cmds::new();
+    cmds.answer("git rev-parse --show-toplevel", 128, NOT_A_REPOSITORY);
+    cmds.answer("git worktree list --porcelain", 0, "worktree C:/w/App\nHEAD 1111111\nbranch refs/heads/main\n\nworktree C:/w/App-worktrees/launch\nHEAD 2222222\nbranch refs/heads/feat/launch\n");
+    cmds.answer("git --no-optional-locks", 128, NOT_A_REPOSITORY);
+    Arc::get_mut(&mut r.aether).unwrap().runner = cmds.clone();
+    (left, cmds)
+}
+
+#[test]
+fn git_on_a_folder_a_mission_left_behind_says_it_is_no_repository_and_names_the_real_worktrees() {
+    let mut r = rig(&[r#"{"say":"ok"}"#], none());
+    let (left, _) = leftover_worktree(&mut r);
+    for (tool, args) in [("git", serde_json::json!({"folder": left, "args": ["log", "-n", "5"]})), ("git_status", serde_json::json!({"folder": left}))] {
+        let ToolOutcome::Result(text) = r.aether.run_tool(&Call { tool: tool.into(), args }, 12_000) else { panic!("{tool}") };
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{tool}: {text}"));
+        assert_eq!((v["state"].as_str(), v["reason"].as_str(), v["exists"].as_bool()), (Some("unavailable"), Some("not_a_repository"), Some(true)), "{tool}: {v}");
+        let note = v["note"].as_str().unwrap();
+        assert!(note.contains("existe en disco pero no es un repositorio git ni un worktree") && note.contains("No repitas"), "{tool}: {note}");
+        assert!(v["repository"].as_str().is_some_and(|p| p.ends_with("App")), "{tool}: {v}");
+        assert_eq!((v["worktrees"][1]["path"].as_str(), v["worktrees"][1]["branch"].as_str()), (Some("C:/w/App-worktrees/launch"), Some("feat/launch")), "{tool}: {v}");
+    }
+}
+
+#[test]
+fn a_git_call_that_already_failed_on_a_folder_is_not_run_again_and_the_turn_ends_instead_of_spending_its_steps() {
+    let mut r = rig(&[r#"{"say":"ok"}"#], none());
+    let (left, cmds) = leftover_worktree(&mut r);
+    // A model that insists: the same failing read of the same folder, every step.
+    let insist = serde_json::json!({"say": "Miro el historial.", "calls": [
+        {"tool": "git", "args": {"folder": left, "args": ["log", "-n", "5"]}},
+        {"tool": "git_status", "args": {"folder": left}},
+    ]}).to_string();
+    *r.seq.replies.lock().unwrap() = VecDeque::from([insist]);
+    r.aether.say("qué cambió en esa carpeta").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts.len() <= 3, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
+    let runs = cmds.calls().iter().filter(|line| line.starts_with("git --no-optional-locks")).count();
+    assert_eq!(runs, 1, "the failing command ran once: {:?}", cmds.calls());
+    let last = prompts.last().unwrap();
+    assert!(last.contains("not run: git already failed in this folder this turn"), "{last}");
+    assert!(last.contains("These are all the tool steps you get"), "{last}");
+}
+
+#[test]
+fn a_git_failure_only_stops_the_same_question_about_the_same_folder() {
+    let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
+    let mut failed = failed_git::FailedGit::default();
+    let log = call("git", serde_json::json!({"folder": "C:\\w\\App", "args": ["log", "-n", "5", "nope"]}));
+    failed.record(&log, r#"{"origin":"local:git","state":"available","exitCode":128,"output":"fatal: bad revision"}"#);
+    assert!(failed.blocked(&log).is_some(), "the same command again");
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:/w/App/", "args": ["log", "-n", "5", "nope"]}))).is_some(), "the same folder spelled another way");
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\App", "args": ["log", "-n", "5"]}))).is_none(), "another command in a repository that works");
+    assert!(failed.blocked(&call("git_status", serde_json::json!({"folder": "C:\\w\\App"}))).is_none());
+    // A folder that is no repository answers nothing, whatever is asked.
+    failed.record(&call("git_status", serde_json::json!({"folder": "C:\\w\\Left"})), r#"{"state":"unavailable","reason":"not_a_repository"}"#);
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "c:/w/left", "args": ["diff", "--stat"]}))).is_some());
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\Other", "args": ["diff", "--stat"]}))).is_none());
+    // A success, or another tool, records nothing.
+    failed.record(&call("git", serde_json::json!({"folder": "C:\\w\\Fine", "args": ["status"]})), r#"{"state":"available","exitCode":0,"output":""}"#);
+    assert!(failed.blocked(&call("git", serde_json::json!({"folder": "C:\\w\\Fine", "args": ["status"]}))).is_none());
+    assert!(failed.blocked(&call("read_file", serde_json::json!({"folder": "C:\\w\\Left"}))).is_none());
+}

@@ -44,6 +44,7 @@ pub(crate) mod direct;
 pub(crate) mod dispatch;
 pub(crate) mod edit;
 mod read_progress;
+mod failed_git;
 
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4).
@@ -1558,6 +1559,8 @@ impl Aether {
         let mut notes: Vec<String> = Vec::new();
         let mut unrun: Vec<(String, String)> = Vec::new();
         let mut reads = read_progress::ReadProgress::default();
+        // Git reads that failed this turn for a reason a retry cannot change (deep-session-audit S3).
+        let mut failed_git = failed_git::FailedGit::default();
         let mut synthesis_only = false;
         // A launch only announced (`LAUNCH_NUDGE`): whether a launch tool was called this turn, whether a recommendation
         // came back, and whether the model was already asked once more.
@@ -1700,9 +1703,16 @@ impl Aether {
                 if save_transcript && delegation_only.is_none() { self.speak_turn(&reply.say, false, true); }
             }
             let mut new_calls = false;
+            let mut git_skipped = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
                 if reads.already_read(call) { continue; }
+                // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
+                if let Some(why) = failed_git.blocked(call) {
+                    results.push(format!("[{step}.{}] {} -> not run: git already failed in this folder this turn ({why}). Do not ask it again: use another folder or answer with what you have.\n", i + 1, clean(&call.tool, 30)));
+                    git_skipped = true;
+                    continue;
+                }
                 new_calls = true;
                 launch_called |= LAUNCH_TOOLS.contains(&call.tool.as_str());
                 // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
@@ -1755,6 +1765,7 @@ impl Aether {
                         launched |= LAUNCH_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ");
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
+                        failed_git.record(call, &text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
@@ -1773,7 +1784,7 @@ impl Aether {
                 new_calls = true;
             }
             if !new_calls {
-                results.push("[Repeated session_read pages were skipped; no new transcript evidence was retrieved.]\n".into());
+                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else { "[Repeated session_read pages were skipped; no new transcript evidence was retrieved.]\n" }.into());
                 synthesis_only = true;
             }
         }
