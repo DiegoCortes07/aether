@@ -283,3 +283,27 @@ fn an_index_can_keep_only_the_kinds_asked_for() {
     let only = noisy().page(&Request { view: View::Index, kinds: vec!["commit".into(), "prompt".into()], ..Request::default() });
     assert_eq!(rows(&only), ["#0 11-24 02:00:00 prompt Mide el arranque", "#15 11-24 02:06:00 commit feat: measure the start"]);
 }
+
+#[test]
+fn an_entry_longer_than_a_page_is_read_to_its_end_in_pieces() {
+    let long: String = (0..4000).map(|i| format!("línea {i:04}\n")).collect();
+    let text = jsonl(&[user("2026-11-24T02:00:00.000Z", "empieza"), call("2026-11-24T02:00:01.000Z", "a", "Bash", json!({"command":"ls"})), result("2026-11-24T02:00:02.000Z", "a", &long, false), say("2026-11-24T02:00:03.000Z", "fin")]);
+    let t = Timeline::parse(Format::Claude, &text, None);
+    let (mut seen, mut at_char, mut pages) = (String::new(), None, 0);
+    loop {
+        let page = t.page(&Request { view: View::Text, at: Some(2), at_char, page_chars: 16_000, ..Request::default() });
+        let content = page["content"].as_str().unwrap();
+        // Each page of the entry starts with its row; what follows is the piece of its body.
+        let body = &content[content.find('\n').unwrap() + 1..];
+        let piece = body.split("\n[… ").next().unwrap();
+        seen.push_str(piece.strip_suffix("\n#3 11-24 02:00:03 say fin\n").unwrap_or(piece));
+        pages += 1;
+        match page["nextChar"].as_u64() {
+            Some(next) => { assert_eq!((page["next"].as_u64(), page["eof"].as_bool()), (Some(2), Some(false)), "the same entry continues"); at_char = Some(next as usize); }
+            None => { assert!(content.contains("#3 11-24 02:00:03 say fin"), "after its end the next entries follow: {}", &content[content.len().saturating_sub(120)..]); break; }
+        }
+        assert!(pages < 10, "it ends");
+    }
+    assert!(pages >= 3, "{pages}");
+    assert_eq!(seen.trim_end(), long.trim_end(), "every character once, in order");
+}

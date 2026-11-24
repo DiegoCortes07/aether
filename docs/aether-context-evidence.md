@@ -35,6 +35,6 @@ These fixtures establish different evidence boundaries and a deterministic trace
 
 The radar selection that travels with a message is where the cursor rests, not what the conversation is about. Once a turn reads a session with `session_read`, that session (its source and id) is the conversation's **focus**: every later prompt carries a `## Thread focus` block next to `## Selected session`, and the rules tell the model that a follow-up («en esa misma sesión», «hasta el mismo corte») means the focus.
 
-- The focus moves only when the user's own words name another session: a fragment of its id (six characters or more), the folder it works in, its harness when that is a different one (Claude, Codex, Gentle Shell, Antigravity, OpenCode), or «la seleccionada» when the radar is on it.
+- The focus moves only when the user's own words name another session: a fragment of its id (six characters or more), the folder it works in (its whole name when that has eight characters or more, or a start of it of twelve or more; never the folder the focus already works in), its harness when that is a different one (Claude, Codex, Gentle Shell, Antigravity, OpenCode), or «la seleccionada» when the radar is on it.
 - A read of another session that the user did not name does not move the focus, and its result carries `notThreadFocus`: the model has to say which session that evidence is from before using it.
 - The focus lives in the running client, per conversation. Clearing the conversation clears it.

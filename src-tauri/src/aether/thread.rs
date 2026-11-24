@@ -18,6 +18,9 @@ const KEPT: usize = 60;
 const TURN_CHARS: usize = 8_000;
 /// The shortest fragment of an id that names a session (World prints the last eight characters).
 const MIN_FRAGMENT: usize = 6;
+/// The shortest folder name that names a session by itself, and the shortest start of a longer one that does.
+const MIN_FOLDER: usize = 8;
+const MIN_FOLDER_START: usize = 12;
 
 /// One session, as the stores know it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,14 +89,18 @@ impl Focus {
     }
 
     /// Whether the user's own words name this session, which is not `current`: a fragment of its id, the folder it
-    /// works in, its harness when that is another one, or "the selected one" when the radar is on it.
-    pub(super) fn named(&self, user: &str, current: &Focus, project: Option<&str>, selected: Option<&str>) -> bool {
+    /// works in (`project`; never the folder `current` works in too), its harness when that is another one, or "the
+    /// selected one" when the radar is on it. A folder is named by its whole name or by a long start of it: a verb
+    /// that happens to begin like it («analiza» for `analizar-y-reducir`) or a short common name («aether») is not.
+    pub(super) fn named(&self, user: &str, current: &Focus, project: Option<&str>, current_project: Option<&str>, selected: Option<&str>) -> bool {
         let text = user.to_lowercase();
         let id = self.session_id.to_lowercase();
         let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).filter(|w| w.len() >= MIN_FRAGMENT).collect();
         if words.iter().any(|w| id.starts_with(w) || id.ends_with(w)) { return true; }
-        let folder = project.map(|p| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_lowercase()).filter(|f| f.len() >= 4);
-        if folder.is_some_and(|folder| text.contains(&folder) || words.iter().any(|w| folder.starts_with(w))) { return true; }
+        let base = |p: &str| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_lowercase();
+        let own = current_project.map(base);
+        let folder = project.map(base).filter(|f| f.len() >= MIN_FOLDER && own.as_ref() != Some(f));
+        if folder.is_some_and(|folder| words.iter().any(|w| *w == folder || (w.len() >= MIN_FOLDER_START && folder.starts_with(w)))) { return true; }
         let harness: &[&str] = match self.source.as_str() {
             "claude" => &["claude"], "codex" => &["codex"], "pi" => &["gentle shell", "gentle-shell", "gentleshell"],
             "agy" => &["antigravity", "agy"], "opencode" => &["opencode"], _ => &[],

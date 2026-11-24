@@ -5607,3 +5607,56 @@ fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
     assert_eq!(context::results_budget(crate::assistant::engine::DEEPSEEK_INPUT_BYTES), 4 * context::TOOL_RESULTS_BYTES);
     assert_eq!(context::results_budget(64 * 1024), context::TOOL_RESULTS_BYTES);
 }
+
+// ---- deep-session-audit, verifier blockers B1-B3 ----------------------------------------------------------------
+
+#[test]
+fn an_engine_of_the_large_budget_gets_every_result_of_the_turn_whole() {
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    session_of_long_entries(&r, CLAUDE_AUDITED);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..6).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lee las seis entradas de esa sesión").unwrap().reply;
+    let last = api.prompts.lock().unwrap().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    for k in 0..6 { assert!(results.contains(&format!("[{}.1] session_read", k + 1)) && results.contains(&format!("MARK-{k} ")), "read {k} reached the model"); }
+    assert!(!results.contains("middle omitted") && !results.contains("older result shortened") && !results.contains("tool results omitted"), "nothing was cut: {} bytes", results.len());
+    assert!(results.len() > context::TOOL_RESULTS_BYTES, "more than the default budget fits: {}", results.len());
+    assert!(!reply.contains("Límite:"), "{reply}");
+}
+
+#[test]
+fn a_navigable_read_refuses_arguments_it_would_otherwise_ignore() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    long_claude_session(&r, CLAUDE_AUDITED);
+    let err = |mut args: serde_json::Value| {
+        args["source"] = serde_json::json!("claude");
+        args["sessionId"] = serde_json::json!(CLAUDE_AUDITED);
+        r.aether.session_tool(&Call { tool: "session_read".into(), args }).expect_err("refused")
+    };
+    assert!(err(serde_json::json!({"view": "index", "tail": true})).contains("tail"));
+    assert!(err(serde_json::json!({"query": "merge", "kinds": ["commit"]})).contains("kinds"));
+    assert!(err(serde_json::json!({"query": "merge", "tail": true})).contains("tail"));
+    assert!(err(serde_json::json!({"view": "text", "kinds": ["commit"]})).contains("kinds"));
+    assert!(err(serde_json::json!({"query": "   "})).contains("query"));
+    assert!(err(serde_json::json!({"view": "index", "path": "C:\\secret"})).contains("path"));
+    assert!(err(serde_json::json!({"view": "index", "atChar": 10})).contains("atChar"));
+}
+
+#[test]
+fn a_word_that_only_resembles_a_folder_does_not_move_the_focus() {
+    let focus = |source: &str, id: &str| thread::Focus { source: source.into(), session_id: id.into(), actor: None };
+    let (current, other) = (focus("claude", CLAUDE_AUDITED), focus("pi", PI_OTHER));
+    let named = |user: &str, project: &str, current_project: Option<&str>| other.named(user, &current, Some(project), current_project, None);
+    let folder = "C:\\w\\analizar-y-reducir-la-espera-de";
+    assert!(!named("analiza en esa misma sesión y hasta el mismo corte qué probó", folder, None), "«analiza» is a verb, not the folder");
+    assert!(!named("qué hizo aether en esa misma sesión", "C:\\Users\\d\\Aether", None), "a short common name is not a session");
+    assert!(named("ahora mira analizar-y-reducir-la-espera-de", folder, None), "the folder by its whole name");
+    assert!(named("ahora mira la de analizar-y-reducir", folder, None), "or by a long enough start of it");
+    assert!(!named("sigue con reliable-launch", "C:\\w\\reliable-launch", Some("C:\\w\\reliable-launch")), "the folder the focus already works in names nothing new");
+    assert!(named("mira la sesión 0c1d2e3f4a5b", folder, None) && named("y la de gentle shell?", folder, None));
+}

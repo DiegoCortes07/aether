@@ -55,8 +55,10 @@ Paging a long session from its start does not reach the work: a Claude Code tran
 | `query` | The entries whose text or tool output holds every word (case-insensitive); each row shows where it matched |
 | `view: "text"` | The entries themselves from `at` on. The entry `at` names is shown whole, up to the page; the others keep the first 1200 characters of a long body |
 | `at` | The entry number a row starts with. Also how every view continues: pass the returned `next` |
+| `atChar` | With `view: "text"` and `at`: where to go on inside an entry longer than the page. A text page that could not finish the entry `at` names returns `next` (the same entry) and `nextChar`; pass it back as `atChar` |
 | `tail: true` | The end of the session as text. With `source: "pi"` and no `view`, the raw tail above still answers |
 
+- An argument that would have no effect is refused with the reason, never ignored: a search is `query` alone (with `fromTs`/`toTs` and `at`), `kinds` goes only with the index, `tail` only with the text, an empty `query` and an unknown argument are errors.
 - Times in rows are UTC. Each answer carries `entries` (how many the session has) and, with a window, `window`.
 - The first page of an index or a search carries `session.workingDirectories`: the folders the session ran commands, edited files and committed in, with the branch when a command named it (`git worktree add -b`, `git checkout -b`) and `createdByThisSession` for a worktree it made. A session records the folder it was opened in; an agent that makes a worktree and works there only shows it in its commands. `session.note` says so when work happened elsewhere.
 - A `result` or `fail` row quotes the line the command printed. It is not a verdict: a suite behind a pipe exits 0 whatever it printed.

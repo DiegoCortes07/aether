@@ -47,13 +47,15 @@ pub struct Request {
     pub to: Option<u64>,
     pub query: Option<String>,
     pub at: Option<usize>,
+    /// With `at`: the character of that entry's body to go on from (the `nextChar` of the page before).
+    pub at_char: Option<usize>,
     pub tail: bool,
     pub page_chars: usize,
     /// The kinds of milestone an index keeps (`KINDS`); empty keeps them all.
     pub kinds: Vec<String>,
 }
 impl Default for Request {
-    fn default() -> Self { Self { view: View::Index, from: None, to: None, query: None, at: None, tail: false, page_chars: 4000, kinds: Vec::new() } }
+    fn default() -> Self { Self { view: View::Index, from: None, to: None, query: None, at: None, at_char: None, tail: false, page_chars: 4000, kinds: Vec::new() } }
 }
 /// What the index calls its rows.
 pub const KINDS: [&str; 12] = ["prompt", "report", "edit", "commit", "worktree", "git", "test", "build", "result", "fail", "agent", "notice"];
@@ -762,21 +764,33 @@ impl Timeline {
         json!({"view": "search", "query": query, "matches": matches, "rows": rows, "next": next, "eof": next.is_none()})
     }
 
-    fn render(&self, n: usize, body_chars: usize) -> String {
+    /// One entry as text: its row and `body_chars` of its body from character `skip`. `whole`: it is the entry the
+    /// reading asked for, so what is left of it can be continued; the second value is the character to go on from.
+    fn render(&self, n: usize, skip: usize, body_chars: usize, whole: bool) -> (String, Option<usize>) {
         let e = &self.entries[n];
         let mut out = self.row(n, e.kind.name());
+        let mut more = None;
         if !e.body.is_empty() {
             let total = e.body.chars().count();
+            let skip = skip.min(total);
+            if skip > 0 { out.push_str(&format!(" (continued from character {skip})")); }
             out.push('\n');
-            out.extend(e.body.chars().take(body_chars));
-            if total > body_chars { out.push_str(&format!("\n[… {} more characters; read it whole with at={n}]", total - body_chars)); }
+            out.extend(e.body.chars().skip(skip).take(body_chars));
+            let shown = (skip + body_chars).min(total);
+            if shown < total && whole {
+                more = Some(shown);
+                out.push_str(&format!("\n[… {} more characters; continue with at={n} and atChar={shown}]", total - shown));
+            } else if shown < total {
+                out.push_str(&format!("\n[… {} more characters; read it whole with at={n}]", total - shown));
+            }
         }
         out.push('\n');
-        out
+        (out, more)
     }
 
-    /// The entries themselves, forward from `at` or back from the end (`tail`). The entry `at` names is shown whole
-    /// (up to the page); the others keep the start of a long body.
+    /// The entries themselves, forward from `at` or back from the end (`tail`). The entry `at` names is shown whole:
+    /// when it is longer than the page, `nextChar` says where the next page goes on inside it (`at_char`). The others
+    /// keep the start of a long body.
     fn text(&self, inside: &[usize], req: &Request, page_chars: usize) -> Value {
         let order: Vec<usize> = inside.iter().copied().filter(|n| req.at.is_none_or(|at| *n >= at)).collect();
         let cap = |n: usize| if req.at == Some(n) { page_chars } else { BODY_CHARS.min(page_chars) };
@@ -785,7 +799,7 @@ impl Timeline {
         if req.tail {
             let mut start = order.len();
             for (i, &n) in order.iter().enumerate().rev() {
-                let part = self.render(n, cap(n));
+                let (part, _) = self.render(n, 0, cap(n), false);
                 let len = part.chars().count();
                 if !parts.is_empty() && used + len > page_chars { break; }
                 used += len;
@@ -795,15 +809,18 @@ impl Timeline {
             parts.reverse();
             return json!({"view": "text", "content": parts.concat(), "next": Value::Null, "eof": true, "skippedEntries": start});
         }
-        let mut next = None;
+        let (mut next, mut next_char) = (None, None);
         for &n in &order {
-            let part = self.render(n, cap(n));
+            let whole = req.at == Some(n);
+            let (part, more) = self.render(n, if whole { req.at_char.unwrap_or(0) } else { 0 }, cap(n), whole);
             let len = part.chars().count();
             if !parts.is_empty() && used + len > page_chars { next = Some(n); break; }
             used += len;
             parts.push(part);
+            // The entry asked for did not fit: the next page goes on inside it.
+            if more.is_some() { next = Some(n); next_char = more; break; }
         }
-        json!({"view": "text", "content": parts.concat(), "next": next, "eof": next.is_none()})
+        json!({"view": "text", "content": parts.concat(), "next": next, "nextChar": next_char, "eof": next.is_none()})
     }
 }
 

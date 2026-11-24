@@ -49,7 +49,7 @@ impl Page {
             actor_id: call.args["actorId"].clone(),
             cursor,
             tail,
-            navigation: ["view", "at", "query", "fromTs", "toTs", "kinds"].iter().map(|key| call.args[*key].clone()).collect(),
+            navigation: ["view", "at", "atChar", "query", "fromTs", "toTs", "kinds"].iter().map(|key| call.args[*key].clone()).collect(),
         })
     }
 }

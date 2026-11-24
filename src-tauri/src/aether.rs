@@ -436,7 +436,7 @@ Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"ca
 - When World identifies a Selected session and carries no Thread focus, focus on that session and known descendants. Source format is not the model provider: Gentle Shell/Pi uses source=pi even when the agent is Claude or Codex. Any session with source=gentle-shell belongs to the Gentle Shell/Pi harness: always query it with source \"pi\" (or \"gentle-shell\"), never the native codex or claude store, even when its agent is codex or claude. For native agents use claude, codex, agy or opencode. World prints each session's full id as `[id: …]`: copy it unchanged as sessionId (an `agy:` prefix is ignored by the stores, and a read that misses in the source you named is retried in the other stores). Resolve native IDs with source-specific session_list when World shows none.
 - With no source (or source=pi), session_list keeps skip/limit/nextSkip and session_read keeps its existing Pi cursor. For other sources, session_list uses source/cursor/limit and returns next; session_read uses source/sessionId/optional actorId/cursor/pageChars. Claude subagents share the parent sessionId and need actorId. Echo returned cursors unchanged; follow only the needed pages.
 - If World lacks adequate recent evidence for a running Pi/Gentle Shell session, fill that gap with session_read and \"tail\":true (no cursor): it returns the last pageChars of the session, with skippedChars counting the earlier text. A page at offset 0 with eof=false is the start of the session, not the absence of current activity: it is usually only bootstrap instructions, so never conclude from it that the session has no current work.
-- To audit what a session did (what changed, why, when, what was verified) never page it from its start: a long session opens with harness records, not with the work. Call session_read with \"view\":\"index\" first: ONE call returns its milestones, each row as #entry, UTC time, kind and text (kinds: prompt, report, edit, commit, worktree, git, test, build, result, fail, agent, notice), plus session.workingDirectories. Narrow it with \"kinds\" ([\"commit\",\"worktree\",\"git\"] for what it delivered, [\"test\",\"build\",\"result\",\"fail\"] for what it verified, [\"prompt\",\"report\"] for what was asked and answered) and with \"fromTs\"/\"toTs\" for a time cut: ISO-8601 with Z or an explicit offset, for example 2026-11-24T01:14:50-03:00; put the user's local time with its own offset and say which one you used. Find anything by its text with \"query\" (every word must be in the same entry; command output is searched too). Read the content around a row with \"view\":\"text\" and \"at\":<entry>; \"tail\":true reads the end. Continue an index, a search or a text with the same arguments plus \"at\" set to the returned next. These views exist for claude, codex and pi/gentle-shell sessions (a Claude subagent with its actorId); agy and opencode only page with cursor. A result or fail row quotes the line the command printed: report it as that line, never as your own verdict that something passed.
+- To audit what a session did (what changed, why, when, what was verified) never page it from its start: a long session opens with harness records, not with the work. Call session_read with \"view\":\"index\" first: ONE call returns its milestones, each row as #entry, UTC time, kind and text (kinds: prompt, report, edit, commit, worktree, git, test, build, result, fail, agent, notice), plus session.workingDirectories. Narrow it with \"kinds\" ([\"commit\",\"worktree\",\"git\"] for what it delivered, [\"test\",\"build\",\"result\",\"fail\"] for what it verified, [\"prompt\",\"report\"] for what was asked and answered) and with \"fromTs\"/\"toTs\" for a time cut: ISO-8601 with Z or an explicit offset, for example 2026-11-24T01:14:50-03:00; put the user's local time with its own offset and say which one you used. Find anything by its text with \"query\" (every word must be in the same entry; command output is searched too). Read the content around a row with \"view\":\"text\" and \"at\":<entry>; \"tail\":true reads the end. Continue an index, a search or a text with the same arguments plus \"at\" set to the returned next; when a text also returns nextChar, the entry is longer than the page: pass it as \"atChar\" with the same \"at\". Do not mix them: a search is \"query\" alone (with fromTs/toTs), \"kinds\" goes only with the index and \"tail\" only with the text; a mix is refused. These views exist for claude, codex and pi/gentle-shell sessions (a Claude subagent with its actorId); agy and opencode only page with cursor. A result or fail row quotes the line the command printed: report it as that line, never as your own verdict that something passed.
 - Where a session worked is not always where it started: an agent often creates a worktree and commits there, while World keeps showing the folder it was opened in. session.workingDirectories of the index says where its commands, edits and commits happened and on which branch (createdByThisSession marks a worktree it made). Ask git_status and git about THAT folder and branch, and tell the user when it differs from where the session started; if that folder is gone, ask the repository it belongs to about the branch by name.
 - A question with a time cut is about the past: the repository's state now is not its state then. Never present today's HEAD, branch or merge as if it were already there at the cut. Bound git by date (git log on the session's branch with \"--until=<ISO time>\" and \"--format=%h %cI %s\", or --since/--until together), compare each commit and merge date with the cut, and report what came later as later.
 - Thread focus: when <world> carries a «Thread focus» line, that session (its source and id) is the one this conversation is investigating. Follow-ups such as «esa misma sesión», «ahí», «y qué más hizo», «hasta el mismo corte» mean that session, not the radar's Selected session, which is only where the user's cursor rests. Change it only when the user names another session, agent or project. Never answer about a different session, nor add evidence from one, without saying which session it is and why you looked there.
@@ -602,6 +602,12 @@ pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, resul
 /// One step's prompt, the user's message and the user turns of its history kept up to `user_chars` characters
 /// (`user_chars` of the engine's budget).
 pub(crate) fn build_prompt_with(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize) -> String {
+    build_prompt_sized(world, history, user, results, last_step, user_chars, context::TOOL_RESULTS_BYTES)
+}
+
+/// `build_prompt_with`, the tool results kept up to `results_bytes` (`context::results_budget` of the engine): the
+/// block must take what the turn decided to keep, or an engine of the large budget gets its results cut in the middle.
+fn build_prompt_sized(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize, results_bytes: usize) -> String {
     // A user request already admitted at the engine's limit must survive a follow-up turn intact.
     // Assistant/tool summaries keep their smaller bound; history is still limited to HISTORY_TURNS.
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
@@ -612,7 +618,7 @@ pub(crate) fn build_prompt_with(world: &str, history: &[(String, String)], user:
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
         "{}<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\n{}{tail}",
-        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, context::TOOL_RESULTS_BYTES), user_section(user, user_chars),
+        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, results_bytes), user_section(user, user_chars),
     )
 }
 
@@ -1617,7 +1623,7 @@ impl Aether {
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
                 if text.len() <= context::results_budget(limit) || results.len() <= 1 {
-                    let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}{nudge}", build_prompt_with(&world, history, user, &text, last, user_limit));
+                    let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}{nudge}", build_prompt_sized(&world, history, user, &text, last, user_limit, context::results_budget(limit)));
                     if prompt.len() <= limit || results.is_empty() {
                         if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(&digest); }
                         break prompt;
@@ -1726,7 +1732,7 @@ impl Aether {
                 if reads.already_read(call) { continue; }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
-                    results.push(format!("[{step}.{}] {} -> not run: git already failed in this folder this turn ({why}). Do not ask it again: use another folder or answer with what you have.\n", i + 1, clean(&call.tool, 30)));
+                    results.push(format!("[{step}.{}] {} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.\n", i + 1, clean(&call.tool, 30)));
                     git_skipped = true;
                     continue;
                 }
@@ -1825,10 +1831,11 @@ impl Aether {
             if read.session_id.len() > current.session_id.len() { self.thread.set_focus(key.as_ref(), read); }
             return text;
         }
-        let project = self.assistant.events().into_iter().rev()
-            .find(|e| e.session_id.rsplit(':').next().is_some_and(|id| id == read.session_id || id.ends_with(&read.session_id)))
-            .and_then(|e| e.project);
-        if read.named(user, &current, project.as_deref(), selected) {
+        let events = self.assistant.events();
+        let project_of = |focus: &thread::Focus| events.iter().rev()
+            .find(|e| e.session_id.rsplit(':').next().is_some_and(|id| id == focus.session_id || id.ends_with(&focus.session_id)))
+            .and_then(|e| e.project.clone());
+        if read.named(user, &current, project_of(&read).as_deref(), project_of(&current).as_deref(), selected) {
             self.thread.set_focus(key.as_ref(), read);
             return text;
         }
@@ -2008,9 +2015,14 @@ impl Aether {
     fn timeline_request(call: &Call, source: &str) -> Result<Option<crate::session_timeline::Request>, String> {
         use crate::session_timeline::{parse_ts, Request, View};
         use serde_json::Value;
+        const TAKES: [&str; 13] = ["source", "sessionId", "actorId", "view", "kinds", "fromTs", "toTs", "query", "at", "atChar", "tail", "pageChars", "cursor"];
         let given = |key: &str| call.args.get(key).filter(|v| !v.is_null());
         let tail = match given("tail") { None => false, Some(Value::Bool(tail)) => *tail, _ => return Err("invalid tail".into()) };
-        if !(["view", "fromTs", "toTs", "query", "at", "kinds"].iter().any(|key| given(key).is_some()) || (tail && source != "pi")) { return Ok(None); }
+        if !(["view", "fromTs", "toTs", "query", "at", "atChar", "kinds"].iter().any(|key| given(key).is_some()) || (tail && source != "pi")) { return Ok(None); }
+        // An argument that would be ignored is refused: a call that "worked" without doing what it said misleads.
+        if let Some(unknown) = call.args.as_object().and_then(|args| args.keys().find(|key| !TAKES.contains(&key.as_str()))) {
+            return Err(format!("unknown argument «{}»: an index, a search or a text of a session takes {} (no filesystem paths)", clean(unknown, 40), TAKES[..12].join(", ")));
+        }
         if given("cursor").is_some() { return Err("index, search and time windows page with at (the entry number in next), not cursor".into()); }
         let at = match given("at") { None => None, Some(v) => Some(v.as_u64().ok_or("invalid at: use the entry number a row starts with")? as usize) };
         if tail && at.is_some() { return Err("tail reads the end of the session and takes no at".into()); }
@@ -2020,7 +2032,18 @@ impl Aether {
             Some(Some("text")) => View::Text,
             _ => return Err("invalid view: use index or text".into()),
         };
-        let query = match given("query") { None => None, Some(v) => Some(v.as_str().ok_or("invalid query: use text")?.to_owned()) };
+        let query = match given("query") { None => None, Some(v) => Some(v.as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or("invalid query: the words to find, not empty")?.to_owned()) };
+        let at_char = match given("atChar") { None => None, Some(v) => Some(v.as_u64().ok_or("invalid atChar: use the nextChar a text page returned")? as usize) };
+        if query.is_some() {
+            if given("view").is_some() { return Err("a search has no view: give query alone, with fromTs/toTs or at".into()); }
+            if given("kinds").is_some() { return Err("kinds narrows the index; a search takes query alone".into()); }
+            if tail { return Err("tail reads the end as text; a search takes query alone".into()); }
+        } else if view == View::Index {
+            if tail { return Err("tail reads the end as text; an index has none (use view text, or toTs)".into()); }
+        } else if given("kinds").is_some() {
+            return Err("kinds narrows the index, not the text".into());
+        }
+        if at_char.is_some() && (at.is_none() || query.is_some() || view != View::Text) { return Err("atChar continues one entry of a text: give it with view text and at".into()); }
         let time = |key: &str| parse_ts(call.args.get(key).unwrap_or(&Value::Null)).map_err(|why| format!("{key}: {why}"));
         let (from, to) = (time("fromTs")?, time("toTs")?);
         if from.zip(to).is_some_and(|(from, to)| from > to) { return Err("fromTs is after toTs".into()); }
@@ -2030,7 +2053,7 @@ impl Aether {
             Some(v) => v.as_array().and_then(|list| list.iter().map(|k| k.as_str().filter(|k| crate::session_timeline::KINDS.contains(k)).map(str::to_owned)).collect::<Option<Vec<String>>>())
                 .ok_or_else(|| format!("invalid kinds: a list of {}", crate::session_timeline::KINDS.join(", ")))?,
         };
-        Ok(Some(Request { view, from, to, query, at, tail, page_chars, kinds }))
+        Ok(Some(Request { view, from, to, query, at, at_char, tail, page_chars, kinds }))
     }
 
     /// One navigable page of a Claude Code, Codex or Pi session, shrunk until it fits the budget.
