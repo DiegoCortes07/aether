@@ -724,11 +724,71 @@ fn a_typed_new_starts_after_the_yes_in_a_project_the_radar_saw_with_no_radar_ter
     let Direct::Asked(question) = asked else { panic!("{asked:?}") };
     assert!(question.contains(&format!("iniciar codex en {seen}")), "{question}");
     assert!(r.writes().is_empty() && r.audit("term_spawn").is_empty(), "nothing starts before the yes");
-    assert_eq!(r.aether.say("sí").unwrap().reply, "Hecho. Agente iniciado.");
+    // The yes also saves that folder outside the roots (`a_folder_outside_the_roots_asks_once_…` below).
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Agente iniciado."));
     assert_eq!(r.writes().first(), Some(&format!("spawn codex {seen}")));
     assert_eq!(r.audit("term_spawn"), [(true, "ok".to_owned())]);
     assert_eq!(r.model_calls(), 0);
     let _ = std::fs::remove_dir_all(seen);
+}
+
+// ---------- approved launch folders: outside the roots, one yes, then no more questions until revoked ----------
+
+#[test]
+fn a_folder_outside_the_roots_asks_once_then_later_starts_there_do_not_ask_until_it_is_revoked() {
+    let r = rig();
+    let outside = std::env::temp_dir().join(format!("aether-outside-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let folder = outside.to_string_lossy().into_owned();
+    let same = |saved: &str| std::path::Path::new(saved).canonicalize().ok() == outside.canonicalize().ok();
+    let start = || r.direct("start_agent", serde_json::json!({"program": "codex", "folder": folder}));
+    let spawns = || r.writes().iter().filter(|w| **w == format!("spawn codex {folder}")).count();
+
+    // The first time: the usual question, which says the yes also remembers the folder. Nothing is saved before it.
+    let Direct::Asked(question) = start() else { panic!("the first start asks") };
+    assert!(question.contains(&format!("iniciar codex en {folder}")) && question.contains("recordar esta carpeta para no volver a preguntar"), "{question}");
+    assert!(spawns() == 0 && r.memory.aether_launch_folders().is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Agente iniciado.") && reply.contains("como carpeta aprobada") && reply.contains("/folders forget"), "{reply}");
+    let saved = r.memory.aether_launch_folders();
+    assert!(saved.len() == 1 && same(&saved[0]), "its real path is saved: {saved:?}");
+    assert_eq!(r.audit("aether_launch_folder_add"), [(true, "ok".to_owned())]);
+    assert!(r.memory.aether_roots().iter().all(|root| !same(root)), "it is not made a working root");
+
+    // Later starts in that same folder no longer ask, and save nothing again.
+    let confirms = r.confirms();
+    let again = start();
+    assert!(matches!(&again, Direct::Answer(done) if done.starts_with("done:")), "{again:?}");
+    assert_eq!(r.confirms(), confirms, "no second question");
+    assert_eq!(spawns(), 2);
+    assert_eq!(r.audit("term_spawn").len(), 2, "each start is still audited");
+    assert_eq!(r.audit("aether_launch_folder_add").len(), 1);
+
+    // Revoked, audited, and the next start asks again; a second revocation finds nothing to revoke.
+    assert_eq!(r.aether.assistant.forget_launch_folder(&folder), Ok(saved[0].clone()));
+    assert!(r.memory.aether_launch_folders().is_empty());
+    assert_eq!(r.audit("aether_launch_folder_remove"), [(true, "ok".to_owned())]);
+    let Direct::Asked(_) = start() else { panic!("asks again once revoked") };
+    assert_eq!(spawns(), 2, "nothing started without the yes");
+    assert!(r.aether.assistant.forget_launch_folder(&folder).is_err());
+    assert_eq!(r.model_calls(), 0);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn a_protected_folder_outside_the_roots_starts_after_each_yes_and_is_never_saved() {
+    let r = rig();
+    let keys = std::env::temp_dir().join(format!("aether-keys-{}", uuid::Uuid::new_v4())).join(".ssh");
+    std::fs::create_dir_all(&keys).unwrap();
+    let folder = keys.to_string_lossy().into_owned();
+    let start = || r.direct("start_agent", serde_json::json!({"program": "codex", "folder": folder}));
+    let Direct::Asked(question) = start() else { panic!("asks") };
+    assert!(!question.contains("recordar esta carpeta"), "{question}");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Agente iniciado.") && reply.contains(&format!("No guardé esta carpeta ({})", crate::assistant::actions::folders::PROTECTED)), "{reply}");
+    assert!(r.memory.aether_launch_folders().is_empty() && r.audit("aether_launch_folder_add").is_empty());
+    assert!(matches!(start(), Direct::Asked(_)), "the next start there asks again");
+    let _ = std::fs::remove_dir_all(keys.parent().unwrap());
 }
 
 #[test]

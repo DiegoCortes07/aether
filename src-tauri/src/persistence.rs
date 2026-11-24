@@ -132,6 +132,10 @@ CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
   added_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS aether_launch_folders (
+  path TEXT PRIMARY KEY,
+  added_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS decision_ledger (
   reference TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -934,6 +938,46 @@ impl Memory {
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO aether_roots (path, added_at) VALUES (?1, ?2)", params![path, now as i64]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Folders outside the working roots where the user already said yes to starting an agent, oldest first
+    /// (`assistant::actions::folders`). Only the folder itself counts, never what lies below it.
+    pub fn aether_launch_folders(&self) -> Vec<String> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT path FROM aether_launch_folders ORDER BY added_at, path") else { return vec![] };
+        stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Saves an approved launch folder with its audit row in the same step, like a root. `Ok(false)`: it was saved
+    /// already, and nothing (no second audit row) is written.
+    pub fn aether_add_launch_folder(&self, path: &str, now: u64) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let added = tx.execute("INSERT OR IGNORE INTO aether_launch_folders (path, added_at) VALUES (?1, ?2)", params![path, now as i64]).map_err(|e| e.to_string())? == 1;
+        if added {
+            tx.execute(
+                "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'aether_launch_folder_add',NULL,?3,1,'ok')",
+                params![uuid::Uuid::new_v4().to_string(), now as i64, path],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(added)
+    }
+
+    /// Revokes an approved launch folder (`path` exactly as saved), audited in the same step. `Ok(false)`: it was not
+    /// saved, and nothing is written.
+    pub fn aether_remove_launch_folder(&self, path: &str, now: u64) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let removed = tx.execute("DELETE FROM aether_launch_folders WHERE path = ?1", params![path]).map_err(|e| e.to_string())? == 1;
+        if removed {
+            tx.execute(
+                "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'aether_launch_folder_remove',NULL,?3,1,'ok')",
+                params![uuid::Uuid::new_v4().to_string(), now as i64, path],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
     }
 
     /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation) and live counters.

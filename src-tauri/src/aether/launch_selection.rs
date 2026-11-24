@@ -251,6 +251,8 @@ impl Aether {
                 for risk in gate { if !danger.contains(&risk) { danger.push(risk); } }
                 let title = clean(&proposal.title, 120);
                 let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), recommended);
+                // As in `act_noted`: a yes here also saves a folder outside the roots (`actions::folders`).
+                let what = if self.assistant.folder_to_remember(&token).is_some() { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
                 let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[], recommended);
                 (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, parts, expires_at)
             }

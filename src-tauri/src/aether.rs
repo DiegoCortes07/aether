@@ -1482,7 +1482,7 @@ impl Aether {
         match pending {
             Pending::LaunchApproval(..) => unreachable!(),
             Pending::Selection(s) => s.choose_text().into(),
-            Pending::Action { token, proposal, then, .. } => match self.assistant.execute_action(&token, &proposal, confirmation) {
+            Pending::Action { token, proposal, then, .. } => match self.assistant.execute_user_approved(&token, &proposal, confirmation) {
                 Ok(out) => {
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
                     // A restarted mission agent runs in a new terminal: the mission follows it.
@@ -2471,9 +2471,11 @@ impl Aether {
             let recommended = self.recommended_launch(&raw.payload, asked, dispatch::router::classify(asked));
             return self.stage_launch(launch_selection::Request::Agent { raw, then: task.map(|task| Followup { task, automatic: false }), no_task: without_task, recommended }, danger, epoch);
         }
+        // A folder the user approved for starts before (`actions::folders`) counts here as a saved one; missions do not use it.
+        let folder = call.text("folder");
         let typed_safe = authorization == LaunchAuthorization::Typed && danger.is_empty() && !explicit
             && (without_task || policy::is_task_text(&call.text("task")))
-            && self.saved_local_folder(&call.text("folder"));
+            && (self.saved_local_folder(&folder) || self.assistant.approved_launch_folder(&folder).is_some());
         if typed_safe {
             let out = self.act_authorized(raw, task.map(|task| Followup { task, automatic: false }));
             return match out {
@@ -2511,6 +2513,8 @@ impl Aether {
             let mut danger = p.danger.clone();
             danger.extend(extra_danger);
             let what = launch_selection::launch_summary(&p.proposal, &p.target_label, then.as_ref(), note, None);
+            // A yes here also saves the folder (`actions::folders`): the card says so before it is given.
+            let what = if self.assistant.folder_to_remember(&p.token).is_some() { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
             let question = self.ask_text(&what, &danger);
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));
