@@ -1052,9 +1052,13 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     assert_eq!(ui["program"], "claude");
     assert_eq!(ui["fallback"], false);
     let docs: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "documenta el README"}) }, 4_000))).unwrap();
-    assert_eq!(docs["fallback"], true, "agy is unavailable on this host: {docs}");
-    assert_ne!(docs["program"], "agy");
-    assert!(docs["reason"].as_str().unwrap().contains("no está disponible"));
+    // Documentation starts with Claude Code (docs/aether-agent-routing-decisions.md), so agy being unavailable changes nothing.
+    assert_eq!(docs["program"], "claude", "{docs}");
+    assert_eq!(docs["fallback"], false, "{docs}");
+    assert_eq!(docs["kind"], "docs");
+    // A review starts with Gentle Shell, the first of its chain.
+    let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
+    assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
 }
 
@@ -1455,8 +1459,8 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
     };
     let ui = rec("arregla el CSS del menú", "");
-    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-sonnet-5-5")), "{ui}");
-    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Sonnet 5.5"));
+    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-5")), "{ui}");
+    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.5"));
     assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-5"), "the model can list what it may choose from");
     assert!(!ui["efforts"].as_array().unwrap().is_empty());
     let design = rec("diseña la arquitectura del módulo", "claude");
@@ -1712,25 +1716,26 @@ fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_q
     let r = rig();
     r.memory.seed_gentle_profiles().unwrap();
     assert_eq!(r.aether.profiles().len(), 4);
+    // Backend work that names a migration is high risk, so it gets the claude-gemini family (not the default profile).
     let rec = |task: &str| -> serde_json::Value {
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": "gentle-shell"}) }, 8_000))).unwrap()
     };
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 75.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
-    let healthy = rec("implementa el parser con TDD");
+    let healthy = rec("implementa el parser con TDD y su migración");
     assert_eq!(healthy["profile"], "claude-gemini");
     assert!(healthy["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-4-neon"));
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 4.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
-    let low_claude = rec("implementa el parser con TDD");
+    let low_claude = rec("implementa el parser con TDD y su migración");
     assert_eq!(low_claude["profile"], "openai-gemini");
     assert!(low_claude["modelReason"].as_str().unwrap().contains("falta de cuota en Claude"), "{}", low_claude["modelReason"]);
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 3.0%\n- Codex: ventana 5h resta 5.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
-    let low_claude_and_openai = rec("implementa el parser con TDD");
+    let low_claude_and_openai = rec("implementa el parser con TDD y su migración");
     assert_eq!(low_claude_and_openai["profile"], "deepseek-gemini");
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 2.0%\n- Codex: ventana 5h resta 4.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $0.00\n".into()));
-    let only_gemini = rec("implementa el parser con TDD");
+    let only_gemini = rec("implementa el parser con TDD y su migración");
     assert_eq!(only_gemini["profile"], "solo-gemini");
 }
 

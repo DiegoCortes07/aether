@@ -1,6 +1,7 @@
 //! The model and profile recommendation table (odd/tasks/aether-agent-control.md, T3; S2).
-use super::models::{advise, role, Role};
+use super::models::{advise, advise_with_quota, role, Role};
 use super::router::Kind;
+use crate::aether::quota::QuotaRemaining;
 use crate::assistant::actions::launch::engine_for;
 use crate::assistant::models;
 use crate::terminal::gentle_profiles::ProfileInfo;
@@ -9,10 +10,10 @@ fn profile(name: &str) -> ProfileInfo {
     ProfileInfo { name: name.into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: None, worker_model: None, active: false }
 }
 
-const KINDS: [Kind; 4] = [Kind::Frontend, Kind::Backend, Kind::Docs, Kind::General];
+const KINDS: [Kind; 7] = [Kind::Frontend, Kind::Backend, Kind::Refactor, Kind::Docs, Kind::Search, Kind::Review, Kind::General];
 
 fn roles() -> Vec<Role> {
-    let mut all = vec![Role::Design, Role::Explore, Role::Docs];
+    let mut all = vec![Role::Design, Role::Explore, Role::Docs, Role::Review, Role::HighRisk, Role::LongSession];
     all.extend(KINDS.iter().map(|k| Role::Code(*k)));
     all
 }
@@ -33,8 +34,9 @@ fn only_models_the_catalog_lists_are_ever_recommended() {
 fn each_program_gets_the_model_the_recommendations_settled_for_that_work() {
     let name = |p: &str, r: Role| advise(p, r, &[]).model.unwrap();
     assert_eq!(name("claude", Role::Design), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-sonnet-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Backend)), "claude-sonnet-5-5");
+    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-opus-5-5");
+    assert_eq!(name("claude", Role::Code(Kind::Backend)), "claude-opus-5-5");
+    assert_eq!(name("claude", Role::Docs), "claude-opus-5-5");
     assert_eq!(name("claude", Role::Explore), "claude-haiku-5-5");
     assert_eq!(name("codex", Role::Code(Kind::Backend)), "gpt-6-astra");
     assert_eq!(name("codex", Role::Code(Kind::Frontend)), "gpt-6.1-terra");
@@ -85,28 +87,110 @@ fn design_and_exploration_words_change_the_role_otherwise_the_kind_decides() {
 
 #[test]
 fn gentle_shell_derives_across_gemini_profiles_when_provider_quota_is_low() {
-    use super::models::advise_with_quota;
-    use crate::aether::quota::QuotaRemaining;
     let presets = crate::terminal::gentle_profiles::preset_profiles();
 
-    // 1. All providers healthy -> claude-gemini for code/design
+    // 1. All providers healthy -> claude-gemini for high-risk work
     let healthy = QuotaRemaining { claude: Some(80.0), codex: Some(80.0), agy: Some(90.0), deepseek: Some(90.0) };
-    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &healthy);
+    let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &healthy);
     assert_eq!(pick.profile.as_deref(), Some("claude-gemini"));
 
     // 2. Claude exhausted (5% left) -> derives to openai-gemini
     let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
-    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude);
+    let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &no_claude);
     assert_eq!(pick.profile.as_deref(), Some("openai-gemini"));
     assert!(pick.reason.contains("cuota"), "{}", pick.reason);
 
     // 3. Claude (5%) and OpenAI (8%) both exhausted -> derives to deepseek-gemini
     let no_claude_or_openai = QuotaRemaining { claude: Some(5.0), codex: Some(8.0), agy: Some(85.0), deepseek: Some(80.0) };
-    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude_or_openai);
+    let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &no_claude_or_openai);
     assert_eq!(pick.profile.as_deref(), Some("deepseek-gemini"));
 
     // 4. Claude, OpenAI, and DeepSeek exhausted -> derives to solo-gemini
     let only_gemini = QuotaRemaining { claude: Some(4.0), codex: Some(6.0), agy: Some(88.0), deepseek: Some(3.0) };
-    let pick = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &only_gemini);
+    let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &only_gemini);
     assert_eq!(pick.profile.as_deref(), Some("solo-gemini"));
+}
+
+fn bare(name: &str) -> ProfileInfo {
+    ProfileInfo { name: name.into(), orchestrator_model: None, orchestrator_thinking: None, worker_model: None, active: false }
+}
+
+/// Every profile the routing decisions name, so each quota row can be checked against the whole list.
+fn saved() -> Vec<ProfileInfo> {
+    [
+        "opus-sonnet-deepseek", "opus-terra-deepseek", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced",
+        "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "solo-gemini", "opus-deepseek-fleet", "claude-gemini",
+        "openai-anthropic-latest", "opus-sol-cross", "openai-gemini", "deepseek-gemini",
+    ].iter().map(|n| bare(n)).collect()
+}
+
+/// Remaining quota per provider in the order Anthropic, OpenAI, Gemini, DeepSeek; `None` is "no reading".
+fn quota(a: Option<f64>, o: Option<f64>, g: Option<f64>, d: Option<f64>) -> QuotaRemaining {
+    QuotaRemaining { claude: a, codex: o, agy: g, deepseek: d }
+}
+
+fn pick(role: Role, q: QuotaRemaining) -> String {
+    advise_with_quota("gentle-shell", role, &saved(), &q).profile.expect("a saved profile fits")
+}
+
+#[test]
+fn normal_work_follows_the_quota_table_of_the_routing_decisions() {
+    let w = Role::Code(Kind::Backend);
+    let (hi, low, out) = (Some(80.0), Some(10.0), Some(0.0));
+    assert_eq!(pick(w, quota(hi, hi, hi, hi)), "opus-sonnet-deepseek", "A + D");
+    assert_eq!(pick(w, quota(low, hi, hi, hi)), "opus-terra-deepseek", "A low + D");
+    assert_eq!(pick(w, quota(out, hi, hi, hi)), "astra-deepseek-hybrid", "A out + O + D");
+    assert_eq!(pick(w, quota(out, low, hi, hi)), "sol-deepseek-economy", "A out + O low + D");
+    assert_eq!(pick(w, quota(hi, None, None, out)), "opus-sonnet-balanced", "A, no D");
+    assert_eq!(pick(w, quota(low, hi, None, out)), "opus-terra-economy", "A low + O, no D");
+    assert_eq!(pick(w, quota(out, hi, None, out)), "astra-terra-balanced", "O only");
+    assert_eq!(pick(w, quota(out, out, None, hi)), "deepseek-only", "D only");
+    assert_eq!(pick(w, quota(out, out, hi, out)), "solo-gemini", "G only");
+    assert_eq!(pick(Role::Code(Kind::Frontend), quota(hi, hi, hi, hi)), "opus-sonnet-deepseek", "frontend uses the default profile");
+    assert_eq!(pick(w, QuotaRemaining::default()), "opus-sonnet-deepseek", "no readings never block a profile");
+}
+
+#[test]
+fn high_risk_work_and_diff_review_get_claude_gemini_and_derive_by_quota() {
+    let (hi, low, out) = (Some(80.0), Some(10.0), Some(0.0));
+    for role in [Role::HighRisk, Role::Review] {
+        assert_eq!(pick(role, quota(hi, hi, hi, hi)), "claude-gemini", "{role:?}: A + G");
+        assert_eq!(pick(role, quota(hi, hi, low, hi)), "openai-anthropic-latest", "{role:?}: A + O, G low");
+        assert_eq!(pick(role, quota(low, hi, hi, hi)), "openai-gemini", "{role:?}: A low + O + G");
+        assert_eq!(pick(role, quota(low, low, hi, hi)), "deepseek-gemini", "{role:?}: A and O low + G + D");
+        assert_eq!(pick(role, quota(out, out, hi, out)), "solo-gemini", "{role:?}: G only");
+    }
+    let a = advise_with_quota("gentle-shell", Role::Review, &saved(), &QuotaRemaining::default());
+    assert!(a.reason.contains("claude-gemini") && a.reason.contains("revisión"), "{}", a.reason);
+}
+
+#[test]
+fn long_sessions_and_docs_get_the_deepseek_fleet_while_anthropic_has_quota() {
+    let (hi, out) = (Some(80.0), Some(0.0));
+    for role in [Role::LongSession, Role::Docs] {
+        assert_eq!(pick(role, quota(hi, hi, hi, hi)), "opus-deepseek-fleet", "{role:?}");
+        assert_eq!(pick(role, quota(out, hi, hi, hi)), "astra-deepseek-hybrid", "{role:?}: Anthropic out derives like normal work");
+    }
+}
+
+#[test]
+fn roles_follow_review_risk_and_refactor_words() {
+    assert_eq!(role("revisa el diff de esta rama", Kind::Review), Role::Review);
+    assert_eq!(role("corrige la concurrencia del servidor", Kind::Backend), Role::HighRisk);
+    assert_eq!(role("migración de la base de datos", Kind::Backend), Role::HighRisk);
+    assert_eq!(role("refactoriza el módulo de seguridad", Kind::Refactor), Role::HighRisk, "many areas needing strong verification");
+    assert_eq!(role("refactoriza el módulo de cuotas", Kind::Refactor), Role::LongSession);
+    assert_eq!(role("busca dónde se define el host", Kind::Search), Role::Explore);
+    assert_eq!(role("arregla la seguridad del CSS", Kind::Frontend), Role::Code(Kind::Frontend), "only backend work and refactors are high risk");
+}
+
+#[test]
+fn agy_suggests_neon_not_argon() {
+    let name = |r: Role| advise("agy", r, &[]).model.unwrap();
+    assert_eq!(name(Role::Review), "gemini-4-neon-xhigh");
+    for r in [Role::Design, Role::HighRisk, Role::LongSession, Role::Code(Kind::Backend), Role::Code(Kind::Frontend)] {
+        assert_eq!(name(r), "gemini-4-neon-high", "{r:?}");
+    }
+    assert_eq!(name(Role::Explore), "gemini-4-hydrogen-low");
+    assert_eq!(name(Role::Docs), "gemini-4-hydrogen-medium");
 }

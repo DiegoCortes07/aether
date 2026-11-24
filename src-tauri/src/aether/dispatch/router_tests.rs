@@ -28,23 +28,72 @@ fn ui_tui_and_frontend_work_goes_to_claude_code() {
 }
 
 #[test]
-fn tdd_and_rust_backend_work_goes_to_gentle_shell_then_codex() {
+fn tdd_and_rust_backend_work_goes_to_gentle_shell_then_claude() {
     for task in ["implementa con TDD el parser en Rust", "añade pruebas al backend de la API", "corrige el test de cargo del servidor"] {
         assert_eq!(classify(task), Kind::Backend, "{task}");
         assert_eq!(recommend(task, &all()).unwrap().program, "gentle-shell", "{task}");
     }
     let no_gentle: Vec<ProgramInfo> = all().into_iter().filter(|p| p.id != "gentle-shell").collect();
-    let r = recommend("refactor del backend en Rust con TDD", &no_gentle).unwrap();
-    assert_eq!(r.program, "codex");
+    let r = recommend("implementa el backend en Rust con TDD", &no_gentle).unwrap();
+    assert_eq!(r.program, "claude");
     assert!(r.fallback && r.reason.contains("Gentle Shell") && r.reason.contains("no está disponible"), "{}", r.reason);
 }
 
 #[test]
-fn docs_and_quick_search_go_to_agy() {
-    for task in ["documenta el módulo de cuotas en el README", "busca dónde se define el host ConPTY", "investiga y resume cómo funciona el verificador"] {
+fn docs_and_presentations_go_to_claude_and_quick_search_too() {
+    for task in ["documenta el módulo de cuotas en el README", "prepara las slides de la presentación", "investiga y resume cómo funciona el verificador"] {
         assert_eq!(classify(task), Kind::Docs, "{task}");
-        assert_eq!(recommend(task, &all()).unwrap().program, "agy", "{task}");
+        assert_eq!(recommend(task, &all()).unwrap().program, "claude", "{task}");
     }
+    assert_eq!(classify("busca dónde se define el host ConPTY"), Kind::Search);
+    assert_eq!(recommend("busca dónde se define el host ConPTY", &all()).unwrap().program, "claude");
+}
+
+/// The programs in the order the router would offer them: pick one, take it away, ask again.
+fn chain(task: &str) -> Vec<String> {
+    let mut left = all();
+    let mut out = Vec::new();
+    while let Some(r) = recommend(task, &left) {
+        left.retain(|p| p.id != r.program);
+        out.push(r.program);
+    }
+    out
+}
+
+#[test]
+fn every_chain_is_the_one_decided_on_2026_11_23() {
+    // docs/aether-agent-routing-decisions.md, "Agent chains per task": Gentle Shell and Claude first, Codex fourth
+    // (except where the chain stops sooner), OpenCode last.
+    let cases: [(&str, Kind, &[&str]); 7] = [
+        ("arregla el CSS de la pantalla", Kind::Frontend, &["claude", "gentle-shell", "agy", "codex", "opencode"]),
+        ("implementa el parser en Rust con TDD", Kind::Backend, &["gentle-shell", "claude", "agy", "codex", "opencode"]),
+        ("refactor grande del módulo de cuotas", Kind::Refactor, &["gentle-shell", "claude", "agy", "codex", "opencode"]),
+        ("documenta el README", Kind::Docs, &["claude", "gentle-shell", "agy", "codex"]),
+        ("busca dónde se define el host", Kind::Search, &["claude", "agy"]),
+        ("revisa el diff de esta rama", Kind::Review, &["gentle-shell", "claude", "agy", "codex"]),
+        ("hazlo", Kind::General, &["claude", "gentle-shell", "agy", "codex", "opencode"]),
+    ];
+    for (task, kind, expected) in cases {
+        assert_eq!(classify(task), kind, "{task}");
+        let got = chain(task);
+        assert_eq!(&got[..expected.len()], expected, "{task}");
+        if expected.contains(&"codex") {
+            assert_eq!(got.iter().position(|p| p == "codex"), expected.iter().position(|p| *p == "codex"), "{task}: Codex is fourth");
+        }
+        // Whatever the chain leaves out is only used once nothing in it can start.
+        assert_eq!(got.len(), 5, "{task}: every startable program is eventually offered");
+    }
+}
+
+#[test]
+fn review_refactor_and_search_words_decide_their_kind() {
+    assert_eq!(classify("revisa los tests del backend"), Kind::Review, "a review beats the backend words it names");
+    assert_eq!(classify("juzga el diff de la API"), Kind::Review);
+    assert_eq!(classify("refactoriza el módulo de cuotas"), Kind::Refactor);
+    assert_eq!(classify("refactor del backend en Rust con TDD"), Kind::Backend, "more backend words than refactor words");
+    assert_eq!(classify("investiga cómo se guarda la sesión"), Kind::Search);
+    let r = recommend("revisa el diff de esta rama", &all()).unwrap();
+    assert!(r.reason.contains("Gentle Shell") && r.reason.contains("revisar un diff"), "{}", r.reason);
 }
 
 #[test]
@@ -77,7 +126,7 @@ fn the_users_explicit_program_always_wins_and_must_be_startable() {
     assert!(r.chosen && !r.fallback && r.reason.contains("lo elegiste tú"), "{}", r.reason);
     assert!(choose("shell", "x", &all()).is_err(), "a bare shell is never an agent");
     assert!(choose("nope", "x", &all()).is_err());
-    assert_eq!(choose("", "documenta el README", &all()).unwrap().program, "agy", "empty means recommend");
+    assert_eq!(choose("", "documenta el README", &all()).unwrap().program, "claude", "empty means recommend");
     assert!(choose("", "x", &[]).is_err());
 }
 
