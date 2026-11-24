@@ -654,6 +654,7 @@ fn gentle_view(asked: crate::terminal::protocol::LaunchOptions, note: Option<&st
                 reason: "perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan".into(),
             },
         }),
+        ..Default::default()
     }
 }
 
@@ -790,4 +791,24 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
         assert!(row_of(&rows, "el perfil «nope» no existe en Gentle Shell") < row_of(&rows, first), "{}", rows.join("\n"));
         p.launch_enter();
     }
+}
+
+#[test]
+fn a_one_step_launch_choice_explains_and_marks_the_recommended_model() {
+    let view = |preferred: Option<&str>| crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into()],
+        preferred: preferred.map(str::to_owned), catalog_available: true,
+        about: vec!["Agente: Claude Code: el encargo es de interfaz".into(), "Recomendación: modelo Claude Opus 5.5 (claude-opus-5-5): diseño".into()],
+        recommended: Some("claude-opus-5-5".into()), ..Default::default()
+    };
+    // Nothing asked: the cursor starts on the recommended model, which is marked, and the reasons are drawn above the rows.
+    let p = Picker::for_launch(view(None));
+    assert_eq!(launch_rows(&p), ["  claude-sonnet-5-5".to_owned(), format!("{CURSOR}claude-opus-5-5 (recomendado)")]);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert!(row_of(&rows, "Agente: Claude Code") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
+    assert!(row_of(&rows, "Recomendación: modelo Claude Opus 5.5") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
+    // What the request asked for still wins the cursor; the recommendation stays marked.
+    let p = Picker::for_launch(view(Some("claude-sonnet-5-5")));
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5 (solicitado)"), "  claude-opus-5-5 (recomendado)".to_owned()]);
 }

@@ -252,6 +252,14 @@ impl Aether {
         })
     }
 
+    /// The model suggested for a launch of any program other than Gentle Shell (whose recommendation travels as
+    /// `launch::Recommended`), and why: what the one-step launch choice marks and explains. The model is `None` when
+    /// the catalog suggests none; the reason is then why.
+    pub(in crate::aether) fn model_advice(&self, program: &str, task: &str) -> (Option<String>, String) {
+        let advice = self.advise_launch(program, task, router::classify(task)).advice;
+        (advice.model, advice.reason)
+    }
+
     /// `recommend_agent`: which agent fits a task, among the ones the host can start, and which model (or Gentle Shell
     /// profile) suits it. Read-only. A `program` the user named is kept; the model is only ever a suggestion.
     pub(in crate::aether) fn recommend_agent(&self, call: &Call) -> ToolOutcome {
