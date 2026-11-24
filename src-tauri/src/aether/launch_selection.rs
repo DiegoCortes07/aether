@@ -21,6 +21,11 @@ pub(crate) struct View {
     /// Gentle Shell only: the profile and the effort are chosen beside the model. `None` for every other program (the
     /// model alone is chosen, as before) and when there is no model to choose.
     pub gentle: Option<GentleChoice>,
+    /// Every program but Gentle Shell: why this agent and this model are recommended for the task, drawn above the
+    /// models so the choice says what the recommendation is based on. Empty when nothing is recommended.
+    pub about: Vec<String>,
+    /// Every program but Gentle Shell: the model suggested for the task, marked « (recomendado)» when it is listed.
+    pub recommended: Option<String>,
 }
 
 /// What a Gentle Shell launch chooses besides the model, and what marks each choice.
@@ -62,6 +67,25 @@ impl Request {
     /// Why what the request chose was dropped, when it was (`dispatch_mission` with the launch choice available).
     fn note(&self) -> Option<String> {
         match self { Self::Mission(m) => m.note.clone(), Self::Delegation(m) => m.mission.note.clone(), Self::Agent { .. } => None }
+    }
+
+    /// The task the launch carries, without the closing line a mission adds to it; empty when there is none.
+    fn task(&self) -> &str {
+        let task = match self {
+            Self::Agent { then, .. } => then.as_ref().map_or("", |t| t.task.as_str()),
+            Self::Mission(m) => &m.task,
+            Self::Delegation(m) => &m.mission.task,
+        };
+        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).map_or(task, str::trim_end)
+    }
+
+    /// Why this agent was picked for the task (a mission's router reason); `None` for a direct start.
+    fn agent_reason(&self) -> Option<&str> {
+        match self {
+            Self::Agent { .. } => None,
+            Self::Mission(m) => Some(&m.reason),
+            Self::Delegation(m) => Some(&m.mission.reason),
+        }
     }
 
     fn options(&self) -> (&str, &LaunchOptions) {
@@ -148,7 +172,14 @@ impl Aether {
                 profiles,
             })
         } else { None };
-        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note: note.clone(), gentle };
+        // Every other program: why this agent and which model suit the task, so the choice explains its recommendation.
+        let (about, recommended) = if gentle.is_none() && !models.is_empty() {
+            let (model, why) = self.model_advice(program, request.task());
+            let said = |prefix: &str, text: &str| Some(text.trim()).filter(|t| !t.is_empty()).map(|t| format!("{prefix}: {t}"));
+            let about = [request.agent_reason().and_then(|r| said("Agente", r)), said("Recomendación", &why)].into_iter().flatten().collect();
+            (about, model.filter(|m| models.contains(m)))
+        } else { (Vec::new(), None) };
+        let view = View { id: uuid::Uuid::new_v4().to_string(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note: note.clone(), gentle, about, recommended };
         let choose = if view.gentle.is_some() { CHOOSE_GENTLE } else { CHOOSE };
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
@@ -206,13 +237,14 @@ impl Aether {
     }
 
     /// The model alone: the effort and the profile stay the request's own.
-    pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { self.choose_launch(id, model, None, None) }
+    pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<String, String> { self.choose_launch(id, model, None, None) }
 
     /// The user's choice for the pending launch `id`: what the card then says and what the yes launches. For `effort`
     /// and `profile`, `None` keeps the request's own value, `Some("")` is none and `Some(x)` sets it. Everything is
     /// validated as the request's own choice is: the model against the catalog, the effort against the levels the
-    /// catalog confirms for that model, the profile against the saved ones.
-    pub(crate) fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<(), String> {
+    /// catalog confirms for that model, the profile against the saved ones. `Ok` carries what the chat says about the
+    /// choice (`confirmation`): the model chosen and the task it is for.
+    pub(crate) fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<String, String> {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         let epoch = self.launch_epoch();
         let (mut request, mut danger, chosen_model, inferred_effort, levels) = {
@@ -240,6 +272,7 @@ impl Aether {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
         let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
+        let confirmed = confirmation(program, &launch, request.task());
         let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
@@ -287,9 +320,25 @@ impl Aether {
         drop(slot);
         // A progress notification only. A queued notification cannot publish or restore a card.
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
-        Ok(())
+        Ok(confirmed)
     }
 }
+
+/// What the chat says once the launch choice is made: «Escogiste el modelo X (esfuerzo Y, perfil Z) para la tarea «T».»,
+/// and that the start still waits for its confirmation. A start without a task says which agent it is for instead.
+pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str) -> String {
+    let label = crate::assistant::actions::launch::label(program);
+    let model = launch.model.as_deref().map_or_else(|| "por defecto".to_owned(), |m| clean(m, 80));
+    let beside: Vec<String> = [launch.effort.as_deref().map(|e| format!("esfuerzo {}", clean(e, 20))), launch.profile.as_deref().map(|p| format!("perfil {}", clean(p, 60)))]
+        .into_iter().flatten().collect();
+    let beside = if beside.is_empty() { String::new() } else { format!(" ({})", beside.join(", ")) };
+    let task = dispatch::router::brief(task, CONFIRMED_TASK_CHARS);
+    let what = if task.is_empty() { format!("iniciar {label} sin tarea") } else { format!("la tarea «{task}»") };
+    format!("Escogiste el modelo {model}{beside} para {what}. Falta confirmar el inicio de {label}.")
+}
+
+/// Characters of the task the choice's confirmation names: enough to tell which request it answers.
+const CONFIRMED_TASK_CHARS: usize = 120;
 
 /// `recommended`: what AETHER advises for a Gentle Shell start whose choice was just made; `None` anywhere else.
 pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>, recommended: Option<&launch::Recommended>) -> String {

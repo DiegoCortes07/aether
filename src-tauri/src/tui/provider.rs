@@ -240,15 +240,20 @@ impl Picker {
             return Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(flow.step()), flow: Some(flow) };
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
-        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { display: id.clone().into(), name: id.into(), default: false, recommended: false }).collect();
-        let cursor = view.preferred.as_deref().and_then(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
+        let recommended = view.recommended.as_deref();
+        let rows: Vec<_> = view.models.into_iter().map(|id| {
+            let marked = recommended == Some(id.as_str());
+            ModelRow { display: id.clone().into(), name: id.into(), default: false, recommended: marked }
+        }).collect();
+        // What the request asked for, else the recommended model, else the first.
+        let cursor = [view.preferred.as_deref(), recommended].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
         let notice = if !view.catalog_available {
             Some("Catálogo no disponible para este agente.".into())
         } else {
             rows.is_empty().then(|| "No hay modelos disponibles para este agente.".into())
         };
         let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), effort: None,
-            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: Vec::new(), more: false };
+            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: view.about, more: false };
         Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None }
     }
 

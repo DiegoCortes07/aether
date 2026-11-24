@@ -2341,3 +2341,30 @@ fn a_task_too_long_for_the_closing_line_is_typed_as_it_is_and_a_mission_with_no_
     let once = super::tools::with_finish("arregla el menú".into());
     assert_eq!(super::tools::with_finish(once.clone()), once, "never added twice");
 }
+
+#[test]
+fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_model_and_the_task() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
+    r.aether.say("Que Claude arregle el CSS del menú").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert_eq!(view.about.len(), 2, "{:?}", view.about);
+    assert!(view.about[0].starts_with("Agente: Claude Code"), "{:?}", view.about);
+    assert!(view.about[1].starts_with("Recomendación: "), "{:?}", view.about);
+    assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
+    let said = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert_eq!(said, "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
+    assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
+}
+
+#[test]
+fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
+    use crate::terminal::protocol::LaunchOptions;
+    let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()) };
+    assert_eq!(crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README"),
+        "Escogiste el modelo claude-bridge/claude-opus-5-5 (esfuerzo medium, perfil opus-sonnet-deepseek) para la tarea «documenta el README». Falta confirmar el inicio de Gentle Shell.");
+    let plain = LaunchOptions { model: Some("claude-sonnet-5-5".into()), ..LaunchOptions::default() };
+    assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, ""),
+        "Escogiste el modelo claude-sonnet-5-5 para iniciar Claude Code sin tarea. Falta confirmar el inicio de Claude Code.");
+}

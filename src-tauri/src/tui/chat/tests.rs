@@ -1018,3 +1018,18 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
     let status = lines[0].spans.last().unwrap();
     assert_eq!((status.content.as_ref(), status.style.fg, status.style.bg), ("esperando confirmación", Some(theme::AMBER), Some(NIGHT)));
 }
+
+#[test]
+fn a_recommendation_says_why_in_the_conversation_and_no_other_tool_does() {
+    let mut log = Log::default();
+    let summary = "Claude Code: el encargo es de interfaz (UI, TUI o frontend) · modelo Claude Opus 5.5 (claude-opus-5-5): diseño";
+    log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: true, summary: summary.into() });
+    assert_eq!(log.entries().last(), Some(&Entry::Notice(format!("{}{summary}", super::RECOMMENDATION_PREFIX))));
+    let before = log.entries().count();
+    // A failed recommendation, an empty summary and any other tool add only their tool row.
+    log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: false, summary: "refused".into() });
+    log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: true, summary: " ".into() });
+    log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "src/main.rs".into() });
+    assert_eq!(log.entries().count(), before + 3);
+    assert!(log.entries().skip(before).all(|e| matches!(e, Entry::Tool { .. })));
+}

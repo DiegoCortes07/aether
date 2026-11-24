@@ -100,6 +100,9 @@ use super::assistant;
 
 /// Most entries kept in memory.
 pub(super) const MAX_ENTRIES: usize = 500;
+/// The tool whose result is a recommendation, and how its reason starts in the conversation.
+const RECOMMEND_TOOL: &str = "recommend_agent";
+pub(super) const RECOMMENDATION_PREFIX: &str = "Por qué se recomienda: ";
 /// AETHER's colour: its label, its marks, its state.
 pub(super) const LAVENDER: Color = theme::LAVENDER;
 /// The user's block: a little lighter than the night.
@@ -472,6 +475,13 @@ impl Log {
         });
     }
 
+    /// After a `recommend_agent` row: why that agent and that model were recommended (the tool's own summary), said in the
+    /// conversation so a recommendation never reaches the user as a bare name. Nothing for any other tool or a failure.
+    pub(super) fn recommendation_reason(&mut self, tool: &str, ok: bool, summary: &str) {
+        if !ok || tool != RECOMMEND_TOOL || summary.trim().is_empty() { return; }
+        self.push(Entry::Notice(format!("{RECOMMENDATION_PREFIX}{}", summary.trim())));
+    }
+
     /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
     /// carries no duration (the call is not over).
     pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
@@ -513,7 +523,10 @@ impl Log {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
-            AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
+            AetherEvent::Tool { tool, ok, summary } => {
+                self.complete_tool(tool, *ok, None, None);
+                self.recommendation_reason(tool, *ok, summary);
+            }
             AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
