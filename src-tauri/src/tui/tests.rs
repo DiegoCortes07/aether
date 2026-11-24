@@ -2986,7 +2986,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda API key (DeepSeek/Anthropic/OpenAI)", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia la conversación en pantalla"];
+const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda API key (DeepSeek/Anthropic/OpenAI)", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia el chat y oculta el radar"];
 
 /// The rows inside the command popup of `text` (a 24-row screen), between its top border and the one right above the
 /// input row.
@@ -5695,7 +5695,8 @@ mod terminal_management {
             let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
                 primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
             }, host.clone()).ok().expect("assembles over an existing database");
-            let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
+            // The host observation reads the store's hidden set, as the real client wires it (`tui::run`).
+            let panel = Panel::open(chat).observe_host_with(host.clone(), store.hidden());
             (Rig { dir, host, model, store }, panel)
         }
         pub(super) fn folder(&self) -> String { self.dir.join("proj").to_string_lossy().into_owned() }
@@ -5874,6 +5875,54 @@ mod terminal_management {
         assert_eq!(on_header.selected_session(), None);
         let frame = panel_run(panel, on_header, vec![Some(press(KeyCode::Char('d')))]);
         assert!(says(&aether_note(&frame), NOTHING_TO_REMOVE), "{frame}");
+    }
+
+    /// A rig whose radar has a session Radar only observes (`s-ajena`) and a live hosted terminal (`t-a1`), and the
+    /// board that lists the session.
+    fn crowded_radar() -> (Rig, Panel, Board) {
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
+        let now = crate::collector::now_ms();
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "s-ajena", now - 1_000, crate::model::Kind::Prompt);
+        event.project = Some(rig.folder());
+        rig.store.push(event.clone());
+        let mut board = board();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(vec![event]) }), now);
+        (rig, panel, board)
+    }
+
+    #[test]
+    fn shift_d_hides_every_radar_row_at_once_without_asking_or_stopping_anything() {
+        let (rig, panel, board) = crowded_radar();
+        let hidden = || rig.store.hidden().contains("s-ajena") && rig.store.hidden().contains("t-a1");
+        let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('D'))), (Box::new(hidden), press(KeyCode::Char('j')))];
+        let frame = drive(panel, board, steps);
+        assert!(hidden(), "both rows carry the /hide flag\n{frame}");
+        assert!(says(&frame, "Oculté 2 filas del radar") && says(&frame, "/unhide"), "{frame}");
+        assert!(!frame.contains("t-a1") && !frame.contains("s-ajena"), "neither row is on the radar any more\n{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "nothing stopped, nothing asked\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        // Reversible: shown again, the session is all there.
+        rig.store.hidden().replace_ids(Default::default());
+        assert_eq!(rig.store.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn the_clear_command_hides_the_radar_and_clears_the_conversation_and_an_argument_does_neither() {
+        let (rig, panel, board) = crowded_radar();
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('i')))];
+        steps.extend(command("clear").into_iter().map(|event| (now(), event)));
+        let frame = drive(panel, board, steps);
+        assert!(rig.store.hidden().contains("s-ajena") && rig.store.hidden().contains("t-a1"), "{frame}");
+        let note = aether_note(&frame);
+        assert!(says(&note, "Oculté 2 filas del radar") && says(&note, "Conversación limpiada"), "{frame}");
+        assert!(rig.host.log().is_empty() && rig.asked() == 0, "nothing stopped, nothing asked\n{frame}");
+        assert_eq!(rig.model.load(Ordering::SeqCst), 0);
+        let (rig, panel, board) = crowded_radar();
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('i')))];
+        steps.extend(command("clear todo").into_iter().map(|event| (now(), event)));
+        let frame = drive(panel, board, steps);
+        assert!(rig.store.hidden().is_empty(), "an argument hides nothing\n{frame}");
+        assert!(says(&aether_note(&frame), "Uso: /clear"), "{frame}");
     }
 
     /// Each character of `text` as a step of its own.

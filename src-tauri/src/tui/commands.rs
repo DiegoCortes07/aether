@@ -113,7 +113,7 @@ pub(crate) const COMMANDS: [Command; 53] = [
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
-    Command { name: "clear", usage: "/clear", about: "limpia la conversación en pantalla", takes_args: false },
+    Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 
 /// The command named `word` (case-insensitive).

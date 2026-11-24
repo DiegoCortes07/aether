@@ -130,6 +130,29 @@ const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue 
 const CLEAR_BUSY: &str = "AETHER sigue con un turno o espera tu respuesta: termina o pulsa Ctrl+X antes de /clear.";
 const CLEAR_USAGE: &str = "Uso: /clear (sin argumentos)";
 const NO_CLEAR_CHAT: &str = "Sin chat no hay conversación que limpiar.";
+/// Clearing the radar (`/clear`, `D`): nothing listed, or no database to keep the flag in.
+const RADAR_EMPTY: &str = "El radar ya estaba vacío: no había nada que ocultar.";
+const NO_CLEAR_RADAR: &str = "Sin la base de datos de Radar no puedo ocultar nada del radar.";
+
+/// What clearing the radar says it did (`Panel::hide_radar`).
+fn radar_note(done: &crate::aether::visibility::HideAll) -> String {
+    if done.hidden == 0 && done.failed == 0 {
+        return RADAR_EMPTY.to_owned();
+    }
+    let mut said = if done.hidden > 0 {
+        let rows = if done.hidden == 1 { "1 fila".to_owned() } else { format!("{} filas", done.hidden) };
+        format!("Oculté {rows} del radar: no borré nada ni detuve ningún proceso; /hidden las lista y /unhide <agente> vuelve a mostrar una.")
+    } else {
+        String::new()
+    };
+    if done.failed > 0 {
+        let why = done.why.as_deref().map(|w| format!(": {}", crate::assistant::clean(w, 120))).unwrap_or_default();
+        let rows = if done.failed == 1 { "1 fila".to_owned() } else { format!("{} filas", done.failed) };
+        if !said.is_empty() { said.push(' '); }
+        said.push_str(&format!("No pude ocultar {rows}{why}."));
+    }
+    said
+}
 /// An engine without AETHER's tools (a fake) answering a command.
 const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
 /// A typed write while a question waits for its answer.
@@ -961,6 +984,33 @@ impl Panel {
         self.scroll.set(0);
         self.mark = self.log.pushed();
         CLEAR_DONE
+    }
+
+    /// `/clear` typed in the input bar (the loop hands the radar's rows over): hides every row of the radar
+    /// (`hide_radar`) and clears the conversation on screen (`clear_command`), both in one note. The chat's own refusals
+    /// (a turn running, a question waiting) only keep the conversation on screen; the radar is cleared anyway, since
+    /// hiding touches no turn. With an argument nothing is done.
+    /// The ids now hidden, for the radar to drop at once.
+    pub(in crate::tui) fn clear_all(&mut self, arg: &str, radar: &[String]) -> Vec<String> {
+        if !arg.trim().is_empty() {
+            self.note = Some(CLEAR_USAGE.to_owned());
+            return Vec::new();
+        }
+        let (hidden, gone) = self.hide_radar(radar);
+        let chat = self.clear_command("");
+        self.note = Some(format!("{hidden} {chat}"));
+        gone
+    }
+
+    /// Clears the radar (`/clear`, `D` on the radar): every row it lists (`ids`, as `tui::radar::host_row_id` names
+    /// them) gets the hidden flag `/hide` writes (`aether::visibility::hide_all`), audited, without asking. Nothing is
+    /// erased and no terminal is stopped: a live process keeps running and `/unhide` brings any row back. The sentence
+    /// to show, and the ids that are hidden now (the ones the radar can drop at once).
+    pub(in crate::tui) fn hide_radar(&self, ids: &[String]) -> (String, Vec<String>) {
+        let Some(memory) = self._backend.as_ref().and_then(|b| b.assistant.memory()) else { return (NO_CLEAR_RADAR.to_owned(), Vec::new()) };
+        let done = crate::aether::visibility::hide_all(&memory, ids, crate::collector::now_ms());
+        let gone = ids.iter().filter(|id| memory.is_agent_hidden(id)).cloned().collect();
+        (radar_note(&done), gone)
     }
     /// `/model [name]` (T3, S10): with a name, saves the model of the ACTIVE provider (what `auto` resolves to) through the
     /// assistant (one audited, atomic write) and reads it back; without one, says the current model and the valid names. An unknown

@@ -293,6 +293,9 @@ pub(crate) enum Manage {
     /// `d`: the selected row leaves the radar (tui-remodel S4): `/hide` on a session Radar only observes, `/forget` on a
     /// hosted terminal that ended, `/stop` on one that is alive.
     Remove,
+    /// `D`: every row leaves the radar at once (the reversible `/hide` flag on each, nothing asked, no process stopped),
+    /// as `/clear` does with the radar.
+    ClearRadar,
     /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
     Rename,
 }
@@ -1484,6 +1487,8 @@ impl State {
             KeyCode::Char('R') if !self.window => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::Restart),
             KeyCode::Char('r') if !self.window => Action::Manage(Manage::Rename),
+            KeyCode::Char('D') if !self.window => Action::Manage(Manage::ClearRadar),
+            KeyCode::Char('d') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::ClearRadar),
             KeyCode::Char('d') if !self.window => Action::Manage(Manage::Remove),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),

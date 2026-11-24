@@ -161,6 +161,9 @@ fn the_keys_that_manage_terminals_are_in_the_radar_group_and_say_aether_asks_fir
     }
     let rename = SHORTCUTS.iter().find(|s| s.keys == "r" && s.context == RADAR).expect("r is missing from «radar»");
     assert!(rename.about.contains("/alias") && !rename.about.contains("«sí»"), "{rename:?}");
+    // `D` clears the whole radar with the reversible flag: nothing asked.
+    let clear = SHORTCUTS.iter().find(|s| s.keys == "D" && s.context == RADAR).expect("D is missing from «radar»");
+    assert!(clear.about.contains("/clear") && clear.about.contains("/unhide") && !clear.about.contains("«sí»"), "{clear:?}");
 }
 
 #[test]

@@ -1818,7 +1818,7 @@ walks the table through the loop and fails when a listed command is answered by 
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 | `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |
-| `clear` | `/clear` | limpia la conversación en pantalla (tui-five-adjustments S3): empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Refused while a turn runs or a confirmation waits (`termina o pulsa Ctrl+X antes de /clear`), with an argument (`Uso: /clear (sin argumentos)`) and without a chat (`Sin chat no hay conversación que limpiar.`) |
+| `clear` | `/clear` | limpia el chat y oculta el radar (tui-five-adjustments S3, radar clear): hides every row of the radar with the reversible `/hide` flag (see «`D` clears the whole radar» below), then empties the visible log of this session and puts the view back at the bottom; the stored turns stay and the engine still gives them to the model as context; nothing is sent. Ctrl+L in the input runs exactly `/clear`. The conversation stays on screen while a turn runs or a confirmation waits (`termina o pulsa Ctrl+X antes de /clear`; the radar is still cleared) and without a chat (`Sin chat no hay conversación que limpiar.`); with an argument nothing is done (`Uso: /clear (sin argumentos)`) |
 
 - **When.** The line is a command (plain input whose first character is `/`, or command mode opened with `/` or `:`), the
   input has the focus and neither the provider modal nor the secret entry is open. A bare `/` lists every command; otherwise
@@ -3562,6 +3562,24 @@ radar's key bar as `d quitar`:
 whenever the shared hidden set changed, whoever changed it (`observer::Session::hidden_seen`); before, only a flag the
 desktop wrote to the database did that, and a hide made from this client stayed on the radar until the next event.
 A hidden session's hosted terminal, if it has one, is still a terminal of the host and stays listed as one.
+
+### `D` clears the whole radar
+
+`D` (Shift+d) on the radar, and `/clear` (with Ctrl+L), take every row off the radar at once (`keys::Manage::ClearRadar`,
+`Board::radar_ids`, `Panel::hide_radar`, `aether::visibility::hide_all`). Each root row the radar lists, folded projects
+included (with a filter, the rows it keeps), gets the same hidden flag `/hide` writes, under the row's id
+(`radar::host_row_id`: the session id, or `t-<id>` for a hosted terminal not yet linked to a session), with one
+`aether_hide_agent` audit row each. Sub-agents leave with their root.
+
+| Question | Answer |
+| --- | --- |
+| Asks «sí»? | No: it is a view flag, nothing is erased |
+| Stops a process? | No. A live hosted terminal keeps running; only its row leaves (the host observation filters the hidden set). `x` or `/stop` close one |
+| Reversible? | Yes: `/hidden` lists the rows, `/unhide <id>` (a session id or `t-<id>`) brings one back |
+| Says | `Oculté N filas del radar: no borré nada ni detuve ningún proceso; /hidden las lista y /unhide <agente> vuelve a mostrar una.`; with nothing listed `El radar ya estaba vacío: no había nada que ocultar.`; without the database `Sin la base de datos de Radar no puedo ocultar nada del radar.` |
+
+Hiding rather than stopping: the user wants the rows out of sight, and `/clear` runs without a question, so it may only
+do what `/hide` already does without one. Stopping live terminals would lose their work and needs AETHER's «sí».
 
 ## Cards said apart, and paused agents (chat-prompts-y-estado)
 
