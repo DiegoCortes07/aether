@@ -56,7 +56,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 52] = [
+pub(crate) const COMMANDS: [Command; 53] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -81,6 +81,8 @@ pub(crate) const COMMANDS: [Command; 52] = [
     Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
     Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },
+    // After `forget`, so `/f` and `/fo` still complete to `/forget`.
+    Command { name: "folders", usage: "/folders [forget <carpeta>]", about: "carpetas aprobadas para arrancar agentes sin preguntar; forget revoca una", takes_args: true },
     Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.

@@ -23,6 +23,8 @@ pub(super) const ALERTS: &str = "work_alerts";
 pub(super) const WORKTREES: &str = "work_worktrees";
 pub(super) const MEMORY: &str = "work_memory";
 pub(super) const PROFILES: &str = "gentle_profiles";
+pub(super) const FOLDERS: &str = "launch_folders";
+pub(super) const FORGET_FOLDER: &str = "forget_launch_folder";
 
 const EXPLANATION: &str = "Pedido por el usuario con un comando";
 const GENTLE_SHELL: &str = "gentle-shell";
@@ -183,6 +185,23 @@ impl Aether {
             "name": p.name, "orchestrator": p.orchestrator_model, "thinking": p.orchestrator_thinking, "worker": p.worker_model, "active": p.active,
         })).collect();
         ToolOutcome::Result(json!({ "state": "profiles", "profiles": rows, "chosen": Some(name).filter(|n| !n.is_empty()) }).to_string())
+    }
+
+    /// `/folders`: the approved launch folders, oldest first (`assistant::actions::folders`).
+    pub(super) fn work_launch_folders(&self, budget: usize) -> ToolOutcome {
+        ToolOutcome::Result(fit(json!({ "state": "launch_folders", "folders": self.assistant.launch_folders(), "truncated": false }), "folders", budget))
+    }
+
+    /// `/folders forget <carpeta>`: revokes one at once, audited; the next start there asks again. Nothing is asked
+    /// first: it only narrows what starts without the user's yes.
+    pub(super) fn forget_launch_folder(&self, call: &Call) -> ToolOutcome {
+        match self.assistant.forget_launch_folder(&call.text("folder")) {
+            Ok(folder) => {
+                self.emit(AetherEvent::Tool { tool: FORGET_FOLDER.into(), ok: true, summary: clean(&folder, 120) });
+                ToolOutcome::Result(json!({ "state": "launch_folders", "forgotten": folder }).to_string())
+            }
+            Err(why) => self.refuse(FORGET_FOLDER, &why),
+        }
     }
 }
 

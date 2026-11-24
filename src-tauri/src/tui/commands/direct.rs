@@ -64,6 +64,10 @@ pub(crate) enum Direct {
     Project { folder: Option<String> },
     Memory { query: Option<String> },
     Profile { name: Option<String> },
+    /// `/folders`: the approved launch folders (`assistant::actions::folders`), outside the roots, where starting an agent
+    /// no longer asks. `/folders forget <carpeta>` revokes one at once: it only narrows what starts without a yes.
+    Folders,
+    ForgetFolder { folder: String },
 }
 
 /// What `/approve`, `/deny` and `/interrupt` press, by intent.
@@ -195,6 +199,15 @@ impl Direct {
             "project" => optional_folder(arg).map(|folder| Direct::Project { folder }),
             "memory" => Some(Direct::Memory { query: rest(arg) }),
             "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
+            // The folder is the whole rest of the line (a path may hold blanks), quotes and a leading `@` dropped.
+            "folders" => match word(arg) {
+                None => Some(Direct::Folders),
+                Some((first, after)) if first.eq_ignore_ascii_case("forget") => rest(after)
+                    .map(|f| f.trim_start_matches('@').trim_matches('"').trim().to_owned())
+                    .filter(|f| !f.is_empty())
+                    .map(|folder| Direct::ForgetFolder { folder }),
+                Some(_) => None,
+            },
             _ => return None,
         };
         Some(parsed.ok_or_else(usage))
@@ -279,6 +292,7 @@ impl Direct {
             Direct::Project { .. } => "project",
             Direct::Memory { .. } => "memory",
             Direct::Profile { .. } => "profile",
+            Direct::Folders | Direct::ForgetFolder { .. } => "folders",
         }
     }
 
@@ -305,6 +319,8 @@ impl Direct {
                 ("work_memory", args)
             }
             Direct::Profile { name } => ("gentle_profiles", match name { Some(name) => json!({ "name": name }), None => json!({}) }),
+            Direct::Folders => ("launch_folders", json!({})),
+            Direct::ForgetFolder { folder } => ("forget_launch_folder", json!({ "folder": folder })),
             Direct::Agents => ("terminal_agents", json!({})),
             Direct::Tail { agent, lines } => ("terminal_agents", json!({ "target": agent, "lines": lines })),
             Direct::Send { agent, text } => ("message_agent", json!({ "target": agent, "text": text })),
@@ -361,6 +377,7 @@ impl Direct {
             Direct::Memory { .. } => Ok(memory_text(&value)),
             Direct::Profile { .. } => Ok(profiles_text(&value, None)),
             Direct::Hidden => Ok(hidden_text(&value)),
+            Direct::Folders | Direct::ForgetFolder { .. } => Ok(folders_text(&value)),
             _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         }
     }
@@ -432,6 +449,25 @@ fn hidden_text(value: &Value) -> (String, String) {
     }
     lines.push("/unhide <agente> vuelve a mostrar uno; lo que Radar guardó de uno borrado no se recupera.".into());
     (format!("Agentes ocultos ({})", value["total"].as_u64().unwrap_or(rows.len() as u64)), lines.join("\n"))
+}
+
+/// `/folders` and `/folders forget`: the folders outside the roots where starting an agent no longer asks.
+fn folders_text(value: &Value) -> (String, String) {
+    const PATH: usize = 240;
+    if let Some(folder) = value["forgotten"].as_str() {
+        return ("Carpeta revocada".into(), format!("{} ya no es una carpeta aprobada: el próximo arranque ahí te volverá a pedir permiso.", text(folder, PATH)));
+    }
+    let rows: Vec<String> = value["folders"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| text(f, PATH)).collect();
+    if rows.is_empty() {
+        return ("Carpetas aprobadas".into(), "No hay carpetas aprobadas. Cuando aceptas arrancar un agente en una carpeta fuera de tus raíces, se guarda aquí y los próximos arranques ahí no te piden permiso.".into());
+    }
+    let title = format!("Carpetas aprobadas ({})", rows.len());
+    let mut lines = rows;
+    if value["truncated"].as_bool() == Some(true) {
+        lines.push("… la lista se recortó.".into());
+    }
+    lines.push("/folders forget <carpeta> revoca una: el próximo arranque ahí vuelve a pedir permiso.".into());
+    (title, lines.join("\n"))
 }
 
 /// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission

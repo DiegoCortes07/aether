@@ -94,6 +94,10 @@ impl Rig {
     fn audit(&self, kind: &str) -> Vec<(bool, String)> {
         self.memory.audit_list(50).into_iter().filter(|a| a.action_kind == kind).map(|a| (a.approved_by_user, a.execution_status)).collect()
     }
+    /// The payload of the newest audit row of `kind`.
+    fn audit_payload(&self, kind: &str) -> Option<String> {
+        self.memory.audit_list(50).into_iter().find(|a| a.action_kind == kind).map(|a| a.payload)
+    }
     fn autonomy(&self, on: bool) {
         let settings = AutonomySettings { enabled: on, auto_message: on, auto_kill: on, auto_spawn: on, ..AutonomySettings::default() };
         self.memory.set_settings(&settings, 3).unwrap();
@@ -789,6 +793,35 @@ fn a_protected_folder_outside_the_roots_starts_after_each_yes_and_is_never_saved
     assert!(r.memory.aether_launch_folders().is_empty() && r.audit("aether_launch_folder_add").is_empty());
     assert!(matches!(start(), Direct::Asked(_)), "the next start there asks again");
     let _ = std::fs::remove_dir_all(keys.parent().unwrap());
+}
+
+#[test]
+fn folders_lists_the_approved_folders_and_forget_revokes_one_at_once_audited_without_a_question() {
+    let r = rig();
+    let outside = std::env::temp_dir().join(format!("aether-folders-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let folder = outside.to_string_lossy().into_owned();
+    let listed = |r: &Rig| -> Vec<String> {
+        let Direct::Answer(list) = r.direct("launch_folders", serde_json::json!({})) else { panic!("lists") };
+        let value: serde_json::Value = serde_json::from_str(&list).unwrap();
+        value["folders"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_owned()).collect()
+    };
+    assert!(listed(&r).is_empty());
+    let Direct::Asked(_) = r.direct("start_agent", serde_json::json!({"program": "codex", "folder": folder})) else { panic!("asks") };
+    r.aether.say("sí").unwrap();
+    assert_eq!(listed(&r), r.memory.aether_launch_folders());
+    assert_eq!(listed(&r).len(), 1);
+    // Revoked by any spelling of its path, at once: no question, no write to the host, one audit row.
+    let (confirms, writes) = (r.confirms(), r.writes().len());
+    let Direct::Answer(forgot) = r.direct("forget_launch_folder", serde_json::json!({"folder": folder.to_uppercase()})) else { panic!("revokes") };
+    let forgot: serde_json::Value = serde_json::from_str(&forgot).unwrap();
+    assert_eq!(forgot["forgotten"].as_str().map(str::to_owned), r.audit_payload("aether_launch_folder_remove"));
+    assert!(listed(&r).is_empty() && r.confirms() == confirms && r.writes().len() == writes);
+    assert_eq!(r.audit("aether_launch_folder_remove"), [(true, "ok".to_owned())]);
+    let Direct::Refused(why) = r.direct("forget_launch_folder", serde_json::json!({"folder": folder})) else { panic!("nothing left to revoke") };
+    assert!(why.contains("/folders"), "{why}");
+    assert_eq!(r.model_calls(), 0);
+    let _ = std::fs::remove_dir_all(outside);
 }
 
 #[test]
