@@ -8,7 +8,8 @@ pub(super) struct Delegation {
     pub reason: Reason,
     handoff: Handoff,
     store: HandoffStore,
-    conversation: String,
+    /// The conversation the proposal was made in (`None`: the desktop's own, which keeps no checkpoints).
+    conversation: Option<String>,
     pub checkpoint: Option<DelegationCheckpoint>,
     lines: usize,
     diff_hash: Option<String>,
@@ -91,18 +92,25 @@ impl Aether {
     pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>) -> ToolOutcome {
         let epoch = self.launch_epoch();
         let prepare = || -> Result<Delegation, String> {
-            let conversation = self.conversation_key().ok_or("no_conversation")?;
-            let turn = self.current_turn_id.lock().unwrap().ok_or("no_conversation")?;
+            // Starting the agent needs a repository, a program and the brief. The stored turn and the conversation only
+            // add evidence (the files read, a pending AETHER change), so their absence never refuses the launch: a
+            // direct-API engine stores no turn, and with edits on delegating is the only route the gate leaves.
+            let conversation = self.conversation_key();
+            let turn = *self.current_turn_id.lock().unwrap();
             let store = self.handoff_store.lock().unwrap().clone().ok_or("base de handoff no disponible")?;
-            let memory = self.assistant.memory().ok_or("memoria no disponible")?;
             let project = mission.plan.repo.canonicalize().map_err(|_| "repositorio no disponible")?;
-            let checkpoint = self.checkpoint_store().ok_or("checkpoints no disponibles")?
-                .delegation_checkpoint(&*self.runner, &conversation, &project)?;
+            let checkpoint = self.pending_delegation_checkpoint(conversation.as_deref(), &project)?;
             let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
             let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
-            let reads = self.delegation_reads.lock().unwrap();
-            let handoff = Handoff::build_scoped(brief, &memory, turn, &project, partial,
-                |path| reads.iter().any(|(root, name)| root == &project && name == path))?;
+            let handoff = match turn {
+                Some(turn) => {
+                    let memory = self.assistant.memory().ok_or("memoria no disponible")?;
+                    let reads = self.delegation_reads.lock().unwrap();
+                    Handoff::build_scoped(brief, &memory, turn, &project, partial,
+                        |path| reads.iter().any(|(root, name)| root == &project && name == path))?
+                }
+                None => Handoff::build_unrecorded(brief, &project, partial)?,
+            };
             match crate::assistant::policy::danger(handoff.markdown()) {
                 crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
                 crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
@@ -111,9 +119,8 @@ impl Aether {
             let origin = self.delegation_reason.lock().unwrap().as_ref().and_then(|(repo, reason)| {
                 super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
             });
-            let reason = origin.unwrap_or_else(|| if self.get_failed_checks(&conversation, &project) >= 2 {
-                Reason::VerificationFailed
-            } else { Reason::Category });
+            let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
+            let reason = origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category });
             let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
             let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
                 lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false };
@@ -140,12 +147,18 @@ impl Aether {
         if !approved || self.stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("delegación sin aprobación vigente".into()); }
         if !self.edits_enabled() || !self.turn_edits_frozen() { return Err("switch_off".into()); }
         if self.plan.load(std::sync::atomic::Ordering::SeqCst) { return Err("plan_mode".into()); }
-        if self.conversation_key().as_deref() != Some(op.conversation.as_str()) { return Err("no_conversation".into()); }
+        if self.conversation_key() != op.conversation { return Err("changed_since_proposal: cambió la conversación; pide la delegación de nuevo en esta".into()); }
         self.mission_repo_allowed(&op.mission.plan.repo)?;
-        let current = self.checkpoint_store().ok_or("checkpoints no disponibles")?
-            .delegation_checkpoint(&*self.runner, &op.conversation, &op.mission.plan.repo)?;
+        let current = self.pending_delegation_checkpoint(op.conversation.as_deref(), &op.mission.plan.repo)?;
         if current != op.checkpoint { return Err("changed_since_proposal: cambió el checkpoint".into()); }
         Ok(())
+    }
+
+    /// The pending AETHER change a delegation has to restore or keep. Checkpoints belong to a conversation, so without
+    /// one there is none to look for.
+    fn pending_delegation_checkpoint(&self, conversation: Option<&str>, project: &Path) -> Result<Option<DelegationCheckpoint>, String> {
+        let Some(conversation) = conversation else { return Ok(None) };
+        self.checkpoint_store().ok_or("checkpoints no disponibles")?.delegation_checkpoint(&*self.runner, conversation, project)
     }
 
     pub(super) fn run_delegation(&self, op: &Delegation) -> Result<String, String> {

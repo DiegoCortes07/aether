@@ -21,7 +21,7 @@ flowchart TD
     QuotaClaude -->|Media / Poca| P2["⚡ opus-terra-deepseek\n(Opus 5.5 + Terra + DeepSeek)"]
     QuotaClaude -->|Agotada| QuotaOpenAI{"¿Cuota OpenAI?"}
 
-    QuotaOpenAI -->|Alta (Astra)| P3["🪐 astra-deepseek-hybrid\n(GPT-6 Astra + Terra + DeepSeek)"]
+    QuotaOpenAI -->|Alta (Astra)| P3["🪐 astra-deepseek-hybrid\n(GPT-6.2 Astra + Terra + DeepSeek)"]
     QuotaOpenAI -->|Media (Sol)| P4["🧪 sol-deepseek-economy\n(Sol + DeepSeek en todo)"]
     QuotaOpenAI -->|Crítica / Agotada| P5["🚀 deepseek-only\n(100% DeepSeek Flash a coste mínimo)"]
 
@@ -71,7 +71,7 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Perfil de Coste:** Mínimo.
 
 4. **`astra-deepseek-hybrid`** *(Recomendado cuando OpenAI es el stack principal)*
-   - **Orchestrator:** `openai-codex/gpt-6-astra` (thinking: `medium`)
+   - **Orchestrator:** `openai-codex/gpt-6.2-astra` (thinking: `medium`)
    - **Worker:** `openai-codex/gpt-6.1-terra` (thinking: `medium`)
    - **Explore & Verify:** `deepseek/deepseek-flash`
    - **Judges:** Judge A: DeepSeek Flash | Fix: Terra | Judge B: Astra (`high`)
@@ -110,7 +110,7 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Judges:** Sol (A y Fix) / Opus 5.5 (B).
 
 9. **`astra-terra-balanced`** *(Puro OpenAI de Gama Alta)*
-   - **Orchestrator:** `openai-codex/gpt-6-astra`
+   - **Orchestrator:** `openai-codex/gpt-6.2-astra`
    - **Worker:** `openai-codex/gpt-6.1-terra`
    - **Explore:** `openai-codex/gpt-6-luna`
    - **Verify:** `openai-codex/gpt-6.1-sol`

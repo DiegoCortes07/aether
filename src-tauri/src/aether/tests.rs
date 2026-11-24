@@ -2212,6 +2212,35 @@ fn a_turn_that_ends_on_a_refused_launch_is_asked_once_more_and_the_corrected_cal
     assert_eq!(b.seq.prompts.lock().unwrap().len(), 3, "no step is added after a launch that ran");
 }
 
+// 2026-11-23: four `dispatch_mission` calls in one turn, each refused with the same words. A refusal that comes back
+// unchanged is not corrected by calling again: the turn ends on its reason instead of spending every step on it.
+#[test]
+fn a_launch_refused_twice_for_the_same_reason_is_not_called_again_and_the_answer_names_why() {
+    let refused = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
+    // A model that never stops calling it.
+    let r = rig(&[&refused], none());
+    let out = r.aether.say("arréglalo con un agente").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3, "the call, the same call, and the answer: never every step of the turn");
+    assert!(!prompts[1].contains("same reason twice") && prompts[2].contains("dispatch_mission was refused for the same reason twice"), "{}", prompts[2]);
+    assert!(out.reply.contains("No se ejecutó: dispatch_mission — ") && !out.reply.contains("se acabaron los pasos"), "the reason it was refused, not the step count: {}", out.reply);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    // A refusal that changed is a call the model did correct: the turn goes on as before.
+    let other = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"!arregla los tests"}"#);
+    let r = rig(&[&refused, &other, r#"{"say":"Esa carpeta no está en tus raíces: ¿la añado?"}"#], none());
+    r.aether.say("arréglalo con un agente").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(!prompts[2].contains("same reason twice"), "{}", prompts[2]);
+    // Nor is the same call written twice in one reply: the model had not read the first refusal yet.
+    let twice = refused.replace(r#""calls":["#, r#""calls":[{"tool":"dispatch_mission","args":{"repo":"C:/no-root","task":"arregla los tests"}},"#);
+    let r = rig(&[&twice, r#"{"say":"Esa carpeta no está en tus raíces: ¿la añado?"}"#], none());
+    r.aether.say("arréglalo con un agente").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts[1].matches("dispatch_mission -> refused: ").count(), 2, "{}", prompts[1]);
+    assert!(!prompts[1].contains("same reason twice"), "{}", prompts[1]);
+}
+
 #[test]
 fn calls_past_the_cap_of_a_step_are_told_to_the_model_and_an_action_among_them_that_never_runs_is_named() {
     let list = r#"{"tool":"list_workspaces","args":{}}"#;

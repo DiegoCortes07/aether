@@ -101,19 +101,29 @@ impl Handoff {
         partial_diff: Option<(&Path, &str)>, was_read_here: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
         if turn_id <= 0 { return Err("turn_id inválido para handoff".into()); }
-        let mut markdown = String::from("# AETHER handoff\n\n");
-        for (name, text) in [
-            ("objective", brief.objective), ("context", brief.context), ("constraints", brief.constraints),
-            ("format", brief.format), ("plan", brief.plan), ("acceptance", brief.acceptance),
-        ] {
-            section(&mut markdown, name, &text, 480);
-        }
         let mut paths = BTreeSet::new();
         for row in memory.turn_tools(turn_id)? {
             if row.kind == "read" && row.ok && was_read_here(&row.detail) {
                 // A previously safe path can become a secret or point beyond this project.
                 if let Ok(path) = metadata_path(project, Path::new(&row.detail)) { paths.insert(path); }
             }
+        }
+        Self::compose(brief, paths, project, partial_diff)
+    }
+
+    /// A turn with no stored row (a direct-API engine keeps no transcript; the desktop binds no conversation) has no
+    /// recorded reads to add: the brief is the whole handoff. A launch never waits on bookkeeping that only adds evidence.
+    pub(crate) fn build_unrecorded(brief: HandoffBrief, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
+        Self::compose(brief, BTreeSet::new(), project, partial_diff)
+    }
+
+    fn compose(brief: HandoffBrief, paths: BTreeSet<String>, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
+        let mut markdown = String::from("# AETHER handoff\n\n");
+        for (name, text) in [
+            ("objective", brief.objective), ("context", brief.context), ("constraints", brief.constraints),
+            ("format", brief.format), ("plan", brief.plan), ("acceptance", brief.acceptance),
+        ] {
+            section(&mut markdown, name, &text, 480);
         }
         let files = paths.into_iter().map(|path| format!("- {path}\n")).collect::<String>();
         section(&mut markdown, "files_read", &files, 960);

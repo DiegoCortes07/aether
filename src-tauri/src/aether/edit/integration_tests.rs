@@ -629,6 +629,54 @@ fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_o
     assert!(!proposed.contains("No se pudo") && !base.exists());
 }
 
+/// The scripted model behind a direct-API engine: the turns it answers are never stored.
+struct DirectApi(Arc<Seq>);
+impl Provider for DirectApi {
+    fn name(&self) -> &'static str { "anthropic-api" }
+    fn model(&self) -> String { "seq".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> { self.0.run(prompt, stop, limits) }
+}
+
+// 2026-11-23: with a direct-API engine and edits on, four `dispatch_mission` calls of one turn were refused with
+// «no_conversation». The turn is not stored there, the handoff asked for a stored turn, and delegating was the only
+// route the gate left: no mission could ever start.
+#[test]
+fn autonomy_t3_delegates_when_the_turn_has_no_stored_row() {
+    let call = serde_json::json!({"task":"Fix it","handoff":{
+        "objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report","plan":"Diagnose","acceptance":"Tests pass"
+    }});
+    for case in ["a direct-API engine", "no conversation bound"] {
+        let (rig, base) = t3_rig(&[call.clone()]);
+        if case == "a direct-API engine" {
+            rig.aether.assistant.set_api(crate::assistant::api::Engine::Anthropic, Arc::new(DirectApi(rig.seq.clone())));
+            rig.aether.assistant.set_engine("anthropic-api", true, 1).unwrap();
+        } else {
+            *rig.aether.conversation.lock().unwrap() = None;
+        }
+        let proposed = rig.aether.say("Arregla el reintento").unwrap().reply;
+        assert!(rig.aether.current_turn_id.lock().unwrap().is_none(), "{case}: the turn has no stored row");
+        let told = rig.prompts().last().and_then(|prompt| prompt.split_once("dispatch_mission -> ").map(|(_, result)| result.chars().take(300).collect::<String>())).unwrap_or_default();
+        assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{case}: {proposed} ({told})");
+        assert!(!base.exists(), "{case}: nothing is written before the user's yes");
+        let reply = rig.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with("Hecho."), "{case}: {reply}");
+        let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+        let md = std::fs::read_to_string(entry.path()).unwrap();
+        for text in ["Fix the retry", "Dispatch is refused", "Keep the API", "Report", "Diagnose", "Tests pass"] {
+            assert!(md.contains(text), "{case}: «{text}» is missing in {md}");
+        }
+        assert!(rig.host.sessions.lock().unwrap().iter().any(|s| s.title == "mission"), "{case}: the agent was started");
+    }
+    // As before: a yes given in another conversation than the one that proposed it starts nothing.
+    let (rig, base) = t3_rig(&[call]);
+    rig.aether.say("Arregla el reintento").unwrap();
+    rig.aether.conversation.lock().unwrap().as_mut().unwrap().current = "other".into();
+    let reply = rig.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("changed_since_proposal") && !reply.starts_with("Hecho."), "{reply}");
+    assert!(!base.exists() && rig.host.sessions.lock().unwrap().is_empty());
+}
+
 fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {
     serde_json::json!({
         "say": "propongo editar",

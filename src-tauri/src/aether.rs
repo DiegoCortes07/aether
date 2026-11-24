@@ -651,6 +651,13 @@ fn refused_launch_nudge(tool: &str) -> String {
     format!("[AETHER: your last reply ended this turn while {tool} stands refused, so no agent was launched; that reply was not shown. A refusal is not the end of the work: its reason is in the tool results. If it names something in your call (a missing field, a format, a length, a path), correct exactly that and call {tool} again now, in this reply. Reply with \"say\" and no calls only when it names something only the user or Radar can change, and then say plainly what blocks the launch and the one thing the user can do about it.]\n")
 }
 
+/// What the model reads after a launch is refused twice in one turn for the same reason (2026-11-23: four
+/// `dispatch_mission` calls, four times «no_conversation»). Calling again cannot change a reason the call did not
+/// cause, so the turn takes no more calls and the answer has to carry the reason to the user.
+fn same_refusal(tool: &str) -> String {
+    format!(" [AETHER: {tool} was refused for the same reason twice in this turn, so calling it again cannot succeed and no more calls run in this turn. These refused calls launched nothing. In your answer say plainly, in the user's language, the reason above and the one thing the user can do about it; do not offer another launch tool as a way around it unless the reason itself names one.]")
+}
+
 /// What the answer carries when it still announces a launch no call of the turn asked for.
 const NOT_LAUNCHED: &str = "No se lanzó ningún agente en este turno: no llegó ninguna orden de lanzamiento a Radar. Dime «lánzalo» y lo pido ahora.";
 
@@ -1524,6 +1531,9 @@ impl Aether {
         // is asked again: a second call could start a second agent), whether the model was already asked once more, and
         // the words for the step that asks.
         let (mut launched, mut retried, mut retry_note) = (false, false, String::new());
+        // A launch refused twice for the same reason (`same_refusal`): every launch refusal of the turn with its step, and
+        // the tool the turn stopped calling.
+        let (mut launch_refusals, mut stuck): (Vec<(usize, String, String)>, Option<String>) = (Vec::new(), None);
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
         let snapshot = self.snapshot.get();
@@ -1607,6 +1617,8 @@ impl Aether {
                 // An action called on the step that takes no calls never runs: the answer names it, as a refused one.
                 for call in reply.calls.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())) {
                     let tool = clean(&call.tool, 40);
+                    // The launch the turn stopped calling keeps the reason it was refused for, not the step count.
+                    if stuck.as_deref() == Some(tool.as_str()) { continue; }
                     unrun.retain(|(t, _)| *t != tool);
                     unrun.push((tool, OUT_OF_STEPS.to_owned()));
                 }
@@ -1681,11 +1693,24 @@ impl Aether {
                     }
                 };
                 match outcome {
-                    ToolOutcome::Result(text) => {
+                    ToolOutcome::Result(mut text) => {
                         if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
                             let tool = clean(&call.tool, 40);
                             unrun.retain(|(t, _)| *t != tool);
-                            if let Some(why) = text.strip_prefix("refused: ") { unrun.push((tool, clean(why, 160))); }
+                            if let Some(why) = text.strip_prefix("refused: ").map(|why| clean(why, 160)) {
+                                unrun.push((tool.clone(), why.clone()));
+                                if LAUNCH_TOOLS.contains(&tool.as_str()) {
+                                    // The same words again after the model read them (an earlier step, never a second
+                                    // call of this reply): its call is not what the refusal is about. The next step
+                                    // takes no calls, so the turn ends on the reason and not on step ten.
+                                    if launch_refusals.iter().any(|(at, t, w)| *at < step && *t == tool && *w == why) {
+                                        text.push_str(&same_refusal(&tool));
+                                        stuck = Some(tool.clone());
+                                        synthesis_only = true;
+                                    }
+                                    launch_refusals.push((step, tool, why));
+                                }
+                            }
                         }
                         launched |= LAUNCH_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ");
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");

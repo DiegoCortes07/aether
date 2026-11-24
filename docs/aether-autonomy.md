@@ -42,6 +42,8 @@ La **Fase 2** completa la ejecución y verificación acotada de AETHER detrás d
 
 La función pura `aether::edit::check` es monotónica: nadie puede bajar de carril una propuesta ya escalada.
 
+`no_conversation` limita solo la edición in-place (T1) y `run_command`: necesitan un turno guardado para su checkpoint. Delegar (T3) no lo exige. Con un motor de API directa (que no guarda el turno) o en el escritorio (sin conversación), `dispatch_mission` propone la delegación igual, con tu confirmación; el handoff sale sin la sección de archivos leídos.
+
 ## Guardas de ruta y categorías
 
 ### Negativas duras (`Refuse`, §3.1)
