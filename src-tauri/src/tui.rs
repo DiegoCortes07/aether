@@ -179,7 +179,8 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
         if n.waits.any() {
             panel.note_paused(who, &project, &n.waits.words());
         } else {
-            panel.note_done(who, &project);
+            // The folder decides the card: a mission's worktree with no commit and no diff has no finished task to announce.
+            panel.note_finished(who, &project, n.project.as_deref());
         }
     }
 }

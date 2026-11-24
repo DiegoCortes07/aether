@@ -131,15 +131,37 @@ impl Aether {
             Err("esa carpeta no está dentro de tus raíces de trabajo".into())
         }
     }
+
+    /// The commit a mission of this run is unchanged from: `folder` is its worktree and it holds no commit and no diff
+    /// since it was created. `None` for any other folder, a mission with changes, or one whose changes cannot be read
+    /// (unknown is never said as "no changes").
+    pub(crate) fn mission_unchanged(&self, folder: &str) -> Option<String> {
+        let wanted = crate::assistant::norm(folder);
+        let plan = self.missions.lock().unwrap().iter().rev()
+            .find(|m| crate::assistant::norm(&m.request.plan.path.to_string_lossy()) == wanted).map(|m| m.request.plan.clone())?;
+        let (_, unchanged) = mission_changes(&plan);
+        unchanged.then(|| short(&plan.commit_base).to_owned())
+    }
 }
 
 /// The diff of a mission now, as one sentence.
-fn diff_sentence(plan: &worktree::Plan) -> String {
+fn diff_sentence(plan: &worktree::Plan) -> String { mission_changes(plan).0 }
+
+/// The mission's changes now as one sentence, and whether it has none at all (no commit and no diff since its base).
+/// Changes that cannot be read are not "none".
+fn mission_changes(plan: &worktree::Plan) -> (String, bool) {
     let stop = AtomicBool::new(false);
     match diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop) {
-        Ok(d) => diff::summary(&d, &plan.commit_base, SUMMARY_FILES),
-        Err(why) => format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)),
+        Ok(d) => (diff::summary(&d, &plan.commit_base, SUMMARY_FILES), d.is_empty()),
+        Err(why) => (format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)), false),
     }
+}
+
+/// What the mission's final report opens with. A mission with no commit and no diff is never announced as finished
+/// work, however its terminal ended: it says «sin cambios» first, and what was observed after.
+fn settle_headline(verdict: &watch::Settled, changes: &str, unchanged: bool) -> String {
+    if !unchanged { return format!("{}. {changes}", verdict.describe()); }
+    format!("sin cambios. Lo observado: {}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}", verdict.describe())
 }
 
 impl Aether {
@@ -430,9 +452,10 @@ impl Aether {
                 None => "nada se integró en tu árbol".to_owned(),
             };
             let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
+            let (changes, unchanged) = mission_changes(&m.plan);
             say(format!(
-                "Misión «{}» con {}: {}. {}{ran} Rama {} en {}; {integrated}.",
-                m.plan.slug, clean(&m.label, 40), verdict.describe(), diff_sentence(&m.plan), m.plan.branch, m.plan.path.to_string_lossy(),
+                "Misión «{}» con {}: {}{ran} Rama {} en {}; {integrated}.",
+                m.plan.slug, clean(&m.label, 40), settle_headline(&verdict, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
         });
     }

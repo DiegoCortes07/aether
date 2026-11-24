@@ -201,7 +201,10 @@ pub(super) enum Entry {
     Notice(String),
     /// A root session finished its task: who (as the radar names it) and its project. Drawn as a gold card of its own, so
     /// it is not lost among the conversation's quiet lines. Never sent to the model nor stored with the conversation.
-    Done { who: String, project: String },
+    ///
+    /// `unchanged`: the session worked in a mission's worktree and left no commit and no diff since this commit. Then
+    /// there is no finished task to announce: the card says «sin cambios» and is not gold.
+    Done { who: String, project: String, unchanged: Option<String> },
     /// A root session closed its turn but only paused: it waits for `what` («espera 2 subagentes», a process in the
     /// background) and goes on by itself (chat-prompts-y-estado S3, S4). One quiet row, apart from `Done`'s card, so a
     /// pause never reads as a finished task. Never sent to the model nor stored with the conversation.
@@ -390,7 +393,9 @@ impl Log {
                 answered,
             },
             Entry::Notice(t) => Entry::Notice(clean(t)),
-            Entry::Done { who, project } => Entry::Done { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " ") },
+            Entry::Done { who, project, unchanged } => Entry::Done {
+                who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), unchanged: unchanged.map(|base| tool_ui_text(&base, 12)),
+            },
             Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
@@ -1092,15 +1097,22 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
 
 /// The card of a root session that finished its task: a gold bar on every row, the check and who finished in bold, the
 /// project under it. It is the only gold in the chat, so it reads as news at a glance.
-fn done_lines(who: &str, project: &str, inner: usize) -> Vec<Line<'static>> {
-    let accent = theme::GOLD;
+///
+/// `unchanged` (the commit a mission's worktree is still at, with no diff): the turn closed and left no result. That is
+/// not a finished task, so the card is amber, has no check and says «sin cambios».
+fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -> Vec<Line<'static>> {
+    let accent = if unchanged.is_some() { theme::AMBER } else { theme::GOLD };
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
-    let head = format!("✔ {who} terminó su tarea");
+    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✔ {who} terminó su tarea") };
     let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&head, room).into_iter().map(|l| vec![Span::styled(l, on.fg(accent).add_modifier(Modifier::BOLD))]).collect();
     if !project.is_empty() {
         rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+    }
+    if let Some(base) = unchanged {
+        let detail = format!("la misión sigue en {base}: sin commits ni diff, nada que revisar ni integrar");
+        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
     }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
     rows.into_iter().map(|row| {
@@ -1223,7 +1235,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
-        Entry::Done { who, project } => done_lines(who, project, inner),
+        Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
         Entry::Output { title, body } => {

@@ -334,6 +334,8 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
    Quiet at what looks like a question (a permission prompt) is not "finished". AETHER says once that the agent seems to be waiting for an answer and keeps watching. Only "parar todo" ends the watch; cancelling a chat turn does not. A mission holds one of the 3 slots only while its terminal is still alive.
 7. **Report.** AETHER says the diff, read inside the worktree only through `verify::git`: the commits since the base, plus uncommitted and untracked files. AETHER merges nothing; the announcement says when the user's own `/merge` already integrated the branch, or `/discard` removed it. `mission_status` gives the same diff on demand.
 
+   **A mission with no commit and no diff is never reported as finished work.** Its report opens with «sin cambios» and then says what was observed («Misión «slug» con X: sin cambios. Lo observado: el agente terminó; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar.»). In the terminal UI, the card of a session that closes its turn in such a worktree is amber and reads «○ X cerró su turno sin cambios», with «la misión sigue en <commit>: sin commits ni diff, nada que revisar ni integrar» under it, instead of the gold «✔ X terminó su tarea». An uncommitted file already counts as a change. Changes that cannot be read are never said as "no changes". Only missions of the current run are known this way; any other folder keeps the ordinary card.
+
 ## Decisions and limits
 
 - **Interactive, not headless.** ADR-09 is open and recommends headless. This feature runs the interactive agent in the ConPTY host because that is what was asked for. As a result:

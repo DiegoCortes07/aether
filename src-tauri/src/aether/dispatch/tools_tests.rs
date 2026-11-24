@@ -1894,10 +1894,10 @@ fn a_mission_whose_session_runs_another_model_than_the_approved_one_is_warned_on
     const WARNING: &str = "⚠ La sesión NO corre en lo aprobado: aprobaste antigravity/gemini-4-neon y corre en claude-bridge/claude-sonnet-5-5 · esfuerzo high. Motivo: su proveedor no tiene credenciales configuradas en Gentle Shell.";
     assert!(wait_for(|| r.says().iter().any(|s| s == &format!("Misión «neon» con Gentle Shell: {WARNING}"))), "{:?}", r.says());
     r.host.alive.store(false, Ordering::SeqCst);
-    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó"))), "{:?}", r.says());
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó"))), "{:?}", r.says());
     let says = r.says();
     assert_eq!(says.iter().filter(|s| s.as_str() == format!("Misión «neon» con Gentle Shell: {WARNING}")).count(), 1, "said once while it runs: {says:?}");
-    let report = says.iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó")).unwrap();
+    let report = says.iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó")).unwrap();
     assert!(report.contains(WARNING), "and again in the final report: {report}");
 }
 
@@ -1922,8 +1922,8 @@ fn a_mission_that_ends_before_its_model_is_known_says_it_could_not_check() {
     r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
     dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
     r.host.alive.store(false, Ordering::SeqCst);
-    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó"))), "{:?}", r.says());
-    let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: el agente terminó")).unwrap();
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «neon» con Gentle Shell: sin cambios. Lo observado: el agente terminó")).unwrap();
     assert!(report.contains("Aún no pude comprobar en qué modelo corre la sesión (aprobado: antigravity/gemini-4-neon)."), "{report}");
 }
 
@@ -2005,4 +2005,39 @@ fn a_gentle_shell_model_named_without_its_program_is_a_gentle_shell_launch() {
     let view = r.aether.launch_selection().unwrap();
     assert_eq!((view.program.as_str(), view.preferred.as_deref(), view.note), ("gentle-shell", Some("antigravity/gemini-4-neon"), None));
     assert_eq!(failed_rows(&r), Vec::<String>::new());
+}
+
+#[test]
+fn a_mission_that_ends_with_no_commit_and_no_diff_is_reported_as_sin_cambios_never_as_finished_work() {
+    // The real incident: «gentle-shell terminó su tarea» came almost at once and the worktree had no commit and no diff.
+    let r = rig();
+    assert!(dispatch(&r, "nada").starts_with("Hecho. Creé el worktree "));
+    let worktree = r.t.root.join("proj-worktrees").join("nada");
+    let base = git(&r.t.repo, &["rev-parse", "--short=7", "HEAD"]);
+    assert_eq!(r.aether.mission_unchanged(&worktree.to_string_lossy()), Some(base.trim().to_owned()), "what the chat's card asks");
+    assert_eq!(r.aether.mission_unchanged(&r.repo()), None, "the user's own checkout is not a mission");
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «nada»"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «nada»")).unwrap();
+    assert!(report.starts_with("Misión «nada» con Claude Code: sin cambios. Lo observado: el agente terminó"), "{report}");
+    assert!(report.contains("el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar"), "{report}");
+    assert!(report.contains("La misión está sin cambios respecto a"), "{report}");
+}
+
+#[test]
+fn a_mission_with_work_is_not_called_unchanged_whether_it_is_committed_or_not() {
+    let r = rig();
+    assert!(dispatch(&r, "algo").starts_with("Hecho. Creé el worktree "));
+    let worktree = r.t.root.join("proj-worktrees").join("algo");
+    // An uncommitted file is already a change: there is something to review.
+    std::fs::write(worktree.join("notes.md"), "pendiente\n").unwrap();
+    assert_eq!(r.aether.mission_unchanged(&worktree.to_string_lossy()), None);
+    git(&worktree, &["add", "notes.md"]);
+    git(&worktree, &["commit", "-q", "-m", "notes"]);
+    assert_eq!(r.aether.mission_unchanged(&worktree.to_string_lossy()), None);
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «algo»"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «algo»")).unwrap();
+    assert!(report.starts_with("Misión «algo» con Claude Code: el agente terminó (código 0). La misión cambió 1 archivo"), "{report}");
+    assert!(!report.contains("sin cambios"), "{report}");
 }
