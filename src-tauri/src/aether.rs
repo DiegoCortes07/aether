@@ -459,7 +459,7 @@ Tools:
 {\"tool\":\"session_list\",\"args\":{\"source\":\"claude\",\"cursor\":null,\"limit\":20}}
 {\"tool\":\"session_read\",\"args\":{\"source\":\"claude\",\"sessionId\":\"native ID\",\"actorId\":null,\"cursor\":null,\"pageChars\":4000}}
 {\"tool\":\"session_read\",\"args\":{\"source\":\"claude\",\"sessionId\":\"native ID\",\"view\":\"index\",\"kinds\":[\"commit\",\"worktree\",\"git\"],\"toTs\":\"2026-11-24T01:14:50-03:00\",\"pageChars\":8000}}   (milestones of a claude, codex or pi session, here what it delivered up to a time cut; omit kinds for every kind and fromTs/toTs for the whole session)
-{\"tool\":\"session_read\",\"args\":{\"source\":\"claude\",\"sessionId\":\"native ID\",\"query\":\"cargo test\",\"fromTs\":null,\"toTs\":null}}   (entries whose text or output holds every word)
+{\"tool\":\"session_read\",\"args\":{\"source\":\"claude\",\"sessionId\":\"native ID\",\"query\":\"worktree add\",\"fromTs\":null,\"toTs\":null}}   (entries whose text or output holds every word)
 {\"tool\":\"session_read\",\"args\":{\"source\":\"claude\",\"sessionId\":\"native ID\",\"view\":\"text\",\"at\":195,\"pageChars\":6000}}   (the content from entry #195 on; \"tail\":true instead of \"at\" reads the end)
 {\"tool\":\"source_coverage\",\"args\":{}}
 {\"tool\":\"agent_status\",\"args\":{\"source\":\"claude|codex|pi|opencode|agy (opcional)\",\"sessionId\":\"opcional\",\"actorId\":\"opcional, subagentes de Claude\",\"sinceHoursAgo\":48,\"untilHoursAgo\":24,\"limit\":20}}   (evidencia derivada y enmascarada del propio AETHER, no la máquina; cada fila es un puntero, no la página original)
