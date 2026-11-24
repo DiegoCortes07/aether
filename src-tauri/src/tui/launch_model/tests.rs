@@ -109,3 +109,47 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     panel.submit(&answer);
     until(|| { panel.poll(); !panel.busy() });
 }
+
+/// A Gentle Shell mission through the picker's three steps (profile, model, effort) with the keys alone: Enter on each
+/// keeps what is preselected, nothing is chosen before the last one, and one confirmation card follows that says the
+/// three. The request named `antigravity/gemini-4-neon` and nothing else; `opus-sonnet-deepseek` (Opus, medium) is what
+/// is recommended for `task`.
+pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, task: &str) {
+    let mut panel = Panel::new(aether.clone(), events);
+    panel.submit(task);
+    until(|| { panel.poll(); !panel.busy() });
+    let mut state = State::default();
+    let mut picker = Picker::default();
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
+    let under_cursor = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
+    let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
+    let steps = [
+        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (recomendado)", "  sin perfil"),
+        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5 (recomendado)"),
+        ("medium (recomendado)", "  por defecto (el del perfil: medium)"),
+    ];
+    for (n, (preselected, also)) in steps.into_iter().enumerate() {
+        assert_eq!(under_cursor(&picker), format!("{}{preselected}", tree::CURSOR), "step {}: {:?}", n + 1, all(&picker));
+        assert!(all(&picker).iter().any(|row| row == also), "step {}: {:?}", n + 1, all(&picker));
+        assert!(aether.launch_approval().is_none() && !panel.busy(), "step {}: nothing is chosen before the last Enter", n + 1);
+        let action = state.handle(key(KeyCode::Enter));
+        assert_eq!(action, Action::ModalChoose);
+        act_launch_picker(&action, &mut picker, &mut panel);
+        assert!(state.modal.is_some() && picker.launch_id().is_some(), "the picker stays on screen");
+    }
+    until(|| aether.launch_approval().is_some());
+    until(|| { panel.poll(); !panel.busy() });
+    assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
+    assert!(state.modal.is_none(), "one card follows the three steps");
+    let AetherEvent::Confirm { what, .. } = aether.launch_approval().expect("the card").card else { panic!("not a card") };
+    assert!(
+        what.contains("con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado)"),
+        "{what}"
+    );
+    state.question = panel.question_keys();
+    assert_eq!(state.question, keys::Question::Plain);
+    let Action::Submit(answer) = state.handle(key(KeyCode::Char('y'))) else { panic!("expected a separate confirmation") };
+    panel.submit(&answer);
+    until(|| { panel.poll(); !panel.busy() });
+}

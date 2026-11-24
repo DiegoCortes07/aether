@@ -179,6 +179,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<(), String> { Err(NO_DIRECT.into()) }
+    /// The profile, the model and the effort chosen together (a Gentle Shell launch): `None` keeps the request's own value, `Some("")` is none.
+    fn choose_launch(&self, _id: &str, _model: &str, _effort: Option<&str>, _profile: Option<&str>) -> Result<(), String> { Err(NO_DIRECT.into()) }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
     fn hold_launch_selection(&self, _id: &str) {}
@@ -255,6 +257,7 @@ impl Engine for aether::Aether {
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<(), String> { aether::Aether::choose_launch_model(self, id, model) }
+    fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<(), String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
@@ -1191,11 +1194,19 @@ impl Panel {
         if let Some(engine) = &self.engine { engine.hold_launch_selection(id); }
     }
 
-    pub(in crate::tui) fn choose_launch_model(&mut self, id: &str, model: &str) {
+    /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
+    /// it (a Gentle Shell launch; an empty one is "none").
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, model: &str, rest: Option<(&str, &str)>) {
         if self.turn.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
-        let (id, model) = (id.to_owned(), model.to_owned());
-        self.start(engine, STATE_HEARD, move |engine| Ok(Finished { note: engine.choose_launch_model(&id, &model).err(), ..Finished::default() }));
+        let (id, model, rest) = (id.to_owned(), model.to_owned(), rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned())));
+        self.start(engine, STATE_HEARD, move |engine| {
+            let chosen = match &rest {
+                Some((effort, profile)) => engine.choose_launch(&id, &model, Some(effort), Some(profile)),
+                None => engine.choose_launch_model(&id, &model),
+            };
+            Ok(Finished { note: chosen.err(), ..Finished::default() })
+        });
     }
 
     pub(in crate::tui) fn cancel_launch_selection(&mut self, id: &str) {

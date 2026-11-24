@@ -59,7 +59,7 @@ A user's typed `/new` may open an agent without a task: `run_direct` sends `star
 
 ## Choosing the model, effort and profile
 
-**TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
+**TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice (for Gentle Shell: profile, model and effort) before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
 
 The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mission` accept three optional arguments, checked **before** the user is asked anything (`assistant/actions/launch.rs`):
 
@@ -73,9 +73,38 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 
 - A word that only one catalog name contains ("haiku", "6.2-astra") is that model; several matches are listed, never guessed ("hydrogen" lists the four ids; "astra" lists `gpt-6.2-astra` and `gpt-6-astra`).
 - A model with no `program` picks the program that serves it: "opus" starts Claude Code, "6.2-astra" Codex, "gemini-4-hydrogen-high" Antigravity.
-- The confirmation names the program, model, effort and profile. The audit row of the start repeats them.
+- The confirmation names the program, model, effort and profile. The audit row of the start repeats them. For Gentle Shell the confirmation always says the three, against what is recommended (next section).
 - Execution goes through the host's `spawn_launch`. With no choice it is the plain `spawn` it always was.
 - A host built before `spawn_launch` answers `host_outdated`: AETHER says so instead of starting the agent on another model.
+
+### Gentle Shell: the launch carries the recommendation, and the user chooses the three
+
+A Gentle Shell launch (`dispatch_mission`, its handoff delegation, and `start_agent` where the launch choice is on) computes in Rust the advice `recommend_agent` gives for the same task and program, and carries it with the request (`launch::Recommended`: the recommended profile, its orchestrator's model and thinking, and the one-line reason). The model does not have to pass it along. Nothing is recommended at launch for any other program: their choice and their card are unchanged.
+
+**The launch choice (TUI).** Three steps of the same picker; Enter keeps the row under the cursor and opens the next, Esc cancels the whole request at any step, and one confirmation card follows the third:
+
+| Step | Title | Rows |
+|------|-------|------|
+| 1 | `Perfil de inicio · Gentle Shell (1/3)` | Every saved profile as `<name> · <orchestrator model> · <thinking>`, then `sin perfil`. Above them: `Recomendación: <reason>`. |
+| 2 | `Modelo de inicio · Gentle Shell (2/3)` | The launch catalog. Above them: `Perfil: <chosen>`. |
+| 3 | `Esfuerzo de inicio · Gentle Shell (3/3)` | The levels the chosen model accepts, then `por defecto` (`por defecto (el del perfil: <thinking>)` when the chosen profile has a thinking level: with a profile and no effort the host starts with the profile's). Above them: `Perfil: <chosen>` and `Modelo: <chosen>`. |
+
+- The recommended row of each step is marked ` (recomendado)`; the row the request itself asked for is marked ` (solicitado)`. A row that is both carries both marks.
+- Preselection: what the request asked for; where it asked for nothing, what the profile just chosen brings (its orchestrator's model and thinking, only when the request named no model); else the recommended value; else `sin perfil` / the first model / `por defecto`. So Enter through the three steps launches what was asked for, completed with the recommendation.
+- Why the request's own choice was dropped (`View.note`: an unknown model, a profile that is not saved) is drawn above the rows of every step, also in the one-step picker of the other programs.
+- While the choice is open the chat says «Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.» (the other programs keep «Elige el modelo del agente antes de confirmar su inicio.»).
+
+**The engine API.** `Aether::choose_launch(id, model, effort, profile)`: for `effort` and `profile`, `None` keeps the request's own value, `Some("")` is none and `Some(x)` sets it. `choose_launch_model(id, model)` is `choose_launch(id, model, None, None)` and behaves as before. Validation is the request's own: the model against the catalog («El modelo no está disponible para este agente.»), the effort against the levels the catalog confirms for that model («El catálogo no confirma que ese modelo admita el esfuerzo solicitado.»), the profile against the saved ones (`check_profile`), then `launch::validate`. **What the user chose is what the card says and what the host is asked to launch.**
+
+**The confirmation card.** A Gentle Shell card always says the model, the effort and the profile that will launch, each marked when it is the recommended value, or naming the recommended one when it differs, then why that is recommended:
+
+```text
+… y lanzar Gentle Shell con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado) allí (<why this agent>; recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan) con la tarea «…»
+```
+
+A value nobody chose is said, never left out: `sin perfil`, `modelo por defecto`, `esfuerzo por defecto`; with a profile and no model or effort, `modelo del perfil` and `esfuerzo del perfil` (the host fills them from the profile's orchestrator), marked ` (recomendado)` when that profile is the recommended one.
+
+Where there is no launch choice (the desktop, a typed command that still asks), the card of `dispatch_mission` is the only place the recommendation is seen: it shows what the request asked for against the recommended values and ends its reason with «si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar». The recommendation is said, never applied by itself: a «sí» launches exactly what the card says will launch, and an answer in words makes the model call `dispatch_mission` again with the `model`, `effort` and `profile` the user named. The plain (no choice) card of `start_agent` is unchanged.
 
 ### Requested profile versus confirmed binding
 
@@ -180,6 +209,8 @@ A recommendation never launches anything; it is what the user reads before choos
 | `profiles` | Gentle Shell only: every saved profile (orchestrator, thinking, worker, active). The recommended one has `recommended: true` and a short `reason`, also given as `profileReason`. |
 
 Every listed model, effort and profile is one `start_agent` and `dispatch_mission` accept (`launch::validate`); `/recommend` prints the same fields as text.
+
+`recommend_agent` itself still launches nothing. A Gentle Shell launch carries the same advice with it (`orchestrator.model`, `effort`, `profile` and `modelReason` of this answer, computed again by the launch for its own task): the launch choice and the confirmation card show it marked «recomendado», and the user picks another model, effort or profile there. See "Gentle Shell: the launch carries the recommendation, and the user chooses the three".
 
 ## A launch that waits is not a launch that failed
 

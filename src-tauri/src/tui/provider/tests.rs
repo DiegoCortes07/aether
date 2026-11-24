@@ -629,3 +629,165 @@ fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
     let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
     assert!(inside.contains("❯ default") && border(&rows, area).contains('▲') && !border(&rows, area).contains('▼'), "{}", rows.join("\n"));
 }
+
+// ---------- the launch choice of Gentle Shell: profile, model and effort ----------
+
+fn asked(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
+    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned) }
+}
+
+/// A Gentle Shell request with two saved profiles and three models, `opus-sonnet-deepseek` being what is recommended.
+fn gentle_view(asked: crate::terminal::protocol::LaunchOptions, note: Option<&str>) -> crate::aether::LaunchSelection {
+    use crate::terminal::gentle_profiles::ProfileInfo;
+    let profile = |name: &str, model: &str, thinking: &str| ProfileInfo { name: name.into(), orchestrator_model: Some(model.into()), orchestrator_thinking: Some(thinking.into()), worker_model: None, active: false };
+    let levels = |list: &[&str]| list.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "gentle-shell".into(),
+        models: vec!["antigravity/gemini-4-neon".into(), "claude-bridge/claude-opus-5-5".into(), "deepseek/deepseek-v4-pro".into()],
+        preferred: asked.model.clone(), catalog_available: true, note: note.map(str::to_owned),
+        gentle: Some(crate::aether::GentleLaunchChoice {
+            profiles: vec![profile("deepseek-only", "deepseek/deepseek-v4-pro", "high"), profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-5", "medium")],
+            efforts: vec![levels(&["low", "medium", "high"]), levels(&["low", "medium", "high"]), levels(&["high", "max"])],
+            asked,
+            recommended: crate::assistant::actions::launch::Recommended {
+                model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()),
+                reason: "perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan".into(),
+            },
+        }),
+    }
+}
+
+fn launch_rows(p: &Picker) -> Vec<String> {
+    (0..p.len()).map(|i| p.row_text(i)).collect()
+}
+
+/// The screen row where `needle` is drawn.
+fn row_of(rows: &[String], needle: &str) -> usize {
+    rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{}", rows.join("\n")))
+}
+
+fn chosen(model: &str, effort: &str, profile: &str) -> Option<Launch> {
+    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())) })
+}
+
+#[test]
+fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recommended_and_the_requested() {
+    // The report of 2026-11-23: the request named a model and nothing else.
+    for (w, h) in [(80, 24), (180, 50)] {
+        let mut p = Picker::for_launch(gentle_view(asked(Some("antigravity/gemini-4-neon"), None, None), None));
+        assert_eq!(p.launch_id(), Some("fixture"));
+        // Step 1, the profile: every saved one and «sin perfil»; the request asked for none, so the recommended one is preselected.
+        assert_eq!(launch_rows(&p), [
+            "  deepseek-only · deepseek/deepseek-v4-pro · high".to_owned(),
+            format!("{CURSOR}opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (recomendado)"),
+            "  sin perfil".to_owned(),
+        ]);
+        let (rows, body, area) = drawn(w, h, &p);
+        assert!(area.x >= body.x && area.y >= body.y && area.right() <= body.right() && area.bottom() <= body.bottom());
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)") && text.contains("Enter sigue · Esc cancela") && !text.contains("Enter elige"), "{text}");
+        assert!(row_of(&rows, "Recomendación: perfil opus-sonnet-deepseek") < row_of(&rows, "deepseek-only · "), "the reason is above the rows\n{text}");
+        assert_eq!(p.launch_model(), None);
+        assert_eq!(p.launch_enter(), None, "Enter on the profile opens the model step: nothing is chosen yet");
+        // Step 2, the model: what the request asked for is preselected and marked; the recommended one is marked too.
+        assert_eq!(launch_rows(&p), [
+            format!("{CURSOR}antigravity/gemini-4-neon (solicitado)"),
+            "  claude-bridge/claude-opus-5-5 (recomendado)".to_owned(),
+            "  deepseek/deepseek-v4-pro".to_owned(),
+        ]);
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        assert!(text.contains("Modelo de inicio · Gentle Shell (2/3)") && text.contains("Enter sigue · Esc cancela"), "{text}");
+        assert!(row_of(&rows, "Perfil: opus-sonnet-deepseek") < row_of(&rows, "antigravity/gemini-4-neon (solicitado)"), "{text}");
+        assert_eq!(p.launch_model(), Some("antigravity/gemini-4-neon"));
+        assert_eq!(p.launch_enter(), None);
+        // Step 3, the effort: the levels of that model and «por defecto»; the recommended one is preselected.
+        assert_eq!(launch_rows(&p), ["  low".to_owned(), format!("{CURSOR}medium (recomendado)"), "  high".to_owned(), "  por defecto (el del perfil: medium)".to_owned()]);
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        assert!(text.contains("Esfuerzo de inicio · Gentle Shell (3/3)") && text.contains("Enter elige · Esc cancela") && !text.contains("Enter sigue"), "{text}");
+        assert!(text.contains("Perfil: opus-sonnet-deepseek") && text.contains("Modelo: antigravity/gemini-4-neon"), "{text}");
+        // Enter through the three launches the preselection; asking again (a refused choice) gives the same.
+        assert_eq!(p.launch_enter(), chosen("antigravity/gemini-4-neon", "medium", "opus-sonnet-deepseek"));
+        assert_eq!(p.launch_enter(), chosen("antigravity/gemini-4-neon", "medium", "opus-sonnet-deepseek"));
+        // It is a launch choice in every step: Esc cancels it (no step to go back to) and it never saves a provider.
+        assert!(!p.back() && p.cursor_model().is_none() && p.cursor_effort().is_none() && !p.in_models());
+    }
+}
+
+#[test]
+fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_default_effort_are_choices_too() {
+    // Nothing asked: the recommended profile is preselected; the user takes the other one.
+    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    p.step(Dir::Up);
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p), [
+        "  antigravity/gemini-4-neon".to_owned(),
+        "  claude-bridge/claude-opus-5-5 (recomendado)".to_owned(),
+        format!("{CURSOR}deepseek/deepseek-v4-pro"),
+    ], "the orchestrator of the profile just chosen is preselected");
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}high"), "  max".to_owned(), "  por defecto (el del perfil: high)".to_owned()], "its thinking too; the recommended level is not one of this model's");
+    assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "high", "deepseek-only"));
+
+    // «sin perfil»: the recommended model and effort are preselected; «por defecto» leaves the effort to the model.
+    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    p.step(Dir::Down);
+    assert_eq!(launch_rows(&p)[2], format!("{CURSOR}sin perfil"));
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p)[1], format!("{CURSOR}claude-bridge/claude-opus-5-5 (recomendado)"));
+    assert!(drawn(120, 30, &p).0.join("\n").contains("Perfil: sin perfil"));
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p)[1], format!("{CURSOR}medium (recomendado)"));
+    p.pick(3);
+    assert_eq!(launch_rows(&p)[3], format!("{CURSOR}por defecto"));
+    assert_eq!(p.launch_enter(), chosen("claude-bridge/claude-opus-5-5", "", ""));
+
+    // Everything asked: each step starts on what the request asked for, marked as such, whatever is recommended.
+    let mut p = Picker::for_launch(gentle_view(asked(Some("deepseek/deepseek-v4-pro"), Some("max"), Some("deepseek-only")), None));
+    assert_eq!(launch_rows(&p)[0], format!("{CURSOR}deepseek-only · deepseek/deepseek-v4-pro · high (solicitado)"));
+    assert_eq!(launch_rows(&p)[1], "  opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (recomendado)");
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p)[2], format!("{CURSOR}deepseek/deepseek-v4-pro (solicitado)"));
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(launch_rows(&p), ["  high".to_owned(), format!("{CURSOR}max (solicitado)"), "  por defecto (el del perfil: high)".to_owned()]);
+    assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "max", "deepseek-only"));
+
+    // The recommended value that is also the one asked for carries both marks.
+    let p = Picker::for_launch(gentle_view(asked(None, None, Some("opus-sonnet-deepseek")), None));
+    assert_eq!(launch_rows(&p)[1], format!("{CURSOR}opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (recomendado) (solicitado)"));
+}
+
+#[test]
+fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choice() {
+    const NOTE: &str = "El modelo «nope» no existe para Claude Code.";
+    // One step (Claude Code): the rows, the mark and what Enter chooses are what they were; the note is new, above them.
+    let mut p = Picker::for_launch(crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into()],
+        preferred: Some("claude-opus-5-5".into()), catalog_available: true, note: Some(NOTE.into()), ..Default::default()
+    });
+    assert_eq!(launch_rows(&p), ["  claude-sonnet-5-5".to_owned(), format!("{CURSOR}claude-opus-5-5 (solicitado)")]);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert!(rows.join("\n").contains("Modelo de inicio · Claude Code") && rows.join("\n").contains("Enter elige · Esc cancela"), "{}", rows.join("\n"));
+    assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
+    assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None }), "one step: the model alone is chosen");
+    // Without a note nothing is drawn above the first row.
+    let plain = Picker::for_launch(crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into()], catalog_available: true, ..Default::default()
+    });
+    let (rows, _, area) = drawn(100, 30, &plain);
+    assert_eq!(row_of(&rows, "claude-sonnet-5-5"), usize::from(area.y) + 1, "{}", rows.join("\n"));
+    // Gentle Shell: the note stays above every step.
+    let mut p = Picker::for_launch(gentle_view(asked(None, None, None), Some("el perfil «nope» no existe en Gentle Shell")));
+    for first in ["deepseek-only · ", "antigravity/gemini-4-neon", "low"] {
+        let (rows, _, area) = drawn(100, 30, &p);
+        assert_only_inside(&rows, area);
+        assert!(row_of(&rows, "el perfil «nope» no existe en Gentle Shell") < row_of(&rows, first), "{}", rows.join("\n"));
+        p.launch_enter();
+    }
+}

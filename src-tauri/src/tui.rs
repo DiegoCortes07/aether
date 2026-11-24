@@ -2518,17 +2518,22 @@ where
 #[path = "tui/launch_model/tests.rs"]
 mod launch_model_tests;
 #[cfg(test)]
-pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline};
+pub(crate) use launch_model_tests::{test_busy_launch_handoff, test_gentle_launch_handoff, test_launch_handoff, test_launch_picker_outlives_deadline};
 
 fn terminal_keys_allowed(state: &State, attached_focused: bool, global_key: bool) -> bool {
     attached_focused && state.modal.is_none() && !global_key
 }
 
 fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
-    let Some(id) = picker.launch_id() else { return };
+    let Some(id) = picker.launch_id().map(str::to_owned) else { return };
+    let id = id.as_str();
     match action {
+        // Enter chooses on the last step; a Gentle Shell choice first walks its profile and model steps (nothing is
+        // chosen until its effort step).
         Action::ModalChoose => {
-            if let Some(model) = picker.launch_model() { panel.choose_launch_model(id, model); }
+            if let Some(chosen) = picker.launch_enter() {
+                panel.choose_launch(id, &chosen.model, chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str())));
+            }
         }
         Action::ModalClose => {
             panel.cancel_launch_selection(id);

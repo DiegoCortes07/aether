@@ -9,6 +9,7 @@ use super::watch::Settle;
 use super::worktree_tests::{git, temp_repo, TempRepo};
 use crate::aether::protocol::Call;
 use crate::aether::{workspace, Aether, AetherEvent, ToolOutcome};
+use crate::assistant::actions::launch::Recommended;
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Assistant, AssistantError, Limits, Provider, ProviderReply};
 use crate::monitor::Monitor;
@@ -1205,7 +1206,7 @@ fn the_prompt_documents_the_dispatch_tools() {
     }
     assert!(crate::aether::RULES.contains("aislado en su rama"));
     // The arguments that choose the model, and how a chat message reaches an agent.
-    for part in ["\"model\"", "\"effort\"", "\"profile\"", "opus", "astra", "hydrogen", "dile a", "id de misión o su slug", "no elijas tú el modelo"] {
+    for part in ["\"model\"", "\"effort\"", "\"profile\"", "opus", "astra", "hydrogen", "dile a", "id de misión o su slug", "no elijas tú el modelo", "A Gentle Shell launch carries that same recommendation with it", "what the user picks is what launches"] {
         assert!(crate::aether::RULES.contains(part), "{part} missing from RULES");
     }
 }
@@ -1813,10 +1814,73 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default() };
+    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
+}
+
+fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::LaunchOptions, recommended: Option<Recommended>, in_words: bool) -> super::tools::MissionRequest {
+    let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
+    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words }
+}
+
+fn options(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
+    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned) }
+}
+
+fn opus_recommended() -> Recommended {
+    Recommended {
+        model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()),
+        reason: "perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan".into(),
+    }
+}
+
+#[test]
+fn the_card_of_a_mission_that_is_not_gentle_shell_reads_exactly_as_before() {
+    const PLAN: &str = "crear un worktree aislado en p (rama aether/x, desde el commit deadbee de r; los cambios sin commitear de tu árbol no entran) y lanzar";
+    // Nothing chosen, a choice, and the same with the desktop's flag: no recommendation is ever said for these programs.
+    for in_words in [false, true] {
+        assert_eq!(bare_request("claude", "Claude Code", options(None, None, None), None, in_words).summary(), format!("{PLAN} Claude Code allí (motivo) con la tarea «haz esto»"));
+        assert_eq!(
+            bare_request("codex", "Codex", options(Some("gpt-6.2-astra"), Some("high"), None), None, in_words).summary(),
+            format!("{PLAN} Codex con modelo gpt-6.2-astra, esfuerzo high allí (motivo) con la tarea «haz esto»"),
+        );
+    }
+    assert_eq!(crate::assistant::actions::launch::describe(&options(Some("m"), Some("low"), Some("p"))), " con modelo m, esfuerzo low, perfil p");
+    assert_eq!(crate::assistant::actions::launch::describe(&options(None, None, None)), "");
+}
+
+#[test]
+fn the_card_of_a_gentle_shell_mission_always_says_model_effort_and_profile_against_the_recommended_ones() {
+    let card = |launch, in_words| bare_request("gentle-shell", "Gentle Shell", launch, Some(opus_recommended()), in_words).summary();
+    const WHY: &str = "motivo; recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan";
+    // The user's case: a model of their own, the recommended effort and profile.
+    let chosen = card(options(Some("antigravity/gemini-4-neon"), Some("medium"), Some("opus-sonnet-deepseek")), false);
+    assert!(chosen.contains(&format!(
+        "y lanzar Gentle Shell con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado) allí ({WHY}) con la tarea «haz esto»"
+    )), "{chosen}");
+    assert!(!chosen.contains("con palabras"), "the choice was already offered: {chosen}");
+    // All three recommended, in either spelling of the bridge.
+    let all = card(options(Some("claude-bridge/claude-opus-5-5"), Some("medium"), Some("opus-sonnet-deepseek")), false);
+    assert!(all.contains("con modelo claude-bridge/claude-opus-5-5 (recomendado), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado) allí"), "{all}");
+    // Nothing chosen and no choice shown (the desktop): the three are still said, with what is recommended and how to ask for another.
+    let plain = card(options(None, None, None), true);
+    assert!(plain.contains(&format!(
+        "y lanzar Gentle Shell con modelo por defecto (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek) allí ({WHY}; si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar)"
+    )), "{plain}");
+    // Only the recommended profile: its orchestrator's model and effort are the recommended ones.
+    let profile = card(options(None, None, Some("opus-sonnet-deepseek")), true);
+    assert!(profile.contains("con modelo del perfil (recomendado), esfuerzo del perfil (recomendado), perfil opus-sonnet-deepseek (recomendado) allí"), "{profile}");
+    // Another profile and effort: each names the recommended one.
+    let other = card(options(None, Some("high"), Some("deepseek-only")), true);
+    assert!(other.contains("con modelo del perfil (recomendado: claude-bridge/claude-opus-5-5), esfuerzo high (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek) allí"), "{other}");
+    // Nothing to recommend (no saved profile): the three are said bare.
+    let bare = bare_request("gentle-shell", "Gentle Shell", options(Some("deepseek/deepseek-flash"), None, None), Some(Recommended::default()), false).summary();
+    assert!(bare.contains("y lanzar Gentle Shell con modelo deepseek/deepseek-flash, esfuerzo por defecto, sin perfil allí (motivo) con la tarea"), "{bare}");
+    // The card's own parts say the same plan.
+    let parts = bare_request("gentle-shell", "Gentle Shell", options(None, None, None), Some(opus_recommended()), true).parts();
+    assert!(parts[0].text.contains("sin perfil (recomendado: opus-sonnet-deepseek)") && parts[0].text.contains("dímelo con palabras"), "{parts:?}");
 }
 
 /// The model of the next turn reads what is open and what just closed about a launch: the agent, the model and the
@@ -1980,7 +2044,9 @@ fn a_model_effort_or_profile_that_cannot_be_used_as_asked_opens_the_choice_and_s
         args["slug"] = "choose".into();
         r.model(&[call("dispatch_mission", args)]);
         let reply = r.aether.say("lanza una misión").unwrap().reply;
-        assert!(reply.contains(why) && reply.ends_with("Elige el modelo del agente antes de confirmar su inicio."), "{program}: {reply}");
+        // Gentle Shell chooses its profile and effort too, and the sentence says so.
+        let choose = if program == "gentle-shell" { "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio." } else { "Elige el modelo del agente antes de confirmar su inicio." };
+        assert!(reply.contains(why) && reply.ends_with(choose), "{program}: {reply}");
         let view = r.aether.launch_selection().expect("the choice is open");
         assert_eq!((view.program.as_str(), view.preferred.as_deref()), (program, None));
         assert!(view.note.as_deref().is_some_and(|note| note.contains(why)), "{:?}", view.note);
@@ -2001,7 +2067,7 @@ fn a_gentle_shell_model_named_without_its_program_is_a_gentle_shell_launch() {
     let r = rig();
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "model": "antigravity/gemini-4-neon", "task": "arregla el CSS", "slug": "neon"}))]);
-    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el modelo del agente antes de confirmar su inicio.");
+    assert_eq!(r.aether.say("lanza una misión").unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.");
     let view = r.aether.launch_selection().unwrap();
     assert_eq!((view.program.as_str(), view.preferred.as_deref(), view.note), ("gentle-shell", Some("antigravity/gemini-4-neon"), None));
     assert_eq!(failed_rows(&r), Vec::<String>::new());
@@ -2040,4 +2106,192 @@ fn a_mission_with_work_is_not_called_unchanged_whether_it_is_committed_or_not() 
     let report = r.says().into_iter().find(|s| s.starts_with("Misión «algo»")).unwrap();
     assert!(report.starts_with("Misión «algo» con Claude Code: el agente terminó (código 0). La misión cambió 1 archivo"), "{report}");
     assert!(!report.contains("sin cambios"), "{report}");
+}
+
+fn saved_profile(name: &str, model: &str, thinking: &str) -> crate::terminal::gentle_profiles::ProfileInfo {
+    crate::terminal::gentle_profiles::ProfileInfo { name: name.into(), orchestrator_model: Some(model.into()), orchestrator_thinking: Some(thinking.into()), worker_model: None, active: false }
+}
+
+/// The saved profiles of the 2026-11-23 report: the default one (recommended for ordinary code work) and another.
+fn two_profiles(r: &Rig) {
+    r.aether.set_profile_source(Arc::new(|| vec![
+        saved_profile("deepseek-only", "deepseek/deepseek-v4-pro", "high"),
+        saved_profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-5", "medium"),
+    ]));
+}
+
+const PARSER_TASK: &str = "Arregla el fallo del parser";
+
+/// A Gentle Shell mission asked with the model of the report and nothing else, with the launch choice on.
+fn gentle_mission_choice(r: &Rig) -> crate::aether::LaunchSelection {
+    two_profiles(r);
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    assert!(r.aether.world().contains("lanzar una misión con gentle-shell (falta elegir perfil, modelo y esfuerzo)"), "{}", r.aether.world());
+    r.aether.launch_selection().expect("the launch choice is open")
+}
+
+fn card_text(r: &Rig) -> String {
+    match r.aether.launch_approval().expect("a card follows the choice").card { AetherEvent::Confirm { what, .. } => what, other => panic!("{other:?}") }
+}
+
+#[test]
+fn a_gentle_shell_launch_carries_the_recommendation_recommend_agent_gives_for_its_task() {
+    let r = rig();
+    let view = gentle_mission_choice(&r);
+    let gentle = view.gentle.expect("Gentle Shell chooses profile, model and effort");
+    // The same advice the read-only tool answers with for that task and program.
+    let advised: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": PARSER_TASK, "program": "gentle-shell"}) }, 8_000))).unwrap();
+    assert_eq!(advised["profile"], "opus-sonnet-deepseek", "{advised}");
+    assert_eq!(gentle.recommended, Recommended {
+        model: advised["orchestrator"]["model"].as_str().map(str::to_owned), effort: advised["effort"].as_str().map(str::to_owned),
+        profile: advised["profile"].as_str().map(str::to_owned), reason: advised["modelReason"].as_str().unwrap().to_owned(),
+    });
+    assert_eq!(gentle.recommended, opus_recommended());
+    // What the request itself asked for, the saved profiles and the levels of each model are there to choose among.
+    assert_eq!(gentle.asked, options(Some("antigravity/gemini-4-neon"), None, None));
+    assert_eq!(gentle.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["deepseek-only", "opus-sonnet-deepseek"]);
+    assert_eq!(gentle.efforts.len(), view.models.len());
+    assert!(gentle.efforts.iter().all(|levels| levels.iter().any(|l| l == "medium")), "{:?}", gentle.efforts);
+    assert!(r.host.launches.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists(), "choosing starts nothing");
+}
+
+#[test]
+fn what_the_user_chooses_for_a_gentle_shell_mission_is_what_the_card_says_and_what_launches() {
+    // (model, effort, profile) chosen; the launch's own words on the card; what the host is asked to start.
+    let cases: [(&str, Option<&str>, Option<&str>, &str, &str); 4] = [
+        // Enter through the preselection of the report: the model asked for, the recommended effort and profile.
+        ("antigravity/gemini-4-neon", Some("medium"), Some("opus-sonnet-deepseek"),
+            "con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado)",
+            "Some(\"antigravity/gemini-4-neon\")/Some(\"medium\")/Some(\"opus-sonnet-deepseek\")"),
+        // Another model, another effort and another profile.
+        ("claude-bridge/claude-sonnet-5-5", Some("high"), Some("deepseek-only"),
+            "con modelo claude-bridge/claude-sonnet-5-5 (recomendado: claude-bridge/claude-opus-5-5), esfuerzo high (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek)",
+            "Some(\"claude-bridge/claude-sonnet-5-5\")/Some(\"high\")/Some(\"deepseek-only\")"),
+        // The recommended model with no effort and no profile: an empty choice is "none", not the request's or the profile's.
+        ("claude-bridge/claude-opus-5-5", Some(""), Some(""),
+            "con modelo claude-bridge/claude-opus-5-5 (recomendado), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
+            "Some(\"claude-bridge/claude-opus-5-5\")/None/None"),
+        // The model alone, as `choose_launch_model` does: the effort and the profile stay as the request left them.
+        ("deepseek/deepseek-flash", None, None,
+            "con modelo deepseek/deepseek-flash (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek)",
+            "Some(\"deepseek/deepseek-flash\")/None/None"),
+    ];
+    for (model, effort, profile, said, launched) in cases {
+        let r = rig();
+        let view = gentle_mission_choice(&r);
+        r.aether.choose_launch(&view.id, model, effort, profile).unwrap();
+        let card = card_text(&r);
+        assert!(card.contains(&format!("y lanzar Gentle Shell {said} allí (")), "{model}: {card}");
+        assert!(card.contains("recomendación: perfil opus-sonnet-deepseek: trabajo normal") && card.contains(PARSER_TASK), "{card}");
+        assert!(!card.contains("con palabras"), "the choice was just made in the picker: {card}");
+        assert!(r.host.launches.lock().unwrap().is_empty(), "nothing starts before the yes");
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+        let launches = r.host.launches.lock().unwrap().clone();
+        assert!(matches!(launches.as_slice(), [one] if one.starts_with("gentle-shell ") && one.ends_with(launched)), "{model}: {launches:?}");
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn a_gentle_shell_choice_is_validated_like_the_request_itself() {
+    use crate::terminal::launch_models::Choice;
+    let r = rig();
+    two_profiles(&r);
+    r.aether.enable_launch_selection();
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![
+        Choice { id: "other/alternate".into(), efforts: Some(vec!["high"]) },
+        Choice { id: "other/plain".into(), efforts: None },
+    ]);
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "slug": "parser", "task": PARSER_TASK}))]);
+    r.aether.say(PARSER_TASK).unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert_eq!(view.gentle.as_ref().map(|g| g.efforts.clone()), Some(vec![vec!["high".to_owned()], Vec::new()]), "the levels the catalog confirms, none where it confirms none");
+    const UNCONFIRMED: &str = "El catálogo no confirma que ese modelo admita el esfuerzo solicitado.";
+    assert_eq!(r.aether.choose_launch(&view.id, "other/alternate", Some("low"), Some("")).unwrap_err(), UNCONFIRMED);
+    assert_eq!(r.aether.choose_launch(&view.id, "other/plain", Some("high"), Some("")).unwrap_err(), UNCONFIRMED);
+    assert_eq!(r.aether.choose_launch(&view.id, "other/missing", Some(""), Some("")).unwrap_err(), "El modelo no está disponible para este agente.");
+    let unknown = r.aether.choose_launch(&view.id, "other/alternate", Some("high"), Some("no-guardado")).unwrap_err();
+    assert!(unknown.contains("«no-guardado» no existe en Gentle Shell") && unknown.contains("opus-sonnet-deepseek"), "{unknown}");
+    assert!(r.aether.launch_approval().is_none() && r.aether.launch_selection().is_some(), "a refused choice leaves the choice open");
+    assert!(r.host.launches.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists());
+    // A model whose levels are unknown still launches with no effort of its own: with a profile, the host fills in the
+    // profile's thinking, and the card says so.
+    r.aether.choose_launch(&view.id, "other/plain", Some(""), Some("deepseek-only")).unwrap();
+    assert!(card_text(&r).contains("con modelo other/plain (recomendado: claude-bridge/claude-opus-5-5), esfuerzo del perfil (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek)"), "{}", card_text(&r));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"other/plain\")/None/Some(\"deepseek-only\")"), "{:?}", r.host.launches.lock().unwrap());
+    r.aether.stop_all();
+}
+
+#[test]
+fn without_a_launch_choice_the_gentle_shell_card_says_the_recommendation_and_that_words_may_ask_for_another() {
+    // The desktop: no picker, so the confirmation is where the recommendation is seen.
+    let r = rig();
+    two_profiles(&r);
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
+    let question = r.aether.say(PARSER_TASK).unwrap().reply;
+    assert!(r.aether.launch_selection().is_none());
+    assert!(question.contains("y lanzar Gentle Shell con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek) allí ("), "{question}");
+    assert!(question.contains("recomendación: perfil opus-sonnet-deepseek: trabajo normal") && question.contains("si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar"), "{question}");
+    let confirm = r.events.lock().unwrap().iter().rev().find_map(|e| if let AetherEvent::Confirm { what, parts, .. } = e { Some((what.clone(), parts.clone())) } else { None }).expect("a card");
+    assert!(confirm.0.contains("sin perfil (recomendado: opus-sonnet-deepseek)") && confirm.1[0].text.contains("sin perfil (recomendado: opus-sonnet-deepseek)"), "{confirm:?}");
+    // The yes launches what the request asked for: the recommendation is said, never applied by itself.
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(r.host.launches.lock().unwrap()[0].ends_with("Some(\"antigravity/gemini-4-neon\")/None/None"), "{:?}", r.host.launches.lock().unwrap());
+    r.aether.stop_all();
+    // Another program's question says nothing of the kind.
+    let r = rig();
+    two_profiles(&r);
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "model": "gpt-6.2-astra", "slug": "parser", "task": PARSER_TASK}))]);
+    let question = r.aether.say(PARSER_TASK).unwrap().reply;
+    assert!(question.contains("y lanzar Codex con modelo gpt-6.2-astra allí (") && !question.contains("recomend") && !question.contains("con palabras"), "{question}");
+}
+
+#[test]
+fn a_gentle_shell_agent_start_chooses_the_three_too_and_the_other_programs_only_the_model() {
+    let r = rig();
+    two_profiles(&r);
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "gentle-shell", "profile": "deepseek-only", "task": PARSER_TASK}))]);
+    r.aether.say(PARSER_TASK).unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    let gentle = view.gentle.clone().expect("the three are chosen");
+    assert_eq!((gentle.recommended, gentle.asked), (opus_recommended(), options(None, None, Some("deepseek-only"))));
+    assert_eq!(view.preferred.as_deref(), Some("deepseek/deepseek-v4-pro"), "the model of the profile the request asked for, as before");
+    r.aether.choose_launch(&view.id, "deepseek/deepseek-v4-pro", Some("high"), Some("deepseek-only")).unwrap();
+    let card = card_text(&r);
+    assert!(card.contains(&format!(
+        "iniciar gentle-shell con modelo deepseek/deepseek-v4-pro (recomendado: claude-bridge/claude-opus-5-5), esfuerzo high (recomendado: medium), perfil deepseek-only (recomendado: opus-sonnet-deepseek) en {} (recomendación: perfil opus-sonnet-deepseek: trabajo normal", r.repo()
+    )) && card.contains(PARSER_TASK), "{card}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("gentle-shell {} Some(\"deepseek/deepseek-v4-pro\")/Some(\"high\")/Some(\"deepseek-only\")", r.repo())]);
+    r.aether.stop_all();
+    // Claude Code: one step, the model, and a card that says only what was chosen.
+    let r = rig();
+    two_profiles(&r);
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "no_task": true}))]);
+    r.aether.say("Crea un agente Claude sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(view.gentle.is_none(), "{view:?}");
+    r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert_eq!(card_text(&r), format!("iniciar claude con modelo claude-opus-5-5 en {} {}", r.repo(), crate::aether::NO_TASK));
+}
+
+#[test]
+fn gentle_shell_launch_through_the_three_steps_of_the_tui_picker() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });
+    two_profiles(&r);
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);
+    crate::tui::test_gentle_launch_handoff(r.aether.clone(), rx, PARSER_TASK);
+    let launches = r.host.launches.lock().unwrap().clone();
+    assert!(
+        matches!(launches.as_slice(), [one] if one.starts_with("gentle-shell ") && one.ends_with("Some(\"antigravity/gemini-4-neon\")/Some(\"medium\")/Some(\"opus-sonnet-deepseek\")")),
+        "Enter through the three steps launches the preselection: {launches:?}"
+    );
+    r.aether.stop_all();
 }

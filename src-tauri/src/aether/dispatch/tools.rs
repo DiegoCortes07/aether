@@ -40,6 +40,12 @@ pub(crate) struct MissionRequest {
     pub note: Option<String>,
     /// The model, effort and profile the user chose for the agent; empty when none was chosen.
     pub launch: LaunchOptions,
+    /// Gentle Shell only: what `recommend_agent` advises for this task. The launch choice and the card show it beside
+    /// what will launch; it never changes what launches by itself.
+    pub recommended: Option<launch::Recommended>,
+    /// No launch choice is shown for this request (the desktop): its card is the only place the recommendation is
+    /// seen, so it also says that the answer may name another model, effort or profile.
+    pub in_words: bool,
 }
 
 impl MissionRequest {
@@ -49,12 +55,20 @@ impl MissionRequest {
         format!("{} {task}", self.plan_text())
     }
 
-    /// The worktree and the agent started in it, without the task.
+    /// The worktree and the agent started in it, without the task. A Gentle Shell launch always says its model, effort
+    /// and profile against the recommended ones; every other program says only what was chosen, as before.
     fn plan_text(&self) -> String {
+        let (launch, why) = match &self.recommended {
+            Some(rec) => (launch::describe_gentle(&self.launch, rec), match launch::recommendation_note(rec, self.in_words) {
+                note if note.is_empty() => clean(&self.reason, 160),
+                note => format!("{}; {note}", clean(&self.reason, 160)),
+            }),
+            None => (launch::describe(&self.launch), clean(&self.reason, 160)),
+        };
         format!(
-            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{} allí ({})",
+            "crear un worktree aislado en {} (rama {}, desde el commit {} de {}; los cambios sin commitear de tu árbol no entran) y lanzar {}{launch} allí ({why})",
             clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch, short(&self.plan.commit_base),
-            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40), launch::describe(&self.launch), clean(&self.reason, 160),
+            clean(&self.plan.repo.to_string_lossy(), 200), clean(&self.label, 40),
         )
     }
 
@@ -164,7 +178,45 @@ fn settle_headline(verdict: &watch::Settled, changes: &str, unchanged: bool) -> 
     format!("sin cambios. Lo observado: {}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}", verdict.describe())
 }
 
+/// What suits a task once the program is chosen: the one advice `recommend_agent` answers with and a Gentle Shell
+/// launch carries.
+struct Advised {
+    advice: models::Advice,
+    /// The saved Gentle Shell profiles the advice chose among.
+    profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// Gentle Shell is started with a profile: the model and effort at stake are its orchestrator's (the recommended
+    /// profile's, or the active one's when none is recommended). `None` for any other program.
+    leading: Option<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// The effort suggested: the default of the suggested model, or the leading profile's thinking.
+    effort: Option<String>,
+}
+
 impl Aether {
+    fn advise_launch(&self, program: &str, task: &str, kind: router::Kind) -> Advised {
+        let profiles = self.profiles();
+        let quota = self.quota_remaining();
+        let advice = models::advise_with_quota(program, models::role(task, kind), &profiles, &quota);
+        let leading = if program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL {
+            advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active)).cloned()
+        } else { None };
+        let effort: Option<String> = match (launch::engine_for(program), &advice.model) {
+            (Some(e), Some(m)) => crate::assistant::models::default_effort(e, m).map(str::to_owned),
+            _ => leading.as_ref().and_then(|p| p.orchestrator_thinking.clone()),
+        };
+        Advised { advice, profiles, leading, effort }
+    }
+
+    /// What a Gentle Shell launch for `task` carries to its choice and its card: the recommended profile, its
+    /// orchestrator's model and effort, and why. `None` for every other program: nothing is recommended at launch.
+    pub(in crate::aether) fn recommended_launch(&self, program: &str, task: &str, kind: router::Kind) -> Option<launch::Recommended> {
+        if program != crate::terminal::protocol::PROGRAM_GENTLE_SHELL { return None; }
+        let Advised { advice, leading, effort, .. } = self.advise_launch(program, task, kind);
+        Some(launch::Recommended {
+            model: leading.and_then(|p| p.orchestrator_model).map(|m| crate::terminal::gentle_profiles::canonical_model(&m)),
+            effort, profile: advice.profile, reason: advice.reason,
+        })
+    }
+
     /// `recommend_agent`: which agent fits a task, among the ones the host can start, and which model (or Gentle Shell
     /// profile) suits it. Read-only. A `program` the user named is kept; the model is only ever a suggestion.
     pub(in crate::aether) fn recommend_agent(&self, call: &Call) -> ToolOutcome {
@@ -179,29 +231,19 @@ impl Aether {
         } else {
             match router::choose(&named, &task, &programs) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) }
         };
-        let profiles = self.profiles();
-        let quota = self.quota_remaining();
-        let advice = models::advise_with_quota(&r.program, models::role(&task, r.kind), &profiles, &quota);
+        let Advised { advice, profiles, leading, effort } = self.advise_launch(&r.program, &task, r.kind);
+        let leading = leading.as_ref();
         let gentle = r.program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
         let engine = launch::engine_for(&r.program);
         // What the user may choose: every model the launch accepts, each with its own efforts.
         let choices = models::choices(&r.program);
         let valid_models: Vec<&str> = choices.iter().map(|(model, _)| *model).collect();
         let model_efforts: serde_json::Map<String, serde_json::Value> = choices.iter().map(|(model, efforts)| ((*model).to_owned(), serde_json::json!(efforts))).collect();
-        // Gentle Shell is started with a profile: the model and effort at stake are its orchestrator's (the recommended
-        // profile's, or the active one's when none is recommended).
-        let leading = if gentle {
-            advice.profile.as_deref().and_then(|name| profiles.iter().find(|p| p.name == name)).or_else(|| profiles.iter().find(|p| p.active))
-        } else { None };
         let orchestrator = leading.map(|p| serde_json::json!({ "profile": p.name, "model": p.orchestrator_model, "effort": p.orchestrator_thinking }));
         let efforts: Vec<&str> = match (engine, &advice.model) {
             (Some(e), Some(m)) => crate::assistant::models::efforts_for(e, m),
             _ if gentle => choices.first().map(|(_, efforts)| efforts.clone()).unwrap_or_default(),
             _ => Vec::new(),
-        };
-        let effort: Option<String> = match (engine, &advice.model) {
-            (Some(e), Some(m)) => crate::assistant::models::default_effort(e, m).map(str::to_owned),
-            _ => leading.and_then(|p| p.orchestrator_thinking.clone()),
         };
         let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
         let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
@@ -221,7 +263,7 @@ impl Aether {
                     "recommended": recommended, "reason": recommended.then(|| advice.why.clone()),
                 })
             }).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission",
+            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission. Un lanzamiento de Gentle Shell lleva esta misma recomendación: al confirmar, el usuario ve el modelo, el esfuerzo y el perfil recomendados, marcados, y puede elegir otros; lo que elige es lo que se lanza",
         }).to_string())
     }
 
@@ -298,7 +340,8 @@ impl Aether {
         if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note };
+        let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
