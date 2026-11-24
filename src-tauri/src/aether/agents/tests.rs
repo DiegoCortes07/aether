@@ -35,7 +35,7 @@ fn tool_end(agent: Agent, session: &str, ts: u64, name: &str, call: &str, status
 fn actor(mut e: AgentEvent, kind: &str, id: &str) -> AgentEvent { e.actor = Some(kind.into()); e.actor_id = Some(id.into()); e }
 fn child_of(mut e: AgentEvent, parent: &str) -> AgentEvent { e.parent_session_id = Some(parent.into()); e }
 fn no_store(_: &str) -> Vec<AgentDigestRow> { vec![] }
-fn query() -> Query<'static> { Query { session: None, limit: 6, budget: 12_000 } }
+fn query() -> Query<'static> { Query { session: None, limit: 6, budget: 12_000, missions: &[] } }
 fn row(session: &str, call: &str, command: &str, exit: Option<i64>, files: &[&str]) -> AgentDigestRow {
     AgentDigestRow {
         id: 1,
@@ -273,11 +273,11 @@ fn a_task_links_through_the_json_agent_id_of_its_response() {
 fn asking_for_a_child_returns_its_orchestrator_subtree_and_an_unknown_id_says_so() {
     let c = Agent::Claude;
     let evs = vec![prompt(c, "orch", 1_000, None), child_of(prompt(c, "kid", 1_100, Some("hola")), "orch")];
-    let q = Query { session: Some("kid"), limit: 6, budget: 12_000 };
+    let q = Query { session: Some("kid"), limit: 6, budget: 12_000, missions: &[] };
     let v = tree(&evs, &no_store, NOW, &q);
     assert_eq!(v["orchestrators"][0]["sessionId"], "orch", "{v}");
     assert!(v["sessionNote"].as_str().unwrap().contains("subagente"), "{v}");
-    let q = Query { session: Some("nope"), limit: 6, budget: 12_000 };
+    let q = Query { session: Some("nope"), limit: 6, budget: 12_000, missions: &[] };
     let v = tree(&evs, &no_store, NOW, &q);
     assert_eq!(v["orchestrators"].as_array().unwrap().len(), 0);
     assert!(v["sessionNote"].as_str().unwrap().contains("no encontrada"), "{v}");
@@ -430,7 +430,7 @@ fn assert_agrees(said: &Value, typed: &SubAgent, at: &str) {
 fn the_terminal_reads_of_every_subagent_exactly_what_agent_status_reports() {
     let mut compared = 0;
     for (name, events, now) in fleets() {
-        let answer = tree(&events, &no_store, now, &Query { session: None, limit: 12, budget: 200_000 });
+        let answer = tree(&events, &no_store, now, &Query { session: None, limit: 12, budget: 200_000, missions: &[] });
         for orchestrator in answer["orchestrators"].as_array().unwrap() {
             let id = orchestrator["sessionId"].as_str().unwrap();
             let typed = seen(&events, id, now);
@@ -573,4 +573,75 @@ fn provider_fixtures_reach_observed_detail_without_new_capture() {
 fn a_session_nobody_observed_is_none_not_an_empty_answer() {
     let events = claude_events(true);
     assert_eq!(observed(&events, &assistant::session_rows(&events), "nope", NOW), None);
+}
+
+fn mission(id: &str, worktree: &str, objective: &str, why: Option<&str>, created: u64) -> MissionBrief {
+    MissionBrief {
+        id: id.into(), created_ms: T0 + created, slug: "fix-it".into(), branch: format!("aether/fix-it-{id}"),
+        worktree: worktree.into(), objective: objective.into(), why: why.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
+    for (text, id) in [
+        (r"Lee primero el handoff: C:\Users\ana\AppData\Local\agent-radar\aether/handoffs\dc46ac.md", Some("dc46ac")),
+        ("Lee primero el handoff: /home/ana/.local/share/agent-radar/aether/handoffs/0a1b2c.md", Some("0a1b2c")),
+        (r"  Lee primero el handoff: C:\Users\Ana María\agent-radar\aether\handoffs\abcdef.md", Some("abcdef")),
+        ("Lee primero el handoff: C:/x/handoffs/ABCDEF.md", None),
+        ("Lee primero el handoff: C:/x/handoffs/abc12.md", None),
+        ("Lee primero el handoff: C:/x/handoffs/abc123.txt", None),
+        ("Lee primero el handoff: C:/x/notes/abc123.md", None),
+        ("Revisa C:/x/handoffs/abc123.md y Lee primero el handoff: luego", None),
+        ("arregla el build", None),
+    ] {
+        assert_eq!(handoff_mission(text), id, "{text}");
+    }
+}
+
+#[test]
+fn an_orchestrator_in_a_missions_worktree_keeps_its_typed_task_and_names_the_mission() {
+    let c = Agent::Claude;
+    // The events' folder is the mission's worktree (C:/w/radar), whatever the slashes and the case.
+    let missions = [mission("abc123", r"C:\W\radar", "arregla el CSS", None, 0)];
+    let q = Query { session: None, limit: 6, budget: 12_000, missions: &missions };
+    let v = tree(&[prompt(c, "typed", 1_000, Some("arregla el CSS ahora"))], &no_store, NOW, &q);
+    let o = orchestrator(&v, "typed");
+    assert_eq!((&o["objective"], &o["objectiveStatus"]), (&json!("arregla el CSS ahora"), &json!("capturado")), "what it was typed is what it was asked: {o}");
+    assert_eq!((&o["mission"]["id"], &o["mission"]["linkedBy"]), (&json!("abc123"), &json!("carpeta del worktree de la misión")), "{o}");
+    assert!(o["why"].is_null(), "a typed task carries no reason of its own: {o}");
+    // Capture off: what AETHER recorded at the launch stands in, and says so.
+    let o = tree(&[prompt(c, "typed", 1_000, None)], &no_store, NOW, &q);
+    let o = orchestrator(&o, "typed");
+    assert_eq!((&o["objective"], &o["objectiveStatus"]), (&json!("arregla el CSS"), &json!("registrado por AETHER al lanzar la misión")), "{o}");
+    // A mission launched after the session's last event is not the one it worked for.
+    let late = [mission("abc123", "C:/w/radar", "arregla el CSS", None, 5_000)];
+    let v = tree(&[prompt(c, "typed", 1_000, None)], &no_store, NOW, &Query { missions: &late, ..query() });
+    let o = orchestrator(&v, "typed");
+    assert!(o["mission"].is_null() && o["objective"].is_null(), "{o}");
+    assert_eq!(o["objectiveStatus"], "encargo registrado; contenido no capturado");
+    // No mission recorded: the orchestrator says what it was typed and names none.
+    let v = tree(&claude_events(true), &no_store, NOW, &query());
+    let o = orchestrator(&v, "orch");
+    assert_eq!((&o["objective"], &o["objectiveStatus"]), (&json!("arregla el build"), &json!("capturado")), "{o}");
+    assert!(o["mission"].is_null() && o["why"].is_null(), "{o}");
+}
+
+#[test]
+fn a_child_session_works_for_a_mission_only_when_its_own_task_points_to_the_handoff() {
+    let o = Agent::Opencode;
+    let events = vec![
+        prompt(o, "orch", 1_000, Some("coordina")),
+        child_of(prompt(o, "kid", 2_000, Some("revisa el parser")), "orch"),
+        child_of(prompt(o, "kid-mission", 3_000, Some(r"Lee primero el handoff: C:\x\aether\handoffs\abc123.md")), "orch"),
+    ];
+    let missions = [mission("abc123", "C:/w/radar", "Fix the retry", Some("Dispatch is refused"), 0)];
+    let v = tree(&events, &no_store, NOW, &Query { missions: &missions, ..query() });
+    let orch = orchestrator(&v, "orch");
+    let kid = sub(orch, "kid");
+    assert_eq!((&kid["objective"], &kid["objectiveStatus"]), (&json!("revisa el parser"), &json!("capturado")), "{kid}");
+    assert!(kid.get("mission").is_none() && kid.get("why").is_none(), "a child in the mission's folder is not tied to it by folder: {kid}");
+    let worker = sub(orch, "kid-mission");
+    assert_eq!((&worker["objective"], &worker["why"], &worker["mission"]["id"]), (&json!("Fix the retry"), &json!("Dispatch is refused"), &json!("abc123")), "{worker}");
+    assert!(!v.to_string().contains("handoffs"), "{v}");
 }

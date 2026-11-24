@@ -4874,7 +4874,8 @@ fn agent_tree_refuses_unknown_arguments_without_echoing_them_and_stays_bounded()
 #[test]
 fn rules_name_agent_tree_and_keep_agent_status_store_only() {
     assert!(RULES.contains("\"tool\":\"agent_tree\""));
-    for phrase in ["encargo registrado; contenido no capturado", "codex no tiene subagentes observables", "ended_result_unobserved"] {
+    for phrase in ["encargo registrado; contenido no capturado", "codex no tiene subagentes observables", "ended_result_unobserved",
+        "La tarea «Lee primero el handoff: …» nunca es el objetivo", "Si objective o why son null, o falta la fase, di «sin datos»"] {
         assert!(RULES.contains(phrase), "{phrase}");
     }
     assert!(RULES.contains("agent_status y last_failure leen SOLO la evidencia derivada"));

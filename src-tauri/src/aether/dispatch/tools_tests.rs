@@ -1718,6 +1718,47 @@ fn dispatch(r: &Rig, slug: &str) -> String {
     r.aether.say("sí").unwrap().reply
 }
 
+// Handoff dc46ac: each mission says what it was asked, what its agent does now and how far it got, from its session
+// and its Git, and «sin datos» for what was not observed.
+#[test]
+fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_git_shows() {
+    let r = rig();
+    assert!(dispatch(&r, "menu").starts_with("Hecho."));
+    let worktree = r.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    let row = || {
+        let status: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+        status["rows"][0].clone()
+    };
+    let first = row();
+    // A typed task is what the mission was asked, without AETHER's closing line; it carries no reason of its own.
+    assert_eq!((&first["objective"], &first["why"]), (&"arregla el CSS".into(), &serde_json::Value::Null), "{first}");
+    assert_eq!((&first["now"], &first["session"]), (&"sin datos: no se observó ninguna sesión de su agente".into(), &serde_json::Value::Null), "{first}");
+    assert_eq!(first["phase"], "sin sesión observada de su agente; Git: sin commits ni cambios todavía", "{first}");
+    assert_eq!(r.memory.mission_briefs().first().map(|b| (b.objective.as_str(), b.why.clone())), Some(("arregla el CSS", None)), "recorded at the launch");
+
+    // Its agent's session in the worktree, running a command.
+    let now = crate::collector::now_ms();
+    let mut prompt = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-menu", now, crate::model::Kind::Prompt);
+    prompt.project = Some(worktree.to_string_lossy().into_owned());
+    prompt.text = Some(format!("arregla el CSS {}", crate::aether::edit::handoff::FINISH_LINE));
+    let mut run = prompt.clone();
+    (run.kind, run.ts, run.text, run.tool, run.detail, run.call_id) = (crate::model::Kind::ToolStart, now + 1, None, Some("Bash".into()), Some("npm test".into()), Some("c1".into()));
+    r.store.push(prompt);
+    r.store.push(run);
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    let working = row();
+    assert_eq!((&working["now"], &working["session"]), (&"ejecutando Bash npm test".into(), &"s-menu".into()), "{working}");
+    assert_eq!(working["phase"], "trabajando; Git: cambios sin commitear, ningún commit todavía", "{working}");
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "menu"]);
+    assert_eq!(row()["phase"], "trabajando; Git: con commits, árbol limpio");
+    std::fs::write(worktree.join("notes.md"), "pendiente\n").unwrap();
+    let last = row();
+    assert_eq!(last["phase"], "trabajando; Git: con commits y cambios sin commitear", "{last}");
+    // What the row said before is still there.
+    assert!(last["diff"].as_str().unwrap().contains("menu.css") && last["state"].is_string() && last["slug"] == "menu", "{last}");
+}
+
 #[test]
 fn missions_whose_task_was_held_back_do_not_hold_a_slot_once_their_terminal_ends() {
     let r = rig();

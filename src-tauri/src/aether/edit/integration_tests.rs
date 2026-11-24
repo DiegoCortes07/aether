@@ -98,6 +98,8 @@ struct EditRig {
     host: Arc<FakeHost>,
     memory: Arc<Memory>,
     events: Arc<Mutex<Vec<AetherEvent>>>,
+    /// The events Radar observed, as the agents' hooks report them.
+    store: Arc<EventStore>,
     root: PathBuf,
     repo: PathBuf,
 }
@@ -181,7 +183,7 @@ fn rig_with_runner(root: PathBuf, repo: PathBuf, ckpt_dir: PathBuf, replies: &[&
         replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()),
         prompts: Mutex::new(Vec::new()),
     });
-    let assistant = Arc::new(Assistant::new(store, seq.clone(), None, Limits::default()));
+    let assistant = Arc::new(Assistant::new(store.clone(), seq.clone(), None, Limits::default()));
     let host = Arc::new(FakeHost::default());
     assistant.set_terminals(host.clone());
 
@@ -216,6 +218,7 @@ fn rig_with_runner(root: PathBuf, repo: PathBuf, ckpt_dir: PathBuf, replies: &[&
         host,
         memory,
         events,
+        store,
         root,
         repo,
     }
@@ -675,6 +678,87 @@ fn autonomy_t3_delegates_when_the_turn_has_no_stored_row() {
     let reply = rig.aether.say("sí").unwrap().reply;
     assert!(reply.contains("changed_since_proposal") && !reply.starts_with("Hecho."), "{reply}");
     assert!(!base.exists() && rig.host.sessions.lock().unwrap().is_empty());
+}
+
+/// One read-only tool call, answered with its JSON.
+fn tool_json(rig: &EditRig, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    match rig.aether.run_tool(&crate::aether::protocol::Call { tool: tool.into(), args }, 12_000) {
+        crate::aether::ToolOutcome::Result(text) => serde_json::from_str(&text).unwrap_or_else(|_| panic!("{tool}: {text}")),
+        crate::aether::ToolOutcome::Ask(_) => panic!("{tool} is read-only"),
+    }
+}
+
+/// An event of `session` in `project`, as an agent's hooks report it.
+fn hooked(session: &str, ts: u64, kind: Kind, project: &Path) -> AgentEvent {
+    let mut event = AgentEvent::new(Agent::Claude, session, ts, kind);
+    event.project = Some(project.to_string_lossy().into_owned());
+    event
+}
+
+// Handoff dc46ac (2026-11-24): a mission launched with a handoff is typed only «Lee primero el handoff: <ruta>». Its
+// objective lived only in that file, outside the working roots AETHER may read, so asked what the agent was told, why,
+// or how far it got, AETHER answered «sin datos» or made something up; World showed the pointer, or no objective at all.
+#[test]
+fn a_mission_launched_with_a_handoff_says_what_it_was_asked_why_what_it_does_now_and_its_phase() {
+    let call = serde_json::json!({"task":"Fix it","handoff":{
+        "objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report","plan":"Diagnose","acceptance":"Tests pass"
+    }});
+    let (rig, base) = t3_rig(&[call]);
+    rig.aether.say("Arregla el reintento").unwrap();
+    assert!(rig.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let handoff = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap().path();
+    let id = handoff.file_stem().unwrap().to_string_lossy().into_owned();
+    let worktree = rig.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    // The agent's own session: the short task it was typed, then the command it is running in the mission's worktree.
+    let now = crate::collector::now_ms();
+    let mut prompt = hooked("mission-agent", now, Kind::Prompt, &worktree);
+    prompt.text = Some(format!("Lee primero el handoff: {}", handoff.display()));
+    rig.store.push(prompt);
+    let mut run = hooked("mission-agent", now + 1, Kind::ToolStart, &worktree);
+    (run.tool, run.detail, run.call_id) = (Some("Bash".into()), Some("cargo test".into()), Some("c1".into()));
+    rig.store.push(run);
+
+    let tree = tool_json(&rig, "agent_tree", serde_json::json!({"sessionId":"mission-agent"}));
+    let agent = &tree["orchestrators"][0];
+    assert_eq!(agent["objective"], "Fix the retry", "what it was asked, as AETHER recorded it at the launch: {tree}");
+    assert_eq!(agent["why"], "Dispatch is refused", "{tree}");
+    assert_eq!(agent["mission"]["id"], id.as_str(), "{tree}");
+    assert_eq!(agent["mission"]["slug"], "fix-it", "{tree}");
+    assert_eq!(agent["now"], "ejecutando Bash cargo test", "{tree}");
+    assert!(!tree.to_string().contains("Lee primero el handoff"), "the pointer and its path are not an objective: {tree}");
+
+    let status = tool_json(&rig, "mission_status", serde_json::json!({}));
+    let row = &status["rows"][0];
+    assert_eq!(row["objective"], "Fix the retry", "{status}");
+    assert_eq!(row["why"], "Dispatch is refused", "{status}");
+    assert_eq!(row["now"], "ejecutando Bash cargo test", "{status}");
+    assert_eq!(row["phase"], "trabajando; Git: sin datos", "this worktree is no real repository, so Git is said unknown: {status}");
+    assert_eq!(row["session"], "mission-agent", "{status}");
+
+    // World, as the first turn sees it: the same objective and reason, and the pointer is gone.
+    let missions = rig.memory.mission_briefs();
+    let world = crate::aether::context::evidence(&rig.store.snapshot(), &rig.aether.snapshot.get(), Some("mission-agent"), "", now + 2, &missions);
+    let live = serde_json::from_str::<serde_json::Value>(world.split_once('{').map(|(_, rest)| format!("{{{rest}")).unwrap().trim()).unwrap();
+    let seen = live["live"].as_array().unwrap().iter().find(|s| s["sessionId"] == "mission-agent").expect("live row");
+    assert_eq!((&seen["objective"], &seen["why"], &seen["mission"]), (&"Fix the retry".into(), &"Dispatch is refused".into(), &id.as_str().into()), "{world}");
+    assert_eq!(seen["objectiveStatus"], "registrado por AETHER al lanzar la misión", "{world}");
+    assert!(!world.contains("Lee primero el handoff") && !world.contains("handoffs"), "{world}");
+
+    // AETHER restarted: this run's missions are forgotten, what it recorded at the launch is not.
+    rig.aether.missions.lock().unwrap().clear();
+    let tree = tool_json(&rig, "agent_tree", serde_json::json!({"sessionId":"mission-agent"}));
+    assert_eq!((&tree["orchestrators"][0]["objective"], &tree["orchestrators"][0]["why"]), (&"Fix the retry".into(), &"Dispatch is refused".into()), "{tree}");
+
+    // A task pointing to a handoff AETHER has no record of is «sin datos», never a guess, and its path is not shown.
+    let mut stranger = hooked("stranger", now + 3, Kind::Prompt, &rig.repo);
+    stranger.text = Some(format!("Lee primero el handoff: {}", base.join("aether/handoffs/abcdef.md").display()));
+    rig.store.push(stranger);
+    let tree = tool_json(&rig, "agent_tree", serde_json::json!({"sessionId":"stranger"}));
+    let agent = &tree["orchestrators"][0];
+    assert!(agent["objective"].is_null() && agent["why"].is_null(), "{tree}");
+    assert_eq!(agent["objectiveStatus"], "su tarea apunta a un handoff que AETHER no tiene registrado: sin datos", "{tree}");
+    assert_eq!(agent["mission"]["id"], "abcdef", "{tree}");
+    assert!(!tree.to_string().contains("handoffs"), "{tree}");
 }
 
 fn edit_call_json(folder: &Path, path: &str, old: &str, new: &str) -> String {

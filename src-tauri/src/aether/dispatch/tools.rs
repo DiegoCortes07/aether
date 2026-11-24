@@ -12,7 +12,7 @@ use std::time::Duration;
 use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
-use crate::aether::{record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
+use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
@@ -59,6 +59,8 @@ pub(crate) struct Motive {
 
 /// Characters kept of a mission's objective and of its reason: what a handoff section keeps.
 const MOTIVE_CHARS: usize = 480;
+/// `now` of a mission whose agent no session observed.
+const NO_SESSION: &str = "sin datos: no se observó ninguna sesión de su agente";
 
 /// The mission as AETHER records it at the launch and explains it later: what it was asked (the handoff's objective,
 /// else the task typed to the agent without AETHER's closing line) and why (the handoff's context; a typed task has none).
@@ -73,6 +75,31 @@ fn brief_of(m: &MissionRequest, created_ms: u64) -> crate::persistence::MissionB
         worktree: m.plan.path.to_string_lossy().into_owned(),
         objective: clean(objective, MOTIVE_CHARS), why: why.map(|w| clean(w, MOTIVE_CHARS)).filter(|w| !w.is_empty()),
     }
+}
+
+/// How far a mission got, from what was observed and nothing else: what the user did to it (`/discard`, `/merge`),
+/// the state of its agent's session (`agents::mission_session`; `None`: none observed), and its Git read now.
+pub(super) fn phase(m: &Mission, session: Option<&str>, git: &Result<diff::MissionDiff, String>) -> String {
+    if m.discarded { return "descartada con /discard".to_owned(); }
+    if m.merged.is_some() { return "integrada con /merge".to_owned(); }
+    let agent = match session {
+        None => "sin sesión observada de su agente",
+        Some("working") => "trabajando",
+        Some("ended_ok") => "su sesión terminó bien",
+        Some("ended_failed") => "su sesión terminó con error",
+        Some("ended_result_unobserved") => "su sesión terminó; resultado no observado",
+        Some(_) => "sin eventos recientes de su sesión; no se sabe si terminó",
+    };
+    let git = match git {
+        Err(_) => "Git: sin datos",
+        Ok(d) if d.is_empty() => "Git: sin commits ni cambios todavía",
+        Ok(d) => match (d.head.as_deref().is_some_and(|h| h != m.request.plan.commit_base), d.uncommitted.is_empty()) {
+            (true, true) => "Git: con commits, árbol limpio",
+            (true, false) => "Git: con commits y cambios sin commitear",
+            (false, _) => "Git: cambios sin commitear, ningún commit todavía",
+        },
+    };
+    format!("{agent}; {git}")
 }
 
 impl MissionRequest {
@@ -192,16 +219,20 @@ impl Aether {
     }
 }
 
-/// The diff of a mission now, as one sentence.
-fn diff_sentence(plan: &worktree::Plan) -> String { mission_changes(plan).0 }
+/// The mission's changes now, read inside its worktree.
+fn read_changes(plan: &worktree::Plan) -> Result<diff::MissionDiff, String> {
+    let stop = AtomicBool::new(false);
+    diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)
+}
 
 /// The mission's changes now as one sentence, and whether it has none at all (no commit and no diff since its base).
 /// Changes that cannot be read are not "none".
-fn mission_changes(plan: &worktree::Plan) -> (String, bool) {
-    let stop = AtomicBool::new(false);
-    match diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop) {
-        Ok(d) => (diff::summary(&d, &plan.commit_base, SUMMARY_FILES), d.is_empty()),
-        Err(why) => (format!("No pude leer los cambios de la misión: {}.", clean(&why, 160)), false),
+fn mission_changes(plan: &worktree::Plan) -> (String, bool) { changes_said(plan, &read_changes(plan)) }
+
+fn changes_said(plan: &worktree::Plan, read: &Result<diff::MissionDiff, String>) -> (String, bool) {
+    match read {
+        Ok(d) => (diff::summary(d, &plan.commit_base, SUMMARY_FILES), d.is_empty()),
+        Err(why) => (format!("No pude leer los cambios de la misión: {}.", clean(why, 160)), false),
     }
 }
 
@@ -594,21 +625,30 @@ impl Aether {
             self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "sin misiones".into() });
             return ToolOutcome::Result(serde_json::json!({ "state": "missions", "rows": [], "note": "no hay misiones despachadas en esta sesión" }).to_string());
         }
+        let events = self.assistant.events();
+        let now = now_ms();
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
+            let brief = brief_of(&m.request, m.started_ms);
+            let session = agents::mission_session(&events, &brief, now);
+            // A discarded mission has no worktree left to read.
+            let git = if m.discarded { Err("descartada".to_owned()) } else { read_changes(&m.request.plan) };
             let (state, diff) = if m.discarded {
                 ("descartada con /discard: su worktree y su rama se borraron".to_owned(), "La misión se descartó: ya no hay worktree que leer.".to_owned())
             } else {
-                (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), diff_sentence(&m.request.plan))
+                (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
             serde_json::json!({
                 "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
                 "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
+                "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
+                "session": session.as_ref().map(|(id, _, _)| id), "now": session.as_ref().map_or(NO_SESSION, |(_, _, doing)| doing.as_str()),
+                "phase": phase(m, session.as_ref().map(|(_, state, _)| *state), &git),
                 "state": state, "diff": diff, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
             })
         }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
-        let note = "diff leído ahora dentro de cada worktree; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
+        let note = "diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note }).to_string();

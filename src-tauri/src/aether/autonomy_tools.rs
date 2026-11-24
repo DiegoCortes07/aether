@@ -129,7 +129,7 @@ impl Aether {
                 lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false };
             let path = op.store.path_for(&op.mission.id)?;
             let path = path.to_str().ok_or("ruta de handoff no válida")?;
-            let task = format!("Lee primero el handoff: {path}");
+            let task = format!("{} {path}", super::agents::HANDOFF_TASK);
             if task.chars().count() > 800 || crate::assistant::actions::clean_message(&task) != task {
                 return Err("ruta de handoff no válida para la tarea".into());
             }

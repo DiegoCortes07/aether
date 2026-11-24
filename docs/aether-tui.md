@@ -2681,7 +2681,7 @@ holds (`assistant.events()`), plus the derived digest rows for exit codes and fi
 text is captured that was not captured before. Args: `sessionId` (optional, exact id), `limit` (1..=12, default 6); anything else is
 refused with a fixed sentence and the value is not echoed. A child's id returns its orchestrator's subtree with a `sessionNote`; an id nobody observed returns an empty list with a `sessionNote` saying so, never a bare empty answer. Ids are cleaned before being listed; a missing timestamp is `null`, never 1970.
 
-Per orchestrator: `state`, `now` (open tool, or the age of the last activity), `filesModified`, last `commands` (each with `exitCode`
+Per orchestrator: `objective`, `objectiveStatus`, `why`, `mission` (see **Missions** below), `state`, `now` (open tool, or the age of the last activity), `filesModified`, last `commands` (each with `exitCode`
 only when the digest observed one; otherwise the tool's own ok/failed status labelled "sin código de salida observado"; otherwise
 `resultado no observado`), `subagents` and `subagentsNote`. Per sub-agent: `id`, `label` (agent type / role), `model`, `state`,
 `now`, `objective`, `objectiveStatus`, `startedAt`, `endedAt` (only when ended), files and commands.
@@ -2693,6 +2693,20 @@ only when the digest observed one; otherwise the tool's own ok/failed status lab
   when capture stored its text, redacted by `assistant::clean`, one line, 300 chars. A brief that was seen without text reads
   `objectiveStatus: "encargo registrado; contenido no capturado"`. For Claude the `Task`/`Agent` call is linked to its sub-agent only
   when that call's response names the actor id; otherwise `sin vínculo observado` (never guessed by order or time).
+- **Missions (handoff dc46ac).** A mission launched with a handoff is typed only `Lee primero el handoff: <ruta>`, and the
+  handoff file lies outside the working roots, so it is never read back. Instead, when the mission's agent starts,
+  `run_dispatch` records the mission in the `aether_mission_briefs` table (`persistence/missions.rs`, newest 64 kept, wiped
+  by `clear`): id, slug, branch, worktree, `objective` (the handoff's objective, else the typed task without AETHER's
+  closing line) and `why` (the handoff's context; a typed task has none), redacted and capped at 480 characters; no
+  handoff path. A session is tied to a mission by the handoff id its first prompt points to (`agents::handoff_mission`
+  accepts only that exact sentence), else, for an orchestrator only, by working in the mission's worktree after the
+  mission was launched; `mission.linkedBy` says which. The pointer is never shown as an objective: a linked session shows
+  the recorded objective (`objectiveStatus: "registrado por AETHER al lanzar la misión"`, or `"misión lanzada sin tarea"`);
+  a pointer to a handoff AETHER has no record of gives `objective: null` and
+  `"su tarea apunta a un handoff que AETHER no tiene registrado: sin datos"`. An orchestrator tied by folder keeps the task it
+  was typed when capture kept it. A child session gains `why` and `mission` only when its own task points to a handoff.
+  The first-turn evidence (World) resolves its `live` rows the same way. The record outlives AETHER restarts; the
+  mission's phase and Git evidence come from `mission_status` (docs/aether-dispatch.md).
 - **Untrusted data.** The answer is one JSON line inside `<tool_results>`, whose closing tag `block()` escapes; every text is
   flattened, redacted and capped, so a forged brief cannot end the fence or start a tool call. The `AUTORIZO PELIGRO` flow and the
   observed / memory / inference separation are untouched.
