@@ -1568,7 +1568,8 @@ impl Aether {
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else { self.finish_turn(text, save_transcript) };
         let mut results: Vec<String> = initial_results;
         let mut sources = response::Sources::default();
-        let mut omitted = false;
+        // Results that no longer fit: the oldest are shortened first, and dropped whole only when that is not enough.
+        let (mut omitted, mut shortened) = (false, false);
         let mut last_say = String::new();
         let mut notes: Vec<String> = Vec::new();
         let mut unrun: Vec<(String, String)> = Vec::new();
@@ -1615,13 +1616,14 @@ impl Aether {
                 let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
                 // Keep complete recent envelopes ahead of older ones. The public builder's
                 // head/tail fallback also accepts arbitrary text with no envelope boundaries.
-                if text.len() <= context::TOOL_RESULTS_BYTES || results.len() <= 1 {
+                if text.len() <= context::results_budget(limit) || results.len() <= 1 {
                     let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}{nudge}", build_prompt_with(&world, history, user, &text, last, user_limit));
                     if prompt.len() <= limit || results.is_empty() {
                         if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(&digest); }
                         break prompt;
                     }
                 }
+                if context::shorten_oldest(&mut results) { shortened = true; continue; }
                 results.remove(0);
                 omitted = true;
             };
@@ -1662,7 +1664,7 @@ impl Aether {
                         _ => e.message,
                     };
                     let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
-                    return Ok(finish(&sources.finish(&msg, omitted)));
+                    return Ok(finish(&sources.finish(&msg, omitted, shortened)));
                 }
             };
             if reply.calls.is_empty() || last {
@@ -1700,7 +1702,7 @@ impl Aether {
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
-                let mut text = protocol::final_answer(&sources.finish(&said, omitted));
+                let mut text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
                 if append_unverified_if_plain_say && !text.contains("Estado: sin verificar") {
                     text.push_str("\n\nEstado: sin verificar");
                 }

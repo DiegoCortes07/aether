@@ -65,11 +65,13 @@ impl Sources {
         };
         self.push(format!("{label} · {tool} · {state}: {}", if unavailable { "sin contenido consultado" } else { detail }));
     }
-    pub(super) fn finish(&self, answer: &str, omitted: bool) -> String {
+    /// `omitted`: a result was dropped whole for lack of room; `shortened`: older ones only kept their start.
+    pub(super) fn finish(&self, answer: &str, omitted: bool, shortened: bool) -> String {
         if self.rows.is_empty() { return answer.to_owned(); }
         let mut text = format!("{answer}\n\n### Fuentes consultadas (este turno)\n- Aether · World: observaciones acotadas; no historial completo.");
         for row in &self.rows { text.push_str("\n- "); text.push_str(row); }
         if omitted { text.push_str("\n- Límite: parte de los resultados quedó fuera del contexto del modelo."); }
+        else if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
         text
     }
 }

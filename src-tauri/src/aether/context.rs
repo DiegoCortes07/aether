@@ -124,3 +124,23 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         if rows.pop().is_none() { live.pop(); }
     }
 }
+
+/// Bytes of tool results a whole turn keeps in its prompt (deep-session-audit S5): three full results with an engine of
+/// the default input budget, four times that with one of 256 KiB or more (DeepSeek, the direct APIs), where an audit
+/// of several reads fits whole. The prompt as a whole still has to fit the engine's own limit.
+pub(super) fn results_budget(input_limit: usize) -> usize {
+    if input_limit >= crate::assistant::engine::DEEPSEEK_INPUT_BYTES { 4 * TOOL_RESULTS_BYTES } else { TOOL_RESULTS_BYTES }
+}
+
+/// What a shortened result keeps of its start, and how it says so.
+const STUB_BYTES: usize = 700;
+const SHORTENED: &str = "\n[older result shortened to fit the context: only its start is kept; call the tool again if you need the rest]\n";
+
+/// Shortens the oldest result that is still whole; `false` when every one already is. A result a turn paid for is
+/// kept as its start (which names the call and how it went) before any is dropped whole.
+pub(super) fn shorten_oldest(results: &mut [String]) -> bool {
+    let Some(result) = results.iter_mut().find(|r| r.len() > STUB_BYTES + SHORTENED.len() && !r.ends_with(SHORTENED)) else { return false };
+    result.truncate(result.floor_char_boundary(STUB_BYTES));
+    result.push_str(SHORTENED);
+    true
+}

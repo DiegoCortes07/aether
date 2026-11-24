@@ -5553,3 +5553,57 @@ fn another_session_read_without_the_user_naming_it_is_marked_and_the_focus_only_
     let world = world_of(&moved);
     assert!(world[world.find("## Thread focus").unwrap()..].contains(PI_OTHER) && !world.contains(CLAUDE_AUDITED), "{world}");
 }
+
+// ---- deep-session-audit S5: evidence a turn fetched is not dropped whole when the context fills ----------------
+
+/// A Claude Code session of six long prompts, each with a mark of its own.
+fn session_of_long_entries(r: &Rig, id: &str) {
+    let text: String = (0..6).map(|k| format!("{}\n", serde_json::json!({
+        "type": "user", "timestamp": format!("2026-11-24T02:0{k}:00.000Z"), "cwd": "C:\\w\\App",
+        "message": {"role": "user", "content": format!("MARK-{k} {}", "palabra ".repeat(1100))},
+    }))).collect();
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+}
+
+#[test]
+fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_says_so() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    session_of_long_entries(&r, CLAUDE_AUDITED);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..6).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    *r.seq.replies.lock().unwrap() = replies;
+    let reply = r.aether.say("lee las seis entradas de esa sesión").unwrap().reply;
+    let last = r.prompts().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    assert!(results.contains("[1.1] session_read") && results.contains("MARK-0"), "the first read is still there, shortened: {}", &results[..results.len().min(400)]);
+    assert!(results.contains("older result shortened to fit the context"), "and says it was shortened");
+    assert!(results.contains("MARK-5"), "the newest read is whole");
+    assert!(!results.contains("[tool results omitted due to context limit]"), "nothing was dropped whole");
+    assert!(reply.contains("se acortaron para caber en el contexto") && !reply.contains("quedó fuera del contexto"), "{reply}");
+}
+
+#[test]
+fn shortening_keeps_the_start_of_the_oldest_whole_result_and_stops_when_all_are_short() {
+    let mut results = vec![format!("[1.1] git -> {}\n", "a".repeat(5000)), format!("[2.1] git -> {}\n", "b".repeat(5000)), "[3.1] git -> short\n".to_owned()];
+    assert!(context::shorten_oldest(&mut results));
+    assert!(results[0].starts_with("[1.1] git -> aaaa") && results[0].len() < 1000 && results[0].contains("older result shortened"), "{}", results[0]);
+    assert_eq!(results[1].len(), "[2.1] git -> \n".len() + 5000, "one at a time, oldest first");
+    assert!(context::shorten_oldest(&mut results));
+    assert!(results[1].len() < 1000);
+    assert!(!context::shorten_oldest(&mut results), "a short result is left as it is");
+    assert_eq!(results[2], "[3.1] git -> short\n");
+}
+
+#[test]
+fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    assert_eq!(r.aether.message_chars(), USER_CHARS, "a CLI engine keeps the default budget");
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(r.seq.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE);
+    assert_eq!(context::results_budget(crate::assistant::engine::DEEPSEEK_INPUT_BYTES), 4 * context::TOOL_RESULTS_BYTES);
+    assert_eq!(context::results_budget(64 * 1024), context::TOOL_RESULTS_BYTES);
+}
