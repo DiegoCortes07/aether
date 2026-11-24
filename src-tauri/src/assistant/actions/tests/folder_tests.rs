@@ -50,10 +50,11 @@ fn a_start_outside_the_roots_asks_and_carries_its_folder_and_once_saved_that_fol
     let below = sub(&outside, "sub");
     let Issued::Pending(p) = reg.issue_with(&raw("term_spawn", &below, "claude"), &w, &[], &ctx(&mem, all_on(), &roots, &saved, false), NOW).unwrap() else { panic!("a folder below asks") };
     assert_eq!(reg.remembered_folder(&p.token), Some(Ok(shown(&below))));
-    // A working root itself still always asks, and is never saved, even when its path was saved.
+    // A working root itself still always asks, is never saved even when its path was saved, and its card and reply say
+    // nothing of this (it carries nothing).
     let with_root = [shown(&root)];
     let Issued::Pending(p) = reg.issue_with(&raw("term_spawn", &root, "claude"), &w, &[], &ctx(&mem, all_on(), &roots, &with_root, false), NOW).unwrap() else { panic!("a root always asks") };
-    assert_eq!(reg.remembered_folder(&p.token), Some(Err(folders::ROOT)));
+    assert_eq!(reg.remembered_folder(&p.token), None);
     // Inside a root nothing changes: it starts alone with the switches on and carries nothing to save.
     let inside = sub(&root, "proyecto");
     assert!(matches!(reg.issue_with(&raw("term_spawn", &inside, "claude"), &w, &[], &ctx(&mem, all_on(), &roots, &[], false), NOW).unwrap(), Issued::Auto(_)));
@@ -83,7 +84,7 @@ fn keys_agent_data_appdata_system_network_broad_and_root_folders_are_never_saved
     }
     assert_eq!(folders::rememberable(&root, &roots), Err(folders::ROOT), "a root itself");
     let parent = std::path::Path::new(&root).parent().unwrap().to_string_lossy().into_owned();
-    assert_eq!(folders::rememberable(&parent, &roots), Err(folders::ROOT), "a folder that holds a root");
+    assert_eq!(folders::rememberable(&parent, &roots), Err(folders::HOLDS_ROOT), "a folder that holds a root");
     assert_eq!(folders::rememberable(&sub(&root, "dentro"), &roots), Err(folders::INSIDE_ROOT));
     for ambiguous in ["proyecto".to_owned(), format!("{base}\\..\\otra"), format!("{base}\u{202E}"), String::new()] {
         assert_eq!(folders::rememberable(&ambiguous, &roots), Err(folders::AMBIGUOUS), "{ambiguous:?}");

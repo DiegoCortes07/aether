@@ -22,6 +22,8 @@ use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions,
 mod work;
 /// `/merge` and `/discard` of S13 over this same rig, with real git.
 mod mission;
+/// Approved launch folders over this same rig (what a yes saves and what never does).
+mod folders;
 
 /// A model that a command must never reach: every call is counted.
 struct Counting(AtomicUsize, Mutex<Vec<String>>, Mutex<std::collections::VecDeque<String>>);

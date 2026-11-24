@@ -754,3 +754,5 @@ fn a_terminal_that_came_back_or_left_after_the_card_is_not_forgotten_and_a_host_
 mod launch_tests;
 // Approved launch folders outside the roots (`folders`).
 mod folder_tests;
+// The same against directory junctions and other spellings of a path.
+mod folder_spelling_tests;

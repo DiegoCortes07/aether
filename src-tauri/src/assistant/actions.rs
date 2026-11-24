@@ -476,7 +476,10 @@ impl Registry {
             ACTION_SPAWN => {
                 let (proposal, label, elsewhere) = check_spawn(raw, term, known_projects, auto.roots, auto.launch_folders)?;
                 ask_first = elsewhere;
-                if elsewhere { remember = Some(folders::rememberable(&proposal.target_session, auto.roots)); }
+                // A working root itself (or a folder inside one) keeps its card and its reply: the roots are not this.
+                if elsewhere {
+                    remember = match folders::rememberable(&proposal.target_session, auto.roots) { Err(folders::ROOT | folders::INSIDE_ROOT) => None, other => Some(other) };
+                }
                 let plan = Plan::Spawn { program: proposal.payload.clone(), cwd: proposal.target_session.clone(), launch: proposal.launch.clone() };
                 (proposal, plan, label)
             }
