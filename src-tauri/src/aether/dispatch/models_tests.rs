@@ -34,8 +34,9 @@ fn only_models_the_catalog_lists_are_ever_recommended() {
 fn each_program_gets_the_model_the_recommendations_settled_for_that_work() {
     let name = |p: &str, r: Role| advise(p, r, &[]).model.unwrap();
     assert_eq!(name("claude", Role::Design), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-sonnet-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Backend)), "claude-sonnet-5-5");
+    assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-opus-5-5");
+    assert_eq!(name("claude", Role::Code(Kind::Backend)), "claude-opus-5-5");
+    assert_eq!(name("claude", Role::Docs), "claude-opus-5-5");
     assert_eq!(name("claude", Role::Explore), "claude-haiku-5-5");
     assert_eq!(name("codex", Role::Code(Kind::Backend)), "gpt-6-astra");
     assert_eq!(name("codex", Role::Code(Kind::Frontend)), "gpt-6.1-terra");

@@ -1459,8 +1459,8 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
         serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": task, "program": program}) }, 8_000))).unwrap()
     };
     let ui = rec("arregla el CSS del menú", "");
-    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-sonnet-5-5")), "{ui}");
-    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Sonnet 5.5"));
+    assert_eq!((ui["program"].as_str(), ui["model"].as_str()), (Some("claude"), Some("claude-opus-5-5")), "{ui}");
+    assert!(ui["modelReason"].as_str().unwrap().contains("Claude Opus 5.5"));
     assert!(ui["validModels"].as_array().unwrap().iter().any(|m| m == "claude-opus-5-5"), "the model can list what it may choose from");
     assert!(!ui["efforts"].as_array().unwrap().is_empty());
     let design = rec("diseña la arquitectura del módulo", "claude");

@@ -183,10 +183,10 @@ pub fn advise(program: &str, role: Role, profiles: &[ProfileInfo]) -> Advice {
 pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], quota: &QuotaRemaining) -> Advice {
     match program {
         "claude" => match role {
-            Role::Design => model("claude", "claude-opus-5-5", "diseño y orquestación"),
-            Role::Review | Role::HighRisk | Role::LongSession => model("claude", "claude-opus-5-5", "revisión, alto riesgo y sesiones largas piden el modelo más fuerte"),
-            Role::Explore | Role::Docs => model("claude", "claude-haiku-5-5", "exploración y documentación baratas"),
-            Role::Code(_) => model("claude", "claude-sonnet-5-5", "programar"),
+            Role::Explore => model("claude", "claude-haiku-5-5", "exploración y búsquedas rápidas baratas"),
+            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Docs | Role::Code(_) => {
+                model("claude", "claude-opus-5-5", "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)")
+            }
         },
         "codex" => match role {
             Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Code(Kind::Backend) => model("openai", "gpt-6-astra", "backend riguroso, revisión y diseño"),

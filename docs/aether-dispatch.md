@@ -112,7 +112,7 @@ and idle time as observations, not execution evidence.
 
 | Program | Design / orchestration | Code (backend rigorous) | Code (UI, general) | Docs / search | Exploration |
 |---------|------------------------|--------------------------|--------------------|---------------|-------------|
-| Claude Code | Opus 5.5 | Sonnet 5.5 | Sonnet 5.5 | Haiku 5.5 | Haiku 5.5 |
+| Claude Code | Opus 5.5 | Opus 5.5 | Opus 5.5 | Opus 5.5 | Haiku 5.5 |
 | Codex | Astra | Astra | Terra | Luna | Luna |
 | Antigravity | Gemini 4 Neon (high) | Neon (high) | Neon (high) | Hydrogen (medium) | Hydrogen (low) |
 | OpenCode | no catalog: its configured model | | | | |
