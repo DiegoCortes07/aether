@@ -295,6 +295,31 @@ fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, TermError> {
     serde_json::from_value(value).map_err(|_| TermError::internal())
 }
 
+enum OpenResult {
+    Connected(Arc<Conn>),
+    /// Host unreachable, bad token, or an idle outdated host cleanly accepted shutdown.
+    Retry,
+    /// Host is alive with a mismatched protocol version and cannot be replaced safely.
+    Incompatible(TermError),
+}
+
+fn handshake_rpc(writer: &mut TcpStream, reader: &mut BufReader<TcpStream>, rid: u64, op: &str) -> Option<Value> {
+    let mut frame = json!({ "rid": rid, "op": op }).to_string().into_bytes();
+    frame.push(b'\n');
+    writer.write_all(&frame).ok()?;
+    let reply = protocol::read_frame(reader, MAX_HOST_FRAME).ok()??;
+    serde_json::from_slice(&reply).ok()
+}
+
+fn count_active_terminals(writer: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> Option<usize> {
+    let reply = handshake_rpc(writer, reader, 1, "list")?;
+    if reply.get("ok") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let sessions = reply.get("result")?.as_array()?;
+    Some(sessions.iter().filter(|s| s.get("alive").and_then(Value::as_bool) == Some(true)).count())
+}
+
 impl Inner {
     fn request(self: &Arc<Self>, op: &str, fields: Value, timeout: Duration) -> Result<Value, TermError> {
         let conn = self.connection()?;
@@ -342,8 +367,10 @@ impl Inner {
         let mut launched: Option<Instant> = None;
         loop {
             if let Some(info) = protocol::read_host_info(&super::host_file(&self.cfg.base_dir)) {
-                if let Some(conn) = self.open(&info) {
-                    return Ok(conn);
+                match self.open(&info) {
+                    OpenResult::Connected(conn) => return Ok(conn),
+                    OpenResult::Incompatible(err) => return Err(err),
+                    OpenResult::Retry => {}
                 }
             }
             if self.existing_only {
@@ -360,24 +387,46 @@ impl Inner {
         }
     }
 
-    /// Connects and authenticates; `None` if the host is gone or refuses the token.
-    fn open(self: &Arc<Self>, info: &HostInfo) -> Option<Arc<Conn>> {
+    /// Connects, authenticates and enforces `PROTOCOL_VERSION`.
+    /// Never silently reuses a mismatched host and never kills active terminals.
+    fn open(self: &Arc<Self>, info: &HostInfo) -> OpenResult {
         let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return OpenResult::Retry };
         let _ = stream.set_nodelay(true);
-        let mut writer = stream.try_clone().ok()?;
+        let Ok(mut writer) = stream.try_clone() else { return OpenResult::Retry };
         let mut hello = json!({ "rid": 0, "op": "hello", "token": info.token }).to_string().into_bytes();
         hello.push(b'\n');
-        writer.write_all(&hello).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        let frame = protocol::read_frame(&mut reader, MAX_HOST_FRAME).ok()??;
-        let reply: Value = serde_json::from_slice(&frame).ok()?;
+        if writer.write_all(&hello).is_err() { return OpenResult::Retry; }
+        if stream.set_read_timeout(Some(Duration::from_secs(3))).is_err() { return OpenResult::Retry; }
+        let Ok(read_stream) = stream.try_clone() else { return OpenResult::Retry };
+        let mut reader = BufReader::new(read_stream);
+        let Ok(Some(frame)) = protocol::read_frame(&mut reader, MAX_HOST_FRAME) else { return OpenResult::Retry };
+        let Ok(reply) = serde_json::from_slice::<Value>(&frame) else { return OpenResult::Retry };
         if reply.get("ok") != Some(&Value::Bool(true)) {
-            return None;
+            return OpenResult::Retry;
+        }
+        let remote_version = reply["result"]["version"].as_u64().and_then(|v| u32::try_from(v).ok());
+        if info.version != PROTOCOL_VERSION || remote_version != Some(PROTOCOL_VERSION) {
+            let reported = remote_version.unwrap_or(info.version);
+            let active = count_active_terminals(&mut writer, &mut reader);
+            if !self.existing_only && active == Some(0) {
+                if let Some(shut) = handshake_rpc(&mut writer, &mut reader, 2, "shutdown") {
+                    if shut.get("ok") == Some(&Value::Bool(true)) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        std::thread::sleep(Duration::from_millis(250));
+                        return OpenResult::Retry;
+                    }
+                    if shut["error"]["code"].as_str() == Some("busy") {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return OpenResult::Incompatible(TermError::host_protocol_mismatch(reported, PROTOCOL_VERSION, Some(1)));
+                    }
+                }
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+            return OpenResult::Incompatible(TermError::host_protocol_mismatch(reported, PROTOCOL_VERSION, active));
         }
         let host_pid = reply["result"]["pid"].as_u64().unwrap_or(info.pid as u64) as u32;
-        stream.set_read_timeout(None).ok()?;
+        if stream.set_read_timeout(None).is_err() { return OpenResult::Retry; }
         let conn = Arc::new(Conn {
             writer: Mutex::new(writer),
             pending: Mutex::new(HashMap::new()),
@@ -388,7 +437,7 @@ impl Inner {
         let me = self.clone();
         let c = conn.clone();
         std::thread::spawn(move || me.read_loop(c, reader));
-        Some(conn)
+        OpenResult::Connected(conn)
     }
 
     fn read_loop(self: Arc<Self>, conn: Arc<Conn>, mut reader: BufReader<TcpStream>) {
@@ -716,5 +765,168 @@ mod tests {
         let client = TerminalClient::new(cfg, Arc::new(|_| {}));
         assert_eq!(client.write("x", "not base64!").unwrap_err().code, "bad_request");
         assert!(!dir.exists());
+    }
+
+    fn spawn_mock_host(
+        dir: &Path,
+        info_version: u32,
+        hello_version: u32,
+        sessions: Value,
+        shutdown_reply: Option<Value>,
+        remove_host_on_shutdown: bool,
+    ) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::create_dir_all(dir).unwrap();
+        let host_path = super::super::host_file(dir);
+        protocol::write_host_info(&host_path, &HostInfo {
+            pid: 4242,
+            port,
+            token: "mock-token".into(),
+            version: info_version,
+        }).unwrap();
+        let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ops_bg = ops.clone();
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(req) = serde_json::from_str::<Value>(&line) else { break };
+                let rid = req.get("rid").cloned().unwrap_or(Value::Null);
+                let op = req.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+                ops_bg.lock().unwrap().push(op.clone());
+                let reply = match op.as_str() {
+                    "hello" => json!({"rid": rid, "ok": true, "result": {"pid": 4242, "version": hello_version}}),
+                    "list" => json!({"rid": rid, "ok": true, "result": sessions}),
+                    "shutdown" => {
+                        if remove_host_on_shutdown {
+                            let _ = std::fs::remove_file(&host_path);
+                        }
+                        let mut r = shutdown_reply.clone().unwrap_or_else(|| json!({"ok": true, "result": null}));
+                        r["rid"] = rid;
+                        r
+                    }
+                    _ => json!({"rid": rid, "ok": false, "error": TermError::bad_request()}),
+                };
+                if writeln!(stream, "{reply}").is_err() { break; }
+                if op == "shutdown" { break; }
+            }
+        });
+        (ops, handle)
+    }
+
+    #[test]
+    fn old_host_with_active_terminals_is_refused_with_warning_and_not_killed() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-busy-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let active = json!([{
+            "id": "s1", "program": "claude", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
+            "startedMs": 5, "alive": true, "exitCode": null
+        }]);
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, active, None, false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let err = client.list().unwrap_err();
+        client.close();
+        let _ = server.join();
+        assert_eq!(err.code, "host_outdated", "must refuse stale protocol host, got: {err:?}");
+        assert!(err.message.contains("activa"), "must warn about active terminals: {}", err.message);
+        let seen = ops.lock().unwrap().clone();
+        assert!(!seen.iter().any(|op| op == "shutdown" || op == "kill"), "must never kill or shut down active terminals: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_host_without_active_terminals_is_shut_down_cleanly_instead_of_reused() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-idle-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), None, true);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let err = client.list().unwrap_err();
+        client.close();
+        let _ = server.join();
+        assert_eq!(err.code, "unavailable", "after clean shutdown, client tries to launch new host: {err:?}");
+        let seen = ops.lock().unwrap().clone();
+        assert!(seen.iter().any(|op| op == "shutdown"), "idle old host must be asked to shut down cleanly: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_host_that_becomes_busy_on_shutdown_reports_outdated_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-race-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let busy = json!({"ok": false, "error": TermError::busy()});
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), Some(busy), false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let start = Instant::now();
+        let err = client.list().unwrap_err();
+        client.close();
+        let _ = server.join();
+        assert_eq!(err.code, "host_outdated", "busy shutdown must report host_outdated: {err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3), "must not spin until CONNECT_DEADLINE");
+        assert!(ops.lock().unwrap().iter().any(|op| op == "shutdown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_view_refuses_old_host_without_shutting_it_down() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-view-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), None, false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let view = TerminalClient::existing(cfg, Arc::new(|_| {}));
+        let err = view.list().unwrap_err();
+        view.close();
+        let _ = server.join();
+        assert_eq!(err.code, "host_outdated", "existing view must not reuse old host: {err:?}");
+        assert!(!ops.lock().unwrap().iter().any(|op| op == "shutdown"), "existing view must never shut down host");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_json_matching_but_hello_reporting_older_version_is_refused() {
+        let dir = std::env::temp_dir().join(format!("radar-term-hello-mismatch-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let active = json!([{
+            "id": "s1", "program": "claude", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
+            "startedMs": 5, "alive": true, "exitCode": null
+        }]);
+        let (ops, server) = spawn_mock_host(&dir, PROTOCOL_VERSION, old_ver, active, None, false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let err = client.list().unwrap_err();
+        client.close();
+        let _ = server.join();
+        assert_eq!(err.code, "host_outdated");
+        assert!(err.message.contains(&format!("v{old_ver}")), "{}", err.message);
+        assert!(!ops.lock().unwrap().iter().any(|op| op == "shutdown" || op == "kill"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_protocol_version_connects_and_lists_sessions() {
+        let dir = std::env::temp_dir().join(format!("radar-term-match-{}", uuid::Uuid::new_v4()));
+        let active = json!([{
+            "id": "s1", "program": "claude", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
+            "startedMs": 5, "alive": true, "exitCode": null
+        }]);
+        let (_ops, server) = spawn_mock_host(&dir, PROTOCOL_VERSION, PROTOCOL_VERSION, active, None, false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let sessions = client.list().unwrap();
+        client.close();
+        let _ = server.join();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

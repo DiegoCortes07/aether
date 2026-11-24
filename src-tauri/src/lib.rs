@@ -1326,7 +1326,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let info = terminal::protocol::HostInfo { pid: 1, port, token: "t".into(), version: 1 };
+        let info = terminal::protocol::HostInfo { pid: 1, port, token: "t".into(), version: terminal::protocol::PROTOCOL_VERSION };
         terminal::protocol::write_host_info(&terminal::host_file(&dir), &info).unwrap();
         assert!(!host_running(&client, &dir), "an unrelated listener is not a host");
         drop(listener);

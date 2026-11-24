@@ -238,6 +238,7 @@ pub fn refuse_program(program: &str, programs: &[ProgramInfo]) -> String {
 pub fn spawn_error(program: &str, err: &TermError) -> String {
     let name = label(program);
     match err.code.as_str() {
+        "host_outdated" if err.message.contains("activa") => format!("{}. Ciérralo cuando termines esas sesiones para que AETHER inicie uno nuevo.", clean(&err.message, 260)),
         "host_outdated" => "El host de terminales es de una versión anterior y no admite elegir modelo ni perfil. Ciérralo (cierra y vuelve a abrir Radar) para que AETHER inicie uno nuevo, o inicia el agente sin elegir modelo.".into(),
         "launch_unsupported" => format!("{name} no permite elegir ese modelo, esfuerzo o perfil desde AETHER. Inícialo sin esa opción o elige otro agente."),
         "bad_launch" => "El modelo, el esfuerzo o el perfil elegido no es válido. Usa un nombre de la lista del agente (letras, dígitos y . _ : / @ + -).".into(),

@@ -22,7 +22,7 @@ pub const OUTPUT_CHUNK: usize = 64 * 1024;
 /// ...or this many milliseconds, whichever comes first.
 pub const OUTPUT_INTERVAL_MS: u64 = 16;
 /// Protocol version written to `host.json` and returned by `hello`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// A protocol error with a short, fixed message (never raw OS or child output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +45,18 @@ impl TermError {
     pub fn bad_resume() -> Self { Self::new("bad_resume", "El id de la sesión a continuar no es válido") }
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
     pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
+    pub fn host_protocol_mismatch(host_version: u32, expected_version: u32, active_terminals: Option<usize>) -> Self {
+        let message = match active_terminals {
+            Some(n) if n > 0 => format!(
+                "El host de terminales es de una versión anterior o incompatible (protocolo v{host_version}, esperado v{expected_version}) y tiene {n} {} activa(s); no se cerró para no interrumpirlas. Ciérralas o reinicia el host para iniciar uno nuevo",
+                if n == 1 { "terminal" } else { "terminales" }
+            ),
+            _ => format!(
+                "El host de terminales es de una versión anterior o incompatible (protocolo v{host_version}, esperado v{expected_version}); ciérralo para que AETHER inicie uno nuevo"
+            ),
+        };
+        Self::new("host_outdated", &message)
+    }
     pub fn bad_launch() -> Self { Self::new("bad_launch", "El modelo o el esfuerzo elegido no es válido") }
     pub fn extension_unavailable() -> Self { Self::new("extension_unavailable", "No pude preparar la extensión que aplica el perfil a los subagentes de Gentle Shell; no se inicia para no usar otro modelo") }
     pub fn unknown_profile() -> Self { Self::new("unknown_profile", "Ese perfil de Gentle Shell no existe") }
