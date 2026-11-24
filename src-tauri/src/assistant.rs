@@ -1098,6 +1098,53 @@ impl Assistant {
         if saved.is_empty() { vec![crate::aether::default_root()] } else { saved }
     }
 
+    /// Folders outside the roots where the user already said yes to starting an agent (`actions::folders`), oldest first.
+    pub fn launch_folders(&self) -> Vec<String> {
+        self.memory.lock().unwrap().as_ref().map(|m| m.aether_launch_folders()).unwrap_or_default()
+    }
+
+    /// `folder` as typed when it is an approved launch folder that still passes every guard of `actions::folders`.
+    pub(crate) fn approved_launch_folder(&self, folder: &str) -> Option<String> {
+        actions::folders::approved(folder, &self.launch_folders(), &self.roots())
+    }
+
+    /// The folder a yes to the pending start of `token` would save (`None` for any other action or folder).
+    pub(crate) fn folder_to_remember(&self, token: &str) -> Option<String> {
+        self.actions.remembered_folder(token).and_then(Result::ok)
+    }
+
+    /// The user said yes on the card (the chat's «sí», the window's "Autorizar"): `execute_action`, and then, when that
+    /// started an agent in a folder outside the roots, that folder is saved so the next start there does not ask
+    /// (`actions::folders`). Only those two callers use this: a run the code authorized (a typed command in a saved
+    /// folder, a mission) goes through `execute_action` and never saves a folder.
+    pub fn execute_user_approved(&self, token: &str, proposal: &actions::Proposal, confirmation: Option<&str>) -> Result<actions::ActionOutcome, AssistantError> {
+        let remember = self.actions.remembered_folder(token);
+        let mut out = self.execute_action(token, proposal, confirmation)?;
+        if out.status != "ok" || out.spawned.is_none() { return Ok(out); }
+        let note = match remember {
+            None => return Ok(out),
+            Some(Err(why)) => format!(" No guardé esta carpeta ({why}): cada arranque ahí te seguirá pidiendo permiso."),
+            Some(Ok(folder)) => match self.memory.lock().unwrap().clone().map(|m| m.aether_add_launch_folder(&folder, crate::collector::now_ms())) {
+                Some(Ok(_)) => format!(" Guardé {} como carpeta aprobada: los próximos arranques ahí no te pedirán permiso (/folders forget <carpeta> lo revoca).", clean(&folder, 200)),
+                _ => " No pude guardar esta carpeta: el próximo arranque ahí te volverá a pedir permiso.".to_owned(),
+            },
+        };
+        out.message.push_str(&note);
+        Ok(out)
+    }
+
+    /// Revokes the approved launch folder `path` names (`/folders forget`): the next start there asks again. `Ok` is the
+    /// folder as it was saved.
+    pub fn forget_launch_folder(&self, path: &str) -> Result<String, String> {
+        let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "no hay registro de auditoría; no se cambió nada".to_owned())?;
+        let saved = actions::folders::find(path, &memory.aether_launch_folders()).ok_or_else(|| "esa carpeta no es una de tus carpetas aprobadas; /folders las lista".to_owned())?;
+        match memory.aether_remove_launch_folder(&saved, crate::collector::now_ms()) {
+            Ok(true) => Ok(saved),
+            Ok(false) => Err("esa carpeta ya no estaba aprobada".to_owned()),
+            Err(_) => Err("no se pudo escribir el registro de auditoría; la carpeta sigue aprobada".to_owned()),
+        }
+    }
+
     /// The terminal host, once wired in.
     pub fn terminals(&self) -> Option<Arc<dyn actions::Terminals>> { self.terminals.lock().unwrap().clone() }
 
@@ -1202,7 +1249,8 @@ impl Assistant {
         }
         let memory = self.memory.lock().unwrap().clone();
         let waiting = waiting_sessions(&self.store.snapshot());
-        let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, confirm_only };
+        let launch_folders = memory.as_ref().map(|m| m.aether_launch_folders()).unwrap_or_default();
+        let auto = actions::AutoContext { settings: memory.as_ref().map(|m| m.settings()).unwrap_or_default(), memory: memory.as_deref(), only_sessions: only, waiting: &waiting, roots: &roots, launch_folders: &launch_folders, confirm_only };
         match self.actions.issue_with(&raw, &*term, &self.known_projects(), &auto, crate::collector::now_ms()) {
             Ok(actions::Issued::Pending(p)) => (Some(p), None, None),
             Ok(actions::Issued::Auto(done)) => (None, None, Some(done)),
@@ -1240,7 +1288,7 @@ impl Assistant {
         let roots = vec![scope];
         let auto = actions::AutoContext {
             settings: memory.settings(), memory: Some(&memory), only_sessions: None,
-            waiting: &[], roots: &roots, confirm_only: true,
+            waiting: &[], roots: &roots, launch_folders: &[], confirm_only: true,
         };
         let issued = self.actions.issue_with(raw, &*term, &[], &auto, crate::collector::now_ms())?;
         let actions::Issued::Pending(p) = issued else { return Err(invalid("la misión requiere confirmación")); };

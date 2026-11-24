@@ -103,7 +103,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
-        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "forget a", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "forget a", "folders", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
         "hide a", "unhide a", "hidden",
     ];
     let mut named: Vec<&str> = Vec::new();
@@ -478,4 +478,27 @@ fn hidden_lists_what_was_hidden_or_deleted_and_how_to_show_it_again() {
     let cut = json!({ "rows": [{ "sessionId": "s", "deleted": false }], "total": 40, "truncated": true }).to_string();
     let (title, body) = ok("hidden").present(&cut).unwrap();
     assert!(title == "Agentes ocultos (40)" && body.contains("… la lista se recortó."), "{title}\n{body}");
+}
+
+#[test]
+fn folders_lists_the_approved_launch_folders_and_forget_revokes_one_by_its_whole_path() {
+    assert_eq!(ok("folders"), Direct::Folders);
+    assert_eq!(ok(r"folders forget C:\Users\u\OneDrive\Mis documentos\app"), Direct::ForgetFolder { folder: r"C:\Users\u\OneDrive\Mis documentos\app".into() }, "a path with blanks");
+    assert_eq!(ok(r#"folders FORGET "D:\trabajo\app""#), Direct::ForgetFolder { folder: r"D:\trabajo\app".into() }, "quoted");
+    assert_eq!(ok(r"folders forget @D:\trabajo"), Direct::ForgetFolder { folder: r"D:\trabajo".into() });
+    for line in ["folders forget", "folders forget   ", "folders otra", r"folders C:\x"] {
+        assert_eq!(usage(line), usage_note("folders"), "{line:?}");
+    }
+    assert_eq!(ok("folders").call(Some(r"C:\radar")).map(|c| (c.tool, c.args)), Some(("launch_folders".to_owned(), json!({}))));
+    assert_eq!(ok(r"folders forget D:\x").call(None).map(|c| (c.tool, c.args)), Some(("forget_launch_folder".to_owned(), json!({ "folder": r"D:\x" }))));
+
+    let list = json!({ "state": "launch_folders", "folders": [r"C:\Users\u\Documents\app", r"D:\trabajo"], "truncated": false }).to_string();
+    let (title, body) = ok("folders").present(&list).unwrap();
+    assert_eq!(title, "Carpetas aprobadas (2)");
+    assert_eq!(body, [r"C:\Users\u\Documents\app", r"D:\trabajo", "/folders forget <carpeta> revoca una: el próximo arranque ahí vuelve a pedir permiso."].join("\n"));
+    let none = json!({ "state": "launch_folders", "folders": [], "truncated": false }).to_string();
+    let (title, body) = ok("folders").present(&none).unwrap();
+    assert!(title == "Carpetas aprobadas" && body.starts_with("No hay carpetas aprobadas."), "{title}\n{body}");
+    let gone = json!({ "state": "launch_folders", "forgotten": r"D:\trabajo" }).to_string();
+    assert_eq!(ok(r"folders forget D:\trabajo").present(&gone).unwrap(), ("Carpeta revocada".to_owned(), r"D:\trabajo ya no es una carpeta aprobada: el próximo arranque ahí te volverá a pedir permiso.".to_owned()));
 }

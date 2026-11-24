@@ -529,7 +529,7 @@ impl assistant::actions::Terminals for HostedTerminals {
 #[tauri::command]
 async fn action_execute(token: String, proposal: assistant::actions::Proposal, confirmation: Option<String>, state: tauri::State<'_, AppState>) -> Result<assistant::actions::ActionOutcome, assistant::AssistantError> {
     let assistant = state.assistant.clone();
-    tauri::async_runtime::spawn_blocking(move || assistant.execute_action(&token, &proposal, confirmation.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || assistant.execute_user_approved(&token, &proposal, confirmation.as_deref()))
         .await
         .map_err(|_| assistant::AssistantError::new("action_failed", "La acción se interrumpió inesperadamente"))?
 }

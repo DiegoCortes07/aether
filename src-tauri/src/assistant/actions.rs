@@ -28,6 +28,7 @@ const MAX_PROJECTS: usize = 8;
 const AUDIT_PAYLOAD_CHARS: usize = 2_000;
 
 pub mod launch;
+pub(crate) mod folders;
 
 pub const ACTION_WRITE: &str = "term_write";
 pub const ACTION_KILL: &str = "term_kill";
@@ -228,11 +229,14 @@ fn hosted_folders(list: &[SessionInfo]) -> impl Iterator<Item = &str> {
 /// its whole path, is accepted too, because the user may name any folder (`/new`, or in the chat), but only with the
 /// user's yes: events and a console's run markers can be printed by any local program, and the model's words prove
 /// nothing about a folder. A working root itself always asks: an agent there would see every project at once.
-fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roots: &[String]) -> Result<(String, bool), AssistantError> {
+/// An approved launch folder (`folders::approved`: the user said yes to a start there before, and it still passes every
+/// guard) counts as a folder inside a root.
+fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roots: &[String], approved: &[String]) -> Result<(String, bool), AssistantError> {
     let wanted = norm(path);
     let works = eligible_projects(list, known_projects).into_iter().find(|p| norm(p) == wanted)
         .or_else(|| list.iter().map(|s| s.cwd.as_str()).find(|c| !c.trim().is_empty() && norm(c) == wanted).map(str::to_owned))
-        .or_else(|| under_root(path, roots));
+        .or_else(|| under_root(path, roots))
+        .or_else(|| folders::approved(path, approved, roots));
     if let Some(cwd) = works {
         let root = is_root(&cwd, roots);
         return Ok((cwd, root));
@@ -313,6 +317,9 @@ struct Stored {
     expires_at: u64,
     /// Non-empty: executing needs the typed maximum-permission phrase.
     danger: Vec<String>,
+    /// A start asked because its folder is outside the roots: the folder to save once the user says yes (`folders`), or
+    /// why it is never saved. `None` for any other action or folder.
+    remember: Option<Result<String, &'static str>>,
 }
 
 enum Plan {
@@ -351,6 +358,8 @@ pub struct AutoContext<'a> {
     pub waiting: &'a [String],
     /// Working roots: a new agent may start in a folder strictly inside one of them.
     pub roots: &'a [String],
+    /// Approved launch folders (`folders`): a start in one of them counts as a start inside a root.
+    pub launch_folders: &'a [String],
     /// Never run alone, whatever the switches say (the caller wants the user's yes).
     pub confirm_only: bool,
 }
@@ -399,14 +408,14 @@ fn fresh_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
-fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roots: &[String]) -> Result<(Proposal, String, bool), AssistantError> {
+fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roots: &[String], approved: &[String]) -> Result<(Proposal, String, bool), AssistantError> {
     if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
     let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
     let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
         .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
     let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
     let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
-    let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots)?;
+    let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots, approved)?;
     if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid(FOLDER_UNAVAILABLE)); }
     let label = format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200));
     Ok((Proposal { title: clean(&visible(&raw.title), 120), target_session: cwd, action: ACTION_SPAWN.into(), payload: program.id.clone(), explanation: clean(&visible(&raw.explanation), 600), launch: chosen }, label, elsewhere))
@@ -416,7 +425,7 @@ impl super::Assistant {
     /// Preflight for the selector: run the exact spawn guard without issuing a token or audit row.
     pub(crate) fn check_launch(&self, raw: &RawProposal) -> Result<Proposal, AssistantError> {
         let term = self.terminals().ok_or_else(|| invalid("No hay conexión con las terminales de Radar"))?;
-        check_spawn(raw, &*term, &self.known_projects(), &self.roots()).map(|(proposal, _, _)| proposal)
+        check_spawn(raw, &*term, &self.known_projects(), &self.roots(), &self.launch_folders()).map(|(proposal, _, _)| proposal)
     }
 
     /// An unpublished token is not a user rejection and must not add an audit row.
@@ -438,6 +447,7 @@ impl Registry {
         let mut screen: Vec<String> = Vec::new();
         // A start in a folder the user does not already work in: never alone (`start_folder`).
         let mut ask_first = false;
+        let mut remember = None;
         let (proposal, plan, target_label) = match raw.action.as_str() {
             ACTION_WRITE | ACTION_KILL => {
                 let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
@@ -464,8 +474,12 @@ impl Registry {
                 }
             }
             ACTION_SPAWN => {
-                let (proposal, label, elsewhere) = check_spawn(raw, term, known_projects, auto.roots)?;
+                let (proposal, label, elsewhere) = check_spawn(raw, term, known_projects, auto.roots, auto.launch_folders)?;
                 ask_first = elsewhere;
+                // A working root itself (or a folder inside one) keeps its card and its reply: the roots are not this.
+                if elsewhere {
+                    remember = match folders::rememberable(&proposal.target_session, auto.roots) { Err(folders::ROOT | folders::INSIDE_ROOT) => None, other => Some(other) };
+                }
                 let plan = Plan::Spawn { program: proposal.payload.clone(), cwd: proposal.target_session.clone(), launch: proposal.launch.clone() };
                 (proposal, plan, label)
             }
@@ -498,7 +512,7 @@ impl Registry {
                     .ok_or_else(|| invalid(&launch::refuse_program(&session.program, &programs)))?;
                 let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
                 // The terminal's own folder, under the same rule as any start (a restart never runs alone anyway).
-                let (cwd, _) = start_folder(&session.cwd, &list, known_projects, auto.roots)?;
+                let (cwd, _) = start_folder(&session.cwd, &list, known_projects, auto.roots, auto.launch_folders)?;
                 if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid("La carpeta de esa terminal ya no está disponible en este equipo")); }
                 // Its linked session, when the program and this host can continue one and the id is safe on a command line.
                 let resume = session.linked_session_id.as_deref()
@@ -564,13 +578,18 @@ impl Registry {
         let mut pending = self.pending.lock().unwrap();
         pending.retain(|_, s| s.expires_at > now);
         if pending.len() >= MAX_PENDING { return Err(invalid("Hay demasiadas acciones sin resolver")); }
-        pending.insert(token.clone(), Stored { proposal: proposal.clone(), plan, audit_target, expires_at, danger: danger.clone() });
+        pending.insert(token.clone(), Stored { proposal: proposal.clone(), plan, audit_target, expires_at, danger: danger.clone(), remember });
         Ok(Issued::Pending(IssuedProposal { token, proposal, target_label, expires_at, danger, screen }))
+    }
+
+    /// What the pending start of `token` would save once the user says yes (`Stored::remember`); nothing is consumed.
+    pub(crate) fn remembered_folder(&self, token: &str) -> Option<Result<String, &'static str>> {
+        self.pending.lock().unwrap().get(token).and_then(|s| s.remember.clone())
     }
 
     /// Validates a model proposal and issues the token for it (never runs anything by itself).
     pub fn issue(&self, raw: &RawProposal, term: &dyn Terminals, known_projects: &[String], now: u64) -> Result<IssuedProposal, AssistantError> {
-        match self.issue_with(raw, term, known_projects, &AutoContext { settings: AutonomySettings::default(), memory: None, only_sessions: None, waiting: &[], roots: &[], confirm_only: false }, now)? {
+        match self.issue_with(raw, term, known_projects, &AutoContext { settings: AutonomySettings::default(), memory: None, only_sessions: None, waiting: &[], roots: &[], launch_folders: &[], confirm_only: false }, now)? {
             Issued::Pending(p) => Ok(p),
             Issued::Auto(_) => Err(invalid("Una acción automática no se puede emitir sin ajustes de autonomía")),
         }
