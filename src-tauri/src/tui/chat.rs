@@ -80,7 +80,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 mod panel;
 mod memory_confirmation;
@@ -256,6 +258,83 @@ pub(super) struct Log {
     /// is not drawn (chat-prompts-y-estado S2). Forgotten once anything else is said or the card is no longer the
     /// newest entry.
     asked: Option<String>,
+    /// The rows of the entries as the last frames laid them out (`Laid`).
+    laid: RefCell<Laid>,
+}
+
+/// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
+/// while its content, the width and the state of its card stay the same, and laying one out (Markdown, wrapping,
+/// colours) costs far more than finding it here: a conversation that receives text changes one entry per event, and
+/// the others are not laid out again. What a pass over the whole log did not ask for is forgotten at its end (`sweep`),
+/// so this never holds more than the log does.
+#[derive(Debug, Default)]
+struct Laid {
+    /// The width every slot was laid out for; another width empties them.
+    width: usize,
+    /// By `Laid::key` of the entry. A slot answers only for an entry equal to its own, so two entries that share a
+    /// key never share rows.
+    slots: HashMap<u64, Vec<Slot>>,
+    /// The pass in course: a slot used in it carries its number.
+    pass: u64,
+}
+
+#[derive(Debug)]
+struct Slot {
+    entry: Entry,
+    card: Card,
+    lines: Vec<Line<'static>>,
+    hits: Vec<selector::Hit>,
+    seen: u64,
+}
+
+impl Laid {
+    /// Where the slots of `entry` are: its kind and the text that tells it from the others of its kind.
+    fn key(entry: &Entry) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(entry).hash(&mut hasher);
+        match entry {
+            Entry::User(text) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
+            Entry::Tool { tool, summary, duration_ms, .. } => (tool, summary, duration_ms).hash(&mut hasher),
+            Entry::Output { title, body } => (title, body).hash(&mut hasher),
+            Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
+            Entry::Options { labels, .. } => labels.hash(&mut hasher),
+            Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
+            Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
+            Entry::Usage(_) | Entry::Choice(_) => {}
+        }
+        hasher.finish()
+    }
+
+    /// `entry_lines`, laid out once for an entry, a width and a card.
+    fn lines(&mut self, entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+        if self.width != width {
+            self.slots.clear();
+            self.width = width;
+        }
+        let pass = self.pass;
+        let slots = self.slots.entry(Self::key(entry)).or_default();
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.card == card && slot.entry == *entry) {
+            slot.seen = pass;
+            hits.extend_from_slice(&slot.hits);
+            return slot.lines.clone();
+        }
+        let mut own = Vec::new();
+        let lines = entry_lines(entry, width, card, &mut own);
+        hits.extend_from_slice(&own);
+        slots.push(Slot { entry: entry.clone(), card, lines: lines.clone(), hits: own, seen: pass });
+        lines
+    }
+
+    /// The end of a pass that asked for every entry of the log: a slot it did not use is of an entry that left the log
+    /// or changed.
+    fn sweep(&mut self) {
+        let pass = self.pass;
+        self.slots.retain(|_, slots| {
+            slots.retain(|slot| slot.seen == pass);
+            !slots.is_empty()
+        });
+        self.pass += 1;
+    }
 }
 
 /// Where a button of the open selector is in the drawn conversation (`drawn`): `width` cells from column `x` of the
@@ -1333,10 +1412,13 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
+    let mut laid = log.laid.borrow_mut();
+    // Whether the walk reached the oldest entry: then every entry of the log was asked for.
+    let mut whole = true;
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let card = if Some(index) == open_card { log.card } else { Card::Closed };
         let mut hits = Vec::new();
-        let mut lines = entry_lines(entry, width, card, &mut hits);
+        let mut lines = laid.lines(entry, width, card, &mut hits);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
@@ -1362,8 +1444,12 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
         out = lines;
         newer = Some(entry);
         if out.len() >= need {
+            whole = index == 0;
             break;
         }
+    }
+    if whole {
+        laid.sweep();
     }
     let end = out.len().saturating_sub(offset);
     out.drain(end..);
