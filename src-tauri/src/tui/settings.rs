@@ -75,6 +75,21 @@ pub(super) fn saved_ornament(name: &str) -> bool {
     read(&root.join(FILE)).get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// Saves the planet's ornament `name` as `on` (`/planet`), keeping the other ornament and every other key of the file;
+/// a `planet` that is not an object is replaced by one. Fails, changing nothing, when there is no data root or the
+/// file cannot be written.
+pub(super) fn save_ornament(name: &str, on: bool) -> io::Result<()> {
+    update(|settings| {
+        let mut planet = match settings.remove(PLANET) {
+            Some(Value::Object(planet)) => planet,
+            _ => Map::new(),
+        };
+        planet.insert(name.to_owned(), Value::Bool(on));
+        settings.insert(PLANET.to_owned(), Value::Object(planet));
+    })
+    .map(drop)
+}
+
 /// The names this computer gives the host's terminals (terminal-manager S8 `/alias`, `r` on the radar), by host id.
 pub(crate) type Aliases = std::collections::BTreeMap<String, String>;
 /// The key of the names: `{"aliases": {"<host id>": "<name>"}}`.

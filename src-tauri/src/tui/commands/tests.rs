@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
             "approve", "deny", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "theme", "keys", "clear",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -29,7 +29,7 @@ fn find_and_matching_ignore_case_and_match_by_prefix() {
     assert_eq!(find("PROVIDER").map(|c| c.name), Some("provider"));
     assert!(find("pro").is_none() && find("").is_none());
     assert_eq!(matching("").len(), COMMANDS.len());
-    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt"], "every match, in table order");
+    assert_eq!(matching("P").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider", "project", "profile", "plan", "prompt", "planet"], "every match, in table order");
     assert_eq!(matching("PROV").iter().map(|c| c.name).collect::<Vec<_>>(), ["provider"]);
     assert!(matching("zzz").is_empty());
 }
@@ -266,9 +266,9 @@ fn no_new_row_and_no_own_command_changes_the_first_match_of_any_short_prefix_of_
 fn own_commands_follow_the_built_ins_and_say_so() {
     let own = vec!["deploy".to_owned(), "plantilla".to_owned(), "help".to_owned()];
     let Some(Preview::List { items, own: listed, .. }) = Preview::for_line_full("pl", 0, &[], &[], &own) else { panic!() };
-    assert_eq!((items.iter().map(|c| c.name).collect::<Vec<_>>(), listed.clone()), (vec!["plan"], vec!["plantilla".to_owned()]));
-    let preview = Preview::for_line_full("pl", 1, &[], &[], &own).unwrap();
-    assert!(matches!(preview, Preview::List { cursor: 1, .. }) && preview.rows() == 2, "the cursor reaches the own command");
+    assert_eq!((items.iter().map(|c| c.name).collect::<Vec<_>>(), listed.clone()), (vec!["plan", "planet"], vec!["plantilla".to_owned()]));
+    let preview = Preview::for_line_full("pl", 2, &[], &[], &own).unwrap();
+    assert!(matches!(preview, Preview::List { cursor: 2, .. }) && preview.rows() == 3, "the cursor reaches the own command");
     let rows = drawn(80, 6, Rect::new(0, 1, 80, 4), &preview);
     assert!(rows.iter().any(|row| row.contains("/plantilla") && row.contains(OWN_ABOUT)), "{rows:#?}");
     assert!(matches!(Preview::for_line_full("dep", 0, &[], &[], &own), Some(Preview::List { ref items, ref own, .. }) if items.is_empty() && own == &["deploy".to_owned()]));

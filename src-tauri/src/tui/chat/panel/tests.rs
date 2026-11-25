@@ -1174,6 +1174,31 @@ fn theme_alone_lists_the_themes_marking_the_one_in_use_and_a_name_applies_it() {
     assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
 }
 
+// planet-ornaments: `/planet` says which ornaments are on; a word turns that one on or off, the other one untouched.
+#[test]
+fn planet_alone_says_which_ornaments_are_on_and_a_word_turns_that_one_on_or_off() {
+    use crate::tui::universe::{ornaments, Ornaments};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("planet");
+    assert_eq!(panel.note(), Some("Planeta: corazón apagado, nombre apagado. Enciende o apaga cada uno con /planet corazón o /planet nombre."));
+    // The tests have no settings folder: the choice applies to this session only, and the note says so.
+    panel.run_command("planet corazón");
+    assert_eq!(panel.note(), Some("Corazón del planeta encendido solo en esta sesión: no se pudo guardar la elección."));
+    assert_eq!(ornaments(), Ornaments { heart: true, name: false });
+    // Written however: case and accents do not matter.
+    panel.run_command("planet NOMBRE");
+    assert_eq!(ornaments(), Ornaments { heart: true, name: true });
+    panel.run_command("planet");
+    assert_eq!(panel.note(), Some("Planeta: corazón encendido, nombre encendido. Enciende o apaga cada uno con /planet corazón o /planet nombre."));
+    panel.run_command("planet corazon");
+    assert_eq!(panel.note(), Some("Corazón del planeta apagado solo en esta sesión: no se pudo guardar la elección."));
+    assert_eq!(ornaments(), Ornaments { heart: false, name: true }, "the name stays on");
+    panel.run_command("planet luna");
+    assert_eq!(panel.note(), Some("No hay ningún adorno «luna». El planeta tiene dos: /planet corazón o /planet nombre."));
+    assert_eq!(ornaments(), Ornaments { heart: false, name: true }, "an unknown word changes nothing");
+    assert!(fake.said.lock().unwrap().is_empty(), "nothing reaches the model");
+}
+
 #[test]
 fn theme_with_a_name_no_theme_has_changes_nothing_and_lists_the_valid_ones() {
     use crate::tui::theme;

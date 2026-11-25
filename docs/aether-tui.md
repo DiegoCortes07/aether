@@ -3303,9 +3303,11 @@ root is only the one a test thread set (`settings::set_root`).
 `{"planet": {"heart": true, "name": true}}` (`"heart": true` alone adds only the heart, `"name": true` alone only the
 name). `run()` reads them once before the first frame (`universe::load_saved`), next to the theme. Only `true` turns an
 ornament on: a missing file, key or `planet` object, `false` or any other value leaves it off, so by default the
-figure is the planet alone. There is no command for them: edit the file and start the TUI again
-(`%APPDATA%\dev.diegocortes.agentradar\tui-settings.json` on Windows). The ornaments in use are one per process (one
-per test thread under `cfg(test)`, `universe::set_ornaments`).
+figure is the planet alone. `/planet` says which are on; `/planet corazón` and `/planet nombre` turn that one on or
+off (the other one untouched) from the next frame and save it (`universe::toggle`, `settings::save_ornament`: the other
+ornament and every other key of the file are kept). A choice that cannot be saved applies to the session only and the
+note says so. The file is `%APPDATA%\dev.diegocortes.agentradar\tui-settings.json` on Windows. The ornaments in use
+are one per process (one per test thread under `cfg(test)`, `universe::set_ornaments`).
 
 ## Managing terminals from the radar («Gestionar terminales desde el radar», terminal-manager T6b; S8)
 

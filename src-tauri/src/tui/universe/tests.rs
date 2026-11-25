@@ -458,3 +458,24 @@ fn painting_never_leaves_half_blocks_outside_the_figure_so_text_rows_stay_sky() 
         }
     }
 }
+
+// planet-ornaments: `/planet <word>` applies at once and is read back at the next start.
+#[test]
+fn turning_an_ornament_on_or_off_applies_it_and_saves_it_for_the_next_start() {
+    let dir = std::env::temp_dir().join(format!("aether-tui-planet-{}", uuid::Uuid::new_v4()));
+    crate::tui::settings::set_root(Some(dir.clone()));
+    assert_eq!(toggle("corazón"), Ok("Corazón del planeta encendido.".to_owned()));
+    assert_eq!(ornaments(), ORNAMENTS[1], "from the next frame on");
+    set_ornaments(Ornaments::default());
+    load_saved();
+    assert_eq!(ornaments(), ORNAMENTS[1], "and at the next start");
+    assert_eq!(toggle(" Nombre "), Ok("Nombre del planeta encendido.".to_owned()));
+    assert_eq!(toggle("CORAZON"), Ok("Corazón del planeta apagado.".to_owned()));
+    load_saved();
+    assert_eq!(ornaments(), ORNAMENTS[2]);
+    assert_eq!(summary(), "Planeta: corazón apagado, nombre encendido. Enciende o apaga cada uno con /planet corazón o /planet nombre.");
+    assert_eq!(toggle(""), Err("No hay ningún adorno «». El planeta tiene dos: /planet corazón o /planet nombre.".to_owned()));
+    assert_eq!(ornaments(), ORNAMENTS[2], "a refusal changes nothing");
+    std::fs::remove_dir_all(&dir).unwrap();
+    crate::tui::settings::set_root(None);
+}
