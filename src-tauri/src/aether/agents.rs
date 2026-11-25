@@ -44,7 +44,8 @@ pub(crate) fn handoff_mission(text: &str) -> Option<&str> {
     path.match_indices("handoffs").find_map(|(at, word)| {
         let rest = path[at + word.len()..].strip_prefix(['/', '\\'])?;
         let id = rest.get(..6)?;
-        (id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && rest[6..].starts_with(".md")).then_some(id)
+        let end = rest[6..].strip_prefix(".md")?;
+        (id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && end.chars().next().is_none_or(char::is_whitespace)).then_some(id)
     })
 }
 

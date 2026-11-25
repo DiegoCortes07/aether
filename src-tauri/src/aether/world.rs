@@ -83,7 +83,13 @@ fn trace(events: &[&AgentEvent]) -> Trace {
             Kind::SessionEnd | Kind::SubagentEnd => t.ended = true,
             Kind::Prompt => {
                 t.ended = false;
-                if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) { t.prompt = Some(line(p, 200)); }
+                if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) {
+                    // AETHER's pointer to a mission's handoff is no prompt to show, and its path is nobody's business.
+                    t.prompt = Some(match super::agents::handoff_mission(p) {
+                        Some(id) => format!("handoff de la misión {id} (su objetivo y su motivo: agent_tree y mission_status)"),
+                        None => line(p, 200),
+                    });
+                }
             }
             Kind::ToolStart => {
                 t.ended = false;

@@ -2705,7 +2705,8 @@ only when the digest observed one; otherwise the tool's own ok/failed status lab
   a pointer to a handoff AETHER has no record of gives `objective: null` and
   `"su tarea apunta a un handoff que AETHER no tiene registrado: sin datos"`. An orchestrator tied by folder keeps the task it
   was typed when capture kept it. A child session gains `why` and `mission` only when its own task points to a handoff.
-  The first-turn evidence (World) resolves its `live` rows the same way. The record outlives AETHER restarts; the
+  The first-turn evidence (World) resolves its `live` rows the same way, and World's own trace shows such a session's
+  prompt as `handoff de la misión <id> (su objetivo y su motivo: agent_tree y mission_status)`, never the pointer's path. The record outlives AETHER restarts; the
   mission's phase and Git evidence come from `mission_status` (docs/aether-dispatch.md).
 - **Untrusted data.** The answer is one JSON line inside `<tool_results>`, whose closing tag `block()` escapes; every text is
   flattened, redacted and capped, so a forged brief cannot end the fence or start a tool call. The `AUTORIZO PELIGRO` flow and the

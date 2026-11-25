@@ -591,6 +591,8 @@ fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
         ("Lee primero el handoff: C:/x/handoffs/ABCDEF.md", None),
         ("Lee primero el handoff: C:/x/handoffs/abc12.md", None),
         ("Lee primero el handoff: C:/x/handoffs/abc123.txt", None),
+        ("Lee primero el handoff: C:/x/handoffs/abc123.mdx", None),
+        ("Lee primero el handoff: C:/x/handoffs/abc123.md y luego sigue", Some("abc123")),
         ("Lee primero el handoff: C:/x/notes/abc123.md", None),
         ("Revisa C:/x/handoffs/abc123.md y Lee primero el handoff: luego", None),
         ("arregla el build", None),
