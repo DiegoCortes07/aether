@@ -1933,12 +1933,18 @@ where
     let mut burst_breaks = 0usize;
     // Something changed the screen and its frame waits until the queued input is handled.
     let mut dirty = false;
-    // When the loop last did the work of an idle moment (the tick, the look at the attached pane's output). That work
-    // has a deadline of its own: input that changes nothing on screen (a key going up, the mouse moving, the keys typed
-    // into an attached terminal) does not restart the wait for it, so a steady stream of such input cannot keep the
-    // HUD, the radar, the chat and the pane's output off the screen (tui-performance-five-agents S1).
+    // When the loop last finished the work of an idle moment (the tick, the look at the attached pane's output). That
+    // work has a deadline of its own: input that changes nothing on screen (a key going up, the mouse moving, the keys
+    // typed into an attached terminal) does not restart the wait for it, so a steady stream of such input cannot keep
+    // the HUD, the radar, the chat and the pane's output off the screen (tui-performance-five-agents S1). The deadline
+    // counts from the end of the work (`idled`), never from its start: however long a frame took, the input is waited
+    // for before the work is due again, so slow frames cannot keep the keys from being read either.
     let mut idle_at = std::time::Instant::now();
+    let mut idled = false;
     loop {
+        if std::mem::take(&mut idled) {
+            idle_at = std::time::Instant::now();
+        }
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
             Some(event) => {
@@ -2066,7 +2072,7 @@ where
             None if dirty => {
                 dirty = false;
                 last_tick = std::time::Instant::now();
-                idle_at = last_tick;
+                idled = true;
                 shown = hud();
                 board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 pace.sync(&mut board, &mut mirror);
@@ -2099,7 +2105,7 @@ where
                 continue;
             }
             None => {
-                idle_at = std::time::Instant::now();
+                idled = true;
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
                 if attached.is_some() && last_tick.elapsed() < TICK {

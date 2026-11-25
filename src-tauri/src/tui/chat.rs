@@ -276,6 +276,8 @@ struct Laid {
     slots: HashMap<u64, Vec<Slot>>,
     /// The walk over the log in course (`lay`): a slot used in it carries its number.
     pass: u64,
+    /// How many slots there are.
+    kept: usize,
 }
 
 #[derive(Debug)]
@@ -309,11 +311,11 @@ impl Laid {
     fn lines(&mut self, entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
         if self.width != width {
             self.slots.clear();
+            self.kept = 0;
             self.width = width;
         }
-        let pass = self.pass;
-        let slots = self.slots.entry(Self::key(entry)).or_default();
-        if let Some(slot) = slots.iter_mut().find(|slot| slot.card == card && slot.entry == *entry) {
+        let (pass, key) = (self.pass, Self::key(entry));
+        if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.card == card && slot.entry == *entry)) {
             slot.seen = pass;
             hits.extend_from_slice(&slot.hits);
             return slot.lines.clone();
@@ -321,7 +323,14 @@ impl Laid {
         let mut own = Vec::new();
         let lines = entry_lines(entry, width, card, &mut own);
         hits.extend_from_slice(&own);
-        slots.push(Slot { entry: entry.clone(), card, lines: lines.clone(), hits: own, seen: pass });
+        // The whole walks keep this within the log (`sweep`); should none come while the log changes, it starts again
+        // rather than grow.
+        if self.kept >= LAID_MAX {
+            self.slots.clear();
+            self.kept = 0;
+        }
+        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), card, lines: lines.clone(), hits: own, seen: pass });
+        self.kept += 1;
         lines
     }
 
@@ -338,8 +347,12 @@ impl Laid {
             slots.retain(|slot| slot.seen == pass);
             !slots.is_empty()
         });
+        self.kept = self.slots.values().map(Vec::len).sum();
     }
 }
+
+/// The most slots `Laid` holds whatever the walks do: twice a full log.
+const LAID_MAX: usize = 2 * MAX_ENTRIES;
 
 /// Where a button of the open selector is in the drawn conversation (`drawn`): `width` cells from column `x` of the
 /// row `up` rows above the newest one. The panel turns it into cells of the screen (`Panel::buttons`).

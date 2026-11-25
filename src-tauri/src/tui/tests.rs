@@ -4754,12 +4754,15 @@ fn a_costly_reading_of_the_mirror_is_not_repeated_on_every_frame() {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let started = std::time::Instant::now();
     let mut keys = 0;
-    // The user types into the chat's input, a key every 5 ms, for more than half a second; then quits.
+    let readings = std::cell::Cell::new(0u32);
+    // The user types into the chat's input, a key every 5 ms, until the mirror was read four times; then quits. (The
+    // count ends the run, not a clock: a loaded machine only stretches it.)
     let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(20), "the mirror is still read while the user types: {} readings", readings.get());
         if wait.is_zero() {
             return Ok(None);
         }
-        if started.elapsed() > Duration::from_millis(600) {
+        if readings.get() >= 4 {
             return Ok(Some(scripted_quit()));
         }
         std::thread::sleep(wait.min(Duration::from_millis(5)));
@@ -4767,15 +4770,13 @@ fn a_costly_reading_of_the_mirror_is_not_repeated_on_every_frame() {
         Ok(Some(press(KeyCode::Char(if keys == 1 { 'i' } else { 'x' }))))
     };
     // The agents never stop: every reading finds new events, and takes `COST`.
-    let mut readings = 0u32;
     let mirror = |_: Option<&FeedKey>| {
-        readings += 1;
+        readings.set(readings.get() + 1);
         std::thread::sleep(COST);
-        Some(Mirror { key: [u64::from(readings), 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(Vec::new()) })
+        Some(Mirror { key: [u64::from(readings.get()), 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(Vec::new()) })
     };
     run_loop_chat(&mut terminal, source, || None, mirror, None, || {}, || {}).unwrap();
-    let wall = started.elapsed();
-    assert!(readings >= 3, "the mirror is still read while the user types: {readings} readings in {wall:?}");
+    let (wall, readings) = (started.elapsed(), readings.get());
     assert!(COST * readings <= wall / 3, "the readings leave the loop to its input: {readings} readings of {COST:?} in {wall:?}");
     let frame = screen(&terminal);
     assert!(frame.contains("xxxx"), "the keys typed meanwhile are in the input\n{frame}");
@@ -4821,6 +4822,63 @@ fn keys_typed_without_a_pause_do_not_postpone_the_output_of_the_attached_termina
     let frame = screen(&terminal);
     assert!(frame.contains("late-output"), "what the terminal printed is drawn while the keys keep coming\n{frame}");
     assert!(host.writes().iter().all(|bytes| bytes == b"x") && host.writes().len() > 12, "every key reached the child, in order: {:?}", host.writes().len());
+}
+
+/// The deadline of the idle work counts from the end of that work: a frame that takes longer than a look at the pane (a
+/// slow console) while the terminal prints without a pause must not make the next look due before the input was read,
+/// or no key, not even the way out, would be taken until the terminal went quiet (found by the independent verifier of
+/// tui-performance-five-agents).
+#[test]
+fn the_input_is_read_between_the_frames_of_a_terminal_that_prints_without_a_pause_on_a_slow_console() {
+    use std::cell::Cell;
+    let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", b"snapshot-line\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
+    let (_events, rx) = std::sync::mpsc::channel();
+    let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let started = std::time::Instant::now();
+    let opened = Cell::new(false);
+    let printing = Cell::new(None::<std::time::Instant>);
+    // Frames drawn since the loop last looked at its input (a wait that is not zero), and the most there ever were.
+    let (frames, since_look, worst) = (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        assert!(started.elapsed() < Duration::from_secs(20), "stuck: {:?}", host.ops());
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        since_look.set(0);
+        std::thread::sleep(wait.min(Duration::from_millis(5)));
+        if !opened.replace(true) {
+            return Ok(Some(press(KeyCode::Char('o'))));
+        }
+        Ok(match printing.get() {
+            // Quiet until the snapshot is on the pane's screen (a second `list` proves it); then the terminal prints.
+            None if host.count("list") >= 2 => {
+                host.output("exact-host-id", b"line\r\n");
+                printing.set(Some(std::time::Instant::now()));
+                None
+            }
+            None => None,
+            // The user presses nothing for half a second, then quits.
+            Some(at) if at.elapsed() < Duration::from_millis(500) => None,
+            Some(_) => Some(scripted_quit()),
+        })
+    };
+    let after_draw = || {
+        if printing.get().is_some() {
+            // The terminal printed again meanwhile, and the console took longer than a look at the pane to take the frame.
+            host.output("exact-host-id", b"line\r\n");
+            std::thread::sleep(PANE_TICK + Duration::from_millis(10));
+            frames.set(frames.get() + 1);
+            since_look.set(since_look.get() + 1);
+            worst.set(worst.get().max(since_look.get()));
+            assert!(since_look.get() < 8, "{} frames in a row without one look at the input", since_look.get());
+        }
+    };
+    run_loop_hosted(&mut terminal, source, || None, |_| None, Some(panel), || {}, after_draw, board, host.config()).unwrap();
+    assert!(frames.get() >= 3, "the terminal's output kept being drawn: {} frames", frames.get());
+    assert_eq!(worst.get(), 1, "the input is looked at after every frame");
 }
 
 /// Runs the loop over `keys` after `o` attached `exact-host-id` (once its snapshot is drawn), each key followed by a quiet

@@ -1129,3 +1129,19 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
         }
     }
 }
+
+/// Should no walk over the whole log come while the log changes (a view that only asks for its last rows), the rows
+/// kept between frames start again rather than grow: they never pass `LAID_MAX`.
+#[test]
+fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() {
+    let mut log = Log::default();
+    log.push(Entry::User("una pregunta larga ".repeat(20)));
+    for n in 0..2 * LAID_MAX + 10 {
+        // The answer grows by a word: its entry is another one for the kept rows, and two rows of it fill the view.
+        log.apply(&AetherEvent::SayDelta { text: format!("palabra{n} ") });
+        let rows = window(&log, 40, 2, 0);
+        assert!(n < 20 || rows.len() == 2, "the view shows the end of the answer");
+        let kept: usize = log.laid.borrow().slots.values().map(Vec::len).sum();
+        assert!(kept <= LAID_MAX && kept == log.laid.borrow().kept, "{kept} kept rows after {n} changes");
+    }
+}
