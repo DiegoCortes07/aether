@@ -52,7 +52,9 @@ fn remove_unverified_file_effects(value: &mut Value) {
     }
 }
 
-pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64) -> String {
+/// `missions`: what AETHER recorded when it launched each mission (`Memory::mission_briefs`), so a session typed only
+/// «Lee primero el handoff: …» is shown with what it was asked and why instead of the pointer.
+pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selected: Option<&str>, user: &str, now: u64, missions: &[crate::persistence::MissionBrief]) -> String {
     let selected = selected.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control));
     let words: HashSet<String> = user.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.').filter(|s| !s.is_empty()).map(str::to_owned).collect();
     let projects: HashSet<String> = events.iter().filter_map(|e| e.project.as_deref()).filter(|p| words.contains(&crate::assistant::base_name(p).to_lowercase())).map(|p| p.to_lowercase()).collect();
@@ -84,7 +86,7 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
     // The tree indexes by session id alone; suppress ambiguous identities rather than merging sources.
     let scoped_events: Vec<AgentEvent> = events.iter().filter(|e| relevant(&e.session_id) && unique_source(&e.session_id).is_some()).cloned().collect();
     let no_store = |_: &str| Vec::new();
-    let mut tree = agents::tree(&scoped_events, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000 });
+    let mut tree = agents::tree(&scoped_events, &no_store, now, &agents::Query { session: selected, limit: 4, budget: 7_000, missions });
     remove_unverified_file_effects(&mut tree);
     let mut ids = Vec::<(&str, Option<Source>, Option<&str>)>::new();
     for e in events.iter().rev().filter(|e| relevant(&e.session_id)) {
@@ -101,7 +103,22 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         }).collect();
         own.sort_by_key(|e| e.ts);
         let prompt = own.iter().rev().find(|e| e.kind == Kind::Prompt);
-        let instruction = prompt.and_then(|e| e.text.as_deref().or(e.detail.as_deref())).map(|s| clean(s, 1200));
+        let typed = prompt.and_then(|e| e.text.as_deref().or(e.detail.as_deref()));
+        // A pointer to a handoff is not what the agent was asked: the mission's objective is what AETHER recorded.
+        let handoff = typed.and_then(agents::handoff_mission);
+        let mission = handoff.and_then(|id| missions.iter().find(|m| m.id == id));
+        let instruction = match handoff {
+            Some(_) => mission.map(|m| m.objective.as_str()).filter(|o| !o.is_empty()).map(|s| clean(s, 1200)),
+            None => typed.map(|s| clean(s, 1200)),
+        };
+        let status = match (prompt, handoff, mission) {
+            (None, _, _) => "sin encargo observado",
+            (_, Some(_), Some(m)) if m.objective.is_empty() => agents::NO_MISSION_TASK,
+            (_, Some(_), Some(_)) => agents::FROM_MISSION,
+            (_, Some(_), None) => agents::UNRECORDED,
+            _ if instruction.is_none() => "encargo registrado; contenido no capturado",
+            _ => "capturado",
+        };
         let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
             && (actor.is_some() || !matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)));
         let current = current.map(|e| json!({"kind": match e.kind { Kind::PermissionRequest => "PermissionRequest", Kind::ToolStart => "ToolStart", Kind::ToolEnd => "ToolEnd", Kind::TurnEnd => "TurnEnd", Kind::SessionEnd => "SessionEnd", Kind::SubagentStart => "SubagentStart", Kind::SubagentEnd => "SubagentEnd", _ => "Prompt" }, "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": e.detail.as_deref().map(|s| clean(s, 300))}));
@@ -109,7 +126,12 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
             "kind": format!("{:?}", e.kind), "at": e.ts, "tool": e.tool.as_deref().map(|s| clean(s, 80)),
             "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
         })).collect();
-        json!({"sessionId": clean(id, 120), "source": source_name(source), "actorId": actor.map(|s| clean(s, 120)), "objective": instruction, "objectiveStatus": if prompt.is_none() { "sin encargo observado" } else if instruction.is_none() { "encargo registrado; contenido no capturado" } else { "capturado" }, "latestStateEvidence": current, "recent": recent})
+        let mut row = json!({"sessionId": clean(id, 120), "source": source_name(source), "actorId": actor.map(|s| clean(s, 120)), "objective": instruction, "objectiveStatus": status, "latestStateEvidence": current, "recent": recent});
+        if let Some(id) = handoff {
+            row["mission"] = json!(id);
+            row["why"] = json!(mission.and_then(|m| m.why.as_deref()).map(|w| clean(w, 480)));
+        }
+        row
     }).collect();
     let mut rows: Vec<Value> = snapshot.digests.iter().filter(|r| events.iter().any(|e| relevant(&e.session_id) && e.session_id.rsplit(':').next() == Some(r.pointer.session_id.as_str()) && unique_source(&e.session_id) == Some(r.pointer.source))).take(12)
         .map(|r| evidence_row_value(r, COMMAND_CHARS, EXCERPT_CHARS)).collect();

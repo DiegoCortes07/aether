@@ -88,6 +88,22 @@ fn world_prompts_are_redacted() {
     assert!(w.contains("api_key="), "the key name stays, only the value is masked:\n{w}");
 }
 
+// Handoff dc46ac: a mission's agent is typed only AETHER's pointer to its handoff. World named that pointer, with the
+// handoff's path, as the agent's prompt; it names the mission instead, and the objective is where AETHER recorded it.
+#[test]
+fn world_names_the_mission_of_a_handoff_prompt_never_its_path() {
+    let events = vec![
+        prompt("mission-agent", 595_000, r"Lee primero el handoff: C:\Users\ana\AppData\Local\agent-radar\aether/handoffs\dc46ac.md"),
+        tool("mission-agent", 596_000, "Bash", "cargo test", "c1"),
+        prompt("plain", 597_000, "arregla el build"),
+        tool("plain", 598_000, "Bash", "npm test", "c2"),
+    ];
+    let w = world_text(&input(&events));
+    assert!(w.contains("prompt: handoff de la misión dc46ac (su objetivo y su motivo: agent_tree y mission_status)"), "{w}");
+    assert!(!w.contains("handoffs") && !w.contains("AppData") && !w.contains("Lee primero"), "{w}");
+    assert!(w.contains("prompt: arregla el build"), "any other prompt is shown as before:\n{w}");
+}
+
 #[test]
 fn world_says_how_many_sessions_it_cut_instead_of_dropping_them_silently() {
     let mut events = Vec::new();
