@@ -3049,3 +3049,61 @@ fn the_digits_of_a_selector_on_screen_answer_from_the_radar_too_and_the_others_k
     assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
     assert!(s.input.is_empty());
 }
+
+#[test]
+fn slash_in_a_modal_starts_a_search_where_letters_are_text_and_esc_clears_it_before_closing() {
+    let mut s = with_modal();
+    assert_eq!(s.modal_query(), None);
+    assert_eq!(s.handle(ch('/')), Action::Redraw);
+    assert_eq!(s.modal_query(), Some(""));
+    // The shortcut letters are typed into the search instead.
+    for c in ['j', 'k', 'h', 'l', 'q'] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+    }
+    assert_eq!((s.modal_query(), s.modal), (Some("jkhlq"), Some(Modal::Provider)));
+    assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
+    assert_eq!(s.modal_query(), Some("jkhl"));
+    // The arrows still move through what is left.
+    assert_eq!(s.handle(key(K::Down)), Action::ModalMove(Dir::Down));
+    assert_eq!(s.handle(key(K::Up)), Action::ModalMove(Dir::Up));
+    // Esc clears the search and keeps the modal; a second Esc closes it.
+    assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
+    assert_eq!((s.modal_query(), s.modal), (None, Some(Modal::Provider)));
+    assert_eq!(s.handle(key(K::Esc)), Action::ModalClose);
+    assert_eq!(s.modal, None);
+}
+
+#[test]
+fn enter_or_another_tab_ends_the_search_and_closing_the_modal_forgets_it() {
+    let mut s = with_modal();
+    s.handle(ch('/'));
+    s.handle(ch('o'));
+    assert_eq!(s.handle(key(K::Enter)), Action::ModalChoose);
+    assert_eq!(s.modal_query(), None, "the next step opens without the search");
+    s.handle(ch('/'));
+    s.handle(ch('o'));
+    assert_eq!(s.handle(key(K::Right)), Action::ModalTab(true));
+    assert_eq!(s.modal_query(), None);
+    s.handle(ch('/'));
+    s.end_modal_search();
+    assert_eq!(s.modal_query(), None);
+    s.handle(ch('/'));
+    s.close_modal();
+    assert_eq!(s.modal_query(), None, "a closed modal keeps no search");
+}
+
+#[test]
+fn held_keys_keep_typing_and_erasing_the_modal_query() {
+    let mut s = with_modal();
+    for c in ['/', 'a', 'b'] { s.handle(ch(c)); }
+    let mut repeat = ch('b');
+    repeat.kind = Kind::Repeat;
+    assert_eq!(s.handle(repeat), Action::Redraw);
+    assert_eq!(s.modal_query(), Some("abb"));
+    let mut erase = key(K::Backspace);
+    s.handle(erase);
+    erase.kind = Kind::Repeat;
+    s.handle(erase);
+    s.handle(erase);
+    assert_eq!(s.modal_query(), Some(""));
+}

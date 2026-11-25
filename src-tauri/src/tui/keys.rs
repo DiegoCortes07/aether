@@ -13,6 +13,9 @@
 //!    (`expire_quit`). `q` in navigation still quits at once.
 //! 3. A modal swallows keys: j/k/Up/Down move, Enter chooses, Esc or `q` closes (it does not quit); in the model step of the `/model` picker (T9) the loop turns that close into a step back to the providers.
 //!    The legend of the radar is a modal too, with its own one-line form of this rule (rule 10).
+//!    `/` in the provider or effort modal starts a search of its rows (`State::modal_query`): while it is typed every letter
+//!    is text (`j`/`k`/`h`/`l`/`q` too), Backspace erases, Up/Down still move, Enter chooses and ends it, ←/→ change the agent
+//!    tab and end it, and Esc only clears it (a second Esc closes the modal). The loop narrows the picker's rows to it.
 //! 4. Navigation focus owns the shortcuts (`q`, `j`/`k`, `m`, `i`, Space and Tab to fold a project group (S20), `/` and
 //!    its alias `:`, `!` and `?` (rule 10) ...). Tab no longer focuses the input there: `i` does.
 //! 5. Input focus never interprets a printable character as a shortcut (S14); every one is typed. The one routing
@@ -444,6 +447,8 @@ pub(crate) struct State {
     /// The key that opened command mode (`/` or `:`), shown in front of the input.
     pub(crate) command_prefix: char,
     pub(crate) modal: Option<Modal>,
+    /// The search typed in the provider or effort modal (rule 3), while there is one; empty right after `/`.
+    modal_search: Option<String>,
     /// The secret entry of `/key deepseek|anthropic|openai`: while it is `Some`, typed characters and pastes go here and
     /// nowhere else. Its `Debug` is redacted.
     pub(crate) secret: Option<Secret>,
@@ -1214,6 +1219,17 @@ impl State {
     #[allow(dead_code)]
     pub(crate) fn close_modal(&mut self) {
         self.modal = None;
+        self.modal_search = None;
+    }
+
+    /// The search typed in the open provider or effort modal (rule 3); `None` when nothing is being searched.
+    pub(crate) fn modal_query(&self) -> Option<&str> {
+        self.modal_search.as_deref()
+    }
+
+    /// Drops the modal's search: the loop calls it when the open picker has no list to search.
+    pub(crate) fn end_modal_search(&mut self) {
+        self.modal_search = None;
     }
 
     /// The keys an open detail window takes (rule 9): Esc, the arrows and `j`/`k`, the page keys and Enter, unmodified.
@@ -1256,8 +1272,8 @@ impl State {
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
         }
-        // The radar filter and the chat search are typed like the input (rules 16, 22).
-        if self.filter_typing() || self.find.is_some() {
+        // The radar filter, the chat search and a modal's search are typed like the input (rules 16, 22, 3).
+        if self.filter_typing() || self.find.is_some() || (self.modal.is_some() && self.modal_search.is_some()) {
             return matches!(code, KeyCode::Char(_) | KeyCode::Backspace);
         }
         if self.modal.is_some() || self.focus == Focus::Navigation {
@@ -1360,10 +1376,47 @@ impl State {
     }
 
     fn modal_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(search) = self.modal_search.as_mut() {
+            if let KeyCode::Char(c) = key.code {
+                if !types_text(key.modifiers) {
+                    return Action::None;
+                }
+                search.push(c);
+                return Action::Redraw;
+            }
+            if !plain(key.modifiers) {
+                return Action::None;
+            }
+            return match key.code {
+                KeyCode::Backspace => {
+                    search.pop();
+                    Action::Redraw
+                }
+                KeyCode::Esc => {
+                    self.modal_search = None;
+                    Action::Redraw
+                }
+                KeyCode::Down => Action::ModalMove(Dir::Down),
+                KeyCode::Up => Action::ModalMove(Dir::Up),
+                KeyCode::Enter => {
+                    self.modal_search = None;
+                    Action::ModalChoose
+                }
+                KeyCode::Right | KeyCode::Left => {
+                    self.modal_search = None;
+                    Action::ModalTab(key.code == KeyCode::Right)
+                }
+                _ => Action::None,
+            };
+        }
         if !plain(key.modifiers) {
             return Action::None;
         }
         match key.code {
+            KeyCode::Char('/') => {
+                self.modal_search = Some(String::new());
+                Action::Redraw
+            }
             KeyCode::Down | KeyCode::Char('j') => Action::ModalMove(Dir::Down),
             KeyCode::Up | KeyCode::Char('k') => Action::ModalMove(Dir::Up),
             KeyCode::Right | KeyCode::Char('l') => Action::ModalTab(true),
@@ -1371,6 +1424,7 @@ impl State {
             KeyCode::Enter => Action::ModalChoose,
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.modal = None;
+                self.modal_search = None;
                 Action::ModalClose
             }
             _ => Action::None,

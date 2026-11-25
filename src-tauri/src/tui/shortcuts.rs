@@ -144,6 +144,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Esc / Ctrl+C", FILTRO, "borrar el filtro y volver al radar"),
     row("j / k", SELECTOR, "mover"),
     row("Enter", SELECTOR, "elegir"),
+    row("/", SELECTOR, "buscar entre modelos, perfiles o esfuerzos (Esc borra la búsqueda)"),
     row("Esc / q", SELECTOR, "cerrar (o volver a los proveedores)"),
     row("Ctrl+C", SELECTOR, "dos veces para salir"),
     row("Ctrl+]", TERMINAL, "volver sin cerrar la terminal (también desde el chat)"),

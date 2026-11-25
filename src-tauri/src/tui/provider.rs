@@ -11,6 +11,10 @@
 //! The terminal has no providers and no Memory, so two facts are deliberately unknown here: DeepSeek's readiness
 //! (read as «Disponibilidad no comprobada.», never «Sin clave.») and the current selection (fixed copy, no «(actual)»).
 //! With a chat the rows come from the passive probe (`assistant::availability`): opening the modal only stats files.
+//!
+//! Every list of models, profiles or efforts can be searched (`Picker::set_filter`, typed after `/`): only the rows whose
+//! name matches, without minding case or accents, are drawn, moved over, clicked and chosen. A launch choice draws its
+//! explanation as labelled blocks (the label in its own colour, a wrapped text under its first line) and a rule before the rows.
 
 use super::keys::Dir;
 use super::theme;
@@ -20,7 +24,7 @@ use crate::assistant::models;
 use ratatui::buffer::Buffer;
 use std::{borrow::Cow, cell::Cell};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -78,8 +82,12 @@ pub(super) struct Launch {
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente · ";
-/// The most lines of warning and explanation a launch choice draws above its rows (its tab strip and rule are apart).
-const HEAD_LINES: usize = 6;
+/// The most lines of warning and explanation a launch choice draws above its rows (its tab strip and rules are apart).
+const HEAD_LINES: usize = 8;
+/// What a list that can be searched adds last to its bottom border (a narrow modal clips it first).
+const SEARCH_HINT: &str = "/ busca";
+/// The marks of a row that wear their own colour: what is recommended, what the request asked for, what is saved.
+const MARKS: [(&str, Color); 3] = [(RECOMMENDED, theme::EMERALD), (REQUESTED, theme::CYAN), (" (actual)", theme::GOLD)];
 /// What marks the tab of the agent the router puts first for the task.
 const STAR: &str = "★ ";
 /// The profile row that starts Gentle Shell with no profile, and the effort row that leaves the effort to the model.
@@ -154,7 +162,7 @@ impl Flow {
         let cursor = wanted.into_iter().flatten().filter(|w| !w.is_empty()).find_map(|w| rows.iter().position(|r| r.name == w))
             .unwrap_or(if last { rows.len() - 1 } else { 0 });
         ModelStep {
-            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), effort: None,
+            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), query: None, effort: None,
             launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/3)", self.label))),
             note: self.note.clone(), about: self.about.iter().cloned().chain(about).collect(), more: n < 3,
         }
@@ -168,9 +176,11 @@ struct ModelStep {
     rows: Vec<ModelRow>,
     saved: Option<String>,
     cursor: usize,
-    /// First row drawn. Moved by the draw (which knows how many rows fit) so the cursor stays visible, and read by the click
-    /// mapping: it is what the last frame showed.
+    /// First row drawn, counted among the rows the search leaves. Moved by the draw (which knows how many rows fit) so the
+    /// cursor stays visible, and read by the click mapping: it is what the last frame showed.
     top: Cell<usize>,
+    /// The search typed after `/`, as typed; `None` without one. Only the rows it matches are drawn and reachable.
+    query: Option<String>,
     /// `Some` when this step is the effort modal (T6): its title. The rows are then the levels of one model (`name` is the level,
     /// or `default`), not models: the same frame, window, cursor and click mapping, with its own title, keys and row text.
     effort: Option<String>,
@@ -183,6 +193,20 @@ struct ModelStep {
     about: Vec<String>,
     /// A launch choice of several steps: Enter here opens the next one instead of choosing.
     more: bool,
+}
+
+impl ModelStep {
+    /// The rows the search leaves, in order: every row without a search (or with an empty one).
+    fn visible(&self) -> Vec<usize> {
+        let query = self.query.as_deref().map(super::radar::fold).filter(|q| !q.is_empty());
+        let Some(query) = query else { return (0..self.rows.len()).collect() };
+        (0..self.rows.len()).filter(|&i| super::radar::fold(&format!("{} {}", self.rows[i].display, self.rows[i].name)).contains(&query)).collect()
+    }
+
+    /// The row under the cursor, unless the search hides it (nothing is left to choose).
+    fn current(&self) -> Option<&ModelRow> {
+        self.visible().contains(&self.cursor).then(|| self.rows.get(self.cursor)).flatten()
+    }
 }
 
 /// What the modal shows and where its cursor is. `chose` only makes the fixed footer appear.
@@ -206,13 +230,51 @@ pub(super) struct Picker {
     tab: usize,
 }
 
-/// One line above the rows of a launch choice: its agent tabs and the rule under them, a warning, or what it is about.
+/// One line above the rows: a launch choice's agent tabs and the rule under them, a warning, what it is about, the rule
+/// before its rows; and the search line of any list being searched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Head {
     Tabs,
     Rule,
     Warn(String),
-    About(String),
+    /// One line of an explanation: `lead` is its label on the first line (`Por qué: `) and as many blanks on the next ones.
+    About { lead: String, tone: Tone, text: String },
+    /// The rule between the explanation and the rows.
+    Split,
+    Search,
+}
+
+/// The colour of an explanation's label: the agent (its brand), why it is offered, what is recommended, what is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Agent,
+    Why,
+    Advice,
+    Chosen,
+    Plain,
+}
+
+/// The lines of explanation `text` (the `n`th of its step) takes in `width` cells: a known `Label: text` keeps its label
+/// on the first line and wraps the text under itself (a hanging indent); anything else wraps whole and muted.
+fn about_lines(n: usize, text: &str, width: usize) -> Vec<Head> {
+    let labelled = text.split_once(": ").and_then(|(label, rest)| {
+        let tone = match label {
+            "Por qué" => Tone::Why,
+            "Recomendación" => Tone::Advice,
+            "Perfil" | "Modelo" => Tone::Chosen,
+            _ if n == 0 && label.chars().count() <= 24 => Tone::Agent,
+            _ => return None,
+        };
+        let lead = format!("{label}: ");
+        (lead.chars().count() * 2 <= width).then_some((lead, tone, rest))
+    });
+    let Some((lead, tone, rest)) = labelled else {
+        return wrap(text, width).into_iter().map(|text| Head::About { lead: String::new(), tone: Tone::Plain, text }).collect();
+    };
+    let indent = lead.chars().count();
+    wrap(rest, width - indent).into_iter().enumerate()
+        .map(|(i, text)| Head::About { lead: if i == 0 { lead.clone() } else { " ".repeat(indent) }, tone, text })
+        .collect()
 }
 
 impl Default for Picker {
@@ -249,7 +311,7 @@ impl Picker {
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title), launch: None, note: None, about: Vec::new(), more: false };
+        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: Some(title), launch: None, note: None, about: Vec::new(), more: false };
         Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 })
     }
 
@@ -304,7 +366,7 @@ impl Picker {
         } else {
             rows.is_empty().then(|| "No hay modelos disponibles para este agente.".into())
         };
-        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), effort: None,
+        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, effort: None,
             launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: view.about, more: false };
         Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 }
     }
@@ -330,7 +392,7 @@ impl Picker {
     pub(super) fn launch_enter(&mut self) -> Option<Launch> {
         let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
-        let name = step.rows.get(step.cursor)?.name.to_string();
+        let name = step.current()?.name.to_string();
         let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
@@ -342,7 +404,31 @@ impl Picker {
         None
     }
 
-    /// Rows of the step that is open.
+    /// The search of the open list (`None`: no search): it narrows the rows to what matches, and the cursor moves to the
+    /// first row left when its own is hidden. False, and nothing changes, when the open step has no list to search (the
+    /// providers of the `/model` picker).
+    pub(super) fn set_filter(&mut self, query: Option<&str>) -> bool {
+        let Some(step) = self.models.as_mut() else { return false };
+        if step.query.as_deref() == query {
+            return true;
+        }
+        step.query = query.map(str::to_owned);
+        step.top.set(0);
+        let visible = step.visible();
+        if !visible.contains(&step.cursor) {
+            if let Some(&first) = visible.first() {
+                step.cursor = first;
+            }
+        }
+        true
+    }
+
+    /// Whether the search of the open list hides every row (Enter has nothing to choose).
+    pub(super) fn no_match(&self) -> bool {
+        self.models.as_ref().is_some_and(|m| m.visible().is_empty())
+    }
+
+    /// Rows of the step that is open, hidden ones included (the modal keeps its size while a search narrows them).
     pub(super) fn len(&self) -> usize {
         self.models.as_ref().map_or(self.rows.len(), |m| m.rows.len())
     }
@@ -370,13 +456,13 @@ impl Picker {
     /// The engine and the model under the cursor of step 2.
     pub(super) fn cursor_model(&self) -> Option<(&'static str, &str)> {
         let step = self.models.as_ref().filter(|m| m.effort.is_none() && m.launch.is_none())?;
-        step.rows.get(step.cursor).map(|m| (step.engine, m.name.as_ref()))
+        step.current().map(|m| (step.engine, m.name.as_ref()))
     }
 
     /// The level under the cursor of the effort modal (`default` for its last row); `None` in any other picker.
     pub(super) fn cursor_effort(&self) -> Option<&str> {
         let step = self.models.as_ref().filter(|m| m.effort.is_some())?;
-        step.rows.get(step.cursor).map(|m| m.name.as_ref())
+        step.current().map(|m| m.name.as_ref())
     }
 
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
@@ -388,7 +474,7 @@ impl Picker {
         }
         let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
         let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: None, launch: None, note: None, about: Vec::new(), more: false });
+        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: None, launch: None, note: None, about: Vec::new(), more: false });
         self.chose = false;
         self.notice = None;
         true
@@ -420,12 +506,20 @@ impl Picker {
         self.notice = note.map(str::to_owned);
     }
 
-    /// Moves the cursor of the open step one row; it clamps at both ends.
+    /// Moves the cursor of the open step one row among those the search leaves; it clamps at both ends.
     pub(super) fn step(&mut self, dir: Dir) {
-        let (cursor, len) = match self.models.as_mut() {
-            Some(m) => (&mut m.cursor, m.rows.len()),
-            None => (&mut self.cursor, self.rows.len()),
-        };
+        if let Some(m) = self.models.as_mut() {
+            let visible = m.visible();
+            let Some(last) = visible.len().checked_sub(1) else { return };
+            let at = visible.iter().position(|&i| i == m.cursor).unwrap_or(0);
+            let to = match dir {
+                Dir::Up => at.saturating_sub(1),
+                Dir::Down => (at + 1).min(last),
+            };
+            m.cursor = visible[to];
+            return;
+        }
+        let (cursor, len) = (&mut self.cursor, self.rows.len());
         *cursor = match dir {
             Dir::Up => cursor.saturating_sub(1),
             Dir::Down => (*cursor + 1).min(len.saturating_sub(1)),
@@ -434,12 +528,11 @@ impl Picker {
 
     /// Moves the cursor of the open step to row `i` (a click); true when it moved. An index past the last row changes nothing.
     pub(super) fn pick(&mut self, i: usize) -> bool {
-        let len = self.len();
-        let cursor = match self.models.as_mut() {
-            Some(m) => &mut m.cursor,
-            None => &mut self.cursor,
+        let (reachable, cursor) = match self.models.as_mut() {
+            Some(m) => (m.visible().contains(&i), &mut m.cursor),
+            None => (i < self.rows.len(), &mut self.cursor),
         };
-        let moved = i < len && i != *cursor;
+        let moved = reachable && i != *cursor;
         if moved {
             *cursor = i;
         }
@@ -455,15 +548,21 @@ impl Picker {
         self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
     }
 
-    /// The lines above the rows of a launch choice: its agent tabs and a rule (when it has tabs), why what the request
-    /// chose was dropped (a warning), then what the agent and the step are about. At most `HEAD_LINES` of warning and
-    /// explanation, so the rows always keep room.
+    /// The lines above the rows. A launch choice: its agent tabs and a rule (when it has tabs), why what the request chose
+    /// was dropped (a warning), then what the agent and the step are about, and a rule before the rows. At most
+    /// `HEAD_LINES` of warning and explanation, so the rows always keep room. Any list being searched: its search line.
     fn head_lines(&self, width: usize) -> Vec<Head> {
-        let Some(step) = self.models.as_ref().filter(|m| m.launch.is_some()) else { return Vec::new() };
+        let Some(step) = self.models.as_ref() else { return Vec::new() };
+        let search = step.query.is_some().then_some(Head::Search);
+        if step.launch.is_none() {
+            return search.into_iter().collect();
+        }
         let tabs = (!self.tabs.is_empty()).then_some([Head::Tabs, Head::Rule]).into_iter().flatten();
         let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn);
-        let about = step.about.iter().flat_map(|text| wrap(text, width)).map(Head::About);
-        tabs.chain(note.chain(about).take(HEAD_LINES)).collect()
+        let about = step.about.iter().enumerate().flat_map(|(n, text)| about_lines(n, text, width));
+        let explained: Vec<Head> = note.chain(about).take(HEAD_LINES).collect();
+        let split = (!explained.is_empty()).then_some(Head::Split);
+        tabs.chain(explained).chain(split).chain(search).collect()
     }
 
     /// The tab strip of a choice with agent tabs: each agent's label (★ on the router's first), the open one bracketed.
@@ -607,7 +706,7 @@ fn efforts_text(engine: &str, name: &str) -> String {
 /// The text of step 2's bottom border: the rows hidden above and below the window (only the parts that apply), the keys and the
 /// efforts of the model under the cursor. The efforts come last: a narrow modal clips them first.
 fn models_border(step: &ModelStep, top: usize, shown: usize, tabs: bool) -> String {
-    let (above, below) = (top, step.rows.len().saturating_sub(top + shown));
+    let (above, below) = (top, step.visible().len().saturating_sub(top + shown));
     let mut parts: Vec<String> = Vec::new();
     if above > 0 {
         parts.push(format!("▲ {above} más"));
@@ -620,23 +719,27 @@ fn models_border(step: &ModelStep, top: usize, shown: usize, tabs: bool) -> Stri
     } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT };
     parts.push(if tabs { format!("{TABS_HINT}{keys}") } else { keys.to_owned() });
     // The rows of the effort modal are the efforts themselves: there is no list to add.
-    if let Some(row) = step.rows.get(step.cursor).filter(|_| step.effort.is_none() && step.launch.is_none()) {
+    if let Some(row) = step.current().filter(|_| step.effort.is_none() && step.launch.is_none()) {
         let efforts = efforts_text(step.engine, row.name.as_ref());
         if !efforts.is_empty() {
             parts.push(efforts);
         }
+    }
+    if !step.rows.is_empty() {
+        parts.push(SEARCH_HINT.to_owned());
     }
     parts.join(" · ")
 }
 
 /// The widest the border of step 2 gets for any cursor and window, so the modal does not change width while the cursor moves.
 fn widest_border(step: &ModelStep) -> usize {
-    if step.launch.is_some() { return "Enter elige · Esc cancela".chars().count(); }
+    let search = 3 + SEARCH_HINT.chars().count();
+    if step.launch.is_some() { return "Enter elige · Esc cancela".chars().count() + search; }
     if step.effort.is_some() {
-        return EFFORT_HINT.chars().count();
+        return EFFORT_HINT.chars().count() + search;
     }
     let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name.as_ref()).chars().count()).max().unwrap_or(0);
-    MODELS_HINT.chars().count() + if efforts > 0 { 3 + efforts } else { 0 }
+    MODELS_HINT.chars().count() + search + if efforts > 0 { 3 + efforts } else { 0 }
 }
 
 /// The title of the modal's frame: the step 1 word, the name of the provider whose models step 2 lists, or the effort modal's own.
@@ -652,13 +755,33 @@ fn title(picker: &Picker) -> String {
 fn capacity(picker: &Picker, area: Rect) -> usize {
     let inner = theme::block(TITLE).inner(area);
     let width = usize::from(inner.width);
-    usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + picker.head_lines(width).len()).max(1)
+    usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + head_in(picker, area).len()).max(1)
+}
+
+/// The head lines that fit in the modal `area` beside its notice with one row still drawn under them: on a short screen the
+/// rule before the rows goes first, then the explanation from its end, then the rule under the tabs; the tabs and the
+/// search line stay. The row under the cursor is never pushed out of sight.
+fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
+    let inner = theme::block(TITLE).inner(area);
+    let width = usize::from(inner.width);
+    let room = usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + 1);
+    let mut head = picker.head_lines(width);
+    while head.len() > room {
+        let drop = head.iter().position(|h| *h == Head::Split)
+            .or_else(|| head.iter().rposition(|h| matches!(h, Head::About { .. } | Head::Warn(_))))
+            .or_else(|| head.iter().position(|h| *h == Head::Rule))
+            .unwrap_or(0);
+        head.remove(drop);
+    }
+    head
 }
 
 /// First model row drawn when `cap` fit: the window moves only when the cursor leaves it, so moving back up does not shift the list.
 fn window_top(step: &ModelStep, cap: usize) -> usize {
-    let top = step.top.get().min(step.rows.len().saturating_sub(cap));
-    let top = if step.cursor < top { step.cursor } else if step.cursor >= top + cap { step.cursor + 1 - cap } else { top };
+    let visible = step.visible();
+    let at = visible.iter().position(|&i| i == step.cursor).unwrap_or(0);
+    let top = step.top.get().min(visible.len().saturating_sub(cap));
+    let top = if at < top { at } else if at >= top + cap { at + 1 - cap } else { top };
     step.top.set(top);
     top
 }
@@ -672,12 +795,13 @@ pub(super) fn row_at(picker: &Picker, modal: Rect, at: ratatui::layout::Position
         return None;
     }
     // The head lines of a launch choice sit above its rows and are not rows.
-    let visual = usize::from(at.y - inner.y).checked_sub(picker.head_lines(usize::from(inner.width)).len())?;
+    let visual = usize::from(at.y - inner.y).checked_sub(head_in(picker, modal).len())?;
     match &picker.models {
         None => (visual < picker.rows.len()).then_some(visual),
         Some(step) => {
-            let (cap, i) = (capacity(picker, modal), step.top.get().min(step.rows.len().saturating_sub(capacity(picker, modal))) + visual);
-            (visual < cap && i < step.rows.len()).then_some(i)
+            let (cap, visible) = (capacity(picker, modal), step.visible());
+            let top = step.top.get().min(visible.len().saturating_sub(cap));
+            visible.get(top + visual).copied().filter(|_| visual < cap)
         }
     }
 }
@@ -721,13 +845,58 @@ fn model_line(picker: &Picker, step: &ModelStep, i: usize, width: usize) -> Line
     let (gutter, rest) = chars.split_at(2.min(chars.len()));
     let (name, rest) = rest.split_at(step.rows[i].display.chars().count().min(rest.len()));
     let weight = if selected { Modifier::BOLD } else { Modifier::empty() };
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(gutter.iter().collect::<String>(), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
         Span::styled(name.iter().collect::<String>(), Style::new().fg(color).add_modifier(weight)),
-        Span::styled(rest.iter().collect::<String>(), Style::new().fg(if selected { theme::TEXT } else { theme::MUTED })),
-        Span::raw(" ".repeat(width.saturating_sub(chars.len()))),
-    ]);
+    ];
+    spans.extend(marked(&rest.iter().collect::<String>(), if selected { theme::TEXT } else { theme::MUTED }));
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(chars.len()))));
+    let line = Line::from(spans);
     if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
+}
+
+/// The rest of a model row in `base`, each of its `MARKS` in its own colour and bold (a mark the clip cut stays `base`).
+fn marked(rest: &str, base: Color) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut rest = rest;
+    while let Some((at, mark, color)) = MARKS.iter().filter_map(|(m, c)| rest.find(m).map(|at| (at, *m, *c))).min_by_key(|(at, ..)| *at) {
+        if at > 0 {
+            out.push(Span::styled(rest[..at].to_owned(), Style::new().fg(base)));
+        }
+        out.push(Span::styled(mark.to_owned(), Style::new().fg(color).add_modifier(Modifier::BOLD)));
+        rest = &rest[at + mark.len()..];
+    }
+    if !rest.is_empty() {
+        out.push(Span::styled(rest.to_owned(), Style::new().fg(base)));
+    }
+    out
+}
+
+/// One line of explanation: its label bold in the colour of its tone, its text in the bright ink (muted when unlabelled).
+fn about_line(step: &ModelStep, lead: String, tone: Tone, text: String) -> Line<'static> {
+    let color = match tone {
+        Tone::Agent => theme::identity(step.engine).color,
+        Tone::Why => theme::CYAN,
+        Tone::Advice => theme::EMERALD,
+        Tone::Chosen => theme::LAVENDER,
+        Tone::Plain => return Line::styled(text, Style::new().fg(theme::MUTED)),
+    };
+    Line::from(vec![Span::styled(lead, Style::new().fg(color).add_modifier(Modifier::BOLD)), Span::styled(text, Style::new().fg(theme::TEXT))])
+}
+
+/// The search line of a list being searched: what was typed, a caret, and how many rows it leaves of how many.
+fn search_line(step: &ModelStep, width: usize) -> Line<'static> {
+    let query = step.query.as_deref().unwrap_or_default();
+    let count = format!("  · {} de {}", step.visible().len(), step.rows.len());
+    let room = width.saturating_sub("Buscar: ▏".chars().count() + count.chars().count());
+    // A query longer than the line keeps its end: what is being typed stays in sight.
+    let shown: String = query.chars().skip(query.chars().count().saturating_sub(room)).collect();
+    Line::from(vec![
+        Span::styled("Buscar: ", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
+        Span::styled(shown, Style::new().fg(theme::TEXT)),
+        Span::styled("▏", Style::new().fg(theme::CYAN)),
+        Span::styled(count, Style::new().fg(theme::MUTED)),
+    ])
 }
 
 /// Dims what is under the modal (S26): every cell of `body` keeps its symbol and loses most of its colour, so the
@@ -789,13 +958,20 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let mut lines: Vec<Line> = match &picker.models {
         Some(step) => {
             let top = window_top(step, capacity(picker, area));
-            let rows: Vec<Line> = (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect();
+            let visible = step.visible();
+            let mut rows: Vec<Line> = visible.iter().skip(top).take(capacity(picker, area)).map(|&i| model_line(picker, step, i, inner)).collect();
             border = Some(models_border(step, top, rows.len(), picker.tabs.len() > 1));
-            let head = picker.head_lines(inner).into_iter().map(|head| match head {
+            if visible.is_empty() && !step.rows.is_empty() {
+                let query = step.query.as_deref().unwrap_or_default();
+                rows.push(Line::styled(clip(&format!("  Sin coincidencias para «{query}»"), inner), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)));
+            }
+            let head = head_in(picker, area).into_iter().map(|head| match head {
                 Head::Tabs => tab_line(picker, inner),
                 Head::Rule => Line::styled("─".repeat(inner), Style::new().fg(theme::MUTED)),
+                Head::Split => Line::styled("─".repeat(inner), Style::new().fg(theme::FAINT)),
                 Head::Warn(l) => Line::styled(l, Style::new().fg(theme::AMBER)),
-                Head::About(l) => Line::styled(l, Style::new().fg(theme::MUTED)),
+                Head::About { lead, tone, text } => about_line(step, lead, tone, text),
+                Head::Search => search_line(step, inner),
             });
             head.chain(rows).collect()
         }

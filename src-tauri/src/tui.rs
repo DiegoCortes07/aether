@@ -2191,6 +2191,13 @@ where
                 } else {
                     action
                 };
+                // The search of the open picker the key machine holds (keys rule 3): Enter with nothing left chooses nothing
+                // (the search it ends was still applied), then the rows narrow to the search before a move walks them; a
+                // picker without a list to search drops it.
+                let action = if action == Action::ModalChoose && picker.no_match() { Action::Redraw } else { action };
+                if state.modal.is_some() && !picker.set_filter(state.modal_query()) {
+                    state.end_modal_search();
+                }
                 // The radar filter the key machine holds (terminal-manager S8), before a Move walks what it left.
                 let filtered = board.set_filter(state.filter_query(), crate::collector::now_ms());
                 // The machine emits Move/Select in navigation focus only (S14); the focus check is a second guard. Ctrl+N
