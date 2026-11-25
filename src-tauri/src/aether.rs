@@ -2893,7 +2893,7 @@ impl Aether {
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
-            Op::ResolveConflicts(r) => self.git_folder_allowed(&r.repo.to_string_lossy()).and_then(|_| self.run_resolve_conflicts(r)),
+            Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
