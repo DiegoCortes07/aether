@@ -8,6 +8,7 @@
 //! events in the feed, or a terminal that keeps working. Enter is pressed again only when the program itself said it
 //! refused the last one (Pi and Gentle Shell keep the text in their editor and print `STARTUP_REFUSAL` while they are
 //! still starting).
+use crate::assistant::actions::echo::{carries, echoed, needle, squeeze};
 use crate::assistant::actions::{targets, Terminals};
 use crate::assistant::Assistant;
 use crate::model::Kind;
@@ -117,50 +118,6 @@ impl Delivery {
 /// program that states nothing, whose quiet screen is all there is to go by.
 pub(super) fn declares_ready(program: &str, screen: &[String]) -> Option<bool> {
     (program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL).then(|| shows(screen, GENTLE_SHELL_READY) > 0)
-}
-
-/// Text with no whitespace: the transcript drops cursor moves, so words that the screen shows apart arrive glued.
-fn squeeze(text: &str) -> String { text.chars().filter(|c| !c.is_whitespace()).collect() }
-
-/// The start of `task` as an input would show it, spaces gone.
-fn needle(task: &str) -> String { squeeze(task).chars().take(24).collect() }
-
-/// Whether `line` (spaces gone) shows `needle`: all of it, or all but a few characters in one place. A program that
-/// repaints only the cells that changed (Codex) leaves out of the transcript the characters that were already on
-/// screen: its «Update available» arrived as «Updat available».
-fn carries(line: &str, needle: &str) -> bool {
-    if needle.is_empty() { return false; }
-    if line.contains(needle) { return true; }
-    let (wanted, shown): (Vec<char>, Vec<char>) = (needle.chars().collect(), line.chars().collect());
-    if wanted.len() < 12 || shown.len() < wanted.len() * 5 / 6 { return false; }
-    // The longest common subsequence with every stretch of the line as long as the needle: scattered letters of a
-    // long line are not the task.
-    let width = wanted.len().min(shown.len());
-    shown.windows(width).any(|window| {
-        let mut row = vec![0usize; wanted.len() + 1];
-        for c in window {
-            let mut diagonal = 0;
-            for (j, w) in wanted.iter().enumerate() {
-                let above = row[j + 1];
-                row[j + 1] = if c == w { diagonal + 1 } else { above.max(row[j]) };
-                diagonal = above;
-            }
-        }
-        row[wanted.len()] * 6 >= wanted.len() * 5
-    })
-}
-
-/// True when a line the terminal did not show before the typing shows the task: its start, or the marker an input
-/// folds a long paste into («[Pasted text #1 +3 lines]» in Claude Code, «[Pasted Content 1200 chars]» in Codex,
-/// «[paste #1 +12 lines]» in Pi).
-fn echoed(before: &[String], now: &[String], task: &str) -> bool {
-    let needle = needle(task);
-    let old: std::collections::HashSet<&str> = before.iter().map(String::as_str).collect();
-    now.iter().filter(|line| !old.contains(line.as_str())).any(|line| {
-        let shown = squeeze(line);
-        let folded = shown.to_lowercase();
-        carries(&shown, &needle) || folded.contains("[pasted") || folded.contains("[paste#")
-    })
 }
 
 /// How many lines of the terminal carry `words`, glued or not.

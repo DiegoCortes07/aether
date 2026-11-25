@@ -55,6 +55,15 @@ agent: consoles still require the exact current active AgentRun session/run pair
 Linked-agent ownership and confirmation policy remain unchanged. A visible process
 does not prove task delivery or requested-profile acknowledgement.
 
+A message is two guarded writes: the text, then Enter. Enter does not follow the text
+in the same burst, because an agent's input reads that as one paste, where Enter is a
+line break and nothing is sent (the text stayed typed in Claude Code's input). The
+run watches the terminal for the text (`assistant/actions/echo.rs`, up to 3 s) and
+presses Enter 300 ms after it shows, or after the whole watch when it never shows (a
+menu that takes one key). Both writes keep their owner check, and nothing is typed
+twice. `assistant/actions/message_live.rs` runs this against a real agent
+(`AETHER_LIVE_AGENT=claude|codex|gentle-shell|agy`, ignored by default).
+
 ## A task is required before launch
 
 This applies to AETHER's own launches: the model's `start_agent` and `dispatch_mission` calls require the user's task. If the user only asks for a worktree or an agent, AETHER must ask **«¿Qué tarea quieres que haga el agente?»**, wait, and never invent a task or use setup itself as the assignment. Missing, empty or whitespace-only tool tasks return that same clarification before any launch confirmation, worktree, terminal, task delivery or launch audit entry exists. There is no pending launch for a later “sí” to approve. After the user supplies the task, the normal tool and confirmation flow applies.

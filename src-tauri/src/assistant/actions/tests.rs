@@ -749,6 +749,131 @@ fn a_terminal_that_came_back_or_left_after_the_card_is_not_forgotten_and_a_host_
     assert_eq!(statuses, ["failed", "failed", "failed"], "each yes is audited with what happened");
 }
 
+/// A terminal whose program draws typed text back in its input, as `draws` says, from the `shows_after`-th read of the
+/// screen after it was typed (`None`: never). It keeps when each write happened and whether the text was on screen
+/// when Enter came.
+struct Echoing {
+    host: Fake,
+    draws: fn(&str) -> String,
+    shows_after: Option<usize>,
+    unreadable: bool,
+    typed: Mutex<Option<(String, usize)>>,
+    shown_at_enter: Mutex<Option<bool>>,
+    at: Mutex<Vec<std::time::Instant>>,
+}
+
+impl Echoing {
+    fn new(program: &str, draws: fn(&str) -> String, shows_after: Option<usize>) -> Self {
+        let host = Fake::default();
+        *host.sessions.lock().unwrap() = vec![session("a1", program, Some("radar-sess-1"), 100, true)];
+        Self { host, draws, shows_after, unreadable: false, typed: Mutex::new(None), shown_at_enter: Mutex::new(None), at: Mutex::new(vec![]) }
+    }
+    fn shown(&self, reads: usize) -> bool { self.shows_after.is_some_and(|after| reads >= after) }
+    /// The bytes written, in order.
+    fn writes(&self) -> Vec<String> { self.host.log().iter().filter_map(|l| l.strip_prefix("write a1 ").map(|w| w.rsplit_once(' ').unwrap().0.to_owned())).collect() }
+}
+
+impl Terminals for Echoing {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.host.list() }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.host.programs() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.host.write_guarded(id, bytes, owner)?;
+        self.at.lock().unwrap().push(std::time::Instant::now());
+        let mut typed = self.typed.lock().unwrap();
+        if bytes == b"\r" {
+            *self.shown_at_enter.lock().unwrap() = Some(typed.as_ref().is_some_and(|(_, reads)| self.shown(*reads)));
+        } else {
+            *typed = Some((String::from_utf8_lossy(bytes).into_owned(), 0));
+        }
+        Ok(())
+    }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.host.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> {
+        if self.unreadable { return Err(TermError::io()); }
+        let mut screen = self.host.tail(id, lines)?;
+        if let Some((text, reads)) = self.typed.lock().unwrap().as_mut() {
+            *reads += 1;
+            if self.shows_after.is_some_and(|after| *reads >= after) { screen.push((self.draws)(text)); }
+        }
+        Ok(screen)
+    }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.host.spawn(program, cwd, title) }
+}
+
+/// The message is typed and sent, in that order and once each, and Enter comes only after the input showed the text.
+fn sends_after_the_echo(program: &str, text: &str, draws: fn(&str) -> String) {
+    let w = Echoing::new(program, draws, Some(3));
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", text), &w, &[], NOW).unwrap();
+    let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+    assert_eq!((out.status, out.message.as_str()), ("ok", "Mensaje enviado."), "{program}");
+    assert_eq!(w.writes(), [format!("{text:?}"), "\"\\r\"".to_owned()], "{program}: the text once, then Enter once");
+    assert_eq!(*w.shown_at_enter.lock().unwrap(), Some(true), "{program}: Enter right behind the text is read as part of a paste and sends nothing");
+    assert_eq!(mem.audit_list(5)[0].execution_status, "ok", "{program}");
+}
+
+#[test]
+fn a_message_is_sent_only_once_the_input_of_each_program_shows_it() {
+    let text = "pasa los tests y dime qué falla";
+    // Each input as its program draws it: Claude Code and Antigravity behind a prompt mark, Gentle Shell with its own
+    // mark and padding, Codex repainting only the cells that changed (a few characters and spaces never arrive).
+    sends_after_the_echo("claude", text, |t| format!("> {t}"));
+    sends_after_the_echo("agy", text, |t| format!("> {t}"));
+    sends_after_the_echo("gentle-shell", text, |t| format!("›   {t}"));
+    sends_after_the_echo("codex", text, |t| format!("›{}", t.replacen("los ", "ls", 1)));
+}
+
+#[test]
+fn a_long_message_each_program_folds_into_a_paste_marker_is_sent_once_the_marker_shows() {
+    let long = "revisa el módulo de pagos ".repeat(40);
+    sends_after_the_echo("claude", long.trim(), |_| "> [Pasted text #1 +3 lines]".into());
+    sends_after_the_echo("codex", long.trim(), |_| "› [Pasted Content 1040 chars]".into());
+    sends_after_the_echo("gentle-shell", long.trim(), |_| "› [paste #1 +12 lines]".into());
+}
+
+#[test]
+fn a_terminal_that_never_shows_the_message_still_gets_its_enter_but_not_right_behind_the_text() {
+    // A menu that takes one key shows no text back, and a terminal may be unreadable: Enter still follows, as it always
+    // did, after the whole watch instead of in the same burst.
+    for unreadable in [false, true] {
+        let w = Echoing { unreadable, ..Echoing::new("claude", |t| format!("> {t}"), None) };
+        let mem = memory();
+        let reg = Registry::new();
+        let issued = reg.issue(&raw("term_write", "t-a1", "2"), &w, &[], NOW).unwrap();
+        let out = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap();
+        assert_eq!(out.message, "Mensaje enviado.");
+        assert_eq!(w.writes(), ["\"2\"", "\"\\r\""]);
+        let at = w.at.lock().unwrap();
+        assert!(at[1] - at[0] >= echo::Pace::of_run().echo, "unreadable {unreadable}: Enter came {:?} after the text", at[1] - at[0]);
+    }
+}
+
+#[test]
+fn an_enter_the_host_refuses_after_the_text_is_reported_as_typed_but_not_sent() {
+    /// Takes the text and refuses Enter.
+    struct NoEnter(Echoing);
+    impl Terminals for NoEnter {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.0.programs() }
+        fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+            if bytes == b"\r" { Err(TermError::not_found()) } else { self.0.write_guarded(id, bytes, owner) }
+        }
+        fn kill(&self, id: &str) -> Result<(), TermError> { self.0.kill(id) }
+        fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.0.tail(id, lines) }
+        fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.0.spawn(program, cwd, title) }
+    }
+    let w = NoEnter(Echoing::new("claude", |t| format!("> {t}"), Some(1)));
+    let mem = memory();
+    let reg = Registry::new();
+    let issued = reg.issue(&raw("term_write", "t-a1", "hola"), &w, &[], NOW).unwrap();
+    let err = reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).unwrap_err();
+    assert_eq!(err.code, "action_failed");
+    assert_eq!(err.message, "El mensaje se escribió pero no se pudo enviar con Enter");
+    assert_eq!(w.0.writes(), ["\"hola\""], "the text is typed once and never again");
+    assert_eq!(mem.audit_list(5)[0].execution_status, "failed");
+}
+
 
 // The launch and spawn tests (dropped by mistake in 6a3eb80; T6b verifier B1).
 mod launch_tests;
