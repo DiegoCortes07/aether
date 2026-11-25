@@ -262,7 +262,8 @@ kept behind the question (`src-tauri/src/aether/backlog.rs`), not dropped:
   them are named to the model when it goes on with the request); and the actions the turn had left refused (a launch
   refused for its folder before `add_root` asked), never a security block.
 - **When it runs.** Once the question is answered and gone: by a «no» (it cancels only the task it answers), or by a
-  yes or the exact phrase that went through, whether the action ran, failed or the question had run out. Not while
+  yes or the exact phrase that went through, whether the action ran or failed. Not after the question ran out (60 s): a
+  late answer does nothing, the queue is dropped with it and the model reads what was left. Not while
   the question stays open (a plain yes to a dangerous one, a spoken yes that is not accepted, a launch choice still to
   make). Each queued call then goes through the same path as a call of a turn: plan mode, the bound profile, the
   mediation against the original request, its live row, its own confirmation and its audit row. A call that returns a
@@ -274,7 +275,8 @@ kept behind the question (`src-tauri/src/aether/backlog.rs`), not dropped:
   the yes to `add_root`. A «no», an expiry or a failed action gives no continuation. After a confirmed edit the model's
   own step already follows: what waited goes to that step as results and the model calls it again, so nothing is
   dispatched twice.
-- **What cancels it.** «parar todo», `forget`, a new or compacted conversation and a new model turn drop it. A message
+- **What cancels it.** «parar todo», `forget`, a new or compacted conversation and a new model turn drop it. An answer
+  to a question that ran out drops it too, with a note for the model. A message
   that is neither yes nor no closes the question as before, runs nothing queued, and adds a note for the model with
   the tasks that were left, so it can offer them again. The queue belongs to the question it was kept behind: when
   that question is dropped without an answer (Esc, plan mode, a typed command that asks something else), the answer to

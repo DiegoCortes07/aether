@@ -1446,8 +1446,9 @@ impl Aether {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 self.note_closed("el usuario dijo «no»", &pending);
-                // A «no» cancels the task it answers, not the ones queued behind it.
-                backlog = self.take_backlog(question.as_deref());
+                // A «no» cancels the task it answers, not the ones queued behind it. A question that ran out takes
+                // them with it: a late answer does nothing.
+                if now > pending.expires_at() { self.close_backlog(); } else { backlog = self.take_backlog(question.as_deref()); }
                 resolved = Some((false, String::new()));
                 "Cancelado. No hice nada.".to_owned()
             }
@@ -1465,8 +1466,10 @@ impl Aether {
                 let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
                 let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
                 self.note_closed(if now > pending.expires_at() { "caducó (más de un minuto) sin confirmar y no se hizo" } else { "el usuario confirmó y se ejecutó" }, &pending);
-                // Taken before anything runs: a model step below starts with nothing queued (`think_with_seed`).
-                backlog = self.take_backlog(question.as_deref());
+                // Taken before anything runs: a model step below starts with nothing queued (`think_with_seed`). A
+                // question that ran out is not done and the user is told to ask again, so what waited behind it does not
+                // go on either: it is noted for the model.
+                if now > pending.expires_at() { self.close_backlog(); } else { backlog = self.take_backlog(question.as_deref()); }
                 let confirmed = if backlog.is_some() { pending.summary() } else { String::new() };
                 let mut ran = false;
                 let initial_reply = self.run_pending(pending, confirmation, now, &mut ran);

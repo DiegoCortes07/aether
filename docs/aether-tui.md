@@ -3102,7 +3102,7 @@ to answer, and `parse_answer`, the dangerous-phrase rule, expiry, Esc, Ctrl+X an
 | «Autorizar» (dangerous card) | the phrase `AUTORIZO PELIGRO`, exactly as typing it and Enter; the engine still checks it |
 | «Otra respuesta» | only gives the input the focus; nothing is sent or typed |
 
-No key and no click ever authorizes a dangerous action: its phrase is typed by the user.
+A dangerous action is authorized only by the user's own press of «Autorizar» (its digit or a click, which sends the phrase) or by the typed phrase: «sí», `y`, a spoken answer and the model never authorize one.
 
 - Keys (keys rule 25): with the input focused and EMPTY, `1`, `2` and `3` choose that button, when the last frame
   showed it (at least one of its cells on screen: `Panel::choices_on_screen`): a digit chooses only what a click

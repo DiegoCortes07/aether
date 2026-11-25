@@ -2574,6 +2574,28 @@ fn a_no_cancels_only_the_task_it_answers_and_the_next_one_is_asked() {
 }
 
 #[test]
+fn a_question_that_ran_out_takes_what_waited_behind_it_with_it() {
+    // A late answer does nothing, as before: the user is told to ask again, so nothing of that reply goes on either, not
+    // the next question and not an action that would have run alone. The model reads what was left.
+    for late in ["sí", "no"] {
+        let r = rig();
+        r.model(&[two_agents(&r), DONE.into()]);
+        r.aether.say(TWO_AGENTS).unwrap();
+        match r.aether.pending.lock().unwrap().as_mut() {
+            Some(crate::aether::Pending::Action { expires_at, .. }) => *expires_at = 1,
+            _ => panic!("the first start waits as an action"),
+        }
+        let reply = r.aether.say(late).unwrap().reply;
+        assert_eq!(reply, if late == "sí" { "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez." } else { "Cancelado. No hice nada." }, "{late}");
+        assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none() && r.aether.backlog.lock().unwrap().is_none(), "{late}");
+        r.aether.say("hola").unwrap();
+        let prompts = r.script.prompts.lock().unwrap().clone();
+        assert!(prompts[1].contains("quedaron sin hacer estos encargos") && prompts[1].contains("start_agent"), "{late}: the note names the task left in the queue");
+        r.aether.stop_all();
+    }
+}
+
+#[test]
 fn stopping_everything_forgetting_and_a_new_conversation_drop_the_whole_queue() {
     let drops: [(&str, fn(&Aether)); 3] = [
         ("parar todo", |a| a.stop_all()),

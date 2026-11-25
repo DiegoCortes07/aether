@@ -1,13 +1,13 @@
 //! What a model reply left behind a question to the user.
 //!
 //! One question is open at a time, so a turn ends on the first call that asks. The action calls that came after it in
-//! the same reply, and the actions the turn had left refused, wait here until that question is answered. A «no» or a
-//! yes that ran (or ran out) lets the queue go on: each call is dispatched through the turn's own gates
+//! the same reply, and the actions the turn had left refused, wait here until that question is answered in time. A «no» or a
+//! yes that went through lets the queue go on: each call is dispatched through the turn's own gates
 //! (`Aether::dispatch_call`), so it is refused, asked and audited exactly as it would have been inside its turn. Being
 //! queued authorizes nothing.
 //!
 //! The backlog belongs to the question it was kept behind (`Aether::question_identity`): the answer to any other
-//! question never runs it. A message that is neither yes nor no, a new model turn, «parar todo», `forget` and a new or
+//! question never runs it. An answer after the question ran out, a message that is neither yes nor no, a new model turn, «parar todo», `forget` and a new or
 //! compacted conversation drop it.
 use super::*;
 use std::collections::VecDeque;

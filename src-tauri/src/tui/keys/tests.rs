@@ -3015,12 +3015,14 @@ fn the_digits_of_a_selector_on_screen_answer_from_the_radar_too_and_the_others_k
     s.choices = card_choices();
     assert_eq!(s.handle(ch('3')), Action::FocusInput);
     assert!(s.focus == Focus::Input && s.input.is_empty());
-    // A dangerous card from the radar: `1` only focuses the input (the phrase is typed), `2` says «no».
+    // A dangerous card from the radar: `1` («Autorizar») sends its phrase, as a click on it would, and `2` says «no».
     let mut s = State::default();
-    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
-    assert_eq!(s.handle(ch('1')), Action::FocusInput);
+    let phrase = crate::assistant::policy::MAX_PHRASE;
+    s.choices = vec![Some(Choice::Send(phrase.into())), Some(Choice::Send("no".into()))];
+    assert_eq!(s.handle(ch('1')), Action::Submit(phrase.into()));
+    assert!(s.focus != Focus::Input && s.input.is_empty(), "the user stays in the radar and nothing is typed");
     let mut s = State::default();
-    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
+    s.choices = vec![Some(Choice::Send(phrase.into())), Some(Choice::Send("no".into()))];
     assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
     // A digit with no button keeps its detail window (rule 9): `4` and `0` always, `3` of a two-button selector.
     for (digit, pane) in [('4', Pane::Message), ('0', Pane::Session)] {
