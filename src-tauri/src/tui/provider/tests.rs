@@ -528,7 +528,7 @@ fn nothing_is_counted_when_every_row_fits() {
 fn the_border_lists_the_efforts_of_the_model_under_the_cursor_and_agy_adds_nothing() {
     let mut p = models_step("claude", None);
     let (rows, _, area) = drawn(100, 30, &p);
-    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max"), "{}", border(&rows, area));
+    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max · / busca"), "{}", border(&rows, area));
     for _ in 0..10 {
         p.step(Dir::Down);
     }
@@ -894,4 +894,138 @@ fn a_choice_without_tabs_and_every_other_picker_ignore_left_and_right() {
     let mut models = Picker::default();
     assert!(!models.switch_tab(true));
     assert_eq!(models, Picker::default());
+}
+
+/// A one-step launch choice of Claude Code with three models and a reason long enough to wrap.
+fn searchable_view() -> crate::aether::LaunchSelection {
+    crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "claude".into(),
+        models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into(), "claude-haiku-5-5".into()],
+        catalog_available: true,
+        about: vec![
+            "Claude Code: agente de terminal de Anthropic".into(),
+            "Por qué: el encargo es de interfaz (UI, TUI o frontend) y pide revisar varias pantallas con cuidado y criterio visual".into(),
+            "Recomendación: modelo Claude Opus 5.5 (claude-opus-5-5): diseño".into(),
+        ],
+        recommended: Some("claude-opus-5-5".into()), ..Default::default()
+    }
+}
+
+/// The screen rows a modal draws its model rows on (the cursor row or the two-space gutter), as text.
+fn model_rows(rows: &[String], area: Rect) -> Vec<String> {
+    rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].iter()
+        .map(|r| r.chars().skip(usize::from(area.x) + 1).take(usize::from(area.width) - 2).collect::<String>())
+        .filter(|r| r.starts_with(CURSOR) || r.starts_with("  claude"))
+        .map(|r| r.trim_end().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_what_is_left() {
+    let mut p = Picker::for_launch(searchable_view());
+    assert!(p.set_filter(Some("")), "a model list can be searched");
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert!(rows.join("\n").contains("Buscar: ▏"), "the search line shows while it is typed\n{}", rows.join("\n"));
+    assert_eq!(model_rows(&rows, area).len(), 3, "an empty search hides nothing");
+    // Upper case still matches, and the cursor jumps to the first row left when its own is hidden.
+    assert!(p.set_filter(Some("SONNET")));
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert_eq!(model_rows(&rows, area), [format!("{CURSOR}claude-sonnet-5-5")]);
+    assert!(rows.join("\n").contains("Buscar: SONNET▏") && rows.join("\n").contains("1 de 3"), "{}", rows.join("\n"));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, program: None }));
+    // Nothing left: the rows say so and Enter chooses nothing.
+    assert!(p.set_filter(Some("gpt")));
+    assert!(p.no_match());
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert!(model_rows(&rows, area).is_empty() && rows.join("\n").contains("Sin coincidencias"), "{}", rows.join("\n"));
+    assert_eq!(p.launch_enter(), None);
+    // Without a search every row is back, the cursor where the search left it, and the search line is gone.
+    assert!(p.set_filter(None));
+    assert!(!p.no_match());
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_eq!(model_rows(&rows, area).len(), 3);
+    assert!(!rows.join("\n").contains("Buscar:"), "{}", rows.join("\n"));
+    // Accents in the query match rows without them (and the other way round): «Sín perfil» finds «sin perfil».
+    let mut g = Picker::for_launch(gentle_view(asked(None, None, None), None));
+    assert!(g.set_filter(Some("Sín perfil")));
+    let (rows, _, _) = drawn(100, 30, &g);
+    assert!(rows.join("\n").contains("sin perfil") && !rows.join("\n").contains("deepseek-only · "), "{}", rows.join("\n"));
+    assert_eq!(g.launch_enter(), None, "the profile step passes on the row that was left");
+    assert_eq!(launch_rows(&g).len(), 3, "the next step opens without the search");
+}
+
+#[test]
+fn moving_and_clicking_only_reach_the_rows_the_search_left() {
+    let mut p = Picker::for_launch(searchable_view());
+    assert!(p.set_filter(Some("o")));  // sonnet and opus, not haiku
+    assert_eq!(p.launch_model(), Some("claude-opus-5-5"), "the recommended row stays under the cursor: it matches");
+    p.step(Dir::Down);
+    assert_eq!(p.launch_model(), Some("claude-opus-5-5"), "the last row left: the cursor clamps instead of reaching a hidden one");
+    p.step(Dir::Up);
+    assert_eq!(p.launch_model(), Some("claude-sonnet-5-5"));
+    assert!(!p.pick(2), "a hidden row cannot be clicked");
+    let (_, _, area) = drawn(100, 30, &p);
+    let (rows, _, _) = drawn(100, 30, &p);
+    let y = row_of(&rows, "claude-opus-5-5 (recomendado)") as u16;
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x + 3, y)), Some(1), "a click maps to the row drawn there");
+}
+
+#[test]
+fn the_provider_list_has_no_search_and_every_model_list_has_one() {
+    let mut providers = Picker::default();
+    assert!(!providers.set_filter(Some("claude")));
+    assert_eq!(providers, Picker::default());
+    let mut models = models_step("claude", None);
+    assert!(models.set_filter(Some("opus")));
+    let (rows, _, area) = drawn(100, 30, &models);
+    assert!(border(&rows, area).contains("/ busca"), "{}", border(&rows, area));
+    let mut efforts = efforts_picker("claude", &["low", "high"], None, None);
+    assert!(efforts.set_filter(Some("hi")));
+    assert_eq!(efforts.cursor_effort(), Some("high"));
+}
+
+#[test]
+fn the_explanation_reads_as_labelled_blocks_in_colour_with_a_rule_before_the_rows() {
+    let p = Picker::for_launch(searchable_view());
+    let (area, buf) = drawn_buf(100, 30, &p);
+    let rows: Vec<String> = (0..30).map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect()).collect();
+    let at = |needle: &str| -> (u16, u16) {
+        let y = row_of(&rows, needle);
+        let x = rows[y].find(needle).map(|b| rows[y][..b].chars().count()).unwrap();
+        (x as u16, y as u16)
+    };
+    let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
+    // Each label in its own colour and bold; the text after it in the bright ink, not the muted one.
+    let (x, y) = at("Por qué:");
+    assert!(buf[(x, y)].fg == theme::CYAN && bold(&buf[(x, y)]), "{:?}", buf[(x, y)]);
+    let (tx, ty) = at("el encargo es de interfaz");
+    assert_eq!(buf[(tx, ty)].fg, theme::TEXT);
+    let (x, y) = at("Recomendación:");
+    assert!(buf[(x, y)].fg == theme::EMERALD && bold(&buf[(x, y)]), "{:?}", buf[(x, y)]);
+    let (x, y) = at("Claude Code:");
+    assert!(bold(&buf[(x, y)]) && buf[(x, y)].fg != theme::MUTED, "the agent's name stands out: {:?}", buf[(x, y)]);
+    // A reason that wraps continues under its text, not under its label.
+    let next = &rows[usize::from(ty) + 1];
+    let indent = next.chars().skip(usize::from(area.x) + 1).take_while(|c| *c == ' ').count();
+    assert_eq!(indent, "Por qué: ".chars().count(), "hanging indent:\n{}", rows.join("\n"));
+    // A rule separates the explanation from the rows.
+    let first_row = row_of(&rows, "claude-sonnet-5-5");
+    assert!(rows[first_row - 1].contains("────"), "{}", rows.join("\n"));
+    // The marks of the rows wear colour too.
+    let (x, y) = at("(recomendado)");
+    assert_eq!(buf[(x, y)].fg, theme::EMERALD);
+}
+
+#[test]
+fn a_short_launch_picker_keeps_the_selected_row_on_screen() {
+    let mut view = searchable_view();
+    view.about = vec!["Claude Code: agente".into(), "Por qué: diseño".into(), "Recomendación: Opus".into()];
+    let mut p = Picker::for_launch(view);
+    for query in [None, Some("opus")] {
+        p.set_filter(query);
+        let (rows, _, area) = drawn(80, 9, &p); // body 6, interior 4
+        assert!(model_rows(&rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "query={query:?}\n{}", rows.join("\n"));
+    }
 }
