@@ -3,6 +3,7 @@
 use crate::{
     config::{ProjectConfig, Step},
     detect::{self, ProjectKind},
+    semaphore::{self, WaitEvent},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -29,6 +30,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 pub enum Level {
     Quick,
     Full,
+    Build,
 }
 
 impl Level {
@@ -36,6 +38,7 @@ impl Level {
         match self {
             Level::Quick => "quick",
             Level::Full => "full",
+            Level::Build => "build",
         }
     }
 }
@@ -80,21 +83,31 @@ pub fn plan(checkout: &Path, config: &ProjectConfig, level: Level) -> Plan {
     let configured = match level {
         Level::Quick => config.verify.quick.clone(),
         Level::Full => config.verify.full.clone(),
+        Level::Build => config.build.steps.clone(),
     };
     let (steps, source) = match configured {
         Some(steps) => (steps, PlanSource::Config),
         None => {
             let detection = detect::detect(checkout);
-            (if level == Level::Quick { detection.quick } else { detection.full }, PlanSource::Detected)
+            let detected = match level {
+                Level::Quick => detection.quick,
+                Level::Full => detection.full,
+                Level::Build => detection.build,
+            };
+            (detected, PlanSource::Detected)
         }
+    };
+    let (env, timeout_secs, cache) = match level {
+        Level::Quick | Level::Full => (&config.verify.env, config.verify.timeout_secs, config.verify.cache),
+        Level::Build => (&config.build.env, config.build.timeout_secs, config.build.cache),
     };
     Plan {
         level,
         source: if steps.is_empty() { PlanSource::None } else { source },
         steps,
-        env: config.verify.env.clone(),
-        timeout: Duration::from_secs(config.verify.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
-        cache: config.verify.cache.unwrap_or(true),
+        env: env.clone(),
+        timeout: Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+        cache: cache.unwrap_or(true),
     }
 }
 
@@ -170,6 +183,10 @@ impl Report {
 
 /// Progress of a run, delivered on the calling thread as it happens.
 pub enum Event<'a> {
+    /// Waiting for another process holding the machine-wide build/verify semaphore.
+    Waiting { holder_pid: Option<u32>, holder_label: Option<&'a str>, waited: Duration },
+    /// Acquired a build/verify semaphore slot after waiting.
+    Acquired { slot: usize, waited: Duration },
     StepStarted { index: usize, total: usize, step: &'a Step, accelerator: Option<&'a str> },
     /// One line of the step's output, without its line break.
     Output { line: &'a str, from_stderr: bool },
@@ -179,11 +196,39 @@ pub enum Event<'a> {
 /// Runs the plan in the checkout whose top level is `checkout`.
 pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Report {
     let mut report = Report { level: plan.level, source: plan.source, steps: Vec::new(), not_run: Vec::new() };
+    if plan.steps.is_empty() {
+        return report;
+    }
+    let checkout_name = checkout.file_name().and_then(OsStr::to_str).unwrap_or("checkout");
+    let label = if plan.level == Level::Build {
+        format!("aether-worktrees build ({checkout_name})")
+    } else {
+        format!("aether-worktrees verify {} ({checkout_name})", plan.level.token())
+    };
+    let guard = match semaphore::acquire(&semaphore::Options::from_env(label), &mut |event| match event {
+        WaitEvent::Waiting { holder_pid, holder_label, waited } => {
+            observer(Event::Waiting { holder_pid, holder_label, waited });
+        }
+        WaitEvent::Acquired { slot, waited } => {
+            observer(Event::Acquired { slot, waited });
+        }
+    }) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            observer(Event::Output {
+                line: &format!("aviso: no se pudo adquirir el semáforo de compilación: {error}"),
+                from_stderr: true,
+            });
+            None
+        }
+    };
+    let held_slot = guard.as_ref().map(semaphore::Guard::held_env_value);
+
     for (index, step) in plan.steps.iter().enumerate() {
         let accelerator = accelerator_for_step(step, plan);
         let applied = accelerator.map(|accelerator| format!("{}={}", accelerator.variable, accelerator.value));
         observer(Event::StepStarted { index, total: plan.steps.len(), step, accelerator: applied.as_deref() });
-        let result = run_step(checkout, step, plan, accelerator, applied, observer);
+        let result = run_step(checkout, step, plan, accelerator, applied, held_slot, observer);
         observer(Event::StepFinished { result: &result });
         let passed = result.status == StepStatus::Passed;
         report.steps.push(result);
@@ -192,6 +237,7 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
             break;
         }
     }
+    drop(guard);
     report
 }
 
@@ -281,7 +327,15 @@ fn resolve_program(program: &str, cwd: &Path, plan: &Plan) -> Option<PathBuf> {
     None
 }
 
-fn run_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>, applied: Option<String>, observer: &mut dyn FnMut(Event)) -> StepResult {
+fn run_step(
+    checkout: &Path,
+    step: &Step,
+    plan: &Plan,
+    accelerator: Option<&Accelerator>,
+    applied: Option<String>,
+    held_slot: Option<&str>,
+    observer: &mut dyn FnMut(Event),
+) -> StepResult {
     let started = Instant::now();
     let mut tail = Tail::default();
     let mut deliver = |from_stderr: bool, line: String, tail: &mut Tail| {
@@ -289,7 +343,7 @@ fn run_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Acce
         tail.push(line);
     };
 
-    let (status, exit_code) = match start_step(checkout, step, plan, accelerator) {
+    let (status, exit_code) = match start_step(checkout, step, plan, accelerator, held_slot) {
         // A step that cannot even start explains why where its output would have been.
         Err(problem) => {
             deliver(true, problem, &mut tail);
@@ -334,7 +388,7 @@ fn run_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Acce
 }
 
 /// Starts the step's process with piped output, or says why it cannot be started.
-fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>) -> Result<Child, String> {
+fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Accelerator>, held_slot: Option<&str>) -> Result<Child, String> {
     let cwd = if step.cwd.is_empty() { checkout.to_path_buf() } else { checkout.join(&step.cwd) };
     if !cwd.is_dir() {
         return Err(format!("no existe el directorio {} del paso (cwd) dentro del checkout", step.cwd_label()));
@@ -353,6 +407,9 @@ fn start_step(checkout: &Path, step: &Step, plan: &Plan, accelerator: Option<&Ac
     command.args(&step.argv[1..]).current_dir(&cwd).envs(&plan.env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(accelerator) = accelerator {
         command.env(accelerator.variable, accelerator.value);
+    }
+    if let Some(held) = held_slot {
+        command.env(semaphore::HELD_ENV, held);
     }
     command.spawn().map_err(|error| format!("no se pudo ejecutar {}: {error}", step.argv[0]))
 }

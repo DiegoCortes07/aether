@@ -13,6 +13,7 @@ fn help_documents_every_command_flag_the_config_file_and_the_detection_table() {
     for expected in [
         "aether-worktrees status",
         "aether-worktrees verify",
+        "aether-worktrees build",
         "--repo",
         "--base",
         "--json",
@@ -55,7 +56,7 @@ fn help_is_also_a_subcommand_and_every_subcommand_accepts_it() {
     let word = sandbox.run(&["help"]);
     assert_eq!((word.code, word.stdout.as_str(), word.stderr.as_str()), (0, general.as_str(), ""));
 
-    for subcommand in ["status", "verify", "integrate"] {
+    for subcommand in ["status", "verify", "build", "integrate"] {
         let help = sandbox.run(&[subcommand, "--help"]);
         assert_eq!(help.code, 0, "{subcommand} --help");
         assert_eq!(help.stderr, "");
@@ -89,6 +90,9 @@ fn usage_errors_exit_2_with_nothing_on_stdout_and_a_pointer_to_help() {
         &["verify", "--repo", dir, "--quick", "--full"],
         &["verify", "--repo", dir, "--base", "trunk"],
         &["verify", "--repo", dir, "--quick", "--quick"],
+        &["build", "--repo", dir, "--quick"],
+        &["build", "--repo", dir, "--full"],
+        &["build", "--repo", dir, "--list", "--list"],
     ];
     for args in cases {
         let run = sandbox.run(args);
@@ -106,7 +110,7 @@ fn a_directory_outside_any_repository_is_a_runtime_error_not_a_usage_error() {
     // Keep git from walking up into a repository that may contain the temp directory.
     let ceiling = path_arg(&sandbox.root).to_owned();
 
-    for subcommand in ["status", "verify", "integrate"] {
+    for subcommand in ["status", "verify", "build", "integrate"] {
         let mut tool = sandbox.tool();
         tool.env("GIT_CEILING_DIRECTORIES", &ceiling).args([subcommand, "--repo", path_arg(&plain)]);
         let run = common::run(&mut tool);

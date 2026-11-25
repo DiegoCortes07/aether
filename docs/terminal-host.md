@@ -12,6 +12,14 @@ Radar (Tauri)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe ->
 
 Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `commands.rs`, `win.rs`, `base64.rs`).
 
+## Versión de protocolo y host antiguo
+
+El cliente valida `PROTOCOL_VERSION` tanto en `host.json` como en la respuesta de `hello` antes de reutilizar un host en ejecución:
+
+- **Versión coincidente**: se conecta normalmente.
+- **Versión distinta sin terminales activas** (`list` con 0 sesiones vivas, cliente normal): pide al host antiguo `shutdown` de forma limpia (el propio host rechaza con `busy` si alguna sesión arrancó en el medio) y lanza un host nuevo con la versión actual.
+- **Versión distinta con terminales activas** (o vista de solo lectura `existing`): **nunca mata ni cierra terminales activas** ni reutiliza el host en silencio; devuelve `host_outdated` avisando de la incompatibilidad de protocolo y del número de terminales activas para que el usuario decida cuándo cerrarlas.
+
 ## Entrega de la tarea inicial
 
 La entrega no espera un glifo de prompt: el `tail` del host es una transcripción en el

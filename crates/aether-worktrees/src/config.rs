@@ -63,11 +63,21 @@ pub struct VerifyConfig {
     pub cache: Option<bool>,
 }
 
+/// The `build` section. `None` for `steps` means "not configured: use the detected build steps".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuildConfig {
+    pub steps: Option<Vec<Step>>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_secs: Option<u64>,
+    pub cache: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectConfig {
     pub base: Option<String>,
     pub strategy: Strategy,
     pub verify: VerifyConfig,
+    pub build: BuildConfig,
     /// Extra directories (names or relative paths) whose ignored contents can be regenerated,
     /// so they never keep a worktree from being removed.
     pub regenerable: Vec<String>,
@@ -91,7 +101,7 @@ pub fn parse(text: &str) -> Result<ProjectConfig, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let document: Value = serde_json::from_str(text).map_err(|error| format!("JSON inválido: {error}"))?;
     let root = object(&document, "el documento")?;
-    known_keys(root, "", &["base", "integrate", "verify"])?;
+    known_keys(root, "", &["base", "integrate", "verify", "build"])?;
 
     let mut config = ProjectConfig::default();
     if let Some(value) = root.get("base") {
@@ -124,33 +134,62 @@ pub fn parse(text: &str) -> Result<ProjectConfig, String> {
     if let Some(value) = root.get("verify") {
         config.verify = verify(object(value, "\"verify\"")?)?;
     }
+    if let Some(value) = root.get("build") {
+        config.build = build(object(value, "\"build\"")?)?;
+    }
     Ok(config)
 }
 
 fn verify(section: &Map<String, Value>) -> Result<VerifyConfig, String> {
     known_keys(section, "verify.", &["quick", "full", "env", "timeoutSecs", "cache"])?;
-    let mut verify = VerifyConfig {
+    Ok(VerifyConfig {
         quick: section.get("quick").map(|value| steps(value, "verify.quick")).transpose()?,
         full: section.get("full").map(|value| steps(value, "verify.full")).transpose()?,
-        ..VerifyConfig::default()
-    };
+        env: parse_env(section, "verify")?,
+        timeout_secs: parse_timeout_secs(section, "verify")?,
+        cache: parse_cache(section, "verify")?,
+    })
+}
+
+fn build(section: &Map<String, Value>) -> Result<BuildConfig, String> {
+    known_keys(section, "build.", &["steps", "env", "timeoutSecs", "cache"])?;
+    Ok(BuildConfig {
+        steps: section.get("steps").map(|value| steps(value, "build.steps")).transpose()?,
+        env: parse_env(section, "build")?,
+        timeout_secs: parse_timeout_secs(section, "build")?,
+        cache: parse_cache(section, "build")?,
+    })
+}
+
+fn parse_env(section: &Map<String, Value>, prefix: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
     if let Some(value) = section.get("env") {
-        for (name, value) in object(value, "\"verify.env\"")? {
-            let text = value.as_str().ok_or_else(|| format!("\"verify.env.{name}\" debe ser un texto"))?;
+        for (name, value) in object(value, &format!("\"{prefix}.env\""))? {
+            let text = value.as_str().ok_or_else(|| format!("\"{prefix}.env.{name}\" debe ser un texto"))?;
             if name.is_empty() || name.contains('=') {
-                return Err(format!("\"verify.env.{name}\" no es un nombre de variable válido"));
+                return Err(format!("\"{prefix}.env.{name}\" no es un nombre de variable válido"));
             }
-            verify.env.insert(name.clone(), text.to_owned());
+            env.insert(name.clone(), text.to_owned());
         }
     }
-    if let Some(value) = section.get("timeoutSecs") {
-        let seconds = value.as_u64().filter(|seconds| *seconds > 0);
-        verify.timeout_secs = Some(seconds.ok_or("\"verify.timeoutSecs\" debe ser un número entero de segundos mayor que 0")?);
+    Ok(env)
+}
+
+fn parse_timeout_secs(section: &Map<String, Value>, prefix: &str) -> Result<Option<u64>, String> {
+    match section.get("timeoutSecs") {
+        None => Ok(None),
+        Some(value) => {
+            let seconds = value.as_u64().filter(|seconds| *seconds > 0);
+            Ok(Some(seconds.ok_or_else(|| format!("\"{prefix}.timeoutSecs\" debe ser un número entero de segundos mayor que 0"))?))
+        }
     }
-    if let Some(value) = section.get("cache") {
-        verify.cache = Some(value.as_bool().ok_or("\"verify.cache\" debe ser true o false")?);
+}
+
+fn parse_cache(section: &Map<String, Value>, prefix: &str) -> Result<Option<bool>, String> {
+    match section.get("cache") {
+        None => Ok(None),
+        Some(value) => Ok(Some(value.as_bool().ok_or_else(|| format!("\"{prefix}.cache\" debe ser true o false"))?)),
     }
-    Ok(verify)
 }
 
 fn steps(value: &Value, key: &str) -> Result<Vec<Step>, String> {

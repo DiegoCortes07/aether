@@ -28,6 +28,7 @@ use workspace::Runner;
 #[allow(dead_code)] // the card is only read for the verification command suggestions (P3-6 wires the rest)
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
+mod worktree_tools;
 pub mod protocol;
 mod first_task;
 mod mediation;
@@ -213,6 +214,10 @@ enum Op {
     /// Listed branches pushed to `origin` (never forced) and their PRs opened, after one question
     /// (odd/tasks/aether-self-sufficient.md S3).
     Publish(Box<git_tools::publish::Publish>),
+    /// Integrate branches/worktrees into the base branch (and optionally rebuild), always after explicit confirmation.
+    IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
+    /// Launch an isolated agent in a dedicated resolution worktree to resolve real merge conflicts, always after confirmation.
+    ResolveConflicts(Box<worktree_tools::ResolveConflictsOp>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
     Delegate(Box<autonomy_tools::Delegation>),
@@ -237,6 +242,8 @@ impl Op {
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
             Op::Publish(_) => "aether_git_publish",
+            Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
+            Op::ResolveConflicts(_) => "aether_resolve_conflicts",
             Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
@@ -252,6 +259,8 @@ impl Op {
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
+            Op::IntegrateWorktrees(w) => w.target(),
+            Op::ResolveConflicts(r) => r.target(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
@@ -499,6 +508,11 @@ Tools:
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
+{\"tool\":\"worktrees_status\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional base branch\"}}   (read-only: lists every worktree and local branch classified against the base branch: merged, ahead, diverged, uncommitted count, notes)
+{\"tool\":\"worktrees_integrate_plan\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}}   (read-only dry-run: computes the safe integration/cleanup plan and optional build steps without modifying git)
+{\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}}   (integrates ready branches into base, cleans up merged worktrees/branches safely, and optionally runs project build steps when rebuild:true; ALWAYS asks for Radar confirmation first, never pushes, and never discards uncommitted work)
+{\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute path of the repository\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}}   (when integrating a branch hits real merge conflicts, creates an isolated resolution worktree and branch starting from that branch, runs the merge there leaving conflict markers only in that isolated tree, and launches an isolated agent with a handoff brief to resolve and verify without touching base or the original branch; ALWAYS asks for Radar confirmation first)
+- To integrate/merge branches or worktrees of an allowed project (and optionally rebuild), inspect with worktrees_status or worktrees_integrate_plan first, then call worktrees_integrate_apply so Radar asks the user for confirmation; if real merge conflicts occur, offer resolve_worktree_conflicts so an isolated agent resolves them safely without touching base. Never push and never discard uncommitted user work.
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}
@@ -511,11 +525,12 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 28] = [
+const READ_ONLY_TOOLS: [&str; 30] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
     "recommend_agent", "mission_status", "hidden_agents", "list_workspaces", "git_status", "git",
+    "worktrees_status", "worktrees_integrate_plan",
 ];
 
 /// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
@@ -807,6 +822,8 @@ fn op_summary(op: &Op) -> String {
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
         Op::Publish(p) => p.summary(),
+        Op::IntegrateWorktrees(w) => w.summary(),
+        Op::ResolveConflicts(r) => r.summary(),
         Op::Dispatch(m) => m.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
@@ -848,6 +865,8 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::Dispatch(m) => m.parts(),
         Op::Delegate(m) => m.mission.parts(),
         Op::MergeMission(m) => m.parts(),
+        Op::IntegrateWorktrees(w) => w.parts(),
+        Op::ResolveConflicts(r) => r.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -2220,6 +2239,10 @@ impl Aether {
             "git_status" => self.git_status_tool(call, budget),
             "git" => self.git_tool(call, budget),
             "publish_branches" => self.publish_tool(call),
+            "worktrees_status" => self.worktrees_status_tool(call, budget),
+            "worktrees_integrate_plan" => self.worktrees_integrate_plan_tool(call, budget),
+            "worktrees_integrate_apply" => self.worktrees_integrate_apply_tool(call),
+            "resolve_worktree_conflicts" => self.resolve_worktree_conflicts_tool(call),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "agent_tree" => self.agent_tree(call, budget),
             "verification_status" => self.verification_status(call, budget),
@@ -2816,6 +2839,9 @@ impl Aether {
                 ));
             }
         }
+        if matches!(op, Op::IntegrateWorktrees(_) | Op::ResolveConflicts(_)) && !approved {
+            return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
@@ -2868,6 +2894,8 @@ impl Aether {
                 .and_then(|_| workspace::create_remote(&*self.runner, folder, name, *public, description)),
             Op::PushInitial { folder, url } => self.inside_roots(folder).and_then(|_| workspace::push_initial(&*self.runner, folder, url)),
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
+            Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
+            Op::ResolveConflicts(r) => self.git_folder_allowed(&r.repo.to_string_lossy()).and_then(|_| self.run_resolve_conflicts(r)),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),
             Op::DeleteAgent(a) => self.run_delete_agent(a),

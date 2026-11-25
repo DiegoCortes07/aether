@@ -3,8 +3,11 @@ mod common;
 
 use aether_worktrees::{
     base::{Base, BaseSource},
+    config,
+    detect,
     integrate::{self, Action, Outcome, Progress, Request, VerifyChoice},
     status::{self, State},
+    verify,
 };
 use common::Sandbox;
 
@@ -135,4 +138,34 @@ fn apply_refuses_a_plan_whose_base_worktree_changed_since() {
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.results[0].outcome, Outcome::NotAttempted);
     assert_eq!(before, repo.snapshot(&[repo.dir.as_path(), feature.as_path()]));
+}
+
+#[test]
+fn build_plan_and_run_work_through_the_library_api() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.init_repo("repo", "trunk");
+    repo.commit_file("Cargo.toml", "[package]\nname = \"demo\"\n", "first");
+
+    let detected = detect::detect(&repo.dir);
+    assert_eq!(detected.build.len(), 1);
+    assert_eq!(detected.build[0].argv, vec!["cargo", "build"]);
+
+    let cfg = config::load(&repo.dir).unwrap();
+    let detected_plan = verify::plan(&repo.dir, &cfg, verify::Level::Build);
+    assert_eq!(detected_plan.level, verify::Level::Build);
+    assert_eq!(detected_plan.source, verify::PlanSource::Detected);
+    assert_eq!(detected_plan.steps, detected.build);
+
+    repo.config(r#"{ "build": { "steps": [ { "run": "git --version" } ], "timeoutSecs": 60, "cache": false } }"#);
+    let cfg = config::load(&repo.dir).unwrap();
+    assert_eq!(cfg.build.timeout_secs, Some(60));
+    assert_eq!(cfg.build.cache, Some(false));
+    let plan = verify::plan(&repo.dir, &cfg, verify::Level::Build);
+    assert_eq!(plan.source, verify::PlanSource::Config);
+    assert_eq!(plan.timeout.as_secs(), 60);
+    assert!(!plan.cache);
+
+    let report = verify::run(&repo.dir, &plan, &mut |_| {});
+    assert_eq!(report.level, verify::Level::Build);
+    assert_eq!(report.outcome(), verify::Outcome::Passed);
 }

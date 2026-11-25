@@ -3,6 +3,7 @@
 //
 //   node scripts/verify.mjs quick   type-checks both Rust crates and their tests and runs the standalone script tests
 //   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then the UI tests
+//   node scripts/verify.mjs build   compiles both Rust crates
 //
 // Extra arguments after `--` go to the Rust test run of the main crate, to run only what a change touches:
 //   node scripts/verify.mjs full -- --lib aether::dispatch
@@ -12,6 +13,7 @@
 // checkout. `aether-worktrees verify` runs this script (`.aether/project.json`).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,6 +21,20 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [level, ...rest] = process.argv.slice(2);
 const split = rest.indexOf('--');
 const extra = split === -1 ? [] : rest.slice(split + 1);
+
+export const SEMAPHORE_DIR_ENV = 'AETHER_BUILD_SEMAPHORE_DIR';
+export const SEMAPHORE_SLOTS_ENV = 'AETHER_BUILD_SLOTS';
+export const SEMAPHORE_HELD_ENV = 'AETHER_BUILD_SEMAPHORE_HELD';
+
+const DEFAULT_SLOTS = 1;
+const DEFAULT_POLL_MS = 150;
+const DEFAULT_REMINDER_MS = 10_000;
+const DEFAULT_CORRUPT_GRACE_MS = 5_000;
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  if (ms > 0) Atomics.wait(sleepBuffer, 0, 0, ms);
+}
 
 // Each step: program, arguments, and the folder it runs in. The main crate runs from `src-tauri` so cargo reads
 // `src-tauri/.cargo/config.toml` (the fast linker); cargo finds its config from the current folder, not the manifest.
@@ -31,14 +47,22 @@ export function steps(level, extra = []) {
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
   if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, ui];
+  if (level === 'build') {
+    return [
+      ['cargo', ['build'], 'src-tauri'],
+      ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+    ];
+  }
   return null;
 }
 
-// The environment every step runs in: the temp folder below and, when `sccache` is installed and nothing chose a compiler
-// wrapper already, that shared compiler cache, so a new worktree does not recompile every dependency from scratch.
-export function environment(base, temp, onPath) {
+// The environment every step runs in: the temp folder below, the held build-semaphore marker (for anti-deadlock
+// re-entrancy) and, when `sccache` is installed and nothing chose a compiler wrapper already, that shared compiler
+// cache, so a new worktree does not recompile every dependency from scratch.
+export function environment(base, temp, onPathFn, heldSlot) {
   const env = { ...base, TEMP: temp, TMP: temp, TMPDIR: temp };
-  if (!env.RUSTC_WRAPPER && onPath('sccache')) env.RUSTC_WRAPPER = 'sccache';
+  if (!env.RUSTC_WRAPPER && onPathFn('sccache')) env.RUSTC_WRAPPER = 'sccache';
+  if (heldSlot) env[SEMAPHORE_HELD_ENV] = heldSlot;
   return env;
 }
 
@@ -54,32 +78,255 @@ export function tempDir(checkout) {
   return path.join(path.dirname(checkout), '.aether-test-temp');
 }
 
+// Machine-wide semaphore directory. Uses LOCALAPPDATA on Windows because `verify.mjs` redirects TEMP per checkout.
+export function semaphoreDir(env = process.env, platform = process.platform, homedir = os.homedir(), tmpdir = os.tmpdir()) {
+  const override = env[SEMAPHORE_DIR_ENV];
+  if (override && override.trim()) return override;
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA;
+    if (localAppData && localAppData.trim()) return path.join(localAppData, 'aether', 'build-semaphore');
+    return path.join(tmpdir, 'aether-build-semaphore');
+  }
+  const xdg = env.XDG_CACHE_HOME;
+  if (xdg && xdg.trim()) return path.join(xdg, 'aether', 'build-semaphore');
+  const home = (env.HOME && env.HOME.trim()) || homedir;
+  if (home) return path.join(home, '.cache', 'aether', 'build-semaphore');
+  return '/tmp/aether-build-semaphore';
+}
+
+export function semaphoreSlots(env = process.env) {
+  const raw = env[SEMAPHORE_SLOTS_ENV];
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw.trim())) return DEFAULT_SLOTS;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_SLOTS;
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function writeSlotFile(slotPath, label) {
+  const fd = fs.openSync(slotPath, 'wx');
+  try {
+    const payload = JSON.stringify({
+      pid: process.pid,
+      startedAt: Math.floor(Date.now() / 1000),
+      label,
+    });
+    fs.writeFileSync(fd, payload, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function inspectSlot(slotPath, corruptGraceMs) {
+  let raw;
+  try {
+    raw = fs.readFileSync(slotPath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { state: 'stale' };
+    return { state: 'busy', holderPid: null, holderLabel: '' };
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+
+  if (parsed && typeof parsed === 'object' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+    if (!isPidAlive(parsed.pid)) return { state: 'stale' };
+    return {
+      state: 'busy',
+      holderPid: parsed.pid,
+      holderLabel: typeof parsed.label === 'string' ? parsed.label : '',
+    };
+  }
+
+  // Corrupt or half-written lock file: only unlink if older than corruptGraceMs.
+  try {
+    const stat = fs.statSync(slotPath);
+    if (Date.now() - stat.mtimeMs >= corruptGraceMs) return { state: 'stale' };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { state: 'stale' };
+  }
+  return { state: 'busy', holderPid: null, holderLabel: '' };
+}
+
+function tryClaimSlot(slotPath, label, corruptGraceMs) {
+  try {
+    writeSlotFile(slotPath, label);
+    return { acquired: true };
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+
+  const info = inspectSlot(slotPath, corruptGraceMs);
+  if (info.state === 'stale') {
+    try {
+      fs.unlinkSync(slotPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return { acquired: false, holderPid: null, holderLabel: '' };
+    }
+    try {
+      writeSlotFile(slotPath, label);
+      return { acquired: true };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const retryInfo = inspectSlot(slotPath, corruptGraceMs);
+      return {
+        acquired: false,
+        holderPid: retryInfo.holderPid ?? null,
+        holderLabel: retryInfo.holderLabel ?? '',
+      };
+    }
+  }
+
+  return {
+    acquired: false,
+    holderPid: info.holderPid ?? null,
+    holderLabel: info.holderLabel ?? '',
+  };
+}
+
+function defaultOnWait({ holderPid, holderLabel }) {
+  const detail = holderPid
+    ? (holderLabel ? `ranura ocupada por PID ${holderPid}, ${holderLabel}` : `ranura ocupada por PID ${holderPid}`)
+    : 'ranura ocupada';
+  console.error(`Esperando turno de compilación (${detail})...`);
+}
+
+function defaultOnAcquired({ slot, waitedMs }) {
+  console.error(`Turno de compilación obtenido (ranura ${slot}, espera ${(waitedMs / 1000).toFixed(1)}s).`);
+}
+
+// Acquires a cross-process build/verify slot, waiting visibly while all slots are busy.
+// Skips acquisition when AETHER_BUILD_SEMAPHORE_HELD is already set so nested invocations never self-deadlock.
+export function acquireBuildSlot(options = {}) {
+  const env = options.env ?? process.env;
+  const alreadyHeld = env[SEMAPHORE_HELD_ENV];
+  if (typeof alreadyHeld === 'string' && alreadyHeld.trim()) {
+    return {
+      slot: null,
+      slotPath: null,
+      heldEnvValue: alreadyHeld,
+      reentrant: true,
+      waitedMs: 0,
+      release() {},
+    };
+  }
+
+  const dir = options.dir ?? semaphoreDir(env);
+  const slots = Math.max(1, options.slots ?? semaphoreSlots(env));
+  const label = options.label ?? 'verify.mjs';
+  const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
+  const reminderMs = options.reminderMs ?? DEFAULT_REMINDER_MS;
+  const corruptGraceMs = options.corruptGraceMs ?? DEFAULT_CORRUPT_GRACE_MS;
+  const onWait = options.onWait ?? defaultOnWait;
+  const onAcquired = options.onAcquired ?? defaultOnAcquired;
+
+  fs.mkdirSync(dir, { recursive: true });
+
+  const startedAt = Date.now();
+  let waitedOnce = false;
+  let lastNotified = 0;
+
+  while (true) {
+    let firstHolder = null;
+    for (let slot = 0; slot < slots; slot += 1) {
+      const slotPath = path.join(dir, `slot-${slot}.lock`);
+      const claim = tryClaimSlot(slotPath, label, corruptGraceMs);
+      if (claim.acquired) {
+        const waitedMs = Date.now() - startedAt;
+        if (waitedOnce) onAcquired({ slot, waitedMs });
+        let released = false;
+        return {
+          slot,
+          slotPath,
+          heldEnvValue: slotPath,
+          reentrant: false,
+          waitedMs,
+          release() {
+            if (released) return;
+            released = true;
+            try {
+              fs.unlinkSync(slotPath);
+            } catch (err) {
+              if (err?.code !== 'ENOENT') throw err;
+            }
+          },
+        };
+      }
+      if (!firstHolder && claim.holderPid) {
+        firstHolder = { holderPid: claim.holderPid, holderLabel: claim.holderLabel };
+      }
+    }
+
+    const now = Date.now();
+    if (!waitedOnce || now - lastNotified >= reminderMs) {
+      onWait({
+        holderPid: firstHolder?.holderPid ?? null,
+        holderLabel: firstHolder?.holderLabel ?? '',
+        waitedMs: now - startedAt,
+      });
+      waitedOnce = true;
+      lastNotified = now;
+    }
+    sleepSync(pollMs);
+  }
+}
+
 function main() {
   const plan = steps(level, extra);
   if (!plan) {
-    console.error('uso: node scripts/verify.mjs quick|full [-- <argumentos de cargo test>]');
+    console.error('uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]');
     return 2;
   }
-  const temp = tempDir(root);
-  fs.mkdirSync(temp, { recursive: true });
-  const env = environment(process.env, temp, onPath);
-  if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
-  const report = [];
-  let failed = false;
-  for (const [program, args, folder] of plan) {
-    const label = `${program} ${args.join(' ')}${folder === '.' ? '' : `  (en ${folder})`}`;
-    if (failed) { report.push(`no ejecutado   ${label}`); continue; }
-    console.error(`\n== ${label}`);
-    const started = Date.now();
-    // `.cmd` shims need a shell on Windows; every argument here is fixed text or the caller's own test filter.
-    const done = spawnSync(program, args, { cwd: path.join(root, folder), env, stdio: 'inherit', shell: program.endsWith('.cmd') });
-    const seconds = ((Date.now() - started) / 1000).toFixed(1);
-    failed = done.status !== 0;
-    report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
+
+  const guard = acquireBuildSlot({ label: `verify.mjs ${level} (${path.basename(root)})` });
+  const release = () => {
+    try { guard.release(); } catch {}
+  };
+  const onSigint = () => { release(); process.exit(130); };
+  const onSigterm = () => { release(); process.exit(143); };
+  process.once('exit', release);
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
+
+  try {
+    const temp = tempDir(root);
+    fs.mkdirSync(temp, { recursive: true });
+    const env = environment(process.env, temp, onPath, guard.heldEnvValue);
+    if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
+    const report = [];
+    let failed = false;
+    for (const [program, args, folder] of plan) {
+      const label = `${program} ${args.join(' ')}${folder === '.' ? '' : `  (en ${folder})`}`;
+      if (failed) { report.push(`no ejecutado   ${label}`); continue; }
+      console.error(`\n== ${label}`);
+      const started = Date.now();
+      // `.cmd` shims need a shell on Windows; every argument here is fixed text or the caller's own test filter.
+      const done = spawnSync(program, args, { cwd: path.join(root, folder), env, stdio: 'inherit', shell: program.endsWith('.cmd') });
+      const seconds = ((Date.now() - started) / 1000).toFixed(1);
+      failed = done.status !== 0;
+      report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
+    }
+    console.error(`\n${level === 'build' ? 'Compilación' : `Verificación ${level}`}:`);
+    for (const line of report) console.error(`  ${line}`);
+    return failed ? 1 : 0;
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    process.removeListener('exit', release);
+    release();
   }
-  console.error(`\nVerificación ${level}:`);
-  for (const line of report) console.error(`  ${line}`);
-  return failed ? 1 : 0;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exit(main());

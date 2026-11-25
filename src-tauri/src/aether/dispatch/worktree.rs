@@ -79,14 +79,53 @@ fn container_ok(container: &Path) -> Result<(), String> {
 
 /// Checks everything and decides the paths; creates nothing.
 pub fn plan(runner: &dyn Runner, repo: &Path, slug: &str, shortid: &str) -> Result<Plan, String> {
+    plan_from(runner, repo, None, slug, shortid)
+}
+
+/// Like [`plan`], starting the isolated worktree from local branch `start_branch` instead of `HEAD`,
+/// while keeping `source_branch` set to `target_base` (used for conflict-resolution worktrees).
+pub fn plan_from_branch(
+    runner: &dyn Runner,
+    repo: &Path,
+    start_branch: &str,
+    target_base: &str,
+    slug: &str,
+    shortid: &str,
+) -> Result<Plan, String> {
+    plan_from(runner, repo, Some((start_branch, target_base)), slug, shortid)
+}
+
+fn plan_from(
+    runner: &dyn Runner,
+    repo: &Path,
+    start: Option<(&str, &str)>,
+    slug: &str,
+    shortid: &str,
+) -> Result<Plan, String> {
     valid_slug(slug)?;
     if !valid_shortid(shortid) { return Err("identificador de misión no válido".into()); }
     let repo = real_path(repo)?;
     if !repo.is_dir() { return Err("esa carpeta no existe".into()); }
     is_repo_root(runner, &repo)?;
-    let commit_base = match git(runner, &repo, &["rev-parse", "--verify", "HEAD"]) {
-        Ok((0, out)) if is_commit_id(out.trim()) => out.trim().to_owned(),
-        _ => return Err("ese repositorio no tiene ningún commit todavía".into()),
+    let (commit_base, source_branch) = match start {
+        None => {
+            let commit_base = match git(runner, &repo, &["rev-parse", "--verify", "HEAD"]) {
+                Ok((0, out)) if is_commit_id(out.trim()) => out.trim().to_owned(),
+                _ => return Err("ese repositorio no tiene ningún commit todavía".into()),
+            };
+            let source_branch = match git(runner, &repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+                Ok((0, out)) => out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned),
+                _ => None,
+            };
+            (commit_base, source_branch)
+        }
+        Some((start_branch, target_base)) => {
+            let commit_base = match branch_tip(runner, &repo, start_branch) {
+                Some(tip) if is_commit_id(&tip) => tip,
+                _ => return Err(format!("la rama local «{start_branch}» no existe")),
+            };
+            (commit_base, Some(target_base.to_owned()))
+        }
     };
     let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| "carpeta no válida".to_owned())?;
     let parent = repo.parent().ok_or_else(|| "el repositorio no puede estar en la raíz de un disco".to_owned())?;
@@ -96,10 +135,6 @@ pub fn plan(runner: &dyn Runner, repo: &Path, slug: &str, shortid: &str) -> Resu
     if exists_at_all(&path) { return Err(format!("ya existe la carpeta de la misión «{slug}»; no la toco")); }
     let branch = format!("aether/{slug}-{shortid}");
     if branch_tip(runner, &repo, &branch).is_some() { return Err(format!("ya existe la rama {branch}")); }
-    let source_branch = match git(runner, &repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
-        Ok((0, out)) => out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_owned),
-        _ => None,
-    };
     Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch })
 }
 
