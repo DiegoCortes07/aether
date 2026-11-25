@@ -325,13 +325,13 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
 }
 
 #[test]
-fn a_dangerous_card_asks_for_its_phrase_and_its_keys_take_only_n() {
+fn a_dangerous_card_names_button_1_and_its_phrase_and_a_plain_yes_keeps_it_open() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     ask(&fake, &tx, &["borra archivos"], crate::collector::now_ms() + 60_000);
     panel.poll();
     assert_eq!(panel.question_keys(), Question::Danger);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO") && all.contains("─●─  1  Escribir la frase   ─●─  2  No") && !all.contains("Sí"), "{all}");
+    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains("─●─  1  Autorizar   ─●─  2  No") && !all.contains("Sí"), "{all}");
     // A plain «sí» typed to it keeps it open in the engine: once that turn ends the card is open again.
     assert_eq!(panel.submit("sí"), Submit::Sent);
     assert_eq!(panel.log().card(), Card::Closed);
@@ -2712,21 +2712,21 @@ fn an_open_card_offers_its_three_buttons_and_an_answer_keeps_its_button_lit() {
 }
 
 #[test]
-fn no_button_of_a_dangerous_card_authorizes_it() {
-    // S1a: «no key or click ever authorizes a dangerous action»: the phrase is typed by the user.
+fn only_the_first_button_of_a_dangerous_card_authorizes_it_by_sending_its_phrase() {
+    // The user's press of «Autorizar» says the phrase for them; the engine still asks for it, so «sí» authorizes nothing.
     let (fake, tx, mut panel) = fixture(vec![], false);
     ask(&fake, &tx, &["borra archivos"], crate::collector::now_ms() + 60_000);
     panel.poll();
-    assert_eq!(panel.choices(), [Choice::Focus, sends("no")], "«Escribir la frase» only focuses the input");
+    assert_eq!(panel.choices(), [sends(crate::assistant::policy::MAX_PHRASE), sends("no")], "«Autorizar» sends the phrase the engine requires");
     let all = all_text(120, 40, &panel);
-    assert!(all.contains("escribe la frase de confirmación AUTORIZO PELIGRO") && all.contains("─●─  1  Escribir la frase   ─●─  2  No"), "{all}");
+    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains("─●─  1  Autorizar   ─●─  2  No"), "{all}");
     assert!(!all.contains(" 3 ") && !all.contains("Otra respuesta"), "two buttons, numbered 1 and 2: {all}");
     // A plain «sí» lights nothing and the engine keeps the question: the card opens again, its buttons too.
     assert_eq!(panel.submit("sí"), Submit::Sent);
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!((panel.log().card(), answered(&panel), panel.choices()), (Card::Keys, None, vec![Choice::Focus, sends("no")]));
-    // The phrase, typed: its button is the one that stays lit.
+    assert_eq!((panel.log().card(), answered(&panel), panel.choices()), (Card::Keys, None, vec![sends(crate::assistant::policy::MAX_PHRASE), sends("no")]));
+    // The phrase, typed or sent by its button: that button is the one that stays lit.
     assert_eq!(panel.submit(crate::assistant::policy::MAX_PHRASE), Submit::Sent);
     *fake.question.lock().unwrap() = None;
     fake.release.send(Ok(())).unwrap();

@@ -55,6 +55,15 @@ agent: consoles still require the exact current active AgentRun session/run pair
 Linked-agent ownership and confirmation policy remain unchanged. A visible process
 does not prove task delivery or requested-profile acknowledgement.
 
+A message is two guarded writes: the text, then Enter. Enter does not follow the text
+in the same burst, because an agent's input reads that as one paste, where Enter is a
+line break and nothing is sent (the text stayed typed in Claude Code's input). The
+run watches the terminal for the text (`assistant/actions/echo.rs`, up to 3 s) and
+presses Enter 300 ms after it shows, or after the whole watch when it never shows (a
+menu that takes one key). Both writes keep their owner check, and nothing is typed
+twice. `assistant/actions/message_live.rs` runs this against a real agent
+(`AETHER_LIVE_AGENT=claude|codex|gentle-shell|agy`, ignored by default).
+
 ## A task is required before launch
 
 This applies to AETHER's own launches: the model's `start_agent` and `dispatch_mission` calls require the user's task. If the user only asks for a worktree or an agent, AETHER must ask **«¿Qué tarea quieres que haga el agente?»**, wait, and never invent a task or use setup itself as the assignment. Missing, empty or whitespace-only tool tasks return that same clarification before any launch confirmation, worktree, terminal, task delivery or launch audit entry exists. There is no pending launch for a later “sí” to approve. After the user supplies the task, the normal tool and confirmation flow applies.
@@ -242,6 +251,39 @@ cannot be used as asked no longer fails: the choice opens with nothing preselect
 el modelo …», «el perfil … no existe …»). A model named with no program resolves its program first, including a
 `provider/model` of Gentle Shell's catalog (`antigravity/gemini-4-neon` is a Gentle Shell launch). Without the choice
 (the desktop) the same request is still refused with its reason: nothing is launched on a guess.
+
+## What a reply leaves behind a question (the queue)
+
+One question is open at a time, so a model turn ends on the first call that asks. What that reply still had to do is
+kept behind the question (`src-tauri/src/aether/backlog.rs`), not dropped:
+
+- **What it keeps.** The user's request of that turn and the profile it was bound to; the action calls that came after
+  the call that asked, in the reply's order (read-only calls are not kept; at most 8 are queued, and the ones past
+  them are named to the model when it goes on with the request); and the actions the turn had left refused (a launch
+  refused for its folder before `add_root` asked), never a security block.
+- **When it runs.** Once the question is answered and gone: by a «no» (it cancels only the task it answers), or by a
+  yes or the exact phrase that went through, whether the action ran or failed. Not after the question ran out (60 s): a
+  late answer does nothing, the queue is dropped with it and the model reads what was left. Not while
+  the question stays open (a plain yes to a dangerous one, a spoken yes that is not accepted, a launch choice still to
+  make). Each queued call then goes through the same path as a call of a turn: plan mode, the bound profile, the
+  mediation against the original request, its live row, its own confirmation and its audit row. A call that returns a
+  result adds one line to the reply; the first one that asks stops the queue, its question is added as «Siguiente
+  encargo (N de M): …» and the rest waits behind it. Being queued authorizes nothing.
+- **Going back to a refused action.** When nothing is queued any more, the answer was a yes whose action ran, and the
+  turn had left something undone, the model gets one continuation of the original request (three steps at most), with
+  what was confirmed and what stood refused in front of it. That is how «crea un agente en esa carpeta» goes on after
+  the yes to `add_root`. A «no», an expiry or a failed action gives no continuation. After a confirmed edit the model's
+  own step already follows: what waited goes to that step as results and the model calls it again, so nothing is
+  dispatched twice.
+- **What cancels it.** «parar todo», `forget`, a new or compacted conversation and a new model turn drop it. An answer
+  to a question that ran out drops it too, with a note for the model. A message
+  that is neither yes nor no closes the question as before, runs nothing queued, and adds a note for the model with
+  the tasks that were left, so it can offer them again. The queue belongs to the question it was kept behind: when
+  that question is dropped without an answer (Esc, plan mode, a typed command that asks something else), the answer to
+  any later question never runs it.
+
+What the user reads after an answer: the reply to the answered task exactly as before, then a line per queued call
+that ran, then the next question. A turn with nothing queued and nothing refused replies as it always did.
 
 ## Refusals
 

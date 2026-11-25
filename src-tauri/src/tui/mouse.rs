@@ -14,7 +14,7 @@
 //! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
 //!    chat `WHEEL_LINES` rows per notch. One exception (chat-decision-selector S2b, `act_choosing`): a click on a button
 //!    of the chat's open selector chooses it, whatever the focus: `Submit` of what the button sends, exactly as its
-//!    digit does (keys rule 25), or, for a button that only focuses the input («Otra respuesta», «Escribir la frase»),
+//!    digit does (keys rule 25), or, for a button that only focuses the input («Otra respuesta»),
 //!    the focus as before. Rules 2 and 3 still come first: nothing drawn over a button lets a click through to it.
 //! 5. Radar: a click on the row of a session or of a listed sub-agent picks that line; on a project name it
 //!    picks and folds it; on an empty cell it does nothing. The rows are those of the last frame (`radar_view`, the

@@ -28,6 +28,7 @@ const MAX_PROJECTS: usize = 8;
 const AUDIT_PAYLOAD_CHARS: usize = 2_000;
 
 pub mod launch;
+pub(crate) mod echo;
 pub(crate) mod folders;
 
 pub const ACTION_WRITE: &str = "term_write";
@@ -581,7 +582,7 @@ impl Registry {
             if !auto.confirm_only && !ask_first && self.auto_eligible(&plan, &danger, &auto.settings) && Self::within(&plan, auto.only_sessions, auto.waiting) && self.take_auto_slot(matches!(plan, Plan::Kill { .. }), now) {
                 let record = entry(&proposal, &audit_target, now, false, "pending");
                 if memory.audit_insert(&record).is_ok() {
-                    let result = run(&plan, term, auto.waiting);
+                    let result = run(&plan, term, auto.waiting, echo::Pace::of_run());
                     let ok = result.is_ok();
                     let _ = memory.audit_update_status(&record.id, if ok { "auto_ok" } else { "auto_failed" });
                     let (message, spawned) = match result { Ok(d) => (d.message, d.spawned), Err(m) => (m, None) };
@@ -700,7 +701,7 @@ impl Registry {
         };
         let audit = entry(&stored.proposal, &stored.audit_target, now, true, "pending");
         memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
-        let result = run(&stored.plan, term, waiting);
+        let result = run(&stored.plan, term, waiting, echo::Pace::of_run());
         let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
         let _ = memory.audit_update_status(&audit.id, status);
         match result {
@@ -727,7 +728,7 @@ fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> 
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
 
-fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, String> {
+fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) -> Result<Done, String> {
     let said = |m: &str| Done { message: m.to_owned(), spawned: None };
     match plan {
         Plan::Write { hosted_id, owner, text } => {
@@ -736,11 +737,15 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, St
             if current.as_ref().and_then(|t| t.owner.as_ref()) != Some(owner) {
                 return Err("La terminal ya no pertenece a ese agente o terminó; no se envió nada".into());
             }
+            let before = echo::screen(term, hosted_id);
             term.write_guarded(hosted_id, text.as_bytes(), owner).map_err(|e| match e.code.as_str() {
                 // Nothing was typed: the Gentle Shell profile this terminal was launched with is not confirmed.
                 "profile_unconfirmed" => PROFILE_HELD.to_owned(),
                 _ => "El agente ya no acepta el mensaje; no se envió".to_owned(),
             })?;
+            // Enter in the same burst as the text is read as a line of a paste and sends nothing: it waits for the
+            // input to show the text. It follows either way, as it always did.
+            echo::settled(term, hosted_id, &before, text, pace);
             term.write_guarded(hosted_id, b"\r", owner).map_err(|_| "El mensaje se escribió pero no se pudo enviar con Enter".to_owned())?;
             Ok(said("Mensaje enviado."))
         }
@@ -810,3 +815,5 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String]) -> Result<Done, St
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod message_live;

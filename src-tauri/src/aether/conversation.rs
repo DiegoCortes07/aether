@@ -126,7 +126,8 @@ impl Aether {
     }
 
     /// `/reset`: a new, empty conversation of the family becomes the current one. The old one stays stored and listed;
-    /// a pending question is dropped (its token can never run afterwards). Refused while a turn runs.
+    /// a pending question is dropped (its token can never run afterwards), with the tasks queued behind it. Refused
+    /// while a turn runs.
     pub fn new_conversation(&self) -> Result<Conversation, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         let bound = self.bound()?;
@@ -134,6 +135,7 @@ impl Aether {
         let id = fresh_id(&memory, &bound.family);
         memory.conversation_create(&id, None, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
         self.drop_pending();
+        self.drop_backlog();
         self.set_current(&id);
         drop(_turn);
         self.current_conversation()
@@ -304,6 +306,7 @@ impl Aether {
         let id = fresh_id(&memory, &bound.family);
         memory.conversation_create(&id, Some(("aether", &first)), crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
         self.drop_pending();
+        self.drop_backlog();
         self.set_current(&id);
         drop(_turn);
         let turns = memory.conversation_turns(&id, SHOWN_TURNS);

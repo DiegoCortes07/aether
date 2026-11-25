@@ -793,9 +793,9 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
     let words: Vec<&str> = text.iter().map(|row| row.trim()).collect();
-    assert_eq!(words[1..5], ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ escribe la frase de confirmación AUTORIZO PELIGRO"], "{text:?}");
+    assert_eq!(words[1..5], ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
     assert!(is_sky(&text[5], " ▌ "), "{text:?}");
-    assert_eq!(words[6..], ["▌ ─●─  1  Escribir la frase   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
+    assert_eq!(words[6..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
     assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
 }
 
@@ -1000,7 +1000,7 @@ fn the_buttons_of_the_open_selector_are_found_where_the_conversation_draws_them(
     assert!(drawn(&log, 100).1.is_empty(), "a card nobody opened has no buttons yet");
     log.set_card(Card::Keys);
     let (lines, spots) = drawn(&log, 100);
-    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, "─●─  1  Escribir la frase".to_owned()), (1, "─●─  2  No".to_owned())]);
+    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, "─●─  1  Autorizar".to_owned()), (1, "─●─  2  No".to_owned())]);
     log.set_card(Card::Closed);
     log.answer_card(Some(1));
     assert!(drawn(&log, 100).1.is_empty(), "an answered card takes no click");

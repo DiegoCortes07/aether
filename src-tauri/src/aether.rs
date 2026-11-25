@@ -285,6 +285,9 @@ struct Followup { task: String, /// Delivered without the user's yes in this cha
 
 mod launch_selection;
 mod open_question;
+mod backlog;
+#[cfg(test)]
+mod backlog_tests;
 pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
 
 enum Pending {
@@ -372,6 +375,9 @@ pub struct Aether {
     creates: Mutex<Vec<u64>>,
     turn: Mutex<()>,
     pending: Mutex<Option<Pending>>,
+    /// What the reply that asked the open question left to do after it (`backlog.rs`): its later action calls and the
+    /// actions its turn left refused.
+    backlog: Mutex<Option<backlog::Backlog>>,
     /// How the last questions closed (cancelled, denied, dropped, confirmed), for the model's next prompt.
     ledger: open_question::Ledger,
     select_launch_model: AtomicBool,
@@ -930,7 +936,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1042,10 +1048,11 @@ impl Aether {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
 
-    /// "Olvida lo que hablamos": drops the conversation and any pending question.
+    /// "Olvida lo que hablamos": drops the conversation, any pending question and what waited behind it.
     pub fn forget(&self) {
         self.launch_reset.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
+        self.drop_backlog();
         self.ledger.clear();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -1261,6 +1268,7 @@ impl Aether {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
+        self.drop_backlog();
         if let Some(m) = self.assistant.memory() {
             let mut s = m.settings();
             if s.enabled { s.enabled = false; let _ = m.set_settings(&s, crate::collector::now_ms()); }
@@ -1378,6 +1386,8 @@ impl Aether {
         engine: &crate::assistant::engine::EngineSnapshot,
     ) -> Option<String> {
         let now = crate::collector::now_ms();
+        // Which question this is, read before it leaves the slot: the backlog kept behind it goes on only with its answer.
+        let question = self.question_identity();
         let mut slot = self.pending.lock().unwrap();
         let mut pending = slot.take()?;
         let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
@@ -1392,6 +1402,10 @@ impl Aether {
             } else { parse_answer(user) }
         } else { parse_answer(user) };
         let mut already_spoken = false;
+        // Set once the question is answered and gone (a «no», or a yes that went through `run_pending`): whether what
+        // it confirmed ran, and what it was. Then, and only then, what waited behind it goes on (`resume_backlog`).
+        let mut resolved: Option<(bool, String)> = None;
+        let mut backlog: Option<backlog::Backlog> = None;
         let reply = match answer {
             Answer::Yes | Answer::Phrase if matches!(pending, Pending::Selection(_)) && now <= pending.expires_at() => {
                 let choose = if let Pending::Selection(s) = &pending { s.choose_text() } else { "" };
@@ -1424,12 +1438,18 @@ impl Aether {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
+                // What waited behind the question goes with it: nothing queued runs, and the model reads what was left.
+                self.close_backlog();
                 return None;
             }
             Answer::No => {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
                 self.note_closed("el usuario dijo «no»", &pending);
+                // A «no» cancels the task it answers, not the ones queued behind it. A question that ran out takes
+                // them with it: a late answer does nothing.
+                if now > pending.expires_at() { self.close_backlog(); } else { backlog = self.take_backlog(question.as_deref()); }
+                resolved = Some((false, String::new()));
                 "Cancelado. No hice nada.".to_owned()
             }
             Answer::Yes if !pending.danger().is_empty() => {
@@ -1446,7 +1466,14 @@ impl Aether {
                 let is_edit_op = matches!(&pending, Pending::Op { op: Op::Edit(_), .. });
                 let checked_project = match &pending { Pending::Op { op: Op::Run(run), .. } => Some(run.project.clone()), _ => None };
                 self.note_closed(if now > pending.expires_at() { "caducó (más de un minuto) sin confirmar y no se hizo" } else { "el usuario confirmó y se ejecutó" }, &pending);
-                let initial_reply = self.run_pending(pending, confirmation, now);
+                // Taken before anything runs: a model step below starts with nothing queued (`think_with_seed`). A
+                // question that ran out is not done and the user is told to ask again, so what waited behind it does not
+                // go on either: it is noted for the model.
+                if now > pending.expires_at() { self.close_backlog(); } else { backlog = self.take_backlog(question.as_deref()); }
+                let confirmed = if backlog.is_some() { pending.summary() } else { String::new() };
+                let mut ran = false;
+                let initial_reply = self.run_pending(pending, confirmation, now, &mut ran);
+                resolved = Some((ran, confirmed));
                 let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
                     .is_some_and(|(project, reason)| project == checked && *reason == edit::Reason::VerificationFailed));
                 if is_edit_op && initial_reply.starts_with("Hecho. ") {
@@ -1454,6 +1481,10 @@ impl Aether {
                         "tool: edit_file -> done: {}\n",
                         initial_reply.trim_start_matches("Hecho. ").trim()
                     );
+                    // The step after an edit is the model's own: what waited behind the edit's question goes to it as
+                    // results, and it calls again what is still needed (never dispatched here too, or it would run twice).
+                    let mut seeds = vec![seed];
+                    seeds.extend(backlog.as_ref().map(backlog::Backlog::handover).unwrap_or_default());
                     if let Ok(continued) = self.think_with_seed(
                         user,
                         user_limit,
@@ -1461,12 +1492,13 @@ impl Aether {
                         session_id,
                         engine,
                         None,
-                        vec![seed],
+                        seeds,
                         2,
                         true,
                         None,
                     ) {
                         already_spoken = true;
+                        backlog = None;
                         continued
                     } else {
                         initial_reply
@@ -1487,24 +1519,31 @@ impl Aether {
                 }
             }
         };
+        if let (Some((ran, confirmed)), Some(backlog)) = (resolved, backlog) {
+            let resume = backlog::Resume { head: reply, head_spoken: already_spoken, ran, confirmed, user_limit, history, session_id, engine, save_transcript };
+            return Some(self.resume_backlog(backlog, resume));
+        }
         if !already_spoken {
             self.speak_turn(&reply, true, save_transcript);
         }
         Some(reply)
     }
 
-    fn run_pending(&self, pending: Pending, confirmation: Option<&str>, now: u64) -> String {
+    /// Runs what the user confirmed and returns what to say about it. `ran` is set when it did run: not for a question
+    /// that ran out, a choice still to be made, or an action or operation that failed.
+    fn run_pending(&self, pending: Pending, confirmation: Option<&str>, now: u64, ran: &mut bool) -> String {
         if now > pending.expires_at() {
             if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
             return "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.".to_owned();
         }
-        if let Pending::LaunchApproval(_, inner) = pending { return self.run_pending(*inner, confirmation, now); }
+        if let Pending::LaunchApproval(_, inner) = pending { return self.run_pending(*inner, confirmation, now, ran); }
         self.state("actuando");
         match pending {
             Pending::LaunchApproval(..) => unreachable!(),
             Pending::Selection(s) => s.choose_text().into(),
             Pending::Action { token, proposal, then, .. } => match self.assistant.execute_user_approved(&token, &proposal, confirmation) {
                 Ok(out) => {
+                    *ran = true;
                     self.emit(AetherEvent::Tool { tool: proposal.action.clone(), ok: true, summary: clean(&proposal.title, 120) });
                     // A restarted mission agent runs in a new terminal: the mission follows it.
                     if let (crate::assistant::actions::ACTION_RESTART, Some(new)) = (proposal.action.as_str(), out.spawned.as_deref()) {
@@ -1526,6 +1565,7 @@ impl Aether {
             Pending::Op { op, .. } => {
                 let mut duration = None;
                 let result = self.run_op_measured(&op, true, &mut duration);
+                *ran = result.is_ok();
                 let argument = if self.turn_edits_frozen() { match &op {
                     Op::Edit(edit) if result.is_ok() => crate::persistence::autonomy_tools::metadata_path(&edit.project, &edit.rel_path).ok(),
                     Op::Run(run) => crate::persistence::autonomy_tools::check_label(&run.command).ok(),
@@ -1590,6 +1630,9 @@ impl Aether {
         delegation_only: Option<&Path>,
     ) -> Result<String, AssistantError> {
         let save_transcript = !engine.is_direct_api();
+        // A model turn starts with nothing queued: only the reply that asks the open question leaves a backlog. The
+        // failed-check continuation is not a turn of the user's request and leaves it alone.
+        if delegation_only.is_none() { self.drop_backlog(); }
         // The failed-check continuation may return a real approval question, but the caller
         // owns the final verification report. Never publish model prose on that path.
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else { self.finish_turn(text, save_transcript) };
@@ -1760,33 +1803,7 @@ impl Aether {
                 }
                 new_calls = true;
                 launch_called |= LAUNCH_TOOLS.contains(&call.tool.as_str());
-                // Plan mode (S14): a call that is not read-only is refused here, before any of its gates, its question
-                // or its audit row. The model's calls reach the tools only through this loop, so this cannot be bypassed;
-                // the user's typed commands (`run_direct`) do not come here.
-                let outcome = if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
-                    self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL)
-                } else if delegation_only.is_some_and(|expected| {
-                    call.tool != "dispatch_mission" || call.flag("no_task")
-                        || !self.git_folder_allowed(&call.text("repo"))
-                            .is_ok_and(|p| edit::paths::same_rel_path(&p, expected))
-                }) {
-                    self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado")
-                } else {
-                    let mut call = call.clone();
-                    let bound = profile.map_or(Ok(()), |name| profile_intent::bind(&mut call, name));
-                    match bound.and_then(|()| mediation::prepare(&mut call, user)) {
-                        Ok(()) => {
-                            self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
-                            *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
-                            let outcome = self.run_tool_recorded(&call, per_result.saturating_sub(128), Some(&mut sources));
-                            // A question that came without a card or a choice of its own still closes the call as waiting.
-                            if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
-                            *self.call_in_flight.lock().unwrap() = None;
-                            outcome
-                        }
-                        Err(why) => self.refuse_before_dispatch(&call.tool, &why),
-                    }
-                };
+                let outcome = self.dispatch_call(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources));
                 match outcome {
                     ToolOutcome::Result(mut text) => {
                         if call.tool == "session_read" { text = self.note_focus(call, user, session_id, text); }
@@ -1815,7 +1832,14 @@ impl Aether {
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
                         results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
                     },
-                    ToolOutcome::Ask(question) => return Ok(if delegation_only.is_some() { question } else { finish(&question) }),
+                    ToolOutcome::Ask(question) => {
+                        // The turn ends on the question. What the reply still asked for after this call, and what the
+                        // turn left refused, wait behind it (`backlog.rs`) instead of being dropped.
+                        if delegation_only.is_none() {
+                            self.keep_backlog(backlog::Backlog::after_ask(user, profile, call, &reply.calls[i + 1..], &unrun));
+                        }
+                        return Ok(if delegation_only.is_some() { question } else { finish(&question) });
+                    }
                 }
             }
             // Calls past the ones a step runs are never dropped in silence: the model is told which, so it can call them
@@ -1835,6 +1859,40 @@ impl Aether {
             }
         }
         Ok(finish("No llegué a una conclusión."))
+    }
+
+    /// One call of the model, through every gate a turn puts before a tool: plan mode, the failed check's
+    /// delegation-only rule, the profile the turn is bound to, the mediation of what is said to an agent (against
+    /// `user`, the request the call belongs to), its live row and its waiting row. The model's calls reach the tools
+    /// only through here, from the turn loop and from the queue behind a question (`backlog.rs`), so neither can skip
+    /// a gate and a queued call is refused, asked and audited exactly as inside its turn. The user's typed commands
+    /// (`run_direct`) do not come here.
+    fn dispatch_call(&self, call: &Call, user: &str, profile: Option<&str>, delegation_only: Option<&Path>, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
+        // Plan mode (S14): a call that is not read-only is refused before any of its gates, its question or its audit row.
+        if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
+            return self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL);
+        }
+        if delegation_only.is_some_and(|expected| {
+            call.tool != "dispatch_mission" || call.flag("no_task")
+                || !self.git_folder_allowed(&call.text("repo"))
+                    .is_ok_and(|p| edit::paths::same_rel_path(&p, expected))
+        }) {
+            return self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado");
+        }
+        let mut call = call.clone();
+        let bound = profile.map_or(Ok(()), |name| profile_intent::bind(&mut call, name));
+        match bound.and_then(|()| mediation::prepare(&mut call, user)) {
+            Ok(()) => {
+                self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
+                *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
+                let outcome = self.run_tool_recorded(&call, budget, sources);
+                // A question that came without a card or a choice of its own still closes the call as waiting.
+                if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
+                *self.call_in_flight.lock().unwrap() = None;
+                outcome
+            }
+            Err(why) => self.refuse_before_dispatch(&call.tool, &why),
+        }
     }
 
     /// Keeps the thread's focus (deep-session-audit S2). The first session a conversation reads is the one it is

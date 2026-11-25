@@ -1593,7 +1593,7 @@ impl Panel {
 
     /// Which button of the selector that waits now `text` chooses, if any (0 is the first). For a card it is what the
     /// words mean (`answer`): «sí» in any of its forms is «Sí», «no» is «No», and for a dangerous card only its phrase
-    /// is «Escribir la frase»: a plain yes answers nothing there. For an answer's options it is the label itself,
+    /// is «Autorizar»: a plain yes answers nothing there. For an answer's options it is the label itself,
     /// word for word. Anything else chooses none.
     fn chosen_button(&self, text: &str, answer: crate::aether::protocol::Answer) -> Option<usize> {
         use crate::aether::protocol::Answer;
@@ -1677,15 +1677,16 @@ impl Panel {
     /// empty when no selector takes a choice now.
     ///
     /// A card's buttons follow `question_keys`: only while no turn runs and the engine still holds that question.
-    /// «Sí» and «No» send the words `y` and `n` send; «Otra respuesta» only focuses the input, and so does «Escribir
-    /// la frase» of a dangerous card, which no key and no click ever authorizes. The options of an answer send their
+    /// «Sí» and «No» send the words `y` and `n` send; «Otra respuesta» only focuses the input. «Autorizar» of a
+    /// dangerous card sends its phrase: the engine still requires it, so nothing else authorizes one, and the press is
+    /// the user's own (a card takes keys and clicks only while the engine holds its question). The options of an answer send their
     /// label, and are offered only while no turn runs and no question of Radar's waits, drawn or not: a label is the
     /// model's text, and must never be what answers a confirmation.
     fn choices(&self) -> Vec<Choice> {
         let send = |text: &str| Choice::Send(text.to_owned());
         match self.question_keys() {
             Question::Plain => return vec![send("sí"), send("no"), Choice::Focus],
-            Question::Danger => return vec![Choice::Focus, send("no")],
+            Question::Danger => return vec![send(crate::assistant::policy::MAX_PHRASE), send("no")],
             Question::None => {}
         }
         if self.turn.is_some() || self.question_waits() {
