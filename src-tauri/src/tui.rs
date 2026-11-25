@@ -55,6 +55,8 @@ mod observer;
 mod root;
 #[cfg(all(test, windows))]
 mod e2e;
+#[cfg(all(test, windows))]
+mod perf;
 #[cfg(test)]
 mod preview;
 #[cfg(test)]
