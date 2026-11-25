@@ -411,6 +411,12 @@ impl Aether {
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.
     pub(in crate::aether) fn run_dispatch(&self, m: &MissionRequest) -> Result<String, String> {
         worktree::create(&*self.runner, &m.plan)?;
+        self.launch_mission_in_worktree(m, true)
+    }
+
+    /// Launches the approved mission's agent inside an already-created registered worktree.
+    /// When `cleanup_on_error` is true, removes the untouched worktree if launching fails.
+    pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
@@ -432,6 +438,9 @@ impl Aether {
         let hosted = match spawned {
             Ok(hosted) => hosted,
             Err(why) => {
+                if !cleanup_on_error {
+                    return Err(format!("no pude lanzar el agente ({})", clean(&why, 400)));
+                }
                 let undo = match worktree::remove(&*self.runner, &m.plan) { Ok(()) => "deshice el worktree".to_owned(), Err(e) => format!("el worktree se conservó: {e}") };
                 return Err(format!("no pude lanzar el agente ({}); {undo}", clean(&why, 400)));
             }
