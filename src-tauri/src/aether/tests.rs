@@ -3470,6 +3470,20 @@ fn json_that_starts_with_tool_arguments_is_retried_too() {
     assert_no_raw_markup(&r, &reply);
 }
 
+/// 2026-11-25 (`anthropic-api`, Haiku 5.5): «<notice>» and «<<<Invalid JSON.>>>» were shown as the answer to a launch
+/// request, and the user had to ask again.
+#[test]
+fn a_reply_of_the_models_own_tags_is_retried_once_and_never_shown() {
+    let r = rig(&["<notice>\n\n<<<Invalid JSON.>>>", r#"{"say":"Todo en orden."}"#], none());
+    let reply = r.aether.say("¿cómo va el repo?").unwrap().reply;
+    assert!(reply.starts_with("Todo en orden."), "{reply}");
+    let p = r.prompts();
+    assert_eq!(p.len(), 2, "one retry, no more");
+    assert_eq!(p[1], format!("{}{}", p[0], NO_NATIVE_TOOLS), "the retry is the same prompt plus the reminder");
+    let shown = r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, .. } if text.contains("notice") || text.contains("Invalid JSON")));
+    assert!(!shown && !reply.contains("Invalid JSON"), "the model's own tags reached the chat: {reply}");
+}
+
 #[test]
 fn persistent_native_markup_degrades_to_a_clean_fallback() {
     let r = rig(&[DSML_LEAK, "<｜DSML｜invoke name=\"git_status\">"], none());

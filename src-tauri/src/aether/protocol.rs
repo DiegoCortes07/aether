@@ -103,6 +103,9 @@ const TOOL_TAGS: &[&str] = &["<tool_call>", "<function_calls>"];
 /// anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
 /// any of these is still an answer (`parse_reply` keeps it), and so is a broken object that starts with a key of the
 /// envelope itself (`say`, `calls`, or the `options` of a final answer).
+///
+/// A reply with no envelope that opens with a tag of the model's own is markup in place of the answer as well
+/// (`opens_with_own_tag`): it is asked again like the rest, never shown.
 pub fn leaked_native_tools(response: &str) -> bool {
     if DSML_MARKERS.iter().any(|m| response.contains(m)) { return true; }
     let payload = crate::assistant::json_payload(response);
@@ -111,8 +114,19 @@ pub fn leaked_native_tools(response: &str) -> bool {
         let outside = response.replacen(payload, "", 1);
         return TOOL_TAGS.iter().any(|m| outside.contains(m));
     }
-    if TOOL_TAGS.iter().any(|m| response.contains(m)) { return true; }
+    if TOOL_TAGS.iter().any(|m| response.contains(m)) || opens_with_own_tag(response) { return true; }
     first_key(response).is_some_and(|key| !["say", "calls", "options"].contains(&key))
+}
+
+/// The reply starts with an opening tag (`<notice>`, `<response>`, `<answer lang="es">`): the model wrapped its output
+/// in markup of its own instead of writing the envelope (2026-11-25, Haiku 5.5 through `anthropic-api`: «<notice>»
+/// and then «<<<Invalid JSON.>>>»). A `<` that opens no tag («< 3 agentes», «<<<») is prose.
+fn opens_with_own_tag(response: &str) -> bool {
+    let Some(rest) = response.trim_start().strip_prefix('<') else { return false };
+    if !rest.starts_with(|c: char| c.is_ascii_alphabetic()) { return false; }
+    let name = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))).unwrap_or(rest.len());
+    // The name ends the tag, or its attributes do on the same line.
+    rest[name..].lines().next().is_some_and(|after| after.starts_with('>') || (after.starts_with(char::is_whitespace) && after.contains('>')))
 }
 
 /// The first key of a reply that is a JSON object (after an optional ```json fence), if it is one.
@@ -447,6 +461,32 @@ mod tests {
             "```json\n{\"args\":[\"log\",\"-n\",\"5\"]}\n```",
         ] {
             assert!(leaked_native_tools(leak), "not caught: {leak}");
+        }
+    }
+
+    /// 2026-11-25, `anthropic-api` with Haiku 5.5: asked to launch an agent, the model answered
+    /// «<notice>», a blank line, «<<<Invalid JSON.>>>», and the chat showed that as its answer.
+    #[test]
+    fn a_reply_that_opens_with_a_tag_of_the_models_own_instead_of_the_envelope_is_a_leak() {
+        for leak in [
+            "<notice>\n\n<<<Invalid JSON.>>>",
+            "  <notice>\n<<<Invalid JSON.>>>\n</notice>",
+            "<response>Hola</response>",
+            "<thinking>El usuario pide un agente.</thinking>\nVoy a lanzarlo.",
+            "<answer lang=\"es\">Hola</answer>",
+        ] {
+            assert!(leaked_native_tools(leak), "not caught: {leak}");
+        }
+        for fine in [
+            r#"{"say":"<notice> es una etiqueta que no existe en HTML."}"#,
+            "<notice>\n{\"say\":\"Hola\",\"calls\":[]}",
+            "La etiqueta <notice> no existe en HTML.",
+            "< 3 agentes trabajan ahora.",
+            "<3",
+            "<<<Invalid JSON.>>>",
+            "<",
+        ] {
+            assert!(!leaked_native_tools(fine), "flagged by mistake: {fine}");
         }
     }
 

@@ -18,7 +18,10 @@ El cliente valida `PROTOCOL_VERSION` tanto en `host.json` como en la respuesta d
 
 - **Versión coincidente**: se conecta normalmente.
 - **Versión distinta sin terminales activas** (`list` con 0 sesiones vivas, cliente normal): pide al host antiguo `shutdown` de forma limpia (el propio host rechaza con `busy` si alguna sesión arrancó en el medio) y lanza un host nuevo con la versión actual.
-- **Versión distinta con terminales activas** (o vista de solo lectura `existing`): **nunca mata ni cierra terminales activas** ni reutiliza el host en silencio; devuelve `host_outdated` avisando de la incompatibilidad de protocolo y del número de terminales activas para que el usuario decida cuándo cerrarlas.
+- **Versión anterior que el cliente todavía entiende** (de `MIN_HOST_PROTOCOL` a `PROTOCOL_VERSION - 1`) **con terminales activas** (o vista `existing`): el cliente **se une** al host para que esas terminales sigan a la vista y se puedan abrir, escribir y cerrar (`list`, `attach`, `write`, `kill`…). **Nunca las mata ni cierra el host**, y **no inicia nada nuevo en él**: `spawn` y `spawn_launch` devuelven `host_outdated` con la versión del host y cuántas terminales siguen activas. Cuando la última termina o se cierra, el siguiente inicio le pide `shutdown` y lanza un host nuevo. `term_host_running` también da `true` para ese host.
+- **Versión que el cliente no entiende** (posterior a la suya, o anterior a `MIN_HOST_PROTOCOL`) con terminales activas: no se conecta ni lo cierra; toda operación devuelve `host_outdated` con el aviso de incompatibilidad y el número de terminales activas.
+
+`MIN_HOST_PROTOCOL` es 1 porque la v2 no cambió ningún mensaje: solo empezó a comprobar la versión. Negarse a conectar con un host v1 ocupado (2026-11-25) dejaba sus terminales fuera de la lista y sin forma de cerrarlas desde AETHER, mientras cada inicio pedía cerrarlas. Un cambio que sí rompa los mensajes sube `MIN_HOST_PROTOCOL` junto con `PROTOCOL_VERSION`.
 
 ## Entrega de la tarea inicial
 
@@ -327,7 +330,7 @@ Hay dos comandos más en `lib.rs`:
 
 | Comando | Resultado |
 |---------|-----------|
-| `term_host_running` | `true` cuando este cliente está conectado, o un hello autenticado con token coincide con el PID y la versión de protocolo de `host.json` (plazo total de 300 ms). Un puerto en escucha no relacionado no basta. Nunca inicia un host. |
+| `term_host_running` | `true` cuando este cliente está conectado, o un hello autenticado con token coincide con el PID de `host.json` y trae una versión de protocolo que este cliente entiende (plazo total de 300 ms). Un puerto en escucha no relacionado no basta. Nunca inicia un host. |
 | `term_sessions` | Igual que `term_list`, y le pide al vigilante de Pi que reproduzca el historial anterior de cada sesión vinculada (ver abajo). La interfaz lista a través de este. |
 
 Reproducción del historial: una sesión de Gentle Shell que siguió ejecutándose mientras Radar estaba cerrado tiene un archivo de sesión

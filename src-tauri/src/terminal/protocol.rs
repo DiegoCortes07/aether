@@ -23,6 +23,13 @@ pub const OUTPUT_CHUNK: usize = 64 * 1024;
 pub const OUTPUT_INTERVAL_MS: u64 = 16;
 /// Protocol version written to `host.json` and returned by `hello`.
 pub const PROTOCOL_VERSION: u32 = 2;
+/// Oldest host protocol whose messages this client still reads and writes. v2 changed no message, it only made the
+/// version checked, so a v1 host is understood. A busy host from here up to `PROTOCOL_VERSION - 1` is joined to show
+/// and close its terminals, and nothing new starts in it; a change that breaks messages raises this with the version.
+pub const MIN_HOST_PROTOCOL: u32 = 1;
+
+/// A host of an earlier protocol this client still understands (`MIN_HOST_PROTOCOL`).
+pub fn older_host(version: u32) -> bool { (MIN_HOST_PROTOCOL..PROTOCOL_VERSION).contains(&version) }
 
 /// A protocol error with a short, fixed message (never raw OS or child output).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,8 +56,8 @@ impl TermError {
     pub fn host_protocol_mismatch(host_version: u32, expected_version: u32, active_terminals: Option<usize>) -> Self {
         let message = match active_terminals {
             Some(n) if n > 0 => format!(
-                "El host de terminales es de una versión anterior o incompatible (protocolo v{host_version}, esperado v{expected_version}) y tiene {n} {} activa(s); no se cerró para no interrumpirlas. Ciérralas o reinicia el host para iniciar uno nuevo",
-                if n == 1 { "terminal" } else { "terminales" }
+                "El host de terminales es de una versión anterior o incompatible (protocolo v{host_version}, esperado v{expected_version}) y tiene {n} {}; no se cerró para no interrumpirlas. Cuando terminen o las cierres, AETHER iniciará uno nuevo",
+                if n == 1 { "terminal activa" } else { "terminales activas" }
             ),
             _ => format!(
                 "El host de terminales es de una versión anterior o incompatible (protocolo v{host_version}, esperado v{expected_version}); ciérralo para que AETHER inicie uno nuevo"

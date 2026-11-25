@@ -97,6 +97,8 @@ struct Conn {
     port: u16,
     /// The host's `HOST_BUILD_ID` from `hello`; `None` for a host built before it reported one.
     build: Option<String>,
+    /// The host's protocol: `PROTOCOL_VERSION`, or an older one this client still understands (`protocol::older_host`).
+    version: u32,
 }
 
 enum CallError {
@@ -198,6 +200,7 @@ impl TerminalClient {
         if let Some(resume) = resume {
             fields["resume"] = json!(resume);
         }
+        self.inner.leave_older_host()?;
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
@@ -328,6 +331,12 @@ fn count_active_terminals(writer: &mut TcpStream, reader: &mut BufReader<TcpStre
     Some(sessions.iter().filter(|s| s.get("alive").and_then(Value::as_bool) == Some(true)).count())
 }
 
+/// How many terminals of the connected host still run; `None` when it did not say.
+fn live_terminals(conn: &Conn) -> Option<usize> {
+    let sessions: Vec<SessionInfo> = parse(conn.call("list", json!({}), REQUEST_TIMEOUT).ok()?).ok()?;
+    Some(sessions.iter().filter(|s| s.alive).count())
+}
+
 impl Inner {
     fn request(self: &Arc<Self>, op: &str, fields: Value, timeout: Duration) -> Result<Value, TermError> {
         let conn = self.connection()?;
@@ -373,13 +382,26 @@ impl Inner {
     /// Before a launch: a host from another build (`HOST_BUILD_ID`) would start the program its own way (its argv, its
     /// Gentle Shell extension and handoff), so it is replaced while it runs no session. A host that still runs some is
     /// kept, unless `required` (a choice only the current build applies): then the launch is refused with `host_stale`.
+    ///
+    /// A host of an older protocol was joined only to show and close its terminals: nothing starts in it, whatever
+    /// the launch. Busy, the launch is refused with `host_outdated` and how many terminals it still runs.
     fn ensure_current_host(self: &Arc<Self>, required: bool) -> Result<(), TermError> {
         let conn = self.connection()?;
-        if conn.build.as_deref() == Some(super::HOST_BUILD_ID) || self.existing_only {
+        let older = conn.version != PROTOCOL_VERSION;
+        let outdated = |live: Option<usize>| TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live);
+        if older {
+            let live = live_terminals(&conn);
+            // A view never replaces a host, and a host that runs terminals is never asked to exit.
+            if self.existing_only || live != Some(0) {
+                return Err(outdated(live));
+            }
+        } else if conn.build.as_deref() == Some(super::HOST_BUILD_ID) || self.existing_only {
             return Ok(());
         }
         match conn.call("shutdown", json!({}), REQUEST_TIMEOUT) {
             Ok(_) | Err(CallError::NotSent) => {}
+            // A terminal started in it since the count.
+            Err(CallError::Failed(err)) if err.code == "busy" && older => return Err(outdated(None)),
             Err(CallError::Failed(err)) if err.code == "busy" => return if required { Err(TermError::host_stale()) } else { Ok(()) },
             Err(CallError::Failed(err)) => return Err(err),
         }
@@ -392,7 +414,16 @@ impl Inner {
             std::thread::sleep(Duration::from_millis(50));
         }
         let fresh = self.connection()?;
+        if fresh.version != PROTOCOL_VERSION {
+            return Err(TermError::host_protocol_mismatch(fresh.version, PROTOCOL_VERSION, live_terminals(&fresh)));
+        }
         if fresh.build.as_deref() == Some(super::HOST_BUILD_ID) || !required { Ok(()) } else { Err(TermError::host_stale()) }
+    }
+
+    /// Before a plain start, which any host of the current protocol may run: a joined host of an older protocol is
+    /// replaced while it runs no terminal, and refuses the start while it does (`ensure_current_host`).
+    fn leave_older_host(self: &Arc<Self>) -> Result<(), TermError> {
+        if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_current_host(false) }
     }
 
     fn connect_or_start(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
@@ -421,7 +452,9 @@ impl Inner {
     }
 
     /// Connects, authenticates and enforces `PROTOCOL_VERSION`.
-    /// Never silently reuses a mismatched host and never kills active terminals.
+    /// Never silently reuses a mismatched host and never kills active terminals: an idle one is asked to exit, a busy
+    /// one of an older protocol this client understands is joined so its terminals stay in reach (nothing new starts
+    /// in it: `ensure_current_host`), and any other is refused.
     fn open(self: &Arc<Self>, info: &HostInfo) -> OpenResult {
         let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
         let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return OpenResult::Retry };
@@ -439,9 +472,10 @@ impl Inner {
             return OpenResult::Retry;
         }
         let remote_version = reply["result"]["version"].as_u64().and_then(|v| u32::try_from(v).ok());
+        let mut version = PROTOCOL_VERSION;
         if info.version != PROTOCOL_VERSION || remote_version != Some(PROTOCOL_VERSION) {
             let reported = remote_version.unwrap_or(info.version);
-            let active = count_active_terminals(&mut writer, &mut reader);
+            let mut active = count_active_terminals(&mut writer, &mut reader);
             if !self.existing_only && active == Some(0) {
                 if let Some(shut) = handshake_rpc(&mut writer, &mut reader, 2, "shutdown") {
                     if shut.get("ok") == Some(&Value::Bool(true)) {
@@ -449,14 +483,15 @@ impl Inner {
                         std::thread::sleep(Duration::from_millis(250));
                         return OpenResult::Retry;
                     }
-                    if shut["error"]["code"].as_str() == Some("busy") {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        return OpenResult::Incompatible(TermError::host_protocol_mismatch(reported, PROTOCOL_VERSION, Some(1)));
-                    }
+                    // A terminal started in it since the count.
+                    if shut["error"]["code"].as_str() == Some("busy") { active = Some(1); }
                 }
             }
-            let _ = stream.shutdown(Shutdown::Both);
-            return OpenResult::Incompatible(TermError::host_protocol_mismatch(reported, PROTOCOL_VERSION, active));
+            if !protocol::older_host(reported) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return OpenResult::Incompatible(TermError::host_protocol_mismatch(reported, PROTOCOL_VERSION, active));
+            }
+            version = reported;
         }
         let host_pid = reply["result"]["pid"].as_u64().unwrap_or(info.pid as u64) as u32;
         let build = reply["result"]["build"].as_str().map(str::to_owned);
@@ -469,6 +504,7 @@ impl Inner {
             host_pid,
             port: info.port,
             build,
+            version,
         });
         let me = self.clone();
         let c = conn.clone();
@@ -541,7 +577,9 @@ fn to_event(msg: &Value) -> Option<TermEvent> {
 pub fn probe_host(info: &HostInfo) -> bool {
     let deadline = Instant::now() + Duration::from_millis(300);
     let remaining = || deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero());
-    if info.version != PROTOCOL_VERSION { return false; }
+    // A host of an older protocol this client understands is running too: it is joined, and its terminals are listed.
+    let understood = |version: u32| version == PROTOCOL_VERSION || protocol::older_host(version);
+    if !understood(info.version) { return false; }
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
     let Some(timeout) = remaining() else { return false };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else { return false };
@@ -562,7 +600,7 @@ pub fn probe_host(info: &HostInfo) -> bool {
     let Ok(reply) = serde_json::from_slice::<Value>(&bytes) else { return false };
     reply.get("rid") == Some(&json!(0)) && reply.get("ok") == Some(&json!(true))
         && reply["result"]["pid"] == json!(info.pid)
-        && reply["result"]["version"] == json!(PROTOCOL_VERSION)
+        && reply["result"]["version"].as_u64().and_then(|v| u32::try_from(v).ok()).is_some_and(understood)
 }
 
 /// Name of the host copy for this executable build: changes whenever the exe does.
@@ -676,16 +714,18 @@ mod tests {
     #[test]
     fn probe_requires_authenticated_matching_hello_and_times_out() {
         use std::io::BufRead;
-        for (reply, expected) in [
-            (Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), true),
-            (Some(json!({"rid":0,"ok":true,"result":{"pid":43,"version":PROTOCOL_VERSION}})), false),
-            (Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION+1}})), false),
-            (Some(json!({"rid":1,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), false),
-            (Some(json!({"rid":0,"ok":false})), false),
-            (None, false),
+        for (written, reply, expected) in [
+            (PROTOCOL_VERSION, Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), true),
+            // An older host this client still speaks to is running: its terminals are listed.
+            (PROTOCOL_VERSION - 1, Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION-1}})), true),
+            (PROTOCOL_VERSION, Some(json!({"rid":0,"ok":true,"result":{"pid":43,"version":PROTOCOL_VERSION}})), false),
+            (PROTOCOL_VERSION, Some(json!({"rid":0,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION+1}})), false),
+            (PROTOCOL_VERSION, Some(json!({"rid":1,"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})), false),
+            (PROTOCOL_VERSION, Some(json!({"rid":0,"ok":false})), false),
+            (PROTOCOL_VERSION, None, false),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let info = HostInfo { pid: 42, port: listener.local_addr().unwrap().port(), token: "test-token".into(), version: PROTOCOL_VERSION };
+            let info = HostInfo { pid: 42, port: listener.local_addr().unwrap().port(), token: "test-token".into(), version: written };
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
@@ -933,6 +973,7 @@ mod tests {
                 let reply = match op.as_str() {
                     "hello" => json!({"rid": rid, "ok": true, "result": {"pid": 4242, "version": hello_version}}),
                     "list" => json!({"rid": rid, "ok": true, "result": sessions}),
+                    "kill" => json!({"rid": rid, "ok": true, "result": null}),
                     "shutdown" => {
                         if remove_host_on_shutdown {
                             let _ = std::fs::remove_file(&host_path);
@@ -943,29 +984,78 @@ mod tests {
                     }
                     _ => json!({"rid": rid, "ok": false, "error": TermError::bad_request()}),
                 };
+                // A host that refused to exit keeps serving.
+                let exited = op == "shutdown" && reply["ok"] == json!(true);
                 if writeln!(stream, "{reply}").is_err() { break; }
-                if op == "shutdown" { break; }
+                if exited { break; }
             }
         });
         (ops, handle)
     }
 
-    #[test]
-    fn old_host_with_active_terminals_is_refused_with_warning_and_not_killed() {
-        let dir = std::env::temp_dir().join(format!("radar-term-old-busy-{}", uuid::Uuid::new_v4()));
-        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
-        let active = json!([{
+    fn one_live_terminal() -> Value {
+        json!([{
             "id": "s1", "program": "claude", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
             "startedMs": 5, "alive": true, "exitCode": null
-        }]);
-        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, active, None, false);
+        }])
+    }
+
+    fn refuses_to_exit() -> Option<Value> { Some(json!({"ok": false, "error": TermError::busy()})) }
+
+    /// 2026-11-25: a host left from before the protocol went from v1 to v2 ran four agents, and the new AETHER refused
+    /// to connect to it: its terminals were not listed and could not be closed, while every launch asked to close them.
+    #[test]
+    fn a_busy_host_of_an_older_protocol_is_joined_so_its_terminals_are_listed_and_can_be_closed() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-busy-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION - 1;
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, one_live_terminal(), refuses_to_exit(), false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let sessions = client.list().unwrap();
+        assert_eq!(sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1"]);
+        let seen = ops.lock().unwrap().clone();
+        assert!(!seen.iter().any(|op| op == "shutdown" || op == "kill"), "joining never ends a terminal or its host: {seen:?}");
+        client.kill("s1").unwrap();
+        client.close();
+        let _ = server.join();
+        assert!(ops.lock().unwrap().iter().any(|op| op == "kill"), "the user's own close reaches the old host");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_new_starts_in_a_busy_host_of_an_older_protocol_and_the_refusal_counts_its_terminals() {
+        let dir = std::env::temp_dir().join(format!("radar-term-old-spawn-{}", uuid::Uuid::new_v4()));
+        let old_ver = PROTOCOL_VERSION - 1;
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, one_live_terminal(), refuses_to_exit(), false);
+        let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
+        let client = TerminalClient::new(cfg, Arc::new(|_| {}));
+        let plain = client.spawn("claude", "C:\\w", None, 80, 24).unwrap_err();
+        let with_model = client.spawn_launch("codex", "C:\\w", None, None, &chosen(Some("gpt-6"), None), 80, 24).unwrap_err();
+        let with_profile = client.spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &chosen(None, Some("solo-gemini")), 80, 24).unwrap_err();
+        client.close();
+        let _ = server.join();
+        for err in [plain, with_model, with_profile] {
+            assert_eq!(err.code, "host_outdated", "{err:?}");
+            assert!(err.message.contains(&format!("protocolo v{old_ver}, esperado v{PROTOCOL_VERSION}")), "{}", err.message);
+            assert!(err.message.contains("1 terminal activa"), "{}", err.message);
+        }
+        let seen = ops.lock().unwrap().clone();
+        assert!(!seen.iter().any(|op| ["spawn", "spawn_launch", "shutdown", "kill"].contains(&op.as_str())), "{seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_host_of_a_protocol_this_client_does_not_speak_is_refused_with_a_warning_and_not_killed() {
+        let dir = std::env::temp_dir().join(format!("radar-term-newer-busy-{}", uuid::Uuid::new_v4()));
+        let newer = PROTOCOL_VERSION + 1;
+        let (ops, server) = spawn_mock_host(&dir, newer, newer, one_live_terminal(), None, false);
         let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
         let client = TerminalClient::new(cfg, Arc::new(|_| {}));
         let err = client.list().unwrap_err();
         client.close();
         let _ = server.join();
-        assert_eq!(err.code, "host_outdated", "must refuse stale protocol host, got: {err:?}");
-        assert!(err.message.contains("activa"), "must warn about active terminals: {}", err.message);
+        assert_eq!(err.code, "host_outdated", "must refuse a host it cannot talk to, got: {err:?}");
+        assert!(err.message.contains("1 terminal activa"), "must warn about active terminals: {}", err.message);
         let seen = ops.lock().unwrap().clone();
         assert!(!seen.iter().any(|op| op == "shutdown" || op == "kill"), "must never kill or shut down active terminals: {seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -988,55 +1078,55 @@ mod tests {
     }
 
     #[test]
-    fn old_host_that_becomes_busy_on_shutdown_reports_outdated_without_hanging() {
+    fn old_host_that_becomes_busy_on_shutdown_is_joined_without_hanging_and_starts_nothing() {
         let dir = std::env::temp_dir().join(format!("radar-term-old-race-{}", uuid::Uuid::new_v4()));
-        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
-        let busy = json!({"ok": false, "error": TermError::busy()});
-        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), Some(busy), false);
+        let old_ver = PROTOCOL_VERSION - 1;
+        let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), refuses_to_exit(), false);
         let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
         let client = TerminalClient::new(cfg, Arc::new(|_| {}));
         let start = Instant::now();
-        let err = client.list().unwrap_err();
+        assert!(client.list().unwrap().is_empty());
+        assert!(start.elapsed() < Duration::from_secs(3), "must not spin until CONNECT_DEADLINE");
+        assert!(ops.lock().unwrap().iter().any(|op| op == "shutdown"), "an old host with no terminal is asked to exit");
+        let err = client.spawn("claude", "C:\\w", None, 80, 24).unwrap_err();
         client.close();
         let _ = server.join();
-        assert_eq!(err.code, "host_outdated", "busy shutdown must report host_outdated: {err:?}");
-        assert!(start.elapsed() < Duration::from_secs(3), "must not spin until CONNECT_DEADLINE");
-        assert!(ops.lock().unwrap().iter().any(|op| op == "shutdown"));
+        assert_eq!(err.code, "host_outdated", "a start in the old host is refused: {err:?}");
+        assert!(!ops.lock().unwrap().iter().any(|op| op == "spawn"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn existing_view_refuses_old_host_without_shutting_it_down() {
+    fn existing_view_joins_an_old_host_without_shutting_it_down() {
         let dir = std::env::temp_dir().join(format!("radar-term-old-view-{}", uuid::Uuid::new_v4()));
-        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
+        let old_ver = PROTOCOL_VERSION - 1;
         let (ops, server) = spawn_mock_host(&dir, old_ver, old_ver, json!([]), None, false);
         let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
         let view = TerminalClient::existing(cfg, Arc::new(|_| {}));
-        let err = view.list().unwrap_err();
+        assert!(view.list().unwrap().is_empty());
+        let err = view.spawn("claude", "C:\\w", None, 80, 24).unwrap_err();
         view.close();
         let _ = server.join();
-        assert_eq!(err.code, "host_outdated", "existing view must not reuse old host: {err:?}");
-        assert!(!ops.lock().unwrap().iter().any(|op| op == "shutdown"), "existing view must never shut down host");
+        assert_eq!(err.code, "host_outdated", "a view starts nothing in an old host: {err:?}");
+        let seen = ops.lock().unwrap().clone();
+        assert!(!seen.iter().any(|op| op == "shutdown" || op == "spawn"), "existing view must never shut down host: {seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn host_json_matching_but_hello_reporting_older_version_is_refused() {
+    fn host_json_matching_but_hello_reporting_older_version_is_joined_as_the_older_host_it_is() {
         let dir = std::env::temp_dir().join(format!("radar-term-hello-mismatch-{}", uuid::Uuid::new_v4()));
-        let old_ver = PROTOCOL_VERSION.saturating_sub(1);
-        let active = json!([{
-            "id": "s1", "program": "claude", "title": "t", "cwd": "C:\\", "linkedSessionId": null,
-            "startedMs": 5, "alive": true, "exitCode": null
-        }]);
-        let (ops, server) = spawn_mock_host(&dir, PROTOCOL_VERSION, old_ver, active, None, false);
+        let old_ver = PROTOCOL_VERSION - 1;
+        let (ops, server) = spawn_mock_host(&dir, PROTOCOL_VERSION, old_ver, one_live_terminal(), refuses_to_exit(), false);
         let cfg = ClientConfig { exe: dir.join("missing.exe"), base_dir: dir.clone(), host_env: vec![] };
         let client = TerminalClient::new(cfg, Arc::new(|_| {}));
-        let err = client.list().unwrap_err();
+        assert_eq!(client.list().unwrap().len(), 1);
+        let err = client.spawn("claude", "C:\\w", None, 80, 24).unwrap_err();
         client.close();
         let _ = server.join();
         assert_eq!(err.code, "host_outdated");
         assert!(err.message.contains(&format!("v{old_ver}")), "{}", err.message);
-        assert!(!ops.lock().unwrap().iter().any(|op| op == "shutdown" || op == "kill"));
+        assert!(!ops.lock().unwrap().iter().any(|op| op == "shutdown" || op == "kill" || op == "spawn"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

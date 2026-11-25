@@ -91,6 +91,10 @@ fn every_spawn_error_says_the_cause_and_what_to_do() {
     let say = |program: &str, code: &str| launch::spawn_error(program, &TermError::new(code, "interno"));
     let m = say("claude", "host_outdated");
     assert!(m.contains("versión anterior") && m.contains("Ciérralo"), "{m}");
+    // A busy host of an older protocol: how many terminals hold it, where they are, and what frees it, said once.
+    let m = launch::spawn_error("gentle-shell", &TermError::host_protocol_mismatch(1, 2, Some(4)));
+    assert!(m.contains("protocolo v1, esperado v2") && m.contains("4 terminales activas") && m.contains("lista de terminales"), "{m}");
+    assert!(m.contains("Cuando terminen o las cierres") && !m.contains("activa(s)") && !m.contains("Ciérralo cuando termines"), "{m}");
     let m = say("codex", "launch_unsupported");
     assert!(m.contains("Codex") && m.contains("sin esa opción"), "{m}");
     assert!(say("claude", "bad_launch").contains("no es válido"));
