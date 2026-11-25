@@ -580,12 +580,40 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
             }
         }
         let figure_cells: String = (figure.y..figure.y + figure.height).flat_map(|y| (figure.x..figure.x + figure.width).map(move |x| (x, y))).map(|(x, y)| buf[(x, y)].symbol().to_owned()).collect();
-        // Half blocks and, in the medium figure, the letters of the name under its planet.
-        assert!(figure_cells.contains('▀') && figure_cells.chars().all(|c| "▀▄ Nikolsita♥".contains(c)), "{figure_cells:?}");
-        assert_eq!(figure_cells.contains("Nikolsita ♥"), size == (24, 8), "{w}x{h}: only the medium figure writes the name in letters");
+        // Half blocks only: by default the figure is the planet alone, no name and no heart (planet-ornaments).
+        assert!(figure_cells.contains('▀') && figure_cells.chars().all(|c| "▀▄ ".contains(c)), "{figure_cells:?}");
         // The message text never reaches the figure's rows on its side.
         assert!(rows[..4].iter().all(|r| !r.contains("hola AETHER")), "{all}");
     }
+}
+
+// planet-ornaments: the heart and the name each appear only when their ornament is on, whatever the other one says.
+#[test]
+fn the_panel_draws_the_heart_and_the_name_each_only_when_its_ornament_is_on() {
+    use crate::tui::universe::{set_ornaments, Ornaments};
+    for (heart, name) in [(false, false), (true, false), (false, true), (true, true)] {
+        set_ornaments(Ornaments { heart, name });
+        // Medium figure: the row of words under the planet, in the terminal's own letters.
+        let (terminal, area) = drawn(80, 60, &conversation());
+        let buf = terminal.backend().buffer();
+        let figure = universe::layout(crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area)).figure.expect("fits");
+        assert_eq!((figure.width, figure.height), (24, 8));
+        let words: String = (figure.x..figure.right()).map(|x| buf[(x, figure.bottom() - 1)].symbol()).collect();
+        assert_eq!((words.contains('♥'), words.contains("Nikolsita")), (heart, name), "medium {heart} {name}: {words:?}");
+        // Large figure: the pixel heart is the only ring pink in the last seven columns of the planet's lower rows; the
+        // pixel name fills the last three rows, which are open sky without it.
+        let (terminal, area) = drawn(120, 60, &conversation());
+        let buf = terminal.backend().buffer();
+        let figure = universe::layout(crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area)).figure.expect("fits");
+        assert_eq!((figure.width, figure.height), (30, 12));
+        let cells = |columns: std::ops::Range<u16>, rows: std::ops::Range<u16>| rows.flat_map(move |y| columns.clone().map(move |x| (x, y))).map(|(x, y)| buf[(figure.x + x, figure.y + y)].clone()).collect::<Vec<_>>();
+        let pink = cells(23..30, 5..8).iter().any(|c| c.fg == universe::RING || c.bg == universe::RING);
+        assert_eq!(pink, heart, "large {heart} {name}: the pixel heart");
+        let lettered = cells(0..30, 9..12).iter().any(|c| c.symbol() != " ");
+        assert_eq!(lettered, name, "large {heart} {name}: the pixel name");
+        assert!(cells(0..30, 0..12).iter().all(|c| ["▀", "▄", " "].contains(&c.symbol())), "large {heart} {name}: pixels, never letters");
+    }
+    set_ornaments(Ornaments::default());
 }
 
 #[test]

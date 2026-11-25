@@ -53,6 +53,7 @@ fn without_a_data_root_nothing_is_read_and_saving_says_it_failed() {
     assert!(save_theme("claro").is_err());
     assert!(saved_aliases().is_empty());
     assert!(save_alias("a1", Some("revisor")).is_err());
+    assert!(!saved_ornament("heart") && !saved_ornament("name"), "planet-ornaments: off");
 }
 
 // ---------- terminal-manager S8: the names of the hosted terminals (`/alias`, `r`) ----------

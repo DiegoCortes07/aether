@@ -126,6 +126,8 @@ pub(crate) fn run() -> i32 {
     let session = Detached;
     // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
     theme::load_saved();
+    // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
+    universe::load_saved();
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {

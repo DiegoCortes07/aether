@@ -1,12 +1,29 @@
-use super::figure::{self, LARGE, MEDIUM, PALETTE, SMALL};
+use super::figure::{self, HEART_AT, HEART_PIXELS, MEDIUM, NAME_AT, NAME_PIXELS, PALETTE, PLANET, SMALL};
 use super::*;
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
+use ratatui::text::Line;
+
+/// The four ways to set the ornaments: none (the default), the heart alone, the name alone, both.
+const ORNAMENTS: [Ornaments; 4] = [
+    Ornaments { heart: false, name: false },
+    Ornaments { heart: true, name: false },
+    Ornaments { heart: false, name: true },
+    Ornaments { heart: true, name: true },
+];
 
 fn painted(w: u16, h: u16) -> Buffer {
     let area = Rect::new(0, 0, w, h);
     let mut buf = Buffer::empty(area);
     paint(&mut buf, area);
+    buf
+}
+
+/// The panel painted with `ornaments` in use on this test thread.
+fn painted_with(w: u16, h: u16, ornaments: Ornaments) -> Buffer {
+    set_ornaments(ornaments);
+    let buf = painted(w, h);
+    set_ornaments(Ornaments::default());
     buf
 }
 
@@ -18,8 +35,8 @@ fn sky(w: u16, h: u16) -> Buffer {
     buf
 }
 
-fn pixel(sprite: &[&str], row: usize, col: usize) -> Option<Color> {
-    sprite[row].chars().nth(col).and_then(figure::colour)
+fn pixel<S: AsRef<str>>(sprite: &[S], row: usize, col: usize) -> Option<Color> {
+    sprite[row].as_ref().chars().nth(col).and_then(figure::colour)
 }
 
 #[test]
@@ -103,31 +120,33 @@ fn a_bright_star_is_a_small_cross_of_dim_dots_around_a_bright_heart() {
 }
 
 #[test]
-fn the_three_sprites_have_their_size_and_every_row_has_the_same_width() {
-    assert_eq!((LARGE.len(), MEDIUM.len(), SMALL.len()), (24, 14, 8));
-    for row in LARGE {
-        assert_eq!(row.chars().count(), 30, "{row}");
-    }
-    for row in MEDIUM {
-        assert_eq!(row.chars().count(), 24, "{row}");
-    }
-    for row in SMALL {
-        assert_eq!(row.chars().count(), 12, "{row}");
+fn the_sprites_have_their_size_and_every_row_has_the_same_width() {
+    let sizes = |sprite: &[&str]| (sprite.len(), sprite.iter().map(|row| row.chars().count()).collect::<std::collections::BTreeSet<_>>());
+    assert_eq!(sizes(&PLANET), (16, [30].into()));
+    assert_eq!(sizes(&HEART_PIXELS), (6, [7].into()));
+    assert_eq!(sizes(&NAME_PIXELS), (6, [30].into()));
+    assert_eq!(sizes(&MEDIUM), (14, [24].into()));
+    assert_eq!(sizes(&SMALL), (6, [12].into()));
+    for ornaments in ORNAMENTS {
+        let large = figure::large(ornaments);
+        assert_eq!(large.len(), 24, "{ornaments:?}");
+        assert!(large.iter().all(|row| row.chars().count() == 30), "{ornaments:?}");
     }
 }
 
 #[test]
 fn every_palette_char_used_is_mapped_and_the_palette_has_no_duplicates() {
-    for ch in LARGE.iter().chain(MEDIUM.iter()).chain(SMALL.iter()).flat_map(|r| r.chars()) {
+    let both = figure::large(ORNAMENTS[3]);
+    for ch in both.iter().map(String::as_str).chain(MEDIUM).chain(SMALL).flat_map(str::chars) {
         assert!(ch == '.' || figure::colour(ch).is_some(), "unmapped {ch:?}");
     }
     assert_eq!(figure::colour('.'), None);
     for (i, (ch, _)) in PALETTE.iter().enumerate() {
         assert!(*ch != '.' && PALETTE[..i].iter().all(|(o, _)| o != ch), "{ch:?}");
     }
-    // Every entry earns its place in the large figure.
+    // Every entry earns its place in the large figure with both ornaments.
     for (ch, _) in PALETTE {
-        assert!(LARGE.iter().any(|r| r.contains(ch)), "{ch:?} unused in LARGE");
+        assert!(both.iter().any(|r| r.contains(ch)), "{ch:?} unused in the large figure");
     }
 }
 
@@ -142,7 +161,7 @@ const GLYPHS: [(char, [&str; 6]); 8] = [
     ('t', [".#.", ".#.", "###", ".#.", ".#.", "..#"]),
     ('a', ["...", "...", "##.", ".##", "#.#", "###"]),
 ];
-/// The heart beside the name: two lobes and a point, 7×6.
+/// The heart, the large planet's moon: two lobes and a point, 7×6.
 const HEART: [&str; 6] = [".##.##.", "#######", "#######", ".#####.", "..###..", "...#..."];
 
 /// `word` in `GLYPHS`, one transparent column between letters.
@@ -152,61 +171,76 @@ fn spelled(word: &str) -> Vec<String> {
 }
 
 /// A box of the sprite as a mask: `#` for an opaque pixel, `.` for a transparent one.
-fn mask(sprite: &[&str], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
+fn mask<S: AsRef<str>>(sprite: &[S], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<String> {
     (y..y + h).map(|row| (x..x + w).map(|col| if pixel(sprite, row, col).is_some() { '#' } else { '.' }).collect()).collect()
 }
 
 /// The colours of the opaque pixels inside a box of the sprite.
-fn colours_in(sprite: &[&str], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Color> {
+fn colours_in<S: AsRef<str>>(sprite: &[S], (x, y, w, h): (usize, usize, usize, usize)) -> Vec<Color> {
     (y..y + h).flat_map(|row| (x..x + w).map(move |col| (row, col))).filter_map(|(row, col)| pixel(sprite, row, col)).collect()
 }
 
-/// Checks the sprite draws exactly `words` (each at its top-left pixel, in `BODY`) and the heart (at its top-left pixel,
-/// in `RING` save one lighter shine), and nothing else.
-fn assert_spells(sprite: &[&str], words: &[(&str, usize, usize)], heart: (usize, usize)) {
-    let mut boxes = Vec::new();
-    for &(word, x, y) in words {
-        let want = spelled(word);
-        let area = (x, y, want[0].len(), 6);
-        assert_eq!(mask(sprite, area), want, "{word:?} at ({x}, {y})");
-        assert!(colours_in(sprite, area).iter().all(|c| *c == BODY), "{word:?} is drawn in the lavender body colour");
-        boxes.push(area);
-    }
-    let area = (heart.0, heart.1, 7, 6);
-    assert_eq!(mask(sprite, area), HEART, "the heart at {heart:?}");
-    let pinks = colours_in(sprite, area);
-    assert!(pinks.iter().filter(|c| **c == RING).count() >= pinks.len() - 1, "the heart is the ring pink, one shine pixel at most");
-    assert!(!pinks.contains(&BODY), "and never the letters' colour");
-    boxes.push(area);
-    for (row, line) in sprite.iter().enumerate() {
-        for col in 0..line.chars().count() {
-            let inside = boxes.iter().any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row));
-            assert!(inside || pixel(sprite, row, col).is_none(), "nothing else is drawn: pixel ({col}, {row})");
+/// The chars of the sprite outside `boxes`, each with its (column, row).
+fn outside<S: AsRef<str>>(sprite: &[S], boxes: &[(usize, usize, usize, usize)]) -> Vec<(char, usize, usize)> {
+    let inside = |col: usize, row: usize| boxes.iter().any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row));
+    sprite.iter().enumerate().flat_map(|(row, line)| line.as_ref().chars().enumerate().map(move |(col, ch)| (ch, col, row)).collect::<Vec<_>>()).filter(|&(ch, col, row)| ch != '.' && !inside(col, row)).collect()
+}
+
+/// Checks a row of words: `want` (`cols` cells, one a span), over the night, the letters in the bold lavender of the
+/// body and the heart in the ring's pink.
+fn assert_words(line: &Line, want: &str) {
+    assert_eq!(line.spans.len(), want.chars().count(), "{want:?}");
+    assert_eq!(line.spans.iter().map(|s| s.content.as_ref()).collect::<String>(), want);
+    assert!(line.spans.iter().all(|s| s.style.bg == Some(NIGHT)), "never the terminal's own background: {want:?}");
+    for (i, span) in line.spans.iter().enumerate() {
+        match span.content.as_ref() {
+            " " => {}
+            "♥" => assert_eq!(span.style.fg, Some(RING), "the heart is the ring pink"),
+            _ => assert!(span.style.fg == Some(BODY) && span.style.add_modifier.contains(Modifier::BOLD), "letter {i} is the bold lavender of the body"),
         }
     }
 }
 
-/// The chars of the sprite outside `boxes`, each with its (column, row).
-fn outside(sprite: &[&str], boxes: &[(usize, usize, usize, usize)]) -> Vec<(char, usize, usize)> {
-    let inside = |col: usize, row: usize| boxes.iter().any(|&(x, y, w, h)| (x..x + w).contains(&col) && (y..y + h).contains(&row));
-    sprite.iter().enumerate().flat_map(|(row, line)| line.chars().enumerate().map(move |(col, ch)| (ch, col, row))).filter(|&(ch, col, row)| ch != '.' && !inside(col, row)).collect()
+// planet-ornaments: by default the figure is the planet alone.
+#[test]
+fn by_default_there_is_no_ornament() {
+    assert_eq!(Ornaments::default(), ORNAMENTS[0]);
+    assert_eq!(ornaments(), ORNAMENTS[0], "a thread that set nothing draws the planet alone");
 }
 
 #[test]
-fn the_large_figure_is_the_ringed_planet_over_nikolsita_on_one_line_with_the_heart_as_its_moon() {
+fn the_large_figure_is_the_ringed_planet_and_each_ornament_adds_only_its_own_pixels() {
     // «Nikolsita» on one line (30 pixels in this font, the width of the figure) under the planet, two clear pixel rows
-    // between them; the heart floats at the planet's lower right, over the end of the name.
+    // between them; the heart floats at the planet's lower right, over the end of the name, in place of a sparkle.
     let (name, heart) = ((0, 18, 30, 6), (23, 10, 7, 6));
-    assert_eq!(mask(&LARGE, name), spelled("Nikolsita"), "the name under the planet");
-    assert!(colours_in(&LARGE, name).iter().all(|c| *c == BODY), "the name is drawn in the lavender body colour");
-    assert_eq!(mask(&LARGE, heart), HEART, "the heart at {heart:?}");
-    let pinks = colours_in(&LARGE, heart);
-    assert!(pinks.iter().filter(|c| **c == RING).count() == pinks.len() - 1, "the heart is the ring pink with one shine pixel");
-    assert_eq!(mask(&LARGE, (0, 16, 30, 2)), ["..............................", ".............................."], "clear rows between the planet and the name");
+    assert_eq!((NAME_AT, HEART_AT), (18, (23, 10)));
+    let planet = figure::large(Ornaments::default());
+    assert_eq!(planet[..16], PLANET[..], "without ornaments the large figure is the planet");
+    for ornaments in ORNAMENTS {
+        let large = figure::large(ornaments);
+        assert_eq!(mask(&large, (0, 16, 30, 2)), [".".repeat(30), ".".repeat(30)], "clear rows between the planet and the name: {ornaments:?}");
+        if ornaments.name {
+            assert_eq!(mask(&large, name), spelled("Nikolsita"), "the name under the planet");
+            assert!(colours_in(&large, name).iter().all(|c| *c == BODY), "the name is drawn in the lavender body colour");
+        } else {
+            assert!(colours_in(&large, name).is_empty(), "no name, open sky under the planet: {ornaments:?}");
+        }
+        if ornaments.heart {
+            assert_eq!(mask(&large, heart), HEART, "the heart at {heart:?}");
+            let pinks = colours_in(&large, heart);
+            assert!(pinks.iter().filter(|c| **c == RING).count() == pinks.len() - 1, "the heart is the ring pink with one shine pixel");
+        } else {
+            let sparkle = colours_in(&large, heart);
+            assert!(!sparkle.is_empty(), "no heart, the planet's lower right sparkle is in its place: {ornaments:?}");
+            assert!(sparkle.iter().all(|c| [figure::colour('y'), figure::colour('*')].contains(&Some(*c))), "and only the sparkle: {sparkle:?}");
+        }
+        // The ornaments change nothing outside their own two boxes.
+        assert_eq!(outside(&large, &[name, heart]), outside(&planet, &[name, heart]), "{ornaments:?}");
+    }
 
-    // Everything else is the planet: inside its 24×16 box (three columns in from each side), lit from the upper left,
-    // with its halo, both arcs of the ring and its sparkles.
-    let planet = outside(&LARGE, &[name, heart]);
+    // The planet: inside its 24×16 box (three columns in from each side), lit from the upper left, with its halo, both
+    // arcs of the ring and its sparkles.
+    let planet = outside(&planet, &[]);
     assert!(planet.iter().all(|&(_, col, row)| (3..27).contains(&col) && row < 16), "the planet keeps to its box");
     for tone in ['w', 'h', 'p', 's', 'd', 'G', 'g', 'r', 'q', '*', 'y'] {
         assert!(planet.iter().any(|&(ch, _, _)| ch == tone), "the planet keeps its tone {tone:?}");
@@ -219,49 +253,56 @@ fn the_large_figure_is_the_ringed_planet_over_nikolsita_on_one_line_with_the_hea
 }
 
 #[test]
-fn the_medium_figure_is_the_same_planet_over_the_name_and_a_heart_in_the_terminals_own_letters() {
-    // The planet of the large figure without its two outer pixel rows (14 rows = 7 text rows), with the sparkle the
-    // large one gives up to its heart.
+fn the_medium_figure_is_the_same_planet_over_a_row_of_words_that_holds_what_the_ornaments_turn_on() {
+    // The planet of the large figure without its two outer pixel rows (14 rows = 7 text rows).
     for (row, line) in MEDIUM.iter().enumerate() {
-        for (col, ch) in line.chars().enumerate() {
-            let hearts = col + 3 >= 23 && row + 1 >= 10;
-            assert!(hearts || LARGE[row + 1].chars().nth(col + 3) == Some(ch), "pixel ({col}, {row}) is the large planet's");
-        }
+        assert_eq!(*line, &PLANET[row + 1][3..27], "row {row} is the large planet's");
     }
-    assert!(MEDIUM[11..14].iter().any(|r| r[20..].contains('*')), "the lower right sparkle is back");
-
-    // Eight rows in the box: the seven of the planet and the name under it, centred, one cell a span as the rest.
-    let rows = figure::drawn(24);
-    assert_eq!(rows.len(), 8);
-    assert_eq!(rows[..7], figure::lines(&MEDIUM)[..]);
-    let name = &rows[7];
-    assert_eq!(name.spans.len(), 24);
-    assert_eq!(name.spans.iter().map(|s| s.content.as_ref()).collect::<String>(), "      Nikolsita ♥       ");
-    assert!(name.spans.iter().all(|s| s.style.bg == Some(NIGHT)), "never the terminal's own background");
-    for (i, span) in name.spans.iter().enumerate() {
-        match span.content.as_ref() {
-            " " => {}
-            "♥" => assert_eq!(span.style.fg, Some(RING), "the heart is the ring pink"),
-            _ => assert!(span.style.fg == Some(BODY) && span.style.add_modifier.contains(Modifier::BOLD), "letter {i} is the bold lavender of the body"),
-        }
+    // Eight rows in the box: the seven of the planet and the words under it, centred, one cell a span as the rest.
+    let words = ["                        ", "           ♥            ", "       Nikolsita        ", "      Nikolsita ♥       "];
+    for (ornaments, want) in ORNAMENTS.into_iter().zip(words) {
+        let rows = figure::drawn(24, ornaments);
+        assert_eq!(rows.len(), 8, "{ornaments:?}");
+        assert_eq!(rows[..7], figure::lines(&MEDIUM)[..], "the same planet whatever the ornaments: {ornaments:?}");
+        assert_words(&rows[7], want);
     }
 }
 
 #[test]
-fn the_large_and_the_small_boxes_draw_only_their_pixels() {
-    assert_eq!(figure::drawn(30), figure::lines(&LARGE));
-    assert_eq!(figure::drawn(12), figure::lines(&SMALL));
+fn the_small_figure_is_a_smaller_ringed_planet_over_the_same_row_of_words() {
+    // 12×6 pixels (3 text rows): a body lit from the upper left inside its halo, the ring across it.
+    let planet = outside(&SMALL, &[]);
+    for tone in ['w', 'h', 'p', 's', 'd', 'G', 'g', 'r', 'q'] {
+        assert!(planet.iter().any(|&(ch, _, _)| ch == tone), "the small planet keeps the tone {tone:?}");
+    }
+    assert!(!planet.iter().any(|p| p.0 == 'k'), "no heart among its pixels");
+    assert!(planet.iter().filter(|p| p.0 == 'w').all(|&(_, col, row)| col < 6 && row < 2), "the bright core is upper left");
+    let ring = |col: usize| planet.iter().filter(|p| p.1 == col && ['r', 'q'].contains(&p.0)).map(|p| p.2).collect::<Vec<_>>();
+    assert!(!ring(0).is_empty() && ring(0).iter().all(|row| *row >= 3), "the ring reaches the left edge low: {:?}", ring(0));
+    assert!(!ring(11).is_empty() && ring(11).iter().all(|row| *row <= 2), "and the right edge high: {:?}", ring(11));
+    // Four rows in the box: the three of the planet and the same words as the medium figure's, centred in 12 cells.
+    let words = ["            ", "     ♥      ", " Nikolsita  ", "Nikolsita ♥ "];
+    for (ornaments, want) in ORNAMENTS.into_iter().zip(words) {
+        let rows = figure::drawn(12, ornaments);
+        assert_eq!(rows.len(), 4, "{ornaments:?}");
+        assert_eq!(rows[..3], figure::lines(&SMALL)[..], "the same planet whatever the ornaments: {ornaments:?}");
+        assert_words(&rows[3], want);
+    }
 }
 
 #[test]
-fn the_small_figure_is_the_initial_with_the_heart_beside_it() {
-    assert_spells(&SMALL, &[("N", 0, 1)], (5, 1));
+fn the_large_box_draws_only_its_pixels() {
+    for ornaments in ORNAMENTS {
+        assert_eq!(figure::drawn(30, ornaments), figure::lines(&figure::large(ornaments)), "{ornaments:?}");
+    }
 }
 
 #[test]
 fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_background() {
-    for (sprite, cols, rows) in [(&LARGE[..], 30, 12), (&MEDIUM[..], 24, 7), (&SMALL[..], 12, 4)] {
-        let lines = figure::lines(sprite);
+    let large = figure::large(ORNAMENTS[3]);
+    let sprites: [(Vec<&str>, usize, usize); 3] = [(large.iter().map(String::as_str).collect(), 30, 12), (MEDIUM.to_vec(), 24, 7), (SMALL.to_vec(), 12, 3)];
+    for (sprite, cols, rows) in sprites {
+        let lines = figure::lines(&sprite);
         assert_eq!(lines.len(), rows);
         for line in &lines {
             assert_eq!(line.width(), cols);
@@ -270,22 +311,24 @@ fn the_figure_lines_are_half_blocks_over_the_night_never_the_terminals_backgroun
         }
     }
     let colours: Vec<_> = figure::lines(&SMALL).iter().flat_map(|l| l.spans.iter()).filter_map(|s| s.style.fg).collect();
-    assert!(colours.contains(&BODY) && colours.contains(&RING), "the fallback keeps the lavender letter and the pink heart");
+    assert!(colours.contains(&BODY) && colours.contains(&RING), "the small planet keeps the lavender body and the pink ring");
 }
 
 #[test]
-fn each_size_of_panel_draws_its_own_figure() {
-    for (w, h, cols) in [(80u16, 20u16, 30u16), (56, 16, 24), (40, 12, 12)] {
-        let buf = painted(w, h);
-        let figure = layout(Rect::new(0, 0, w, h)).figure.unwrap();
-        let rows = figure::drawn(cols);
-        assert_eq!((figure.width, usize::from(figure.height)), (cols, rows.len()), "{w}x{h}");
-        for (dy, line) in rows.iter().enumerate() {
-            assert_eq!(line.spans.len(), usize::from(figure.width), "{w}x{h}");
-            for (dx, span) in line.spans.iter().enumerate() {
-                let cell = &buf[(figure.x + dx as u16, figure.y + dy as u16)];
-                assert_eq!((cell.symbol(), Some(cell.bg)), (span.content.as_ref(), span.style.bg), "{w}x{h} ({dx}, {dy})");
-                assert!(span.style.fg.is_none_or(|fg| fg == cell.fg), "{w}x{h} ({dx}, {dy})");
+fn each_size_of_panel_draws_its_own_figure_with_the_ornaments_in_use() {
+    for ornaments in ORNAMENTS {
+        for (w, h, cols) in [(80u16, 20u16, 30u16), (56, 16, 24), (40, 12, 12)] {
+            let buf = painted_with(w, h, ornaments);
+            let figure = layout(Rect::new(0, 0, w, h)).figure.unwrap();
+            let rows = figure::drawn(cols, ornaments);
+            assert_eq!((figure.width, usize::from(figure.height)), (cols, rows.len()), "{w}x{h}");
+            for (dy, line) in rows.iter().enumerate() {
+                assert_eq!(line.spans.len(), usize::from(figure.width), "{w}x{h}");
+                for (dx, span) in line.spans.iter().enumerate() {
+                    let cell = &buf[(figure.x + dx as u16, figure.y + dy as u16)];
+                    assert_eq!((cell.symbol(), Some(cell.bg)), (span.content.as_ref(), span.style.bg), "{w}x{h} {ornaments:?} ({dx}, {dy})");
+                    assert!(span.style.fg.is_none_or(|fg| fg == cell.fg), "{w}x{h} {ornaments:?} ({dx}, {dy})");
+                }
             }
         }
     }
@@ -293,26 +336,58 @@ fn each_size_of_panel_draws_its_own_figure() {
 
 #[test]
 fn transparent_pixels_show_the_sky_colour_behind_them() {
-    let buf = painted(80, 20);
-    let figure = layout(Rect::new(0, 0, 80, 20)).figure.unwrap();
-    assert_eq!((figure.width, figure.height), (30, 12));
-    let mut empty = 0;
-    for line in 0..12u16 {
-        for col in 0..30u16 {
-            let (top, bottom) = (pixel(&LARGE, usize::from(2 * line), usize::from(col)), pixel(&LARGE, usize::from(2 * line + 1), usize::from(col)));
-            let cell = &buf[(figure.x + col, figure.y + line)];
-            match (top, bottom) {
-                (None, None) => {
-                    empty += 1;
-                    assert_eq!((cell.symbol(), cell.bg), (" ", NIGHT), "({col}, {line})");
+    for ornaments in ORNAMENTS {
+        let buf = painted_with(80, 20, ornaments);
+        let large = figure::large(ornaments);
+        let figure = layout(Rect::new(0, 0, 80, 20)).figure.unwrap();
+        assert_eq!((figure.width, figure.height), (30, 12));
+        let mut empty = 0;
+        for line in 0..12u16 {
+            for col in 0..30u16 {
+                let (top, bottom) = (pixel(&large, usize::from(2 * line), usize::from(col)), pixel(&large, usize::from(2 * line + 1), usize::from(col)));
+                let cell = &buf[(figure.x + col, figure.y + line)];
+                match (top, bottom) {
+                    (None, None) => {
+                        empty += 1;
+                        assert_eq!((cell.symbol(), cell.bg), (" ", NIGHT), "({col}, {line})");
+                    }
+                    (Some(t), None) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, NIGHT), "({col}, {line})"),
+                    (None, Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▄", b, NIGHT), "({col}, {line})"),
+                    (Some(t), Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, b), "({col}, {line})"),
                 }
-                (Some(t), None) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, NIGHT), "({col}, {line})"),
-                (None, Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▄", b, NIGHT), "({col}, {line})"),
-                (Some(t), Some(b)) => assert_eq!((cell.symbol(), cell.fg, cell.bg), ("▀", t, b), "({col}, {line})"),
             }
         }
+        assert!(empty > 0, "the corners are open sky: {ornaments:?}");
     }
-    assert!(empty > 0, "the corners are open sky");
+}
+
+#[test]
+fn the_ornaments_come_from_the_settings_file_each_on_its_own_and_only_true_turns_one_on() {
+    let dir = std::env::temp_dir().join(format!("aether-tui-planet-{}", uuid::Uuid::new_v4()));
+    crate::tui::settings::set_root(Some(dir.clone()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(crate::tui::settings::FILE);
+    for (text, want) in [
+        (r#"{"planet": {"heart": true}}"#, ORNAMENTS[1]),
+        (r#"{"planet": {"name": true}}"#, ORNAMENTS[2]),
+        (r#"{"theme": "claro", "planet": {"heart": true, "name": true}}"#, ORNAMENTS[3]),
+        (r#"{"planet": {"heart": false, "name": false}}"#, ORNAMENTS[0]),
+        (r#"{"planet": {"heart": "sí", "name": 1}}"#, ORNAMENTS[0]),
+        (r#"{"planet": true}"#, ORNAMENTS[0]),
+        (r#"{"theme": "claro"}"#, ORNAMENTS[0]),
+        ("{ roto", ORNAMENTS[0]),
+    ] {
+        // Each read starts from the opposite, so it sets both ornaments.
+        set_ornaments(Ornaments { heart: !want.heart, name: !want.name });
+        std::fs::write(&file, text).unwrap();
+        load_saved();
+        assert_eq!(ornaments(), want, "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    set_ornaments(ORNAMENTS[3]);
+    load_saved();
+    assert_eq!(ornaments(), ORNAMENTS[0], "no file: the planet alone");
+    crate::tui::settings::set_root(None);
 }
 
 #[test]

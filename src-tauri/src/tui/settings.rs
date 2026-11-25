@@ -1,6 +1,7 @@
 //! The TUI's own settings (terminal-manager S12): one small JSON file, `tui-settings.json`, in the data root the TUI
-//! already joins (`root::data_root`, the desktop's folder; the image pastes live there too). It holds the theme and the
-//! names of the hosted terminals (`/alias`, terminal-manager S8): `{"theme": "claro", "aliases": {"a1": "revisor"}}`.
+//! already joins (`root::data_root`, the desktop's folder; the image pastes live there too). It holds the theme, the
+//! names of the hosted terminals (`/alias`, terminal-manager S8) and the planet's ornaments (planet-ornaments):
+//! `{"theme": "claro", "aliases": {"a1": "revisor"}, "planet": {"heart": true, "name": true}}`.
 //! Reading never fails: a missing, unreadable or corrupt file, or a value of the wrong kind, reads
 //! as no setting, and the caller keeps its default. Saving keeps every other key the file holds, creates the folder when
 //! it is missing, and writes a temporary file next to the real one that is then renamed over it, so a crash in the
@@ -62,6 +63,16 @@ pub(super) fn save_theme(name: &str) -> io::Result<()> {
         settings.insert(THEME.to_owned(), Value::String(name.to_owned()));
     })
     .map(drop)
+}
+
+/// The key of the planet's ornaments (planet-ornaments, `universe::Ornaments`): `{"planet": {"heart": true, "name": true}}`.
+const PLANET: &str = "planet";
+
+/// Whether the settings turn on the planet's ornament `name` (`"heart"`, `"name"`): only `true` does; no file, no root,
+/// no such key or any other value leaves it off.
+pub(super) fn saved_ornament(name: &str) -> bool {
+    let Some(root) = root() else { return false };
+    read(&root.join(FILE)).get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The names this computer gives the host's terminals (terminal-manager S8 `/alias`, `r` on the radar), by host id.

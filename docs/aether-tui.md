@@ -2382,19 +2382,23 @@ events, the turn thread). Every message still enters through `Aether::say` (S12)
 3.5 % of cells, `·` mostly, some `⋆`, few `✦`, in dim lavender, cyan or pink, plus about 0.3 % bright `✦` hearts with four
 dim `·` arms): static, no timer, no extra redraw; every cell keeps the night background so text stays readable (T17b, S23).
 The figure (`tui/universe/figure.rs`) is a TUI design: the `SPRITES` of `ui/aether-render.js` hold only the agents and the
-rose, so there is nothing to pin. Large: 30×24 pixels as 30 columns × 12 rows of half blocks. On top, three columns in
-from each side, the ringed lavender planet (24×16 pixels: a body lit from the upper left, a two tone glow halo, a ring
-tilted up to the right and sparkles). Under it, after two clear pixel rows, the name «Nikolsita» on one line in lavender
-(`#bc96ff`) pixel letters: in its font (cap height 6 pixels, x-height 4, one pixel between letters) the name is 30
-pixels wide, which sets the width of the figure. The 7×6 pink heart (one lighter shine pixel) floats at the planet's
-lower right, over the end of the name, where the planet had a sparkle. `/theme` recolours the body, the letters, the
-ring's front arc and the heart; the planet's other tones are kept. Medium (where the large one does not fit): 24 columns
-× 8 rows. Seven rows are the same planet (24×14 pixels: the large one's without its two outer pixel rows, and with its
-lower right sparkle back) and the eighth is `Nikolsita ♥` in the terminal's own letters, centred, the name in bold
-lavender and the heart in the ring's pink: the pixel name is 30 wide and does not fit in 24. The figure is drawn
-whatever the conversation holds. Small (fallback): the initial «N» and the
-same heart, 12×8 pixels as 12 × 4. Transparent pixels show the night colour. It sits top right (one column from the border), drawn by
-`universe::paint` after the sky; the state and a note are on its left and the conversation starts below it:
+rose, so there is nothing to pin. By default the figure is the ringed planet alone; two ornaments, each on its own,
+add a pink heart and the name «Nikolsita» (planet-ornaments, below). Large: 30×24 pixels as 30 columns × 12 rows of
+half blocks. On top, three columns in from each side, the ringed lavender planet (24×16 pixels: a body lit from the
+upper left, a two tone glow halo, a ring tilted up to the right and sparkles). With the name, under it, after two clear
+pixel rows, «Nikolsita» on one line in lavender (`#bc96ff`) pixel letters: in its font (cap height 6 pixels, x-height
+4, one pixel between letters) the name is 30 pixels wide, which sets the width of the figure. With the heart, the 7×6
+pink heart (one lighter shine pixel) floats at the planet's lower right, over the end of the name, in place of the
+planet's lower right sparkle. `/theme` recolours the body, the letters, the ring's front arc and the heart; the planet's
+other tones are kept. Medium (where the large one does not fit): 24 columns × 8 rows. Seven rows are the same planet
+(24×14 pixels: the large one's without its two outer pixel rows) and the eighth is a row of words in the terminal's own
+letters, centred: `Nikolsita ♥`, `Nikolsita` or `♥` as the ornaments say (the name in bold lavender, the heart in the
+ring's pink), blank with neither; the pixel name is 30 wide and does not fit in 24. Small (fallback): 12 columns × 4
+rows, a smaller ringed planet (12×6 pixels, the medium one at half size without its outer halo) over three rows and
+the same row of words, centred in 12. The ornaments never change a figure's size, so the placement below does not
+depend on them, and the figure is drawn whatever the conversation holds. Transparent pixels show the night colour. It
+sits top right (one column from the border), drawn by `universe::paint` after the sky; the state and a note are on its
+left and the conversation starts below it:
 
 | panel inside (width × height) | figure | header rows | conversation |
 |---|---|---|---|
@@ -3294,6 +3298,14 @@ with the default: never an error, never a crash. Saving keeps every other key of
 missing and writes a temporary file that is renamed over the real one. Without a data root (off Windows) nothing is
 read or saved and the theme applies to the session only. The tests never touch the real folder: under `cfg(test)` the
 root is only the one a test thread set (`settings::set_root`).
+
+**The planet's ornaments (planet-ornaments).** The same file turns on the figure's heart and name, each on its own:
+`{"planet": {"heart": true, "name": true}}` (`"heart": true` alone adds only the heart, `"name": true` alone only the
+name). `run()` reads them once before the first frame (`universe::load_saved`), next to the theme. Only `true` turns an
+ornament on: a missing file, key or `planet` object, `false` or any other value leaves it off, so by default the
+figure is the planet alone. There is no command for them: edit the file and start the TUI again
+(`%APPDATA%\dev.diegocortes.agentradar\tui-settings.json` on Windows). The ornaments in use are one per process (one
+per test thread under `cfg(test)`, `universe::set_ornaments`).
 
 ## Managing terminals from the radar («Gestionar terminales desde el radar», terminal-manager T6b; S8)
 
