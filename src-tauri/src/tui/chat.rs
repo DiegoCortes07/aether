@@ -648,6 +648,7 @@ impl Log {
             }
             AetherEvent::State { state } if *state == "reposo" || *state == "parado" => return self.drop_draft(),
             // The tool in use is the panel's live row (S14), not an entry: its `Tool` lands when it ends.
+            AetherEvent::Tasks { .. } => return false,
             AetherEvent::Options { options } => {
                 // What the answer just said leaves to the user (chat-decision-selector S1b), by the engine's own rule
                 // (`option_labels`); with no label left there is nothing to offer.

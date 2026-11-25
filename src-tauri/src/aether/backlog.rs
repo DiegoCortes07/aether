@@ -18,6 +18,104 @@ pub(super) const MAX_QUEUED: usize = 8;
 
 /// Characters the ledger note of what was left gives to all its calls together.
 const LEFT_CHARS: usize = 700;
+const MAX_STEPS_QUEUED: usize = 8;
+const TASK_CHARS: usize = 160;
+
+/// Only explicit sequence markers divide a request; numbers elsewhere (such as «crea 2 agentes») do not.
+pub(super) fn split_chained_request(request: &str) -> Vec<String> {
+    fn clause(text: &str) -> &str {
+        text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'))
+    }
+    // Sequence words inside quoted instructions or code are content of the enclosing step.
+    let mut quote = None;
+    let words: Vec<_> = request.split_whitespace().map(|word| {
+        let outside = quote.is_none();
+        for c in word.chars() {
+            if quote == Some(c) { quote = None; }
+            else if quote.is_none() {
+                quote = match c { '«' => Some('»'), '“' => Some('”'), '"' | '`' => Some(c), _ => None };
+            }
+        }
+        (word.as_ptr() as usize - request.as_ptr() as usize, word, outside)
+    }).collect();
+    let mut numbered = Vec::new();
+    let mut expected = 1;
+    for &(start, word, outside) in &words {
+        if !outside { continue; }
+        let marker = word.strip_suffix(')').or_else(|| word.strip_suffix('.'));
+        if marker.and_then(|n| n.parse::<usize>().ok()) == Some(expected) && (expected != 1 || start == 0 || request[..start].trim().is_empty()) {
+            numbered.push((start, start + word.len()));
+            expected += 1;
+        }
+    }
+    if numbered.len() > 1 {
+        let parts: Vec<_> = numbered.iter().enumerate().map(|(i, &(_, from))| {
+            clause(&request[from..numbered.get(i + 1).map_or(request.len(), |&(to, _)| to)])
+        }).collect();
+        if parts.iter().all(|p| !p.is_empty()) { return parts.into_iter().map(str::to_owned).collect(); }
+    }
+
+    let token = |i: usize| words.get(i).filter(|&&(_, _, outside)| outside)
+        .map_or_else(String::new, |&(_, w, _)| clause(w).to_lowercase());
+    let mut parts = Vec::new();
+    let mut from = 0;
+    let mut i = 0;
+    while i < words.len() {
+        let first = token(i);
+        let conjunction = matches!(first.as_str(), "y" | "and");
+        let marker = if conjunction { i + 1 } else { i };
+        let head = if conjunction { token(marker) } else { first };
+        let next = token(marker + 1);
+        let width = match (head.as_str(), next.as_str()) {
+            ("después" | "luego", "de") => 0,
+            ("a", "continuación") | ("por", "último") | ("after", "that") => 2,
+            ("luego" | "después" | "finalmente" | "then" | "finally", _) => 1,
+            _ => 0,
+        };
+        if width != 0 && marker + width < words.len() {
+            let (end, word, _) = words[marker + width - 1];
+            let before = clause(&request[from..words[i].0]);
+            if !before.is_empty() {
+                parts.push(before.to_owned());
+                from = end + word.len();
+                i = marker + width;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = clause(&request[from..]);
+    if !tail.is_empty() { parts.push(tail.to_owned()); }
+    parts
+}
+
+pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    items.into_iter().map(|item| step_label(&item)).filter(|label| !label.is_empty()).take(MAX_STEPS_QUEUED).collect()
+}
+
+fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
+
+pub(super) fn merge_steps(mut remaining: Vec<String>, declared: Vec<String>) -> Vec<String> {
+    // Preserve repeated user clauses, but do not re-add a step merely because the model restates it.
+    let additions: Vec<_> = declared.into_iter().filter(|step| !remaining.contains(step))
+        .take(MAX_STEPS_QUEUED.saturating_sub(remaining.len())).collect();
+    remaining.extend(additions);
+    remaining
+}
+
+fn bounded_labels(items: impl IntoIterator<Item = String>, limit: usize) -> Vec<String> {
+    let mut labels = Vec::new();
+    for item in items {
+        let label = step_label(&item);
+        if !label.is_empty() && !labels.contains(&label) { labels.push(label); }
+        if labels.len() == limit { break; }
+    }
+    labels
+}
+
+pub(super) fn steps_seed(steps: &[String]) -> String {
+    format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n", steps.join("; "))
+}
 
 pub(super) struct Backlog {
     /// The question it waits behind.
@@ -29,6 +127,7 @@ pub(super) struct Backlog {
     calls: VecDeque<Call>,
     /// The action calls of the reply past `MAX_QUEUED`.
     overflow: Vec<Call>,
+    steps: VecDeque<String>,
     /// Action tools the turn left refused, with the reason (the loop's `unrun`), never a security block.
     pub(super) refused: Vec<(String, String)>,
     /// How many tasks of the reply were already put to the user or run, the call that asked included.
@@ -40,21 +139,41 @@ pub(super) struct Backlog {
 impl Backlog {
     /// What the turn of `request` leaves when its call `asking` asks: `later` are the calls of the same reply after that
     /// one, `unrun` the actions the turn had left refused. `None` when it leaves nothing.
-    pub(super) fn after_ask(request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)]) -> Option<Self> {
+    pub(super) fn after_ask(request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)], remaining_steps: &[String]) -> Option<Self> {
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), profile: profile.map(str::to_owned), calls, overflow, refused, attended: 1, total };
+        let steps = clean_steps(remaining_steps.iter().cloned()).into();
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
     }
 
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
-    /// Whether something is left that only the model can go back to: a refused action, or a call that was not queued.
-    pub(super) fn unfinished(&self) -> bool { !self.refused.is_empty() || !self.overflow.is_empty() }
+    /// Whether a continuation is needed for a refused action, an overflow call, or a remaining step.
+    pub(super) fn unfinished(&self) -> bool { self.has_steps() || !self.refused.is_empty() || !self.overflow.is_empty() }
+
+    pub(super) fn has_steps(&self) -> bool { !self.steps.is_empty() }
+
+    pub(super) fn pending_labels(&self) -> Vec<String> {
+        bounded_labels(self.calls.iter().chain(&self.overflow).map(call_label)
+            .chain(self.refused.iter().map(|(tool, why)| format!("{tool} ({why})")))
+            .chain(self.steps.iter().cloned()), 3 * MAX_QUEUED)
+    }
+
+    /// Edits hand concrete calls back to the model too. Count those ahead of the textual steps so reissuing
+    /// one of them does not consume a later clause that has yet to get a call of its own.
+    pub(super) fn edit_remaining_steps(&self) -> Vec<String> {
+        if !self.has_steps() { return Vec::new(); }
+        self.calls.iter().chain(&self.overflow).take(MAX_QUEUED).map(call_label).chain(self.steps.iter().cloned()).collect()
+    }
+
+    fn should_continue(&self, ran: bool) -> bool {
+        self.has_steps() || !self.overflow.is_empty() || (ran && !self.refused.is_empty())
+    }
 
     /// The next queued call, with its place among the tasks of its reply («N de M»).
     pub(super) fn next(&mut self) -> Option<(Call, usize, usize)> {
@@ -103,8 +222,14 @@ impl Backlog {
         let each = (LEFT_CHARS / (self.calls.len() + self.overflow.len()).max(1)).max(80);
         let mut items: Vec<String> = self.calls.iter().chain(&self.overflow).map(|call| call_text(call, each)).collect();
         items.extend(self.refused.iter().take(3).map(|(tool, why)| format!("{tool} (se rechazó: {})", clean(why, 120))));
+        items.extend(self.steps.iter().cloned());
         Some(format!("quedaron sin hacer estos encargos de la petición «{}», en cola tras una pregunta que se cerró: {}", clean(&self.request, 200), items.join("; ")))
     }
+}
+
+fn call_label(call: &Call) -> String {
+    let hint = call_hint(call);
+    if hint.is_empty() { call.tool.clone() } else { format!("{}: {hint}", call.tool) }
 }
 
 /// A queued call in a line: its tool and its arguments.
@@ -143,8 +268,8 @@ pub(super) struct Resume<'a> {
     pub save_transcript: bool,
 }
 
-/// Steps of the model continuation after a yes: a call, a correction of it, and the answer.
-const CONTINUE_STEPS: usize = 3;
+/// Model step budget for a continuation after an answer.
+pub(super) const CONTINUE_STEPS: usize = 6;
 
 impl Aether {
     /// What stays the same while a question is the same one: a launch keeps its id from the picker to its approval
@@ -163,13 +288,21 @@ impl Aether {
     /// Keeps `backlog` behind the question open now. With no question open nothing would ever take it up, so what it
     /// held is noted for the model instead.
     pub(super) fn keep_backlog(&self, backlog: Option<Backlog>) {
-        let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished()) else { return };
+        let Some(mut backlog) = backlog.filter(|b| b.has_calls() || b.unfinished()) else {
+            self.publish_tasks(Vec::new());
+            return;
+        };
         match self.question_identity() {
             Some(question) => {
                 backlog.question = question;
-                *self.backlog.lock().unwrap() = Some(backlog);
+                let labels = backlog.pending_labels();
+                let mut slot = self.backlog.lock().unwrap();
+                if self.stop.load(Ordering::SeqCst) { return; }
+                *slot = Some(backlog);
+                drop(slot);
+                self.publish_tasks(labels);
             }
-            None => self.note_left(&backlog),
+            None => { self.note_left(&backlog); self.publish_tasks(Vec::new()); }
         }
     }
 
@@ -177,17 +310,34 @@ impl Aether {
     /// what it held: that question closed without an answer.
     pub(super) fn take_backlog(&self, question: Option<&str>) -> Option<Backlog> {
         let backlog = self.backlog.lock().unwrap().take()?;
+        // A matching take transfers ownership to the running turn, not out of the visible queue.
         if question == Some(backlog.question.as_str()) { return Some(backlog); }
+        self.publish_tasks(Vec::new());
         self.note_left(&backlog);
         None
     }
 
     /// Drops what waits, in silence: «parar todo», `forget`, a new conversation, a new model turn.
-    pub(super) fn drop_backlog(&self) { *self.backlog.lock().unwrap() = None; }
+    pub(super) fn drop_backlog(&self) {
+        *self.backlog.lock().unwrap() = None;
+        self.publish_tasks(Vec::new());
+    }
+
+    /// Pending work excludes the call currently running or waiting for confirmation.
+    pub fn pending_tasks(&self) -> Vec<String> { self.live_tasks.lock().unwrap().clone() }
+
+    pub(super) fn publish_tasks(&self, tasks: Vec<String>) {
+        let mut current = self.live_tasks.lock().unwrap();
+        if *current == tasks || (!tasks.is_empty() && self.stop.load(Ordering::SeqCst)) { return; }
+        current.clone_from(&tasks);
+        drop(current);
+        self.emit(AetherEvent::Tasks { tasks });
+    }
 
     /// Drops what waits and notes it for the model's next prompt: the question closed on something that was not an answer.
     pub(super) fn close_backlog(&self) {
         let taken = self.backlog.lock().unwrap().take();
+        self.publish_tasks(Vec::new());
         if let Some(backlog) = taken { self.note_left(&backlog); }
     }
 
@@ -197,8 +347,8 @@ impl Aether {
 
     /// Goes on with what waited behind the question just answered, and returns the whole reply of the turn. The reply to
     /// the answer comes first; then a line for each queued call that ran; then the question of the first one that asks
-    /// («Siguiente encargo (N de M)»), with the rest kept behind it. Once nothing is queued, a yes whose action ran
-    /// gives the model one continuation of the original request, with what that turn left undone in front of it.
+    /// («Siguiente encargo (N de M)»), with the rest kept behind it. Explicit remaining work continues even after a
+    /// cancellation or failure; refused-only work still requires an action that ran.
     /// Nothing runs after a stop, and with nothing to go on with the reply is the answer's own, said once.
     pub(super) fn resume_backlog(&self, mut backlog: Backlog, resume: Resume) -> String {
         let Resume { head, head_spoken, ran, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
@@ -212,15 +362,20 @@ impl Aether {
         let stopped = || self.stop.load(Ordering::SeqCst);
         // The answer's own reply reaches the screen before the next card does.
         say_head();
-        if stopped() || !(backlog.has_calls() || (ran && backlog.unfinished())) { return head; }
+        if stopped() || !(backlog.has_calls() || backlog.should_continue(ran)) {
+            self.publish_tasks(Vec::new());
+            return head;
+        }
         let mut said: Vec<String> = Vec::new();
         let mut results: Vec<String> = Vec::new();
         let mut asked = false;
         while !stopped() {
             let Some((call, place, total)) = backlog.next() else { break };
+            self.publish_tasks(backlog.pending_labels());
             match self.dispatch_call(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None) {
                 ToolOutcome::Result(text) => {
                     backlog.record(&call.tool, &text);
+                    self.publish_tasks(backlog.pending_labels());
                     said.push(queued_line(&call.tool, &text));
                     results.push(format!("tool: {} -> {}\n", clean(&call.tool, 30), clean(&text, 400)));
                 }
@@ -243,11 +398,15 @@ impl Aether {
             if !stopped() { self.keep_backlog(Some(backlog)); }
             return reply;
         }
-        if stopped() || !ran || !backlog.unfinished() { return reply; }
-        let mut seeds = vec![format!("[AETHER] the user confirmed, and it was done: {} -> {}\n", clean(&confirmed, 300), answered)];
+        if stopped() || !backlog.should_continue(ran) {
+            self.publish_tasks(Vec::new());
+            return reply;
+        }
+        let status = if ran { "the user confirmed, and it was done" } else { "the preceding action failed or was cancelled; do not retry it" };
+        let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
-        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, CONTINUE_STEPS, false, None) {
+        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => reply,
         }
