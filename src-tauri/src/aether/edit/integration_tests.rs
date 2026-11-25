@@ -515,6 +515,34 @@ fn autonomy_delegate_handoff_is_project_scoped_and_requires_approval() {
 }
 
 #[test]
+fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_the_handoff_pointer() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("local.rs"), "SYNTHETIC_BODY").unwrap();
+    let reads = serde_json::json!({"calls":[{"tool":"read_file","args":{"folder":repo,"path":"local.rs"}}]}).to_string();
+    // A review: Gentle Shell would come first, and the fake host starts only Claude Code and OpenCode.
+    let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{
+        "repo":repo,"program":"claude","slug":"review","task":"revisa el diff de la rama",
+        "handoff":{"objective":"revisa el diff de la rama","context":"SYNTHETIC_CONTEXT","constraints":"No edites","format":"Lista","plan":"Leer el diff","acceptance":"Hallazgos con evidencia"}
+    }}]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let rig = rig_with_runner(root.clone(), repo.clone(), root.join("checkpoints"), &[&reads, &proposal], true, runner);
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(root.join("agent-radar")));
+    rig.aether.enable_launch_selection();
+    rig.aether.say("Que alguien revise el diff de la rama").unwrap();
+    let view = rig.aether.launch_selection().expect("a delegation opens the launch choice");
+    let tabs: Vec<&str> = view.tabs.iter().map(|t| t.program.as_str()).collect();
+    assert_eq!(tabs, ["claude", "opencode"]);
+    // Ranked by the review, not by «Lee primero el handoff: …» (which reads as general work).
+    assert_eq!(view.tabs[0].about[1], "Por qué: el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)");
+    assert_eq!(view.tabs[1].about[1], "Por qué: no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo");
+    assert!(view.star && view.program == "claude");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn autonomy_t3_second_failed_check_continues_to_confirmation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
     let repo = root.join("repo");

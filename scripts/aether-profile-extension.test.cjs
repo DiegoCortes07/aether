@@ -408,6 +408,13 @@ const GENTLE_KEYS = {
   observers: Symbol.for('gentle-pi:session-profile-binding-observers'),
 };
 
+// gentle-pi stores every route normalized (lib/model-routing-authority.ts `normalizeRoutingEntry`): a legacy `effort`
+// becomes `thinking` unless there is one, and is dropped.
+function stored(modelProfiles) {
+  return Object.fromEntries(Object.entries(modelProfiles).map(([role, {effort, ...rest}]) =>
+    [role, effort === undefined || 'thinking' in rest ? rest : {...rest, thinking: effort}]));
+}
+
 function gentlePi(t, env, {version = 1, outcome = 'not-persisted', appends = true} = {}) {
   t.after(() => { for (const key of Object.values(GENTLE_KEYS)) delete globalThis[key]; });
   const gentle = {binds: [], observed: [], store: new Map([['other-session-id', {name: 'kept', origin: 'user', modelProfiles: {}}]])};
@@ -415,11 +422,11 @@ function gentlePi(t, env, {version = 1, outcome = 'not-persisted', appends = tru
     bind(name, modelProfiles) {
       gentle.binds.push([name, modelProfiles]);
       if (outcome === 'throws') throw new Error('private gentle-pi error');
-      const data = {kind: 'bind', origin: 'user', name, modelProfiles: structuredClone(modelProfiles)};
+      const data = {kind: 'bind', origin: 'user', name, modelProfiles: stored(modelProfiles)};
       if (appends) env.appended.push([TYPE, data]); // gentle-pi appends through its own pi.appendEntry
       return outcome === 'indeterminate'
         ? {status: 'indeterminate', state: {status: 'indeterminate', reason: 'append-not-corroborated'}}
-        : {status: outcome, state: {status: 'bound', binding: {name, origin: 'user', modelProfiles: structuredClone(modelProfiles)}}};
+        : {status: outcome, state: {status: 'bound', binding: {name, origin: 'user', modelProfiles: stored(modelProfiles)}}};
     },
   };
   const owners = new WeakMap([[env.ctx.sessionManager, {attachment}]]);
@@ -489,4 +496,25 @@ test('a gentle-pi lifecycle of another protocol version is left alone and the re
   assert.equal(gentle.store.has(SESSION), false);
   const ack = readAck(env);
   assert.deepEqual([ack.state, ack.published], ['bound', false]);
+});
+
+test('a profile written with the legacy effort key is bound through gentle-pi, which stores it as thinking', async t => {
+  // What AETHER and the host read keeps `effort`; gentle-pi turns it into `thinking` (and drops it beside a `thinking`).
+  const legacy = {orchestrator: {model: 'claude-bridge/claude-opus-5-5', effort: 'high'},
+    'gentle-ai-worker': {model: 'openai-codex/gpt-6.1-terra', effort: 'low', thinking: 'medium'}};
+  const env = setup(t, {profiles: JSON.stringify({profiles: {'codex-only': legacy}})});
+  const gentle = gentlePi(t, env);
+  const state = live(env);
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: legacy,
+    orchestrator: {model: 'antigravity/gemini-4-neon', thinking: 'medium'}});
+  await env.start();
+  const normalized = {orchestrator: {model: 'claude-bridge/claude-opus-5-5', thinking: 'high'},
+    'gentle-ai-worker': {model: 'openai-codex/gpt-6.1-terra', thinking: 'medium'}};
+  assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: normalized}]]);
+  const ack = readAck(env);
+  assert.deepEqual([ack.state, ack.published, ack.modelProfiles], ['bound', true, legacy], 'the host still reads its own routing back');
+  assert.deepEqual(gentle.store.get(SESSION), {name: 'codex-only', origin: 'user', modelProfiles: normalized});
+  assert.deepEqual(ack.orchestrator, {state: 'applied', model: 'antigravity/gemini-4-neon', thinking: 'medium'}, 'and the approved model comes back');
+  assert.deepEqual(state.model, NEON);
 });

@@ -202,7 +202,19 @@ function adopt(attachment, name, routing) {
   const state = isRecord(outcome) && isRecord(outcome.state) ? outcome.state : undefined;
   const binding = state && state.status === 'bound' && isRecord(state.binding) ? state.binding : undefined;
   if (!binding || (outcome.status !== 'persisted' && outcome.status !== 'not-persisted')) return undefined;
-  return binding.name === name && binding.origin === 'user' && isDeepStrictEqual(binding.modelProfiles, routing) ? binding : undefined;
+  return binding.name === name && binding.origin === 'user' && isDeepStrictEqual(asStored(binding.modelProfiles), asStored(routing)) ? binding : undefined;
+}
+
+// A routing as gentle-pi stores it (lib/model-routing-authority.ts `normalizeRoutingEntry`): the legacy `effort` of an
+// entry becomes its `thinking` unless it has one, and is not kept. Only for comparing: AETHER's own routing keeps `effort`,
+// as the host reads it (`gentle_profiles::routing`), and that is what the acknowledgement reports.
+function asStored(routing) {
+  if (!isRecord(routing)) return routing;
+  return Object.fromEntries(Object.entries(routing).map(([role, entry]) => {
+    if (!isRecord(entry) || !('effort' in entry)) return [role, entry];
+    const {effort, ...rest} = entry;
+    return [role, 'thinking' in rest ? rest : {...rest, thinking: effort}];
+  }));
 }
 
 // Publishes an adopted binding as gentle-pi does after its own selection: into its store, then to its observers.
@@ -229,9 +241,10 @@ function publish(sessionId, binding) {
   }
 }
 
-// The record of an explicit selection of `name` with exactly `routing`, whoever appended it.
+// The record of an explicit selection of `name` with `routing`, whoever appended it (gentle-pi stores it normalized).
 function isSelection(data, name, routing) {
-  return isRecord(data) && data.kind === 'bind' && data.origin === 'user' && data.name === name && isDeepStrictEqual(data.modelProfiles, routing);
+  return isRecord(data) && data.kind === 'bind' && data.origin === 'user' && data.name === name
+    && isDeepStrictEqual(asStored(data.modelProfiles), asStored(routing));
 }
 
 // What the session runs right now, as `provider/id` and a thinking level (each only when known).

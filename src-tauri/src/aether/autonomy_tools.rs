@@ -14,6 +14,9 @@ pub(super) struct Delegation {
     lines: usize,
     diff_hash: Option<String>,
     pub keep: bool,
+    /// The task the router classified, before `mission.task` became the pointer to the handoff: what the launch choice
+    /// ranks its agent tabs and its recommendations by.
+    pub routed: String,
 }
 
 impl Delegation {
@@ -123,14 +126,14 @@ impl Aether {
             let reason = origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category });
             let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
             let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
-                lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false };
+                lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new() };
             let path = op.store.path_for(&op.mission.id)?;
             let path = path.to_str().ok_or("ruta de handoff no válida")?;
             let task = format!("Lee primero el handoff: {path}");
             if task.chars().count() > 800 || crate::assistant::actions::clean_message(&task) != task {
                 return Err("ruta de handoff no válida para la tarea".into());
             }
-            op.mission.task = task;
+            op.routed = std::mem::replace(&mut op.mission.task, task);
             self.delegation_ready(&op, true)?;
             Ok(op)
         };

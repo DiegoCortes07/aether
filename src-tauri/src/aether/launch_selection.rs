@@ -90,6 +90,15 @@ impl Request {
         task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).map_or(task, str::trim_end)
     }
 
+    /// The task as the router read it, what the agent tabs and the recommendations are worked out from: `task` for every
+    /// request but a delegation, whose typed task is only the pointer to its handoff.
+    fn routed(&self) -> &str {
+        match self {
+            Self::Delegation(d) if !d.routed.trim().is_empty() => &d.routed,
+            _ => self.task(),
+        }
+    }
+
     /// Why this agent was picked for the task (a mission's router reason); `None` for a direct start.
     fn agent_reason(&self) -> Option<&str> {
         match self {
@@ -176,7 +185,7 @@ impl Aether {
         let program = program.to_owned();
         // Every agent the host can start for the task, best first; the request's own agent keeps its own choices.
         let ranked = self.assistant.terminals().and_then(|t| t.programs().ok())
-            .map(|programs| dispatch::router::ranked(request.task(), &programs)).unwrap_or_default();
+            .map(|programs| dispatch::router::ranked(request.routed(), &programs)).unwrap_or_default();
         let star = |p: &str| ranked.first().is_some_and(|r| r.program == p);
         let id = uuid::Uuid::new_v4().to_string();
         let own = ranked.iter().find(|r| r.program == program);
@@ -234,11 +243,11 @@ impl Aether {
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
         let note = if own { request.note() } else { None };
-        let task = request.task();
+        let (task, routed) = (request.task(), request.routed());
         // Gentle Shell with something to choose: the profile and the effort are chosen too, each against what the
         // request asked for and what is recommended for the task.
         let gentle = if gentle_shell && !models.is_empty() {
-            let recommended = if own { request.recommended().cloned() } else { self.recommended_launch(program, task, dispatch::router::classify(task)) };
+            let recommended = if own { request.recommended().cloned() } else { self.recommended_launch(program, routed, dispatch::router::classify(routed)) };
             Some(GentleChoice {
                 efforts: catalog.iter().map(|c| c.efforts.iter().flatten().map(|e| (*e).to_owned()).collect()).collect(),
                 asked: LaunchOptions {
@@ -254,11 +263,11 @@ impl Aether {
         // What the agent is and why it is offered; without the host's list, the request's own reason, as before.
         let mut about: Vec<String> = match ranked {
             Some(r) => vec![format!("{}: {}", r.label, r.description), format!("Por qué: {}", r.why)],
-            None => request.agent_reason().filter(|_| own && gentle.is_none()).and_then(|r| said("Agente", r)).into_iter().collect(),
+            None => request.agent_reason().filter(|_| own && gentle.is_none() && !models.is_empty()).and_then(|r| said("Agente", r)).into_iter().collect(),
         };
         // Every other program: which model suits the task, and why.
         let recommended = if gentle.is_none() && !models.is_empty() {
-            let (model, why) = self.model_advice(program, task);
+            let (model, why) = self.model_advice(program, routed);
             about.extend(said("Recomendación", &why));
             model.filter(|m| models.contains(m))
         } else { None };
