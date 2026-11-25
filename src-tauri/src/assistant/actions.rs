@@ -244,7 +244,7 @@ fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roo
     let path = path.trim();
     if path.is_empty() { return Err(invalid("Falta la carpeta donde iniciar el agente")); }
     if let Some(local) = verbatim_drive(path) {
-        return Err(invalid(&format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{}», para iniciar el agente ahí", clean(local, 200))));
+        return Err(invalid(&format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{}», para iniciar el agente ahí", clean(&visible(local), 200))));
     }
     if is_network_path(path) { return Err(unavailable(path)); }
     let folder = std::path::Path::new(path);
@@ -267,8 +267,9 @@ fn verbatim_drive(path: &str) -> Option<&str> {
 
 /// A start refused for its folder: the path that was checked and why (a network or device path, or a folder this
 /// computer does not have), so a misspelled folder shows instead of reading as a fault of the folder that exists.
+/// The path is shown without invisible characters: these refusals run before the check that refuses them.
 fn unavailable(path: &str) -> AssistantError {
-    let shown = clean(path.trim(), 200);
+    let shown = clean(&visible(path.trim()), 200);
     let why = if is_network_path(path) { format!("«{shown}» es una ruta de red o de dispositivo") } else { format!("no existe «{shown}»") };
     invalid(&format!("{FOLDER_UNAVAILABLE}: {why}"))
 }
