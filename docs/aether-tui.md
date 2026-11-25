@@ -3636,3 +3636,51 @@ espera 1 subagente y 1 proceso en segundo plano», rewritten in place while it i
 task is announced as finished, once, when a turn ends with nothing pending; in the terminal chat also when the
 sub-agents it waited for rest while the root stays idle (`tui/finished.rs`). The desktop decides in `rootWaits`
 (`ui/app.js`), from the sub-agents its store still holds open and the launches it counted in that turn.
+
+## Performance with five agents (`odd/tasks/tui-performance-five-agents.md`; S1–S5)
+
+The loop is one thread: it reads the input, reads the mirror, rebuilds the panels and draws. Whatever it does between two
+reads of the input is time no key is taken. Four rules keep that time short while several agents work:
+
+- **A reading of a session cleans only what it keeps** (`aether::agents::act`). Cleaning a text redacts it, and a long
+  session has thousands of events of which the detail panel and `agent_status` report the newest 24 tool calls, 6
+  messages, the calls still open, the commands and each edited file once. The pass keeps the events and cleans what
+  survives it. The sub-agents inside a session are indexed in one pass (`Actors`). What is reported is unchanged.
+- **The chat keeps the rows of its entries between frames** (`chat::Laid`). An entry draws the same rows while its
+  content, the width and the state of its card stay the same, so a chat event lays out the one entry it changed, not
+  the conversation. A walk over the whole log drops what it did not use: the kept rows never outnumber the entries.
+- **The idle work has a deadline of its own** (`idle_at` in `run_loop_hosted`). The tick (HUD, radar, chat) and the look
+  at an attached pane's output are due `TICK` (250 ms) and `PANE_TICK` (30 ms) after they last ran. Input that changes
+  nothing on screen (a key going up, the mouse moving, the keys typed into an attached terminal) no longer restarts
+  that wait, so a steady stream of it cannot keep the agents' activity off the screen. When the work is due it goes
+  first and the input waiting is read right after it.
+- **The mirror is read at a pace** (`MirrorPace`). A reading that finds new events copies the store and rebuilds every
+  panel; the loop then rests `MIRROR_REST` (4) times what that reading took before the next one, whatever asks for a
+  frame (every key that changes the screen does). The readings take a fifth of the loop's time at most, and what is on
+  screen is that much older at worst. A reading under `MIRROR_CHEAP` (2 ms: nothing new to copy) rests nothing.
+
+**Measuring.** `tui::perf` holds ignored tests that print what the hot paths cost with 1 and 5 simulated agents (an
+event store at its real capacity of 5000, a 100-turn conversation that keeps receiving text, a fake terminal host whose
+terminal keeps printing). They assert nothing about time. From `src-tauri`, with `TEMP` outside AppData as
+`scripts/verify.mjs` sets it:
+
+```text
+cargo test --lib tui::perf -- --ignored --nocapture --test-threads=1
+```
+
+`event_loop` is the one to read first: «sin leer la entrada» is every stretch between two reads of the input, and its
+maximum is the freeze a user would feel. Measured on the debug build (the one `cargo run --bin aether-tui` starts), a
+200×50 screen, before and after this work:
+
+| Measure | Before | After |
+| --- | --- | --- |
+| Loop, 1 agent, its session selected: longest stretch away from the input | 640 ms | 73 ms |
+| Loop, 5 agents, a session selected: longest stretch away from the input | 248 ms | 63 ms |
+| Loop, share of the run away from the input (1 / 5 agents) | 86 % / 94 % | 27 % / 22 % |
+| Loop with a terminal attached: 95th percentile away from the input | 80 ms | 26 ms |
+| Mirror reading that found new events: copy and rebuild (1 / 5 agents) | 571 ms / 122 ms | 51 ms / 26 ms |
+| Frame that follows a chat event | 62 ms | 9.5 ms |
+| Frame at rest | 5.5 ms | 5.1 ms |
+
+Not in these numbers: the frames go to a `TestBackend`, so the time a real console takes to write them is not measured,
+and neither is the release build.
