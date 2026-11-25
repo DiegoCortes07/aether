@@ -178,9 +178,18 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn question_expires(&self) -> Option<u64> { None }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
-    fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<String, String> { Err(NO_DIRECT.into()) }
+    fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
     /// The profile, the model and the effort chosen together (a Gentle Shell launch): `None` keeps the request's own value, `Some("")` is none.
-    fn choose_launch(&self, _id: &str, _model: &str, _effort: Option<&str>, _profile: Option<&str>) -> Result<String, String> { Err(NO_DIRECT.into()) }
+    fn choose_launch(&self, _id: &str, _model: &str, _effort: Option<&str>, _profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
+    /// The choice made on the agent tab of `program` (`None`: the request's own agent), with `rest` the effort and the
+    /// profile beside the model. An engine that cannot switch agents takes only its request's own one.
+    fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<aether::ChosenLaunch, String> {
+        if program.is_some_and(|p| self.launch_selection().is_none_or(|s| s.program != p)) { return Err(NO_DIRECT.into()); }
+        match rest {
+            Some((effort, profile)) => self.choose_launch(id, model, Some(effort), Some(profile)),
+            None => self.choose_launch_model(id, model),
+        }
+    }
     fn cancel_launch_selection(&self, _id: &str) -> bool { false }
     /// The picker of selection `id` is on screen: keeps the request waiting for the user's choice.
     fn hold_launch_selection(&self, _id: &str) {}
@@ -256,8 +265,12 @@ impl Engine for aether::Aether {
     }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
-    fn choose_launch_model(&self, id: &str, model: &str) -> Result<String, String> { aether::Aether::choose_launch_model(self, id, model) }
-    fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<String, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
+    fn choose_launch_model(&self, id: &str, model: &str) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch_model(self, id, model) }
+    fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<aether::ChosenLaunch, String> {
+        let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
+        aether::Aether::choose_launch_for(self, id, program, model, effort, profile)
+    }
+    fn choose_launch(&self, id: &str, model: &str, effort: Option<&str>, profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch(self, id, model, effort, profile) }
     fn cancel_launch_selection(&self, id: &str) -> bool { aether::Aether::cancel_launch_selection(self, id) }
     fn hold_launch_selection(&self, id: &str) { aether::Aether::hold_launch_selection(self, id) }
     fn set_plan_mode(&self, on: bool) {
@@ -348,8 +361,8 @@ struct Finished {
     request: Option<Request>,
     note: Option<String>,
     effect: Option<Effect>,
-    /// A line for the conversation itself (what the user just chose in the launch picker), said as AETHER's.
-    said: Option<String>,
+    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card.
+    chosen: Option<aether::ChosenLaunch>,
 }
 
 /// The view before the first draw tells the real one.
@@ -1197,19 +1210,18 @@ impl Panel {
     }
 
     /// The choice made in the launch picker: the model alone or, with `rest`, the effort and the profile chosen beside
-    /// it (a Gentle Shell launch; an empty one is "none").
-    pub(in crate::tui) fn choose_launch(&mut self, id: &str, model: &str, rest: Option<(&str, &str)>) {
+    /// it (a Gentle Shell launch; an empty one is "none"). `program`: the agent of the tab it was made on, when the
+    /// choice has agent tabs.
+    pub(in crate::tui) fn choose_launch(&mut self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) {
         if self.turn.is_some() { return; }
         let Some(engine) = self.engine.clone() else { return };
-        let (id, model, rest) = (id.to_owned(), model.to_owned(), rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned())));
+        let (id, program, model) = (id.to_owned(), program.map(str::to_owned), model.to_owned());
+        let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
         self.start(engine, STATE_HEARD, move |engine| {
-            let chosen = match &rest {
-                Some((effort, profile)) => engine.choose_launch(&id, &model, Some(effort), Some(profile)),
-                None => engine.choose_launch_model(&id, &model),
-            };
-            // The choice is said in the conversation («Escogiste el modelo X para la tarea Y»); a refusal stays a note.
+            let chosen = engine.choose_launch_for(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())));
+            // The choice is shown in the conversation as its «Elección de inicio» card; a refusal stays a note.
             Ok(match chosen {
-                Ok(said) => Finished { said: Some(said), ..Finished::default() },
+                Ok(chosen) => Finished { chosen: Some(chosen), ..Finished::default() },
                 Err(why) => Finished { note: Some(why), ..Finished::default() },
             })
         });
@@ -1847,13 +1859,12 @@ impl Panel {
                             self.asking = false;
                             self.question = None;
                         }
-                        if let AetherEvent::Tool { tool, ok, summary } = &event {
+                        if let AetherEvent::Tool { tool, ok, .. } = &event {
                             let duration = self.tool_started.take().zip(at)
                                 .filter(|((name, _), _)| name == tool)
                                 .and_then(|((_, start), end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
                             self.log.complete_tool(tool, *ok, argument.as_deref(), measured.or(duration));
-                            self.log.recommendation_reason(tool, *ok, summary);
                             changed = true;
                         } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
                             // Not over, so no duration: the call waits for the user, it did not fail.
@@ -1887,12 +1898,12 @@ impl Panel {
         self.using = None;
         self.refresh_engine_view();
         match result {
-            Some(Ok(Finished { output, request, note, effect, said })) => {
+            Some(Ok(Finished { output, request, note, effect, chosen })) => {
                 if let Some(output) = output {
                     self.log.push(Entry::Output { title: output.0, body: output.1 });
                 }
-                if let Some(said) = said {
-                    self.log.push(Entry::Aether { text: said, is_final: true });
+                if let Some(chosen) = chosen {
+                    self.log.push(Entry::Choice(chosen));
                 }
                 self.requests.extend(request);
                 self.note = note;

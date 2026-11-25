@@ -1,4 +1,4 @@
-use super::router::{brief, choose, classify, recommend, Kind, SUMMARY_CHARS, TITLE_CHARS};
+use super::router::{brief, choose, classify, describe, ranked, recommend, Kind, SUMMARY_CHARS, TITLE_CHARS};
 use crate::terminal::protocol::ProgramInfo;
 
 fn prog(id: &str, label: &str, available: bool) -> ProgramInfo {
@@ -154,4 +154,34 @@ fn two_simultaneous_tasks_keep_names_that_tell_them_apart() {
     assert_ne!(brief(ui, TITLE_CHARS), brief(api, TITLE_CHARS));
     assert_eq!(brief(ui, TITLE_CHARS), ui);
     assert!(SUMMARY_CHARS > TITLE_CHARS, "the prompt summary says more than the name of the task");
+}
+
+#[test]
+fn the_ranked_agents_follow_the_chain_keep_only_startable_ones_and_say_why_each_stands_there() {
+    let task = "arregla el CSS de la pantalla de ajustes";
+    let mut programs = all();
+    programs.retain(|p| p.id != "agy");
+    let got = ranked(task, &programs);
+    let ids: Vec<&str> = got.iter().map(|r| r.program.as_str()).collect();
+    assert_eq!(ids, ["claude", "gentle-shell", "codex", "opencode"], "the chain of interface work, the console left out");
+    assert_eq!(got[0].program, recommend(task, &programs).unwrap().program, "the first is what recommend picks");
+    assert_eq!(got[0].why, "el encargo es de interfaz (UI, TUI o frontend)");
+    assert_eq!(got[1].why, "opción 2 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)");
+    for r in &got {
+        assert_eq!(r.description, describe(&r.program));
+        assert!(!r.description.is_empty() && !r.label.is_empty());
+    }
+}
+
+#[test]
+fn a_missing_ideal_agent_is_said_on_the_first_and_agents_outside_the_chain_come_last() {
+    // Review work: Gentle Shell is the ideal one; without it Claude Code is first and says so. OpenCode is not in the
+    // review chain and is still offered, last.
+    let programs: Vec<ProgramInfo> = all().into_iter().filter(|p| p.id != "gentle-shell").collect();
+    let got = ranked("revisa el diff de la rama", &programs);
+    let ids: Vec<&str> = got.iter().map(|r| r.program.as_str()).collect();
+    assert_eq!(ids, ["claude", "agy", "codex", "opencode"]);
+    assert_eq!(got[0].why, "el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)");
+    assert_eq!(got[3].why, "no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo");
+    assert!(ranked("revisa el diff", &[prog("shell", "Consola", true)]).is_empty(), "nothing an agent can start, no tabs");
 }

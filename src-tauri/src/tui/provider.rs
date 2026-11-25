@@ -69,12 +69,19 @@ pub(super) struct Launch {
     /// The effort and the profile chosen beside the model (a Gentle Shell launch; an empty one is "none"). `None`: only the
     /// model was chosen, and the rest stays as the request asked.
     pub(super) rest: Option<(String, String)>,
+    /// The agent of the open tab, for a choice with agent tabs: it is what launches, whichever agent the request named.
+    /// `None` without tabs: the request's own agent.
+    pub(super) program: Option<String>,
 }
 
 /// The keys of a launch choice's step that another step follows, in its bottom border (as wide as the last step's).
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
-/// The most lines a launch choice draws above its rows.
-const HEAD_LINES: usize = 5;
+/// What the bottom border of a choice with agent tabs adds before its other keys.
+const TABS_HINT: &str = "←/→ agente · ";
+/// The most lines of warning and explanation a launch choice draws above its rows (its tab strip and rule are apart).
+const HEAD_LINES: usize = 6;
+/// What marks the tab of the agent the router puts first for the task.
+const STAR: &str = "★ ";
 /// The profile row that starts Gentle Shell with no profile, and the effort row that leaves the effort to the model.
 const NO_PROFILE: &str = "sin perfil";
 const DEFAULT_EFFORT: &str = "por defecto";
@@ -93,6 +100,8 @@ struct Flow {
     choice: crate::aether::GentleLaunchChoice,
     /// Why what the request chose was dropped, above every step.
     note: Option<String>,
+    /// What the agent is and why it is offered (`LaunchSelection::about`), above every step.
+    about: Vec<String>,
     /// Chosen in the steps already passed: the profile (empty for none), then the model.
     profile: Option<String>,
     model: Option<String>,
@@ -147,7 +156,7 @@ impl Flow {
         ModelStep {
             engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), effort: None,
             launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/3)", self.label))),
-            note: self.note.clone(), about, more: n < 3,
+            note: self.note.clone(), about: self.about.iter().cloned().chain(about).collect(), more: n < 3,
         }
     }
 }
@@ -191,6 +200,19 @@ pub(super) struct Picker {
     models: Option<ModelStep>,
     /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
     flow: Option<Flow>,
+    /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
+    /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
+    tabs: Vec<crate::aether::LaunchSelection>,
+    tab: usize,
+}
+
+/// One line above the rows of a launch choice: its agent tabs and the rule under them, a warning, or what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Head {
+    Tabs,
+    Rule,
+    Warn(String),
+    About(String),
 }
 
 impl Default for Picker {
@@ -202,7 +224,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, tabs: Vec::new(), tab: 0 }
     }
 
     /// The engines of step 1.
@@ -228,16 +250,46 @@ impl Picker {
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
         let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), effort: Some(title), launch: None, note: None, about: Vec::new(), more: false };
-        Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step), flow: None })
+        Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 })
     }
 
     /// The launch choice of a pending request: the models of its program in one step or, for Gentle Shell, the profile, the
     /// model and the effort in three (`Flow`). What the request asked for is marked « (solicitado)» and starts under the cursor.
-    pub(super) fn for_launch(view: crate::aether::LaunchSelection) -> Self {
+    /// With agent tabs (`LaunchSelection::tabs`) it opens on the request's own agent, its tab among the others.
+    pub(super) fn for_launch(mut view: crate::aether::LaunchSelection) -> Self {
+        let tabs = std::mem::take(&mut view.tabs);
+        let tab = tabs.iter().position(|t| t.program == view.program).unwrap_or(0);
+        let mut picker = Self::launch_choice(view);
+        picker.tabs = tabs;
+        picker.tab = tab;
+        picker
+    }
+
+    /// ←/→ in a launch choice with agent tabs: the next (`forward`) or previous agent's choice opens from its first step,
+    /// wrapping around; what was picked on the tab left is not kept. False, and nothing changes, with nothing to move to.
+    pub(super) fn switch_tab(&mut self, forward: bool) -> bool {
+        let len = self.tabs.len();
+        if len < 2 || self.launch_id().is_none() { return false; }
+        let tab = if forward { (self.tab + 1) % len } else { (self.tab + len - 1) % len };
+        let tabs = std::mem::take(&mut self.tabs);
+        let mut next = Self::launch_choice(tabs[tab].clone());
+        next.tabs = tabs;
+        next.tab = tab;
+        *self = next;
+        true
+    }
+
+    /// The agent the open tab launches; `None` for a choice without tabs (the request's own agent launches).
+    pub(super) fn launch_program(&self) -> Option<&str> {
+        self.tabs.get(self.tab).map(|t| t.program.as_str())
+    }
+
+    /// The choice of one agent, without tabs.
+    fn launch_choice(view: crate::aether::LaunchSelection) -> Self {
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
-            let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, profile: None, model: None };
-            return Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(flow.step()), flow: Some(flow) };
+            let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, about: view.about, profile: None, model: None };
+            return Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(flow.step()), flow: Some(flow), tabs: Vec::new(), tab: 0 };
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
         let recommended = view.recommended.as_deref();
@@ -254,7 +306,7 @@ impl Picker {
         };
         let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), effort: None,
             launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: view.about, more: false };
-        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None }
+        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 }
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
@@ -276,13 +328,14 @@ impl Picker {
     /// Enter in a launch choice. On its last step: what to launch. On an earlier step of a Gentle Shell choice: the row
     /// under the cursor is kept, the next step opens with its own preselection, and nothing is chosen yet.
     pub(super) fn launch_enter(&mut self) -> Option<Launch> {
+        let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
         let name = step.rows.get(step.cursor)?.name.to_string();
-        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None }) };
+        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
             (Some(_), None) => flow.model = Some(name),
-            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())) }),
+            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program }),
         }
         self.models = Some(flow.step());
         self.notice = None;
@@ -402,13 +455,31 @@ impl Picker {
         self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
     }
 
-    /// The lines above the rows of a launch choice: why what the request chose was dropped (true: drawn as a warning), then
-    /// what the step is about. At most `HEAD_LINES`, so the rows always keep room.
-    fn head_lines(&self, width: usize) -> Vec<(String, bool)> {
+    /// The lines above the rows of a launch choice: its agent tabs and a rule (when it has tabs), why what the request
+    /// chose was dropped (a warning), then what the agent and the step are about. At most `HEAD_LINES` of warning and
+    /// explanation, so the rows always keep room.
+    fn head_lines(&self, width: usize) -> Vec<Head> {
         let Some(step) = self.models.as_ref().filter(|m| m.launch.is_some()) else { return Vec::new() };
-        let note = step.note.iter().flat_map(|text| wrap(text, width)).map(|line| (line, true));
-        let about = step.about.iter().flat_map(|text| wrap(text, width)).map(|line| (line, false));
-        note.chain(about).take(HEAD_LINES).collect()
+        let tabs = (!self.tabs.is_empty()).then_some([Head::Tabs, Head::Rule]).into_iter().flatten();
+        let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn);
+        let about = step.about.iter().flat_map(|text| wrap(text, width)).map(Head::About);
+        tabs.chain(note.chain(about).take(HEAD_LINES)).collect()
+    }
+
+    /// The tab strip of a choice with agent tabs: each agent's label (★ on the router's first), the open one bracketed.
+    /// The text with where each tab starts and ends, in characters.
+    fn tab_strip(&self) -> (String, Vec<(usize, usize)>) {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i > 0 { text.push_str("  "); }
+            let label = format!("{}{}", if tab.star { STAR } else { "" }, crate::assistant::actions::launch::label(&tab.program));
+            let cell = if i == self.tab { format!("[{label}]") } else { format!(" {label} ") };
+            let start = text.chars().count();
+            text.push_str(&cell);
+            spans.push((start, text.chars().count()));
+        }
+        (text, spans)
     }
 
     fn selection(&self) -> String {
@@ -514,7 +585,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let longest = (0..picker.len()).map(|i| picker.row_text(i).chars().count() + 2).max().unwrap_or(0);
     // The border text of step 2 (hint and efforts, a space on each side, the two corners) fits too, up to `MAX_WIDTH`.
-    let longest = longest.max(picker.models.as_ref().map_or(0, |m| widest_border(m) + 4));
+    let tabs_hint = if picker.tabs.len() > 1 { TABS_HINT.chars().count() } else { 0 };
+    let longest = longest.max(picker.models.as_ref().map_or(0, |m| widest_border(m) + tabs_hint + 4));
+    // And the tab strip, whole when it can be.
+    let longest = if picker.tabs.is_empty() { longest } else { longest.max(picker.tab_strip().0.chars().count() + 2) };
     let base = body.width.min(BASE_WIDTH);
     let room = body.width.saturating_sub(4).max(base);
     let width = u16::try_from(longest).unwrap_or(MAX_WIDTH).clamp(base, MAX_WIDTH).min(room);
@@ -532,7 +606,7 @@ fn efforts_text(engine: &str, name: &str) -> String {
 
 /// The text of step 2's bottom border: the rows hidden above and below the window (only the parts that apply), the keys and the
 /// efforts of the model under the cursor. The efforts come last: a narrow modal clips them first.
-fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
+fn models_border(step: &ModelStep, top: usize, shown: usize, tabs: bool) -> String {
     let (above, below) = (top, step.rows.len().saturating_sub(top + shown));
     let mut parts: Vec<String> = Vec::new();
     if above > 0 {
@@ -541,9 +615,10 @@ fn models_border(step: &ModelStep, top: usize, shown: usize) -> String {
     if below > 0 {
         parts.push(format!("▼ {below} más"));
     }
-    parts.push(if step.launch.is_some() {
+    let keys = if step.launch.is_some() {
         if step.rows.is_empty() { "Esc cancela" } else if step.more { LAUNCH_NEXT_HINT } else { "Enter elige · Esc cancela" }
-    } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT }.to_owned());
+    } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT };
+    parts.push(if tabs { format!("{TABS_HINT}{keys}") } else { keys.to_owned() });
     // The rows of the effort modal are the efforts themselves: there is no list to add.
     if let Some(row) = step.rows.get(step.cursor).filter(|_| step.effort.is_none() && step.launch.is_none()) {
         let efforts = efforts_text(step.engine, row.name.as_ref());
@@ -687,6 +762,23 @@ fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
     }
 }
 
+/// The tab strip as one line of `inner` cells: the open agent lit on the halo's lavender, the others muted, clipped at
+/// the right edge when they do not all fit.
+fn tab_line(picker: &Picker, inner: usize) -> Line<'static> {
+    let (text, spans) = picker.tab_strip();
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (i, (start, end)) in spans.into_iter().enumerate() {
+        let (start, end) = (start.min(inner), end.min(inner));
+        if at < start { out.push(Span::raw(chars[at..start].iter().collect::<String>())); }
+        let style = if i == picker.tab { Style::new().fg(theme::SURFACE).bg(theme::LAVENDER).add_modifier(Modifier::BOLD) } else { Style::new().fg(theme::MUTED) };
+        if start < end { out.push(Span::styled(chars[start..end].iter().collect::<String>(), style)); }
+        at = end;
+    }
+    Line::from(out)
+}
+
 /// Draws the modal inside `body` (the area between the HUD and the input row) as a floating window (S26): the backdrop
 /// is dimmed, the window casts a shadow, wears the lavender halo and sits on the lifted surface colour. Outside the
 /// returned area only colours change, never a symbol.
@@ -698,8 +790,13 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         Some(step) => {
             let top = window_top(step, capacity(picker, area));
             let rows: Vec<Line> = (top..step.rows.len()).take(capacity(picker, area)).map(|i| model_line(picker, step, i, inner)).collect();
-            border = Some(models_border(step, top, rows.len()));
-            let head = picker.head_lines(inner).into_iter().map(|(l, warn)| Line::styled(l, Style::new().fg(if warn { theme::AMBER } else { theme::MUTED })));
+            border = Some(models_border(step, top, rows.len(), picker.tabs.len() > 1));
+            let head = picker.head_lines(inner).into_iter().map(|head| match head {
+                Head::Tabs => tab_line(picker, inner),
+                Head::Rule => Line::styled("─".repeat(inner), Style::new().fg(theme::MUTED)),
+                Head::Warn(l) => Line::styled(l, Style::new().fg(theme::AMBER)),
+                Head::About(l) => Line::styled(l, Style::new().fg(theme::MUTED)),
+            });
             head.chain(rows).collect()
         }
         None => {

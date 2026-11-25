@@ -1020,16 +1020,70 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
 }
 
 #[test]
-fn a_recommendation_says_why_in_the_conversation_and_no_other_tool_does() {
+fn a_recommendation_is_explained_in_the_launch_choice_not_in_the_conversation() {
     let mut log = Log::default();
     let summary = "Claude Code: el encargo es de interfaz (UI, TUI o frontend) · modelo Claude Opus 5.5 (claude-opus-5-5): diseño";
+    // A recommendation, a failed one and any other tool add only their tool row: the reason is on the agent's tab.
     log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: true, summary: summary.into() });
-    assert_eq!(log.entries().last(), Some(&Entry::Notice(format!("{}{summary}", super::RECOMMENDATION_PREFIX))));
-    let before = log.entries().count();
-    // A failed recommendation, an empty summary and any other tool add only their tool row.
     log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: false, summary: "refused".into() });
-    log.apply(&AetherEvent::Tool { tool: "recommend_agent".into(), ok: true, summary: " ".into() });
     log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "src/main.rs".into() });
-    assert_eq!(log.entries().count(), before + 3);
-    assert!(log.entries().skip(before).all(|e| matches!(e, Entry::Tool { .. })));
+    assert_eq!(log.entries().count(), 3);
+    assert!(log.entries().all(|e| matches!(e, Entry::Tool { .. })), "{:?}", log.entries().collect::<Vec<_>>());
+    assert!(!log.entries().any(|e| matches!(e, Entry::Notice(text) if text.contains("Por qué se recomienda"))));
+}
+
+fn chosen(effort: Option<&str>, profile: Option<&str>, task: &str) -> crate::aether::ChosenLaunch {
+    crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "antigravity/gemini-4-neon".into(),
+        effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), task: task.into() }
+}
+
+#[test]
+fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirmation_still_to_come() {
+    let mut log = Log::default();
+    log.push(Entry::Choice(chosen(Some("high"), Some("solo-gemini"), "rediseñar el popup de recomendación")));
+    for width in [60, 100, 160] {
+        let lines = window(&log, width, usize::MAX, 0);
+        let rows = plain(&lines);
+        let text = rows.join("\n");
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{text}"));
+        assert!(rows[at("╭ Elección de inicio ")].trim_end().ends_with('╮'), "{text}");
+        assert!(at("Agente   Gentle Shell") < at("Modelo   antigravity/gemini-4-neon · alto"), "{text}");
+        assert!(at("Modelo   ") < at("Perfil   solo-gemini") && at("Perfil   ") < at("Tarea    «rediseñar el popup de recomendación»"), "{text}");
+        assert!(rows[at("╰ Falta confirmar el inicio ")].trim_end().ends_with('╯'), "{text}");
+        // A frame: every row of the card is as wide as its edges.
+        let card: Vec<&String> = rows.iter().skip(at("╭")).take(6).collect();
+        let widths: Vec<usize> = card.iter().map(|r| r.trim_end().chars().count()).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}\n{text}");
+        // The model is what is lit; the labels are muted.
+        let model = lines[at("Modelo")].spans.iter().find(|s| s.content.contains("gemini-4-neon")).unwrap();
+        assert_eq!((model.style.fg, model.style.add_modifier.contains(Modifier::BOLD)), (Some(LAVENDER), true));
+        let label = lines[at("Modelo")].spans.iter().find(|s| s.content.starts_with("Modelo")).unwrap();
+        assert_eq!(label.style.fg, Some(MUTED));
+    }
+}
+
+#[test]
+fn a_choice_without_profile_or_task_says_only_what_it_has_and_a_long_task_wraps_inside_the_card() {
+    let mut log = Log::default();
+    log.push(Entry::Choice(chosen(None, None, "")));
+    let text = plain(&window(&log, 100, usize::MAX, 0)).join("\n");
+    assert!(text.contains("Modelo   antigravity/gemini-4-neon ") && !text.contains("Perfil") && text.contains("Tarea    sin tarea"), "{text}");
+    let long = "una tarea larga ".repeat(12);
+    let mut log = Log::default();
+    log.push(Entry::Choice(chosen(Some("xhigh"), None, long.trim())));
+    let rows = plain(&window(&log, 60, usize::MAX, 0));
+    let text = rows.join("\n");
+    assert!(text.contains("antigravity/gemini-4-neon · muy alto"), "{text}");
+    let tarea = rows.iter().position(|r| r.contains("Tarea    «una tarea larga")).unwrap();
+    let under = format!("│{}", " ".repeat(10));
+    assert!(rows[tarea + 1].contains(&under) && rows[tarea + 1].contains("tarea"), "the task wraps under its own column\n{text}");
+    let widths: Vec<usize> = rows.iter().filter(|r| r.contains('│') || r.contains('╭') || r.contains('╰')).map(|r| r.trim_end().chars().count()).collect();
+    assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}\n{text}");
+}
+
+#[test]
+fn effort_levels_are_said_in_words_on_the_card_and_an_unknown_one_as_it_came() {
+    for (level, said) in [("off", "sin razonamiento"), ("minimal", "mínimo"), ("low", "bajo"), ("medium", "medio"), ("high", "alto"), ("xhigh", "muy alto"), ("max", "máximo"), ("turbo", "turbo")] {
+        assert_eq!(super::effort_words(level), said);
+    }
 }

@@ -276,7 +276,7 @@ struct Followup { task: String, /// Delivered without the user's yes in this cha
 
 mod launch_selection;
 mod open_question;
-pub(crate) use launch_selection::{Approval as LaunchApproval, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
+pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
 
 enum Pending {
     Selection(Box<launch_selection::Selection>),

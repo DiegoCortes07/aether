@@ -2349,22 +2349,73 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert_eq!(view.about.len(), 2, "{:?}", view.about);
-    assert!(view.about[0].starts_with("Agente: Claude Code"), "{:?}", view.about);
-    assert!(view.about[1].starts_with("Recomendación: "), "{:?}", view.about);
+    assert_eq!(view.about.len(), 3, "{:?}", view.about);
+    assert_eq!(view.about[0], format!("Claude Code: {}", super::router::describe("claude")));
+    assert_eq!(view.about[1], "Por qué: el encargo es de interfaz (UI, TUI o frontend)");
+    assert!(view.about[2].starts_with("Recomendación: "), "{:?}", view.about);
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
-    let said = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    assert_eq!(said, "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
+    let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into() });
+    assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
+}
+
+#[test]
+fn a_launch_choice_has_a_tab_per_startable_agent_of_the_chain_each_described_and_the_first_starred() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS del menú"}))]);
+    r.aether.say("Que Codex arregle el CSS del menú").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    // Interface work: Claude Code, Gentle Shell, (Antigravity cannot start here), Codex; the console is not an agent.
+    let tabs: Vec<(&str, bool)> = view.tabs.iter().map(|t| (t.program.as_str(), t.star)).collect();
+    assert_eq!(tabs, [("claude", true), ("gentle-shell", false), ("codex", false)]);
+    assert_eq!((view.program.as_str(), view.star), ("codex", false), "the choice opens on the agent the request named");
+    for tab in &view.tabs {
+        let label = crate::assistant::actions::launch::label(&tab.program);
+        assert_eq!(tab.about[0], format!("{label}: {}", super::router::describe(&tab.program)), "{:?}", tab.about);
+        assert!(tab.about[1].starts_with("Por qué: "), "{:?}", tab.about);
+        assert_eq!(tab.id, view.id);
+        assert!(tab.tabs.is_empty());
+    }
+    assert_eq!(view.tabs[2].about[1], "Por qué: opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)");
+    assert!(view.tabs[1].gentle.is_some(), "Gentle Shell's tab chooses profile, model and effort");
+    assert!(view.tabs[1].gentle.as_ref().unwrap().asked == crate::terminal::protocol::LaunchOptions::default(), "nothing asked of another agent");
+}
+
+#[test]
+fn picking_on_another_agents_tab_launches_that_agent_with_its_own_catalog() {
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "claude", "model": "claude-opus-5-5", "no_task": true}))]);
+    r.aether.say("Crea un agente Claude sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(view.tabs.iter().any(|t| t.program == "codex"), "{:?}", view.tabs.iter().map(|t| &t.program).collect::<Vec<_>>());
+    // A model of the first agent is not one of Codex's, and an agent not offered is refused.
+    assert_eq!(r.aether.choose_launch_for(&view.id, Some("codex"), "claude-opus-5-5", None, None).unwrap_err(), "El modelo no está disponible para este agente.");
+    assert_eq!(r.aether.choose_launch_for(&view.id, Some("opencode"), "x", None, None).unwrap_err(), "Ese agente no está entre los que ofrece esta elección.");
+    let chosen = r.aether.choose_launch_for(&view.id, Some("codex"), "gpt-6.2-astra", None, None).unwrap();
+    assert_eq!((chosen.agent.as_str(), chosen.model.as_str()), ("Codex", "gpt-6.2-astra"));
+    assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
+    let AetherEvent::Confirm { what, .. } = r.aether.launch_approval().unwrap().card else { unreachable!() };
+    assert!(what.contains("gpt-6.2-astra") && what.to_lowercase().contains("codex"), "{what}");
+    r.model(&[DONE.into()]);
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    r.aether.say("sí").unwrap();
+    // Codex with its own model: what the request asked of Claude Code (its model) was dropped with the agent.
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("codex {} Some(\"gpt-6.2-astra\")/None/None", r.repo())]);
 }
 
 #[test]
 fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
     use crate::terminal::protocol::LaunchOptions;
     let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()) };
-    assert_eq!(crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README"),
+    let gentle = crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README");
+    assert_eq!(gentle, crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "claude-bridge/claude-opus-5-5".into(),
+        effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into() });
+    assert_eq!(gentle.text(),
         "Escogiste el modelo claude-bridge/claude-opus-5-5 (esfuerzo medium, perfil opus-sonnet-deepseek) para la tarea «documenta el README». Falta confirmar el inicio de Gentle Shell.");
     let plain = LaunchOptions { model: Some("claude-sonnet-5-5".into()), ..LaunchOptions::default() };
-    assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, ""),
+    assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, "").text(),
         "Escogiste el modelo claude-sonnet-5-5 para iniciar Claude Code sin tarea. Falta confirmar el inicio de Claude Code.");
 }
