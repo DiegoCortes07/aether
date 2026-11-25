@@ -1337,6 +1337,16 @@ fn copy_selection(text: &str) -> String {
     copy_text(text, "La selección no tiene texto; no se copió nada.")
 }
 
+const COPIED: &str = "Copiado al portapapeles:";
+
+fn tell_copy(panel: &mut Panel, note: String) {
+    if note.starts_with(COPIED) {
+        panel.tell_transient(note);
+    } else {
+        panel.tell(note);
+    }
+}
+
 /// Puts `text` on the clipboard and says what happened, for the chat's note: `empty` when it holds nothing but blanks,
 /// else «Copiado al portapapeles: N caracteres.» or why not (`copy_failed`).
 fn copy_text(text: &str, empty: &str) -> String {
@@ -1344,7 +1354,7 @@ fn copy_text(text: &str, empty: &str) -> String {
         return empty.to_owned();
     }
     match clipboard::set(text) {
-        Ok(()) => format!("Copiado al portapapeles: {} caracteres.", text.chars().count()),
+        Ok(()) => format!("{COPIED} {} caracteres.", text.chars().count()),
         Err(error) => copy_failed(&error),
     }
 }
@@ -1455,7 +1465,7 @@ where
             // A bell the terminal does not take is not worth stopping for: the next frame reports a broken terminal.
             chat::Request::Bell => drop(terminal.backend_mut().ring()),
             chat::Request::Copy(text) => {
-                panel.tell(copy_text(&text, COPY_EMPTY));
+                tell_copy(panel, copy_text(&text, COPY_EMPTY));
                 changed = true;
             }
             // `/prompt <nombre>` (terminal-manager S14): the saved text into the input, to be edited; nothing is sent.
@@ -2084,8 +2094,9 @@ where
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
-                if let Some(view) = attached.as_ref() {
+                if let Some(view) = attached.as_mut() {
                     view.take_dirty();
+                    view.expire_hint();
                 }
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
@@ -2097,7 +2108,7 @@ where
                 if std::mem::take(&mut copy) {
                     let note = copy_selection(&text);
                     if let Some(panel) = panel.as_mut() {
-                        panel.tell(note);
+                        tell_copy(panel, note);
                         draw(terminal, &state, shown.as_ref(), &board, &picker, Some(&*panel), selection.as_mut(), attached.as_mut())?;
                         after_draw();
                     }
@@ -2108,8 +2119,9 @@ where
                 idled = true;
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
+                let hint_expired = attached.as_mut().is_some_and(terminal_view::Attached::expire_hint);
                 if attached.is_some() && last_tick.elapsed() < TICK {
-                    if output {
+                    if output || hint_expired {
                         draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                         after_draw();
                     }
@@ -2134,7 +2146,7 @@ where
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
-                if now != shown || panels || chat || disarmed || output || mentioned {
+                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2926,7 +2938,7 @@ fn attached_outcome(outcome: terminal_view::Outcome, attached: &mut Option<termi
                 view.tell(note.clone());
             }
             if let Some(panel) = panel {
-                panel.tell(note);
+                tell_copy(panel, note);
             }
             Action::Redraw
         }

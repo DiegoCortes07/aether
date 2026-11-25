@@ -35,6 +35,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::super::theme;
 
@@ -87,6 +88,7 @@ pub(crate) struct Attached {
     pub(crate) zoom: bool,
     /// One line for the status bar, until the next key.
     hint: Option<String>,
+    hint_expires: Option<Instant>,
     /// Ctrl+B was pressed: the next key is a command of the view, not the child's.
     prefix: bool,
     /// `Ctrl+B [`: the keys move through the focused pane's history instead of reaching the child.
@@ -198,7 +200,7 @@ impl Attached {
     pub(crate) fn open(session: &SessionInfo, area: Rect, config: ClientConfig) -> Self {
         let pane = attach(session, screen_at(area, 1, 0), config.clone());
         Self {
-            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, prefix: false,
+            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, hint_expires: None, prefix: false,
             history_mode: false, search: None, query: None, config, leaving: Vec::new(), area, aliases: Default::default(),
         }
     }
@@ -243,7 +245,7 @@ impl Attached {
             let local = MouseEvent { column: event.column - inner.x, row: event.row - inner.y, ..event };
             let bytes = modes.mouse_input(local);
             if let Err(note) = if bytes.is_empty() { Ok(()) } else { pane.send(bytes) } {
-                self.hint = Some(note.into());
+                self.say(note);
                 return Pointer::Redraw;
             }
             return if moved { Pointer::Redraw } else { Pointer::Taken };
@@ -259,7 +261,7 @@ impl Attached {
             if let Some(key) = page {
                 let bytes = modes.input(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))).unwrap_or_default();
                 if let Err(note) = pane.send(bytes) {
-                    self.hint = Some(note.into());
+                    self.say(note);
                     return Pointer::Redraw;
                 }
                 return Pointer::Taken;
@@ -301,7 +303,7 @@ impl Attached {
         if key.kind == KeyEventKind::Release {
             return Outcome::None;
         }
-        let had_hint = self.hint.take().is_some();
+        let had_hint = self.clear_hint();
         // Ctrl+] is the passthrough's own way out: `input` has no bytes for it. It works after the prefix too.
         let Some(bytes) = self.current().term().modes().input(Event::Key(key)) else {
             return Outcome::Detach(DETACHED.into());
@@ -330,7 +332,7 @@ impl Attached {
 
     /// A paste while the terminal has the focus: its text goes to the child, bracketed when the child asked for it.
     pub(crate) fn paste(&mut self, text: &str) -> Outcome {
-        self.hint = None;
+        self.clear_hint();
         let bytes = self.current().term().paste(text);
         // A paste is typing: it ends the history mode and goes back to the live screen.
         self.history_mode = false;
@@ -349,7 +351,7 @@ impl Attached {
         if text.contains('\n') {
             return self.paste(text);
         }
-        let had_hint = self.hint.take().is_some();
+        let had_hint = self.clear_hint();
         let snapped = std::mem::take(&mut self.panes[self.focused].scroll) > 0;
         let sent = self.deliver(text.as_bytes().to_vec());
         if sent == Outcome::None && (had_hint || snapped) { Outcome::Redraw } else { sent }
@@ -374,13 +376,25 @@ impl Attached {
         }
     }
 
-    /// What the loop has to say in the status bar until the next key (what `Ctrl+B y` copied).
+    /// Shows the result of `Ctrl+B y` until the next key or for three seconds, whichever comes first.
     pub(crate) fn tell(&mut self, note: impl Into<String>) {
         self.hint = Some(note.into());
+        self.hint_expires = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    fn clear_hint(&mut self) -> bool {
+        self.hint_expires = None;
+        self.hint.take().is_some()
+    }
+
+    /// Returns true once when the status bar needs to redraw without the copy notice.
+    pub(crate) fn expire_hint(&mut self) -> bool {
+        self.hint_expires.is_some_and(|deadline| Instant::now() >= deadline) && self.clear_hint()
     }
 
     /// Puts `note` in the status bar until the next key.
     fn say(&mut self, note: impl Into<String>) -> Outcome {
+        self.hint_expires = None;
         self.hint = Some(note.into());
         Outcome::Redraw
     }

@@ -10,7 +10,7 @@ use crate::tui::layout::{layout, Screen};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::Terminal;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -589,6 +589,70 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
 }
 
 #[test]
+fn engine_pending_tasks_stay_above_the_conversation_to_the_left_of_nikolsita() {
+    let (_, tx, mut panel) = fixture(vec![turn("aether", "conversación visible")], false);
+    let (empty, inner) = screen(120, 60, &panel);
+    let parts = universe::layout(inner);
+    let figure = parts.figure.expect("Nikolsita fits");
+    assert_eq!(parts.head.height, 12);
+    assert_eq!(parts.head.right(), figure.x);
+    assert_eq!(parts.head.bottom(), parts.body.y);
+    let body_y = usize::from(parts.body.y - inner.y);
+    let figure_x = usize::from(figure.x - inner.x);
+    assert!(empty[body_y..].iter().any(|row| text_of(row).contains("conversación visible")));
+    let head_text = |rows: &[Row]| rows[..body_y].iter().map(|row| text_of(&row[..figure_x])).collect::<Vec<_>>().join("\n");
+    assert!(!head_text(&empty).contains("Pendientes"), "an empty queue does not draw even a heading");
+    let update = |panel: &mut Panel, tasks: &[&str]| {
+        tx.send(AetherEvent::Tasks { tasks: tasks.iter().map(|task| (*task).to_owned()).collect() }).unwrap();
+        let redraw = panel.poll();
+        let (shown, _) = screen(120, 60, panel);
+        assert!(redraw, "changing pending tasks must request a redraw; header:\n{}", head_text(&shown));
+        assert_eq!(shown[body_y..], empty[body_y..], "task updates leave the conversation and footer unchanged");
+        for (actual, original) in shown[..body_y].iter().zip(&empty[..body_y]) {
+            assert_eq!(actual[figure_x..], original[figure_x..], "pending tasks must not draw over Nikolsita");
+        }
+        shown
+    };
+
+    let shown = head_text(&update(&mut panel, &["mergea esto", "crea un agente en x"]));
+    let header = shown.find("Pendientes (2)").expect(&shown);
+    let first = shown.find("mergea esto").expect(&shown);
+    let second = shown.find("crea un agente en x").expect(&shown);
+    assert!(header < first && first < second, "the header shows execution order:\n{shown}");
+    let shown = head_text(&update(&mut panel, &["crea un agente en x"]));
+    assert!(shown.contains("Pendientes (1)") && shown.contains("crea un agente en x") && !shown.contains("mergea esto"), "{shown}");
+    assert_eq!(update(&mut panel, &[]), empty, "an empty list restores the entire frame");
+}
+
+#[test]
+fn the_pending_header_keeps_follow_ups_when_engine_tasks_clear_and_disappears_when_the_queue_empties() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("turno actual"), Submit::Sent);
+    let (baseline, inner) = screen(120, 60, &panel);
+    let parts = universe::layout(inner);
+    let head_rows = usize::from(parts.head.height);
+    let head = |rows: &[Row]| rows[..head_rows].iter().map(|row| text_of(&row[..usize::from(parts.head.width)])).collect::<Vec<_>>().join("\n");
+    assert_eq!(panel.submit("mensaje siguiente"), Submit::Queued);
+    let queued = head(&screen(120, 60, &panel).0);
+    assert!(queued.contains("Pendientes (1)") && queued.contains("mensaje siguiente") && !queued.contains("en cola"), "{queued}");
+
+    tx.send(AetherEvent::Tasks { tasks: vec!["mergea esto".into()] }).unwrap();
+    assert!(panel.poll());
+    let (rows, _) = screen(120, 60, &panel);
+    let both = head(&rows);
+    assert!(both.contains("Pendientes (2)") && both.contains("mergea esto") && both.contains("mensaje siguiente"), "{both}");
+    assert!(rows[head_rows..].iter().any(|row| text_of(row).contains("en cola (1) · ↑ edita el último")), "the existing S14 queue remains in the body");
+
+    tx.send(AetherEvent::Tasks { tasks: vec![] }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(head(&screen(120, 60, &panel).0), queued);
+    assert_eq!(panel.unqueue_last().as_deref(), Some("mensaje siguiente"));
+    assert_eq!(screen(120, 60, &panel).0, baseline, "editing the last follow-up removes the pending list");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("uno");
@@ -635,7 +699,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(!all.contains("Escribiendo") && !all.contains("Ctrl+X para cancelar") && all.contains(" en reposo "), "{all}");
+    assert!(!all.contains("Escribiendo") && !all.contains("Ctrl+X para cancelar") && !all.contains("en reposo"), "{all}");
 }
 
 #[test]
@@ -649,7 +713,6 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
         (cells.iter().map(|c| c.symbol()).collect::<String>(), first.fg, first.bg)
     };
     let (fake, tx, mut panel) = fixture(vec![], false);
-    assert_eq!(pill(&panel), (" en reposo ".to_owned(), theme::NEUTRAL, theme::tint(theme::NEUTRAL)));
     // A running turn: its phase, without the spinner the live row turns.
     panel.submit("hola");
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
@@ -685,10 +748,17 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
             assert!(large.iter().all(|(x, y)| (right - 30..right).contains(x) && *y < 12), "{w}x{h} {large:?}");
             assert!(large.iter().any(|(_, y)| *y >= 4) && large.iter().any(|(x, _)| *x < right - 12), "{w}x{h}: it is the 30x12 one {large:?}");
         }
-        // The header is the twelve rows beside the figure, the state on the first one; the conversation takes every row
-        // under them (its scroll track, drawn on each of its rows, starts on the thirteenth).
-        let (rows, _) = screen(w, h, &long_chat());
-        assert!(text_of(&rows[0]).starts_with("  en reposo "), "{w}x{h} {:?}", text_of(&rows[0]));
+        // The idle header is sky for all twelve rows beside the figure; the conversation starts on the thirteenth.
+        let (rows, inner) = screen(w, h, &long_chat());
+        let parts = universe::layout(inner);
+        let mut sky = ratatui::buffer::Buffer::empty(inner);
+        sky.set_style(inner, Style::new().fg(crate::tui::theme::TEXT));
+        universe::paint_sky(&mut sky, inner);
+        for y in parts.head.y..parts.head.bottom() {
+            for x in parts.head.x..parts.head.right() {
+                assert_eq!(rows[usize::from(y - inner.y)][usize::from(x - inner.x)], sky[(x, y)], "{w}x{h}: idle header at ({x}, {y})");
+            }
+        }
         let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
         assert!(!track(11) && (12..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 12 to the footer");
         assert!(rows[12..16].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
@@ -696,7 +766,45 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
 }
 
 #[test]
-fn only_a_running_turn_animates_and_a_frame_is_reported_once() {
+fn a_clipboard_notice_expires_on_an_idle_animation_tick() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (idle, inner) = screen(120, 60, &panel);
+    let head = universe::layout(inner).head;
+    let notice = "Copiado al portapapeles: 12 caracteres.";
+    panel.tell_transient(notice.to_owned());
+    assert_eq!(panel.note(), Some(notice));
+    let (shown, _) = screen(120, 60, &panel);
+    let head_flat = shown[..usize::from(head.height)]
+        .iter()
+        .map(|row| text_of(&row[..usize::from(head.width)]))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(head_flat.contains(notice), "{head_flat}");
+
+    panel.set_note_age(Duration::from_secs(2));
+    assert!(!panel.animate(), "the notice is still within its display window");
+    assert_eq!(panel.note(), Some(notice));
+    panel.set_note_age(Duration::from_secs(4));
+    assert!(panel.animate(), "expiry alone requests a redraw while idle");
+    assert_eq!(panel.note(), None);
+    assert_eq!(screen(120, 60, &panel).0, idle, "expiry removes the notice from the frame");
+    assert!(!panel.animate(), "expiry requests only one redraw");
+}
+
+#[test]
+fn an_ordinary_panel_note_survives_idle_animation_ticks() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.tell("No hay respuesta que copiar.".into());
+    panel.set_note_age(Duration::from_secs(4));
+    assert!(!panel.animate());
+    assert!(all_text(120, 60, &panel).contains("No hay respuesta que copiar."));
+}
+
+#[test]
+fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_reported_once() {
     let (fake, _, mut panel) = fixture(vec![], false);
     assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
     panel.submit("x");
@@ -913,7 +1021,7 @@ fn the_aether_name_appears_once_in_the_panel() {
         let buf = terminal.backend().buffer();
         let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
         assert_eq!(all.matches("AETHER").count(), 1, "{w}x{h}\n{all}");
-        assert!(all.contains("reposo"), "the state is still shown\n{all}");
+        assert!(!all.contains("en reposo"), "no idle state pill at any size\n{all}");
     }
 }
 
@@ -970,7 +1078,7 @@ fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
 fn messages_sit_at_a_small_left_margin_and_use_the_width() {
     let (rows, inner) = screen(120, 40, &long_chat());
     let starts: Vec<usize> = rows[..rows.len() - 1].iter().filter(|r| r.iter().any(|c| c.symbol().chars().any(char::is_alphabetic))).map(|r| r.iter().position(|c| c.symbol() != " ").unwrap()).collect();
-    assert!(starts.len() > 4, "{starts:?}");
+    assert!(starts.len() >= 4, "{starts:?}");
     assert!(starts.iter().all(|s| *s <= 4), "margin 1, then the mark's indent or the user block's padding: {starts:?}");
     assert!(starts.iter().any(|s| *s <= 1), "{starts:?}");
     let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();

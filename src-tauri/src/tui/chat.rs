@@ -1640,20 +1640,15 @@ fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>
     lines
 }
 
-/// AETHER's state as a pill, in words alone (tui-constelacion S6: the colour says the state, no glyph does): neutral at
-/// rest, the phase of the running turn in its colour, amber while a question waits for its answer. The spinner turns
-/// on the live row only.
-fn state_pill(panel: &Panel) -> Span<'static> {
+/// An active turn or confirmation has a pill in its phase's colour; at rest the sky is left alone.
+fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     if panel.asking() {
-        return theme::pill("esperando tu respuesta", theme::AMBER);
+        return Some(theme::pill("esperando tu respuesta", theme::AMBER));
     }
-    match panel.activity() {
-        Some(activity) => {
-            let (words, accent) = doing(&activity);
-            theme::pill(format!("{}…", words.to_lowercase()), accent)
-        }
-        None => theme::pill("en reposo", theme::NEUTRAL),
-    }
+    panel.activity().map(|activity| {
+        let (words, accent) = doing(&activity);
+        theme::pill(format!("{}…", words.to_lowercase()), accent)
+    })
 }
 
 /// The scroll thumb in the margin column at the right of `body`: where the view is in the whole conversation. Nothing is
@@ -1693,27 +1688,64 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         body.height -= 1;
     }
 
-    // Header: the state pill, and under it the note (a refusal, «cancelando…») in amber.
     let quiet = Style::new().fg(MUTED).bg(NIGHT);
     let note = Style::new().fg(theme::AMBER).bg(NIGHT);
     let head_width = usize::from(parts.head.width).saturating_sub(2 * MARGIN).max(1);
+    let head_height = usize::from(parts.head.height);
+    let pending = panel.pending_tasks();
+    let pill = state_pill(panel);
+    let heading = format!("Pendientes ({})", pending.len());
     let mut head = Vec::new();
     if parts.figure.is_some() {
-        head.push(Line::from(vec![margin(), state_pill(panel)]));
+        if let Some(pill) = pill {
+            head.push(Line::from(vec![margin(), pill]));
+        }
         if let Some(text) = panel.note() {
-            head.extend(last::wrap(text, head_width).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
+            // Leave room for the heading and at least one task or overflow count when work is pending.
+            let reserve = if pending.is_empty() { 0 } else { 2 };
+            let room = head_height.saturating_sub(head.len() + reserve);
+            head.extend(last::wrap(text, head_width).into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
+        }
+        if !pending.is_empty() {
+            let row = |text: &str| Line::from(vec![margin(), Span::styled(super::commands::clip(text, head_width), quiet)]);
+            head.push(row(&heading));
+            let room = head_height.saturating_sub(head.len());
+            let shown = if pending.len() > room { room.saturating_sub(1) } else { pending.len() };
+            for (i, task) in pending.iter().take(shown).enumerate() {
+                head.push(row(&format!("{}. {}", i + 1, last::sanitize(task).split_whitespace().collect::<Vec<_>>().join(" "))));
+            }
+            if shown < pending.len() && room > 0 {
+                head.push(row(&format!("… y {} más", pending.len() - shown)));
+            }
         }
     } else {
-        let mut spans = vec![margin(), state_pill(panel)];
-        if let Some(text) = panel.note() {
-            spans.extend([Span::styled(" · ", quiet), Span::styled(text.to_owned(), note)]);
+        let mut spans = Vec::new();
+        if let Some(pill) = pill {
+            spans.push(pill);
         }
-        head.push(Line::from(spans));
+        if !pending.is_empty() {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", quiet));
+            }
+            spans.push(Span::styled(heading, quiet));
+        }
+        if let Some(text) = panel.note() {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", quiet));
+            }
+            spans.push(Span::styled(text.to_owned(), note));
+        }
+        if !spans.is_empty() {
+            spans.insert(0, margin());
+            head.push(Line::from(spans));
+        }
     }
-    head.truncate(usize::from(parts.head.height));
-    let head_area = Rect::new(parts.head.x, parts.head.y, parts.head.width, head.len() as u16);
-    clear(frame.buffer_mut(), head_area);
-    frame.render_widget(Paragraph::new(head).style(base()), head_area);
+    head.truncate(head_height);
+    if !head.is_empty() {
+        let head_area = Rect::new(parts.head.x, parts.head.y, parts.head.width, head.len() as u16);
+        clear(frame.buffer_mut(), head_area);
+        frame.render_widget(Paragraph::new(head).style(base()), head_area);
+    }
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
     // A running turn keeps the last rows of the body for its live row, and the queued messages under it (S14), with a

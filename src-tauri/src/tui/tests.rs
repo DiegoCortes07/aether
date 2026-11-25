@@ -4904,12 +4904,17 @@ fn attached_run_with(snapshot: &[u8], keys: Vec<Event>) -> (String, terminal_vie
 
 /// `attached_run_with` beside `panel` as AETHER's chat, keeping the terminal for the cells' styles.
 fn attached_terminal(snapshot: &[u8], keys: Vec<Event>, panel: Panel) -> (Terminal<TestBackend>, terminal_view::FakeHost) {
+    attached_terminal_with_idle(snapshot, keys, panel, Duration::ZERO)
+}
+
+fn attached_terminal_with_idle(snapshot: &[u8], keys: Vec<Event>, panel: Panel, idle_before_quit: Duration) -> (Terminal<TestBackend>, terminal_view::FakeHost) {
     let host = terminal_view::FakeHost::start(vec![hosted("exact-host-id")], &[("exact-host-id", snapshot)]);
     let mut board = Board::default();
     board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     let started = std::time::Instant::now();
     let mut keys: VecDeque<Event> = [vec![press(KeyCode::Char('o'))], keys, vec![scripted_quit()]].concat().into();
+    let mut last_key = started;
     let mut quiet = 0;
     let source = |wait: Duration| -> io::Result<Option<Event>> {
         assert!(started.elapsed() < Duration::from_secs(10), "stuck: {:?}", host.ops());
@@ -4923,7 +4928,11 @@ fn attached_terminal(snapshot: &[u8], keys: Vec<Event>, panel: Panel) -> (Termin
         let first = keys.front() == Some(&press(KeyCode::Char('o')));
         quiet += 1;
         if (first || host.count("list") >= 2) && quiet > 4 {
+            if keys.front() == Some(&scripted_quit()) && last_key.elapsed() < idle_before_quit {
+                return Ok(None);
+            }
             quiet = 0;
+            last_key = std::time::Instant::now();
             return Ok(keys.pop_front());
         }
         Ok(None)
@@ -5095,6 +5104,24 @@ fn ctrl_b_y_copies_the_text_the_attached_pane_shows_and_never_sends_it_to_the_ch
     let (frame, _) = attached_run_with(b"", vec![ctrl('b'), press(KeyCode::Char('y'))]);
     assert_eq!(clipboard::get().unwrap().as_deref(), Some("antes"));
     assert!(frame.contains("La terminal no muestra texto"), "{frame}");
+}
+
+#[test]
+fn the_attached_copy_status_expires_without_another_key_or_terminal_output() {
+    clipboard::set("antes").unwrap();
+    let (_events, panel) = chat_with_reply(None);
+    let (terminal, host) = attached_terminal_with_idle(
+        b"linea A\r\n  linea B  \r\n",
+        vec![ctrl('b'), press(KeyCode::Char('y'))],
+        panel,
+        Duration::from_secs(4),
+    );
+    let frame = screen(&terminal);
+    let status = frame.lines().find(|row| row.contains("foco: terminal")).unwrap_or_else(|| panic!("the terminal is still attached when the notice expires\n{frame}"));
+    assert!(!status.contains("Copiado al portapapeles"), "an idle tick must remove the status notice\n{frame}");
+    assert!(!frame.contains("Copiado al portapapeles"), "the chat copy notice also expires\n{frame}");
+    assert_eq!(clipboard::get().unwrap().as_deref(), Some("linea A\n  linea B"));
+    assert!(host.writes().is_empty(), "the copy keys never reach the child: {:?}", host.writes());
 }
 
 #[test]
