@@ -1,4 +1,4 @@
-//! Bounded Markdown handoffs. The model cannot supply the Rust evidence fields.
+//! Markdown handoffs with complete sanitized briefs and bounded Rust evidence.
 use crate::persistence::{autonomy_tools::metadata_path, Memory};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_DIFF: usize = 4 * 1024;
-const MAX_HANDOFF: usize = 8 * 1024;
+const MAX_EVIDENCE: usize = 8 * 1024;
 const CLIPPED: &str = "\n[truncado]";
 /// How every mission must leave its work, in AETHER's own fixed words (the model writes none of it): committed, verified
 /// and said in one line, so its branch can be integrated with `aether-worktrees integrate` without guessing.
@@ -132,12 +132,12 @@ impl Handoff {
             ("objective", brief.objective), ("context", brief.context), ("constraints", brief.constraints),
             ("format", brief.format), ("plan", brief.plan), ("acceptance", brief.acceptance),
         ] {
-            section(&mut markdown, name, &text, 480);
+            // Sanitize and redact each brief section without clipping its instructions.
+            section(&mut markdown, name, &text, usize::MAX);
         }
         // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
-        let before = markdown.len();
         section(&mut markdown, "finish", FINISH, FINISH.len());
-        let finish = markdown.len() - before;
+        let evidence_start = markdown.len();
         let files = paths.into_iter().map(|path| format!("- {path}\n")).collect::<String>();
         section(&mut markdown, "files_read", &files, 960);
         let diff = match partial_diff {
@@ -145,8 +145,8 @@ impl Handoff {
             None => "",
         };
         section(&mut markdown, "partial_diff", diff, MAX_DIFF);
-        // The limit is on what the model and the turn contributed; the fixed closing section does not count against it.
-        if markdown.len() - finish > MAX_HANDOFF { return Err("handoff demasiado grande".into()); }
+        // Only Rust evidence (including its section headers), not the brief or finish instructions, is bounded here.
+        if markdown.len() - evidence_start > MAX_EVIDENCE { return Err("handoff demasiado grande".into()); }
         Ok(Self(markdown))
     }
 

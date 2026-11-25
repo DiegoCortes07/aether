@@ -40,9 +40,10 @@ fn autonomy_slice_handoff_has_bounded_rust_fields() {
     assert_eq!(md.matches("- lib.rs\n").count(), 1);
     assert!(!md.contains("FILE_CONTENT_NOT_METADATA"));
     assert!(!md.contains("failed.rs"));
-    // The fixed closing section is AETHER's and does not count against the limit of what the turn contributed.
-    assert!(md.len() <= 8192 + "## finish\n\n\n\n".len() + FINISH.len());
-    let partial = md.split_once("## partial_diff\n\n").unwrap().1.trim_end_matches('\n');
+    // The full brief and the fixed closing section do not count against the Rust evidence limit.
+    let (_, evidence) = md.split_at(md.find("## files_read\n\n").unwrap());
+    assert!(evidence.len() <= 8192);
+    let partial = evidence.split_once("## partial_diff\n\n").unwrap().1.trim_end_matches('\n');
     assert!(partial.len() <= 4096 && partial.contains("[truncado]"));
     assert!(Handoff::build(brief("ok"), &m, id, &project, Some((Path::new(".env"), "secret"))).is_err());
     // Evidence the model writes is never read, so it cannot reach the handoff; the six fields keep their lines.
@@ -89,6 +90,36 @@ fn autonomy_slice_store_refuses_invalid_ids_in_tree_and_overwrites() {
 }
 
 #[test]
+fn autonomy_slice_store_preserves_every_long_brief_section() {
+    let root = fixture();
+    let project = root.join("repo");
+    fs::create_dir_all(&project).unwrap();
+    let names = ["objective", "context", "constraints", "format", "plan", "acceptance"];
+    let body = "Descripción de la cola de peticiones encadenadas. 🧵\n\tSiguiente paso.\n".repeat(160);
+    assert!(body.len() > 8192);
+    let tail = "Esta es la última frase y debe llegar íntegra.";
+    let [objective, context, constraints, format, plan, acceptance] = names.map(|name| {
+        format!("Campo {name}\n{body}Detalle\r\u{0000} final. password=synthetic-value\n{tail}")
+    });
+    let brief = HandoffBrief { objective, context, constraints, format, plan, acceptance };
+    let handoff = Handoff::build_unrecorded(brief, &project, None).unwrap();
+    let store = HandoffStore::new(root.join("agent-radar"));
+    let path = store.write(&project, "abc123", &handoff).unwrap();
+    let saved = fs::read_to_string(path).unwrap();
+    let mut sections = saved.strip_prefix("# AETHER handoff\n\n").unwrap();
+    for name in names {
+        let heading = format!("## {name}\n\n");
+        let text = sections.strip_prefix(heading.as_str()).unwrap();
+        let (section, _) = text.split_once("\n\n## ").unwrap();
+        let expected = format!("Campo {name}\n{body}Detalle final. password=[redacted]\n{tail}");
+        assert!(section.ends_with(tail), "missing trailing sentence in {name}");
+        assert!(section == expected, "unexpected saved content in {name}");
+        sections = &text[section.len() + 2..];
+    }
+    assert!(sections.starts_with("## finish\n\n"));
+}
+
+#[test]
 fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
     let project = fixture();
     fs::create_dir_all(&project).unwrap();
@@ -102,7 +133,7 @@ fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
         "`.aether/project.json`", "No integres la rama ni publiques nada", "RAMA LISTA PARA INTEGRAR: sí", "SIN CAMBIOS"] {
         assert!(finish.contains(part), "{part} missing from: {finish}");
     }
-    // A brief at its largest still fits: the closing words never push a handoff over its limit.
+    // A long brief still fits: neither the brief nor the closing words count against the evidence limit.
     assert!(Handoff::build_unrecorded(brief(&"á ".repeat(5000)), &project, None).is_ok());
     // Nothing in it reads as a dangerous instruction to the launch gate.
     assert!(matches!(crate::assistant::policy::danger(&md), crate::assistant::policy::Danger::None), "the handoff must not ask for the danger phrase");
