@@ -71,6 +71,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("x", RADAR, "cerrar la terminal alojada seleccionada con /stop (AETHER pide «sí»)"),
     row("R", RADAR, "reiniciar la terminal alojada seleccionada en su carpeta, reanudando su sesión si puede (/restart; AETHER pide «sí»)"),
     row("d", RADAR, "quitar del radar la fila seleccionada: oculta una sesión que Radar solo observa (/hide; /unhide la devuelve, no borra nada), olvida una terminal alojada que ya terminó (/forget; AETHER pide «sí») y cierra una viva (/stop; AETHER pide «sí»)"),
+    row("D", RADAR, "limpiar el radar: oculta todas sus filas de una vez, sin preguntar y sin detener ningún proceso (lo mismo que /clear hace con el radar; /hidden las lista y /unhide devuelve una)"),
     row("r", RADAR, "poner nombre a la terminal alojada seleccionada en este equipo; vacío, se lo quita (/alias)"),
     row("y", RADAR, "copiar la última respuesta de AETHER"),
     row("Y", RADAR, "copiar el último bloque de código de la respuesta de AETHER"),

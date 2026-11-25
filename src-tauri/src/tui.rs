@@ -438,6 +438,23 @@ impl Board {
         self.key.as_ref()
     }
 
+    /// What clearing the radar (`/clear`, `D`) hides: the id of every root row the radar lists now (`host_row_id`: a
+    /// session, or `t-<id>` for a hosted terminal with no session yet), folded projects included; with a filter, the
+    /// rows it keeps. A sub-agent leaves with its root.
+    fn radar_ids(&self) -> Vec<String> {
+        self.rows.iter().filter(|r| r.depth == 0).map(|r| r.id.clone()).collect()
+    }
+
+    /// The rows just hidden leave on this frame: their events and terminals are dropped from what the board holds, the
+    /// way the mirror and the host observation (both filtered by the same hidden set) leave them out from now on.
+    fn drop_hidden(&mut self, ids: &[String], now: u64) -> bool {
+        if ids.is_empty() { return false; }
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.events.retain(|e| !ids.contains(e.session_id.as_str()) && !e.parent_session_id.as_deref().is_some_and(|p| ids.contains(p)));
+        self.hosted.retain(|s| !ids.contains(radar::host_row_id(s).as_str()));
+        self.rebuild(now)
+    }
+
     /// The session the user has selected in the radar (a project header is not one), for AETHER to treat as "esta sesión".
     fn selected_session(&self) -> Option<&str> {
         self.selection.selected().filter(|_| !self.selection.selected_is_header())
@@ -1491,6 +1508,11 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
             Some(id) => panel.run_command_scoped(&format!("hide {id}"), Some(id)),
             None => panel.tell(NOTHING_TO_REMOVE.to_owned()),
         },
+        (keys::Manage::ClearRadar, _) => {
+            let (note, gone) = panel.hide_radar(&board.radar_ids());
+            panel.tell(note);
+            board.drop_hidden(&gone, crate::collector::now_ms());
+        }
         (keys::Manage::Rename, Some((id, _))) => {
             let what = board.selected_terminal().map(|s| {
                 let title = Some(radar::clean(&s.title, 30)).filter(|t| !t.is_empty() && *t != s.program);
@@ -1540,6 +1562,8 @@ fn alias_command(arg: &str, board: &mut Board, panel: Option<&mut Panel>) {
 
 /// The word of `/prompt` (terminal-manager S14), which the loop hands the input's history with.
 const PROMPT_COMMAND: &str = "prompt";
+/// The word of `/clear` (and Ctrl+L), which the loop hands the radar's rows with.
+const CLEAR_COMMAND: &str = "clear";
 /// How often the user's own commands are read again while a command line is typed (terminal-manager S14).
 const OWN_COMMANDS_EVERY: Duration = Duration::from_secs(1);
 
@@ -2417,6 +2441,14 @@ where
             Action::KeyRefused => {
                 if let Some(panel) = panel.as_mut() {
                     panel.key_refused();
+                }
+            }
+            // `/clear` hides every row of the radar (the reversible `/hide` flag) and clears the conversation on screen;
+            // the loop hands the radar's rows over, since only the board knows them.
+            Action::Command(text) if command_word(text).0 == CLEAR_COMMAND => {
+                if let Some(panel) = panel.as_mut() {
+                    let gone = panel.clear_all(command_word(text).1, &board.radar_ids());
+                    board.drop_hidden(&gone, crate::collector::now_ms());
                 }
             }
             // `/alias` (terminal-manager S8) is the loop's own: the names are this computer's, kept with the radar.

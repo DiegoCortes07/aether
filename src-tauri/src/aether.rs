@@ -316,7 +316,7 @@ pub mod latency;
 #[cfg(test)]
 mod context_tests;
 mod project_state;
-mod visibility;
+pub(crate) mod visibility;
 #[cfg(test)]
 mod visibility_tests;
 

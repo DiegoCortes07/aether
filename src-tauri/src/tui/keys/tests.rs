@@ -2495,6 +2495,7 @@ fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_on
     for (k, manage) in [
         (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
         (ch('d'), Manage::Remove), (ch('r'), Manage::Rename),
+        (ch('D'), Manage::ClearRadar), (ev(K::Char('d'), M::SHIFT, Kind::Press), Manage::ClearRadar),
     ] {
         assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
     }
