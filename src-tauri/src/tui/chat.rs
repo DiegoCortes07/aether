@@ -274,7 +274,7 @@ struct Laid {
     /// By `Laid::key` of the entry. A slot answers only for an entry equal to its own, so two entries that share a
     /// key never share rows.
     slots: HashMap<u64, Vec<Slot>>,
-    /// The pass in course: a slot used in it carries its number.
+    /// The walk over the log in course (`lay`): a slot used in it carries its number.
     pass: u64,
 }
 
@@ -325,7 +325,12 @@ impl Laid {
         lines
     }
 
-    /// The end of a pass that asked for every entry of the log: a slot it did not use is of an entry that left the log
+    /// A walk over the log starts: the slots it uses carry its number, and no other walk's.
+    fn begin(&mut self) {
+        self.pass += 1;
+    }
+
+    /// The end of a walk that asked for every entry of the log: a slot it did not use is of an entry that left the log
     /// or changed.
     fn sweep(&mut self) {
         let pass = self.pass;
@@ -333,7 +338,6 @@ impl Laid {
             slots.retain(|slot| slot.seen == pass);
             !slots.is_empty()
         });
-        self.pass += 1;
     }
 }
 
@@ -1413,6 +1417,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     let mut laid = log.laid.borrow_mut();
+    laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
     for (index, entry) in log.entries.iter().enumerate().rev() {
