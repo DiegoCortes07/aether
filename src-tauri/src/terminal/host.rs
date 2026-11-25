@@ -35,6 +35,11 @@ const DSR_REPLY: &[u8] = b"\x1b[1;1R";
 /// Bytes of output within which ConPTY's start-up cursor query is expected.
 const STARTUP_WINDOW: usize = 4096;
 
+/// What `hello` answers: who the host is, its protocol, and the build of what it runs (`HOST_BUILD_ID`).
+fn hello_result() -> Value {
+    json!({ "pid": std::process::id(), "version": PROTOCOL_VERSION, "build": super::HOST_BUILD_ID })
+}
+
 /// Entry point of `--terminal-host`. Returns the process exit code.
 pub fn main() -> i32 {
     let base = super::base_dir();
@@ -293,7 +298,7 @@ impl Host {
             }
         });
         let rid = hello.get("rid").cloned().unwrap_or(Value::Null);
-        self.send(id, &event_line(&json!({ "rid": rid, "ok": true, "result": { "pid": std::process::id(), "version": PROTOCOL_VERSION } })));
+        self.send(id, &event_line(&json!({ "rid": rid, "ok": true, "result": hello_result() })));
 
         loop {
             let frame = match protocol::read_frame(&mut reader, MAX_FRAME) {
@@ -382,7 +387,7 @@ impl Host {
     fn handle_request(self: &Arc<Self>, client: u64, request: &Value) -> Result<Value, TermError> {
         let op = request.get("op").and_then(Value::as_str).ok_or_else(TermError::bad_request)?;
         match op {
-            "hello" => Ok(json!({ "pid": std::process::id(), "version": PROTOCOL_VERSION })),
+            "hello" => Ok(hello_result()),
             "programs" => {
                 let programs: Vec<ProgramInfo> = protocol::programs(&env_lookup);
                 Ok(json!(programs))

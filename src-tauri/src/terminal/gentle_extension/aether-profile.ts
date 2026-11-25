@@ -7,6 +7,11 @@
 // model and effort the launch was approved with. Gentle Shell 4.9.0 and later switches a new session to its default profile's
 // orchestrator at its own start, replacing `--model/--thinking`; after binding, this puts the approved ones back and reports in
 // the acknowledgement (`<session-id>.ack.json`, field `orchestrator`) what the session really runs on.
+// gentle-pi (Gentle Shell 5) keeps a session's profile in process: its status card reads that store every 2 s and its launches
+// trust a record only once the session file holds it (Pi writes that file at the first answer). A record appended alone was
+// therefore shown and used only after something reread it, such as opening /gentle:profiles. When gentle-pi's own session
+// attachment is there, this binds through it, as "Use in this session" does, and publishes the result to that store, so the
+// session shows and uses the profile from its start (`published` in the acknowledgement). Otherwise the record alone, as before.
 // Plain JavaScript on purpose: Pi loads it through jiti and scripts/aether-profile-extension.test.cjs imports the source as is.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,6 +32,12 @@ const ROLE_NAME = /^[A-Za-z0-9._:@/+%-]+$/;
 const MODEL_ID = /^[A-Za-z0-9._~:@/+%-]+$/;
 const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const TIERS = ['standard', 'fast'];
+// gentle-pi's process-wide keys (lib/session-profile-integration.ts and lib/session-profile-binding.ts): the session lifecycle
+// registry whose attachment binds a profile, the binding store its status and launches read, and that store's companions.
+const LIFECYCLE = Symbol.for('gentle-pi.session-profile.lifecycle');
+const BINDINGS = Symbol.for('gentle-pi:session-profile-bindings');
+const STARTUP_NONE = Symbol.for('gentle-pi:session-profile-startup-none');
+const OBSERVERS = Symbol.for('gentle-pi:session-profile-binding-observers');
 
 const PRESET_PROFILES = {
   'claude-gemini': {
@@ -166,6 +177,76 @@ function notify(ctx, text) {
   }
 }
 
+// gentle-pi's profile attachment of this session (what "Use in this session" binds through), when this process has one.
+function gentleAttachment(manager) {
+  try {
+    const registry = Reflect.get(globalThis, LIFECYCLE);
+    if (!isRecord(registry) || registry.version !== 1 || !(registry.owners instanceof WeakMap)) return undefined;
+    const owner = registry.owners.get(manager);
+    const attachment = isRecord(owner) ? owner.attachment : undefined;
+    return isRecord(attachment) && typeof attachment.bind === 'function' ? attachment : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Binds through gentle-pi's attachment. Its binding when gentle-pi adopted exactly this selection (written, or held until
+// the session file exists), `undefined` otherwise; gentle-pi appends the record itself either way.
+function adopt(attachment, name, routing) {
+  let outcome;
+  try {
+    outcome = attachment.bind(name, routing);
+  } catch {
+    return undefined;
+  }
+  const state = isRecord(outcome) && isRecord(outcome.state) ? outcome.state : undefined;
+  const binding = state && state.status === 'bound' && isRecord(state.binding) ? state.binding : undefined;
+  if (!binding || (outcome.status !== 'persisted' && outcome.status !== 'not-persisted')) return undefined;
+  return binding.name === name && binding.origin === 'user' && isDeepStrictEqual(asStored(binding.modelProfiles), asStored(routing)) ? binding : undefined;
+}
+
+// A routing as gentle-pi stores it (lib/model-routing-authority.ts `normalizeRoutingEntry`): the legacy `effort` of an
+// entry becomes its `thinking` unless it has one, and is not kept. Only for comparing: AETHER's own routing keeps `effort`,
+// as the host reads it (`gentle_profiles::routing`), and that is what the acknowledgement reports.
+function asStored(routing) {
+  if (!isRecord(routing)) return routing;
+  return Object.fromEntries(Object.entries(routing).map(([role, entry]) => {
+    if (!isRecord(entry) || !('effort' in entry)) return [role, entry];
+    const {effort, ...rest} = entry;
+    return [role, 'thinking' in rest ? rest : {...rest, thinking: effort}];
+  }));
+}
+
+// Publishes an adopted binding as gentle-pi does after its own selection: into its store, then to its observers.
+function publish(sessionId, binding) {
+  try {
+    const store = globalThis[BINDINGS] ??= new Map();
+    if (!(store instanceof Map)) return false;
+    const none = globalThis[STARTUP_NONE];
+    if (none instanceof Set) none.delete(sessionId);
+    store.set(sessionId, structuredClone(binding));
+    const observers = globalThis[OBSERVERS];
+    if (observers instanceof Set) {
+      for (const observer of [...observers]) {
+        try {
+          observer(sessionId);
+        } catch {
+          // An observer never breaks a bind, as in gentle-pi.
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The record of an explicit selection of `name` with `routing`, whoever appended it (gentle-pi stores it normalized).
+function isSelection(data, name, routing) {
+  return isRecord(data) && data.kind === 'bind' && data.origin === 'user' && data.name === name
+    && isDeepStrictEqual(asStored(data.modelProfiles), asStored(routing));
+}
+
 // What the session runs right now, as `provider/id` and a thinking level (each only when known).
 function effective(pi, ctx) {
   const out = {};
@@ -236,6 +317,7 @@ async function start(pi, ctx) {
   // A launch that chose a model and no profile has nothing to bind: only its orchestrator is restored.
   const unbound = acknowledged && request.profile === undefined && request.orchestrator !== undefined;
   let bound;
+  let published = false;
   let orchestrator;
   let reason = 'unexpected'; // Why a launch stayed unbound: a fixed code for the failed ACK, never error text.
   try {
@@ -263,17 +345,22 @@ async function start(pi, ctx) {
         return;
       }
       if (acknowledged && !isDeepStrictEqual(request.modelProfiles, routing)) { reason = 'routing_changed'; return; }
-      const data = {kind: 'bind', origin: 'user', name, modelProfiles: routing};
       const beforeCount = acknowledged ? manager.getBranch().length : 0;
-      pi.appendEntry(CUSTOM_TYPE, data);
+      // Through gentle-pi's own attachment when there is one (it appends the record itself), else the record alone.
+      const attachment = gentleAttachment(manager);
+      const adopted = attachment ? adopt(attachment, name, routing) : undefined;
+      if (!attachment) pi.appendEntry(CUSTOM_TYPE, {kind: 'bind', origin: 'user', name, modelProfiles: routing});
       if (acknowledged) {
         const branch = manager.getBranch();
         reason = 'append_unconfirmed';
         if (branch.length !== beforeCount + 1) return;
         const entry = branch.at(-1);
-        if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isDeepStrictEqual(entry.data, data)) return;
-        bound = routing;
+        if (!entry || entry.type !== 'custom' || entry.customType !== CUSTOM_TYPE || !isSelection(entry.data, name, routing)) return;
+        // gentle-pi wrote the record but did not take it as this session's profile: nothing is in force.
+        if (attachment && !adopted) { reason = 'not_adopted'; return; }
       }
+      published = adopted !== undefined && publish(sessionId, adopted);
+      if (acknowledged) bound = routing;
     }
     if (acknowledged && request.orchestrator !== undefined) {
       orchestrator = await orchestrate(pi, ctx, request.orchestrator);
@@ -286,7 +373,7 @@ async function start(pi, ctx) {
       const settled = unbound && orchestrator !== undefined;
       const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile, createdMs: Date.now(),
         state: bound ? 'bound' : settled ? 'no_profile' : 'failed',
-        ...(bound ? {modelProfiles: bound} : settled ? {} : {reason}), ...(orchestrator ? {orchestrator} : {})};
+        ...(bound ? {modelProfiles: bound, published} : settled ? {} : {reason}), ...(orchestrator ? {orchestrator} : {})};
       const target = path.join(local, 'agent-radar', 'launch', `${sessionId}.ack.json`);
       const tmp = `${target}.${randomUUID()}.tmp`;
       try {

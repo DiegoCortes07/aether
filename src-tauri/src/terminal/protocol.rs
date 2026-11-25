@@ -45,6 +45,7 @@ impl TermError {
     pub fn bad_resume() -> Self { Self::new("bad_resume", "El id de la sesión a continuar no es válido") }
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
     pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
+    pub fn host_stale() -> Self { Self::new("host_stale", "El host de terminales es de otra compilación de AETHER y todavía tiene terminales abiertas: iniciaría Gentle Shell sin el perfil ni el modelo elegidos. Cierra esas terminales para que AETHER inicie uno nuevo") }
     pub fn bad_launch() -> Self { Self::new("bad_launch", "El modelo o el esfuerzo elegido no es válido") }
     pub fn extension_unavailable() -> Self { Self::new("extension_unavailable", "No pude preparar la extensión que aplica el perfil a los subagentes de Gentle Shell; no se inicia para no usar otro modelo") }
     pub fn unknown_profile() -> Self { Self::new("unknown_profile", "Ese perfil de Gentle Shell no existe") }

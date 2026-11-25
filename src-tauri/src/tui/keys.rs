@@ -345,6 +345,8 @@ pub(crate) enum Action {
     KeyRefused,
     OpenProviderModal,
     ModalMove(Dir),
+    /// ←/→ (h/l) in a modal: the next (`true`) or previous tab of a launch choice with agent tabs; nothing anywhere else.
+    ModalTab(bool),
     ModalChoose,
     ModalClose,
     /// A chat scroll key (rule 6).
@@ -1364,6 +1366,8 @@ impl State {
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => Action::ModalMove(Dir::Down),
             KeyCode::Up | KeyCode::Char('k') => Action::ModalMove(Dir::Up),
+            KeyCode::Right | KeyCode::Char('l') => Action::ModalTab(true),
+            KeyCode::Left | KeyCode::Char('h') => Action::ModalTab(false),
             KeyCode::Enter => Action::ModalChoose,
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.modal = None;

@@ -2399,6 +2399,8 @@ where
             }
             Action::OpenProviderModal => open_picker(&mut picker, panel.as_ref()),
             Action::ModalMove(dir) => picker.step(*dir),
+            // Another agent's tab of a launch choice; no other picker has tabs, so it does nothing there.
+            Action::ModalTab(forward) => { picker.switch_tab(*forward); }
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose | Action::ModalClose if picker.launch_id().is_some() => {
@@ -2564,7 +2566,8 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
         // chosen until its effort step).
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
-                panel.choose_launch(id, &chosen.model, chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str())));
+                let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
+                panel.choose_launch(id, chosen.program.as_deref(), &chosen.model, rest);
             }
         }
         Action::ModalClose => {

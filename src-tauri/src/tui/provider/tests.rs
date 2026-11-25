@@ -668,7 +668,7 @@ fn row_of(rows: &[String], needle: &str) -> usize {
 }
 
 fn chosen(model: &str, effort: &str, profile: &str) -> Option<Launch> {
-    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())) })
+    Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), program: None })
 }
 
 #[test]
@@ -776,7 +776,7 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
     assert!(rows.join("\n").contains("Modelo de inicio · Claude Code") && rows.join("\n").contains("Enter elige · Esc cancela"), "{}", rows.join("\n"));
     assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
     assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
-    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None }), "one step: the model alone is chosen");
+    assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None }), "one step: the model alone is chosen");
     // Without a note nothing is drawn above the first row.
     let plain = Picker::for_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into()], catalog_available: true, ..Default::default()
@@ -811,4 +811,87 @@ fn a_one_step_launch_choice_explains_and_marks_the_recommended_model() {
     // What the request asked for still wins the cursor; the recommendation stays marked.
     let p = Picker::for_launch(view(Some("claude-sonnet-5-5")));
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5 (solicitado)"), "  claude-opus-5-5 (recomendado)".to_owned()]);
+}
+
+/// A request for Claude Code whose choice offers three agents, Claude Code first (★), then Gentle Shell and Codex.
+fn tabbed_view() -> crate::aether::LaunchSelection {
+    let tab = |program: &str, models: &[&str], about: &[&str], star: bool| crate::aether::LaunchSelection {
+        id: "fixture".into(), program: program.into(), models: models.iter().map(|m| (*m).to_owned()).collect(), catalog_available: true,
+        about: about.iter().map(|a| (*a).to_owned()).collect(), star, ..Default::default()
+    };
+    let claude = tab("claude", &["claude-sonnet-5-5", "claude-opus-5-5"],
+        &["Claude Code: agente de terminal de Anthropic", "Por qué: el encargo es de interfaz (UI, TUI o frontend)"], true);
+    let gentle = crate::aether::LaunchSelection {
+        gentle: gentle_view(asked(None, None, None), None).gentle,
+        ..tab("gentle-shell", &["antigravity/gemini-4-neon", "claude-bridge/claude-opus-5-5", "deepseek/deepseek-v4-pro"],
+            &["Gentle Shell: arnés con subagentes por perfil y TDD", "Por qué: opción 2 para este encargo"], false)
+    };
+    let codex = tab("codex", &["gpt-6.2-astra"], &["Codex: agente de OpenAI (GPT-6)", "Por qué: opción 3 para este encargo"], false);
+    crate::aether::LaunchSelection { tabs: vec![claude.clone(), gentle, codex], ..claude }
+}
+
+#[test]
+fn a_launch_choice_shows_a_tab_per_recommended_agent_with_its_description_inside_the_popup() {
+    let p = Picker::for_launch(tabbed_view());
+    for (w, h) in [(80, 24), (180, 50)] {
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        assert!(text.contains("[★ Claude Code]   Gentle Shell    Codex "), "every agent, the open one bracketed, ★ on the first\n{text}");
+        assert!(row_of(&rows, "[★ Claude Code]") < row_of(&rows, "Claude Code: agente de terminal de Anthropic"), "{text}");
+        assert!(row_of(&rows, "Claude Code: agente de terminal") < row_of(&rows, "Por qué: el encargo es de interfaz"), "{text}");
+        assert!(row_of(&rows, "Por qué: el encargo es de interfaz") < row_of(&rows, "claude-sonnet-5-5"), "the explanation is above the rows\n{text}");
+        assert!(text.contains("←/→ agente · Enter elige · Esc cancela"), "{text}");
+    }
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5"), "  claude-opus-5-5".to_owned()]);
+}
+
+#[test]
+fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_description() {
+    let mut p = Picker::for_launch(tabbed_view());
+    assert_eq!(p.launch_program(), Some("claude"));
+    // → Gentle Shell: its own three steps, from the profile, with its description above them.
+    assert!(p.switch_tab(true));
+    assert_eq!(p.launch_program(), Some("gentle-shell"));
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    let text = rows.join("\n");
+    assert!(text.contains(" ★ Claude Code   [Gentle Shell]   Codex ") && text.contains("Perfil de inicio · Gentle Shell (1/3)"), "{text}");
+    assert!(row_of(&rows, "Gentle Shell: arnés con subagentes") < row_of(&rows, "Recomendación: perfil opus-sonnet-deepseek"), "{text}");
+    assert!(row_of(&rows, "Por qué: opción 2 para este encargo") < row_of(&rows, "deepseek-only · "), "{text}");
+    assert!(text.contains("←/→ agente · Enter sigue · Esc cancela"), "{text}");
+    // Its steps keep the description, and Enter on the last one launches Gentle Shell.
+    assert_eq!(p.launch_enter(), None);
+    let (rows, _, _) = drawn(100, 30, &p);
+    assert!(rows.join("\n").contains("Gentle Shell: arnés con subagentes") && rows.join("\n").contains("Perfil: opus-sonnet-deepseek"), "{}", rows.join("\n"));
+    assert_eq!(p.launch_enter(), None);
+    let chosen = p.launch_enter().expect("the effort step chooses");
+    assert_eq!(chosen.program.as_deref(), Some("gentle-shell"));
+    assert_eq!(chosen.model, "claude-bridge/claude-opus-5-5");
+    // ← twice from Gentle Shell wraps to Codex; what was picked on a tab left is not kept.
+    let mut p = Picker::for_launch(tabbed_view());
+    p.switch_tab(true);
+    p.launch_enter();
+    assert!(p.switch_tab(false) && p.switch_tab(false));
+    assert_eq!(p.launch_program(), Some("codex"));
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}gpt-6.2-astra")]);
+    let (rows, _, _) = drawn(100, 30, &p);
+    assert!(rows.join("\n").contains("Codex: agente de OpenAI (GPT-6)"), "{}", rows.join("\n"));
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, program: Some("codex".into()) }));
+    assert!(p.switch_tab(true));
+    assert_eq!(p.launch_program(), Some("claude"), "→ from the last tab wraps to the first");
+}
+
+#[test]
+fn a_choice_without_tabs_and_every_other_picker_ignore_left_and_right() {
+    let mut plain = Picker::for_launch(crate::aether::LaunchSelection { tabs: Vec::new(), ..tabbed_view() });
+    let before = plain.clone();
+    assert!(!plain.switch_tab(true) && !plain.switch_tab(false));
+    assert_eq!(plain, before);
+    assert_eq!(plain.launch_program(), None);
+    let (rows, _, _) = drawn(100, 30, &plain);
+    assert!(!rows.join("\n").contains("←/→ agente") && !rows.join("\n").contains("[★"), "{}", rows.join("\n"));
+    let mut models = Picker::default();
+    assert!(!models.switch_tab(true));
+    assert_eq!(models, Picker::default());
 }

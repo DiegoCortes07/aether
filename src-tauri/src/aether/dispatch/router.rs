@@ -142,6 +142,48 @@ pub fn recommend(task: &str, programs: &[ProgramInfo]) -> Option<Recommendation>
     Some(Recommendation { program: program.id.clone(), label: program.label.clone(), kind, reason, fallback, chosen: false })
 }
 
+/// One agent the launch choice offers for a task: its program, its label, what it is and why it stands where it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ranked {
+    pub program: String,
+    pub label: String,
+    pub description: &'static str,
+    pub why: String,
+}
+
+/// What each agent is, in one line (docs/aether-agent-routing-decisions.md, "Agent chains per task").
+pub fn describe(program: &str) -> &'static str {
+    match program {
+        "claude" => "agente de terminal de Anthropic; el primero en interfaz, documentación y búsquedas",
+        "gentle-shell" => "arnés con subagentes por perfil y TDD; el primero en backend, refactors y revisión de diffs",
+        "agy" => "agente de Google con Gemini; la tercera opción de todas las cadenas",
+        "codex" => "agente de OpenAI (GPT-6); la cuarta opción",
+        "opencode" => "agente abierto de varios proveedores; la última opción",
+        _ => "un agente que el host de terminales puede iniciar",
+    }
+}
+
+/// Every agent the host can start for `task`, best first: its kind's chain, then whatever else can start (a program the
+/// user may still name). The first one is what `recommend` picks; each says why it stands there.
+pub fn ranked(task: &str, programs: &[ProgramInfo]) -> Vec<Ranked> {
+    let kind = classify(task);
+    let wanted = order(kind);
+    let agents: Vec<&ProgramInfo> = programs.iter().filter(|p| spawnable(p)).collect();
+    let in_chain = wanted.iter().filter_map(|id| agents.iter().find(|p| p.id == *id).copied());
+    let outside = agents.iter().filter(|p| !wanted.contains(&p.id.as_str())).copied();
+    let mut first: Option<String> = None;
+    in_chain.chain(outside).enumerate().map(|(i, p)| {
+        let why = match (i, wanted.iter().position(|id| *id == p.id)) {
+            (0, Some(0)) => why(kind).to_owned(),
+            (0, _) => format!("{} (el ideal, {}, no está disponible)", why(kind), ideal_label(wanted[0])),
+            (n, Some(_)) => format!("opción {} para este encargo: {} va antes porque {}", n + 1, first.as_deref().unwrap_or_default(), why(kind)),
+            (_, None) => "no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo".to_owned(),
+        };
+        if i == 0 { first = Some(p.label.clone()); }
+        Ranked { program: p.id.clone(), label: p.label.clone(), description: describe(&p.id), why }
+    }).collect()
+}
+
 /// Characters of a task named beside its recommendation: enough to tell two requests made at once apart.
 pub const TITLE_CHARS: usize = 60;
 /// Characters of the summary of the prompt a launch would send to the agent.

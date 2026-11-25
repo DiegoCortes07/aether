@@ -239,6 +239,7 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
     let name = label(program);
     match err.code.as_str() {
         "host_outdated" => "El host de terminales es de una versión anterior y no admite elegir modelo ni perfil. Ciérralo (cierra y vuelve a abrir Radar) para que AETHER inicie uno nuevo, o inicia el agente sin elegir modelo.".into(),
+        "host_stale" => format!("No inicié {name}: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que lo iniciaría sin el perfil ni el modelo elegidos. Cierra esas terminales (AETHER iniciará un host nuevo) y vuelve a pedirlo, o inícialo sin elegir perfil ni modelo."),
         "launch_unsupported" => format!("{name} no permite elegir ese modelo, esfuerzo o perfil desde AETHER. Inícialo sin esa opción o elige otro agente."),
         "bad_launch" => "El modelo, el esfuerzo o el perfil elegido no es válido. Usa un nombre de la lista del agente (letras, dígitos y . _ : / @ + -).".into(),
         "unknown_profile" => format!("Ese perfil de Gentle Shell no existe o no tiene modelo orquestador. {} Elige uno de esos nombres.", clean(&gentle_profiles::profile_listing(&|k| std::env::var(k).ok()), 400)),

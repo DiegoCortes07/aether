@@ -93,6 +93,10 @@ struct Conn {
     next_rid: AtomicU64,
     dead: AtomicBool,
     host_pid: u32,
+    /// Where the host listens: its listener lives as long as its process, so a refused connect means it exited.
+    port: u16,
+    /// The host's `HOST_BUILD_ID` from `hello`; `None` for a host built before it reported one.
+    build: Option<String>,
 }
 
 enum CallError {
@@ -203,6 +207,10 @@ impl TerminalClient {
         if options.is_empty() {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
+        // Gentle Shell takes a chosen profile or model through the host's own extension and handoff: only a host of this
+        // build applies them. Other programs take the choice on their command line and may use a busy older host.
+        let required = program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some());
+        self.inner.ensure_current_host(required)?;
         let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
         parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
     }
@@ -337,6 +345,31 @@ impl Inner {
         Ok(conn)
     }
 
+    /// Before a launch: a host from another build (`HOST_BUILD_ID`) would start the program its own way (its argv, its
+    /// Gentle Shell extension and handoff), so it is replaced while it runs no session. A host that still runs some is
+    /// kept, unless `required` (a choice only the current build applies): then the launch is refused with `host_stale`.
+    fn ensure_current_host(self: &Arc<Self>, required: bool) -> Result<(), TermError> {
+        let conn = self.connection()?;
+        if conn.build.as_deref() == Some(super::HOST_BUILD_ID) || self.existing_only {
+            return Ok(());
+        }
+        match conn.call("shutdown", json!({}), REQUEST_TIMEOUT) {
+            Ok(_) | Err(CallError::NotSent) => {}
+            Err(CallError::Failed(err)) if err.code == "busy" => return if required { Err(TermError::host_stale()) } else { Ok(()) },
+            Err(CallError::Failed(err)) => return Err(err),
+        }
+        conn.mark_dead();
+        // The old host holds the single-instance lock until its process ends; a host started before that exits at once.
+        let gone_by = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < gone_by
+            && TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], conn.port)), Duration::from_millis(200)).is_ok()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let fresh = self.connection()?;
+        if fresh.build.as_deref() == Some(super::HOST_BUILD_ID) || !required { Ok(()) } else { Err(TermError::host_stale()) }
+    }
+
     fn connect_or_start(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
         let deadline = Instant::now() + CONNECT_DEADLINE;
         let mut launched: Option<Instant> = None;
@@ -377,6 +410,7 @@ impl Inner {
             return None;
         }
         let host_pid = reply["result"]["pid"].as_u64().unwrap_or(info.pid as u64) as u32;
+        let build = reply["result"]["build"].as_str().map(str::to_owned);
         stream.set_read_timeout(None).ok()?;
         let conn = Arc::new(Conn {
             writer: Mutex::new(writer),
@@ -384,6 +418,8 @@ impl Inner {
             next_rid: AtomicU64::new(1),
             dead: AtomicBool::new(false),
             host_pid,
+            port: info.port,
+            build,
         });
         let me = self.clone();
         let c = conn.clone();
@@ -716,5 +752,97 @@ mod tests {
         let client = TerminalClient::new(cfg, Arc::new(|_| {}));
         assert_eq!(client.write("x", "not base64!").unwrap_err().code, "bad_request");
         assert!(!dir.exists());
+    }
+
+    /// A host that speaks the protocol from another build: its `hello` carries `build` (or none, like a host built before
+    /// it was reported), it answers `shutdown` with `busy` while `busy` is set, and it records every operation it gets.
+    struct FakeHost {
+        dir: PathBuf,
+        ops: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeHost {
+        fn start(build: Option<&str>, busy: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("radar-term-fake-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let info = HostInfo { pid: 4242, port, token: "ab".repeat(32), version: PROTOCOL_VERSION };
+            protocol::write_host_info(&super::super::host_file(&dir), &info).unwrap();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let (seen, build) = (ops.clone(), build.map(str::to_owned));
+            std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else { return };
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                while let Ok(Some(frame)) = protocol::read_frame(&mut reader, protocol::MAX_FRAME) {
+                    let request: Value = serde_json::from_slice(&frame).unwrap();
+                    let op = request["op"].as_str().unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push(op.clone());
+                    let reply = match op.as_str() {
+                        "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
+                        "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
+                        "spawn_launch" => json!({"ok": true, "result": {"id": "fake-1", "linkedSessionId": null}}),
+                        _ => json!({"ok": true, "result": null}),
+                    };
+                    let mut line = json!({"rid": request["rid"], "ok": reply["ok"], "result": reply["result"], "error": reply["error"]}).to_string();
+                    line.push('\n');
+                    if writer.write_all(line.as_bytes()).is_err() { return; }
+                }
+            });
+            FakeHost { dir, ops }
+        }
+
+        fn client(&self) -> TerminalClient {
+            let cfg = ClientConfig { exe: self.dir.join("missing.exe"), base_dir: self.dir.clone(), host_env: vec![] };
+            TerminalClient::new(cfg, Arc::new(|_| {}))
+        }
+
+        fn ops(&self) -> Vec<String> { self.ops.lock().unwrap().clone() }
+    }
+
+    impl Drop for FakeHost {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
+    fn chosen(model: Option<&str>, profile: Option<&str>) -> protocol::LaunchOptions {
+        protocol::LaunchOptions { model: model.map(str::to_owned), profile: profile.map(str::to_owned), ..Default::default() }
+    }
+
+    #[test]
+    fn a_busy_host_of_another_build_refuses_a_gentle_shell_launch_with_a_profile_or_a_model_and_never_starts_it() {
+        for (build, options) in [(Some("another-build"), chosen(Some("antigravity/gemini-4-neon"), None)),
+            (None, chosen(None, Some("solo-gemini"))), (Some("another-build"), chosen(Some("antigravity/gemini-4-neon"), Some("solo-gemini")))] {
+            let host = FakeHost::start(build, true);
+            let err = host.client().spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &options, 80, 24).unwrap_err();
+            assert_eq!(err, TermError::host_stale(), "{build:?} {options:?}");
+            assert_eq!(host.ops(), ["hello", "shutdown"], "asked to step down, never asked to start Gentle Shell");
+        }
+    }
+
+    #[test]
+    fn a_busy_host_of_another_build_still_starts_programs_that_take_the_choice_on_their_command_line() {
+        let host = FakeHost::start(Some("another-build"), true);
+        let started = host.client().spawn_launch("codex", "C:\\w", None, None, &chosen(Some("gpt-6"), None), 80, 24).unwrap();
+        assert_eq!(started.id, "fake-1");
+        assert_eq!(host.ops(), ["hello", "shutdown", "spawn_launch"]);
+    }
+
+    #[test]
+    fn a_host_of_this_build_is_used_as_it_is() {
+        let host = FakeHost::start(Some(super::super::HOST_BUILD_ID), false);
+        let options = chosen(Some("antigravity/gemini-4-neon"), Some("solo-gemini"));
+        let started = host.client().spawn_launch(protocol::PROGRAM_GENTLE_SHELL, "C:\\w", None, None, &options, 80, 24).unwrap();
+        assert_eq!(started.id, "fake-1");
+        assert_eq!(host.ops(), ["hello", "spawn_launch"], "no step-down request for a current host");
+    }
+
+    #[test]
+    fn a_plain_start_never_asks_a_host_of_another_build_to_step_down() {
+        let host = FakeHost::start(Some("another-build"), false);
+        let client = host.client();
+        let _ = client.spawn("gentle-shell", "C:\\w", None, 80, 24);
+        let _ = client.spawn_launch("gentle-shell", "C:\\w", None, None, &protocol::LaunchOptions::default(), 80, 24);
+        assert_eq!(host.ops(), ["hello", "spawn", "spawn"]);
     }
 }

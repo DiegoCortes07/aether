@@ -100,9 +100,6 @@ use super::assistant;
 
 /// Most entries kept in memory.
 pub(super) const MAX_ENTRIES: usize = 500;
-/// The tool whose result is a recommendation, and how its reason starts in the conversation.
-const RECOMMEND_TOOL: &str = "recommend_agent";
-pub(super) const RECOMMENDATION_PREFIX: &str = "Por qué se recomienda: ";
 /// AETHER's colour: its label, its marks, its state.
 pub(super) const LAVENDER: Color = theme::LAVENDER;
 /// The user's block: a little lighter than the night.
@@ -218,6 +215,9 @@ pub(super) enum Entry {
     Output { title: String, body: String },
     /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
     Usage(UsageCard),
+    /// What the user chose in the launch picker (agent, model and effort, profile, task), drawn as the «Elección de inicio»
+    /// card with the start still to confirm. Never sent to the model nor stored with the conversation.
+    Choice(crate::aether::ChosenLaunch),
 }
 
 /// Characters an `Output` keeps (the tail, like every entry): a full `/tail` of 60 lines fits.
@@ -403,6 +403,12 @@ impl Log {
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
             Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
+            Entry::Choice(c) => {
+                let line = |s: String| clean(s).replace('\n', " ");
+                Entry::Choice(crate::aether::ChosenLaunch {
+                    agent: line(c.agent), model: line(c.model), effort: c.effort.map(line), profile: c.profile.map(line), task: line(c.task),
+                })
+            }
             Entry::Diff(_) | Entry::Check { .. } => entry,
         };
         self.push_clean(entry);
@@ -475,13 +481,6 @@ impl Log {
         });
     }
 
-    /// After a `recommend_agent` row: why that agent and that model were recommended (the tool's own summary), said in the
-    /// conversation so a recommendation never reaches the user as a bare name. Nothing for any other tool or a failure.
-    pub(super) fn recommendation_reason(&mut self, tool: &str, ok: bool, summary: &str) {
-        if !ok || tool != RECOMMEND_TOOL || summary.trim().is_empty() { return; }
-        self.push(Entry::Notice(format!("{RECOMMENDATION_PREFIX}{}", summary.trim())));
-    }
-
     /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
     /// carries no duration (the call is not over).
     pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
@@ -523,10 +522,8 @@ impl Log {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
                 } else { self.push(entry); }
             },
-            AetherEvent::Tool { tool, ok, summary } => {
-                self.complete_tool(tool, *ok, None, None);
-                self.recommendation_reason(tool, *ok, summary);
-            }
+            // A recommendation's reason is not repeated here: the launch choice explains it on the agent's own tab.
+            AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
             AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
@@ -1137,6 +1134,63 @@ fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -
     }).collect()
 }
 
+/// What the card of a launch choice is called on its upper edge, and what its lower edge says is still to do.
+pub(super) const CHOICE_TITLE: &str = "Elección de inicio";
+pub(super) const CHOICE_PENDING: &str = "Falta confirmar el inicio";
+/// The cells of the label column of the choice card («Agente», «Modelo», «Perfil», «Tarea» and the gap after them).
+const CHOICE_LABEL: usize = 9;
+
+/// How the choice card says an effort level; a level it does not know, as it came.
+pub(super) fn effort_words(level: &str) -> &str {
+    match level {
+        "off" => "sin razonamiento",
+        "minimal" => "mínimo",
+        "low" => "bajo",
+        "medium" => "medio",
+        "high" => "alto",
+        "xhigh" => "muy alto",
+        "max" => "máximo",
+        other => other,
+    }
+}
+
+/// The «Elección de inicio» card: a lavender frame with one row per fact (agent, model with its effort, profile when
+/// there is one, task), the model lit, and on its lower edge that the start still waits for its confirmation. Long
+/// values wrap under their own column. As wide as it reads (`READ_MAX`), never wider than the panel.
+fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'static>> {
+    let frame = base().fg(LAVENDER);
+    let width = inner.saturating_sub(INDENT).min(READ_MAX).max(CHOICE_LABEL + 8);
+    let room = width.saturating_sub(4 + CHOICE_LABEL).max(1);
+    let model = match &c.effort { Some(e) => format!("{} · {}", c.model, effort_words(e)), None => c.model.clone() };
+    let task = if c.task.is_empty() { "sin tarea".to_owned() } else { format!("«{}»", c.task) };
+    let mut facts = vec![("Agente", c.agent.clone(), false), ("Modelo", model, true)];
+    if let Some(profile) = &c.profile { facts.push(("Perfil", profile.clone(), false)); }
+    facts.push(("Tarea", task, false));
+    let lead = || vec![margin(), Span::styled(" ".repeat(INDENT), base())];
+    let edge = |left: &str, text: &str, right: &str, style: Style| {
+        let rule = width.saturating_sub(2 + cells(text) + 2);
+        let mut spans = lead();
+        spans.extend([Span::styled(format!("{left} "), frame), Span::styled(text.to_owned(), style), Span::styled(format!(" {}{right}", "─".repeat(rule)), frame)]);
+        Line::from(spans)
+    };
+    let mut lines = vec![edge("╭", CHOICE_TITLE, "╮", frame.add_modifier(Modifier::BOLD))];
+    for (label, value, lit) in facts {
+        let value_style = if lit { base().fg(LAVENDER).add_modifier(Modifier::BOLD) } else { base().fg(TEXT) };
+        for (i, chunk) in last::wrap(&value, room).into_iter().enumerate() {
+            let label = if i == 0 { format!("{label:<width$}", width = CHOICE_LABEL) } else { " ".repeat(CHOICE_LABEL) };
+            let pad = room.saturating_sub(cells(&chunk));
+            let mut spans = lead();
+            spans.extend([
+                Span::styled("│ ", frame), Span::styled(label, base().fg(MUTED)), Span::styled(chunk, value_style),
+                Span::styled(" ".repeat(pad), base()), Span::styled(" │", frame),
+            ]);
+            lines.push(Line::from(spans));
+        }
+    }
+    lines.push(edge("╰", CHOICE_PENDING, "╯", base().fg(theme::AMBER)));
+    lines
+}
+
 /// What heads the row of a paused session: two bars, the pause sign every player uses, one cell wide everywhere.
 const PAUSED_MARK: &str = "‖ ";
 
@@ -1260,6 +1314,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
             lines
         }
         Entry::Usage(card) => usage_card::render(card, inner),
+        Entry::Choice(c) => choice_lines(c, inner),
     }
 }
 
