@@ -626,6 +626,18 @@ varios agentes o worktrees compilen a la vez y saturen la memoria.
   ejemplo `aether-worktrees verify` ejecutando `node scripts/verify.mjs`) detecta esa
   variable y reutiliza el turno sin bloquearse.
 
+## Herramientas en el chat de AETHER
+
+Desde el chat de AETHER (escritorio y TUI) se exponen las mismas operaciones sobre
+cualquier proyecto permitido (bajo una raíz de trabajo o visto en sesiones), invocando
+`aether-worktrees` directamente como biblioteca Rust:
+
+| Herramienta | Tipo | Qué hace |
+|---|---|---|
+| `worktrees_status` | Solo lectura | Lista worktrees y ramas clasificadas frente a la base (`merged`, `ahead`, `diverged`, cambios sin commitear, notas). |
+| `worktrees_integrate_plan` | Solo lectura (`dry-run`) | Calcula el plan de integración/limpieza y, con `rebuild: true`, previsualiza los pasos de `build`, sin modificar git. |
+| `worktrees_integrate_apply` | Mutante (siempre con confirmación de Radar) | Ejecuta el plan aprobado y, si `rebuild: true` y la integración se completó sin detenerse, ejecuta `build` sobre el worktree base. Nunca hace push ni descarta cambios sin commitear; ante conflictos detiene, deja la base intacta y omite la recompilación. |
+
 ## Códigos de salida
 
 | Código | Cuándo |
