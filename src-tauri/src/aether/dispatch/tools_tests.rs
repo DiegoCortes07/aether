@@ -2965,4 +2965,84 @@ fn a_no_to_the_folder_or_a_failed_action_gives_the_model_no_continuation() {
     assert_eq!(r.script.prompts.lock().unwrap().len(), before, "an expiry is not a yes that ran");
 }
 
+#[test]
+fn read_only_first_step_then_confirmation_does_not_repeat_the_confirmed_step() {
+    let r = rig();
+    r.model(&[
+        call("git_status", serde_json::json!({"folder": r.repo()})),
+        chained_start(&r, "claude", "agrega un test"),
+        DONE.into(),
+    ]);
+    let first = r.aether.say("revisa el estado del repo, luego crea un agente Claude que agregue un test").unwrap().reply;
+    assert!(first.contains("iniciar claude en ") && first.contains("agrega un test"), "{first}");
+    assert!(r.aether.pending_tasks().is_empty(), "the step awaiting confirmation must not remain in pending_tasks: {:?}", r.aether.pending_tasks());
+
+    let second = r.aether.say("sí").unwrap().reply;
+    assert_eq!(second, STARTED, "no extra continuation or false pending note after the final step");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2, "no third model call after confirming the last step");
+    r.aether.stop_all();
+}
+
+#[test]
+fn read_only_first_step_still_nudges_remaining_action_step() {
+    let r = rig();
+    r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "fixture-uno", 5, crate::model::Kind::Prompt));
+    r.model(&[
+        call("git_status", serde_json::json!({"folder": r.repo()})),
+        r#"{"say":"Estado revisado.","calls":[]}"#.into(),
+        call("hide_agent", serde_json::json!({"session": "fixture-uno"})),
+        DONE.into(),
+    ]);
+    let reply = r.aether.say("revisa el estado del repo, luego oculta el agente fixture-uno").unwrap().reply;
+    assert!(reply.starts_with("Listo.") && !reply.contains("Quedó pendiente"), "{reply}");
+    assert!(r.memory.is_agent_hidden("fixture-uno"));
+    let prompts = r.script.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[2].contains("[AETHER] Quedan tareas pendientes de la petición del usuario: oculta el agente fixture-uno. Continúa ahora con la siguiente en orden."));
+}
+
+#[test]
+fn model_declared_tasks_on_continuation_do_not_duplicate_remaining_steps() {
+    let r = rig();
+    r.model(&[
+        serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "paso 1"}}],
+            "tasks": ["crea un agente Codex para paso 2", "crea un agente Claude para paso 3"]
+        }).to_string(),
+        serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "codex", "folder": r.repo(), "task": "paso 2"}}],
+            "tasks": ["crear agente Claude para el paso 3"]
+        }).to_string(),
+        chained_start(&r, "claude", "paso 3"),
+        DONE.into(),
+    ]);
+    r.aether.say("crea un agente Claude para paso 1, luego Codex para paso 2, luego Claude para paso 3").unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 2);
+
+    r.aether.say("sí").unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1, "rephrased tasks on continuation must replace, not duplicate: {:?}", r.aether.pending_tasks());
+
+    r.aether.say("sí").unwrap();
+    assert!(r.aether.pending_tasks().is_empty(), "last confirmation leaves no phantom duplicate: {:?}", r.aether.pending_tasks());
+
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 3, "no fourth model call");
+    r.aether.stop_all();
+}
+
+#[test]
+fn turning_plan_mode_on_clears_pending_tasks_and_backlog() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1);
+
+    let before = task_updates(&r).len();
+    r.aether.set_plan_mode(true);
+    assert!(r.aether.pending_tasks().is_empty(), "plan mode withdraws pending question and its pending tasks");
+    assert_eq!(task_updates(&r)[before..], [task_update(&[])]);
+    r.aether.stop_all();
+}
+
 

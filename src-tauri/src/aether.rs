@@ -1074,6 +1074,7 @@ impl Aether {
         if on {
             self.launch_reset.fetch_add(1, Ordering::SeqCst);
             self.drop_pending();
+            self.close_backlog();
         }
     }
 
@@ -1110,9 +1111,14 @@ impl Aether {
         m.set_settings(&s, crate::collector::now_ms())?;
         if !on {
             let mut slot = self.pending.lock().unwrap();
-            if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_), .. })) {
+            let cleared = if matches!(&*slot, Some(Pending::Op { op: Op::Edit(_) | Op::Run(_), .. })) {
                 *slot = None;
-            }
+                true
+            } else {
+                false
+            };
+            drop(slot);
+            if cleared { self.close_backlog(); }
         }
         Ok(s)
     }
@@ -1455,7 +1461,8 @@ impl Aether {
                 // A «no» cancels the task it answers, not the ones queued behind it. A question that ran out takes
                 // them with it: a late answer does nothing.
                 if now > pending.expires_at() { self.close_backlog(); } else { backlog = self.take_backlog(question.as_deref()); }
-                resolved = Some((false, String::new()));
+                let cancelled = if backlog.is_some() { pending.summary() } else { String::new() };
+                resolved = Some((false, cancelled));
                 "Cancelado. No hice nada.".to_owned()
             }
             Answer::Yes if !pending.danger().is_empty() => {
@@ -1643,7 +1650,7 @@ impl Aether {
             self.finish_turn(text, save_transcript)
         };
         let continuing = !initial_results.is_empty();
-        let (mut action_ran, mut chain_nudged) = (false, false);
+        let (mut step_ran, mut chain_nudged) = (false, false);
         let mut results: Vec<String> = initial_results;
         let mut sources = response::Sources::default();
         // Results that no longer fit: the oldest are shortened first, and dropped whole only when that is not enough.
@@ -1750,11 +1757,9 @@ impl Aether {
                 }
             };
             let declared = if delegation_only.is_none() { backlog::clean_steps(reply.tasks.iter().cloned()) } else { Vec::new() };
-            // A declaration on the first reply describes the suffix after its calls, not before them.
-            if step == 1 && !continuing && !declared.is_empty() && !reply.calls.is_empty() { remaining_steps.clear(); }
             if reply.calls.is_empty() || last {
                 if delegation_only.is_some() { return Ok(String::new()); }
-                remaining_steps = backlog::merge_steps(remaining_steps, declared);
+                if !declared.is_empty() { remaining_steps = declared; }
                 // An action called on the step that takes no calls never runs: the answer names it, as a refused one.
                 for call in reply.calls.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())) {
                     let tool = clean(&call.tool, 40);
@@ -1764,7 +1769,7 @@ impl Aether {
                     unrun.push((tool, OUT_OF_STEPS.to_owned()));
                 }
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
-                if reply.calls.is_empty() && !last && action_ran && !chain_nudged && !remaining_steps.is_empty()
+                if reply.calls.is_empty() && !last && step_ran && !chain_nudged && !remaining_steps.is_empty()
                     && !self.plan.load(Ordering::SeqCst) && !said.contains('?') && reply.choices().is_empty()
                 {
                     chain_nudged = true;
@@ -1821,6 +1826,7 @@ impl Aether {
             }
             let mut new_calls = false;
             let mut git_skipped = false;
+            let mut read_consumed = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
                 if reads.already_read(call) { continue; }
@@ -1836,11 +1842,17 @@ impl Aether {
                 match outcome {
                     ToolOutcome::Result(mut text) => {
                         if call.tool == "session_read" { text = self.note_focus(call, user, session_id, text); }
-                        if !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
-                            if !text.starts_with("refused: ") {
-                                action_ran = true;
+                        let read_only = READ_ONLY_TOOLS.contains(&call.tool.as_str());
+                        if !text.starts_with("refused: ") {
+                            step_ran = true;
+                            if !read_only {
                                 if !remaining_steps.is_empty() { remaining_steps.remove(0); }
+                            } else if !read_consumed && remaining_steps.first().is_some_and(|clause| backlog::is_read_clause(clause)) {
+                                remaining_steps.remove(0);
+                                read_consumed = true;
                             }
+                        }
+                        if !read_only {
                             let tool = clean(&call.tool, 40);
                             unrun.retain(|(t, _)| *t != tool);
                             if let Some(why) = text.strip_prefix("refused: ").map(|why| clean(why, 160)) {
@@ -1871,14 +1883,14 @@ impl Aether {
                         if delegation_only.is_none() {
                             let later = &reply.calls[i + 1..];
                             let covered = 1 + later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())).count();
-                            let remaining = backlog::merge_steps(remaining_steps.into_iter().skip(covered).collect(), declared);
+                            let remaining = if !declared.is_empty() { declared } else { remaining_steps.into_iter().skip(covered).collect() };
                             self.keep_backlog(backlog::Backlog::after_ask(user, profile, call, later, &unrun, &remaining));
                         }
                         return Ok(if delegation_only.is_some() { question } else { self.finish_turn(&question, save_transcript) });
                     }
                 }
             }
-            remaining_steps = backlog::merge_steps(remaining_steps, declared);
+            if !declared.is_empty() { remaining_steps = declared; }
             if delegation_only.is_none() { self.publish_tasks(remaining_steps.clone()); }
             // Calls past the ones a step runs are never dropped in silence: the model is told which, so it can call them
             // on a step of their own, and an action among them is named in the answer unless it runs later.

@@ -653,6 +653,28 @@ fn the_pending_header_keeps_follow_ups_when_engine_tasks_clear_and_disappears_wh
 }
 
 #[test]
+fn expired_confirmation_clears_engine_pending_tasks_from_top_left_header() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let past = crate::collector::now_ms().saturating_sub(5_000);
+    tx.send(AetherEvent::Confirm {
+        title: "start_agent".into(),
+        what: "iniciar claude".into(),
+        danger: vec![],
+        parts: vec![],
+        question: "¿Lo hago?".into(),
+        expires_at: past,
+    }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["crea un agente Codex".into()] }).unwrap();
+    assert!(panel.poll());
+    assert!(panel.pending_tasks().is_empty(), "an expired confirmation must not leave stale engine tasks visible: {:?}", panel.pending_tasks());
+    let (rows, inner) = screen(120, 60, &panel);
+    let head_rows = usize::from(universe::layout(inner).head.height);
+    let head = rows[..head_rows].iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n");
+    assert!(!head.contains("Pendientes"), "expired card must leave the top-left header clean:\n{head}");
+    drop(fake);
+}
+
+#[test]
 fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("uno");

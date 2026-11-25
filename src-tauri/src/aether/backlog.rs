@@ -95,12 +95,19 @@ pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String
 
 fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
 
-pub(super) fn merge_steps(mut remaining: Vec<String>, declared: Vec<String>) -> Vec<String> {
-    // Preserve repeated user clauses, but do not re-add a step merely because the model restates it.
-    let additions: Vec<_> = declared.into_iter().filter(|step| !remaining.contains(step))
-        .take(MAX_STEPS_QUEUED.saturating_sub(remaining.len())).collect();
-    remaining.extend(additions);
-    remaining
+/// Leading inspection verbs identify read-only clauses so helper reads do not consume action steps.
+pub(super) fn is_read_clause(clause: &str) -> bool {
+    let first = clause.trim_start_matches(|c: char| !c.is_alphabetic())
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    matches!(first.as_str(),
+        "revisa" | "revisar" | "lee" | "leer" | "mira" | "mirar" | "comprueba" | "comprobar" | "verifica" | "verificar"
+        | "busca" | "buscar" | "lista" | "listar" | "muestra" | "mostrar" | "inspecciona" | "inspeccionar"
+        | "consulta" | "consultar" | "checa" | "chequea" | "ve" | "ver" | "dime" | "explica"
+        | "check" | "read" | "inspect" | "list" | "show" | "search" | "find" | "review" | "view" | "see" | "status"
+    )
 }
 
 fn bounded_labels(items: impl IntoIterator<Item = String>, limit: usize) -> Vec<String> {
@@ -324,7 +331,13 @@ impl Aether {
     }
 
     /// Pending work excludes the call currently running or waiting for confirmation.
-    pub fn pending_tasks(&self) -> Vec<String> { self.live_tasks.lock().unwrap().clone() }
+    /// An expired question clears its waiting backlog so no stale tasks remain visible.
+    pub fn pending_tasks(&self) -> Vec<String> {
+        if self.backlog.lock().unwrap().is_some() && self.question_expires().is_none() {
+            self.close_backlog();
+        }
+        self.live_tasks.lock().unwrap().clone()
+    }
 
     pub(super) fn publish_tasks(&self, tasks: Vec<String>) {
         let mut current = self.live_tasks.lock().unwrap();

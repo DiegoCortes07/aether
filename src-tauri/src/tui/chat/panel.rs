@@ -1777,9 +1777,11 @@ impl Panel {
             }
         } else if self.scoped_approval.take().is_some() {
             let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
+            let cleared_tasks = expired && !self.pending_tasks.is_empty();
+            if expired { self.pending_tasks.clear(); }
             self.asking = false;
             self.question = None;
-            return self.log.set_card(if expired { Card::Expired } else { Card::Closed });
+            return self.log.set_card(if expired { Card::Expired } else { Card::Closed }) || cleared_tasks;
         }
         false
     }
@@ -1791,12 +1793,15 @@ impl Panel {
     fn sync_question(&mut self) -> bool {
         let Some(asked) = self.question.filter(|_| self.turn.is_none()) else { return false };
         let live = self.engine.as_ref().is_some_and(|e| e.question_expires().is_some());
+        let mut cleared_tasks = false;
         let card = if live {
             self.asking = true;
             Card::Keys
         } else if crate::collector::now_ms() > asked.expires_at {
             self.asking = false;
             self.question = None;
+            cleared_tasks = !self.pending_tasks.is_empty();
+            self.pending_tasks.clear();
             Card::Expired
         } else if self.asking {
             Card::Ask
@@ -1804,7 +1809,7 @@ impl Panel {
             self.question = None;
             Card::Closed
         };
-        let changed = self.log.set_card(card);
+        let changed = self.log.set_card(card) || cleared_tasks;
         if changed {
             self.rendered.take();
         }
