@@ -17,12 +17,14 @@ use crate::persistence::{AutonomySettings, Memory};
 use crate::store::EventStore;
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 
-struct Script { replies: Mutex<VecDeque<String>> }
+/// Answers with the next canned reply (the last one repeats) and remembers every prompt.
+struct Script { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>> }
 impl Provider for Script {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "script".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
-    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
         Ok(ProviderReply { response: r, model: "script".into(), usage: None })
@@ -121,7 +123,7 @@ fn rig_with_project_root(project_root: bool) -> Rig { rig_with_sink(project_root
 
 fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Sync + 'static) -> Rig {
     let t = temp_repo();
-    let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()) });
+    let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
     let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None) });
@@ -2460,3 +2462,307 @@ fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
     assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, "").text(),
         "Escogiste el modelo claude-sonnet-5-5 para iniciar Claude Code sin tarea. Falta confirmar el inicio de Claude Code.");
 }
+
+// ---- What a reply leaves behind a question (`aether/backlog.rs`) ------------------------------------------------
+
+/// One model reply that starts two agents in the repository, each with its own task.
+fn two_agents(r: &Rig) -> String {
+    serde_json::json!({ "say": "", "calls": [
+        { "tool": "start_agent", "args": { "program": "claude", "folder": r.repo(), "task": "revisa el README" } },
+        { "tool": "start_agent", "args": { "program": "codex", "folder": r.repo(), "task": "ordena los imports" } },
+    ] }).to_string()
+}
+
+/// What a yes to a start with a task has always said.
+const STARTED: &str = "Hecho. Agente iniciado. Le paso la tarea en cuanto esté listo.";
+const TWO_AGENTS: &str = "crea 2 agentes en el repo, cada uno con su trabajo";
+
+fn spawns(r: &Rig) -> Vec<String> {
+    r.host.log.lock().unwrap().iter().filter(|line| line.starts_with("spawn ")).cloned().collect()
+}
+
+#[test]
+fn two_agents_asked_in_one_reply_both_start_each_after_its_own_yes() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    let first = r.aether.say(TWO_AGENTS).unwrap().reply;
+    assert!(first.contains("iniciar claude en ") && first.contains("revisa el README") && !first.contains("codex"), "{first}");
+    assert!(r.host.spawned.lock().unwrap().is_empty(), "nothing starts before its yes");
+
+    let second = r.aether.say("sí").unwrap().reply;
+    let (done, next) = second.split_once("\n\n").unwrap_or((second.as_str(), ""));
+    assert_eq!(done, STARTED, "the reply to the answered task comes first, as it always was");
+    assert!(next.starts_with("Siguiente encargo (2 de 2): Para esto necesito tu OK: voy a iniciar codex en ") && next.contains("ordena los imports"), "{second}");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())], "the second agent waits for its own yes");
+    assert!(matches!(&*r.aether.pending.lock().unwrap(), Some(crate::aether::Pending::Action { .. })), "its question is the open one");
+    assert_eq!(r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 2, "each task had its own card");
+
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED, "the last task replies as a single one does");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo()), format!("spawn codex {}", r.repo())]);
+    assert!(r.aether.pending.lock().unwrap().is_none());
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "the answers never call the model");
+    // Each task is typed into its own agent, once.
+    let typed = |line: &str| r.host.log.lock().unwrap().iter().filter(|l| l.as_str() == line).count();
+    assert!(wait_for(|| typed("n1:revisa el README") == 1 && typed("n2:ordena los imports") == 1), "{:?}", r.host.log.lock().unwrap());
+    assert!(wait_for(|| r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count() == 2));
+    r.aether.stop_all();
+}
+
+#[test]
+fn the_queue_follows_a_launch_from_its_model_choice_to_its_approval() {
+    // Where the model is chosen before confirming (the TUI), the question changes shape between the reply that asked
+    // and its yes: the second launch still waits behind it, and opens its own choice afterwards.
+    let r = rig();
+    r.aether.enable_launch_selection();
+    r.model(&[serde_json::json!({ "say": "", "calls": [
+        { "tool": "start_agent", "args": { "program": "claude", "folder": r.repo(), "no_task": true } },
+        { "tool": "start_agent", "args": { "program": "codex", "folder": r.repo(), "no_task": true } },
+    ] }).to_string(), DONE.into()]);
+    assert_eq!(r.aether.say("Crea un agente Claude y otro Codex, sin tarea").unwrap().reply, "Elige el modelo del agente antes de confirmar su inicio.");
+    let first = r.aether.launch_selection().unwrap();
+    assert_eq!(first.program, "claude");
+    r.aether.choose_launch_model(&first.id, "claude-opus-5-5").unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho.") && reply.ends_with("\n\nSiguiente encargo (2 de 2): Elige el modelo del agente antes de confirmar su inicio."), "{reply}");
+    assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
+    let second = r.aether.launch_selection().expect("the second launch opens its own choice");
+    assert_eq!(second.program, "codex");
+    r.aether.choose_launch_model(&second.id, "gpt-6.2-astra").unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert_eq!(r.host.launches.lock().unwrap().len(), 2);
+    assert!(r.host.launches.lock().unwrap()[1].starts_with("codex "), "{:?}", r.host.launches.lock().unwrap());
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_single_confirmed_start_replies_as_before_and_calls_the_model_no_more() {
+    let r = rig();
+    r.model(&[call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo(), "task": "revisa el README"})), DONE.into()]);
+    r.aether.say("crea un agente que revise el README").unwrap();
+    assert!(r.aether.backlog.lock().unwrap().is_none(), "nothing waits behind a single task");
+    let said_before = r.says().len();
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.says()[said_before], STARTED, "said once, as the whole reply");
+    assert!(!r.says().iter().any(|s| s.contains("Siguiente encargo")));
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "a yes with nothing behind it never calls the model");
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_no_cancels_only_the_task_it_answers_and_the_next_one_is_asked() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    let reply = r.aether.say("no").unwrap().reply;
+    let (cancelled, next) = reply.split_once("\n\n").unwrap_or((reply.as_str(), ""));
+    assert_eq!(cancelled, "Cancelado. No hice nada.");
+    assert!(next.starts_with("Siguiente encargo (2 de 2): Para esto necesito tu OK: voy a iniciar codex en "), "{reply}");
+    assert!(spawns(&r).is_empty(), "the task that got a no never starts");
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(spawns(&r), [format!("spawn codex {}", r.repo())], "only the task that got its yes");
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    r.aether.stop_all();
+
+    // A «no» to each one: the list ends with nothing done and nothing left waiting.
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert!(r.aether.say("no").unwrap().reply.contains("Siguiente encargo (2 de 2)"));
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none() && r.aether.backlog.lock().unwrap().is_none());
+}
+
+#[test]
+fn stopping_everything_forgetting_and_a_new_conversation_drop_the_whole_queue() {
+    let drops: [(&str, fn(&Aether)); 3] = [
+        ("parar todo", |a| a.stop_all()),
+        ("olvida", |a| a.forget()),
+        ("new conversation", |a| { a.new_conversation().unwrap(); }),
+    ];
+    for (name, drop_it) in drops {
+        let r = rig();
+        r.aether.bind_last_conversation("queue-fixture");
+        r.model(&[two_agents(&r), DONE.into()]);
+        r.aether.say(TWO_AGENTS).unwrap();
+        assert!(r.aether.backlog.lock().unwrap().is_some(), "{name}: the second agent waits behind the question");
+        drop_it(&r.aether);
+        assert!(r.aether.pending.lock().unwrap().is_none(), "{name}: the question is gone");
+        assert!(r.aether.backlog.lock().unwrap().is_none(), "{name}: and so is what waited behind it");
+        // A yes now answers nothing: it is one more message for the model, and no agent starts.
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Listo."), "{name}");
+        assert!(spawns(&r).is_empty() && r.host.spawned.lock().unwrap().is_empty(), "{name}");
+        assert_eq!(r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1, "{name}: no second card");
+    }
+}
+
+#[test]
+fn another_message_closes_the_question_runs_nothing_queued_and_tells_the_model_what_was_left() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert!(!r.script.prompts.lock().unwrap()[0].contains("ordena los imports"), "the queued task is the model's own words so far");
+    assert!(r.aether.say("mejor dime antes cómo va el repo").unwrap().reply.starts_with("Listo."));
+    assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none() && r.aether.backlog.lock().unwrap().is_none());
+    let prompts = r.script.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("se descartó porque el usuario escribió otra cosa"), "the closed question is noted as before");
+    assert!(prompts[1].contains("quedaron sin hacer estos encargos") && prompts[1].contains("start_agent") && prompts[1].contains("codex")
+        && prompts[1].contains("ordena los imports"), "the note names the task left in the queue");
+    // Nothing of that list comes back with a later yes.
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Listo."));
+    assert!(spawns(&r).is_empty());
+    assert_eq!(r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 1);
+}
+
+#[test]
+fn a_queued_task_keeps_its_own_guards() {
+    // A dangerous one still needs the exact phrase, and a plain yes runs nothing.
+    let r = rig();
+    r.model(&[serde_json::json!({ "say": "", "calls": [
+        { "tool": "start_agent", "args": { "program": "claude", "folder": r.repo(), "task": "revisa el README" } },
+        { "tool": "start_agent", "args": { "program": "codex", "folder": r.repo(), "task": "revisa las credenciales del archivo .env" } },
+    ] }).to_string(), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with(&format!("{STARTED}\n\nSiguiente encargo (2 de 2): ⚠ Esto es peligroso")), "{reply}");
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert!(r.aether.say_with("AUTORIZO PELIGRO", true).unwrap().reply.starts_with("Por seguridad"), "not by voice either");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())], "the dangerous one did not start");
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    r.aether.stop_all();
+
+    // Plan mode refuses a queued action as it refuses one inside a turn, and it is named, not dropped.
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    r.aether.plan.store(true, Ordering::SeqCst);
+    let reply = r.aether.say("no").unwrap().reply;
+    assert_eq!(reply, format!("Cancelado. No hice nada.\n\nNo se ejecutó: start_agent — {}.", crate::aether::PLAN_REFUSAL), "{reply}");
+    assert!(spawns(&r).is_empty() && r.aether.pending.lock().unwrap().is_none());
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "a «no» never gives the model a continuation");
+}
+
+#[test]
+fn the_answer_to_another_question_never_runs_what_waited_behind_a_dropped_one() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    // Esc drops the question; then a question of another origin opens (a start asked outside that reply) and gets its yes.
+    assert_eq!(r.aether.cancel_turn(), "pending");
+    let asked = r.aether.run_tool(&Call { tool: "start_agent".into(), args: serde_json::json!({"program": "claude", "folder": r.repo(), "task": "otra cosa"}) }, 4000);
+    assert!(matches!(asked, ToolOutcome::Ask(_)));
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED, "that start, and nothing queued after it");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    assert!(r.aether.pending.lock().unwrap().is_none() && r.aether.backlog.lock().unwrap().is_none());
+    assert!(r.aether.open_question_text(crate::collector::now_ms()).contains("ordena los imports"), "what was left is noted for the model");
+    r.aether.stop_all();
+}
+
+#[test]
+fn the_step_after_a_confirmed_edit_takes_over_what_waited_behind_it() {
+    let r = rig();
+    r.memory.set_settings(&AutonomySettings { enabled: true, edits: true, ..Default::default() }, 3).unwrap();
+    let checkpoints = r.t.root.join("checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    *r.aether.checkpoints.lock().unwrap() = Some(crate::aether::edit::checkpoint::CheckpointStore::new(checkpoints));
+    r.aether.bind_conversation("tui");
+    let start = serde_json::json!({ "tool": "start_agent", "args": { "program": "codex", "folder": r.repo(), "task": "ordena los imports" } });
+    let edit = serde_json::json!({ "tool": "edit_file", "args": { "folder": r.repo(), "path": "README.md", "edits": [{ "old": "# proj", "new": "# proyecto" }] } });
+    r.model(&[
+        serde_json::json!({ "say": "", "calls": [edit, start.clone()] }).to_string(),
+        serde_json::json!({ "say": "", "calls": [start] }).to_string(),
+        DONE.into(),
+    ]);
+    let question = r.aether.say("corrige el título del README y pon un agente a ordenar los imports").unwrap().reply;
+    assert!(question.contains("editar README.md"), "{question}");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(std::fs::read_to_string(r.t.repo.join("README.md")).unwrap().contains("# proyecto"), "the edit ran: {reply}");
+    // The edit's own model step is the only one, and it reads what waited so it can call it again.
+    let prompts = r.script.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("tool: edit_file -> done:") && prompts[1].contains("not run yet: start_agent") && prompts[1].contains("ordena los imports"), "the queued start is handed over");
+    assert!(reply.contains("iniciar codex en ") && !reply.contains("Siguiente encargo"), "{reply}");
+    assert_eq!(r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 2, "the start is asked once, by the model's call");
+    assert!(spawns(&r).is_empty());
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(spawns(&r), [format!("spawn codex {}", r.repo())], "started once, not once more from the queue");
+    assert!(r.aether.pending.lock().unwrap().is_none() && r.aether.backlog.lock().unwrap().is_none());
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_yes_to_the_folder_goes_back_to_the_launch_that_was_refused_for_it() {
+    const REQUEST: &str = "lanza una misión en ese otro repo que agregue un test";
+    let r = rig();
+    // A repository outside the working roots: the mission is refused for its folder, and the model asks to add it.
+    let other = temp_repo();
+    let mission = call("dispatch_mission", serde_json::json!({"repo": other.repo.to_string_lossy(), "task": "agrega un test", "slug": "fuera"}));
+    r.model(&[mission.clone(), call("add_root", serde_json::json!({"path": other.root.to_string_lossy()})), mission, DONE.into()]);
+    let question = r.aether.say(REQUEST).unwrap().reply;
+    assert!(question.starts_with("⚠ Esto es peligroso") && question.contains("como carpeta raíz de trabajo"), "{question}");
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2);
+    // While the question stays open nothing goes on.
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2);
+
+    let reply = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    let (added, next) = reply.split_once("\n\n").unwrap_or((reply.as_str(), ""));
+    assert!(added.starts_with("Hecho. Añadí "), "the reply to the answered question comes first: {reply}");
+    assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_root_add" && a.execution_status == "ok"));
+    // The model is asked once more, about the original request, with what was confirmed and what stood refused.
+    let prompts = r.script.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "one continuation");
+    assert!(prompts[2].contains(&format!("User: {REQUEST}\n")) && !prompts[2].contains("User: AUTORIZO PELIGRO"), "the request, not the answer");
+    assert!(prompts[2].contains("the user confirmed, and it was done") && prompts[2].contains("Hecho. Añadí "), "what was confirmed");
+    assert!(prompts[2].contains("still not done: dispatch_mission (esa carpeta no está dentro de tus raíces de trabajo"), "what stood refused");
+    // Its launch is dispatched: the mission waits for its own yes, and starts with it.
+    assert!(next.starts_with("Para esto necesito tu OK: voy a "), "{reply}");
+    assert!(matches!(&*r.aether.pending.lock().unwrap(), Some(crate::aether::Pending::Op { op: crate::aether::Op::Dispatch(_), .. })));
+    assert!(r.host.spawned.lock().unwrap().is_empty() && !other.root.join("proj-worktrees").join("fuera").exists(), "nothing before its yes");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho.") && other.root.join("proj-worktrees").join("fuera").is_dir(), "{done}");
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 3, "the yeses after it call the model no more");
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_launch_corrected_inside_its_turn_is_not_called_again_after_its_yes() {
+    let r = rig();
+    // Refused once for how it was called, then called right: the refusal is behind the question the user answers.
+    let wrong = call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo(), "task": "revisa el README", "instruction": {"objective": "revisa el README"}}));
+    let right = call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo(), "task": "revisa el README"}));
+    r.model(&[wrong, right, DONE.into()]);
+    let question = r.aether.say("crea un agente que revise el README").unwrap().reply;
+    assert!(question.contains("iniciar claude en "), "{question}");
+    assert!(r.script.prompts.lock().unwrap()[1].contains("refused: Usa instruction o task, no ambos."), "the first call was refused");
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2, "no continuation: nothing of the request is left undone");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())], "one agent");
+    r.aether.stop_all();
+}
+
+#[test]
+fn a_no_to_the_folder_or_a_failed_action_gives_the_model_no_continuation() {
+    let r = rig();
+    let other = temp_repo();
+    let mission = call("dispatch_mission", serde_json::json!({"repo": other.repo.to_string_lossy(), "task": "agrega un test", "slug": "fuera"}));
+    let add_root = call("add_root", serde_json::json!({"path": other.root.to_string_lossy()}));
+    r.model(&[mission.clone(), add_root.clone(), DONE.into()]);
+    r.aether.say("lanza una misión en ese otro repo").unwrap();
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2, "a «no» ends it");
+    assert!(r.aether.backlog.lock().unwrap().is_none());
+
+    // The same question, left to run out: its yes does nothing, and the model is not asked to go on.
+    r.model(&[mission, add_root, DONE.into()]);
+    r.aether.say("lanza una misión en ese otro repo").unwrap();
+    if let Some(crate::aether::Pending::Op { expires_at, .. }) = r.aether.pending.lock().unwrap().as_mut() { *expires_at = 1; }
+    let before = r.script.prompts.lock().unwrap().len();
+    let reply = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert!(reply.starts_with("Pasó más de un minuto"), "{reply}");
+    assert_eq!(r.script.prompts.lock().unwrap().len(), before, "an expiry is not a yes that ran");
+}
+
+
