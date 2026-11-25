@@ -1825,6 +1825,37 @@ const PANE_TICK: Duration = Duration::from_millis(30);
 /// (about 33 ms, reported as presses): a held key never chains its repeats into one endless paste (final verifier).
 const PASTE_GRACE: Duration = Duration::from_millis(20);
 
+/// How long the loop rests from reading the mirror, in times what its last reading took (the copy of the agents' events
+/// and the panels rebuilt from them): the readings then take a fifth of the loop's time at most, however many events the
+/// agents produce and however often a frame is asked for (every key that changes the screen asks for one). What is on
+/// screen is that much older at worst; a reading under `MIRROR_CHEAP` (nothing new to copy) rests nothing.
+const MIRROR_REST: u32 = 4;
+const MIRROR_CHEAP: Duration = Duration::from_millis(2);
+
+/// When the mirror may be read again (`MIRROR_REST`).
+struct MirrorPace {
+    after: std::time::Instant,
+}
+
+impl MirrorPace {
+    fn new() -> Self {
+        Self { after: std::time::Instant::now() }
+    }
+
+    /// `Board::sync` with what the mirror offers when a reading is due, and without a reading otherwise (the ages on
+    /// screen still move). True when what is on screen changed.
+    fn sync(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        let started = std::time::Instant::now();
+        if started < self.after {
+            return board.sync(None, crate::collector::now_ms());
+        }
+        let changed = board.sync(mirror(board.key()), crate::collector::now_ms());
+        let cost = started.elapsed();
+        self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
+        changed
+    }
+}
+
 /// `run_loop_chat` from `board` (the tests start with hosted terminals on it), attaching terminals of `host`.
 #[allow(clippy::too_many_arguments)]
 fn run_loop_hosted<B>(
@@ -1890,8 +1921,9 @@ where
         Ok::<_, io::Error>(text)
     };
     let mut shown = hud();
+    let mut pace = MirrorPace::new();
     board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-    board.sync(mirror(board.key()), crate::collector::now_ms());
+    pace.sync(&mut board, &mut mirror);
     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None, None)?;
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
@@ -1901,6 +1933,11 @@ where
     let mut burst_breaks = 0usize;
     // Something changed the screen and its frame waits until the queued input is handled.
     let mut dirty = false;
+    // When the loop last did the work of an idle moment (the tick, the look at the attached pane's output). That work
+    // has a deadline of its own: input that changes nothing on screen (a key going up, the mouse moving, the keys typed
+    // into an attached terminal) does not restart the wait for it, so a steady stream of such input cannot keep the
+    // HUD, the radar, the chat and the pane's output off the screen (tui-performance-five-agents S1).
+    let mut idle_at = std::time::Instant::now();
     loop {
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
@@ -1911,7 +1948,15 @@ where
             }
             None => {
                 (state.burst_break, burst_breaks) = (false, 0);
-                next_event(if dirty { Duration::ZERO } else if attached.is_some() { PANE_TICK } else { TICK })?
+                let until_idle = (if attached.is_some() { PANE_TICK } else { TICK }).saturating_sub(idle_at.elapsed());
+                if dirty {
+                    next_event(Duration::ZERO)?
+                } else if until_idle.is_zero() {
+                    // The idle work is due: it goes first, and the input waiting is read right after it.
+                    None
+                } else {
+                    next_event(until_idle)?
+                }
             }
         };
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
@@ -2021,9 +2066,10 @@ where
             None if dirty => {
                 dirty = false;
                 last_tick = std::time::Instant::now();
+                idle_at = last_tick;
                 shown = hud();
                 board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                board.sync(mirror(board.key()), crate::collector::now_ms());
+                pace.sync(&mut board, &mut mirror);
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     say_finished(panel, board.take_finished());
@@ -2053,6 +2099,7 @@ where
                 continue;
             }
             None => {
+                idle_at = std::time::Instant::now();
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
                 if attached.is_some() && last_tick.elapsed() < TICK {
@@ -2065,7 +2112,7 @@ where
                 last_tick = std::time::Instant::now();
                 let now = hud();
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                let panels = board.sync(mirror(board.key()), crate::collector::now_ms()) || groups;
+                let panels = pace.sync(&mut board, &mut mirror) || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
