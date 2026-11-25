@@ -2578,7 +2578,7 @@ fn left_press(at: (u16, u16)) -> Option<Event> {
 }
 
 #[test]
-fn the_digits_of_an_open_card_answer_it_through_the_loop_and_none_authorizes_a_dangerous_one() {
+fn the_digits_of_an_open_card_answer_it_through_the_loop_and_only_1_authorizes_a_dangerous_one() {
     let later = crate::collector::now_ms() + 60_000;
     let (frame, said) = asked_run(later, true, false, vec![]);
     assert!(frame.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta") && said.is_empty(), "{frame}");
@@ -2594,9 +2594,14 @@ fn the_digits_of_an_open_card_answer_it_through_the_loop_and_none_authorizes_a_d
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ a1"), "{said:?}\n{frame}");
     let (frame, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('4')))]);
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 4"), "{said:?}\n{frame}");
-    // Dangerous: `1` («Escribir la frase») sends nothing and types nothing; `2` says «no».
+    // Dangerous: `1` («Autorizar») sends the card's phrase and types nothing; `y` is not a yes there; `2` says «no».
     let (frame, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('1')))]);
-    assert!(said.is_empty() && frame.contains("─●─  1  Escribir la frase   ─●─  2  No") && !frame.lines().last().map(input_part).unwrap().contains("❯ 1"), "{said:?}\n{frame}");
+    assert_eq!(said, [crate::assistant::policy::MAX_PHRASE], "{frame}");
+    assert!(!frame.lines().last().map(input_part).unwrap().contains("❯ 1"), "{frame}");
+    let (frame, said) = asked_run(later, true, true, vec![]);
+    assert!(said.is_empty() && frame.contains("─●─  1  Autorizar   ─●─  2  No"), "an open dangerous card sends nothing by itself: {said:?}\n{frame}");
+    let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('y')))]);
+    assert!(said.is_empty(), "`y` never authorizes a dangerous card: {said:?}");
     let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('2')))]);
     assert_eq!(said, ["no"]);
     // Expired, or no longer held by the engine: the digit is a character of the input.
@@ -2625,9 +2630,12 @@ fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_
     let (frame, _) = selector_run(card(false), Some(later), vec![focus.clone()]);
     let (_, said) = selector_run(card(false), Some(later), vec![focus.clone(), None, left_press(frame_cell(&frame, "1  Sí"))]);
     assert_eq!(said, ["sí"]);
-    // Dangerous: no click authorizes it; «No» still cancels.
-    let (frame, _) = selector_run(card(true), Some(later), vec![]);
-    for (needle, sent) in [("─●─  1  Escribir la frase", vec![]), ("Escribir la frase", vec![]), ("AUTORIZO PELIGRO", vec![]), ("2  No", vec!["no"])] {
+    // Dangerous: only a click on its first button authorizes it, by sending the phrase; one on the row that names the
+    // phrase or on its danger sends nothing; «No» still cancels.
+    let (frame, said) = selector_run(card(true), Some(later), vec![]);
+    assert!(said.is_empty(), "{said:?}");
+    let phrase = crate::assistant::policy::MAX_PHRASE;
+    for (needle, sent) in [("─●─  1  Autorizar", vec![phrase]), ("Autorizar", vec![phrase]), ("AUTORIZO PELIGRO", vec![]), ("borra archivos", vec![]), ("2  No", vec!["no"])] {
         let (_, said) = selector_run(card(true), Some(later), vec![left_press(frame_cell(&frame, needle))]);
         assert_eq!(said, sent, "a click on {needle:?}");
     }

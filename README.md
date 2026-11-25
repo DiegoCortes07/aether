@@ -42,7 +42,7 @@ AETHER funciona tanto en la vista de escritorio (`data-view="aether"`) como en e
 - **Frenos de seguridad en Rust:**
   - Interruptor maestro y permisos granulares de autonomía desactivados por defecto.
   - Confirmaciones «sí» / «no» evaluadas directamente en Rust (no por el LLM).
-  - Acciones críticas (primer push, operaciones destructivas, etc.) exigen escribir literalmente `AUTORIZO PELIGRO`; **las acciones peligrosas, de GitHub, guardado de memoria, merge o descarte nunca pueden autorizarse por voz**.
+  - Acciones críticas (primer push, operaciones destructivas, etc.) exigen escribir literalmente `AUTORIZO PELIGRO` (en la TUI, pulsar el botón `1` «Autorizar» de su tarjeta la envía por ti; «sí» o `y` no bastan); **las acciones peligrosas, de GitHub, guardado de memoria, merge o descarte nunca pueden autorizarse por voz**.
   - Bloqueo de lectura y escritura sobre rutas de credenciales (`.env`, `.git-credentials`, claves SSH, tokens).
   - Registro de auditoría en SQLite (`action_audit_log`) para cada acción solicitada, ejecutada o rechazada.
 

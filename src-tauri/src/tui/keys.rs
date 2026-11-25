@@ -166,9 +166,9 @@
 //!    command mode, and only while the loop says a selector is open (`State::choices`, read from the chat before every
 //!    key: what each of its buttons does, the first one first, and `None` for a button the last frame did not show):
 //!    `1`, `2` and `3` choose that button, when it is on screen: a digit chooses only what a click could. A button that
-//!    sends (`Choice::Send`: «Sí» and «No» of a card, an option of the model's) is `Submit` of its text, exactly as
-//!    typing it and Enter would; one that only gives the input the focus (`Choice::Focus`: «Otra respuesta», and
-//!    «Escribir la frase» of a dangerous card, whose phrase no key ever writes) is `FocusInput`, and nothing is typed.
+//!    sends (`Choice::Send`: «Sí» and «No» of a card, «Autorizar» of a dangerous card, which sends its phrase, an
+//!    option of the model's) is `Submit` of its text, exactly as typing it and Enter would; one that only gives the
+//!    input the focus (`Choice::Focus`: «Otra respuesta») is `FocusInput`, and nothing is typed.
 //!    A digit with no button (`3` of a two-button selector, `0`, `4`…) or whose button is scrolled out of view, any
 //!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus with no detail window
 //!    open the same digits choose too, whatever draft the input keeps: an open question is answered where the user is,
@@ -213,7 +213,8 @@ pub(crate) enum Question {
     None,
     /// An ordinary question: `y` answers «sí», `n` answers «no».
     Plain,
-    /// A dangerous one: only its exact phrase authorizes it, so `y` is typed; `n` still answers «no».
+    /// A dangerous one: only its exact phrase authorizes it, typed or sent by the card's first button, so `y` is typed;
+    /// `n` still answers «no».
     Danger,
 }
 
@@ -221,11 +222,10 @@ pub(crate) enum Question {
 /// from the chat before the key or the click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
-    /// Sends this text as the user's message, exactly as typing it and Enter would: «sí» or «no» to a card, the label
-    /// of one of the model's options.
+    /// Sends this text as the user's message, exactly as typing it and Enter would: «sí» or «no» to a card, the phrase
+    /// of a dangerous card for its «Autorizar», the label of one of the model's options.
     Send(String),
-    /// Only gives the input the focus, for the user to type: «Otra respuesta», and «Escribir la frase» of a dangerous
-    /// card, whose phrase no key and no click ever writes.
+    /// Only gives the input the focus, for the user to type: «Otra respuesta».
     Focus,
 }
 

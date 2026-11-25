@@ -54,7 +54,7 @@ fn the_buttons_are_numbered_from_one_behind_a_ringed_planet_each_under_a_strip_o
         assert!(cap.style.add_modifier.contains(Modifier::BOLD));
     }
     // Two labels number 1 and 2 with no gap, and a fourth label has no button.
-    assert_eq!(text(&draw(&labels(&["Escribir la frase", "No"]), Pick::Open, 95, NIGHT).rows[1]), "─●─  1  Escribir la frase   ─●─  2  No");
+    assert_eq!(text(&draw(&labels(&["Autorizar", "No"]), Pick::Open, 95, NIGHT).rows[1]), "─●─  1  Autorizar   ─●─  2  No");
     let four = draw(&labels(&["a", "b", "c", "d"]), Pick::Open, 95, NIGHT);
     assert_eq!(text(&four.rows[1]), "─●─  1  a   ─●─  2  b   ─●─  3  c");
     assert!(draw(&labels(&[]), Pick::Open, 95, NIGHT).rows.is_empty(), "nothing to choose, nothing drawn");
@@ -81,7 +81,7 @@ fn every_colour_is_the_palettes_and_the_picture_is_the_same_every_frame() {
 
 #[test]
 fn no_row_is_wider_than_the_room_and_two_buttons_never_share_a_cell() {
-    let sets = [labels(&CARD), labels(&["Escribir la frase", "No"]), labels(&["Publicar la rama ahora mismo", "Esperar a que terminen todas las pruebas", "Cancelar"]), labels(&["x"])];
+    let sets = [labels(&CARD), labels(&["Autorizar", "No"]), labels(&["Publicar la rama ahora mismo", "Esperar a que terminen todas las pruebas", "Cancelar"]), labels(&["x"])];
     for set in &sets {
         for room in 0..=120 {
             let drawn = draw(set, Pick::Open, room, NIGHT);

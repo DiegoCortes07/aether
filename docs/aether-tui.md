@@ -3009,8 +3009,8 @@ question before it stores it, so nothing is decided while a turn runs):
   exactly as typing the word and Enter would (keys rule 18; the loop reads `Panel::question_keys` before every key).
   With any text typed, in command mode, with AltGr, or in navigation (where `y` copies the last reply), the letters are
   text.
-- Open, dangerous: «escribe la frase de confirmación AUTORIZO PELIGRO», then its selector, «1 Escribir la frase · 2
-  No». `y` is typed (the exact phrase is what authorizes it), `n` still answers «no». A plain «sí» typed to it leaves
+- Open, dangerous: «pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO», then its selector, «1 Autorizar · 2
+  No». `1` (or a click on it) sends the phrase, the user's own press; `y` is typed, `n` still answers «no». A plain «sí» typed to it leaves
   the question open in the engine, and the card opens again when that turn ends.
 - Expired (60 s): «la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres». No key answers it, the chat
   no longer says it waits for an answer (`asking` ends, so the state pill, `/clear` and typed writes agree), and the
@@ -3067,7 +3067,7 @@ behind a planet of its own colour (`tui/chat/selector.rs`):
 
 - An open confirmation card (`AetherEvent::Confirm`, `chat::Card::Keys`). The card keeps every word it had; the
   selector stands where its keys' hint was. An ordinary card: `1` «Sí», `2` «No», `3` «Otra respuesta». A dangerous
-  card: `1` «Escribir la frase», `2` «No», under the row that still names the phrase.
+  card: `1` «Autorizar» (sends the phrase), `2` «No», under the row that still names the phrase.
 - A final answer of the model that asks the user to decide, or recommends alternatives. The reply envelope has an
   optional `options` beside `say` (`aether::protocol::Reply`): `{"say":"…","options":["…","…"]}`, at most three short
   labels, the recommended one first. The instructions (`RULES`) keep it for «a decision that is genuinely theirs»,
@@ -3099,7 +3099,8 @@ to answer, and `parse_answer`, the dangerous-phrase rule, expiry, Esc, Ctrl+X an
 | --- | --- |
 | «Sí», «No» | sends «sí» or «no»: what `y` and `n` send, what typing the word and Enter sends |
 | an option of the model's | sends its label as the user's next message; it is drawn as what the user said |
-| «Otra respuesta», «Escribir la frase» | only gives the input the focus; nothing is sent or typed |
+| «Autorizar» (dangerous card) | the phrase `AUTORIZO PELIGRO`, exactly as typing it and Enter; the engine still checks it |
+| «Otra respuesta» | only gives the input the focus; nothing is sent or typed |
 
 No key and no click ever authorizes a dangerous action: its phrase is typed by the user.
 
@@ -3108,7 +3109,7 @@ No key and no click ever authorizes a dangerous action: its phrase is typed by t
   could. A digit with no button, or whose button is scrolled out of view, or with text already typed, in command mode
   or with AltGr, is typed text as before. In navigation, with no detail window open, the same digits choose too (a
   question is answered where the user is, as `y` and `n` are): «Sí», «No» and an option send and leave the user in
-  the radar, «Otra respuesta» and «Escribir la frase» take them to the input. There a digit with no button on screen
+  the radar, «Otra respuesta» takes them to the input. There a digit with no button on screen
   (`4`, `0`, `3` of a two-button selector, a button scrolled out of view) still opens its detail window, and `1`–`3`
   open theirs again once the selector closes. `y` and `n` still answer a card, wherever the view is.
 - Mouse (mouse rule 4, `mouse::act_choosing`): a left click on a button chooses it, whatever the focus, with a

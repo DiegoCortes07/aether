@@ -43,9 +43,9 @@ pub(super) const MAX_BUTTONS: usize = crate::aether::protocol::MAX_OPTIONS;
 /// The answers of an ordinary confirmation card (chat-decision-selector S1a). The first two answer it as typing «sí»
 /// and «no» does; the third only gives the input the focus.
 pub(super) const CARD_PLAIN: [&str; 3] = ["Sí", "No", "Otra respuesta"];
-/// The answers of a dangerous card: its phrase is still typed (the button only gives the input the focus, since no key
-/// and no click ever authorizes a dangerous action), and «No».
-pub(super) const CARD_DANGER: [&str; 2] = ["Escribir la frase", "No"];
+/// The answers of a dangerous card: «Autorizar» sends the phrase the engine requires, as typing it would (only the
+/// user's own press of that button or the typed phrase authorizes a dangerous action, never «sí» or `y`), and «No».
+pub(super) const CARD_DANGER: [&str; 2] = ["Autorizar", "No"];
 
 /// How the buttons of a selector are lit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -2940,12 +2940,17 @@ fn a_digit_on_an_empty_input_chooses_that_button_of_the_open_selector() {
     let mut s = typing();
     s.choices = vec![Some(Choice::Send("Publicar ahora".into())), Some(Choice::Send("Esperar a las pruebas".into()))];
     assert_eq!(s.handle(ch('2')), Action::Submit("Esperar a las pruebas".into()));
-    // A dangerous card: `1` («Escribir la frase») never sends anything, `2` says «no».
+    // A dangerous card: `1` («Autorizar») sends its phrase, as typing it and Enter would; `2` says «no»; `y`, the yes
+    // of an ordinary card, authorizes nothing and is typed.
+    let phrase = crate::assistant::policy::MAX_PHRASE;
     let mut s = typing();
-    s.choices = vec![Some(Choice::Focus), Some(Choice::Send("no".into()))];
-    assert_eq!(s.handle(ch('1')), Action::FocusInput);
-    assert!(s.input.is_empty(), "the phrase is typed by the user, never by a key");
+    s.question = Question::Danger;
+    s.choices = vec![Some(Choice::Send(phrase.into())), Some(Choice::Send("no".into()))];
+    assert_eq!(s.handle(ch('1')), Action::Submit(phrase.into()));
+    assert!(s.input.is_empty());
     assert_eq!(s.handle(ch('2')), Action::Submit("no".into()));
+    assert!(!matches!(s.handle(ch('y')), Action::Submit(_)));
+    assert_eq!(s.input, "y", "a dangerous card never takes `y` for a yes");
 }
 
 #[test]

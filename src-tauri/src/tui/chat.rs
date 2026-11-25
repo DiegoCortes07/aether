@@ -41,15 +41,17 @@
 //! (`assistant::policy::MAX_PHRASE`). Anything else cancels the question and is taken as a new message. The question
 //! lasts 60 s in AETHER's memory. The newest card says how it is answered now (`Card`, terminal-manager S14): while the
 //! engine still holds it and no turn runs, `y` on an empty input answers «sí» and `n` «no» (`keys` rule 18; a
-//! dangerous one takes only `n`, its phrase is typed); once it expired the card says so and no key answers it; a
+//! dangerous one takes only `n`: its phrase is typed, or sent by its first button); once it expired the card says so and no key answers it; a
 //! cancelled or replaced card keeps only what it asked.
 //!
 //! The selector (chat-decision-selector; `selector.rs` draws it). What needs the user's decision is a row of numbered
 //! buttons inside the conversation, under a strip of sky, each behind a planet of its own colour. It has two sources:
 //!
 //! - An open card (`Card::Keys`), where its keys' hint was: «Sí», «No» and «Otra respuesta»; for a dangerous card
-//!   «Escribir la frase» and «No», under the row that still names its phrase. «Sí» and «No» send what `y` and `n` send;
-//!   the other two only give the input the focus: no key and no click ever authorizes a dangerous action.
+//!   «Autorizar» and «No», under the row that still names its phrase. «Sí» and «No» send what `y` and `n` send;
+//!   «Autorizar» sends the dangerous card's phrase, which the engine still requires: the user's own press of that
+//!   button (its digit or a click) or the typed phrase authorizes a dangerous action, and nothing else does. «Otra
+//!   respuesta» only gives the input the focus.
 //! - The options a final answer of the model leaves to the user (`AetherEvent::Options`, `Entry::Options`): at most three
 //!   labels, drawn right under the answer they belong to. Choosing one sends its label as the user's next message.
 //!
@@ -152,8 +154,8 @@ const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 const HAZARD: &str = "▞";
 /// What follows the chip of a tool that failed; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
-/// What an open dangerous card says above its selector: its phrase is typed, whatever button is chosen.
-const CARD_PHRASE: &str = "escribe la frase de confirmación";
+/// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
+const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
 /// What an expired card says instead of how to answer it.
 const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
 /// The head of the queue rows (S14).
@@ -1028,7 +1030,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
         // Open: the selector under these rows is how it is answered (chat-decision-selector S1a). A dangerous card
-        // still names the phrase its first button asks the user to type.
+        // still names the phrase its first button sends, for whoever would rather type it.
         (Card::Keys, true) => None,
         (Card::Keys, false) => Some(format!("{CARD_PHRASE} {MAX_PHRASE}")),
         (Card::Expired, _) => None,
