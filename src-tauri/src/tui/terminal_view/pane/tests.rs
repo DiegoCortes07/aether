@@ -145,7 +145,7 @@ fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], sn
         }
         let id = request["id"].as_str().unwrap_or_default().to_owned();
         let result = match op.as_str() {
-            "hello" => json!({"pid":42}),
+            "hello" => json!({"pid":42, "version": PROTOCOL_VERSION}),
             "list" => serde_json::to_value(sessions).unwrap(),
             "attach" => {
                 let snapshot = snapshots.get(&id).cloned().unwrap_or_default();

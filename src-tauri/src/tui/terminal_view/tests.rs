@@ -192,7 +192,7 @@ fn existing_id_streams_input_detaches_reopens_snapshot_and_observes_exit_without
                 seen.lock().unwrap().push(op.to_string());
                 if op != "hello" && op != "list" { assert_eq!(request["id"], "exact-host-id"); }
                 let result = match op {
-                    "hello" => json!({"pid":42}),
+                    "hello" => json!({"pid":42, "version": PROTOCOL_VERSION}),
                     "list" => json!([{"id":"exact-host-id", "program":"test-shell", "title":"fixture", "cwd":"C:\\fixture", "linkedSessionId":null, "startedMs":1, "alive":true, "exitCode":null}]),
                     "attach" => {
                         writeln!(stream, "{}", json!({"ev":"snapshot", "id":"exact-host-id", "data":base64::encode(&history)})).unwrap();
@@ -277,7 +277,7 @@ fn protocol_view_admission_ignores_foreign_output_and_exit_but_keeps_own_events_
         reader.read_line(&mut line).unwrap();
         let hello: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(hello["op"], "hello");
-        writeln!(stream, "{}", json!({"rid":hello["rid"],"ok":true,"result":{"pid":42}})).unwrap();
+        writeln!(stream, "{}", json!({"rid":hello["rid"],"ok":true,"result":{"pid":42,"version":PROTOCOL_VERSION}})).unwrap();
         line.clear();
         reader.read_line(&mut line).unwrap();
         let request: Value = serde_json::from_str(&line).unwrap();
