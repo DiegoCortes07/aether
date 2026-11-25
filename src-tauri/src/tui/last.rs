@@ -314,10 +314,16 @@ pub(super) fn files(events: &[AgentEvent], session: &str) -> Vec<String> {
 pub(super) fn modified(events: &[AgentEvent], session: &str) -> Vec<Modified> {
     use crate::assistant::{base_name, classify_file_tool, split_detail_path};
     let mut seen = std::collections::HashSet::new();
+    // The details already read: a session edits the same few files again and again, and the same detail names the
+    // same path, which is listed once, so it is not read a second time.
+    let mut read = std::collections::HashSet::new();
     let mut paths: Vec<(String, (Option<u32>, Option<u32>))> = Vec::new();
     for e in events.iter().rev().filter(|e| e.session_id == session) {
         let modifies = e.tool.as_deref().is_some_and(|t| classify_file_tool(t) == Some("modified"));
         if !modifies || e.status == Some(crate::model::Status::Error) {
+            continue;
+        }
+        if e.detail.as_deref().is_some_and(|detail| !read.insert(detail)) {
             continue;
         }
         let clean = e.detail.as_deref().map(sanitize);

@@ -1087,3 +1087,61 @@ fn effort_levels_are_said_in_words_on_the_card_and_an_unknown_one_as_it_came() {
         assert_eq!(super::effort_words(level), said);
     }
 }
+
+/// The rows kept between frames (`Laid`, tui-performance-five-agents S4) are the rows a log laid out for the first time
+/// draws: after every change of the conversation (an answer that grows, a tool that opens its detail, a card that is
+/// asked, expires and closes, two entries that say the same), at any width and anywhere in the scroll; and they never
+/// outnumber the entries of the log.
+#[test]
+fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
+    let tool = |ok| AetherEvent::Tool { tool: "read_file".into(), ok, summary: "src/tui/chat.rs".into() };
+    let steps: Vec<Box<dyn Fn(&mut Log)>> = vec![
+        Box::new(|log| log.push(Entry::User("¿qué hizo el agente?".into()))),
+        Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "Está **ejecutando** ".into() }); }),
+        Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "los tests con `cargo test`".into() }); }),
+        Box::new(move |log| { log.apply(&tool(true)); }),
+        Box::new(|log| { log.toggle_tool_detail(); }),
+        Box::new(|log| { log.apply(&say("# Estado\nEstá **ejecutando** los tests:\n\n```rust\nlet n = 1;\n```\n\n- uno\n- dos", true)); }),
+        Box::new(|log| { log.apply(&AetherEvent::Options { options: vec!["sí, sigue".into(), "no, para".into()] }); }),
+        Box::new(|log| log.push(Entry::User("igual".into()))),
+        Box::new(|log| log.push(Entry::User("igual".into()))),
+        Box::new(|log| { log.apply(&card_with_parts(&["borra la rama"], "¿lo hago?")); }),
+        Box::new(|log| { log.set_card(Card::Keys); }),
+        Box::new(|log| { log.set_card(Card::Expired); }),
+        Box::new(|log| { log.set_card(Card::Closed); }),
+        Box::new(move |log| { log.apply(&tool(false)); }),
+        Box::new(|log| log.push(Entry::Notice("una nota".into()))),
+        Box::new(|log| { log.apply(&AetherEvent::Cleared); }),
+        Box::new(|log| log.push(Entry::User("otra conversación".into()))),
+    ];
+    // One log is drawn after every step, as the frames draw it; the other is built again for each comparison and has
+    // never been drawn before it.
+    let mut warm = Log::default();
+    for (done, step) in steps.iter().enumerate() {
+        step(&mut warm);
+        let mut cold = Log::default();
+        steps[..=done].iter().for_each(|step| step(&mut cold));
+        for width in [60, 24, 60] {
+            assert_eq!(drawn(&warm, width), drawn(&cold, width), "step {done}, width {width}: the whole conversation and its buttons");
+            let kept: usize = warm.laid.borrow().slots.values().map(Vec::len).sum();
+            assert!(kept <= warm.entries.len(), "step {done}: {kept} kept rows for {} entries", warm.entries.len());
+            assert_eq!(window(&warm, width, 4, 2), window(&cold, width, 4, 2), "step {done}, width {width}: a view scrolled up");
+        }
+    }
+}
+
+/// Should no walk over the whole log come while the log changes (a view that only asks for its last rows), the rows
+/// kept between frames start again rather than grow: they never pass `LAID_MAX`.
+#[test]
+fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() {
+    let mut log = Log::default();
+    log.push(Entry::User("una pregunta larga ".repeat(20)));
+    for n in 0..2 * LAID_MAX + 10 {
+        // The answer grows by a word: its entry is another one for the kept rows, and two rows of it fill the view.
+        log.apply(&AetherEvent::SayDelta { text: format!("palabra{n} ") });
+        let rows = window(&log, 40, 2, 0);
+        assert!(n < 20 || rows.len() == 2, "the view shows the end of the answer");
+        let kept: usize = log.laid.borrow().slots.values().map(Vec::len).sum();
+        assert!(kept <= LAID_MAX && kept == log.laid.borrow().kept, "{kept} kept rows after {n} changes");
+    }
+}

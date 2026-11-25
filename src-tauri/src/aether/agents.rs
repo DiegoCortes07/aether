@@ -8,7 +8,7 @@ use crate::assistant::{self, clean, fmt_utc};
 use crate::model::{normalize_agent_id, AgentEvent, Kind, Status};
 use crate::persistence::{agent_digest::AgentDigestRow, MissionBrief};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +60,19 @@ pub(super) struct Query<'a> {
 #[derive(Clone)]
 enum Brief { Text(String), NotCaptured }
 
-struct Cmd { call: Option<String>, command: Option<String>, status: Option<Status> }
+/// A shell command of a stream: `raw` is its text as the event carried it, cleaned only when it is reported (`command`).
+struct Cmd { call: Option<String>, raw: Option<String>, status: Option<Status> }
+
+impl Cmd {
+    /// The command as it is reported; `None` when capture kept no text for it.
+    fn command(&self) -> Option<String> {
+        self.raw.as_deref().map(|d| clean(d, 160)).filter(|d| !d.is_empty())
+    }
+}
+
+/// Tool events and messages a stream keeps for the terminal (`Act::activity`, `Act::messages`): the newest ones.
+const KEPT_ACTIVITY: usize = 24;
+const KEPT_MESSAGES: usize = 6;
 
 /// A tool call that started and has not ended: its call id, the tool and its detail, both already cleaned.
 struct Open { call: Option<String>, tool: String, detail: String }
@@ -112,24 +124,38 @@ fn activity_detail(e: &AgentEvent) -> Option<String> {
     args.get("cmd").or_else(|| args.get("command")).and_then(Value::as_str).map(|s| clean(s, 160))
 }
 
+/// What a stream did, from its events in time order. Cleaning a text redacts it, which costs far more than reading the
+/// event, and a long session has thousands of events of which only the newest tool calls, messages and the calls still
+/// open are reported: the pass over the events keeps the events themselves, and only what survives it is cleaned.
 fn act(events: &[&AgentEvent]) -> Act {
+    let tool_of = |e: &AgentEvent| clean(e.tool.as_deref().unwrap_or("tool"), 40);
     let mut a = Act { first_ts: events.first().map_or(0, |e| e.ts), ..Act::default() };
+    let mut activity: VecDeque<&AgentEvent> = VecDeque::with_capacity(KEPT_ACTIVITY + 1);
+    let mut messages: VecDeque<&AgentEvent> = VecDeque::with_capacity(KEPT_MESSAGES + 1);
+    // The tool starts not ended yet, oldest first.
+    let mut open: Vec<&AgentEvent> = Vec::new();
+    // The files of the edits as the events name them, each once, in the order they first appear.
+    let (mut edited, mut edited_once): (Vec<&str>, HashSet<&str>) = (Vec::new(), HashSet::new());
+    // Where the newest shell command of each call id is in `a.cmds`: its end finds it without walking them all.
+    let mut cmd_of: HashMap<&str, usize> = HashMap::new();
+    // The model of the newest event that names one.
+    let mut model: Option<&String> = None;
     for e in events {
         a.first_ts = a.first_ts.min(e.ts);
         a.last_ts = a.last_ts.max(e.ts);
-        if e.model.is_some() { a.model = e.model.clone(); }
+        if e.model.is_some() { model = e.model.as_ref(); }
         if a.label.is_none() { a.label = e.actor.clone(); }
         let tool = e.tool.as_deref().unwrap_or("tool");
         if matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) {
-            a.activity.push(Activity { ts: e.ts, tool: clean(tool, 40), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) });
-            if a.activity.len() > 24 { a.activity.remove(0); }
+            activity.push_back(e);
+            if activity.len() > KEPT_ACTIVITY { activity.pop_front(); }
         }
         if e.kind == Kind::Message {
-            a.messages.push(Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) });
-            if a.messages.len() > 6 { a.messages.remove(0); }
+            messages.push_back(e);
+            if messages.len() > KEPT_MESSAGES { messages.pop_front(); }
         }
         match e.kind {
-            Kind::SessionEnd | Kind::SubagentEnd => { a.ended = Some(e.status); a.open.clear(); }
+            Kind::SessionEnd | Kind::SubagentEnd => { a.ended = Some(e.status); open.clear(); }
             Kind::Prompt => {
                 a.ended = None;
                 a.errored = false;
@@ -152,25 +178,39 @@ fn act(events: &[&AgentEvent]) -> Act {
                 a.ended = None;
                 a.errored = false;
                 let detail = e.detail.as_deref().unwrap_or("");
-                a.open.push(Open { call: e.call_id.clone(), tool: clean(tool, 40), detail: clean(detail, 120) });
+                open.push(e);
                 if is_shell(tool) {
-                    a.cmds.push(Cmd { call: e.call_id.clone(), command: e.detail.as_deref().map(|d| clean(d, 160)).filter(|d| !d.is_empty()), status: None });
-                } else if is_edit(tool) && !detail.is_empty() {
-                    let file = clean(detail, 140);
-                    if !a.files.contains(&file) { a.files.push(file); }
+                    if let Some(call) = e.call_id.as_deref() { cmd_of.insert(call, a.cmds.len()); }
+                    a.cmds.push(Cmd { call: e.call_id.clone(), raw: e.detail.clone(), status: None });
+                } else if is_edit(tool) && !detail.is_empty() && edited_once.insert(detail) {
+                    edited.push(detail);
                 }
             }
             Kind::ToolEnd => {
-                match e.call_id.as_ref().and_then(|c| a.open.iter().rposition(|o| o.call.as_ref() == Some(c))) {
-                    Some(i) => { a.open.remove(i); }
-                    None => { a.open.pop(); }
+                match e.call_id.as_ref().and_then(|c| open.iter().rposition(|o| o.call_id.as_ref() == Some(c))) {
+                    Some(i) => { open.remove(i); }
+                    None => { open.pop(); }
                 }
-                if let Some(c) = e.call_id.as_ref().and_then(|id| a.cmds.iter_mut().rev().find(|c| c.call.as_ref() == Some(id))) { c.status = e.status; }
+                if let Some(at) = e.call_id.as_deref().and_then(|id| cmd_of.get(id)) { a.cmds[*at].status = e.status; }
             }
-            Kind::TurnEnd => a.open.clear(),
+            Kind::TurnEnd => open.clear(),
             Kind::Error => a.errored = true,
             _ => {}
         }
+    }
+    a.model = model.cloned();
+    a.activity = activity.into_iter()
+        .map(|e| Activity { ts: e.ts, tool: tool_of(e), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) })
+        .collect();
+    a.messages = messages.into_iter()
+        .map(|e| Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) })
+        .collect();
+    a.open = open.into_iter()
+        .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(e.detail.as_deref().unwrap_or(""), 120) })
+        .collect();
+    // Two names may clean to the same text: the list still holds each once.
+    for file in edited.into_iter().map(|detail| clean(detail, 140)) {
+        if !a.files.contains(&file) { a.files.push(file); }
     }
     a
 }
@@ -229,7 +269,7 @@ fn commands(a: &Act, rows: &[&AgentDigestRow], keep: usize) -> Vec<Value> {
     };
     let from_events: Vec<Value> = latest(a, keep).map(|c| {
         let (code, text) = result(c.call.as_ref(), c.status);
-        json!({"command": c.command.clone().unwrap_or_else(|| "(no capturado)".into()), "exitCode": code, "result": text})
+        json!({"command": c.command().unwrap_or_else(|| "(no capturado)".into()), "exitCode": code, "result": text})
     }).collect();
     if !from_events.is_empty() { return from_events; }
     // No command event in the window: the digest still holds what was extracted earlier.
@@ -293,22 +333,74 @@ fn motive(a: &Act, project: Option<&str>, missions: &[MissionBrief], absent: &'s
     Motive { objective, status, why, mission }
 }
 
-/// What the `Task` call that started a Claude sub-agent said, linked only when its response names the actor.
-fn linked_brief(parent: &[&AgentEvent], actor_id: &str) -> (Option<Brief>, bool) {
-    let launches: Vec<&&AgentEvent> = parent.iter().filter(|e| e.kind == Kind::ToolStart && e.actor_id.is_none() && launches_subagent(e.tool.as_deref().unwrap_or(""))).collect();
-    let content = |e: &AgentEvent| e.text.is_some() || e.detail.is_some();
-    let linked = parent.iter().find(|e| e.kind == Kind::ToolEnd && e.actor_id.is_none() && launches_subagent(e.tool.as_deref().unwrap_or(""))
-        && e.text.as_deref().and_then(response_agent_id).is_some_and(|id| id == normalize_agent_id(actor_id)));
-    if let Some(end) = linked {
-        let start = launches.iter().find(|s| s.call_id.is_some() && s.call_id == end.call_id);
-        return (Some(match start {
-            Some(s) if content(s) => Brief::Text(clean(&brief_text(s), BRIEF_CHARS)),
-            _ => Brief::NotCaptured,
-        }), true);
+/// The sub-agents that live inside one session (Claude hooks and transcripts), read from the session's events, in time
+/// order, in one pass: who they are, the events each produced, the start and end marks the parent's stream carries for
+/// each, and the parent's launch calls with the sub-agent each response names. Asked per sub-agent instead, the same
+/// answers walked the whole session, and parsed every launch response, once for each of them.
+struct Actors<'a> {
+    /// Their ids, in the order they first appear.
+    ids: Vec<String>,
+    own: HashMap<String, Vec<&'a AgentEvent>>,
+    marks: HashMap<String, Vec<&'a AgentEvent>>,
+    /// The parent's own calls that launch a sub-agent, oldest first.
+    launches: Vec<&'a AgentEvent>,
+    /// The oldest launch response that names each sub-agent (`response_agent_id`).
+    answers: HashMap<String, &'a AgentEvent>,
+}
+
+/// Whether capture kept what a launch call said.
+fn has_content(e: &AgentEvent) -> bool { e.text.is_some() || e.detail.is_some() }
+
+impl<'a> Actors<'a> {
+    fn index(evs: &[&'a AgentEvent]) -> Self {
+        let mut actors = Actors { ids: Vec::new(), own: HashMap::new(), marks: HashMap::new(), launches: Vec::new(), answers: HashMap::new() };
+        for e in evs.iter().copied() {
+            let id = match (e.actor_id.as_deref(), e.kind) {
+                (Some(id), _) => Some(normalize_agent_id(id)),
+                (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
+                _ => None,
+            };
+            if let Some(id) = id {
+                if !actors.own.contains_key(&id) && !actors.marks.contains_key(&id) { actors.ids.push(id.clone()); }
+                // What a sub-agent produced carries its id; its marks are the parent's own events.
+                let stream = if e.actor_id.is_some() { &mut actors.own } else { &mut actors.marks };
+                stream.entry(id).or_default().push(e);
+            }
+            if e.actor_id.is_none() && matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) && launches_subagent(e.tool.as_deref().unwrap_or("")) {
+                if e.kind == Kind::ToolStart {
+                    actors.launches.push(e);
+                } else if let Some(named) = e.text.as_deref().and_then(response_agent_id) {
+                    actors.answers.entry(named).or_insert(e);
+                }
+            }
+        }
+        actors
     }
-    // Capture off leaves no text to link by; the launches themselves prove a brief was given.
-    let capture_off = !launches.is_empty() && launches.iter().all(|s| !content(s));
-    (capture_off.then_some(Brief::NotCaptured), false)
+
+    /// What one sub-agent did: its own events, plus the start and end marks its parent's stream carries for it.
+    fn act(&self, id: &str) -> Act {
+        let mut a = act(self.own.get(id).map_or(&[][..], Vec::as_slice));
+        for m in self.marks.get(id).into_iter().flatten() {
+            if m.kind == Kind::SubagentStart { a.first_ts = if a.first_ts == 0 { m.ts } else { a.first_ts.min(m.ts) }; if a.label.is_none() { a.label = m.tool.clone(); } }
+            if m.kind == Kind::SubagentEnd { a.ended = Some(m.status); a.last_ts = a.last_ts.max(m.ts); }
+            a.last_ts = a.last_ts.max(m.ts);
+        }
+        a
+    }
+
+    /// What the `Task` call that started a sub-agent said, linked only when its response names the actor.
+    fn brief(&self, id: &str) -> Option<Brief> {
+        if let Some(end) = self.answers.get(&normalize_agent_id(id)) {
+            let start = self.launches.iter().find(|s| s.call_id.is_some() && s.call_id == end.call_id);
+            return Some(match start {
+                Some(s) if has_content(s) => Brief::Text(clean(&brief_text(s), BRIEF_CHARS)),
+                _ => Brief::NotCaptured,
+            });
+        }
+        // Capture off leaves no text to link by; the launches themselves prove a brief was given.
+        let capture_off = !self.launches.is_empty() && self.launches.iter().all(|s| !has_content(s));
+        capture_off.then_some(Brief::NotCaptured)
+    }
 }
 
 /// The `agentId` a Task response names, read as JSON and compared whole: a response that merely mentions another id in its
@@ -361,33 +453,6 @@ fn timing(a: &Act, state: &str) -> (Value, Value) {
 /// The events of a session that are its own: all of them for a child, the ones no sub-agent produced for anything else.
 fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none()).collect() }
-}
-
-/// The ids of the sub-agents that live inside a session, in the order they first appear.
-fn actor_ids(evs: &[&AgentEvent]) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for e in evs {
-        let id = match (e.actor_id.as_deref(), e.kind) {
-            (Some(id), _) => Some(normalize_agent_id(id)),
-            (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
-            _ => None,
-        };
-        if let Some(id) = id.filter(|i| !ids.contains(i)) { ids.push(id); }
-    }
-    ids
-}
-
-/// What one in-session sub-agent did: its own events, plus the start and end marks its parent's stream carries for it.
-fn actor_act(evs: &[&AgentEvent], parent: &[&AgentEvent], id: &str) -> Act {
-    let own: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id)).collect();
-    let marks: Vec<&&AgentEvent> = parent.iter().filter(|e| matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd) && e.call_id.as_deref().map(normalize_agent_id).as_deref() == Some(id)).collect();
-    let mut a = act(&own);
-    for m in &marks {
-        if m.kind == Kind::SubagentStart { a.first_ts = if a.first_ts == 0 { m.ts } else { a.first_ts.min(m.ts) }; if a.label.is_none() { a.label = m.tool.clone(); } }
-        if m.kind == Kind::SubagentEnd { a.ended = Some(m.status); a.last_ts = a.last_ts.max(m.ts); }
-        a.last_ts = a.last_ts.max(m.ts);
-    }
-    a
 }
 
 impl<'a> Ctx<'a> {
@@ -476,10 +541,10 @@ impl<'a> Ctx<'a> {
 
     /// Sub-agents that live inside their orchestrator's session (Claude hooks and transcripts).
     fn actors(&self, evs: &[&AgentEvent], stored: &[AgentDigestRow]) -> Vec<Value> {
-        let parent: Vec<&AgentEvent> = evs.iter().copied().filter(|e| e.actor_id.is_none()).collect();
-        actor_ids(evs).iter().map(|id| {
-            let a = actor_act(evs, &parent, id);
-            let (linked, _) = linked_brief(&parent, id);
+        let actors = Actors::index(evs);
+        actors.ids.iter().map(|id| {
+            let a = actors.act(id);
+            let linked = actors.brief(id);
             let (objective, status) = match &linked { Some(b) => brief_fields(Some(b), NO_LINK), None => (Value::Null, NO_LINK) };
             let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id.as_str())).collect();
             let st = state(&a, self.now);
@@ -533,7 +598,7 @@ pub(crate) struct Message {
 }
 
 /// One sub-agent, with the fields `agent_status` reports for it and decided by the same helpers (`act`, `state`,
-/// `executing`, `linked_brief`), so the terminal and AETHER never disagree about it.
+/// `executing`, `Actors::brief`), so the terminal and AETHER never disagree about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubAgent {
     pub(crate) id: String,
@@ -609,7 +674,7 @@ fn captured(brief: Option<&Brief>) -> Option<String> {
 
 fn seen_commands(a: &Act) -> Vec<Command> {
     latest(a, SEEN_COMMANDS)
-        .map(|c| Command { command: c.command.clone(), ok: verdict(c.status), running: c.call.is_some() && a.open.iter().any(|o| o.call == c.call) })
+        .map(|c| Command { command: c.command(), ok: verdict(c.status), running: c.call.is_some() && a.open.iter().any(|o| o.call == c.call) })
         .collect()
 }
 
@@ -656,10 +721,10 @@ impl Ctx<'_> {
 
     /// `actors`, typed.
     fn actors_seen(&self, evs: &[&AgentEvent]) -> Vec<SubAgent> {
-        let parent = own_events(false, evs);
-        actor_ids(evs).iter().map(|id| {
-            let a = actor_act(evs, &parent, id);
-            let (linked, _) = linked_brief(&parent, id);
+        let actors = Actors::index(evs);
+        actors.ids.iter().map(|id| {
+            let a = actors.act(id);
+            let linked = actors.brief(id);
             seen(clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())
         }).collect()
     }
