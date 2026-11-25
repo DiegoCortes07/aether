@@ -718,6 +718,7 @@ impl Aether {
             launch: launch_opts,
             recommended: None,
             in_words: false,
+            motive: None,
         };
         let op = ResolveConflictsOp {
             repo: checkout,
@@ -1517,6 +1518,7 @@ mod tests {
                 launch: LaunchOptions::default(),
                 recommended: None,
                 in_words: false,
+                motive: None,
             },
         }));
         let err = h.aether.run_op(&op, false).unwrap_err();
