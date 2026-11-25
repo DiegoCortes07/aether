@@ -427,6 +427,34 @@ fn any_existing_local_folder_the_user_names_can_start_an_agent_but_only_after_th
 }
 
 #[test]
+fn a_start_refused_for_its_folder_says_which_path_it_checked_and_why() {
+    // «No está disponible» alone hid what was checked: a misspelled folder (`Documents` for `Documentos`) and an
+    // existing one named as `\\?\C:\...` were refused with the same words, while the folder could be read.
+    let w = world();
+    let reg = Registry::new();
+    let named = dir();
+    let refused = |folder: &str| {
+        let err = reg.issue(&raw("term_spawn", folder, "claude"), &w, &[], NOW).unwrap_err();
+        assert_eq!(err.code, "action_invalid", "{folder}");
+        err.message
+    };
+    let missing = std::path::Path::new(&named).join("Documents").to_string_lossy().into_owned();
+    assert_eq!(refused(&missing), format!("La carpeta del proyecto no está disponible en este equipo: no existe «{missing}»"));
+    assert_eq!(refused("\\\\server\\share\\x"), "La carpeta del proyecto no está disponible en este equipo: «\\\\server\\share\\x» es una ruta de red o de dispositivo");
+    assert_eq!(refused("\\\\.\\C:\\x"), "La carpeta del proyecto no está disponible en este equipo: «\\\\.\\C:\\x» es una ruta de red o de dispositivo");
+    if cfg!(windows) {
+        // The `\\?\` form of an existing local folder is still refused (the host takes only `X:\...`), and the
+        // refusal gives the usual form; a network share in that form stays a network path.
+        assert_eq!(refused(&format!("\\\\?\\{named}")), format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{named}», para iniciar el agente ahí"));
+        assert_eq!(refused("\\\\?\\UNC\\server\\share"), "La carpeta del proyecto no está disponible en este equipo: «\\\\?\\UNC\\server\\share» es una ruta de red o de dispositivo");
+    }
+    // Named the usual way, the same folder starts after the yes, as before.
+    assert_eq!(reg.issue(&raw("term_spawn", &named, "claude"), &w, &[], NOW).unwrap().proposal.target_session, named);
+    assert!(w.log().is_empty(), "nothing started before the yes");
+    let _ = std::fs::remove_dir_all(named);
+}
+
+#[test]
 fn invisible_and_direction_changing_characters_cannot_make_the_card_differ_from_what_is_typed() {
     let w = world();
     let reg = Registry::new();

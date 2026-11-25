@@ -243,15 +243,34 @@ fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roo
     }
     let path = path.trim();
     if path.is_empty() { return Err(invalid("Falta la carpeta donde iniciar el agente")); }
-    if is_network_path(path) { return Err(invalid(FOLDER_UNAVAILABLE)); }
+    if let Some(local) = verbatim_drive(path) {
+        return Err(invalid(&format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{}», para iniciar el agente ahí", clean(local, 200))));
+    }
+    if is_network_path(path) { return Err(unavailable(path)); }
     let folder = std::path::Path::new(path);
     // What the card shows is what is used: no `..` to resolve and no character that renders differently.
     let hidden = path.chars().any(|c| c.is_control() || is_invisible(c));
     if hidden || !folder.is_absolute() || folder.components().any(|c| c == std::path::Component::ParentDir) {
         return Err(invalid("Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí"));
     }
-    if !folder.is_dir() { return Err(invalid(FOLDER_UNAVAILABLE)); }
+    if !folder.is_dir() { return Err(unavailable(path)); }
     Ok((path.to_owned(), true))
+}
+
+/// The rest of `path` when it names a local drive with the `\\?\` prefix (`\\?\C:\...`): a local folder, but not in
+/// the form the host takes, so it is refused with the usual form instead of being called a network path.
+fn verbatim_drive(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix("//?/"))?;
+    let b = rest.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')).then_some(rest)
+}
+
+/// A start refused for its folder: the path that was checked and why (a network or device path, or a folder this
+/// computer does not have), so a misspelled folder shows instead of reading as a fault of the folder that exists.
+fn unavailable(path: &str) -> AssistantError {
+    let shown = clean(path.trim(), 200);
+    let why = if is_network_path(path) { format!("«{shown}» es una ruta de red o de dispositivo") } else { format!("no existe «{shown}»") };
+    invalid(&format!("{FOLDER_UNAVAILABLE}: {why}"))
 }
 
 /// Whether `path` is one of the working roots itself (the same folder, however it is spelled).
@@ -416,7 +435,7 @@ fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roo
     let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
     let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
     let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots, approved)?;
-    if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(invalid(FOLDER_UNAVAILABLE)); }
+    if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(unavailable(&cwd)); }
     let label = format!("{}{} · {}", clean(&program.label, 40), launch::describe(&chosen), clean(&cwd, 200));
     Ok((Proposal { title: clean(&visible(&raw.title), 120), target_session: cwd, action: ACTION_SPAWN.into(), payload: program.id.clone(), explanation: clean(&visible(&raw.explanation), 600), launch: chosen }, label, elsewhere))
 }
