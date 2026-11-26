@@ -353,7 +353,7 @@ fn merge_and_discard_are_typed_commands_only_the_model_can_neither_run_nor_propo
         // The model's tool table does not know them.
         let model = r.aether.run_tool(&Call { tool: tool.into(), args: serde_json::json!({ "mission": "m7" }) }, 4_000);
         assert!(matches!(&model, ToolOutcome::Result(text) if text.starts_with("refused: unknown tool")), "{tool}");
-        // And a model's desktop proposal gets no token for them.
+        // And a proposal from the model gets no token for them.
         let raw = RawProposal { title: "x".into(), target_session: format!("t-{hosted}"), action: tool.into(), payload: "m7".into(), explanation: String::new(), launch: LaunchOptions::default() };
         let (issued, _, auto) = r.aether.assistant.propose_with(&raw, None, false);
         assert!(issued.is_none() && auto.is_none(), "{tool}");

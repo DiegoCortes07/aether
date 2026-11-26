@@ -85,7 +85,7 @@ fn working(state: &'static str) -> Panel {
         tx.send(event).unwrap();
     }
     panel.poll();
-    panel.set_frame(49);
+    panel.set_frame(121);
     std::mem::forget(tx);
     panel.with_memory_state("available")
 }

@@ -2,7 +2,7 @@
 //!
 //! Composes only `capture::start`, one shared `EventStore`/`UsageStore` and `Memory`. The
 //! observation sink stores each event, notes it for Gentle origin routing and calls
-//! `Memory::observe`. There is no Tauri emit, notifier, away log, monitor, verification
+//! `Memory::observe`. There is no UI emit, notifier, away log, monitor, verification
 //! scheduler or Jarvis/AETHER/Backend (decision D6).
 //!
 //! Workers: collector, Claude transcript tailer, Pi watcher, AGY and Codex watchers, and the
@@ -11,7 +11,7 @@
 //! `capture::Inputs::offline = true` leaves out the OpenCode watcher (CLI poller). The AGY, Codex
 //! and Claude OAuth usage pollers (credentials/network) are started apart, through
 //! `capture::start_usage`, when `Config::usage_pollers` holds: the observer is what the TUI mirrors,
-//! so it reads the quotas (S21; `Config::desktop` turns them on, tests leave them off). An OAuth
+//! so it reads the quotas (S21; `Config::standard` turns them on, tests leave them off). An OAuth
 //! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
 //! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
 use super::api::{HostFacts, HostStatus};
@@ -25,11 +25,10 @@ use crate::persistence::Memory;
 use crate::store::EventStore;
 use crate::usage::{ClaudeUsageStatus, OauthStatus, UsageStore};
 use crate::{agy_watcher, codex_watcher, collector, pi_watcher, tailer};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The desktop's event retention (`lib.rs` `RING_CAPACITY`), so clients see the same window.
+/// The observer's event retention; the TUI mirror keeps the same capacity, so clients see the same window.
 const EVENT_CAPACITY: usize = 5000;
 
 pub(crate) struct Config {
@@ -41,8 +40,8 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    /// The desktop's own collector address, source roots and text flag (always on in `lib.rs`).
-    pub fn desktop() -> Self {
+    /// The real collector address and source roots, with text capture and the usage pollers on.
+    pub fn standard() -> Self {
         Self {
             addr: collector::DEFAULT_ADDR.into(),
             roots: Roots {
@@ -66,7 +65,7 @@ pub(crate) struct Headless {
     usage_workers: capture::UsageWorkers,
 }
 
-/// An OAuth poll outcome folded into the Claude status slot, as the desktop adapter does (`with_oauth`).
+/// An OAuth poll outcome folded into the Claude status slot, through `ClaudeUsageStatus::with_oauth`.
 pub(crate) fn oauth_sink(slot: Arc<Mutex<Option<ClaudeUsageStatus>>>) -> Arc<dyn Fn(OauthStatus) + Send + Sync> {
     Arc::new(move |oauth| {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -87,7 +86,7 @@ pub(crate) fn feed_sources(roots: &Roots) -> NativeSources {
 }
 
 impl Headless {
-    /// Opens Memory best effort (as the desktop does; no pragma or journal change), binds the
+    /// Opens Memory best effort (no pragma or journal change), binds the
     /// collector, then starts the producers. A bind error starts no producer.
     pub fn start(root: &DataRoot, config: Config) -> Result<Self, String> {
         let memory = Memory::open(&root.memory_path()).ok().map(Arc::new);
@@ -127,7 +126,8 @@ impl Headless {
     pub fn events(&self) -> &EventStore { &self.events }
     pub fn usage(&self) -> &UsageStore { &self.usage }
     pub fn persists(&self) -> bool { self.memory.is_some() }
-    pub fn collector_addr(&self) -> SocketAddr { self.capture.collector.local_addr() }
+    #[cfg(test)]
+    pub fn collector_addr(&self) -> std::net::SocketAddr { self.capture.collector.local_addr() }
 
     /// Read per request, so the reported flag is the one the watchers use; the Claude status is the
     /// collector's latest (`None` until a status line report arrives).
@@ -140,7 +140,7 @@ impl Headless {
         }
     }
 
-    /// Desktop exit order: signal collector, readers, native workers; then join them; then the
+    /// Exit order: signal collector, readers, native workers; then join them; then the
     /// stores and Memory are dropped. The caller drops the ownership guard afterwards.
     pub fn stop(self) {
         let Self { events, usage, capture_text, claude_status, memory, capture, usage_workers } = self;

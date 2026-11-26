@@ -1,14 +1,13 @@
 //! What is left in DeepSeek, for the quota panel (T20f; S27, S13).
 //!
-//! The desktop shows the remaining DeepSeek balance in its usage cards; the terminal now does too. The observer does
-//! not carry it (its usage reply holds plan windows, not money), so the terminal reads it itself with the very service
-//! the desktop uses, `deepseek_balance::Service`: the key stays in the operating-system credential store, goes only in
+//! The quota panel shows the remaining DeepSeek balance. The observer does not carry it (its usage reply holds plan
+//! windows, not money), so the terminal reads it itself with `deepseek_balance::Service`: the key stays in the operating-system credential store, goes only in
 //! the `Authorization` header of one request to DeepSeek's own host, and never reaches this module, the screen or a
 //! log. What comes back is a `Report`: an amount and a currency, or one of a few fixed reason words. This is the one
 //! exception to «no local usage producers» (L128): everything else on screen still comes through the observer.
 //!
-//! One background thread asks, never the interface: the first reading right away and then every `POLL`, like the
-//! desktop's timer. The service reuses a good answer for two minutes, so the network sees a request every other poll
+//! One background thread asks, never the interface: the first reading right away and then every `POLL`.
+//! The service reuses a good answer for two minutes, so the network sees a request every other poll
 //! at most, and with no key stored it asks nothing. `AETHER_OFFLINE=1` answers «no key» without touching the store or
 //! the network (`offline::guarded_balance`).
 //!
@@ -25,7 +24,7 @@ use std::time::Duration;
 #[cfg(test)]
 mod tests;
 
-/// How often the balance is asked for: the desktop's own minute (`ui/app.js`, the usage timer).
+/// How often the balance is asked for: once a minute.
 pub(super) const POLL: Duration = Duration::from_secs(60);
 
 /// The wake channel of the live `Balance::system()`, so the loop can refresh it without owning the session.

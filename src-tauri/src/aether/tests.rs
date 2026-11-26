@@ -1980,7 +1980,7 @@ fn a_final_answer_with_options_says_its_question_and_then_offers_them() {
     drop(events);
     // Only the words are stored and returned: the options are an offer of this moment, not conversation.
     assert_eq!(r.aether.history().into_iter().map(|t| t.text).collect::<Vec<_>>(), ["publica la rama", "¿Publico ya o espero a las pruebas?"]);
-    // On the wire it is a type of its own, which the desktop's event switch does not know and so ignores.
+    // On the wire it is a type of its own, which a client that does not know it ignores.
     assert_eq!(serde_json::to_value(AetherEvent::Options { options: vec!["a".into()] }).unwrap(), serde_json::json!({"type": "options", "options": ["a"]}));
 }
 
@@ -4586,7 +4586,7 @@ fn bound_twin(r: &Rig, key: &str) -> Arc<Aether> {
 }
 
 #[test]
-fn the_default_instance_keeps_writing_to_the_desktop_table_exactly_as_before() {
+fn the_default_instance_keeps_writing_to_the_legacy_table_exactly_as_before() {
     let r = rig(&[r#"{"say":"Hola."}"#], none());
     r.memory.aether_add_turn("user", "antes", 1).unwrap();
     r.aether.say("hola").unwrap();
@@ -4602,18 +4602,18 @@ fn the_default_instance_keeps_writing_to_the_desktop_table_exactly_as_before() {
 #[test]
 fn a_bound_instance_stores_and_forgets_only_its_own_conversation() {
     let r = rig(&[r#"{"say":"Hola."}"#], none());
-    r.memory.aether_add_turn("user", "del escritorio", 1).unwrap();
+    r.memory.aether_add_turn("user", "de la conversación antigua", 1).unwrap();
     let tui = bound_twin(&r, "tui");
     assert_eq!(tui.say("hola desde la tui").unwrap().reply, "Hola.");
     assert_eq!(conversation_rows(&r.memory, "tui"), [("user", "hola desde la tui"), ("aether", "Hola.")].map(|(a, b)| (a.to_owned(), b.to_owned())));
-    let desktop: Vec<String> = r.memory.aether_turns(10).into_iter().map(|t| t.text).collect();
-    assert_eq!(desktop, ["del escritorio"], "the desktop conversation is untouched by the other conversation's turn");
+    let legacy: Vec<String> = r.memory.aether_turns(10).into_iter().map(|t| t.text).collect();
+    assert_eq!(legacy, ["de la conversación antigua"], "the legacy conversation is untouched by the other conversation's turn");
     assert_eq!(tui.history().len(), 2, "history reads the bound conversation");
-    assert_eq!(r.aether.history().len(), 1, "and the desktop's still reads its own");
+    assert_eq!(r.aether.history().len(), 1, "and the unbound instance still reads its own");
 
     tui.forget();
     assert!(conversation_rows(&r.memory, "tui").is_empty());
-    assert_eq!(r.memory.aether_turns(10).len(), 1, "forgetting in the TUI never clears the desktop conversation");
+    assert_eq!(r.memory.aether_turns(10).len(), 1, "forgetting in the TUI never clears the legacy conversation");
     assert!(tui.history().is_empty());
 }
 
@@ -4632,7 +4632,7 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
     assert!(ready(&r.aether) && ready(&tui), "both fixtures must publish initial evidence");
     // Both public turns receive the same captured data; a periodic refresh cannot race the copy.
     let captured = r.aether.snapshot.get();
-    Arc::get_mut(&mut r.aether).expect("fixture owns desktop").snapshot = snapshot::Snapshot::fixed_for_test(captured.clone());
+    Arc::get_mut(&mut r.aether).expect("fixture owns the unbound instance").snapshot = snapshot::Snapshot::fixed_for_test(captured.clone());
     Arc::get_mut(&mut tui).expect("fixture owns TUI").snapshot = snapshot::Snapshot::fixed_for_test(captured);
     r.aether.say("pregunta").unwrap();
     tui.say("pregunta").unwrap();
@@ -4653,7 +4653,7 @@ fn a_bound_instance_keeps_the_sticky_engine_and_the_single_hop() {
     assert_eq!((ds.runs(), agy.prompts.lock().unwrap().len()), (1, 2));
     assert_eq!(tui.say("otra").unwrap().reply, "Todo en orden.");
     assert_eq!(ds.runs(), 2);
-    assert_eq!(r.memory.aether_turns(10).len(), 0, "nothing reached the desktop table");
+    assert_eq!(r.memory.aether_turns(10).len(), 0, "nothing reached the legacy table");
 }
 
 #[test]
@@ -5097,7 +5097,7 @@ fn every_model_tool_call_is_announced_before_it_runs_with_its_target_and_never_i
 }
 
 #[test]
-fn the_tool_start_is_an_additive_event_the_desktop_reads_as_one_more_type() {
+fn the_tool_start_is_an_additive_event_with_a_type_of_its_own() {
     let event = AetherEvent::ToolStart { tool: "read_file".into(), summary: "notes.md".into() };
     assert_eq!(serde_json::to_value(&event).unwrap(), serde_json::json!({"type": "toolStart", "tool": "read_file", "summary": "notes.md"}));
     // The ones it already knew are unchanged.
@@ -5341,10 +5341,10 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     assert!(r.aether.autonomy_status_line(None, &[]).is_none());
 
     r.aether.set_edits_enabled(true).unwrap();
-    // Without bind_conversation (desktop), ceiling is T0 with reason no_conversation.
-    let line_desktop = r.aether.autonomy_status_line(None, &[]).unwrap();
-    assert!(line_desktop.contains("T0 · solo lectura"), "{line_desktop}");
-    assert!(line_desktop.contains("motivo: no_conversation"), "{line_desktop}");
+    // Without bind_conversation, ceiling is T0 with reason no_conversation.
+    let line_unbound = r.aether.autonomy_status_line(None, &[]).unwrap();
+    assert!(line_unbound.contains("T0 · solo lectura"), "{line_unbound}");
+    assert!(line_unbound.contains("motivo: no_conversation"), "{line_unbound}");
 
     r.aether.bind_conversation("tui");
     let line_no_proj = r.aether.autonomy_status_line(None, &[]).unwrap();

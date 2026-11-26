@@ -98,7 +98,7 @@ fn native_watchers_share_store_and_public_ui_events() {
     assert!(events.iter().filter(|e| e.agent == Agent::Opencode && e.kind == Kind::ModelCall).all(|e| e.model.as_deref() == Some("provider/oc-model")));
     let raw = serde_json::to_string(&events).unwrap();
     assert!(!raw.contains("SECRET") && !raw.contains("HISTORY"));
-    // Feed synthetic GENERIC records through the actual watcher for the UI fixture.
+    // Synthetic GENERIC records through the actual watcher become an observation and an error with no call id, tool or tokens.
     capture.store(true, Ordering::SeqCst);
     writeln!(file, "{}", json!({"step_index":8,"source":"MODEL","type":"GENERIC","status":"DONE","content":"<b>literal</b>"})).unwrap();
     writeln!(file, "{}", json!({"step_index":9,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"<img src=x onerror=alert(1)>"})).unwrap();
@@ -112,7 +112,6 @@ fn native_watchers_share_store_and_public_ui_events() {
     let mut existing = AgentEvent::new(Agent::Agy, "agy:same", 1, Kind::Message);
     existing.source = Some("gentle-shell".into()); existing.model = Some("google/pi-model".into());
     existing.text = Some("Pi reply".into()); sink(existing);
-    std::fs::write(root.join("events.json"), serde_json::to_vec(&store.snapshot()).unwrap()).unwrap();
     let before = store.snapshot();
     let restarted = AgyWatcher::new(sink, capture.clone(), vec![path.ancestors().nth(4).unwrap().to_path_buf()]);
     restarted.follow_once();

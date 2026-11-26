@@ -1,4 +1,4 @@
-//! The explicit "stop the shared observer" action (D8 q4): closing the desktop never stops the
+//! The explicit "stop the shared observer" action (D8 q4): closing a client never stops the
 //! observer, only this does. It is the ONLY code path in the product that sends `Request::Stop`:
 //! the mirror transport has no stop (a structural test keeps it that way).
 //!
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) const ACTION_KIND: &str = "observer_stop";
 /// Audit `action_kind` when the terminal replaces an observer built from other code, with nobody asking: not an approval.
 pub(crate) const REPLACE_KIND: &str = "observer_replace";
-/// Upper bound the desktop command passes as `timeout` (so the whole action takes at most ~3×).
+/// Upper bound the stop callers pass as `timeout` (so the whole action takes at most ~3×).
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub(crate) fn stop(label: &str, timeout: Duration) -> Result<(), StopError> {
     }
 }
 
-/// Core of the `observer_stop` command: client mode only, audited, no Tauri. Returns a fixed word on failure.
+/// Core of the `observer_stop` action: client mode only, audited. Returns a fixed word on failure.
 ///
 /// Like other supervised actions it fails closed: without an audit log nothing is stopped
 /// (`audit_unavailable`). One row per attempt: written `pending` before the stop, then updated to
@@ -116,7 +116,7 @@ pub(crate) fn run(
 /// Who asked for the stop, which is what its audit row says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
-    /// The user, with the desktop button or `--observer-stop`: `observer_stop`, approved.
+    /// The user, with `--observer-stop`: `observer_stop`, approved.
     User,
     /// The terminal client replacing an observer built from other code at startup: `observer_replace`, not an approval.
     Replacement,

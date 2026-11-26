@@ -1,43 +1,11 @@
 use super::*;
-use serde_json::Value;
 use std::path::PathBuf;
 
-const CONFIG: &str = include_str!("../../../tauri.conf.json");
-
-fn config() -> Value {
-    serde_json::from_str(CONFIG).unwrap()
-}
-
-/// Every object key anywhere in the config, so an override cannot hide in a nested section.
-fn keys(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, inner) in map {
-                out.push(key.clone());
-                keys(inner, out);
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|inner| keys(inner, out)),
-        _ => {}
-    }
-}
-
 #[test]
-fn the_identifier_constant_is_the_one_tauri_conf_json_declares() {
-    assert_eq!(config()["identifier"].as_str(), Some(IDENTIFIER));
+fn the_identifier_is_the_data_root_every_existing_install_already_uses() {
+    // A data contract: the folder name the removed desktop app created and the observer, the TUI and their database
+    // still live in. Changing it would silently start every user on an empty root.
     assert_eq!(IDENTIFIER, "dev.diegocortes.agentradar");
-}
-
-#[test]
-fn the_config_has_no_override_that_would_move_app_data_dir() {
-    let mut found = Vec::new();
-    keys(&config(), &mut found);
-    let overrides: Vec<_> = found.iter().filter(|k| k.to_ascii_lowercase().contains("override")).collect();
-    assert!(overrides.is_empty(), "a directory override changes app_data_dir: {overrides:?}");
-    // Platform-specific config files are merged over tauri.conf.json by Tauri; none may exist.
-    for extra in ["tauri.windows.conf.json", "tauri.conf.json5", "Tauri.toml"] {
-        assert!(!PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(extra).exists(), "{extra} could override the identifier or the directories");
-    }
 }
 
 #[test]
@@ -70,7 +38,7 @@ fn the_roaming_base_agrees_with_the_appdata_variable_when_it_is_set() {
 
 #[test]
 fn the_root_is_appdata_plus_the_identifier_byte_for_byte_when_appdata_is_set() {
-    // Exact case and spelling, as the desktop's app_data_dir (verifier-designed).
+    // Exact case and spelling of the folder existing installs use (verifier-designed).
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let mut expected = appdata;
     expected.push(r"\dev.diegocortes.agentradar");

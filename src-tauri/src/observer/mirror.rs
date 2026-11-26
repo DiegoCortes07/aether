@@ -89,11 +89,14 @@ impl Mirror {
         Self { cursor: None, counters: Counters::default(), last_error: None, last_ok_at_ms: None, failures: 0, status: Status::NotConnected }
     }
 
+    #[cfg(test)]
     pub(crate) fn cursor(&self) -> Option<&EventCursor> { self.cursor.as_ref() }
     /// Observer epoch of the cursor; `None` before the first page and right after a reset.
+    #[cfg(test)]
     pub(crate) fn epoch(&self) -> Option<&str> { self.cursor.as_ref().map(|c| c.epoch.as_str()) }
     pub(crate) fn counters(&self) -> Counters { self.counters }
     /// Most recent failure, kept as history after recovery; use `status` for the present.
+    #[cfg(test)]
     pub(crate) fn last_error(&self) -> Option<ErrorKind> { self.last_error }
     /// Caller time of the last successful Events response (page or reset); kept across failures.
     pub(crate) fn last_ok_at_ms(&self) -> Option<u64> { self.last_ok_at_ms }

@@ -33,7 +33,7 @@ pub(super) struct State {
     focus: Mutex<HashMap<String, Focus>>,
 }
 
-/// The desktop's own conversation has no key.
+/// The unbound legacy conversation (`aether_turns`) has no key.
 fn key(conversation: Option<&String>) -> String { conversation.cloned().unwrap_or_default() }
 
 fn bare(id: &str) -> &str { id.rsplit(':').next().unwrap_or(id) }

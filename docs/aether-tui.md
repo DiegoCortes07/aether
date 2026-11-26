@@ -1967,7 +1967,7 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
   investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Ctrl+X
   turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
-  per 250 ms tick), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
+  per 100 ms, see «Animaciones»), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
   view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
   tools of the turn still land above it as pills when each one ends (the engine reports a tool only once it finished).
 - **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
@@ -3705,3 +3705,26 @@ reading.
 
 Not in these numbers: the frames go to a `TestBackend`, so the time a real console takes to write them is not measured,
 and neither is the release build nor real agents.
+
+## Animaciones
+
+La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (`src-tauri/src/tui/motion.rs`):
+
+- **Qué se mueve.** El spinner de las filas vivas del chat (`◐ ◓ ◑ ◒`): la de un turno en curso, la de su herramienta en
+  uso (`usando …`) y la de una línea `!` en ejecución. En el radar, el punto `●` de una sesión que trabaja
+  (`working`) gira con los mismos glifos, en su color esmeralda. Una sesión ejecutando una herramienta (`⚙`), esperando
+  permiso, con error o en reposo no se mueve, ni las filas de subagentes, ni el cielo del panel de AETHER
+  (`universe.rs`), ni nada más.
+- **Cuándo.** Solo mientras algo de eso está en pantalla. Sin nada que se mueva, el bucle despierta exactamente como
+  antes (`TICK` de 250 ms, o `PANE_TICK` de 30 ms con una terminal acoplada): ni una espera ni un dibujo de más.
+- **Tope de fps.** Un fotograma dura `motion::FRAME` = 100 ms: **10 fps como máximo**, nunca por encima del máximo de
+  15 fps permitido (`motion::MAX_FPS`). La fase es `ms transcurridos / 100` sobre el reloj monótono; el bucle espera como
+  mucho hasta el inicio del fotograma siguiente y dibuja solo cuando la fase cambió (dos fases saltadas dan un dibujo,
+  no dos). La entrada nunca espera por una animación: un fotograma es un dibujo y el bucle vuelve a leer las teclas.
+- **Redibujado parcial.** Un fotograma de animación no lee el espejo, no recalcula el ajuste del radar (`sync_fit`) ni
+  reconstruye el tablero: dibuja el estado que el bucle ya tiene, con la fase nueva. ratatui compara el buffer nuevo
+  con el anterior celda por celda y escribe en la consola solo las que cambiaron, que entre dos fases son únicamente los
+  glifos animados (una celda por fila viva o por sesión que trabaja; lo prueba
+  `motion::tests::between_two_phases_only_the_animated_glyphs_are_redrawn`).
+- **Pruebas.** Las pruebas del bucle que no miran las animaciones corren con el reloj quieto (`Clock::Still`), y las de
+  `motion/tests.rs` con uno falso cuya hora fijan ellas: nada duerme.

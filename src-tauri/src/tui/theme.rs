@@ -12,12 +12,11 @@
 //! and the selected row; `RUBY` is AAA on the canvas and AA (≥ 4.5:1) elsewhere. `MUTED` is the grey S26 names, which is
 //! AA (about 4.8:1) on the canvas, not AAA, and falls under AA on a tinted row: it is used for secondary text on the
 //! plain backgrounds only, and the selected row uses `NEUTRAL` in its place. A pill is AA at least and a mode badge
-//! AAA. Brand colours are the desktop's (S19) and are not measured here.
+//! AAA. Brand colours are fixed by S19 and are not measured here.
 //!
-//! Agent key. No second classification is invented: the desktop picks the mascot and hue from the session's agent
-//! (`AGENTS` ids claude/codex/opencode/agy/deepseek, ui/app.js:5-11) and lets the source override it, `identityHue`
-//! (:295) and the «GENTLE AI» label (:1134, :2593): `source == "gentle-shell"` wears the Gentle Shell rose, any other
-//! source keeps the agent's colour. `identity_of(agent, source)` does exactly that with the strings `session_rows`
+//! Agent key. No second classification is invented: the mascot and hue come from the session's agent (ids
+//! claude/codex/opencode/agy/deepseek) and the source overrides it: `source == "gentle-shell"` wears the Gentle
+//! Shell rose, any other source keeps the agent's colour. `identity_of(agent, source)` does exactly that with the strings `session_rows`
 //! already carries (`SessionRow.agent` is the serialized `Agent`, `SessionRow.source` the event source).
 //! The aliases `gemini` (agy) and `openai` (codex) are provider names (the provider modal lists `openai`, `agy`).
 //!
@@ -100,7 +99,7 @@ fn is_gentle_shell(source: Option<&str>) -> bool {
     source == Some(GENTLE_SHELL)
 }
 
-/// The identity of a session: its source when that is Gentle Shell (ui/app.js:295), else its agent.
+/// The identity of a session: its source when that is Gentle Shell, else its agent.
 pub(super) fn identity_of(agent: &str, source: Option<&str>) -> Identity {
     identity(if is_gentle_shell(source) { GENTLE_SHELL } else { agent })
 }
@@ -113,8 +112,7 @@ pub(super) fn display_name<'a>(agent: &'a str, source: Option<&str>) -> &'a str 
 /// The provider behind a Gentle Shell session (S20): its brand identity and the label drawn next to the icon, the
 /// real model when `session_rows` carries one, else the provider's own name. `agent` is `SessionRow.agent`, which for
 /// a Gentle Shell (Pi) session is already the provider family (pi_session::agent_for_provider/agent_for_model), and
-/// `model` is `SessionRow.model`. The desktop names the model of a card the same way (`aetherSessions`, ui/app.js:2384)
-/// but shortens it with `shortModel` (:286, drops `claude-`); S20 asks for the full name, so it is not shortened.
+/// `model` is `SessionRow.model`. S20 asks for the full model name, so it is never shortened (no `claude-` is dropped).
 /// An unknown provider wears the unknown diamond and still names the model; with neither, the label is «desconocido».
 pub(super) fn provider_tag(agent: &str, model: Option<&str>) -> (Identity, String) {
     let who = identity(agent);

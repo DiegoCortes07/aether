@@ -70,7 +70,7 @@ fn usage_and_runtime_errors_have_fixed_exit_and_text() {
     assert!(!missing.0.exists());
 }
 
-// The binary now captures with the desktop defaults: it binds the real collector port 47821 and reads real
+// The binary now captures with the standard defaults (`Config::standard`): it binds the real collector port 47821 and reads real
 // source roots, which no test may do (the ports/roots are not injectable from outside the process). The
 // in-process equivalents are cli::tests (exit 3, bind failure, stop) and ownership/startup tests.
 #[test]
@@ -96,9 +96,9 @@ fn second_instance_exits_3_and_guard_is_released_by_the_os() {
     assert!(second.0.try_wait().unwrap().is_none());
 }
 
-const APP: &str = env!("CARGO_BIN_EXE_agent-radar");
+const APP: &str = env!("CARGO_BIN_EXE_aether-tui");
 
-/// Like `run`, but for the packaged app's `--observer` entry (same exe, no desktop start).
+/// Like `run`, but for the terminal client's `--observer` entry (same exe, no terminal UI start).
 fn run_app(args: &[&str]) -> (i32, String, String) {
     let mut child = Command::new(APP).arg("--observer").args(args).stdin(Stdio::null())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -129,13 +129,4 @@ fn app_observer_flag_shares_exit_codes_and_messages() {
     assert_eq!(run_app(&["--data-root", missing.0.to_str().unwrap()]),
         (1, String::new(), "aether-observer: cannot open the observer data root\n".to_owned()));
     assert!(!missing.0.exists());
-}
-
-// Structural: the shared helper dispatch (host, then observer; order pinned in tui_process) comes before any desktop initialization.
-#[test]
-fn main_rs_runs_headless_branches_before_the_desktop() {
-    let main = include_str!("../src/main.rs");
-    let dispatch = main.find("dispatch_helper(").expect("helper dispatch");
-    let desktop = main.find("agent_radar_lib::run()").expect("desktop start");
-    assert!(dispatch < desktop);
 }

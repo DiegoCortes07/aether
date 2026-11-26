@@ -35,7 +35,7 @@ impl Aether {
         if let Err(why) = self.audited(&memory, "aether_hide_agent", &session, || memory.hide_agent(&session, crate::collector::now_ms())) {
             return self.refuse(TOOL, &why);
         }
-        self.said(TOOL, &format!("Oculté {}: ya no aparece en el escritorio, la terminal ni en lo que yo listo; no borré nada y puedes mostrarlo de nuevo cuando quieras", agent.label))
+        self.said(TOOL, &format!("Oculté {}: ya no aparece en la terminal ni en lo que yo listo; no borré nada y puedes mostrarlo de nuevo cuando quieras", agent.label))
     }
 
     /// `unhide_agent`: shows a hidden agent again (what a delete removed is not recovered).

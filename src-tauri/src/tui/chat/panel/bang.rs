@@ -102,11 +102,11 @@ impl Panel {
         true
     }
 
-    /// The live row's spinner of a running `!` line moves with the clock (four frames a second). True when that frame
-    /// is not the one last shown.
+    /// The live row's spinner of a running `!` line moves with the clock (ten frames a second, `super::FRAME`). True
+    /// when that frame is not the one last shown.
     pub(super) fn animate_shell(&mut self) -> bool {
         let Some(job) = self.shell.as_mut() else { return false };
-        let frame = (job.started.elapsed().as_millis() / 250) as usize;
+        let frame = (job.started.elapsed().as_millis() / super::FRAME.as_millis()) as usize;
         std::mem::replace(&mut job.frame, frame) != frame
     }
 

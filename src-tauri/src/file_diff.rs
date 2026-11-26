@@ -246,7 +246,7 @@ fn canonical_parts(folder: &str) -> Option<Vec<String>> {
     Some(p.components().map(|c| key(&c)).collect())
 }
 
-/// Only a project the app has already seen in its events may be asked for: the webview supplies the path, and
+/// Only a project the app has already seen in its events may be asked for: the caller supplies the path, and
 /// without this any folder on disk that is a git repository could be read through it.
 pub fn allowed_project(project: &str, known: &[String]) -> Result<(), String> {
     let want = canonical_parts(project).ok_or_else(|| "El proyecto no existe.".to_owned())?;

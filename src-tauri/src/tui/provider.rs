@@ -1,5 +1,5 @@
 //! The `/model` picker (T8d, T9; S10, S17): two modal steps drawn by one `Picker`. Step 1 lists the engines the assistant knows
-//! (`assistant::engine::capabilities`, the one fixed table the desktop also serves) and moves a cursor over them; Enter on one that has
+//! (`assistant::engine::capabilities`, the one fixed table) and moves a cursor over them; Enter on one that has
 //! models closes it and opens step 2, which lists EVERY model of that engine (`assistant::models`, a static table: opening the picker
 //! spawns no CLI). The picker never saves anything itself: the loop applies the choice through `Panel` and closes it.
 //! A third mode (T6, S6) is the effort modal of a bare `/effort`: the same step machinery, frame and window over the levels of one model

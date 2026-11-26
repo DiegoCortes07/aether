@@ -81,6 +81,9 @@ pub(super) struct Mark {
     pub(super) spans: Vec<Span<'static>>,
     /// The tree line a click on this row picks.
     pub(super) line: Option<usize>,
+    /// The row of a working session: the state glyph two cells in (after the gutter) turns with the animations'
+    /// clock (`motion.rs`, `turns`).
+    pub(super) turning: bool,
 }
 
 impl Mark {
@@ -433,33 +436,45 @@ fn kid_row(kid: &RadarRow, last: bool, columns: Columns, width: usize, selected:
     joined(spans, right, width, selected)
 }
 
-/// One project, before it is placed: its rows, the tree line each one carries, and the rows the selection takes.
+/// One project, before it is placed: its rows, the tree line each one carries, whether its dot turns, and the rows
+/// the selection takes.
 struct Block {
-    rows: Vec<(Vec<Span<'static>>, usize)>,
+    rows: Vec<(Vec<Span<'static>>, usize, bool)>,
     selected: Option<Range<usize>>,
 }
 
 fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize>) -> Block {
     let mut out = Block { rows: Vec::new(), selected: None };
-    let push = |spans: Vec<Span<'static>>, line: usize, out: &mut Block| {
+    let push = |spans: Vec<Span<'static>>, line: usize, turning: bool, out: &mut Block| {
         if selected == Some(line) {
             out.selected = Some(out.rows.len()..out.rows.len() + 1);
         }
-        out.rows.push((spans, line));
+        out.rows.push((spans, line, turning));
     };
     if let Some((at, TreeLine::Header { name, collapsed, sessions, .. })) = group.header {
         let picked = selected == Some(at);
-        push(banded(project(name, collapsed.then_some(*sessions), group.inside, picked), picked), at, &mut out);
+        push(banded(project(name, collapsed.then_some(*sessions), group.inside, picked), picked), at, false, &mut out);
     }
     for family in &group.families {
-        push(session_row(family, columns, width, selected == Some(family.at)), family.at, &mut out);
+        push(session_row(family, columns, width, selected == Some(family.at)), family.at, turns(family.row), &mut out);
         if family.open {
             for (at, kid, last) in &family.kids {
-                push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, &mut out);
+                push(kid_row(kid, *last, columns, width, selected == Some(*at)), *at, false, &mut out);
             }
         }
     }
     out
+}
+
+/// Whether a session row's state glyph turns (`Mark::turning`): only while the session works. A tool open, a wait, an
+/// error and a rest keep their glyph still, and a sub-agent's row has no state glyph.
+fn turns(row: &RadarRow) -> bool {
+    row.state == "working"
+}
+
+/// Whether the list of `tree` has a row whose glyph turns: what keeps the loop waking for the animations' frames.
+pub(super) fn moving(tree: &[TreeLine]) -> bool {
+    projects(tree, None).iter().any(|project| project.families.iter().any(|family| turns(family.row)))
 }
 
 /// The narrowest inner width that shows every column of `tree` whole, nothing cut and nothing stretched.
@@ -503,8 +518,8 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
         }
         let x = MARGIN + list * (list_width + GAP_X);
         let rows = block.rows.len();
-        for (row, (spans, line)) in block.rows.into_iter().enumerate() {
-            out.marks.push(Mark { x, y: y + row, spans, line: Some(line) });
+        for (row, (spans, line, turning)) in block.rows.into_iter().enumerate() {
+            out.marks.push(Mark { x, y: y + row, spans, line: Some(line), turning });
         }
         out.height = out.height.max(y + rows);
         y += rows + GAP_Y;

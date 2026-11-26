@@ -1,24 +1,21 @@
-//! Data root of the terminal client: the folder the desktop already uses, resolved without Tauri.
+//! Data root of the terminal client: the Roaming AppData folder joined with `IDENTIFIER`.
 //!
-//! Why this is byte-identical to the desktop's `app.path().app_data_dir()`: in Tauri 2.12.5 that is
-//! `dirs::data_dir().join(config.identifier)` (cargo registry `tauri-2.12.5/src/path/desktop.rs:251-256`;
-//! the `appDirectoriesOverride` config, which would replace it, is absent), and on Windows
-//! `dirs::data_dir()` is `SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, null)` with the returned
-//! buffer freed by `CoTaskMemFree` (`dirs-6.0.0/src/win.rs`, `dirs-sys-0.5.0::known_folder`). This
-//! module makes exactly that call and the same `join`, with no canonicalization, case folding or
-//! trailing separator: the pipe label is a hash of the exact spelling, so a different spelling would
-//! silently point the terminal at another observer.
+//! The contract: `SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, null)` (what `dirs::data_dir()` calls on
+//! Windows, `dirs-6.0.0/src/win.rs`, `dirs-sys-0.5.0::known_folder`), with the returned buffer freed by
+//! `CoTaskMemFree`, joined with `IDENTIFIER` and nothing else: no canonicalization, case folding or trailing
+//! separator. The pipe label is a hash of the exact spelling, so a different spelling would silently point the
+//! terminal at another observer.
 //!
-//! The identifier is a constant here because the library cannot read `tauri.conf.json` at run time;
-//! tests pin it to the file (and pin that nothing overrides the directories) instead of trusting a
-//! hand-copied string. Nothing under the folder is read, created or opened here.
+//! `IDENTIFIER` names the folder every existing install already uses (the removed desktop app created it; the
+//! observer, the TUI and their database still live in it), so it is a data contract pinned by `tui/root/tests.rs`.
+//! Nothing under the folder is read, created or opened here.
 use crate::observer::data_root::DataRoot;
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-/// `identifier` of `tauri.conf.json` (pinned by a test).
+/// The folder name under Roaming AppData (a data contract, pinned by a test).
 pub(super) const IDENTIFIER: &str = "dev.diegocortes.agentradar";
 
 /// Fixed failure text; no OS detail.
@@ -71,12 +68,12 @@ pub(super) fn roaming_app_data() -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
 }
 
-/// Tauri's join, nothing more.
+/// The base joined with `IDENTIFIER`, nothing more.
 pub(super) fn with_identifier(base: PathBuf) -> PathBuf {
     base.join(IDENTIFIER)
 }
 
-/// The desktop's data root for this user. Errors carry only the fixed `UNRESOLVED` text.
+/// The data root for this user. Errors carry only the fixed `UNRESOLVED` text.
 pub(super) fn data_root() -> io::Result<DataRoot> {
     let base = roaming_app_data().ok_or_else(|| io::Error::other(UNRESOLVED))?;
     DataRoot::new(with_identifier(base)).map_err(|_| io::Error::other(UNRESOLVED))

@@ -1,11 +1,14 @@
 //! UI-independent store/callback composition and cooperative worker ownership.
 //!
 //! Sink constructors start no work. `ReaderWorker` owns only its reader thread;
-//! `runtime` aggregates native worker ownership. Desktop remains the observation owner.
+//! `runtime` aggregates native worker ownership. The standalone observer (`headless`) is the observation owner.
 
 pub(crate) mod runtime;
 pub(crate) mod backend;
 pub(crate) mod capture;
+// No production caller since the desktop app was removed: kept as the one composition of verification, toasts, the
+// monitor and the away log over the live sink, to be wired into the observer (see odd/tasks/eliminar-ui-escritorio.md).
+#[allow(dead_code)]
 pub(crate) mod state;
 pub(crate) mod data_root;
 pub(crate) mod ownership;

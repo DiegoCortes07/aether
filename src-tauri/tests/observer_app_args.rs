@@ -1,9 +1,9 @@
-//! Argument handling of `agent-radar --observer`. Designed by the independent verifier of T6c5a.
+//! Argument handling of `aether-tui --observer` (the helper dispatch every client executable shares). Designed by the independent verifier of T6c5a.
 #![cfg(windows)]
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::process::{Command, Stdio};
-const APP: &str = env!("CARGO_BIN_EXE_agent-radar");
+const APP: &str = env!("CARGO_BIN_EXE_aether-tui");
 fn run(args: Vec<OsString>) -> (i32, String, String) {
     let o = Command::new(APP).arg("--observer").args(args).stdin(Stdio::null())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
@@ -28,7 +28,7 @@ fn lone_surrogate_absolute_missing_exit1_and_nothing_created() {
     let _ = std::fs::remove_dir_all(&base);
 }
 #[test]
-fn flags_after_observer_are_usage_errors_not_desktop() {
+fn flags_after_observer_are_usage_errors() {
     for a in [vec!["--quit"], vec!["--terminal-host"], vec!["--observer"], vec!["--data-root", "C:/x", "--quit"]] {
         let r = run(a.iter().map(OsString::from).collect());
         assert_eq!(r.0, 2, "{a:?} -> {r:?}");

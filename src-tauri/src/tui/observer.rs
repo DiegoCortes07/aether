@@ -1,18 +1,18 @@
-//! The terminal as an observer CLIENT (T8a, S1/S4): it launches or joins the shared observer exactly
-//! like the desktop does, then mirrors it into local stores. It never captures, never holds the
+//! The terminal as an observer CLIENT (T8a, S1/S4): it launches or joins the shared observer,
+//! then mirrors it into local stores. It never captures, never holds the
 //! ownership guard, opens no Memory, runs no notifier/verification/away log and has no local usage
 //! producers (decision L128): everything on screen comes through the observer's protocol. The one exception is
 //! what is left in DeepSeek (T20f, S27), which the observer does not carry: the real session reads it itself
-//! (`balance`), as the desktop does.
+//! (`balance`).
 //!
 //! `start` calls the launcher ONLY and maps its answer to the launch field (`Running` → launched,
 //! `AlreadyRunning` → joined, `Failed(reason)` → fallback with that very reason). It never calls
 //! `startup::decide`, never takes `observer.lock` and never creates the root folder: a guard held even
 //! briefly after a failed launch makes a slow observer exit with nobody capturing. A failure is a client
 //! whose observer is unavailable; the mirror keeps polling, so a late observer is picked up and the HUD
-//! says honestly what happened meanwhile (the launch reason, in fixed words). The desktop's mirror pieces
+//! says honestly what happened meanwhile (the launch reason, in fixed words). The observer's mirror pieces
 //! are reused as they are (`start_mirror`, `start_usage_mirror`) with the plain `event_sink`/`usage_sink`
-//! over local stores, never the desktop fan-out.
+//! over local stores.
 //!
 //! A joined observer built from other code (it keeps running after a rebuild) is replaced, not warned about:
 //! `launch_current` asks its build through the pipe and, when it is not this binary's, stops it through the audited
@@ -54,7 +54,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// Same capacity the desktop gives its event ring.
+/// Same capacity the observer gives its event store (`headless::EVENT_CAPACITY`).
 const RING_CAPACITY: usize = 5000;
 
 /// How long the launch may run before the user is told we are waiting.
@@ -93,7 +93,7 @@ pub(super) struct Session {
     claude: Arc<Mutex<ClaudeUsageStatus>>,
     facts: Arc<Mutex<Option<ObserverFacts>>>,
     /// The observer's last feed coverage (S4): replaced whole on each `Status` answer that carries one, never written by
-    /// the terminal itself, so a reader copies it under a brief lock and AETHER sees what the desktop sees.
+    /// the terminal itself, so a reader copies it under a brief lock and AETHER sees what the observer reported.
     feed: CoverageSnapshot,
     report: Arc<Mutex<Option<Report>>>,
     launch: Option<Launch>,
@@ -101,7 +101,7 @@ pub(super) struct Session {
     usage_mirror: Option<UsageMirror>,
     /// The reader of what is left in DeepSeek (T20f). Only the real session has one: `start` never reads a credential.
     balance: Option<Balance>,
-    /// Where the desktop keeps the hidden-agents flag; read-only, never created from here.
+    /// The database that keeps the hidden-agents flag; read-only, never created from here.
     memory_db: std::path::PathBuf,
     /// When the flag was last read, so the 250 ms tick does not open the database each time.
     hidden_polled: Mutex<Option<std::time::Instant>>,
@@ -287,7 +287,7 @@ impl Session {
         Snapshot { events: self.events.snapshot(), usage: self.usage.all(), claude: read(&self.claude), report, view }
     }
 
-    /// Copies the desktop's hidden-agents flag into the mirrored store, at most once a second. True when that changed the set.
+    /// Copies the persisted hidden-agents flag into the mirrored store, at most once a second. True when that changed the set.
     fn refresh_hidden(&self) -> bool {
         let mut polled = self.hidden_polled.lock().unwrap_or_else(PoisonError::into_inner);
         if polled.is_some_and(|t| t.elapsed() < HIDDEN_POLL) { return false; }
@@ -309,7 +309,7 @@ impl Session {
         let now = collector::now_ms();
         let coverage = serde_json::to_value(self.status()).map_or(Coverage::Incomplete, |view| coverage(&view, now));
         self.refresh_hidden();
-        // Whoever changed the set, the desktop through the database or this client through the shared set.
+        // Whoever changed the set, another process through the database or this client through the shared set.
         let hidden = self.events.hidden().ids();
         let hidden_changed = std::mem::replace(&mut *self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner), hidden.clone()) != hidden;
         let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
@@ -330,7 +330,7 @@ impl Session {
         hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref()).with_spend(&self.api_spend(now))
     }
 
-    /// What the direct API keys spent today and this month, read from the database the chat and the desktop write to
+    /// What the direct API keys spent today and this month, read from the database the chat writes to
     /// at most once every `SPEND_POLL`. The database is never created from here; without it nothing was spent.
     fn api_spend(&self, now_ms: u64) -> Vec<crate::persistence::ApiSpend> {
         let mut slot = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
@@ -359,14 +359,14 @@ impl Drop for Session {
 }
 
 // ---------- HUD words ----------
-// A port of `observerBadge` (ui/app.js:2597-2655) so the terminal says what the desktop badge says. It reads the
-// serialized `ObserverView` (the same JSON the desktop UI receives), so the words cannot drift from that contract.
+// The observer badge: fixed words for the observer's state. It reads the serialized `ObserverView` (the JSON the
+// status view produces), so the words cannot drift from that contract.
 // Fixed tables only: anything outside them reads as unknown and is never echoed.
 
-const STALE_MS: f64 = 15_000.0; // app.js OBSERVER_STALE_MS
-pub(super) const UNKNOWN: &str = "Estado desconocido"; // app.js OBSERVER_UNKNOWN
+const STALE_MS: f64 = 15_000.0; // a link older than this is unconfirmed
+pub(super) const UNKNOWN: &str = "Estado desconocido";
 
-/// app.js OBSERVER_MIRROR (2603-2606).
+/// The word for each mirror status.
 fn mirror_word(status: &str) -> Option<&'static str> {
     Some(match status {
         "live" => "Observador conectado",
@@ -381,7 +381,7 @@ fn mirror_word(status: &str) -> Option<&'static str> {
     })
 }
 
-/// app.js OBSERVER_ENDED (2607).
+/// The word for each ended reason.
 fn ended_word(reason: &str) -> Option<&'static str> {
     Some(match reason {
         "stopped" => "Observación detenida",
@@ -390,7 +390,7 @@ fn ended_word(reason: &str) -> Option<&'static str> {
     })
 }
 
-/// app.js OBSERVER_GAP_CAUSE (2608).
+/// The words for each gap cause.
 fn gap_word(cause: &str) -> Option<&'static str> {
     Some(match cause {
         "retentionLoss" => "pérdida de retención",
@@ -400,7 +400,7 @@ fn gap_word(cause: &str) -> Option<&'static str> {
     })
 }
 
-/// app.js OBSERVER_LAUNCH_REASON (2609); anything else is `desconocido` (app.js:2620).
+/// The words for each launch failure reason; anything else is `desconocido`.
 fn launch_reason_word(reason: Option<&str>) -> &'static str {
     match reason {
         Some("spawnFailed") => "no se pudo lanzar el proceso",
@@ -410,7 +410,7 @@ fn launch_reason_word(reason: Option<&str>) -> &'static str {
     }
 }
 
-/// What the desktop badge shows for a view: the word, the detail lines and whether it warns.
+/// What the observer badge shows for a view: the word, the detail lines and whether it warns.
 #[derive(Debug, PartialEq)]
 pub(super) struct Badge {
     pub text: String,
@@ -422,7 +422,7 @@ fn badge_of(text: &str, lines: Vec<String>, warn: bool) -> Badge {
     Badge { text: text.to_string(), lines, warn }
 }
 
-/// app.js `observerCount`: a finite number above zero, floored; anything else is zero.
+/// A counter of the view: a finite number above zero, floored; anything else is zero.
 fn count(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0).map_or(0, |n| n.floor() as u64)
 }
@@ -512,7 +512,7 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
 }
 
 /// The HUD line for a view: the badge word, plus the fixed launch reason after a failed launch (the
-/// desktop shows that in the badge details; the terminal has no hover). No badge reads as unknown.
+/// terminal has no hover for the badge details). No badge reads as unknown.
 pub(super) fn hud_text(view: &Value, now_ms: u64) -> String {
     let Some(badge) = badge(view, now_ms) else { return UNKNOWN.to_string() };
     let launch = view.get("launch").and_then(Value::as_object);

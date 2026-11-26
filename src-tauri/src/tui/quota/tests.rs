@@ -53,7 +53,7 @@ fn one_entry_per_quota_provider_in_the_hud_order() {
 }
 
 #[test]
-fn agents_outside_the_desktop_quota_agents_are_never_shown() {
+fn agents_outside_the_quota_agents_are_never_shown() {
     let usage = [plan(Agent::Deepseek, vec![window("x", Some(300), 50.0, None)]), plan(Agent::Opencode, vec![window("x", Some(300), 60.0, None)])];
     assert_eq!(model(&usage, None), model(&[], None));
 }
@@ -71,20 +71,20 @@ fn no_usage_reads_sin_lectura_for_every_provider_and_claude_gives_its_reason() {
     assert!(quiet.spans.iter().all(|s| matches!(s.style.fg, None | Some(theme::NEUTRAL) | Some(theme::MUTED))), "no brand colour, no accent: {quiet:?}");
     // Too narrow for the gap: the reading follows the names and the row is cut, never wrapped.
     assert_eq!(text(&model(&[], None), 24, 20).last().unwrap(), "Codex · Antigravity sin…");
-    // The default status is the desktop's initial one (app.js:344): waiting for the status line.
+    // The default status is the initial one: waiting for the status line.
     let waiting = ClaudeUsageStatus::default();
     assert_eq!(model(&[], Some(&waiting)), model(&[], None));
 }
 
 #[test]
-fn a_provider_with_an_empty_window_list_is_absent_like_on_the_desktop() {
+fn a_provider_with_an_empty_window_list_is_absent() {
     let usage = [plan(Agent::Codex, vec![])];
     assert_eq!(model(&usage, None), model(&[], None));
 }
 
 #[test]
-fn claude_status_copy_matches_the_desktop_for_each_state() {
-    // ui/app.js:1427-1433 (usageCards).
+fn claude_status_copy_is_fixed_for_each_state() {
+    // The fixed words per state (`claude_copy`).
     let cases = [
         (status(ClaudeUsageState::WaitingForStatusline, None), "Esperando la línea de estado"),
         (status(ClaudeUsageState::ConnectedWithoutLimits, None), "No se informaron límites de cuota"),
@@ -99,7 +99,7 @@ fn claude_status_copy_matches_the_desktop_for_each_state() {
 
 #[test]
 fn claude_oauth_hints_match_claudeoauthhint_and_only_apply_while_waiting() {
-    // ui/app.js:1385-1401.
+    // The OAuth hints (`oauth_hint`).
     let hints = [
         (OauthState::TokenExpired, None, "Token caducado: abre Claude Code para renovarlo"),
         (OauthState::NoCredentials, None, "Sin acceso OAuth: no hay credenciales de Claude Code"),
@@ -138,7 +138,7 @@ fn claude_with_windows_shows_no_status_copy() {
 // ---------- the battery ----------
 
 #[test]
-fn claude_windows_are_batteries_with_remaining_percent_and_the_desktop_reset_format() {
+fn claude_windows_are_batteries_with_remaining_percent_and_the_reset_countdown() {
     let usage = [plan(
         Agent::Claude,
         vec![
@@ -146,8 +146,8 @@ fn claude_windows_are_batteries_with_remaining_percent_and_the_desktop_reset_for
             window("Weekly", Some(10_080), 12.5, Some((3 * 24 * 60 + 4 * 60) * MIN)),
         ],
     )];
-    // The bar fills with what is LEFT, the same share the text names (tui-constelacion S4; the desktop's bar fills
-    // with what is used, ui/app.js:1280-1286, beside the same «N% restante», :1287, :1295).
+    // The bar fills with what is LEFT, the same share the text names (tui-constelacion S4), never with what is used
+    // beside «N% restante».
     assert_eq!(
         rows_of(&model(&usage, None), "claude"),
         ["5h  ▕█████▊░░░░▏ 58% restante · reinicia en 2h 05m", "Sem ▕████████▊░▏ 87% restante · reinicia en 3d 4h"]
@@ -179,7 +179,7 @@ fn the_plan_name_follows_the_provider_name() {
 
 #[test]
 fn percent_is_clamped_and_the_fill_moves_in_eighths_of_a_cell() {
-    // ui/app.js:1280 clamps 0..100 and :1287 rounds like Math.round (halves up); the bar shows that rounded percent
+    // The percent is clamped to 0..100 and rounded like Math.round (halves up); the bar shows that rounded percent
     // in eighths of a cell (S26), so a 10-cell bar has 80 steps and anything left at all lights at least one eighth.
     let one = |used: f64| {
         let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
@@ -201,8 +201,8 @@ fn percent_is_clamped_and_the_fill_moves_in_eighths_of_a_cell() {
 
 #[test]
 fn the_level_follows_what_is_left_above_30_down_to_10_and_below() {
-    // S26: emerald above 30 % left, amber from 30 % down to 10 %, ruby below 10 %. These are the 70/90 % used of the
-    // desktop (ui/app.js:1282) except at exactly 10 % left, which is still amber here.
+    // S26: emerald above 30 % left, amber from 30 % down to 10 %, ruby below 10 %. These are 70/90 % used
+    // except at exactly 10 % left, which is still amber here.
     let level = |used: f64| {
         let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), used, None)])];
         batteries(&model(&usage, None), "codex")[0].level()
@@ -243,7 +243,7 @@ fn the_fill_is_quiet_then_amber_then_ruby_and_deepens_towards_its_start() {
 
 #[test]
 fn an_expired_window_reads_reiniciado_with_a_full_bar_and_no_reset() {
-    // ui/app.js:1279-1280, 1295: expired = resetsAt <= now → 0 % used and «reiniciado»: everything is left.
+    // Expired = resetsAt <= now → 0 % used and «reiniciado»: everything is left.
     for resets in [NOW, NOW - 1, 0] {
         let mut w = window("5 hours", Some(300), 88.0, None);
         w.resets_at = Some(resets);
@@ -265,8 +265,8 @@ fn a_window_without_a_finite_percent_reads_sin_lectura_and_has_no_bar() {
 }
 
 #[test]
-fn reset_time_uses_the_desktop_fmtin_steps() {
-    // ui/app.js:1176-1182 fmtIn.
+fn reset_time_uses_the_fmt_in_steps() {
+    // Minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
     for (ms, expected) in [
         (30 * MIN, "30m"),
         (59 * MIN + 29_000, "59m"),
@@ -281,8 +281,8 @@ fn reset_time_uses_the_desktop_fmtin_steps() {
 }
 
 #[test]
-fn window_labels_follow_the_desktop_strip() {
-    // ui/app.js:1262-1275 winLabel + 1449-1452 stripLabel.
+fn window_labels_are_short_and_the_week_reads_sem() {
+    // `window_label`: the time after the cleaned group, «Sem» for the week.
     let cases = [
         (Some(10_080), "x", "Sem"),
         (Some(300), "5 hours", "5h"),
@@ -552,8 +552,8 @@ fn deepseek(report: Option<&Report>) -> Option<String> {
 }
 
 #[test]
-fn deepseek_shows_what_is_left_in_the_desktops_words() {
-    // ui/app.js `money`: dollars with two decimals, four under a cent, zero as $0.00; any other currency after its amount.
+fn deepseek_shows_what_is_left_in_fixed_words() {
+    // `money`: dollars with two decimals, four under a cent, zero as $0.00; any other currency after its amount.
     assert_eq!(deepseek(Some(&left(12.345, "USD"))).as_deref(), Some("DeepSeek Saldo $12.35"));
     assert_eq!(deepseek(Some(&left(0.0042, "USD"))).as_deref(), Some("DeepSeek Saldo $0.0042"));
     assert_eq!(deepseek(Some(&left(0.0, "USD"))).as_deref(), Some("DeepSeek Saldo $0.00"));
@@ -564,8 +564,8 @@ fn deepseek_shows_what_is_left_in_the_desktops_words() {
 }
 
 #[test]
-fn a_failed_reading_gives_one_of_the_desktops_fixed_reasons_and_never_the_raw_word() {
-    // ui/app.js `WHY`.
+fn a_failed_reading_gives_one_of_the_fixed_reasons_and_never_the_raw_word() {
+    // `why`.
     for (reason, words) in [
         ("unauthorized", "clave rechazada"),
         ("network", "sin conexión"),
@@ -581,7 +581,7 @@ fn a_failed_reading_gives_one_of_the_desktops_fixed_reasons_and_never_the_raw_wo
 
 #[test]
 fn an_answer_that_is_not_an_amount_and_a_currency_code_is_never_printed() {
-    // The desktop's `validBalance`: a finite total and a currency of capital letters. Anything else is unexpected.
+    // A valid balance: a finite total and a currency of capital letters. Anything else is unexpected.
     for report in [left(f64::NAN, "USD"), left(f64::INFINITY, "USD"), left(1.0, ""), left(1.0, "usd"), left(1.0, "US D"), left(1.0, "\u{1b}[31mUSD"), left(1.0, "TOOLONGCODE")] {
         assert_eq!(deepseek(Some(&report)).as_deref(), Some("DeepSeek Saldo respuesta inesperada"), "{report:?}");
     }
@@ -589,7 +589,7 @@ fn an_answer_that_is_not_an_amount_and_a_currency_code_is_never_printed() {
 
 #[test]
 fn without_a_key_or_before_the_first_reading_deepseek_is_not_listed() {
-    // S13: nothing to say is not «$0.00». As on the desktop, the card exists only with a balance to show.
+    // S13: nothing to say is not «$0.00». The card exists only with a balance to show.
     assert_eq!(deepseek(None), None);
     assert_eq!(deepseek(Some(&Report::NoKey)), None);
     assert_eq!(model(&[], None).with_balance(None), model(&[], None), "the panel is exactly the one without DeepSeek");

@@ -56,8 +56,8 @@ fn parts() -> Parts {
 fn an_existing_database_builds_a_chat_bound_to_its_own_conversation() {
     let f = fixture("builds");
     f.create_db();
-    let desktop = Memory::open(&f.db()).unwrap();
-    desktop.aether_add_turn("user", "del escritorio", 1).unwrap();
+    let legacy = Memory::open(&f.db()).unwrap();
+    legacy.aether_add_turn("user", "de la conversación antigua", 1).unwrap();
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"Hola desde la TUI."}"#])).ok().expect("builds over an existing database");
 
     assert_eq!(f.key_reads.load(Ordering::SeqCst), 0, "assembling never reads the DeepSeek key");
@@ -66,13 +66,13 @@ fn an_existing_database_builds_a_chat_bound_to_its_own_conversation() {
     let memory = chat.backend.assistant.memory().unwrap();
     let rows: Vec<(String, String)> = memory.conversation_turns(CONVERSATION, 10).into_iter().map(|t| (t.role, t.text)).collect();
     assert_eq!(rows, [("user", "hola"), ("aether", "Hola desde la TUI.")].map(|(a, b)| (a.to_owned(), b.to_owned())));
-    assert_eq!(desktop.aether_turns(10).len(), 1, "the desktop conversation, read by another connection, is untouched");
+    assert_eq!(legacy.aether_turns(10).len(), 1, "the legacy conversation, read by another connection, is untouched");
 
     let events: Vec<AetherEvent> = chat.events.try_iter().collect();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: true } if text == "Hola desde la TUI.")), "{events:?}");
     chat.backend.aether.forget();
     assert!(memory.conversation_turns(CONVERSATION, 10).is_empty());
-    assert_eq!(desktop.aether_turns(10).len(), 1, "forget from the TUI clears only its conversation");
+    assert_eq!(legacy.aether_turns(10).len(), 1, "forget from the TUI clears only its conversation");
     assert!(chat.events.try_iter().any(|e| e == AetherEvent::Cleared));
 }
 
@@ -719,7 +719,7 @@ impl crate::engram::MemoryClient for FakeMemory {
 
 #[test]
 fn the_memory_tool_reaches_the_tui_through_the_shared_engine() {
-    // Same `Aether::run_tool` as the desktop: a recollection comes back labelled as memory, and no memory is stored.
+    // The core `Aether::run_tool`: a recollection comes back labelled as memory, and no memory is stored.
     let f = fixture("memory");
     f.create_db();
     let found = crate::engram::Page { items: vec![crate::engram::Observation { id: 3, title: "Puerto".into(), kind: "decision".into(), project: "alpha".into(), topic_key: "k".into(), content: "usar 7437".into(), created_at: "2026-11-01".into() }], omitted: 0, malformed: 0 };

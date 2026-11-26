@@ -231,7 +231,8 @@ impl Policy {
 }
 
 
-/// Where a toast is shown and what is known about the screen. The real one talks to Tauri; the tests use a fake.
+/// Where a toast is shown and what is known about the screen. No real one is wired since the desktop app
+/// was removed; the tests use a fake.
 pub trait Surface: Send + Sync {
     /// The main window is visible, focused and not minimised.
     fn in_view(&self) -> bool;
@@ -356,8 +357,6 @@ impl Notifier {
 
 mod events;
 pub use events::{agent_key, coverage, quota_notices, Coverage, Support, TurnTracker, FRESH_MS, QUOTA_FRESH_MS, QUOTA_RED_PERCENT, RELEVANT_MS};
-mod surface;
-pub use surface::TauriSurface;
 
 #[cfg(test)]
 mod tests;

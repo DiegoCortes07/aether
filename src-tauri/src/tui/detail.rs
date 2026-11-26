@@ -46,7 +46,7 @@ pub(super) struct Tool {
     pub(super) detail: String,
 }
 
-/// A shell command and what its tool reported. The terminal has no exit codes (they live in the desktop's digest
+/// A shell command and what its tool reported. The terminal has no exit codes (they live in the observer's digest
 /// store), so the verdict is the tool's own: ok, failed, or nothing either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Command {

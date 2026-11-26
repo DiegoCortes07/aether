@@ -1,5 +1,5 @@
-//! Tauri-free native worker ownership; capture assembly constructs the workers.
-//! Stop/join ordering and the nonblocking Drop reaper match the desktop lifecycle.
+//! Native worker ownership; capture assembly constructs the workers.
+//! Stop/join ordering and the nonblocking Drop reaper live here.
 
 use crate::{
     agent_feed, agy_usage, agy_watcher, claude_oauth_usage, codex_usage,

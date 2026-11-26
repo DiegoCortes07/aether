@@ -1,17 +1,18 @@
-//! AETHER inside the terminal client (T9b, decision D10): the same engine the desktop runs
-//! (`aether.rs` with `world.rs` and `quota.rs`), assembled without Tauri through `observer::backend::Backend`.
+//! AETHER inside the terminal client (T9b, decision D10): the core engine
+//! (`aether.rs` with `world.rs` and `quota.rs`), assembled through `observer::backend::Backend`.
 //! There is no alternative system prompt: every message enters through `Aether::say`, whatever the engine.
 //!
-//! What differs from the desktop is only where it lives and what it can reach:
-//! * **Conversation**: bound to the `tui` family (table `aether_conversation_turns`); the desktop keeps `aether_turns`.
+//! What this assembly decides is where AETHER lives and what it can reach:
+//! * **Conversation**: bound to the `tui` family (table `aether_conversation_turns`); the legacy `aether_turns` (the
+//!   conversation of the removed desktop app, kept so existing databases keep reading) is left alone.
 //!   `tui` is the conversation of earlier builds; `/reset` and `/compact` start `tui-<8 hex>` ones, `/resume` goes back
 //!   to any of them, and a start goes on with the one used last (`aether/conversation.rs`, metadata in
 //!   `aether_conversations`). `forget` here clears only the current conversation.
-//! * **Database**: the existing one, shared with the desktop (settings, autonomy, audit log, engine choice).
-//!   It must already exist: the terminal never creates it. Without it the chat is unavailable, with a fixed
-//!   reason (`UNAVAILABLE`), and no file or folder is created. Opening an existing database adds the
+//! * **Database**: the observer's, in the shared data root (settings, autonomy, audit log, engine choice).
+//!   It must already exist: the terminal never creates it (the observer does, when it opens `Memory`). Without it
+//!   the chat is unavailable, with a fixed reason (`UNAVAILABLE`), and no file or folder is created. Opening an existing database adds the
 //!   conversation table (`CREATE TABLE IF NOT EXISTS`) and touches no existing row.
-//! * **Terminals**: `HostTerminals`: the shared terminal host the desktop uses (this same executable started with
+//! * **Terminals**: `HostTerminals`: the shared terminal host (this same executable started with
 //!   `--terminal-host`, state in `host.json`) through `TerminalClient`, so AETHER lists, tails, writes to, stops and
 //!   starts agents from the chat. A host that is not running lists nothing (proposing never starts one); starting an
 //!   agent starts it, and a host that cannot start is refused with its own message. The programs come from this
@@ -20,13 +21,13 @@
 //! * **Quota**: the usage and Claude status this client mirrors, and an empty OpenCode report; what it does
 //!   not have reads «sin datos», never zero.
 //! * **Feed coverage** (S4): the last coverage the observer reported in its `Status` answer (`Inputs.feed`), so
-//!   `digestCoverage` and `agent_status` read what the desktop reads. The terminal starts no feed worker and writes no
+//!   `digestCoverage` and `agent_status` read what the observer reported. The terminal starts no feed worker and writes no
 //!   cursor; an observer that sends none leaves it empty, which reads «sin datos», never zero.
 //! * **Spend**: `SpendLog` lives only in memory, so DeepSeek spend is counted per process and starts at zero. The chat
 //!   keeps a handle to the same log (and to the quota brief) for `/cost`.
 //! * **DeepSeek key**: read from the credential store on each request (never here, never copied or logged).
 //!
-//! Per-process (not shared with a desktop running at the same time): the stop flag and epoch, pending
+//! Per-process (not shared with another client running at the same time): the stop flag and epoch, pending
 //! confirmations (60 s, in memory), the spend log, the monitor and Jarvis state. "Parar todo" sets
 //! `enabled = false` in the shared database, which blocks new autonomous actions in both processes; a turn
 //! already running in the other process finishes its current step.
@@ -58,7 +59,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) const CONVERSATION: &str = "tui";
 
 /// Shown when the database is not there. Fixed words; nothing from the filesystem is echoed.
-pub(super) const UNAVAILABLE: &str = "Chat no disponible: la base de datos de Aether todavía no existe. Ábrela una vez con la aplicación de escritorio.";
+pub(super) const UNAVAILABLE: &str = "Chat no disponible: la base de datos de Aether todavía no existe. Reinicia aether-tui para que el observador la cree.";
 
 /// Shown when the file exists but cannot be opened as the database.
 pub(super) const UNREADABLE: &str = "Chat no disponible: no se pudo abrir la base de datos de Aether.";
@@ -79,7 +80,7 @@ pub(super) struct Providers {
 }
 
 impl Providers {
-    /// The desktop's choices: AGY first, OpenCode only when the environment asks for it, DeepSeek's key read
+    /// The default choices: AGY first, OpenCode only when the environment asks for it, DeepSeek's key read
     /// from the same store on every request.
     pub(super) fn from_env() -> Self {
         let service = Arc::new(deepseek_balance::Service::system());
@@ -111,7 +112,7 @@ pub(super) const EXPORTS: &str = "exports";
 pub(super) fn open(root: &DataRoot, parts: Parts) -> Result<Chat, &'static str> { open_with_feed(root, parts, None) }
 
 /// The real assembly for `root`. The providers are only built once the database is known to exist. The feed coverage
-/// the observer sends (S4) goes in with it: AETHER's coverage tools read it exactly as the desktop's.
+/// the observer sends (S4) goes in with it: AETHER's coverage tools read it as the observer reported it.
 pub(super) fn open_with_feed(root: &DataRoot, parts: Parts, feed: Option<CoverageSnapshot>) -> Result<Chat, &'static str> {
     let terminals = Arc::new(HostTerminals::system().with_store(parts.store.clone()));
     assemble_feed(&root.memory_path(), parts, Providers::from_env, terminals, feed)
@@ -226,8 +227,8 @@ impl HostLink for ClientLink {
     fn resumes(&self) -> bool { true }
 }
 
-/// The terminals AETHER drives from the terminal client: the same shared host the desktop uses, as `HostedTerminals`
-/// in `lib.rs` does. A host that is not running reports no terminals, so merely proposing an action never starts one;
+/// The terminals AETHER drives from the terminal client: the shared terminal host.
+/// A host that is not running reports no terminals, so merely proposing an action never starts one;
 /// starting an agent does start it. Failures (a host that cannot start reads `TermError::unavailable`) reach the
 /// model in the host's own words, never as silence. The program list is read from the environment (`PATH`,
 /// `LOCALAPPDATA`) the way the host reads it (`terminal::protocol::programs`), so AETHER knows what exists with no host.
@@ -386,7 +387,7 @@ impl Drop for HostObservation {
     fn drop(&mut self) { let _ = self.stop.send(()); }
 }
 
-/// The desktop's quota brief over this client's data and an empty OpenCode report.
+/// AETHER's quota brief over this client's data and an empty OpenCode report.
 fn quota_text(usage: &(dyn Fn() -> Vec<PlanUsage> + Send + Sync), claude: &(dyn Fn() -> ClaudeUsageStatus + Send + Sync)) -> String {
     aether::quota::brief(&usage(), &claude(), &opencode_usage::Report::default(), crate::collector::now_ms())
 }

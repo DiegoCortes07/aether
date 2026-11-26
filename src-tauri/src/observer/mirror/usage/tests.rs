@@ -119,7 +119,7 @@ fn only_a_strictly_newer_entry_is_fed_again() {
 #[test]
 fn a_local_entry_newer_than_the_observers_is_not_overwritten_and_other_agents_still_feed() {
     let (f, h) = (Fixture::new(), Host::new());
-    h.local.set(plan(Agent::Claude, 77.0, 500)); // e.g. fresh from the desktop's OAuth poller
+    h.local.set(plan(Agent::Claude, 77.0, 500)); // e.g. fresh from the host's own OAuth poller
     f.usage.set(plan(Agent::Claude, 10.0, 100));
     f.usage.set(plan(Agent::Codex, 30.0, 100));
     f.run(|f, _| {

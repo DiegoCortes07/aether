@@ -6618,7 +6618,7 @@ impl shell::Runner for LoopShell {
     }
 }
 
-/// The turns stored in `db`: the desktop's and the TUI's conversation.
+/// The turns stored in `db`: the legacy `aether_turns` and the TUI's conversation.
 fn stored_turns(db: &std::path::Path) -> (usize, usize) {
     let memory = crate::persistence::Memory::open(db).unwrap();
     (memory.aether_turns(1000).len(), memory.conversation_turns("tui", 1000).len())

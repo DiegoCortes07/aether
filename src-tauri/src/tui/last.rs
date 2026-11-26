@@ -6,7 +6,7 @@
 //! * Claude (and any source without child sessions): a sub-agent's events carry `actor`/`actor_id` and the SAME
 //!   session id as its parent, and have no row of their own. The root row keeps only the events with no actor, so it
 //!   never shows what its sub-agents said.
-//! * Gentle Shell and Antigravity (`has_child_sessions`, as in ui/app.js:282): a child has its own session id and its
+//! * Gentle Shell and Antigravity (`has_child_sessions`): a child has its own session id and its
 //!   own row, and `parent_session_id` links it up. Its row matches by that id alone (its events may carry an actor), and
 //!   the parent, matching by its own id, never sees the child's messages.
 //!
@@ -44,7 +44,7 @@ pub(super) struct Shown {
     pub(super) placeholder: bool,
 }
 
-/// `hasChildSessions` (ui/app.js:282).
+/// The sources whose sub-agents run in sessions of their own: Gentle Shell and Antigravity.
 fn has_child_sessions(source: Option<&str>) -> bool {
     matches!(source, Some("gentle-shell" | "Antigravity CLI"))
 }

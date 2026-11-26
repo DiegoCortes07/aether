@@ -8,7 +8,7 @@
 //! of earlier builds) is listed all the same, and opening a database writes nothing.
 //!
 //! A family is a conversation key and the keys made from it (`tui`, `tui-1a2b3c4d`): the terminal client lists only its
-//! own, never the desktop's table nor another client's conversations.
+//! own, never the legacy `aether_turns` nor another client's conversations.
 use super::*;
 
 /// One conversation of a family, as `/resume` lists it.

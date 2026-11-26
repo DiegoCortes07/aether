@@ -43,7 +43,7 @@ pub(crate) struct MissionRequest {
     /// Gentle Shell only: what `recommend_agent` advises for this task. The launch choice and the card show it beside
     /// what will launch; it never changes what launches by itself.
     pub recommended: Option<launch::Recommended>,
-    /// No launch choice is shown for this request (the desktop): its card is the only place the recommendation is
+    /// No launch choice is shown for this request (a client without a launch picker): its card is the only place the recommendation is
     /// seen, so it also says that the answer may name another model, effort or profile.
     pub in_words: bool,
     /// A mission with a handoff: what it is asked and why, from the handoff's brief. Its `task` only points to the file.
@@ -407,7 +407,7 @@ impl Aether {
         let repo = std::path::PathBuf::from(call.text("repo"));
         if let Err(why) = self.mission_repo_allowed(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
-        if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo")); }
+        if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
         let (mut model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // Where the user chooses the model before confirming (the TUI), a model, effort or profile that cannot be used

@@ -16,7 +16,7 @@ use crate::assistant::models;
 
 /// Large prompt budget for DeepSeek, direct APIs and AGY (all serve large-context models; Claude/Codex CLIs keep 64 KiB).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
-/// What a turn says when the chosen CLI engine was not wired into this client (the desktop and the terminal wire both).
+/// What a turn says when the chosen CLI engine was not wired into this client (the terminal wires both).
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
 const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0, "AGY readiness writes files and is never called");
     }
     #[test]
-    fn capabilities_table_matches_the_method_and_the_serialized_desktop_output() {
+    fn capabilities_table_matches_the_method_and_its_pinned_serialized_output() {
         // Same shape as before; claude and openai are supported (T4) with their real passive readiness (empty host: nothing installed).
         const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
         const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
@@ -989,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_save_keeps_the_models_and_the_engine_info_shape_does_not_change() {
+    fn the_engine_save_keeps_the_models_and_the_engine_info_shape_does_not_change() {
         let (a, _, _) = swap_rig("deepseek");
         a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
         a.set_model("claude", "opus", 4).unwrap();

@@ -1,5 +1,5 @@
 //! Concrete capture assembly, shared without a UI or a second observation owner.
-//! Desktop supplies source defaults and callbacks; binding precedes producer startup.
+//! The caller supplies source defaults and callbacks; binding precedes producer startup.
 
 use crate::{
     agent_feed, agy_usage, agy_watcher, claude_oauth_usage, claude_origin,
@@ -26,7 +26,7 @@ pub(crate) struct Inputs {
     pub capture_text: Arc<AtomicBool>,
     pub origin: claude_origin::ClaudeOrigin,
     pub memory: Option<Arc<persistence::Memory>>,
-    // Already running before capture assembly, as in desktop setup.
+    // Already running before capture assembly.
     pub ticker: Option<monitor::Ticker>,
     #[cfg(test)]
     pub on_start: Arc<dyn Fn() + Send + Sync>,
@@ -47,15 +47,14 @@ pub(crate) struct Capture {
     pub readers: [ReaderWorker; 2],
 }
 
-/// Return the existing concrete owners for AppState and backend feed coverage.
-/// No stores, provider detection, quota preparation or UI state are created here.
-/// The collector's exact bind error is propagated before any producer below starts.
+/// The default feed and no recent AGY replay (the capture tests' entry).
+#[cfg(test)]
 pub(crate) fn start(input: Inputs, callbacks: Callbacks) -> Result<Capture, String> {
     start_with_feed(input, callbacks, None, false)
 }
 
-/// `feed_sources: None` keeps the default feed (user roots and the OpenCode CLI store), as the
-/// desktop uses; `Some` replaces it, so a headless host can keep the feed on injected local roots.
+/// `feed_sources: None` keeps the default feed (user roots and the OpenCode CLI store); `Some` replaces it, so a
+/// headless host can keep the feed on injected local roots.
 pub(crate) fn start_with_feed(
     input: Inputs, callbacks: Callbacks, feed_sources: Option<agent_feed::worker::NativeSources>,
     replay_agy_recent: bool,
@@ -176,7 +175,7 @@ pub(crate) fn track_pi_agents(sink: collector::Sink) -> (collector::Sink, PiAgen
 }
 
 /// Live Pi frames also feed AETHER, lifecycle only (start, shutdown) and only for a session whose agent a tailed event already
-/// showed. Every frame still goes to the desktop UI sink unchanged. Present even without a UI sink, so a headless observer
+/// showed. Every frame still goes to the UI sink, when there is one, unchanged. Present even without a UI sink, so a headless observer
 /// accepts the route too.
 pub(crate) fn live_sink(sink: collector::Sink, ui: Option<collector::LiveSink>, agents: PiAgents) -> Option<collector::LiveSink> {
     Some(Arc::new(move |frame| {
@@ -270,6 +269,6 @@ mod live_tests {
         let live = live_sink(sink, Some(ui), agents).unwrap();
         live(frame("kid", 1, FrameKind::Tool, Phase::Update));
         live(frame("kid", 2, FrameKind::Tool, Phase::Start));
-        assert_eq!(ui_seen.lock().unwrap().len(), 2, "every frame reaches the desktop UI, event or not");
+        assert_eq!(ui_seen.lock().unwrap().len(), 2, "every frame reaches the UI sink, event or not");
     }
 }

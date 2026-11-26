@@ -1,6 +1,6 @@
 //! Agents the user hid or deleted: one persisted flag per session id, one shared set every view reads.
 //!
-//! Hide keeps everything and only removes the agent from what is listed (the desktop, the terminal and what
+//! Hide keeps everything and only removes the agent from what is listed (the terminal and what
 //! AETHER shows the model) until `unhide_agent`. Delete (`delete_agent`) also forgets what Radar stored about
 //! that session (its record, its tool digests, its verification receipts) and keeps the flag so the live
 //! observation of a process that is still running cannot bring it back. Neither touches another tool's files

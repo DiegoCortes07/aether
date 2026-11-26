@@ -8,7 +8,7 @@ pub(super) struct Delegation {
     pub reason: Reason,
     handoff: Handoff,
     store: HandoffStore,
-    /// The conversation the proposal was made in (`None`: the desktop's own, which keeps no checkpoints).
+    /// The conversation the proposal was made in (`None`: the unbound legacy `aether_turns`, which keeps no checkpoints).
     conversation: Option<String>,
     pub checkpoint: Option<DelegationCheckpoint>,
     lines: usize,

@@ -22,7 +22,7 @@ fn every_agent_key_has_its_exact_icon_and_brand_colour() {
 
 #[test]
 fn the_identity_of_a_session_is_its_source_when_gentle_shell_else_its_agent() {
-    // ui/app.js identityHue (:295): source gentle-shell wins over the agent hue; any other source keeps the agent.
+    // The identity: source gentle-shell wins over the agent hue; any other source keeps the agent.
     assert_eq!(identity_of("claude", Some("gentle-shell")).icon, "❀");
     assert_eq!(identity_of("claude", None).icon, "✻");
     assert_eq!(identity_of("agy", Some("Antigravity CLI")).icon, "✦");

@@ -185,8 +185,8 @@ fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
 
 /// S21: the observer the TUI mirrors is the one that reads the quotas, so the real launch turns them on.
 #[test]
-fn the_desktop_config_runs_the_usage_pollers() {
-    assert!(Config::desktop().usage_pollers);
+fn the_standard_config_runs_the_usage_pollers() {
+    assert!(Config::standard().usage_pollers);
 }
 
 /// The pollers are started apart from the capture (which stays `offline`, so no OpenCode CLI) and gated
@@ -199,7 +199,7 @@ fn start_gates_the_usage_pollers_by_the_config_flag_only() {
     assert!(source.contains("offline: true"), "capture keeps leaving out the OpenCode CLI watcher");
 }
 
-/// An OAuth poll outcome folds into the status the `Usage` reply carries, like the desktop adapter.
+/// An OAuth poll outcome folds into the status the `Usage` reply carries, through `with_oauth`.
 #[test]
 fn an_oauth_outcome_folds_into_the_claude_status_slot() {
     use crate::usage::{ClaudeUsageState, OauthState, OauthStatus};

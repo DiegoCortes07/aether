@@ -581,7 +581,7 @@ fn touched_files_and_changes_are_summarised_for_supervisor_when_excerpts_are_ena
     child_write.parent_session_id = Some("sess-1".into());
     child_write.actor = Some("Writer".into());
     child_write.tool = Some("write_file".into());
-    child_write.detail = Some("ui/app.js (+40)".into());
+    child_write.detail = Some("src/app.js (+40)".into());
     let events = vec![read_ev, edit_ev, child_write];
 
     let off = build_context(&events, &session_req("sess-1"), Path::new(""), 10).unwrap();
@@ -592,7 +592,7 @@ fn touched_files_and_changes_are_summarised_for_supervisor_when_excerpts_are_ena
     let ctx = build_context(&events, &on, Path::new(""), 10).unwrap();
     assert!(ctx.text.contains("## Touched files & changes"));
     assert!(ctx.text.contains("- [MODIFIED] src/lib.rs (+14/-3) via Edit by main [e2]"));
-    assert!(ctx.text.contains("- [MODIFIED] ui/app.js (+40) via write_file by Writer [e3]"));
+    assert!(ctx.text.contains("- [MODIFIED] src/app.js (+40) via write_file by Writer [e3]"));
     assert!(ctx.text.contains("- [READ] src/config.rs via Read by main [e1]"));
 }
 

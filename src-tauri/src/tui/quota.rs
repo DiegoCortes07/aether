@@ -1,19 +1,18 @@
 //! Quota panel (T17a, T19b, T20f; S23, S26, S27, S13): the remaining quota of each provider in its own bordered box, one battery
 //! per window, and what is left in DeepSeek as an amount (`Quota::with_balance`; read by `tui/balance.rs`).
 //!
-//! The semantics are the desktop's `usageRow` (`ui/app.js:1278-1305`) over the quota agents Claude, Codex and Antigravity
-//! (`QUOTA_AGENTS`, `ui/app.js:13`; OpenCode and DeepSeek are not quota agents):
-//! - the used share is clamped to 0–100 (`:1280-1286`) and the text says what is left, `100 − round(used)` (`:1287`,
-//!   `:1295` «N% restante»). The bar fills with that same share, what is LEFT (tui-constelacion S4): the desktop's bar
-//!   fills with what is used, which here read as a full red bar beside «3% restante»;
-//! - a window whose reset time has passed reads «reiniciado» with a full bar: nothing of it is used (`:1279-1280`, `:1295`);
-//! - the reset countdown is `reinicia en <fmtIn>` while it lies in the future (`:1292`, `fmtIn` `:1176-1182`);
-//! - a provider without windows reads «sin lectura»; Claude adds why, in the desktop's words (`usageCards`, `:1427-1433`,
-//!   `claudeOauthHint`, `:1385-1401`). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
+//! The semantics, over the quota agents Claude, Codex and Antigravity (OpenCode and DeepSeek are not quota agents):
+//! - the used share is clamped to 0–100 and the text says what is left, `100 − round(used)` («N% restante»). The bar
+//!   fills with that same share, what is LEFT (tui-constelacion S4), never with what is used, which would read as a
+//!   full red bar beside «3% restante»;
+//! - a window whose reset time has passed reads «reiniciado» with a full bar: nothing of it is used;
+//! - the reset countdown is `reinicia en <fmt_in>` while it lies in the future;
+//! - a provider without windows reads «sin lectura»; Claude adds why in fixed words (`claude_copy`, the OAuth hint first
+//!   while waiting). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
 //!
 //! The look is S26's. The bar is drawn with eighth blocks (`▏▎▍▌▋▊▉█`) over a track, so a 10-cell bar has 80 steps. Its
 //! hue follows what is LEFT: quiet (`theme::CALM`, the percent in plain text) above 30 %, amber from 30 % down to 10 %,
-//! ruby below 10 % (the desktop's 70/90 % used, except that exactly 10 % left is still amber), and it deepens towards
+//! ruby below 10 % (70/90 % used, except that exactly 10 % left is still amber), and it deepens towards
 //! the start of the bar. The percent is right-aligned in its column and the reset time sits flush with the panel's
 //! right edge. Only a window that runs low takes a state colour (S1). The providers with no reading and nothing to
 //! add share one quiet row, their names at the left and «sin lectura» at the right edge; one that says why (Claude)
@@ -73,7 +72,7 @@ pub(super) struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Body {
     Windows(Vec<Battery>),
-    /// No windows: «sin lectura», with the reason when the desktop gives one (Claude only).
+    /// No windows: «sin lectura», with the reason when there is one (Claude only).
     Missing { reason: Option<String> },
     /// Money spent through a direct API key, today and this month: two numbers and never a bar.
     Spend(Spend),
@@ -81,14 +80,14 @@ pub(super) enum Body {
     Balance(Balance),
 }
 
-/// What is left in a prepaid account, in the desktop's words (`ui/app.js` `balanceText`, `money`, `WHY`).
+/// What is left in a prepaid account, in fixed words (`money`, `why`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Balance {
-    /// The amount as the desktop writes it: `$12.34`, `$0.0042`, `85.20 CNY`.
+    /// The amount as `money` writes it: `$12.34`, `$0.0042`, `85.20 CNY`.
     Left(String),
     /// The account says it has nothing available: «sin saldo».
     Empty,
-    /// It could not be read: one of the desktop's fixed reasons, never the raw reason word.
+    /// It could not be read: one of the fixed reasons of `why`, never the raw reason word.
     Unreadable(&'static str),
 }
 
@@ -102,7 +101,7 @@ impl Balance {
             Report::NoKey => None,
             Report::Error { reason } => Some(Balance::Unreadable(why(reason))),
             Report::Ok { available, currency, total, .. } => {
-                // The desktop's `validBalance`: a finite amount and a currency code of capital letters.
+                // A valid balance: a finite amount and a currency code of capital letters.
                 let valid = total.is_finite() && (1..=8).contains(&currency.len()) && currency.bytes().all(|b| b.is_ascii_uppercase());
                 Some(match (valid, available) {
                     (false, _) => Balance::Unreadable(why("unexpected")),
@@ -137,7 +136,7 @@ impl Balance {
     }
 }
 
-/// Why a balance could not be read, in the desktop's words (`WHY`); any other reason is «respuesta inesperada».
+/// Why a balance could not be read, in fixed words; any other reason is «respuesta inesperada».
 fn why(reason: &str) -> &'static str {
     match reason {
         "unauthorized" => "clave rechazada",
@@ -148,7 +147,7 @@ fn why(reason: &str) -> &'static str {
     }
 }
 
-/// The desktop's `money`: dollars with two decimals (four under a cent), any other currency after its amount.
+/// An amount as text: dollars with two decimals (four under a cent), any other currency after its amount.
 fn money(total: f64, currency: &str) -> String {
     match currency {
         "USD" if total == 0.0 || total >= 0.01 => format!("${total:.2}"),
@@ -214,7 +213,7 @@ pub(super) struct Battery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reading {
-    /// `used` is the clamped, rounded percent; `level` comes from the unrounded value like the desktop's; `reset` is the
+    /// `used` is the clamped, rounded percent; `level` comes from the unrounded value; `reset` is the
     /// time left until the window resets (`fmt_in`), when it lies in the future.
     Used { used: u8, level: Level, reset: Option<String> },
     Expired,
@@ -250,7 +249,7 @@ impl Quota {
     }
 
     /// The same panel with what is left in DeepSeek as its last provider (T20f, S27), replacing an earlier reading.
-    /// DeepSeek is listed only while there is something to say, as on the desktop: an amount, «sin saldo» or why the
+    /// DeepSeek is listed only while there is something to say: an amount, «sin saldo» or why the
     /// reading failed. With no key stored, or before the first reading, it is absent, never an invented number (S13).
     pub(super) fn with_balance(mut self, report: Option<&Report>) -> Self {
         self.entries.retain(|e| e.id != DEEPSEEK);
@@ -411,8 +410,8 @@ impl Columns {
     }
 }
 
-/// The quota panel data for the given real data. `claude` of `None` reads as the desktop's initial status
-/// (`ui/app.js:344`, waiting for the status line).
+/// The quota panel data for the given real data. `claude` of `None` reads as the initial status
+/// (`ClaudeUsageStatus::default()`, waiting for the status line).
 pub(super) fn quota_model(usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus>, now_ms: u64) -> Quota {
     let default = ClaudeUsageStatus::default();
     let claude = claude.unwrap_or(&default);
@@ -437,7 +436,7 @@ impl Battery {
             Reading::Unreadable
         } else {
             let used = w.used_percent.clamp(0.0, 100.0);
-            // What is left: under 10 % ruby, up to 30 % amber (S26); the unrounded value decides, like the desktop's.
+            // What is left: under 10 % ruby, up to 30 % amber (S26); the unrounded value decides.
             let level = if used > 90.0 { Level::High } else if used >= 70.0 { Level::Mid } else { Level::Ok };
             let reset = w.resets_at.filter(|r| *r != 0 && *r > now_ms).map(|r| fmt_in(r - now_ms));
             Reading::Used { used: js_round(used) as u8, level, reset }
@@ -791,7 +790,7 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-/// `fmtIn` (ui/app.js:1176-1182): minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
+/// Time left until a reset: minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
 fn fmt_in(ms: u64) -> String {
     let m = js_round(ms as f64 / 60_000.0) as u64;
     if m < 60 {
@@ -804,8 +803,8 @@ fn fmt_in(ms: u64) -> String {
     format!("{}d {}h", h / 24, h % 24)
 }
 
-/// `winLabel` (ui/app.js:1262-1275) and `stripLabel` (1449-1452: "Sem" for the week). The group
-/// clean-up of the desktop regexes is done word by word: drop a leading `Gemini <version> `, drop the
+/// The short label of a window: "Sem" for the week, else its time after its cleaned group. The group
+/// clean-up is done word by word: drop a leading `Gemini <version> `, drop the
 /// words model/models, `and` becomes `+`, spaces around `+` go.
 fn window_label(w: &UsageWindow) -> String {
     if w.window_mins == Some(10_080) {
@@ -839,8 +838,8 @@ fn clean_group(group: &str) -> String {
     kept.join(" ").replace(" + ", "+").replace(" +", "+").replace("+ ", "+")
 }
 
-/// Why Claude has no windows, in the desktop's words (`usageCards`, ui/app.js:1427-1433), with the
-/// OAuth hint first while waiting (`claudeOauthHint`, ui/app.js:1385-1401).
+/// Why Claude has no windows, in fixed words, with the
+/// OAuth hint first while waiting (`oauth_hint`).
 fn claude_copy(status: &ClaudeUsageStatus) -> String {
     match status.state {
         ClaudeUsageState::WaitingForStatusline => oauth_hint(status).unwrap_or_else(|| "Esperando la línea de estado".to_string()),

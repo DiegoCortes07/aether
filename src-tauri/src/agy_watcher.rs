@@ -209,7 +209,7 @@ impl AgyWatcher {
         }
     }
     /// Headless startup only: replay timestamped recent evidence, never an undated record or
-    /// evidence at/before a known session end. The desktop keeps its explicit replay policy.
+    /// evidence at/before a known session end.
     pub(crate) fn replay_recent_history(&self, memory: &crate::persistence::Memory) {
         let (default_model, workspaces) = read_agy_defaults(&self.roots);
         let mirrors = read_bridge_mirrors(&self.bridge);
@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(ids(&seen.lock().unwrap()), HashSet::from(["agy:old-plain".to_owned()]), "only the ordinary conversation replays");
         headless.stop();
 
-        // Desktop: hosted replay, live discovery, growth, and a native child's ancestor replay.
+        // Without the headless replay: hosted replay, live discovery, growth, and a native child's ancestor replay.
         let seen = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
         let copy = seen.clone();
         let w = AgyWatcher::with_bridge(Arc::new(move |e| copy.lock().unwrap().push(e)),

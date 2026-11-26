@@ -173,8 +173,9 @@ const DIED: &str = "AETHER se detuvo de forma inesperada";
 const STATE_IDLE: &str = "reposo";
 /// The state a turn starts in, before the engine reports one: the message was taken.
 const STATE_HEARD: &str = "escuchando";
-/// How long one frame of the live row of a running turn lasts. The loop ticks every 250 ms too, so no frame is skipped.
-const FRAME: Duration = Duration::from_millis(250);
+/// How long one frame of the live rows (a running turn, its tool row, a `!` line) lasts: the animations' frame
+/// (`motion.rs`, 10 fps). While one of them is on screen the loop wakes for every frame.
+const FRAME: Duration = crate::tui::motion::FRAME;
 const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
@@ -1155,7 +1156,7 @@ impl Panel {
 
     /// Reads the engine, its model and the models it accepts again (one `engine_info`: one credential-store read) and keeps them.
     /// Called where they can change: the commands, the picker, a stored key, a finished turn and, for a change made by another
-    /// process (the desktop app shares the settings), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
+    /// process (the settings live in the shared database), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
     fn refresh_engine_view(&mut self) -> bool {
         let fresh = match self._backend.as_ref() {
             Some(backend) => {
@@ -1393,6 +1394,11 @@ impl Panel {
 
     pub(in crate::tui) fn busy(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// Whether a live row with a spinner is on screen: a running turn (and its tool row) or a running `!` line.
+    pub(in crate::tui) fn moving(&self) -> bool {
+        self.turn.is_some() || self.shell.is_some()
     }
 
     /// A confirmation is waiting for the user's answer.

@@ -40,6 +40,7 @@ mod settings;
 mod shortcuts;
 mod quota;
 mod mention;
+mod motion;
 mod radar;
 mod shell;
 mod search;
@@ -100,7 +101,7 @@ const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 const TICK: Duration = Duration::from_millis(250);
 
 /// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
-/// the desktop's data root, the one the TUI joins.
+/// the shared data root, the one the TUI joins.
 #[cfg(windows)]
 pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
     crate::observer::cli::stop_main(args, || root::data_root().ok())
@@ -189,7 +190,7 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
     }
 }
 
-/// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
+/// The chat of the AETHER panel: the real assembly over the shared data root, or the fixed reason it is not there
 /// (no database, unreadable database, no session data). The rest of the terminal works either way.
 fn chat_panel(session: &impl Stop) -> Panel {
     #[cfg(windows)]
@@ -304,6 +305,10 @@ struct Content {
     /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
     /// nothing was read.
     observed: bool,
+    /// A working session's row is on the radar, so its dot turns (`motion.rs`).
+    moving: bool,
+    /// The animation frame the radar draws (`Board::set_phase`); `None` draws every glyph still.
+    phase: Option<u64>,
 }
 
 /// What the radar says about its filter (terminal-manager S8): the query, and how many root sessions of the radar's
@@ -386,6 +391,10 @@ struct Board {
     mention_files: mention::Files,
     /// The names this computer gives the hosted terminals (`/alias`, `r`), by host id, as `tui-settings.json` keeps them.
     aliases: settings::Aliases,
+    /// Where the animations take their time from (`motion.rs`): live for the user, still by default.
+    motion: motion::Clock,
+    /// The animation frame on screen, carried into every content the board builds.
+    phase: Option<u64>,
 }
 
 impl Board {
@@ -466,6 +475,22 @@ impl Board {
 
     fn content(&self) -> Option<&Content> {
         self.content.as_ref()
+    }
+
+    /// Whether the radar shows something that moves: a working session's turning dot.
+    fn moving(&self) -> bool {
+        self.content.as_ref().is_some_and(|content| content.moving)
+    }
+
+    /// Puts the radar's animation at `phase`, without building anything again. True when that is a new phase.
+    fn set_phase(&mut self, phase: Option<u64>) -> bool {
+        if std::mem::replace(&mut self.phase, phase) == phase {
+            return false;
+        }
+        if let Some(content) = self.content.as_mut() {
+            content.phase = phase;
+        }
+        true
     }
 
     /// Whether a window of the detail panel is on screen, so the navigation keys go to it instead of the radar.
@@ -900,7 +925,8 @@ impl Board {
             name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
         };
         let radar_text = tree.iter().map(named).collect();
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true };
+        let moving = roster::moving(&tree);
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -1824,7 +1850,10 @@ where
 {
     let host = crate::terminal::client::ClientConfig::for_app();
     // The names this computer gave the hosted terminals (terminal-manager S8), read once.
-    let board = Board { aliases: settings::saved_aliases(), ..Board::default() };
+    // The animations move on the monotonic clock (`motion.rs`). The loop tests that come through here keep a still one,
+    // so their frames and waits are the ones they count; the tests of the animations hand `run_loop_hosted` a fake one.
+    let motion = if cfg!(test) { motion::Clock::Still } else { motion::Clock::live() };
+    let board = Board { aliases: settings::saved_aliases(), motion, ..Board::default() };
     run_loop_hosted(terminal, next_event, hud, mirror, panel, key_saved, after_draw, board, host)
 }
 
@@ -1938,6 +1967,7 @@ where
     pace.sync(&mut board, &mut mirror);
     let size = terminal.size().map_err(io::Error::other)?;
     sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
+    board.set_phase(board.motion.phase());
     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None, None)?;
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
@@ -1959,6 +1989,8 @@ where
         if std::mem::take(&mut idled) {
             idle_at = std::time::Instant::now();
         }
+        // The wait ended for an animation frame (`motion.rs`), not for the idle work: a `None` then only draws.
+        let mut framed = false;
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
             Some(event) => {
@@ -1969,11 +2001,23 @@ where
             None => {
                 (state.burst_break, burst_breaks) = (false, 0);
                 let until_idle = (if attached.is_some() { PANE_TICK } else { TICK }).saturating_sub(idle_at.elapsed());
+                // Only while something that moves is on screen does the next frame bound the wait; at rest the loop
+                // wakes as it always did.
+                let moving = board.moving() || panel.as_ref().is_some_and(Panel::moving);
+                let until_frame = if moving { board.motion.until_next() } else { None };
+                let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
                     next_event(Duration::ZERO)?
                 } else if until_idle.is_zero() {
                     // The idle work is due: it goes first, and the input waiting is read right after it.
                     None
+                } else if frame_due {
+                    // A frame the input kept from being drawn (a steady stream of mouse moves): drawn now.
+                    framed = true;
+                    None
+                } else if let Some(until_frame) = until_frame.filter(|until_frame| *until_frame < until_idle) {
+                    framed = true;
+                    next_event(until_frame)?
                 } else {
                     next_event(until_idle)?
                 }
@@ -2107,6 +2151,7 @@ where
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
                 let size = terminal.size().map_err(io::Error::other)?;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
+                board.set_phase(board.motion.phase());
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
@@ -2121,6 +2166,19 @@ where
                 }
                 continue;
             }
+            // An animation frame (`motion.rs`): the state the loop already holds, drawn at the new phase. Nothing is
+            // read, fitted or built again, the idle work keeps its own deadline (`idled` stays false), and ratatui sends
+            // the console only the cells that moved. The same phase draws nothing.
+            None if framed => {
+                if board.set_phase(board.motion.phase()) {
+                    if let Some(panel) = panel.as_mut() {
+                        panel.animate();
+                    }
+                    draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
+                    after_draw();
+                }
+                continue;
+            }
             None => {
                 idled = true;
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
@@ -2128,6 +2186,7 @@ where
                 let hint_expired = attached.as_mut().is_some_and(terminal_view::Attached::expire_hint);
                 if attached.is_some() && last_tick.elapsed() < TICK {
                     if output || hint_expired {
+                        board.set_phase(board.motion.phase());
                         draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                         after_draw();
                     }
@@ -2160,6 +2219,7 @@ where
                 if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
+                    board.set_phase(board.motion.phase());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                     after_draw();
                 }
@@ -3149,6 +3209,12 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
             continue;
         }
         buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans.clone()), inner.width - x);
+        // A working session's dot turns with the animations' frame (`motion.rs`): one cell, its style kept.
+        if let (true, Some(phase)) = (mark.turning, content.phase) {
+            if let Some(cell) = (x + 2 < inner.width).then(|| buf.cell_mut((inner.x + x + 2, top + row as u16))).flatten() {
+                cell.set_symbol(motion::spinner(phase));
+            }
+        }
     }
 }
 

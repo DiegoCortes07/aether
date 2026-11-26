@@ -27,7 +27,7 @@ fn an_existing_database_with_only_tui_turns_opens_unchanged_and_lists_that_conve
         let m = Memory::open(&path).unwrap();
         m.conversation_add_turn("tui", "user", "¿cómo va el build?", 100).unwrap();
         m.conversation_add_turn("tui", "aether", "Va bien.", 200).unwrap();
-        m.aether_add_turn("user", "del escritorio", 50).unwrap();
+        m.aether_add_turn("user", "de la conversación antigua", 50).unwrap();
     }
     // A database of the build before this one: no metadata table at all.
     rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE aether_conversations;").unwrap();
@@ -39,7 +39,7 @@ fn an_existing_database_with_only_tui_turns_opens_unchanged_and_lists_that_conve
     assert!(dump(&path).1.is_empty(), "and write no metadata row");
     assert_eq!(list, [ConversationRow { id: "tui".into(), title: None, first_user: Some("¿cómo va el build?".into()), created_at: 100, updated_at: 200, opened_at: 0, turns: 2 }]);
     assert_eq!(m.conversation_last_opened("tui"), None, "an old database has no conversation the client switched to");
-    assert_eq!(m.aether_turns(10).len(), 1, "the desktop's conversation is not part of the family");
+    assert_eq!(m.aether_turns(10).len(), 1, "the legacy conversation is not part of the family");
     drop(m);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -106,7 +106,7 @@ fn undo_deletes_exactly_the_last_user_line_and_what_followed_it_in_that_conversa
     let dir = scratch("undo");
     let path = dir.join("memory.db");
     let m = Memory::open(&path).unwrap();
-    m.aether_add_turn("user", "del escritorio", 1).unwrap();
+    m.aether_add_turn("user", "de la conversación antigua", 1).unwrap();
     m.conversation_add_turn("tui", "user", "primera", 10).unwrap();
     m.conversation_add_turn("tui", "aether", "respuesta 1", 11).unwrap();
     m.conversation_add_turn("tui", "user", "segunda", 20).unwrap();
@@ -126,7 +126,7 @@ fn undo_deletes_exactly_the_last_user_line_and_what_followed_it_in_that_conversa
     let expected: Vec<_> = before.0.iter().filter(|row| !gone.contains(&row.0)).cloned().collect();
     assert_eq!(after.0, expected, "exactly those three rows went; every other row keeps its id, time and text");
     assert_eq!(after.1, before.1, "the metadata stays");
-    assert_eq!(m.aether_turns(10).len(), 1, "the desktop's conversation is untouched");
+    assert_eq!(m.aether_turns(10).len(), 1, "the legacy conversation is untouched");
 
     assert_eq!(m.conversation_undo("tui").unwrap().iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["primera", "respuesta 1"]);
     assert!(m.conversation_undo("tui").unwrap().is_empty(), "no user line left: nothing to undo");
@@ -147,7 +147,7 @@ fn undo_never_removes_lines_before_the_first_user_line() {
 }
 
 #[test]
-fn the_desktop_wipe_also_forgets_the_conversation_metadata() {
+fn the_full_wipe_also_forgets_the_conversation_metadata() {
     let m = Memory::open_in_memory().unwrap();
     m.conversation_create("tui-eeee5555", None, 10).unwrap();
     m.conversation_rename("tui-eeee5555", "Título privado", 11).unwrap();

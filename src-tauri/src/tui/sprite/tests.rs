@@ -1,20 +1,6 @@
 use super::*;
 
-/// The desktop source, read at compile time (this file is src-tauri/src/tui/sprite/tests.rs).
-const JS: &str = include_str!("../../../../ui/aether-render.js");
-
 const KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Agy, Kind::Deepseek, Kind::Opencode, Kind::Rose];
-
-/// The text between `start` and the first `end` after it.
-fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
-    let from = text.find(start).unwrap_or_else(|| panic!("{start:?} not in the desktop source")) + start.len();
-    &text[from..from + text[from..].find(end).expect("end marker")]
-}
-
-/// The quoted strings of one line: `name: ['...', '...'],`.
-fn quoted(line: &str) -> Vec<String> {
-    line.split('\'').skip(1).step_by(2).map(str::to_owned).collect()
-}
 
 /// `(symbol, fg, bg)` of one drawn cell.
 fn cell(lines: &[Line<'static>], line: usize, col: usize) -> (String, Option<Color>, Option<Color>) {
@@ -23,35 +9,12 @@ fn cell(lines: &[Line<'static>], line: usize, col: usize) -> (String, Option<Col
 }
 
 #[test]
-fn every_ported_sprite_equals_the_desktop_entry_cell_for_cell() {
-    let block = between(JS, "const SPRITES = {", "};");
-    let ported: [(&str, &Sprite); 6] = [("claude", &CLAUDE), ("codex", &CODEX), ("agy", &AGY), ("deepseek", &DEEPSEEK), ("opencode", &OPENCODE), ("rose", &ROSE)];
-    for (name, sprite) in ported {
-        let prefix = format!("{name}: [");
-        let line = block.lines().find(|l| l.trim_start().starts_with(&prefix)).unwrap_or_else(|| panic!("{name} missing in SPRITES"));
-        let expected: Vec<String> = sprite.iter().map(|r| r.to_string()).collect();
-        assert_eq!(quoted(line), expected, "sprite {name} drifted from ui/aether-render.js");
-    }
-    assert_eq!(block.lines().filter(|l| l.contains(": [")).count(), ported.len(), "SPRITES has an entry the TUI does not port");
-}
-
-#[test]
-fn the_rose_palette_and_the_eye_colour_equal_the_desktop() {
-    let line = JS.lines().find(|l| l.trim_start().starts_with("const ROSE = {")).expect("ROSE palette");
-    let desktop: Vec<(char, String)> = line
-        .split(['{', '}'])
-        .nth(1)
-        .unwrap()
-        .split(',')
-        .map(|p| {
-            let (k, v) = p.split_once(':').unwrap();
-            (k.trim().chars().next().unwrap(), v.trim().trim_matches('\'').to_owned())
-        })
-        .collect();
+fn the_rose_palette_and_the_eye_colour_keep_their_values() {
+    // The values the sprites were ported with; the TUI's table is now their only source.
     let ported: Vec<(char, String)> = ROSE_PALETTE.iter().map(|(c, (r, g, b))| (*c, format!("#{r:02x}{g:02x}{b:02x}"))).collect();
-    assert_eq!(ported, desktop);
-    assert!(JS.contains(&format!("'#{:02x}{:02x}{:02x}'", EYE.0, EYE.1, EYE.2)), "eye colour drifted");
-    assert!(JS.contains("a: shade(color, 0.55), m: shade(color, -0.5)"), "accent/mouth shading drifted");
+    let expected = [('r', "#c2185b"), ('p', "#ff1f7a"), ('c', "#880e4f"), ('g', "#3f9d5a"), ('s', "#2e7d46")];
+    assert_eq!(ported, expected.map(|(c, v)| (c, v.to_owned())).to_vec());
+    assert_eq!(EYE, (0x14, 0x18, 0x1e), "eye colour drifted");
 }
 
 #[test]
@@ -98,7 +61,7 @@ fn every_ported_sprite_renders_4_lines_of_12_cells() {
 }
 
 #[test]
-fn the_sprite_follows_the_desktop_mapping() {
+fn the_sprite_follows_the_source_then_the_agent_with_its_aliases() {
     assert_eq!(kind_of("claude", Some("gentle-shell")), Kind::Rose);
     assert_eq!(kind_of("codex", Some("gentle-shell")), Kind::Rose);
     assert_eq!(kind_of("claude", None), Kind::Claude);
@@ -113,7 +76,7 @@ fn the_sprite_follows_the_desktop_mapping() {
 }
 
 #[test]
-fn the_palette_shades_the_brand_colour_like_the_desktop() {
+fn the_palette_shades_the_brand_colour_towards_white_and_black() {
     let pal = palette(Kind::Claude, Color::Rgb(244, 140, 95));
     assert_eq!(pal('#'), Some(Color::Rgb(244, 140, 95)));
     assert_eq!(pal('a'), Some(Color::Rgb(250, 203, 183))); // towards white by 0.55
