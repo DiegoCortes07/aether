@@ -1936,6 +1936,8 @@ where
     let mut pace = MirrorPace::new();
     board.sync_missions(panel.as_ref(), crate::collector::now_ms());
     pace.sync(&mut board, &mut mirror);
+    let size = terminal.size().map_err(io::Error::other)?;
+    sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), None, None)?;
     after_draw();
     // Events read while looking past an Enter (`text_follows`); they are handled before anything new is read.
@@ -2103,6 +2105,8 @@ where
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
+                let size = terminal.size().map_err(io::Error::other)?;
+                sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                 after_draw();
                 // A finished selection: its text, read from the frame that shows it, goes to the clipboard, and the chat
@@ -2148,7 +2152,12 @@ where
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
-                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned {
+                // New sessions or quota readings resize the radar and the quota panel (chat-libre-segundo-plano S3).
+                let size = terminal.size().map_err(io::Error::other)?;
+                let fit = state.fit;
+                sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
+                let refit = state.fit != fit;
+                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2249,7 +2258,7 @@ where
                 let action = match action {
                     Action::Window(win) => {
                         let size = terminal.size().map_err(io::Error::other)?;
-                        if board.window(win, detail_size_with(Rect::new(0, 0, size.width, size.height), chatting(&state), input_rows(&state, Rect::new(0, 0, size.width, size.height), None))) { action } else { Action::None }
+                        if board.window(win, detail_size_with(Rect::new(0, 0, size.width, size.height), chatting(&state), input_rows(&state, Rect::new(0, 0, size.width, size.height), None), state.fit)) { action } else { Action::None }
                     }
                     other => other,
                 };
@@ -2359,7 +2368,7 @@ where
                     // Redraw only when the radar changed.
                     action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
                     // A click or a wheel notch on the detail panel: redraw only when its windows changed.
-                    Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows)) { Action::Window(win) } else { Action::None },
+                    Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows, state.fit)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
                         Some(panel) => {
                             let before = panel.scroll_offset();
@@ -2964,7 +2973,7 @@ fn input_rows(state: &State, area: Rect, attached: Option<bool>) -> u16 {
     if !wraps_draft(state) { return u16::try_from(state.input_lines()).unwrap_or(u16::MAX); }
     let width = match attached {
         Some(zoom) => layout::attached(area, 1, zoom).map_or(0, |l| l.input.width),
-        None => match layout::layout_with(area, chatting(state), 1) {
+        None => match layout::layout_with(area, chatting(state), 1, state.fit) {
             Screen::Panels(p) => p.input.width,
             Screen::TooSmall(_) => 0,
         },
@@ -2986,8 +2995,31 @@ fn screen_of(area: Rect, state: &State, attached: Option<bool>) -> Screen {
     let rows = input_rows(state, area, attached);
     match attached {
         Some(zoom) => layout::attached(area, rows, zoom).map_or(Screen::TooSmall(area), |l| Screen::Panels(l.panels())),
-        None => layout::layout_with(area, chatting(state), rows),
+        None => layout::layout_with(area, chatting(state), rows, state.fit),
     }
+}
+
+/// Measures what the radar and the quota panel are about to show (chat-libre-segundo-plano S3): the rows of the radar's
+/// list (with its incomplete-data notice, or the one row that says it is empty) and of the quota panel, at the widths
+/// the layout gives them (`layout::room`), the quota panel as tall as its full layout when that fits its cap. Called
+/// right before each frame, so the frame and the clicks on it use the same sizes.
+fn sync_fit(state: &mut State, area: Rect, content: Option<&Content>, quota: Option<&Quota>) {
+    let Some(room) = layout::room(area, input_rows(state, area, None)) else { return };
+    let radar = content.map_or(1, |content| {
+        let list = if content.tree.is_empty() { 1 } else { roster::roster(&content.tree, content.selected, usize::from(room.radar_width)).height };
+        usize::from(content.header.is_some()) + list
+    });
+    let empty;
+    let quota = match quota {
+        Some(quota) => quota,
+        None => {
+            empty = Quota::empty();
+            &empty
+        }
+    };
+    let quota = quota.lines(usize::from(room.quota_width), usize::from(room.quota_rows)).len();
+    let rows = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    state.fit = layout::Fit { radar: rows(radar), quota: rows(quota) };
 }
 
 /// The halo of a panel (S26): the cyan one is where the navigation keys go, the radar or, while a detail `window` is on
@@ -3007,12 +3039,13 @@ fn halo(title: &str, state: &State, window: bool) -> theme::Halo {
 /// the scroll of an open window is clamped against. Nothing when the terminal is too small for panels.
 #[cfg(test)] // the loop asks `detail_size_with`, with the rows its input bar has
 fn detail_size(area: Rect, chat: bool) -> (usize, usize) {
-    detail_size_with(area, chat, 1)
+    detail_size_with(area, chat, 1, layout::Fit::default())
 }
 
-/// `detail_size` with the input bar `input_rows` tall (terminal-manager S2), as `screen_for` draws it.
-fn detail_size_with(area: Rect, chat: bool, input_rows: u16) -> (usize, usize) {
-    match layout::layout_with(area, chat, input_rows) {
+/// `detail_size` with the input bar `input_rows` tall (terminal-manager S2) and the radar and quota panel of `fit`, as
+/// `screen_for` draws it.
+fn detail_size_with(area: Rect, chat: bool, input_rows: u16, fit: layout::Fit) -> (usize, usize) {
+    match layout::layout_with(area, chat, input_rows, fit) {
         Screen::Panels(p) => {
             let inner = detail::inner(p.detail);
             (usize::from(inner.width), usize::from(inner.height))

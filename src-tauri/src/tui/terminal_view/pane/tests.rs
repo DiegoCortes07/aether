@@ -100,9 +100,9 @@ impl FakeHost {
         self.writes.lock().unwrap().clone()
     }
 
-    /// Waits up to three seconds for `done` to hold.
+    /// Waits up to fifteen seconds for `done` to hold: it returns as soon as it holds, and the whole suite on a loaded machine can take seconds.
     pub(in crate::tui) fn wait(&self, mut done: impl FnMut(&Self) -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if done(self) {
                 return true;

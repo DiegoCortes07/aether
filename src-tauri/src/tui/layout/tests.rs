@@ -1,6 +1,6 @@
 use super::*;
 
-/// Inner cells the radar keeps at every wide size: room for a constellation with its alert line.
+/// Inner cells the radar keeps at every wide size: the left column is never narrower than the detail grid needs.
 const RADAR_ROOM: usize = 40;
 
 fn area(w: u16, h: u16) -> Rect {
@@ -14,29 +14,86 @@ fn panels(w: u16, h: u16) -> Panels {
     }
 }
 
+fn cells(r: Rect) -> u32 {
+    u32::from(r.width) * u32::from(r.height)
+}
+
+/// chat-libre-segundo-plano S3: «lo escencial es SIEMPRE el chat, luego el detalle de los agentes, y poder tambien ver los
+/// agentes en el radar (pero no tanto espacio como ahora)». At 120×40 the radar had a 78×17 band and AETHER 66×21.
 #[test]
-fn wide_120x40_is_a_radar_and_quota_band_over_detail_45_and_aether_55() {
+fn wide_120x40_is_the_chat_column_on_the_right_and_a_short_radar_over_the_quota_panel_and_the_detail() {
     let p = panels(120, 40);
     assert_eq!(p.hud, Rect::new(0, 0, 120, 1));
-    assert_eq!(p.radar, Rect::new(0, 1, 78, 17));
-    assert_eq!(p.quota, Rect::new(78, 1, 42, 17));
-    assert_eq!(p.detail, Rect::new(0, 18, 54, 21));
-    assert_eq!(p.aether, Rect::new(54, 18, 66, 21));
+    assert_eq!(p.aether, Rect::new(50, 1, 70, 38), "the chat: the whole body on the right");
+    assert_eq!(p.radar, Rect::new(0, 1, 50, 8), "the radar: its list (six rows by default) and its borders");
+    assert_eq!(p.quota, Rect::new(0, 9, 50, 5), "the quota panel: its three compact rows");
+    assert_eq!(p.detail, Rect::new(0, 14, 50, 25), "the detail: the rest of the column");
     assert_eq!(p.input, Rect::new(0, 39, 120, 1), "everyday the bar is the row of the radar's keys, the whole width");
+    assert!(cells(p.radar) * 3 < 1326, "a third of the old band: {:?}", p.radar);
+    assert!(cells(p.aether) > 2 * 1386 * 9 / 10, "nearly twice the old chat: {:?}", p.aether);
 }
 
 #[test]
-fn stacked_80x40_is_radar_quota_detail_aether_with_the_remainder_in_the_detail() {
+fn stacked_80x40_is_a_short_radar_the_quota_band_then_the_detail_and_a_larger_aether() {
     let p = panels(80, 40);
     assert_eq!(p.hud, Rect::new(0, 0, 80, 1));
-    assert_eq!(p.radar, Rect::new(0, 1, 80, 11));
-    assert_eq!(p.quota, Rect::new(0, 12, 80, 5));
-    assert_eq!(p.detail, Rect::new(0, 17, 80, 11));
-    assert_eq!(p.aether, Rect::new(0, 28, 80, 11));
+    assert_eq!(p.radar, Rect::new(0, 1, 80, 8));
+    assert_eq!(p.quota, Rect::new(0, 9, 80, 5));
+    assert_eq!(p.detail, Rect::new(0, 14, 80, 11));
+    assert_eq!(p.aether, Rect::new(0, 25, 80, 14));
     assert_eq!(p.input, Rect::new(0, 39, 80, 1));
-    // The remainder rows go to the detail: 80x41 leaves one more.
     let q = panels(80, 41);
-    assert_eq!((q.radar.height, q.quota.height, q.detail.height, q.aether.height), (11, 5, 12, 11));
+    assert_eq!((q.radar.height, q.quota.height, q.detail.height, q.aether.height), (8, 5, 11, 15), "the rounding goes to AETHER");
+}
+
+/// S3: «hay que tener lo necesario para que se vea bien»: the radar is as tall as its list, never under two rows and its
+/// borders, never over 3/10 of a wide body (a quarter of what the quota band leaves when stacked), and what it does not
+/// take is the detail's; the chat does not change.
+#[test]
+fn the_radar_takes_the_rows_its_list_needs_and_gives_the_rest_to_the_detail() {
+    let at = |w: u16, h: u16, radar: u16| match layout_with(area(w, h), false, 1, Fit { radar, quota: 3 }) {
+        Screen::Panels(p) => p,
+        other => panic!("{other:?}"),
+    };
+    let wide = |radar| at(120, 40, radar);
+    assert_eq!(wide(1).radar.height, RADAR_MIN, "the empty notice still has a readable panel");
+    assert_eq!((wide(2).radar.height, wide(5).radar.height, wide(9).radar.height), (4, 7, 11));
+    assert_eq!(wide(60).radar.height, 11, "a long list scrolls in 3/10 of the body");
+    assert_eq!(wide(2).detail.height, wide(9).detail.height + 7, "the rows the radar does not take are the detail's");
+    assert_eq!(wide(2).aether, wide(60).aether, "the chat does not change with the list");
+    assert_eq!((at(80, 40, 1).radar.height, at(80, 40, 3).radar.height, at(80, 40, 60).radar.height), (4, 5, 8));
+    assert!(at(80, 40, 2).aether.height > at(80, 40, 60).aether.height, "stacked, a short list gives rows to the chat too");
+}
+
+/// S3: the chat is the largest panel and the detail the next, at every size and whatever the radar and quota panel want.
+#[test]
+fn the_chat_is_the_largest_panel_and_the_detail_the_next_at_every_size() {
+    for w in (MIN_WIDTH..=300u16).step_by(7) {
+        for h in (12..=100u16).step_by(3) {
+            for chat in [false, true] {
+                for (radar, quota) in [(0, 0), (1, 3), (6, 3), (14, 12), (200, 200)] {
+                    let Screen::Panels(p) = layout_with(area(w, h), chat, 1, Fit { radar, quota }) else { panic!("{w}x{h}") };
+                    assert!(cells(p.aether) >= cells(p.detail), "{w}x{h} chat {chat} fit {radar},{quota}: {p:?}");
+                    assert!(cells(p.detail) >= cells(p.radar), "{w}x{h} chat {chat} fit {radar},{quota}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_room_the_fit_is_measured_in_is_the_radar_and_the_quota_panel_inside_their_borders() {
+    assert_eq!(room(area(120, 40), 1), Some(Room { radar_width: 48, quota_width: 48, quota_rows: 7 }));
+    assert_eq!(room(area(80, 40), 1), Some(Room { radar_width: 78, quota_width: 78, quota_rows: 3 }));
+    assert_eq!(room(area(MIN_WIDTH - 1, 40), 1), None);
+    for (w, h) in [(120u16, 40u16), (100, 30), (80, 40), (300, 90)] {
+        let Screen::Panels(p) = layout_for(area(w, h), false) else { panic!() };
+        let r = room(area(w, h), 1).unwrap();
+        assert_eq!((r.radar_width, r.quota_width), (p.radar.width - 2, p.quota.width - 2), "{w}x{h}");
+        let tall = layout_with(area(w, h), false, 1, Fit { radar: 6, quota: 500 });
+        let Screen::Panels(tall) = tall else { panic!() };
+        assert_eq!(tall.quota.height - 2, r.quota_rows, "{w}x{h}: the quota panel's cap");
+    }
 }
 
 #[test]
@@ -54,22 +111,21 @@ fn breakpoint_is_99_stacked_100_side_by_side() {
     let (a, b) = (panels(99, 30), panels(100, 30));
     assert_eq!((a.radar.x, a.quota.x, a.detail.x, a.aether.x), (0, 0, 0, 0), "stacked share the left edge");
     assert!(a.radar.y < a.quota.y && a.quota.y < a.detail.y && a.detail.y < a.aether.y);
-    assert_eq!(b.radar.y, 1, "the radar and quota band is on top");
-    assert_eq!(b.quota.y, b.radar.y, "quota sits beside the radar");
-    assert!(b.radar.x == 0 && b.radar.x < b.quota.x && b.quota.x == b.radar.width);
-    assert_eq!((b.detail.y, b.aether.y), (b.radar.y + b.radar.height, b.radar.y + b.radar.height), "detail and aether share the row under the band");
-    assert!(b.detail.x == 0 && b.detail.x < b.aether.x && b.aether.x == 45);
-    assert_eq!((b.radar.width, b.quota.width, b.detail.width, b.aether.width), (58, 42, 45, 55), "the quota panel's 42-column floor");
+    assert_eq!((b.radar.x, b.quota.x, b.detail.x), (0, 0, 0), "the left column");
+    assert_eq!((b.radar.y, b.quota.y, b.detail.y), (1, 1 + b.radar.height, 1 + b.radar.height + b.quota.height), "radar, quota, detail");
+    assert_eq!(b.aether, Rect::new(42, 1, 58, 28), "AETHER: the rest of the width, the whole body");
+    assert_eq!((b.radar.width, b.quota.width, b.detail.width), (42, 42, 42), "the column's 42-column floor");
 }
 
 #[test]
-fn the_wide_radar_keeps_room_for_its_cards_at_every_wide_width() {
-    // The card needs MIN_WIDTH cells inside the border (card.rs); the quota takes 32 %, never under 42 columns (the
-    // width of the chat layout's left column, tui-five-adjustments S2), so 100 columns leave 56.
+fn the_wide_left_column_keeps_room_for_the_detail_grid_and_gives_every_extra_column_past_64_to_the_chat() {
+    // The detail's grid needs 40 inner cells (detail.rs); the column is 42 % of the width, between 42 and 64 columns.
     for w in 100..=300u16 {
         let p = panels(w, 40);
         assert!(usize::from(p.radar.width - 2) >= RADAR_ROOM, "{w}: radar {:?}", p.radar);
-        assert_eq!(p.quota.width, (w * 32 / 100).max(42), "{w}");
+        assert_eq!(p.detail.width, (w * 42 / 100).clamp(42, 64), "{w}");
+        assert_eq!((p.radar.width, p.quota.width), (p.detail.width, p.detail.width), "{w}");
+        assert_eq!(p.aether.width, w - p.detail.width, "{w}");
     }
 }
 
@@ -87,9 +143,9 @@ fn a_shifted_origin_is_respected() {
     let Screen::Panels(p) = layout(origin) else { panic!() };
     assert_eq!(p.hud, Rect::new(7, 3, 120, 1));
     assert_eq!(p.input, Rect::new(7, 42, 120, 1));
-    assert_eq!(p.radar.x, 7);
-    assert_eq!(p.quota.x + p.quota.width, 127);
+    assert_eq!((p.radar.x, p.quota.x, p.detail.x), (7, 7, 7));
     assert_eq!(p.aether.x + p.aether.width, 127);
+    assert_eq!(p.aether.y, 4);
 }
 
 fn overlap(a: Rect, b: Rect) -> bool {
@@ -137,30 +193,24 @@ fn chat_panels(w: u16, h: u16) -> Panels {
 }
 
 #[test]
-fn chat_mode_wide_gives_aether_a_column_of_the_whole_body_and_stacks_the_rest_beside_it() {
-    // 120×40: body rows 1..39. AETHER: everything right of the left column, all 38 rows. The left column is as wide as the
-    // everyday quota panel (42) and the quota panel keeps its everyday 17 rows (tui-five-adjustments S2); the radar and
-    // the detail share the other 21, the remainder row in the detail.
-    let p = chat_panels(120, 40);
-    assert_eq!(p.aether, Rect::new(42, 1, 78, 38));
-    assert_eq!(p.radar, Rect::new(0, 1, 42, 10));
-    assert_eq!(p.quota, Rect::new(0, 11, 42, 17));
-    assert_eq!(p.detail, Rect::new(0, 28, 42, 12));
-    assert_eq!(p.input, Rect::new(42, 39, 78, 1), "the bar is the foot of the chat column");
-    assert_eq!(p.hud, panels(120, 40).hud, "the HUD does not move");
-    // «hacer mas amplio el chat»: nearly twice the cells of the everyday panel.
-    let cells = |r: Rect| u32::from(r.width) * u32::from(r.height);
-    assert!(cells(p.aether) * 10 >= cells(panels(120, 40).aether) * 18, "{:?} vs {:?}", p.aether, panels(120, 40).aether);
+fn chat_mode_wide_keeps_every_panel_where_it_was_and_puts_the_bar_at_the_foot_of_the_chat() {
+    // 120×40: the chat column is the everyday one; the bar leaves the bottom row to the detail beside it.
+    let (day, p) = (panels(120, 40), chat_panels(120, 40));
+    assert_eq!(p.aether, Rect::new(50, 1, 70, 38));
+    assert_eq!((p.aether, p.radar, p.quota), (day.aether, day.radar, day.quota), "opening the chat moves nothing");
+    assert_eq!(p.detail, Rect::new(0, 14, 50, 26), "the detail runs to the bottom row");
+    assert_eq!(p.input, Rect::new(50, 39, 70, 1), "the bar is the foot of the chat column");
+    assert_eq!(p.hud, day.hud, "the HUD does not move");
 }
 
 #[test]
-fn chat_mode_stacked_gives_aether_half_of_what_the_quota_band_leaves() {
-    // 80×40: body 38 rows, quota band 5, 33 left: AETHER 16, the radar 8 and the detail 9.
+fn chat_mode_stacked_gives_aether_more_of_what_the_radar_and_the_quota_band_leave() {
+    // 80×40: body 38 rows, quota band 5, radar 8: of the 25 left the detail takes 35 % and AETHER the rest.
     let p = chat_panels(80, 40);
     assert_eq!(p.radar, Rect::new(0, 1, 80, 8));
     assert_eq!(p.quota, Rect::new(0, 9, 80, 5));
-    assert_eq!(p.detail, Rect::new(0, 14, 80, 9));
-    assert_eq!(p.aether, Rect::new(0, 23, 80, 16));
+    assert_eq!(p.detail, Rect::new(0, 14, 80, 8));
+    assert_eq!(p.aether, Rect::new(0, 22, 80, 17));
     assert!(p.aether.height > panels(80, 40).aether.height);
 }
 
@@ -217,7 +267,7 @@ fn the_input_bar_grows_one_row_per_line_up_to_six_taken_from_the_body() {
     for chat in [false, true] {
         let one = match layout_for(area(120, 40), chat) { Screen::Panels(p) => p, other => panic!("{other:?}") };
         for rows in 0..=9u16 {
-            let Screen::Panels(p) = layout_with(area(120, 40), chat, rows) else { panic!("{rows}") };
+            let Screen::Panels(p) = layout_with(area(120, 40), chat, rows, Fit::default()) else { panic!("{rows}") };
             let grown = rows.clamp(1, INPUT_MAX_ROWS);
             // Chatting, wide, the bar is the foot of AETHER's column and the detail beside it runs to the bottom; otherwise the bar
             // is the whole bottom row and the body ends right above it.
@@ -229,7 +279,7 @@ fn the_input_bar_grows_one_row_per_line_up_to_six_taken_from_the_body() {
             assert_eq!(bottom, p.input.y, "chat {chat}, {rows} rows: the body ends right above the bar");
             assert_eq!(p.detail.y + p.detail.height, if chat { 40 } else { p.input.y }, "chat {chat}, {rows} rows: the detail");
         }
-        assert_eq!(layout_with(area(120, 40), chat, 1), layout_for(area(120, 40), chat), "one row is the layout as it was");
+        assert_eq!(layout_with(area(120, 40), chat, 1, Fit::default()), layout_for(area(120, 40), chat), "one row is the layout as it was");
     }
 }
 
@@ -238,7 +288,7 @@ fn a_grown_input_bar_never_takes_the_rows_the_four_panels_need() {
     for w in [20u16, 60, 99, 100, 160, 300] {
         for h in [6u16, 7, 8, 9, 10, 12, 24, 60] {
             for chat in [false, true] {
-                let Screen::Panels(p) = layout_with(area(w, h), chat, INPUT_MAX_ROWS) else { panic!("{w}x{h}") };
+                let Screen::Panels(p) = layout_with(area(w, h), chat, INPUT_MAX_ROWS, Fit::default()) else { panic!("{w}x{h}") };
                 assert_eq!(p.input.height, INPUT_MAX_ROWS.min(h - (MIN_HEIGHT - 1)), "{w}x{h}");
                 let all = [p.hud, p.radar, p.quota, p.detail, p.aether, p.input];
                 for (i, r) in all.iter().enumerate() {
