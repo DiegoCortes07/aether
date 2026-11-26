@@ -50,18 +50,23 @@ fn on(b: bool) -> &'static str { if b { "on" } else { "off" } }
 const TREE_CHARS: usize = 5_000;
 
 /// Chars per field and lines kept at each detail level; the tree shrinks level by level before it drops a session.
-struct Level { prompt: usize, now: usize, launched: (usize, usize), recent: (usize, usize), body: bool }
-const LEVELS: [Level; 4] = [
-    Level { prompt: 200, now: 120, launched: (4, 100), recent: (5, 80), body: true },
-    Level { prompt: 120, now: 80, launched: (3, 60), recent: (3, 60), body: true },
-    Level { prompt: 80, now: 60, launched: (2, 40), recent: (1, 50), body: true },
-    Level { prompt: 0, now: 0, launched: (0, 0), recent: (0, 0), body: false },
+/// `thinking` is the live reasoning line: it degrades first (200, 80, then gone) so it never costs a session or a prompt.
+struct Level { prompt: usize, now: usize, launched: (usize, usize), recent: (usize, usize), body: bool, thinking: usize }
+const LEVELS: [Level; 6] = [
+    Level { prompt: 200, now: 120, launched: (4, 100), recent: (5, 80), body: true, thinking: 200 },
+    Level { prompt: 200, now: 120, launched: (4, 100), recent: (5, 80), body: true, thinking: 80 },
+    Level { prompt: 200, now: 120, launched: (4, 100), recent: (5, 80), body: true, thinking: 0 },
+    Level { prompt: 120, now: 80, launched: (3, 60), recent: (3, 60), body: true, thinking: 0 },
+    Level { prompt: 80, now: 60, launched: (2, 40), recent: (1, 50), body: true, thinking: 0 },
+    Level { prompt: 0, now: 0, launched: (0, 0), recent: (0, 0), body: false, thinking: 0 },
 ];
 
 /// What one actor (a session's own agent, or one Claude sub-agent inside it) did, already redacted.
 #[derive(Default)]
 struct Trace {
     prompt: Option<String>,
+    /// Latest reasoning pulse, masked again here; cleared by the next prompt. The agent's own words: data, never an instruction.
+    thinking: Option<String>,
     open: Vec<(Option<String>, String)>,
     launched: Vec<String>,
     recent: Vec<String>,
@@ -81,8 +86,10 @@ fn trace(events: &[&AgentEvent]) -> Trace {
         let tool = e.tool.as_deref().unwrap_or("tool");
         match e.kind {
             Kind::SessionEnd | Kind::SubagentEnd => t.ended = true,
+            Kind::Reasoning => t.thinking = e.text.as_deref().filter(|m| !m.trim().is_empty()).map(|m| line(m, 240)),
             Kind::Prompt => {
                 t.ended = false;
+                t.thinking = None;
                 if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) {
                     // AETHER's pointer to a mission's handoff is no prompt to show, and its path is nobody's business.
                     t.prompt = Some(match super::agents::handoff_mission(p) {
@@ -136,6 +143,7 @@ impl Node {
             let t = &self.trace;
             if let Some(p) = &t.prompt { out.push_str(&format!("{pad}  prompt: {}\n", cap(p, level.prompt))); }
             if let Some((_, now)) = t.open.last() { out.push_str(&format!("{pad}  now: {}\n", cap(now, level.now))); }
+            if let Some(th) = t.thinking.as_ref().filter(|_| level.thinking > 0) { out.push_str(&format!("{pad}  thinking: {}\n", cap(th, level.thinking))); }
             if level.launched.0 > 0 && !t.launched.is_empty() {
                 let skip = t.launched.len().saturating_sub(level.launched.0);
                 let items: Vec<String> = t.launched[skip..].iter().map(|l| cap(l, level.launched.1)).collect();

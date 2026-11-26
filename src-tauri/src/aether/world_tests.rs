@@ -146,3 +146,117 @@ fn rules_match_the_code_session_read_is_not_gated_by_the_investigate_switch() {
     assert!(r.contains("World") && r.contains("recent activity") && r.contains("subagent"), "World now carries prompt, tool, subagents and activity");
     assert!(r.contains("sin datos"));
 }
+
+fn thought(session: &str, ts: u64, text: &str) -> AgentEvent {
+    let mut e = ev(session, ts, Kind::Reasoning);
+    e.text = Some(text.into());
+    e
+}
+
+#[test]
+fn a_live_session_shows_its_thinking_and_an_ended_or_stale_one_does_not() {
+    let events = vec![
+        prompt("live1111", 595_000, "arregla el build"),
+        thought("live1111", 596_000, "voy a leer primero el parser"),
+        prompt("done2222", 595_000, "otra tarea"),
+        thought("done2222", 596_000, "pensamiento de sesión terminada"),
+        ev("done2222", 597_000, Kind::SessionEnd),
+    ];
+    let w = world_text(&input(&events));
+    assert!(w.contains("  thinking: voy a leer primero el parser\n"), "{w}");
+    assert!(!w.contains("sesión terminada"), "{w}");
+    // Stale: the last event is older than the live window.
+    let stale = vec![prompt("old33333", 1_000, "tarea vieja"), thought("old33333", 2_000, "pensamiento de sesión inactiva")];
+    let mut late = input(&stale);
+    late.now = T0 + 3 * 60 * 60 * 1000;
+    let w_stale = world_text(&late);
+    assert!(w_stale.contains("old33333") && !w_stale.contains("thinking:") && !w_stale.contains("inactiva"), "{w_stale}");
+    // A new prompt closes the previous thought.
+    let mut next = events.clone();
+    next.push(prompt("live1111", 598_000, "ahora otra cosa"));
+    assert!(!world_text(&input(&next)).contains("thinking:"));
+    // The latest thought wins.
+    next.push(thought("live1111", 599_000, "segundo pensamiento"));
+    let w = world_text(&input(&next));
+    assert!(w.contains("thinking: segundo pensamiento") && !w.contains("leer primero"), "{w}");
+}
+
+#[test]
+fn without_reasoning_events_the_world_is_unchanged() {
+    let events = scenario();
+    assert!(!world_text(&input(&events)).contains("thinking:"));
+}
+
+fn busy_world(sessions: u64, with_thinking: bool) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    for i in 0..sessions {
+        let id = format!("sess{i:04}");
+        events.push(prompt(&id, 590_000 + i, &format!("tarea {i} {}", "x ".repeat(120))));
+        for j in 0..6 { events.push(tool(&id, 591_000 + i * 10 + j, "bash", &format!("comando {j} {}", "y".repeat(60)), &format!("c{i}-{j}"))); }
+        if with_thinking { events.push(thought(&id, 592_000 + i, &format!("pensando {i} {}", "z ".repeat(400)))); }
+    }
+    events
+}
+
+#[test]
+fn thinking_degrades_first_and_never_displaces_sessions_or_budgets() {
+    for sessions in [3u64, 8, 14, 40, 300] {
+        let plain = world_text(&input(&busy_world(sessions, false)));
+        let thinking = world_text(&input(&busy_world(sessions, true)));
+        assert!(thinking.chars().count() <= 9_000, "{sessions}: world over budget");
+        let tree = |w: &str| { let a = w.find("## Agents and sessions").unwrap(); w[a..].split("\n\n").next().unwrap().to_owned() };
+        assert!(tree(&thinking).chars().count() <= 5_000, "{sessions}: tree over budget");
+        let listed = |w: &str| (0..sessions).filter(|i| w.contains(&format!("sess{i:04}"))).count();
+        assert_eq!(listed(&thinking), listed(&plain), "{sessions}: thinking changed which sessions are listed");
+        assert_eq!(thinking.contains("more sessions not shown"), plain.contains("more sessions not shown"), "{sessions}");
+    }
+    // Few sessions: thinking is shown, bounded to the first level's cap.
+    let few = world_text(&input(&busy_world(2, true)));
+    let thinking = few.lines().find(|l| l.contains("thinking: ")).expect("thinking line");
+    assert!(thinking.trim_start().chars().count() <= "thinking: ".len() + 200, "{thinking}");
+    // Pressure: the thinking line is shortened or dropped while every prompt keeps its full 200-char level.
+    let tight = world_text(&input(&busy_world(14, true)));
+    let plain = world_text(&input(&busy_world(14, false)));
+    let prompt_len = |w: &str| w.lines().filter(|l| l.trim_start().starts_with("prompt: ")).map(|l| l.chars().count()).max().unwrap_or(0);
+    assert_eq!(prompt_len(&tight), prompt_len(&plain), "thinking must be shed before the prompt shrinks");
+    let widest = |w: &str| w.lines().filter(|l| l.trim_start().starts_with("thinking: ")).map(|l| l.chars().count()).max().unwrap_or(0);
+    assert!(widest(&tight) <= widest(&few), "thinking only shrinks under pressure");
+}
+
+#[test]
+fn thinking_masks_secrets_and_excludes_redacted_content_end_to_end() {
+    let secret = "sk-ant-api03-AbCdEf0123456789AbCdEf0123456789";
+    let record = serde_json::json!({"type":"assistant","sessionId":"live1111","cwd":"C:/w/radar","message":{"model":"m","content":[
+        {"type":"thinking","thinking":format!("**Plan** probar con {secret} luego leer"),"signature":"SIGNATURE-OPAQUE-1"},
+        {"type":"redacted_thinking","data":"REDACTED-OPAQUE-2"}]}}).to_string();
+    let mut events = crate::transcript::parse_line(&serde_json::json!({"type":"api-request","sessionId":"live1111","params":{"model":"m"}}).to_string(), T0 + 595_000, true);
+    events.extend(crate::transcript::parse_line(&record, T0 + 596_000, true));
+    assert!(events.iter().any(|e| e.kind == Kind::Reasoning));
+    let w = world_text(&input(&events));
+    assert!(w.contains("thinking: Plan probar con "), "{w}");
+    for forbidden in ["AbCdEf0123456789", "SIGNATURE-OPAQUE", "REDACTED-OPAQUE", "**"] {
+        assert!(!w.contains(forbidden), "{forbidden} leaked:\n{w}");
+    }
+    // Text capture off: no reasoning event, so nothing to show.
+    let off = crate::transcript::parse_line(&record, T0 + 596_000, false);
+    assert!(!world_text(&input(&off)).contains("thinking:"));
+}
+
+/// Handoff 7c5cdf block 3 (independent verification probe): the old ladder is intact; thinking only adds two rungs on top.
+#[test]
+fn the_ladder_keeps_the_old_level_zero_until_thinking_is_gone() {
+    for l in &LEVELS[..3] {
+        assert_eq!((l.prompt, l.now, l.launched, l.recent, l.body), (200, 120, (4, 100), (5, 80), true));
+    }
+    assert_eq!((LEVELS[0].thinking, LEVELS[1].thinking, LEVELS[2].thinking), (200, 80, 0), "thinking is gone before any prompt shrinks");
+    assert!(LEVELS[3..].iter().all(|l| l.thinking == 0));
+    assert_eq!((LEVELS[3].prompt, LEVELS[4].prompt, LEVELS[5].prompt, LEVELS[5].body), (120, 80, 0, false), "the old ladder still starts and ends where it did");
+}
+
+#[test]
+fn a_forged_pulse_cannot_break_the_world_line() {
+    let events = vec![prompt("live1111", 595_000, "tarea"), thought("live1111", 596_000, "uno\ndos\u{1b}[2J tres")];
+    let w = world_text(&input(&events));
+    assert!(w.contains("thinking: uno dos"), "{w}");
+    assert!(!w.lines().any(|l| l.trim_start().starts_with("thinking:") && l.contains('\u{1b}')), "one clean line: {w}");
+}

@@ -20,8 +20,8 @@ Source: AETHER handoff 7c5cdf. Branch `aether/implementar-visibilidad-de-razonam
 ## Tasks
 
 - T1 [S1-S3, S8] Block 1: Engram architectural memory in Staff Engineer diagnosis RULES + dedicated test — inline — commit: cefb242
-- T2 [S4, S5, S8] Block 2: `reasoning` kind in session_timeline index (Claude, Codex, Pi) + RULES kinds docs + tests — commit: pending
-- T3 [S6-S8] Block 3: live reasoning pulse in parsers + session_tree with budget degradation + tests — commit: pending
+- T2 [S4, S5, S8] Block 2: `reasoning` kind in session_timeline index (Claude, Codex, Pi) + RULES kinds docs + tests — commit: 77f7f39
+- T3 [S6-S8] Block 3: live reasoning pulse in parsers (Claude, Pi/Gentle Shell; OpenCode out per L5) + session_tree with budget degradation + tests — commit: the `feat(aether): show a live reasoning pulse` commit (verified: gentle-ai-verify PASS S6-S8)
 - T4 [S9-S11] Close: `node scripts/verify.mjs quick` and `full`, report — pending
 
 ## Log
@@ -29,3 +29,5 @@ Source: AETHER handoff 7c5cdf. Branch `aether/implementar-visibilidad-de-razonam
 - L1: "Lee primero el handoff: C:\Users\diego\AppData\Local\agent-radar\aether/handoffs\7c5cdf.md" (handoff 7c5cdf, quoted in Specs above).
 - L2 (decision, T2): `reasoning` rows are opt-in in the index (shown only when `kinds` names it) so the existing Pi test that keeps a `thinking` block out of the default index still holds and audits stay compact; `view:"text"` shows them.
 - L3 (user decision, T3): "Actualizar esos 4 tests (recomendado)" — live reasoning pulse in Claude, Pi and OpenCode, masked and bounded, only with text capture on; update the existing assertions (transcript `thinking_and_tool_use_blocks_emit_nothing`, OpenCode reasoning "SECRET" tests) that the handoff reverses, and report them.
+- L4 (evidence): the 15 `aether::tests` git-snapshot failures ("Git snapshot did not warm") also fail on base 50cd0e0 in a clean detached worktree; unrelated to this feature.
+- L5 (evidence + user decision, T3): `node scripts/verify.mjs full` exposed `src-tauri/tests/native_activity.rs` (outside `--lib`), which asserts OpenCode reasoning never reaches the store with capture on and produces the fixture of `ui/native-activity.test.cjs`. User chose "Sacar OpenCode del pulso (recomendado)": the live pulse covers Claude and Pi/Gentle Shell; `opencode_session.rs` and its tests stay as before block 3.
