@@ -285,6 +285,17 @@ impl Schedules {
         true
     }
 
+    /// Says how a claimed schedule (moved out of `Waiting` by `transition` before it acted) ended up. Only a
+    /// `Started` one changes: what was cancelled or finished stays as it is.
+    pub(in crate::aether) fn revise(&self, id: &str, next: Status) -> bool {
+        let mut items = self.items.lock().unwrap();
+        let Some(item) = items.iter_mut().find(|x| x.id == id && matches!(x.status, Status::Started(_))) else {
+            return false;
+        };
+        item.status = next;
+        true
+    }
+
     pub(in crate::aether) fn cancel_by_id(&self, id: &str, why: &str) -> Vec<DeferredIntegration> {
         let mut items = self.items.lock().unwrap();
         let mut cancelled = Vec::new();
@@ -673,12 +684,20 @@ fn parse_mission_tokens(call: &Call) -> Result<Vec<String>, String> {
 }
 
 impl Aether {
-    fn spawn_tick_if_settled(&self, item: &DeferredIntegration) {
-        let missions = self.missions.lock().unwrap().clone();
-        if !matches!(decide(item, &missions), Decision::Wait(_)) {
+    /// Re-evaluates waiting deferred integrations on a thread of its own so callers inside a turn
+    /// never deadlock on `self.turn`.
+    pub(in crate::aether) fn spawn_scheduled_tick(&self) {
+        if !self.scheduled.waiting().is_empty() {
             if let Some(me) = self.engine() {
                 std::thread::spawn(move || me.scheduled_tick());
             }
+        }
+    }
+
+    fn spawn_tick_if_settled(&self, item: &DeferredIntegration) {
+        let missions = self.missions.lock().unwrap().clone();
+        if !matches!(decide(item, &missions), Decision::Wait(_)) {
+            self.spawn_scheduled_tick();
         }
     }
 
@@ -1037,6 +1056,10 @@ impl Aether {
                             let summary = prepared.op.summary();
                             let _turn = self.turn.lock().unwrap();
                             let has_pending = self.pending.lock().unwrap().is_some();
+                            // Claimed before the card: a cancel that landed while it prepared wins.
+                            if !self.scheduled.transition(&item.id, Status::Ready(summary.clone())) {
+                                continue;
+                            }
                             if !has_pending {
                                 let outcome = self.ask_op(
                                     Op::IntegrateWorktrees(Box::new(prepared.op)),
@@ -1046,12 +1069,10 @@ impl Aether {
                                     ToolOutcome::Ask(q) => q,
                                     ToolOutcome::Result(r) => r,
                                 };
-                                if self.scheduled.transition(&item.id, Status::Ready(summary)) {
-                                    self.say_deferred(format!(
-                                        "Integración diferida {} lista.{conflict_note}\n{question}",
-                                        item.id
-                                    ));
-                                }
+                                self.say_deferred(format!(
+                                    "Integración diferida {} lista.{conflict_note}\n{question}",
+                                    item.id
+                                ));
                             } else {
                                 let args_hint = json!({
                                     "folder": redact(&item.repo.to_string_lossy()),
@@ -1061,28 +1082,31 @@ impl Aether {
                                     "only": item.branches(),
                                     "rebuild": item.rebuild,
                                 });
-                                if self.scheduled.transition(&item.id, Status::Ready(summary.clone())) {
-                                    self.say_deferred(format!(
-                                        "Integración diferida {} lista, pero ya hay otra confirmación pendiente (no la reemplazo). Plan: {summary}.{conflict_note} Puedes ejecutarla con worktrees_integrate_apply {args_hint}. No toqué Git.",
-                                        item.id
-                                    ));
-                                }
+                                self.say_deferred(format!(
+                                    "Integración diferida {} lista, pero ya hay otra confirmación pendiente (no la reemplazo). Plan: {summary}.{conflict_note} Puedes ejecutarla con worktrees_integrate_apply {args_hint}. No toqué Git.",
+                                    item.id
+                                ));
                             }
                         }
                         Mode::Preauthorized => {
+                            // Claimed before anything runs: a cancel or «parar todo» that landed while it prepared
+                            // wins, and one that lands after finds it started.
+                            if !self.scheduled.transition(&item.id, Status::Started("iniciando la integración".into())) {
+                                continue;
+                            }
                             let mut ran = false;
                             let msg = self.start_background(
                                 Op::IntegrateWorktrees(Box::new(prepared.op)),
                                 &mut ran,
                             );
                             if ran {
-                                if self.scheduled.transition(&item.id, Status::Started(msg.clone())) {
-                                    self.say_deferred(format!(
-                                        "Integración preautorizada {} iniciada. {msg} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
-                                        item.id
-                                    ));
-                                }
-                            } else if self.scheduled.transition(&item.id, Status::Blocked(msg.clone())) {
+                                self.scheduled.revise(&item.id, Status::Started(msg.clone()));
+                                self.say_deferred(format!(
+                                    "Integración preautorizada {} iniciada. {msg} No haré push: publicarlo sigue siendo publish_branches con su confirmación aparte.",
+                                    item.id
+                                ));
+                            } else {
+                                self.scheduled.revise(&item.id, Status::Blocked(msg.clone()));
                                 self.say_deferred(format!(
                                     "Integración preautorizada {} bloqueada: {msg}. No toqué Git.{REVIEW}",
                                     item.id

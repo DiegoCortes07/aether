@@ -665,3 +665,108 @@ fn a_git_failure_is_reported_whole_instead_of_cut_at_160_characters() {
     assert!(tree.join("README.md").is_file() && git(&r.t.repo, &["rev-parse", &format!("refs/heads/{branch}")]).len() == 40);
     assert_eq!(r.audit("aether_discard_mission"), [(true, "failed".to_owned())], "git ran: the approved row stays, failed");
 }
+
+#[test]
+fn discard_cancels_a_waiting_deferred_integration_immediately_while_another_mission_still_runs() {
+    let r = rig();
+    // Keep the second mission's watch alive so only `/discard` can trigger re-evaluation.
+    *r.aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 60_000, max_ms: 60_000 };
+    r.aether.attach();
+    let (tree_a, _branch_a, hosted_a) = dispatched(&r, "da");
+    stopped(&r, "da", &hosted_a);
+    let (tree_b, branch_b, _hosted_b) = dispatched(&r, "db");
+
+    let repo_head = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    let b_head = git(&tree_b, &["rev-parse", "HEAD"]);
+    let b_status = git(&tree_b, &["status", "--porcelain", "--untracked-files=all"]);
+
+    let scheduled = r.aether.run_tool(
+        &Call {
+            tool: "schedule_worktree_integration".into(),
+            args: serde_json::json!({
+                "missions": ["da", "db"],
+                "mode": "confirm_when_ready",
+            }),
+        },
+        4_000,
+    );
+    let ToolOutcome::Result(msg) = scheduled else {
+        panic!("expected Result from schedule_worktree_integration");
+    };
+    assert!(
+        msg.contains("Integración diferida") && !msg.starts_with("refused:"),
+        "expected schedule to register, got {msg}"
+    );
+
+    let list_schedules = || -> serde_json::Value {
+        let ToolOutcome::Result(raw) = r.aether.run_tool(
+            &Call {
+                tool: "list_scheduled_integrations".into(),
+                args: serde_json::json!({}),
+            },
+            4_000,
+        ) else {
+            panic!("list_scheduled_integrations must return Result");
+        };
+        serde_json::from_str(&raw).expect("valid JSON from list_scheduled_integrations")
+    };
+    let before_list = list_schedules();
+    assert_eq!(before_list["schedules"][0]["status"], "waiting", "{before_list}");
+
+    let Direct::Asked(_) = discard(&r, "da") else { panic!("expected /discard confirmation") };
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Descarté la misión «da»"), "{reply}");
+    assert!(!tree_a.exists(), "discarded mission worktree must be removed");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let list = list_schedules();
+        let status_cancelled = list["schedules"][0]["status"] == "cancelled"
+            && list["schedules"][0]["detail"]
+                .as_str()
+                .is_some_and(|s| s.contains("se descartó con /discard"));
+        let has_say_event = r.events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AetherEvent::Say { text, is_final: true }
+                if text.contains("se descartó con /discard") && text.contains("No toqué Git")
+        ));
+        let has_stored_turn = r.memory.aether_turns(50).iter().any(|t| {
+            t.role == "aether"
+                && t.text.contains("se descartó con /discard")
+                && t.text.contains("No toqué Git")
+        });
+        if status_cancelled && has_say_event && has_stored_turn {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected /discard to cancel waiting schedule and report in chat; list={list}, has_say_event={has_say_event}, has_stored_turn={has_stored_turn}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    assert!(tree_b.is_dir(), "the running mission's worktree must stay untouched");
+    assert!(
+        r.aether
+            .missions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.request.plan.slug == "db")
+            .is_some_and(|m| m.settled.is_none()),
+        "mission db must still be running (not settled by its watch)"
+    );
+    assert_eq!(
+        (
+            git(&tree_b, &["rev-parse", "HEAD"]),
+            git(&tree_b, &["status", "--porcelain", "--untracked-files=all"]),
+        ),
+        (b_head.clone(), b_status),
+        "the running mission's worktree state must stay untouched"
+    );
+    assert_eq!(
+        git(&r.t.repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]),
+        format!("refs/heads/{branch_b} {b_head}\nrefs/heads/main {repo_head}"),
+        "only the discarded mission's branch may be removed; mission B and main stay untouched"
+    );
+}
