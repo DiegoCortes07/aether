@@ -18,8 +18,8 @@ pub(crate) fn system_profiles() -> Vec<ProfileInfo> {
 
 /// Terminals listed in one answer (alive ones first, then the newest).
 const MAX_ROWS: usize = 12;
-const DEFAULT_LINES: usize = 20;
-const MAX_LINES: usize = 60;
+const DEFAULT_LINES: usize = 40;
+const MAX_LINES: usize = 120;
 const LINE_CHARS: usize = 240;
 
 impl Aether {

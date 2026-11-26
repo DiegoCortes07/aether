@@ -1712,6 +1712,30 @@ fn terminal_agents_stays_inside_the_budget_and_with_no_agents_says_so() {
     assert_eq!(v["tail"]["lines"].as_array().unwrap().last().unwrap(), "linea numero 59 con bastante texto para ocupar sitio", "the newest output is what stays");
 }
 
+#[test]
+fn terminal_agents_default_and_max_lines_cover_longer_outputs() {
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("long".into(), r.repo()));
+    *r.host.tail.lock().unwrap() = (0..150).map(|i| format!("out-{i}")).collect();
+    let default_v: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(
+        &Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "long"}) },
+        16_000,
+    ))).unwrap();
+    let default_lines = default_v["tail"]["lines"].as_array().unwrap();
+    assert_eq!(default_lines.len(), 40);
+    assert_eq!(default_lines.first().unwrap(), "out-110");
+    assert_eq!(default_lines.last().unwrap(), "out-149");
+
+    let max_v: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(
+        &Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "long", "lines": 200}) },
+        16_000,
+    ))).unwrap();
+    let max_lines = max_v["tail"]["lines"].as_array().unwrap();
+    assert_eq!(max_lines.len(), 120);
+    assert_eq!(max_lines.first().unwrap(), "out-30");
+    assert_eq!(max_lines.last().unwrap(), "out-149");
+}
+
 /// Dispatches one mission with `slug` and approves it.
 fn dispatch(r: &Rig, slug: &str) -> String {
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": slug}))]);

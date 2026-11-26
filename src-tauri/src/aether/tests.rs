@@ -3120,6 +3120,21 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
     assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
 }
 
+#[test]
+fn staff_engineer_exhausts_terminal_transcript_and_diff_before_reporting_unobserved() {
+    let rules = delivered_status_guidance();
+    for phrase in [
+        "Exhaust available evidence before saying unobserved",
+        "call terminal_agents with target (or mission) whenever the agent runs in a Radar terminal",
+        "session_read (view \"index\", \"text\", or \"tail\":true, plus subagent actorId when relevant)",
+        "git diff/show or read_file to verify what actually changed",
+        "Only report something as unobserved after checking the relevant source and confirming it is genuinely absent.",
+    ] {
+        assert!(rules.contains(phrase), "missing proactive evidence rule: {phrase}");
+    }
+    assert!(RULES.contains(r#""lines":40"#), "terminal_agents example matches DEFAULT_LINES");
+}
+
 /// S2: scope drift is judged as an engineer would, and progress is a phase of the delivery cycle, never a made-up figure.
 #[test]
 fn staff_engineer_reads_the_architecture_and_reports_a_delivery_phase() {
