@@ -202,7 +202,7 @@ fn parse_integrate_args(call: &Call) -> Result<(String, integrate::Request, bool
     Ok((folder, request, rebuild))
 }
 
-fn fit_json(value: Value, budget: usize) -> String {
+pub(in crate::aether) fn fit_json(value: Value, budget: usize) -> String {
     let text = value.to_string();
     if super::block(&text, "tool_results").len() <= budget {
         return text;
@@ -1064,7 +1064,7 @@ fn conflict_handoff_brief(branch: &str, base: &str, resolve_branch: &str, files:
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::aether) mod tests {
     use super::*;
     use crate::aether::dispatch::worktree_tests::{git, temp_repo, TempRepo};
     use crate::aether::{AetherEvent, Op};
@@ -1127,14 +1127,15 @@ mod tests {
         }
     }
 
-    struct Harness {
-        aether: Arc<Aether>,
-        memory: Arc<Memory>,
-        events: Arc<Mutex<Vec<AetherEvent>>>,
-        store: Arc<EventStore>,
+    pub(in crate::aether) struct Harness {
+        pub(in crate::aether) aether: Arc<Aether>,
+        pub(in crate::aether) memory: Arc<Memory>,
+        pub(in crate::aether) events: Arc<Mutex<Vec<AetherEvent>>>,
+        #[allow(dead_code)]
+        pub(in crate::aether) store: Arc<EventStore>,
     }
 
-    fn harness(replies: &[&str], root: &Path) -> Harness {
+    pub(in crate::aether) fn harness(replies: &[&str], root: &Path) -> Harness {
         let store = Arc::new(EventStore::new(100));
         let script = Arc::new(Script {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
@@ -1260,11 +1261,11 @@ mod tests {
         assert!(stored.starts_with("Terminó la integración de worktrees en ") && stored.contains("feat/slow: integrada"), "the conversation keeps it: {stored}");
     }
 
-    fn one_call(tool: &str, args: Value) -> String {
+    pub(in crate::aether) fn one_call(tool: &str, args: Value) -> String {
         json!({ "calls": [{ "tool": tool, "args": args }] }).to_string()
     }
 
-    fn commit_file(dir: &Path, name: &str, content: &str) {
+    pub(in crate::aether) fn commit_file(dir: &Path, name: &str, content: &str) {
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -1274,7 +1275,7 @@ mod tests {
         git(dir, &["commit", "-q", "-m", &format!("edit {name}")]);
     }
 
-    fn git_head(dir: &Path) -> String {
+    pub(in crate::aether) fn git_head(dir: &Path) -> String {
         let out = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(dir)
@@ -1284,13 +1285,13 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn add_worktree(repo: &TempRepo, name: &str, branch: &str) -> PathBuf {
+    pub(in crate::aether) fn add_worktree(repo: &TempRepo, name: &str, branch: &str) -> PathBuf {
         let wt = repo.root.join(name);
         git(&repo.repo, &["worktree", "add", "-q", "-b", branch, &wt.to_string_lossy()]);
         wt
     }
 
-    fn write_project_config(dir: &Path, verify_full: Value, build_steps: Value) {
+    pub(in crate::aether) fn write_project_config(dir: &Path, verify_full: Value, build_steps: Value) {
         let cfg = json!({
             "verify": {
                 "quick": [{ "run": ["git", "rev-parse", "--is-inside-work-tree"] }],
@@ -1963,7 +1964,7 @@ mod tests {
     }
 }
 
-fn validate_only_branches(dir: &Path, only: &[String]) -> Result<(), String> {
+pub(in crate::aether) fn validate_only_branches(dir: &Path, only: &[String]) -> Result<(), String> {
     if only.is_empty() {
         return Ok(());
     }

@@ -361,3 +361,275 @@ fn prepare_clean_two_branch_batch_succeeds_without_mutating_base() {
     assert_eq!(git(&t.repo, &["rev-parse", "refs/heads/main"]), base_before);
     assert_eq!(git(&t.repo, &["status", "--porcelain"]), status_before);
 }
+
+// --- Block 2 (T2): chat tools, Radar confirmation for preauthorized, RULES ---
+
+#[test]
+fn rules_list_deferred_integration_tools_and_preserve_worktree_phrases() {
+    use crate::aether::RULES;
+    for tool in [
+        "schedule_worktree_integration",
+        "list_scheduled_integrations",
+        "cancel_scheduled_integration",
+    ] {
+        assert!(RULES.contains(&format!("\"tool\":\"{tool}\"")), "missing tool in RULES: {tool}");
+    }
+    for phrase in [
+        "worktrees_status",
+        "worktrees_integrate_plan",
+        "worktrees_integrate_apply",
+        "resolve_worktree_conflicts",
+        "Never push and never discard uncommitted user work.",
+        "cuando terminen",
+        "preauthorized",
+        "publish_branches",
+    ] {
+        assert!(RULES.contains(phrase), "missing phrase in RULES: {phrase}");
+    }
+}
+
+#[test]
+fn schedule_refuses_invalid_inputs_and_registers_nothing() {
+    use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, write_project_config};
+    use crate::aether::Call;
+
+    let repo = temp_repo();
+    write_project_config(&repo.repo, json!([{ "run": ["git", "status"] }]), json!([]));
+    let wt1 = add_worktree(&repo, "wt-1", "aether/uno-1");
+    commit_file(&wt1, "a.txt", "a\n");
+
+    let other_repo = temp_repo();
+    write_project_config(&other_repo.repo, json!([{ "run": ["git", "status"] }]), json!([]));
+    let wt_other = add_worktree(&other_repo, "wt-other", "aether/otra-2");
+    commit_file(&wt_other, "b.txt", "b\n");
+
+    let h = harness(&[], &repo.root);
+    h.aether.missions.lock().unwrap().push(mission("m1", "uno", "aether/uno-1", &repo.repo, &wt1));
+    h.aether.missions.lock().unwrap().push(mission("m2", "otra", "aether/otra-2", &other_repo.repo, &wt_other));
+
+    let run = |args: Value| match h.aether.run_tool(&Call { tool: "schedule_worktree_integration".into(), args }, 16_000) {
+        ToolOutcome::Result(r) => r,
+        ToolOutcome::Ask(q) => panic!("expected refusal, got Ask: {q}"),
+    };
+
+    // Unknown mission.
+    let res = run(json!({ "missions": ["no-existe"] }));
+    assert!(res.starts_with("refused:") && res.contains("no-existe"), "{res}");
+
+    // Mission of another repository.
+    let res = run(json!({ "missions": ["m1", "m2"] }));
+    assert!(res.starts_with("refused:") && (res.contains("mismo repositorio") || res.contains("repositorio")), "{res}");
+
+    // `repo` that is not the missions' repository.
+    let res = run(json!({ "missions": ["m1"], "repo": other_repo.repo.to_string_lossy() }));
+    assert!(res.starts_with("refused:") && res.contains("repositorio"), "{res}");
+
+    // Bad mode, bad strategy, bad verify.
+    let res = run(json!({ "missions": ["m1"], "mode": "yolo" }));
+    assert!(res.starts_with("refused:") && res.contains("yolo"), "{res}");
+
+    let res = run(json!({ "missions": ["m1"], "strategy": "squash" }));
+    assert!(res.starts_with("refused:") && res.contains("squash"), "{res}");
+
+    let res = run(json!({ "missions": ["m1"], "verify": "mega" }));
+    assert!(res.starts_with("refused:") && res.contains("mega"), "{res}");
+
+    // Disallowed folder (other_repo is outside h's allowed root).
+    let res = run(json!({ "missions": ["m2"] }));
+    assert!(res.starts_with("refused:"), "{res}");
+
+    assert!(h.aether.scheduled.list().is_empty(), "no refusal may register a schedule");
+}
+
+#[test]
+fn schedule_confirm_when_ready_registers_without_pending_or_confirm_event() {
+    use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, write_project_config};
+    use crate::aether::Call;
+
+    let repo = temp_repo();
+    write_project_config(&repo.repo, json!([{ "run": ["git", "status"] }]), json!([]));
+    let wt1 = add_worktree(&repo, "wt-1", "aether/uno-1");
+    commit_file(&wt1, "a.txt", "a\n");
+
+    let h = harness(&[], &repo.root);
+    h.aether.missions.lock().unwrap().push(mission("m1", "uno", "aether/uno-1", &repo.repo, &wt1));
+
+    let outcome = h.aether.run_tool(
+        &Call {
+            tool: "schedule_worktree_integration".into(),
+            args: json!({ "missions": ["uno"] }),
+        },
+        16_000,
+    );
+    let ToolOutcome::Result(text) = outcome else {
+        panic!("confirm_when_ready must register without asking");
+    };
+    assert!(!text.starts_with("refused:"), "{text}");
+    assert!(text.contains("uno") && text.contains("push"), "{text}");
+
+    let list = h.aether.scheduled.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].mode, Mode::ConfirmWhenReady);
+    assert_eq!(list[0].status, Status::Waiting);
+    assert_eq!(list[0].base, "main");
+    assert!(h.aether.pending.lock().unwrap().is_none(), "no pending question");
+    assert!(
+        !h.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })),
+        "no Confirm event emitted for confirm_when_ready"
+    );
+}
+
+#[test]
+fn schedule_preauthorized_requires_radar_confirm_registers_on_yes_and_not_on_no() {
+    use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, one_call, write_project_config};
+
+    let repo = temp_repo();
+    write_project_config(&repo.repo, json!([{ "run": ["git", "status"] }]), json!([]));
+    let wt1 = add_worktree(&repo, "wt-1", "aether/uno-1");
+    commit_file(&wt1, "a.txt", "a\n");
+
+    let call = one_call(
+        "schedule_worktree_integration",
+        json!({ "missions": ["uno"], "mode": "preauthorized" }),
+    );
+
+    // First: reject with «no» -> registers nothing.
+    let h_no = harness(&[&call], &repo.root);
+    h_no.aether.missions.lock().unwrap().push(mission("m1", "uno", "aether/uno-1", &repo.repo, &wt1));
+    let q = h_no.aether.say("cuando termine uno intégrala preautorizada").unwrap().reply;
+    assert!(q.contains("main") && q.contains("publish_branches"), "{q}");
+    assert!(h_no.aether.scheduled.list().is_empty(), "must not register before confirmation");
+    assert!(
+        h_no.events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AetherEvent::Confirm { title, .. } if title == "aether_schedule_integration"
+        )),
+        "must emit Confirm event with title aether_schedule_integration"
+    );
+    let rejected = h_no.aether.say("no").unwrap().reply;
+    assert!(rejected.contains("Cancelado"), "{rejected}");
+    assert!(h_no.aether.scheduled.list().is_empty(), "must not register after «no»");
+
+    // Second: approve with «sí» -> registers as Preauthorized.
+    let h_yes = harness(&[&call], &repo.root);
+    h_yes.aether.missions.lock().unwrap().push(mission("m1", "uno", "aether/uno-1", &repo.repo, &wt1));
+    let _q = h_yes.aether.say("cuando termine uno intégrala preautorizada").unwrap().reply;
+    assert!(h_yes.aether.scheduled.list().is_empty(), "still not registered before «sí»");
+    // Voice must never confirm it.
+    assert!(
+        !h_yes.aether.pending.lock().unwrap().as_ref().unwrap().voice_ok(),
+        "voice must never confirm preauthorized registration"
+    );
+    let ok = h_yes.aether.say("sí").unwrap().reply;
+    assert!(ok.starts_with("Hecho."), "{ok}");
+    let list = h_yes.aether.scheduled.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].mode, Mode::Preauthorized);
+    assert_eq!(list[0].status, Status::Waiting);
+    assert!(
+        h_yes.memory.audit_list(10).iter().any(|a| a.action_kind == "aether_schedule_integration" && a.approved_by_user && a.execution_status == "ok"),
+        "registration must be audited"
+    );
+}
+
+#[test]
+fn list_scheduled_integrations_works_in_plan_mode_and_returns_rows() {
+    use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, one_call, write_project_config};
+
+    let repo = temp_repo();
+    write_project_config(&repo.repo, json!([{ "run": ["git", "status"] }]), json!([]));
+    let wt1 = add_worktree(&repo, "wt-1", "aether/uno-1");
+    commit_file(&wt1, "a.txt", "a\n");
+
+    let list_call = one_call("list_scheduled_integrations", json!({}));
+    let h = harness(&[&list_call, r#"{"say":"Listadas."}"#], &repo.root);
+    let sched = sample_schedule(
+        &repo.repo,
+        vec![expected("m1", "uno", "aether/uno-1", &wt1)],
+        Mode::ConfirmWhenReady,
+    );
+    let id = sched.id.clone();
+    h.aether.scheduled.add(sched);
+
+    h.aether.set_plan_mode(true);
+    let reply = h.aether.say("lista las integraciones programadas").unwrap().reply;
+    assert_eq!(reply, "Listadas.");
+    assert!(
+        h.events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AetherEvent::Tool { tool, ok: true, .. } if tool == "list_scheduled_integrations"
+        )),
+        "list_scheduled_integrations must succeed in plan mode"
+    );
+
+    let ToolOutcome::Result(raw) = h.aether.run_tool(
+        &crate::aether::Call { tool: "list_scheduled_integrations".into(), args: json!({}) },
+        16_000,
+    ) else {
+        panic!("expected ToolOutcome::Result");
+    };
+    let parsed: Value = serde_json::from_str(&raw).expect("valid JSON");
+    assert_eq!(parsed["count"], 1);
+    assert_eq!(parsed["schedules"][0]["id"], id);
+    assert!(parsed["note"].as_str().unwrap_or("").contains("no confiables"), "{parsed}");
+}
+
+#[test]
+fn cancel_scheduled_integration_by_id_and_repo_cancels_only_waiting_and_refuses_second_cancel() {
+    use crate::aether::worktree_tools::tests::{add_worktree, harness};
+    use crate::aether::Call;
+
+    let repo1 = temp_repo();
+    let wt1 = add_worktree(&repo1, "wt-1", "aether/uno-1");
+    let repo2 = temp_repo();
+    let wt2 = add_worktree(&repo2, "wt-2", "aether/dos-2");
+
+    let h = harness(&[], &repo1.root);
+
+    let mut s_done = sample_schedule(&repo1.repo, vec![expected("m0", "cero", "aether/cero-0", &wt1)], Mode::ConfirmWhenReady);
+    s_done.status = Status::Ready("ya lista".into());
+    let done_id = s_done.id.clone();
+
+    let s1 = sample_schedule(&repo1.repo, vec![expected("m1", "uno", "aether/uno-1", &wt1)], Mode::ConfirmWhenReady);
+    let id1 = s1.id.clone();
+
+    let s2 = sample_schedule(&repo2.repo, vec![expected("m2", "dos", "aether/dos-2", &wt2)], Mode::ConfirmWhenReady);
+    let id2 = s2.id.clone();
+
+    h.aether.scheduled.add(s_done);
+    h.aether.scheduled.add(s1);
+    h.aether.scheduled.add(s2);
+
+    let cancel = |args: Value| match h.aether.run_tool(&Call { tool: "cancel_scheduled_integration".into(), args }, 16_000) {
+        ToolOutcome::Result(r) => r,
+        ToolOutcome::Ask(q) => panic!("cancel must not ask: {q}"),
+    };
+
+    // Missing both id and repo, or providing both -> refused.
+    assert!(cancel(json!({})).starts_with("refused:"));
+    assert!(cancel(json!({ "id": id1, "repo": repo1.repo.to_string_lossy() })).starts_with("refused:"));
+
+    // Cancel by id.
+    let ok1 = cancel(json!({ "id": id1 }));
+    assert!(!ok1.starts_with("refused:") && ok1.contains(&id1) && ok1.to_lowercase().contains("no toqué git"), "{ok1}");
+
+    // Second cancel of same id -> refused.
+    let again1 = cancel(json!({ "id": id1 }));
+    assert!(again1.starts_with("refused:"), "{again1}");
+
+    // Cancel by repo on repo1: s_done is Ready (not Waiting) -> refused, s_done untouched.
+    let none_left = cancel(json!({ "repo": repo1.repo.to_string_lossy() }));
+    assert!(none_left.starts_with("refused:"), "{none_left}");
+    assert_eq!(
+        h.aether.scheduled.list().into_iter().find(|s| s.id == done_id).unwrap().status,
+        Status::Ready("ya lista".into())
+    );
+
+    // Cancel by repo on repo2 -> cancels s2.
+    let ok2 = cancel(json!({ "repo": repo2.repo.to_string_lossy() }));
+    assert!(!ok2.starts_with("refused:") && ok2.contains(&id2) && ok2.to_lowercase().contains("no toqué git"), "{ok2}");
+
+    // Second cancel by repo on repo2 -> refused.
+    let again2 = cancel(json!({ "repo": repo2.repo.to_string_lossy() }));
+    assert!(again2.starts_with("refused:"), "{again2}");
+}

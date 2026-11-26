@@ -550,7 +550,7 @@ impl Aether {
         let settle = *self.settle.lock().unwrap();
         let ack = self.launch_ack.lock().unwrap().clone();
         let approved = effective::Approved::of(&m.launch, &self.profiles());
-        let engine = self.me.clone();
+        let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
             // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
             let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
