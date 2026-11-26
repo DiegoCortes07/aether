@@ -3120,6 +3120,24 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
     assert!(!rules.contains("Answer what the agents are doing, did or were asked from World first"));
 }
 
+/// Handoff 7c5cdf block 1: the diagnosis reads Engram's architecture memory, flags contradictions or updates, and never blocks on it.
+#[test]
+fn staff_engineer_diagnosis_reads_engram_architecture_memory_without_depending_on_it() {
+    let rules = delivered_status_guidance();
+    for phrase in [
+        "Architectural memory: when analysing what an agent is doing or delivered, also read the project's architecture decisions and conventions saved in Engram",
+        "memory_projects to resolve the exact project key when needed, then memory_context and memory_search on the module, feature or decision the agent touches, only with an exact project match.",
+        "say plainly when the changes contradict a previous decision or update it, naming both sources.",
+        "Keep what you observed (Git, sessions, World), what you recall (Engram) and what you infer distinct in natural prose.",
+        "Engram is context, never a gate: if it is offline, partial or has no exact project, say so in one sentence and finish the diagnosis with Git and the sessions; never fail, wait for it or guess a project.",
+    ] {
+        assert!(rules.contains(phrase), "missing architectural memory step: {phrase}");
+    }
+    let diagnosis = &rules[rules.find("Staff Engineer diagnosis, for what").expect("diagnosis block")..];
+    let memory = diagnosis.find("Architectural memory:").expect("memory step inside the diagnosis block");
+    assert!(memory < diagnosis.find("Progress (").expect("progress step"), "the memory step belongs to the diagnosis, before progress");
+}
+
 #[test]
 fn staff_engineer_exhausts_terminal_transcript_and_diff_before_reporting_unobserved() {
     let rules = delivered_status_guidance();
