@@ -202,7 +202,7 @@ fn parse_integrate_args(call: &Call) -> Result<(String, integrate::Request, bool
     Ok((folder, request, rebuild))
 }
 
-fn fit_json(value: Value, budget: usize) -> String {
+pub(in crate::aether) fn fit_json(value: Value, budget: usize) -> String {
     let text = value.to_string();
     if super::block(&text, "tool_results").len() <= budget {
         return text;
@@ -611,88 +611,9 @@ impl Aether {
             Ok(p) => p,
             Err(why) => return self.refuse(TOOL, &why),
         };
-        if !plan.blockers.is_empty() {
-            return self.refuse(TOOL, &format!("no se puede integrar todavía: {}", plan.blockers.join("; ")));
-        }
-        if plan.verification_missing() {
-            return self.refuse(
-                TOOL,
-                &format!(
-                    "no hay verificación configurada ni detectada para el nivel {} en {}; define .aether/project.json o elige otro nivel",
-                    plan.verify.token(),
-                    redact(&plan.checkout.to_string_lossy())
-                ),
-            );
-        }
-
-        let to_integrate: Vec<String> = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Integrate)
-            .filter_map(|e| e.branch.clone())
-            .collect();
-        let to_cleanup: Vec<String> = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Cleanup)
-            .filter_map(|e| e.branch.clone())
-            .collect();
-        let skipped = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Skip)
-            .count();
-
-        if to_integrate.is_empty() && to_cleanup.is_empty() && !rebuild {
-            let skipped_notes: Vec<String> = plan
-                .entries
-                .iter()
-                .filter(|e| e.action == integrate::Action::Skip)
-                .take(5)
-                .map(|e| format!("{}: {}", e.branch.as_deref().unwrap_or("(detached)"), e.reason))
-                .collect();
-            let detail = if skipped_notes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", skipped_notes.join("; "))
-            };
-            return self.refuse(TOOL, &format!("no hay ramas pendientes de integrar ni worktrees que limpiar{detail}"));
-        }
-
-        let verify_steps: Vec<String> = plan
-            .verification
-            .as_ref()
-            .map(|v| v.steps.iter().map(|s| s.command_line()).collect())
-            .unwrap_or_default();
-        let build_steps: Vec<String> = if rebuild {
-            match build_plan_for(&plan) {
-                Ok(Some(bp)) => bp.steps.iter().map(|s| s.command_line()).collect(),
-                Ok(None) => Vec::new(),
-                Err(why) => return self.refuse(TOOL, &why),
-            }
-        } else {
-            Vec::new()
-        };
-
-        let mut danger = Vec::new();
-        if request.verify == integrate::VerifyChoice::None {
-            danger.push("integra ramas sin ejecutar verificación previa (verify=none)".into());
-        }
-        if request.discard_ignored {
-            danger.push("puede descartar archivos ignorados por git en worktrees que se eliminen".into());
-        }
-
-        let op = IntegrateOp {
-            repo: Path::new(&plan.checkout).to_path_buf(),
-            request,
-            rebuild,
-            base: plan.base.branch.clone(),
-            strategy: plan.strategy,
-            to_integrate,
-            to_cleanup,
-            skipped,
-            verify_steps,
-            build_steps,
+        let (op, danger) = match prepare_integrate_op(&plan, request, rebuild) {
+            Ok(prepared) => prepared,
+            Err(why) => return self.refuse(TOOL, &why),
         };
         self.ask_op(Op::IntegrateWorktrees(Box::new(op)), danger)
     }
@@ -972,6 +893,93 @@ impl ResolveConflictsOp {
     }
 }
 
+pub(in crate::aether) fn prepare_integrate_op(
+    plan: &integrate::Plan,
+    request: integrate::Request,
+    rebuild: bool,
+) -> Result<(IntegrateOp, Vec<String>), String> {
+    if !plan.blockers.is_empty() {
+        return Err(format!("no se puede integrar todavía: {}", plan.blockers.join("; ")));
+    }
+    if plan.verification_missing() {
+        return Err(format!(
+            "no hay verificación configurada ni detectada para el nivel {} en {}; define .aether/project.json o elige otro nivel",
+            plan.verify.token(),
+            redact(&plan.checkout.to_string_lossy())
+        ));
+    }
+
+    let to_integrate: Vec<String> = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Integrate)
+        .filter_map(|e| e.branch.clone())
+        .collect();
+    let to_cleanup: Vec<String> = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Cleanup)
+        .filter_map(|e| e.branch.clone())
+        .collect();
+    let skipped = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Skip)
+        .count();
+
+    if to_integrate.is_empty() && to_cleanup.is_empty() && !rebuild {
+        let skipped_notes: Vec<String> = plan
+            .entries
+            .iter()
+            .filter(|e| e.action == integrate::Action::Skip)
+            .take(5)
+            .map(|e| format!("{}: {}", e.branch.as_deref().unwrap_or("(detached)"), e.reason))
+            .collect();
+        let detail = if skipped_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", skipped_notes.join("; "))
+        };
+        return Err(format!("no hay ramas pendientes de integrar ni worktrees que limpiar{detail}"));
+    }
+
+    let verify_steps: Vec<String> = plan
+        .verification
+        .as_ref()
+        .map(|v| v.steps.iter().map(|s| s.command_line()).collect())
+        .unwrap_or_default();
+    let build_steps: Vec<String> = if rebuild {
+        match build_plan_for(plan)? {
+            Some(bp) => bp.steps.iter().map(|s| s.command_line()).collect(),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut danger = Vec::new();
+    if request.verify == integrate::VerifyChoice::None {
+        danger.push("integra ramas sin ejecutar verificación previa (verify=none)".into());
+    }
+    if request.discard_ignored {
+        danger.push("puede descartar archivos ignorados por git en worktrees que se eliminen".into());
+    }
+
+    let op = IntegrateOp {
+        repo: Path::new(&plan.checkout).to_path_buf(),
+        request,
+        rebuild,
+        base: plan.base.branch.clone(),
+        strategy: plan.strategy,
+        to_integrate,
+        to_cleanup,
+        skipped,
+        verify_steps,
+        build_steps,
+    };
+    Ok((op, danger))
+}
+
 /// Pure in-memory 3-way merge conflict probe via `git merge-tree --write-tree --name-only`.
 /// Returns an empty list when the merge is clean, or the conflicted file paths when real conflicts exist.
 pub(in crate::aether) fn probe_conflicts(
@@ -1056,7 +1064,7 @@ fn conflict_handoff_brief(branch: &str, base: &str, resolve_branch: &str, files:
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::aether) mod tests {
     use super::*;
     use crate::aether::dispatch::worktree_tests::{git, temp_repo, TempRepo};
     use crate::aether::{AetherEvent, Op};
@@ -1119,14 +1127,15 @@ mod tests {
         }
     }
 
-    struct Harness {
-        aether: Arc<Aether>,
-        memory: Arc<Memory>,
-        events: Arc<Mutex<Vec<AetherEvent>>>,
-        store: Arc<EventStore>,
+    pub(in crate::aether) struct Harness {
+        pub(in crate::aether) aether: Arc<Aether>,
+        pub(in crate::aether) memory: Arc<Memory>,
+        pub(in crate::aether) events: Arc<Mutex<Vec<AetherEvent>>>,
+        #[allow(dead_code)]
+        pub(in crate::aether) store: Arc<EventStore>,
     }
 
-    fn harness(replies: &[&str], root: &Path) -> Harness {
+    pub(in crate::aether) fn harness(replies: &[&str], root: &Path) -> Harness {
         let store = Arc::new(EventStore::new(100));
         let script = Arc::new(Script {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
@@ -1252,11 +1261,11 @@ mod tests {
         assert!(stored.starts_with("Terminó la integración de worktrees en ") && stored.contains("feat/slow: integrada"), "the conversation keeps it: {stored}");
     }
 
-    fn one_call(tool: &str, args: Value) -> String {
+    pub(in crate::aether) fn one_call(tool: &str, args: Value) -> String {
         json!({ "calls": [{ "tool": tool, "args": args }] }).to_string()
     }
 
-    fn commit_file(dir: &Path, name: &str, content: &str) {
+    pub(in crate::aether) fn commit_file(dir: &Path, name: &str, content: &str) {
         let path = dir.join(name);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
@@ -1266,7 +1275,7 @@ mod tests {
         git(dir, &["commit", "-q", "-m", &format!("edit {name}")]);
     }
 
-    fn git_head(dir: &Path) -> String {
+    pub(in crate::aether) fn git_head(dir: &Path) -> String {
         let out = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(dir)
@@ -1276,13 +1285,13 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn add_worktree(repo: &TempRepo, name: &str, branch: &str) -> PathBuf {
+    pub(in crate::aether) fn add_worktree(repo: &TempRepo, name: &str, branch: &str) -> PathBuf {
         let wt = repo.root.join(name);
         git(&repo.repo, &["worktree", "add", "-q", "-b", branch, &wt.to_string_lossy()]);
         wt
     }
 
-    fn write_project_config(dir: &Path, verify_full: Value, build_steps: Value) {
+    pub(in crate::aether) fn write_project_config(dir: &Path, verify_full: Value, build_steps: Value) {
         let cfg = json!({
             "verify": {
                 "quick": [{ "run": ["git", "rev-parse", "--is-inside-work-tree"] }],
@@ -1955,7 +1964,7 @@ mod tests {
     }
 }
 
-fn validate_only_branches(dir: &Path, only: &[String]) -> Result<(), String> {
+pub(in crate::aether) fn validate_only_branches(dir: &Path, only: &[String]) -> Result<(), String> {
     if only.is_empty() {
         return Ok(());
     }

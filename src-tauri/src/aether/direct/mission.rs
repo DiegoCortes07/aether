@@ -310,6 +310,7 @@ impl Aether {
             x.discarded = true;
             x.settled.get_or_insert_with(|| "descartada con /discard".to_owned());
         }
+        self.spawn_scheduled_tick();
         let lost = op.lost().map(|lost| format!(" Se perdieron {lost}.")).unwrap_or_default();
         let regen = op.regenerated(("También se borró", "También se borraron")).map(|r| format!(" {r}.")).unwrap_or_default();
         Ok(format!(

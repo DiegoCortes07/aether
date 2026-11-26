@@ -20,7 +20,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use workspace::Runner;
 
@@ -29,6 +29,7 @@ use workspace::Runner;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
+mod deferred_integrate;
 pub mod protocol;
 mod first_task;
 mod mediation;
@@ -220,6 +221,8 @@ enum Op {
     IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
     /// Launch an isolated agent in a dedicated resolution worktree to resolve real merge conflicts, always after confirmation.
     ResolveConflicts(Box<worktree_tools::ResolveConflictsOp>),
+    /// Register a pre-authorized deferred integration for a concrete batch of missions, always after confirmation.
+    ScheduleIntegration(Box<deferred_integrate::DeferredIntegration>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
     Delegate(Box<autonomy_tools::Delegation>),
@@ -246,6 +249,7 @@ impl Op {
             Op::Publish(_) => "aether_git_publish",
             Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
             Op::ResolveConflicts(_) => "aether_resolve_conflicts",
+            Op::ScheduleIntegration(_) => "aether_schedule_integration",
             Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
@@ -263,6 +267,7 @@ impl Op {
             Op::Publish(p) => p.target(),
             Op::IntegrateWorktrees(w) => w.target(),
             Op::ResolveConflicts(r) => r.target(),
+            Op::ScheduleIntegration(s) => s.target(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
@@ -339,6 +344,9 @@ pub(crate) mod visibility;
 mod visibility_tests;
 
 pub struct Aether {
+    /// The engine itself, for threads of its own that act on it later (a mission's watch runs a scheduled
+    /// integration). Set once by `attach`, never by a constructor: a `Weak` makes `Arc::get_mut` refuse.
+    me: OnceLock<Weak<Aether>>,
     snapshot: snapshot::Snapshot,
     project_state: project_state::ProjectState,
     projects: Arc<projects::State>,
@@ -406,6 +414,8 @@ pub struct Aether {
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
     missions: Arc<Mutex<Vec<dispatch::tools::Mission>>>,
+    /// Deferred worktree integrations waiting on missions (odd/tasks/deferred-worktree-integration.md).
+    scheduled: deferred_integrate::Schedules,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
     /// The saved Gentle Shell profiles (read-only), so a profile that does not exist is refused before the user is asked.
@@ -533,6 +543,10 @@ Tools:
 {\"tool\":\"worktrees_integrate_apply\",\"args\":{\"folder\":\"absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"only\":[\"optional branch list\"],\"all_branches\":false,\"keep\":false,\"discard_ignored\":false,\"rebuild\":false}}   (integrates ready branches into base, cleans up merged worktrees/branches safely, and optionally runs project build steps when rebuild:true; ALWAYS asks for Radar confirmation first, never pushes, and never discards uncommitted work)
 {\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute path of the repository\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}}   (when integrating a branch hits real merge conflicts, creates an isolated resolution worktree and branch starting from that branch, runs the merge there leaving conflict markers only in that isolated tree, and launches an isolated agent with a handoff brief to resolve and verify without touching base or the original branch; ALWAYS asks for Radar confirmation first)
 - To integrate/merge branches or worktrees of an allowed project (and optionally rebuild), inspect with worktrees_status or worktrees_integrate_plan first, then call worktrees_integrate_apply so Radar asks the user for confirmation; if real merge conflicts occur, offer resolve_worktree_conflicts so an isolated agent resolves them safely without touching base. Never push and never discard uncommitted user work.
+{\"tool\":\"schedule_worktree_integration\",\"args\":{\"missions\":[\"mission id or slug\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional base branch\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits for the listed missions to finish and then prepares the confirmation card without touching git, or when mode is preauthorized integrates once all finish clean with commits and no conflicts; preauthorized requires Radar confirmation at registration, never pushes)
+{\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: lists every deferred integration registered in this session with its status, missions and mode)
+{\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"optional schedule id\",\"repo\":\"optional absolute path of the repository\"}}   (cancels waiting deferred integrations matching id or repo without touching git; pass exactly one of id or repo)
+- Use schedule_worktree_integration when the user asks to integrate missions \"cuando terminen\"; use mode preauthorized only when the user explicitly pre-authorizes that concrete batch (Radar confirms registration). A scheduled integration never pushes: publishing still needs publish_branches with its own Radar confirmation.
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}
@@ -545,12 +559,12 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 30] = [
+const READ_ONLY_TOOLS: [&str; 31] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
     "recommend_agent", "mission_status", "hidden_agents", "list_workspaces", "git_status", "git",
-    "worktrees_status", "worktrees_integrate_plan",
+    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations",
 ];
 
 /// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
@@ -844,6 +858,7 @@ fn op_summary(op: &Op) -> String {
         Op::Publish(p) => p.summary(),
         Op::IntegrateWorktrees(w) => w.summary(),
         Op::ResolveConflicts(r) => r.summary(),
+        Op::ScheduleIntegration(s) => s.confirm_summary(),
         Op::Dispatch(m) => m.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
@@ -887,6 +902,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::MergeMission(m) => m.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
         Op::ResolveConflicts(r) => r.parts(),
+        Op::ScheduleIntegration(s) => s.confirm_parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -946,11 +962,23 @@ impl Aether {
         Self::with(assistant, monitor, sink, Arc::new(workspace::SystemRunner), Duration::from_secs(60))
     }
 
+    /// Lets the engine's own threads reach it again (`engine`). Without it a mission's watch never runs a scheduled
+    /// integration. The host that owns the engine calls it once (`observer::backend`); no constructor does, so a
+    /// fixture can still take `Arc::get_mut` and calls it only when it needs those threads.
+    pub(crate) fn attach(self: &Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    /// The engine as an `Arc`, once `attach`ed and while it is alive.
+    fn engine(&self) -> Option<Arc<Aether>> {
+        self.me.get().and_then(Weak::upgrade)
+    }
+
     pub fn with(assistant: Arc<Assistant>, monitor: Arc<Monitor>, sink: EventSink, runner: Arc<dyn Runner>, task_wait: Duration) -> Arc<Self> {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1287,6 +1315,7 @@ impl Aether {
         self.stop.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
+        self.scheduled.cancel_all("detenido por «parar todo»");
         self.drop_pending();
         self.drop_backlog();
         if let Some(m) = self.assistant.memory() {
@@ -2362,6 +2391,9 @@ impl Aether {
             "worktrees_integrate_plan" => self.worktrees_integrate_plan_tool(call, budget),
             "worktrees_integrate_apply" => self.worktrees_integrate_apply_tool(call),
             "resolve_worktree_conflicts" => self.resolve_worktree_conflicts_tool(call),
+            "schedule_worktree_integration" => self.schedule_worktree_integration_tool(call),
+            "list_scheduled_integrations" => self.list_scheduled_integrations_tool(budget),
+            "cancel_scheduled_integration" => self.cancel_scheduled_integration_tool(call),
             "agent_status" | "last_failure" => self.agent_evidence(call, budget),
             "agent_tree" => self.agent_tree(call, budget),
             "verification_status" => self.verification_status(call, budget),
@@ -3042,6 +3074,9 @@ impl Aether {
         if matches!(op, Op::IntegrateWorktrees(_) | Op::ResolveConflicts(_)) && !approved {
             return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
         }
+        if matches!(op, Op::ScheduleIntegration(_)) && !approved {
+            return Err("preautorizar una integración programada requiere tu confirmación explícita; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
@@ -3101,6 +3136,7 @@ impl Aether {
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
             Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),
+            Op::ScheduleIntegration(s) => self.register_preauthorized_schedule(s),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),
             Op::DeleteAgent(a) => self.run_delete_agent(a),

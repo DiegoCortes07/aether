@@ -80,6 +80,8 @@ impl Backend {
         let aether = aether::Aether::new(assistant.clone(), input.monitor, callbacks.event);
         if let Some(feed) = input.feed { aether.set_feed_coverage(feed); }
         aether.set_quota_source(callbacks.quota);
+        // A mission's watch reaches the engine again to run the integrations scheduled for when it ends.
+        aether.attach();
         // The real, read-only Engram reader; unit tests keep the tools unavailable.
         #[cfg(not(test))]
         {
