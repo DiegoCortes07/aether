@@ -26,7 +26,7 @@
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
-//! clock (`Panel::animate`, four frames a second), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
+//! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
 //! says the same phase. Nothing here is asked of the model: no state, no row. While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
 //! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
@@ -127,8 +127,6 @@ pub(super) const CODE_NUMBER: Color = Color::Rgb(255, 196, 128);
 fn level_colour(level: usize) -> Color {
     [LAVENDER, theme::CYAN, theme::EMERALD][level.min(2)]
 }
-/// The frames of the live row's spinner: a quarter turn each, one cell wide (`◐` is the HUD's own glyph).
-const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// Words a fenced block in a named language paints as keywords: the common ones of the languages an answer about agents
 /// quotes (Rust, TypeScript, Python, Go, shell). A light pass, not a parser: a word is a keyword wherever it stands.
 const KEYWORDS: [&str; 62] = [
@@ -1529,8 +1527,9 @@ fn doing(activity: &Activity) -> (&'static str, Color) {
     if activity.cancelling { ("Cancelando", theme::AMBER) } else { phase(activity.state) }
 }
 
+/// The live row's spinner at `frame`: a quarter turn each, one cell wide (`◐` is the HUD's own glyph; `motion.rs`).
 fn spinner(frame: usize) -> &'static str {
-    SPINNER[frame % SPINNER.len()]
+    super::motion::spinner(frame as u64)
 }
 
 /// `7 s`, `1 min 05 s`: how long the turn has been running.

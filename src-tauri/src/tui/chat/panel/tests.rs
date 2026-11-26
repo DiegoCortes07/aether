@@ -741,9 +741,10 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     // The phase is bold in its own colour (cells are one column each here, so a char offset is a column).
     let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
     assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
-    // Its clock is the panel's own: a frame is a quarter of a second, the spinner turns with it and the seconds follow.
+    // Its clock is the panel's own: a frame is a tenth of a second (`motion::FRAME`), the spinner turns with it and the
+    // seconds follow.
     assert!(text[last].contains("  0 s  ·  Ctrl+X para cancelar"), "{text:#?}");
-    panel.set_frame(261);
+    panel.set_frame(653);
     let later = all_text(120, 40, &panel);
     assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
     assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Ctrl+X para cancelar"), "with room, the hint stays beside the longer clock");
