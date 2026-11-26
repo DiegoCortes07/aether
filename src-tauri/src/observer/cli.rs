@@ -61,9 +61,9 @@ pub(crate) fn label(root: &DataRoot) -> String {
     format!("v1-{:016x}", fnv1a64(&bytes))
 }
 
-/// Runs the observer with the desktop's collector address and source roots.
+/// Runs the observer with the real collector address and source roots (`Config::standard`).
 pub(crate) fn execute(args: &[OsString]) -> (u8, String) {
-    execute_with(args, Config::desktop())
+    execute_with(args, Config::standard())
 }
 
 /// Returns the exit code and the fixed message to print, if any. Tests inject `config` so they
@@ -109,7 +109,7 @@ pub(crate) fn parse_stop(args: &[OsString]) -> Result<Option<DataRoot>, Failure>
     }
 }
 
-/// Stops the observer of one data root through `control::run` (the desktop's audited path, client mode),
+/// Stops the observer of one data root through `control::run` (the audited path, client mode),
 /// and returns the exit code with the fixed line to print: 0 stopped, 1 not stopped, 2 usage. `default_root`
 /// is asked only when no root was given. The audit log is the root's own database, opened only if it
 /// already exists (this never creates one), so a root without it stops nothing.

@@ -111,7 +111,7 @@ pub fn write_host_info(path: &Path, info: &HostInfo) -> io::Result<()> {
     })
 }
 
-/// Existing one-to-one origin correlation, shared by desktop and TUI host refreshers.
+/// Existing one-to-one origin correlation, used by the host refreshers.
 pub fn session_links(list: &[SessionInfo], events: &[crate::model::AgentEvent]) -> Vec<(String, String)> {
     crate::console_link::console_links(list, events)
 }

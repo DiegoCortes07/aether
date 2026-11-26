@@ -61,7 +61,7 @@ fn every_ported_sprite_renders_4_lines_of_12_cells() {
 }
 
 #[test]
-fn the_sprite_follows_the_desktop_mapping() {
+fn the_sprite_follows_the_source_then_the_agent_with_its_aliases() {
     assert_eq!(kind_of("claude", Some("gentle-shell")), Kind::Rose);
     assert_eq!(kind_of("codex", Some("gentle-shell")), Kind::Rose);
     assert_eq!(kind_of("claude", None), Kind::Claude);
@@ -76,7 +76,7 @@ fn the_sprite_follows_the_desktop_mapping() {
 }
 
 #[test]
-fn the_palette_shades_the_brand_colour_like_the_desktop() {
+fn the_palette_shades_the_brand_colour_towards_white_and_black() {
     let pal = palette(Kind::Claude, Color::Rgb(244, 140, 95));
     assert_eq!(pal('#'), Some(Color::Rgb(244, 140, 95)));
     assert_eq!(pal('a'), Some(Color::Rgb(250, 203, 183))); // towards white by 0.55

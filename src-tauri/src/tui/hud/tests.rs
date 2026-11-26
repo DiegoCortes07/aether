@@ -96,7 +96,7 @@ fn text(line: &Line) -> String {
 
 #[test]
 fn only_the_known_connected_word_is_live_and_an_unknown_word_is_never_painted_as_a_state() {
-    // The words are the fixed tables of `observer` (the desktop badge's); a detail after ` · ` does not change the signal.
+    // The words are the fixed tables of `observer` (`badge`); a detail after ` · ` does not change the signal.
     let table = [
         ("Observador conectado", Signal::Live, "● conectado", theme::EMERALD),
         ("Historial incompleto · pérdida de retención", Signal::Partial, "◐ parcial", theme::AMBER),

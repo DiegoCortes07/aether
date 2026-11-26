@@ -1906,7 +1906,7 @@ fn opus_recommended() -> Recommended {
 #[test]
 fn the_card_of_a_mission_that_is_not_gentle_shell_reads_exactly_as_before() {
     const PLAN: &str = "crear un worktree aislado en p (rama aether/x, desde el commit deadbee de r; los cambios sin commitear de tu árbol no entran) y lanzar";
-    // Nothing chosen, a choice, and the same with the desktop's flag: no recommendation is ever said for these programs.
+    // Nothing chosen, a choice, and the same with `in_words`: no recommendation is ever said for these programs.
     for in_words in [false, true] {
         assert_eq!(bare_request("claude", "Claude Code", options(None, None, None), None, in_words).summary(), format!("{PLAN} Claude Code allí (motivo) con la tarea «haz esto»"));
         assert_eq!(
@@ -1931,7 +1931,7 @@ fn the_card_of_a_gentle_shell_mission_always_says_model_effort_and_profile_again
     // All three recommended, in either spelling of the bridge.
     let all = card(options(Some("claude-bridge/claude-opus-5-5"), Some("medium"), Some("opus-sonnet-deepseek")), false);
     assert!(all.contains("con modelo claude-bridge/claude-opus-5-5 (recomendado), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado) allí"), "{all}");
-    // Nothing chosen and no choice shown (the desktop): the three are still said, with what is recommended and how to ask for another.
+    // Nothing chosen and no choice shown (`in_words`): the three are still said, with what is recommended and how to ask for another.
     let plain = card(options(None, None, None), true);
     assert!(plain.contains(&format!(
         "y lanzar Gentle Shell con modelo por defecto (recomendado: claude-bridge/claude-opus-5-5), esfuerzo por defecto (recomendado: medium), sin perfil (recomendado: opus-sonnet-deepseek) allí ({WHY}; si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar)"
@@ -2120,7 +2120,7 @@ fn a_model_effort_or_profile_that_cannot_be_used_as_asked_opens_the_choice_and_s
         assert_eq!(failed_rows(&r), Vec::<String>::new(), "{program}");
         assert_eq!(waiting_rows(&r).len(), 1, "{program}");
     }
-    // Without the choice (the desktop) the same request is still refused with its reason: nothing is launched on a guess.
+    // Without the choice (`in_words`) the same request is still refused with its reason: nothing is launched on a guess.
     let r = rig();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "model": "no-such-model", "task": "arregla el CSS", "slug": "x"})), DONE.into()]);
     r.aether.say("lanza una misión").unwrap();
@@ -2294,7 +2294,7 @@ fn a_gentle_shell_choice_is_validated_like_the_request_itself() {
 
 #[test]
 fn without_a_launch_choice_the_gentle_shell_card_says_the_recommendation_and_that_words_may_ask_for_another() {
-    // The desktop: no picker, so the confirmation is where the recommendation is seen.
+    // No picker (`in_words`), so the confirmation is where the recommendation is seen.
     let r = rig();
     two_profiles(&r);
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "gentle-shell", "model": "antigravity/gemini-4-neon", "slug": "parser", "task": PARSER_TASK}))]);

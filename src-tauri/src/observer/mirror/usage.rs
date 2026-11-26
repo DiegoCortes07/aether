@@ -1,7 +1,7 @@
 //! Usage merge for client mode: one slow thread that asks the observer for its usage snapshots
 //! (`Query::Usage`, read-only) and feeds the host's normal usage sink with the entries that are
 //! strictly newer than what the local store holds for the same agent. An unchanged entry is
-//! never fed twice (no repeated alerts), and a fresher local entry (the desktop's own Codex,
+//! never fed twice (no repeated alerts), and a fresher local entry (the host's own Codex,
 //! AGY or OAuth producers) is never overwritten by an older observer one; the newest wins.
 //!
 //! The observer's Claude status rides on the same `Usage` response. It is handed to `on_status` the

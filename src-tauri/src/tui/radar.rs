@@ -202,8 +202,8 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
 /// `idle` and whose last event is older than `SUBAGENT_REST_MS` is not listed, once every sub-agent under it has left
 /// too (so no row ever loses its parent). Anything else keeps it: working, a tool open, waiting for a permission, an
 /// error (it needs a look), or any new event, which brings it back. Root sessions never leave this way. This is the
-/// radar's own view: `session_rows` is untouched, so AETHER still sees every session. The desktop has no timed rule
-/// (its «Quitar» is manual); this one is the terminal's.
+/// radar's own view: `session_rows` is untouched, so AETHER still sees every session. This timed rule
+/// is the terminal's own.
 pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> Radar {
     let shown: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
     let listed: HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();

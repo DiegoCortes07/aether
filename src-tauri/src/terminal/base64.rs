@@ -1,5 +1,5 @@
 //! Standard base64 (RFC 4648, `+/` alphabet, `=` padding). Terminal data crosses
-//! the JSON protocol and the Tauri bridge as base64 because it is raw bytes.
+//! the JSON protocol as base64 because it is raw bytes.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

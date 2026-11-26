@@ -1,22 +1,18 @@
-//! Pixel-art mascot of the Detail panel (T12b; S20 item 3): the 12×8 sprites of the desktop, drawn as 12 columns × 4
+//! Pixel-art mascot of the Detail panel (T12b; S20 item 3): 12×8 sprites, drawn as 12 columns × 4
 //! text rows with half blocks. Render layer only: `radar::detail()` text is untouched, the sprite is drawn above it.
 //!
-//! Source. The sprites are `SPRITES` in ui/aether-render.js:250-257, ported cell for cell (`.` empty, `#` body, `e` eye,
-//! `a` accent, `m` mouth; the rose uses `r p c g s`). The anti-drift test reads that file with `include_str!` and
-//! compares every entry, the rose palette and the eye colour with the constants here, so a change of the desktop art
-//! fails the build of the tests instead of drifting silently.
+//! Source. The sprites are the constants below, cell for cell (`.` empty, `#` body, `e` eye, `a` accent, `m` mouth;
+//! the rose uses `r p c g s`).
 //!
-//! Which sprite. `spriteOf(agent, source)` (:259): source `gentle-shell` → rose; else the agent's own sprite when it
-//! has one; else `claude`. `kind_of` is that function with the TUI's aliases (`openai` is codex, `gemini` is agy; the
-//! S19 `identity` has the same aliases). The Gentle Shell rose is part of the desktop's `SPRITES` (:256), so no
-//! TUI-only sprite is needed.
+//! Which sprite. `kind_of(agent, source)`: source `gentle-shell` → rose; else the agent's own sprite when it has one;
+//! else `claude`. It knows the provider aliases (`openai` is codex, `gemini` is agy; the S19 `identity` has the same
+//! aliases). The Gentle Shell rose is one of the sprites (`ROSE`).
 //!
-//! Colours. `drawSprite` (:273) paints `#` with the identity colour, `a` with `shade(colour, 0.55)` (towards white),
-//! `m` with `shade(colour, -0.5)` (towards black) and `e` with `#14181e` (the idle/failed poses of the app are
-//! animation states the terminal has no use for, so the base pose is drawn). The desktop's colour there comes from the
-//! agent hue; the TUI uses the S19 brand colour of the same identity (`theme::identity_of`), an unknown agent wears
+//! Colours. `palette` paints `#` with the identity colour, `a` with `shade(colour, 0.55)` (towards white),
+//! `m` with `shade(colour, -0.5)` (towards black) and `e` with `#14181e`; only the base pose is drawn. The colour is
+//! the S19 brand colour of the identity (`theme::identity_of`), an unknown agent wears
 //! the `claude` sprite in the S19 fallback colour (Cyan, as Rgb(0,255,255) because `shade` needs numbers). The rose
-//! keeps the desktop's fixed `ROSE` palette (:258), not the S19 rose Rgb(255,46,136): the desktop never shades it by
+//! keeps its fixed `ROSE_PALETTE`, not the S19 rose Rgb(255,46,136): it is never shaded by
 //! hue and the two pinks differ only in tone.
 //!
 //! Half blocks. Two pixel rows make one text row: `▀` with the top pixel as foreground and the bottom one as
@@ -45,7 +41,7 @@ pub(super) const DEEPSEEK: Sprite = ["....a.......", "..#######...", ".##e######
 pub(super) const OPENCODE: Sprite = ["..########..", ".##########.", ".#ee####ee#.", ".#ee####ee#.", ".##########.", ".##mmmmmm##.", ".##########.", "..##....##.."];
 pub(super) const ROSE: Sprite = ["...rrrrrr...", "..rppppppr..", ".rppcccpppr.", ".rpccpccppr.", "..rppcpppr..", "...rrrrrr...", ".gg..ss.gg..", "..gggsggg..."];
 
-/// `ROSE` palette of ui/aether-render.js:258.
+/// The fixed palette of the `ROSE` sprite.
 pub(super) const ROSE_PALETTE: [(char, (u8, u8, u8)); 5] = [
     ('r', (0xc2, 0x18, 0x5b)),
     ('p', (0xff, 0x1f, 0x7a)),
@@ -53,7 +49,7 @@ pub(super) const ROSE_PALETTE: [(char, (u8, u8, u8)); 5] = [
     ('g', (0x3f, 0x9d, 0x5a)),
     ('s', (0x2e, 0x7d, 0x46)),
 ];
-/// The eye colour of ui/aether-render.js:272.
+/// The eye colour of every sprite.
 pub(super) const EYE: (u8, u8, u8) = (0x14, 0x18, 0x1e);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +75,7 @@ impl Kind {
     }
 }
 
-/// `spriteOf` of the desktop (ui/aether-render.js:259) with the provider aliases; unknown agents wear `claude`.
+/// The sprite of a session, with the provider aliases; unknown agents wear `claude`.
 pub(super) fn kind_of(agent: &str, source: Option<&str>) -> Kind {
     if source == Some("gentle-shell") {
         return Kind::Rose;
@@ -100,7 +96,7 @@ fn rgb_of(color: Color) -> (u8, u8, u8) {
     }
 }
 
-/// `shade` of ui/aether-render.js:166: mixes towards white (k > 0) or black (k < 0).
+/// Mixes a colour towards white (k > 0) or black (k < 0).
 fn shade((r, g, b): (u8, u8, u8), k: f64) -> Color {
     let to = if k >= 0.0 { 255.0 } else { 0.0 };
     let mix = |v: u8| (f64::from(v) + (to - f64::from(v)) * k.abs()).round() as u8;

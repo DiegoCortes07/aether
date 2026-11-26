@@ -1,7 +1,7 @@
 //! UI-independent store/callback composition and cooperative worker ownership.
 //!
 //! Sink constructors start no work. `ReaderWorker` owns only its reader thread;
-//! `runtime` aggregates native worker ownership. Desktop remains the observation owner.
+//! `runtime` aggregates native worker ownership. The standalone observer (`headless`) is the observation owner.
 
 pub(crate) mod runtime;
 pub(crate) mod backend;

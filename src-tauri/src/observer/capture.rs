@@ -1,5 +1,5 @@
 //! Concrete capture assembly, shared without a UI or a second observation owner.
-//! Desktop supplies source defaults and callbacks; binding precedes producer startup.
+//! The caller supplies source defaults and callbacks; binding precedes producer startup.
 
 use crate::{
     agent_feed, agy_usage, agy_watcher, claude_oauth_usage, claude_origin,
@@ -26,7 +26,7 @@ pub(crate) struct Inputs {
     pub capture_text: Arc<AtomicBool>,
     pub origin: claude_origin::ClaudeOrigin,
     pub memory: Option<Arc<persistence::Memory>>,
-    // Already running before capture assembly, as in desktop setup.
+    // Already running before capture assembly.
     pub ticker: Option<monitor::Ticker>,
     #[cfg(test)]
     pub on_start: Arc<dyn Fn() + Send + Sync>,
@@ -175,7 +175,7 @@ pub(crate) fn track_pi_agents(sink: collector::Sink) -> (collector::Sink, PiAgen
 }
 
 /// Live Pi frames also feed AETHER, lifecycle only (start, shutdown) and only for a session whose agent a tailed event already
-/// showed. Every frame still goes to the desktop UI sink unchanged. Present even without a UI sink, so a headless observer
+/// showed. Every frame still goes to the UI sink, when there is one, unchanged. Present even without a UI sink, so a headless observer
 /// accepts the route too.
 pub(crate) fn live_sink(sink: collector::Sink, ui: Option<collector::LiveSink>, agents: PiAgents) -> Option<collector::LiveSink> {
     Some(Arc::new(move |frame| {
@@ -269,6 +269,6 @@ mod live_tests {
         let live = live_sink(sink, Some(ui), agents).unwrap();
         live(frame("kid", 1, FrameKind::Tool, Phase::Update));
         live(frame("kid", 2, FrameKind::Tool, Phase::Start));
-        assert_eq!(ui_seen.lock().unwrap().len(), 2, "every frame reaches the desktop UI, event or not");
+        assert_eq!(ui_seen.lock().unwrap().len(), 2, "every frame reaches the UI sink, event or not");
     }
 }

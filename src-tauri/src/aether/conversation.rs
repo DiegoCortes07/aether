@@ -1,7 +1,7 @@
 //! The conversations of a bound instance (aether-tui-terminal-manager S12): the terminal client starts new ones
 //! (`/reset`, or `/compact` with a summary the model writes), goes back to stored ones (`/resume`), names them
 //! (`/rename`) and exports them (`/export`), always inside the family of the key it was bound to (`tui`,
-//! `tui-1a2b3c4d`, …). The desktop's instance is never bound, so it can never leave `aether_turns`.
+//! `tui-1a2b3c4d`, …). An unbound instance can never leave `aether_turns`, the legacy conversation kept for existing databases.
 //!
 //! Only `/undo` deletes turns, and only the last exchange of the current conversation (`undo_exchange`): a new
 //! conversation leaves the old one stored and listed. Switching takes the turn lock, so it can never land in the
@@ -93,7 +93,7 @@ impl Aether {
         }
     }
 
-    /// The conversation this instance reads and writes now (`None`: the desktop's own).
+    /// The conversation this instance reads and writes now (`None`: the unbound legacy `aether_turns`).
     pub fn conversation_id(&self) -> Option<String> {
         self.conversation_key()
     }

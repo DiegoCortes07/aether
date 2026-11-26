@@ -761,7 +761,7 @@ impl Aether {
             return self.refuse(TOOL, "no hay conexión con las terminales de Radar: el host de terminales no está activo; abre Radar (o reinicíalo) e inténtalo de nuevo");
         };
         if let Some(why) = term.spawn_refusal() {
-            return self.refuse(TOOL, &format!("{why}: abre Radar de escritorio o reinícialo e inténtalo de nuevo"));
+            return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo"));
         }
         let Ok(programs) = term.programs() else {
             return self.refuse(TOOL, "no se pudo consultar los programas disponibles del host de terminales; reinicia Radar e inténtalo de nuevo");

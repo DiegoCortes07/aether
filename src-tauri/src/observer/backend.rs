@@ -69,7 +69,7 @@ impl Backend {
                 None => meter(provider),
             });
         }
-        // The Claude Code and Codex CLI engines (T4), for the desktop and the TUI alike. Unit tests never wire them: a test must not find a real CLI.
+        // The Claude Code and Codex CLI engines (T4). Unit tests never wire them: a test must not find a real CLI.
         #[cfg(not(test))]
         {
             assistant.set_claude(meter(Arc::new(crate::assistant_claude::ClaudeProvider::detect())));
@@ -80,7 +80,7 @@ impl Backend {
         let aether = aether::Aether::new(assistant.clone(), input.monitor, callbacks.event);
         if let Some(feed) = input.feed { aether.set_feed_coverage(feed); }
         aether.set_quota_source(callbacks.quota);
-        // The real, read-only Engram reader for the desktop and the TUI alike; unit tests keep the tools unavailable.
+        // The real, read-only Engram reader; unit tests keep the tools unavailable.
         #[cfg(not(test))]
         {
             aether.set_memory_client(Arc::new(crate::engram::Engram::new()));
@@ -89,7 +89,7 @@ impl Backend {
         Self { assistant, jarvis, aether }
     }
 
-    /// Late host wiring preserves desktop startup order. Each dependency is
+    /// Late host wiring, after the backend is built. Each dependency is
     /// independent: an absent value does not clear or gate the other one.
     pub fn wire_terminal(&self, tail: Option<assistant::TerminalTail>, actions: Option<Arc<dyn Terminals>>) {
         if let Some(tail) = tail { self.assistant.set_terminal_tail(tail); }

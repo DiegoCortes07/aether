@@ -277,7 +277,7 @@ mod imp {
         }
     }
 
-    /// The desktop's data root, the folder the TUI already joins (`tui::root`).
+    /// The shared data root, the folder the TUI already joins (`tui::root`).
     pub(super) fn data_root() -> io::Result<PathBuf> {
         super::super::root::data_root().map(|root| root.as_path().to_path_buf())
     }

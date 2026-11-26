@@ -281,10 +281,10 @@ fn a_usage_frame_with_the_status_round_trips() {
     assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
 }
 
-/// The Tauri `claude-usage-status` event payload: literals captured from the Serialize output
+/// The serialized `ClaudeUsageStatus`: literals captured from the Serialize output
 /// that existed before `Deserialize` was added.
 #[test]
-fn the_desktop_event_json_for_the_status_is_pinned() {
+fn the_status_json_is_pinned() {
     let full = ClaudeUsageStatus::received(true, 5).with_oauth(OauthStatus { state: OauthState::RateLimited, retry_in_mins: Some(3) }, 9);
     assert_eq!(serde_json::to_string(&full).unwrap(), r#"{"state":"available","lastReceivedMs":5,"oauth":{"state":"rateLimited","retryInMins":3}}"#);
     assert_eq!(serde_json::to_string(&ClaudeUsageStatus::default()).unwrap(), r#"{"state":"waitingForStatusline","lastReceivedMs":null}"#);

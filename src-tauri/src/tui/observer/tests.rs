@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-// ---------- HUD words: the fixed table of ui/app.js observerBadge (lines 2603-2655) ----------
+// ---------- HUD words: the fixed table of the observer badge ----------
 
 fn text(view: Value) -> String {
     badge(&view, 1_000_000).unwrap().text
@@ -24,7 +24,7 @@ fn client(mirror: Value) -> Value {
 
 #[test]
 fn each_mirror_status_has_its_exact_spanish_word() {
-    // ui/app.js:2603-2606 OBSERVER_MIRROR
+    // One word per mirror status.
     for (status, word) in [
         ("live", "Observador conectado"),
         ("gap", "Historial incompleto"),
@@ -41,18 +41,18 @@ fn each_mirror_status_has_its_exact_spanish_word() {
 
 #[test]
 fn a_missing_mirror_reads_as_connecting_and_unknown_words_are_never_echoed() {
-    assert_eq!(text(json!({ "mode": "client", "mirror": null, "launch": null })), "Conectando…"); // app.js:2631 default
+    assert_eq!(text(json!({ "mode": "client", "mirror": null, "launch": null })), "Conectando…"); // the default
     for status in ["totally-new", "", "__proto__", "toString"] {
         assert_eq!(text(client(json!({ "status": status }))), "Estado desconocido", "{status}");
     }
     assert_eq!(text(client(json!({ "status": 7 }))), "Estado desconocido");
-    assert_eq!(text(json!({ "mode": "weird" })), "Estado desconocido"); // app.js:2630
+    assert_eq!(text(json!({ "mode": "weird" })), "Estado desconocido"); // an unknown mode
     assert_eq!(text(json!({ "mode": null })), "Estado desconocido");
 }
 
 #[test]
 fn an_ended_mirror_says_so_and_beats_every_status() {
-    // ui/app.js:2607 OBSERVER_ENDED
+    // An ended reason wins over the status.
     assert_eq!(text(client(json!({ "status": "live", "endedReason": "stopped" }))), "Observación detenida");
     assert_eq!(text(client(json!({ "status": "live", "endedReason": "panicked" }))), "Observación caída");
     assert_eq!(text(client(json!({ "status": "live", "endedReason": "new" }))), "Estado desconocido");
@@ -60,7 +60,7 @@ fn an_ended_mirror_says_so_and_beats_every_status() {
 
 #[test]
 fn a_live_or_gap_link_older_than_15_seconds_is_unconfirmed() {
-    // ui/app.js:2600 OBSERVER_STALE_MS = 15000, compared with `>`
+    // STALE_MS = 15000, compared with `>`
     let now = 1_000_000;
     for (age, live_word) in [(0, "Observador conectado"), (15_000, "Observador conectado"), (15_001, "Sin confirmar")] {
         let view = client(json!({ "status": "live", "lastOkAtMs": now - age }));
@@ -74,7 +74,7 @@ fn a_live_or_gap_link_older_than_15_seconds_is_unconfirmed() {
 }
 
 #[test]
-fn the_detail_lines_keep_the_desktop_copy_and_only_known_causes() {
+fn the_detail_lines_keep_the_fixed_copy_and_only_known_causes() {
     let view = json!({
         "mode": "client",
         "mirror": { "status": "gap", "gapCause": "epochMismatch", "lastOkAtMs": 990_000u64, "omitted": 3, "retentionLosses": 2, "epochResets": 1 },
@@ -97,7 +97,7 @@ fn the_detail_lines_keep_the_desktop_copy_and_only_known_causes() {
             "Reinicios del observador: 1",
             "Fallos de escritura del observador: 4",
             "Uso del observador sin actualizar",
-            "Datos del observador posiblemente desactualizados", // a gap is not a live link (app.js:2652)
+            "Datos del observador posiblemente desactualizados", // a gap is not a live link
         ]
     );
     for (cause, word) in [("retentionLoss", "pérdida de retención"), ("futureCursor", "cursor adelantado")] {
@@ -123,8 +123,8 @@ fn observer_facts_are_flagged_as_possibly_stale_unless_the_link_is_live_and_rece
 }
 
 #[test]
-fn owner_unguarded_and_fallback_words_match_the_desktop() {
-    // ui/app.js:2619-2629
+fn owner_unguarded_and_fallback_words_are_fixed() {
+    // The owner, unguarded and fallback words.
     let fallback = |reason: &str| json!({ "mode": "owner", "launch": { "outcome": "fallback", "reason": reason } });
     for (reason, why) in [
         ("spawnFailed", "no se pudo lanzar el proceso"),
@@ -146,7 +146,7 @@ fn owner_unguarded_and_fallback_words_match_the_desktop() {
 }
 
 #[test]
-fn a_client_fallback_not_ready_adds_the_desktop_note() {
+fn a_client_fallback_not_ready_adds_the_not_ready_note() {
     let view = json!({ "mode": "client", "mirror": { "status": "unavailable" }, "launch": { "outcome": "fallback", "reason": "notReady" } });
     assert!(badge(&view, 0).unwrap().lines.contains(&"El observador no respondió al iniciar.".to_string()));
 }
@@ -691,7 +691,7 @@ fn an_observer_without_a_feed_leaves_the_sessions_coverage_empty() {
 // ---------- hidden agents (the flag lives in radar_memory.db; this process only reads it) ----------
 
 #[test]
-fn the_terminal_mirror_drops_an_agent_the_desktop_hid_and_brings_it_back_when_shown() {
+fn the_terminal_mirror_drops_an_agent_hidden_in_the_database_and_brings_it_back_when_shown() {
     let (_temp, root) = temp_root();
     let mut session = start(&root, |_| LaunchResult::Failed(LaunchFailure::NotReady));
     for id in ["keep", "gone"] { session.events.push(AgentEvent::new(Agent::Claude, id, 1, Kind::Prompt)); }

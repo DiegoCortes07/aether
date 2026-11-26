@@ -28,7 +28,7 @@ fn lone_surrogate_absolute_missing_exit1_and_nothing_created() {
     let _ = std::fs::remove_dir_all(&base);
 }
 #[test]
-fn flags_after_observer_are_usage_errors_not_desktop() {
+fn flags_after_observer_are_usage_errors() {
     for a in [vec!["--quit"], vec!["--terminal-host"], vec!["--observer"], vec!["--data-root", "C:/x", "--quit"]] {
         let r = run(a.iter().map(OsString::from).collect());
         assert_eq!(r.0, 2, "{a:?} -> {r:?}");

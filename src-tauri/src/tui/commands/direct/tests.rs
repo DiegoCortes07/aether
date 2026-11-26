@@ -453,9 +453,9 @@ fn hide_and_unhide_name_one_agent_run_without_a_question_and_say_how_to_undo() {
     assert!(!ok("hide a").is_write() && !ok("unhide a").is_write() && !ok("hidden").is_write());
     assert_eq!([ok("hide a").name(), ok("unhide a").name(), ok("hidden").name()], ["hide", "unhide", "hidden"]);
     // What the tool said, with how to undo it in this client's own words.
-    let (title, body) = ok("hide s-ext").present("Oculté «claude · proj»: ya no aparece en el escritorio; no borré nada y puedes mostrarlo de nuevo cuando quieras").unwrap();
+    let (title, body) = ok("hide s-ext").present("Oculté «claude · proj»: ya no aparece en la terminal ni en lo que yo listo; no borré nada y puedes mostrarlo de nuevo cuando quieras").unwrap();
     assert_eq!(title, "Agente oculto");
-    assert_eq!(body, "Oculté «claude · proj»: ya no aparece en el escritorio; no borré nada y puedes mostrarlo de nuevo cuando quieras. /unhide s-ext lo vuelve a mostrar; /hidden lista los ocultos.");
+    assert_eq!(body, "Oculté «claude · proj»: ya no aparece en la terminal ni en lo que yo listo; no borré nada y puedes mostrarlo de nuevo cuando quieras. /unhide s-ext lo vuelve a mostrar; /hidden lista los ocultos.");
     // The tool's own names are this client's commands; one that already says how is not told twice.
     let (_, again) = ok("hide s-ext").present("Ese agente ya estaba oculto; unhide_agent lo vuelve a mostrar").unwrap();
     assert_eq!(again, "Ese agente ya estaba oculto; /unhide lo vuelve a mostrar.");

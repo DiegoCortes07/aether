@@ -1,5 +1,5 @@
 //! The TUI's own settings (terminal-manager S12): one small JSON file, `tui-settings.json`, in the data root the TUI
-//! already joins (`root::data_root`, the desktop's folder; the image pastes live there too). It holds the theme, the
+//! already joins (`root::data_root`, the shared data root; the image pastes live there too). It holds the theme, the
 //! names of the hosted terminals (`/alias`, terminal-manager S8) and the planet's ornaments (planet-ornaments):
 //! `{"theme": "claro", "aliases": {"a1": "revisor"}, "planet": {"heart": true, "name": true}}`.
 //! Reading never fails: a missing, unreadable or corrupt file, or a value of the wrong kind, reads

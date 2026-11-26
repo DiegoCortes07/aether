@@ -100,7 +100,7 @@ const RESTORE_FAILED: &str = "aether-tui could not restore the terminal";
 const TICK: Duration = Duration::from_millis(250);
 
 /// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
-/// the desktop's data root, the one the TUI joins.
+/// the shared data root, the one the TUI joins.
 #[cfg(windows)]
 pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
     crate::observer::cli::stop_main(args, || root::data_root().ok())
@@ -189,7 +189,7 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
     }
 }
 
-/// The chat of the AETHER panel: the real assembly over the desktop's data root, or the fixed reason it is not there
+/// The chat of the AETHER panel: the real assembly over the shared data root, or the fixed reason it is not there
 /// (no database, unreadable database, no session data). The rest of the terminal works either way.
 fn chat_panel(session: &impl Stop) -> Panel {
     #[cfg(windows)]

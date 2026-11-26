@@ -1155,7 +1155,7 @@ impl Panel {
 
     /// Reads the engine, its model and the models it accepts again (one `engine_info`: one credential-store read) and keeps them.
     /// Called where they can change: the commands, the picker, a stored key, a finished turn and, for a change made by another
-    /// process (the desktop app shares the settings), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
+    /// process (the settings live in the shared database), every `ENGINE_VIEW_EVERY`. True when what is on screen changed.
     fn refresh_engine_view(&mut self) -> bool {
         let fresh = match self._backend.as_ref() {
             Some(backend) => {

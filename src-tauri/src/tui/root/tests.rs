@@ -38,7 +38,7 @@ fn the_roaming_base_agrees_with_the_appdata_variable_when_it_is_set() {
 
 #[test]
 fn the_root_is_appdata_plus_the_identifier_byte_for_byte_when_appdata_is_set() {
-    // Exact case and spelling, as the desktop's app_data_dir (verifier-designed).
+    // Exact case and spelling of the folder existing installs use (verifier-designed).
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let mut expected = appdata;
     expected.push(r"\dev.diegocortes.agentradar");

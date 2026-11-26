@@ -2,7 +2,7 @@
 // The checks of this repository, in one place, with the environment they need:
 //
 //   node scripts/verify.mjs quick   type-checks both Rust crates and their tests and runs the standalone script tests
-//   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then the UI tests
+//   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then `npm test` (the script tests)
 //   node scripts/verify.mjs build   compiles both Rust crates
 //
 // Extra arguments after `--` go to the Rust test run of the main crate, to run only what a change touches:
@@ -40,13 +40,13 @@ function sleepSync(ms) {
 // `src-tauri/.cargo/config.toml` (the fast linker); cargo finds its config from the current folder, not the manifest.
 export function steps(level, extra = []) {
   const worktrees = ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'];
-  const ui = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
-  // The UI suite reads a fixture the Rust suite writes, so quick runs only the script tests that stand alone.
+  const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
+  // `npm test` is what CI runs; quick runs the same script tests directly with node.
   const scripts = ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs'], '.'];
   // Quick type-checks both crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
-  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, ui];
+  if (level === 'full') return [['cargo', ['test', ...extra], 'src-tauri'], worktrees, npmTest];
   if (level === 'build') {
     return [
       ['cargo', ['build'], 'src-tauri'],

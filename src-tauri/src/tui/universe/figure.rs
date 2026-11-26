@@ -2,7 +2,7 @@
 //! `LARGE` for roomy panels, `MEDIUM` where the large one does not fit and `SMALL` as the fallback. Render layer only
 //! and static.
 //!
-//! No AETHER orb exists in ui/aether-render.js (`SPRITES` :250-257 holds the five agents and the Gentle Shell rose), so
+//! No AETHER orb exists among the agent sprites (`sprite.rs` holds the five agents and the Gentle Shell rose), so
 //! this is a design of the TUI: the ringed lavender planet of T16c and tui-five-adjustments S1b. By default the figure
 //! is the planet alone; two ornaments, each on its own (`Ornaments`), add a heart as its moon and «Nikolsita» under it.
 //! The large box is 30×24 pixels = 30 columns × 12 text rows, as wide as the name is in its font:

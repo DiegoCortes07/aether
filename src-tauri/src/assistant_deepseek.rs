@@ -32,7 +32,7 @@ pub struct Usage { pub cache_hit: u64, pub cache_miss: u64, pub output: u64 }
 #[serde(rename_all = "camelCase")]
 pub struct AetherSpend { pub calls: u64, pub input: u64, pub output: u64, pub cache_hit: u64, pub est_usd: f64 }
 
-/// Desktop spend payload. The cumulative view remains flat for existing consumers.
+/// The spend payload. The cumulative view stays flat, the serialized shape it always had.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpendSnapshot {

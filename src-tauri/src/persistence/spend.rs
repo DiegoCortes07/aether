@@ -2,7 +2,7 @@
 //!
 //! One row per day, provider and model: how many calls, how many of them could not be priced, and the sum of the ones
 //! that could, in millionths of a US dollar (`assistant::pricing`). Only counts and money: no prompt, answer or key.
-//! The desktop and the terminal write to the same table, so each shows what both spent. The local day is SQLite's
+//! Every process that spends writes to the same table, so each shows what all of them spent. The local day is SQLite's
 //! (`'localtime'`), the same clock for the write and for the read.
 use super::Memory;
 use rusqlite::{params, Connection};

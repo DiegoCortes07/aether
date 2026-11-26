@@ -120,7 +120,7 @@ impl Handoff {
         Self::compose(brief, paths, project, partial_diff)
     }
 
-    /// A turn with no stored row (a direct-API engine keeps no transcript; the desktop binds no conversation) has no
+    /// A turn with no stored row (a direct-API engine keeps no transcript; an unbound instance has no conversation) has no
     /// recorded reads to add: the brief is the whole handoff. A launch never waits on bookkeeping that only adds evidence.
     pub(crate) fn build_unrecorded(brief: HandoffBrief, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
         Self::compose(brief, BTreeSet::new(), project, partial_diff)

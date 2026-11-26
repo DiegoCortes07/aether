@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS aether_turns (
   role TEXT NOT NULL,
   text TEXT NOT NULL
 );
--- Conversations other than the desktop's (the terminal client keeps tui). Additive: aether_turns is not altered.
+-- Named conversations (the terminal client keeps tui), apart from the legacy aether_turns of the removed desktop app. Additive: aether_turns is not altered.
 CREATE TABLE IF NOT EXISTS aether_conversation_turns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   conversation TEXT NOT NULL,
@@ -529,7 +529,7 @@ impl Memory {
             started_at: acc.started.min(old.as_ref().map_or(u64::MAX, |o| o.started_at)),
             closed_at: if status == "closed" { closed_at.or(old.as_ref().and_then(|o| o.closed_at)) } else { None },
         };
-        // Another process (the desktop) may have deleted this session since it was tracked here: its flag wins.
+        // Another process may have deleted this session since it was tracked here: its flag wins.
         let deleted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM hidden_agents WHERE session_id = ?1 AND deleted = 1)", [&rec.session_id], |r| r.get(0))?;
         if deleted { return Ok(()); }
         tx.execute(
@@ -910,7 +910,7 @@ impl Memory {
         conn.execute_batch("DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
     }
 
-    /// Same as `aether_add_turn` for a named conversation (never the desktop's). Two single statements, each its own
+    /// Same as `aether_add_turn` for a named conversation (never the legacy `aether_turns`). Two single statements, each its own
     /// implicit transaction: no read-then-write inside a deferred transaction, so no upgrade to SQLITE_BUSY.
     pub fn conversation_add_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
@@ -993,7 +993,7 @@ impl Memory {
         Ok(removed)
     }
 
-    /// Wipes derived tool evidence, project/session memory, AETHER turns (the desktop's and every named conversation), the
+    /// Wipes derived tool evidence, project/session memory, AETHER turns (the legacy `aether_turns` and every named conversation), the
     /// recorded missions and live counters.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {

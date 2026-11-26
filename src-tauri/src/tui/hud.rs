@@ -93,8 +93,8 @@ impl HudModel {
     }
 }
 
-/// The HUD for the given real data. `claude` of `None` reads as the desktop's initial status
-/// (`ui/app.js:344`, waiting for the status line).
+/// The HUD for the given real data. `claude` of `None` reads as the initial status
+/// (`ClaudeUsageStatus::default()`, waiting for the status line).
 pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus>, now_ms: u64) -> HudModel {
     let quota = quota_model(usage, claude, now_ms);
     let left = [(Agent::Claude, "Claude"), (Agent::Codex, "Codex"), (Agent::Agy, "Antigravity")]
@@ -137,8 +137,8 @@ const LOW_WORDS: &str = "cuota baja: ";
 /// The pill of plan mode (S14).
 pub(super) const PLAN: &str = "PLAN";
 
-/// What the status pill of the bar says. The words come from the fixed tables of `observer` (a port of the desktop's
-/// badge): only an exact known head maps to a signal, so nothing unknown is ever painted as live.
+/// What the status pill of the bar says. The words come from the fixed tables of `observer` (`badge`):
+/// only an exact known head maps to a signal, so nothing unknown is ever painted as live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signal {
     Live,

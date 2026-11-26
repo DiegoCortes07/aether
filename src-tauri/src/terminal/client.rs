@@ -1,5 +1,5 @@
 //! Radar's side of the terminal host: connects (or starts the host) lazily, correlates
-//! replies by `rid`, and forwards host events to a sink (Tauri events in the app).
+//! replies by `rid`, and forwards host events to a sink.
 //! Dropping or closing the client only disconnects: sessions and the host keep running.
 
 use super::base64;
@@ -59,7 +59,7 @@ pub enum TermEvent {
 }
 
 impl TermEvent {
-    /// Tauri event name: `term-output`, `term-exit` or `term-list`.
+    /// Event name: `term-output`, `term-exit` or `term-list`.
     pub fn name(&self) -> &'static str {
         match self {
             TermEvent::Output { .. } => "term-output",
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn events_map_to_tauri_names_and_payloads() {
+    fn events_map_to_their_names_and_payloads() {
         let out = to_event(&json!({"ev": "output", "id": "a", "data": "aGk="})).unwrap();
         assert_eq!(out, TermEvent::Output { id: "a".into(), data: "aGk=".into(), snapshot: false });
         assert_eq!(out.name(), "term-output");

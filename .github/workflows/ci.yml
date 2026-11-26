@@ -37,11 +37,8 @@ jobs:
       - name: cargo test (aether-worktrees)
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
-      # The Rust suite runs first because it produces a fixture the JS suite reads:
-      # `src-tauri/tests/native_activity.rs` writes `.tmp/native-activity/events.json`,
-      # which `ui/native-activity.test.cjs` requires. Run the other way round, that test
-      # fails with ENOENT on a clean checkout (it only passed locally because the file
-      # was already there from an earlier `cargo test`).
+      # The two suites are independent: the script tests (`npm test`) read nothing the Rust
+      # suite writes, so either order works; this one is simply the order they always ran in.
       - name: cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml
 

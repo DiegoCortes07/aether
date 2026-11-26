@@ -238,16 +238,16 @@ fn a_failed_or_empty_summary_changes_nothing_and_compact_is_refused_when_it_cann
 }
 
 #[test]
-fn the_desktop_instance_has_no_conversations_and_keeps_its_own_table() {
+fn the_unbound_instance_has_no_conversations_and_keeps_the_legacy_table() {
     let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[r#"{"say":"Hola."}"#], false);
     assert_eq!(r.aether.conversation_id(), None);
     assert_eq!(r.aether.new_conversation(), Err(UNBOUND.to_owned()));
     assert_eq!(r.aether.conversations(), Err(UNBOUND.to_owned()));
     assert_eq!(r.aether.rename_conversation("x"), Err(UNBOUND.to_owned()));
     r.memory.aether_add_turn("user", "antes", 1).unwrap();
-    assert_eq!(r.aether.undo_exchange(), Err(UNBOUND.to_owned()), "the desktop's table is never undone from here");
+    assert_eq!(r.aether.undo_exchange(), Err(UNBOUND.to_owned()), "the legacy table is never undone from here");
     assert_eq!(r.memory.aether_turns(10).len(), 1);
-    r.aether.say("desde el escritorio").unwrap();
+    r.aether.say("sin conversación").unwrap();
     assert_eq!(r.memory.aether_turns(10).len(), 3, "its turns still go to aether_turns");
     assert!(r.memory.conversation_list("tui").is_empty());
     assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Cleared)));
