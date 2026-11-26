@@ -7,7 +7,7 @@
 //!
 //! `api-request` is an internal line and may change between versions, so it is best-effort.
 
-use crate::model::{normalize_agent_id, Agent, AgentEvent, Kind, Status};
+use crate::model::{normalize_agent_id, reasoning_pulse, Agent, AgentEvent, Kind, Status};
 use serde_json::Value;
 
 const MAX_TEXT_CHARS: usize = 4000;
@@ -80,7 +80,26 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
             let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
                 return Vec::new();
             };
-            blocks
+            // The live pulse: only the plain `thinking` field of the LAST non-empty thinking block, and only with
+            // capture on. `redacted_thinking` and `signature` are opaque and never read.
+            let pulse = capture_text
+                .then(|| {
+                    blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                        .filter_map(|b| b.get("thinking").and_then(Value::as_str))
+                        .filter_map(reasoning_pulse)
+                        .last()
+                })
+                .flatten()
+                .map(|text| {
+                    let mut ev = new_event(Kind::Reasoning);
+                    ev.text = Some(text);
+                    ev
+                });
+            pulse
+                .into_iter()
+                .chain(blocks
                 .iter()
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
@@ -96,7 +115,7 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
                         ev.detail = Some(format!("{} characters", text.chars().count()));
                     }
                     ev
-                })
+                }))
                 .collect()
         }
         _ => Vec::new(),
@@ -150,11 +169,44 @@ mod tests {
     }
 
     #[test]
-    fn thinking_and_tool_use_blocks_emit_nothing() {
+    fn thinking_and_tool_use_blocks_emit_nothing_unless_capture_shows_the_pulse() {
         let l = line(json!({"type":"assistant","sessionId":"s1","message":{
             "content":[{"type":"thinking","thinking":"private"},
                        {"type":"tool_use","id":"t","name":"Bash","input":{}}]}}));
-        assert!(parse_line(&l, 1, true).is_empty());
+        assert!(parse_line(&l, 1, false).is_empty());
+        // Capture on: the thinking block is the live pulse; the tool_use block still emits nothing.
+        let on = parse_line(&l, 1, true);
+        assert_eq!(on.len(), 1);
+        assert_eq!((on[0].kind, on[0].text.as_deref()), (Kind::Reasoning, Some("private")));
+    }
+
+    #[test]
+    fn reasoning_pulse_needs_capture_is_masked_bounded_and_the_last_block_wins() {
+        let secret = "sk-ant-api03-AbCdEf0123456789AbCdEf0123456789";
+        let l = line(json!({"type":"assistant","sessionId":"s1","cwd":"C:/p","message":{"model":"m","content":[
+            {"type":"thinking","thinking":"first idea","signature":"SIGNATURE-OPAQUE-1"},
+            {"type":"redacted_thinking","data":"REDACTED-OPAQUE-2"},
+            {"type":"thinking","thinking":format!("**Plan** use {secret} {}", "largo ".repeat(100)),"signature":"SIGNATURE-OPAQUE-3"},
+            {"type":"thinking","thinking":"  "}]}}));
+        assert!(parse_line(&l, 1, false).is_empty(), "capture off: no reasoning event");
+        let on = parse_line(&l, 1, true);
+        assert_eq!(on.len(), 1, "one pulse per record");
+        let text = on[0].text.clone().unwrap();
+        assert_eq!((on[0].kind, on[0].project.as_deref(), on[0].model.as_deref()), (Kind::Reasoning, Some("C:/p"), None));
+        assert!(text.starts_with("Plan use ") && !text.contains("**") && text.chars().count() <= 240, "{text}");
+        assert!(!text.contains("first idea"));
+        let wire = serde_json::to_string(&on).unwrap();
+        for forbidden in ["AbCdEf0123456789", "SIGNATURE-OPAQUE", "REDACTED-OPAQUE"] {
+            assert!(!wire.contains(forbidden), "{forbidden} leaked: {wire}");
+        }
+    }
+
+    #[test]
+    fn reasoning_pulse_follows_the_subagent_actor() {
+        let l = line(json!({"type":"assistant","sessionId":"s1","isSidechain":true,"agentId":"ab12",
+            "message":{"content":[{"type":"thinking","thinking":"hm"}]}}));
+        let e = &parse_line(&l, 1, true)[0];
+        assert_eq!((e.kind, e.actor_id.as_deref()), (Kind::Reasoning, Some("ab12")));
     }
 
     #[test]

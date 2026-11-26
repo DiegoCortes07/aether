@@ -160,7 +160,7 @@ fn random_sequences_never_disagree_with_session_rows() {
     // No second interpretation: for every listed session the word is the table entry of session_rows' own state.
     let kinds = [
         Kind::SessionStart, Kind::Prompt, Kind::ModelCall, Kind::Message, Kind::Observation, Kind::ToolStart, Kind::ToolEnd,
-        Kind::SubagentStart, Kind::SubagentEnd, Kind::PermissionRequest, Kind::TurnEnd, Kind::Error, Kind::SessionEnd,
+        Kind::SubagentStart, Kind::SubagentEnd, Kind::PermissionRequest, Kind::TurnEnd, Kind::Error, Kind::SessionEnd, Kind::Reasoning,
     ];
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = move |n: usize| {

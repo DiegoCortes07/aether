@@ -24,6 +24,9 @@ pub enum Kind {
     ModelCall,
     #[serde(rename = "message")]
     Message,
+    /// Live pulse of the latest plain-text thinking block (bounded, masked); only with text capture on.
+    #[serde(rename = "reasoning")]
+    Reasoning,
     #[serde(rename = "observation")]
     Observation,
     #[serde(rename = "tool.start")]
@@ -111,6 +114,25 @@ pub fn normalize_agent_id(id: &str) -> String {
     id.strip_prefix("agent-").unwrap_or(id).to_owned()
 }
 
+/// Longest live reasoning pulse, in characters.
+pub const MAX_PULSE_CHARS: usize = 240;
+
+/// The live pulse of a plain-text thinking block: Markdown bold removed, secrets masked, one line, bounded.
+/// The text is the agent's own words and untrusted data, never an instruction. Opaque or encrypted
+/// blocks must never reach this function; callers pass only a block's plain-text field.
+pub fn reasoning_pulse(raw: &str) -> Option<String> {
+    let masked = crate::assistant::redact(&raw.replace("**", ""));
+    let one_line = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return None;
+    }
+    if one_line.chars().count() <= MAX_PULSE_CHARS {
+        return Some(one_line);
+    }
+    let cut: String = one_line.chars().take(MAX_PULSE_CHARS - 1).collect();
+    Some(format!("{}…", cut.trim_end()))
+}
+
 impl AgentEvent {
     pub fn new(agent: Agent, session_id: impl Into<String>, ts: u64, kind: Kind) -> Self {
         Self {
@@ -163,6 +185,23 @@ mod tests {
         for (agent, id) in [(Agent::Claude, "claude"), (Agent::Codex, "codex"), (Agent::Opencode, "opencode"), (Agent::Agy, "agy")] {
             assert_eq!(serde_json::to_value(agent).unwrap(), id);
         }
+    }
+
+    #[test]
+    fn reasoning_serializes_as_a_lowercase_wire_kind() {
+        assert_eq!(serde_json::to_value(Kind::Reasoning).unwrap(), "reasoning");
+        assert_eq!(serde_json::from_value::<Kind>(serde_json::json!("reasoning")).unwrap(), Kind::Reasoning);
+    }
+
+    #[test]
+    fn reasoning_pulse_is_one_masked_bounded_line_or_nothing() {
+        assert_eq!(reasoning_pulse("  \n\t "), None);
+        assert_eq!(reasoning_pulse("**Plan**\n\nread   the\tfile").as_deref(), Some("Plan read the file"));
+        let masked = reasoning_pulse("use sk-ant-api03-AbCdEf0123456789AbCdEf0123456789 now").unwrap();
+        assert!(!masked.contains("AbCdEf0123456789"), "{masked}");
+        let long = reasoning_pulse(&"palabra ".repeat(200)).unwrap();
+        assert!(long.chars().count() <= MAX_PULSE_CHARS && long.ends_with('…'), "{long}");
+        assert_eq!(reasoning_pulse(&"é".repeat(MAX_PULSE_CHARS)).unwrap().chars().count(), MAX_PULSE_CHARS);
     }
 
     #[test]

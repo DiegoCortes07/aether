@@ -9,7 +9,7 @@
 //! Consequence for live view: a user message or a tool result means "the model is generating now";
 //! the assistant message arrives when that generation has finished.
 
-use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
+use crate::model::{reasoning_pulse, Agent, AgentEvent, Kind, Status, Tokens};
 use crate::timeutil::parse_iso_ms;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -331,6 +331,21 @@ impl PiParser {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // The live pulse: the LAST non-empty plain-text thinking block, only with capture on. Blocks flagged
+        // `redacted` and every signature field are opaque and never read.
+        if capture_text {
+            let pulse = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|b| b.get("redacted").and_then(Value::as_bool) != Some(true))
+                .filter_map(|b| b.get("thinking").and_then(Value::as_str))
+                .filter_map(reasoning_pulse)
+                .last();
+            if let (Some(text), Some(mut ev)) = (pulse, self.event(ts, Kind::Reasoning)) {
+                ev.text = Some(text);
+                out.push(ev);
+            }
+        }
         for b in &blocks {
             match b.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -646,6 +661,29 @@ mod tests {
         assert_eq!(tool.detail.as_deref(), Some("cargo test"));
         assert_eq!(tool.call_id.as_deref(), Some("call-1"));
         assert_eq!(tool.status, Some(Status::Pending));
+    }
+
+    #[test]
+    fn reasoning_pulse_needs_capture_is_masked_bounded_and_skips_opaque_blocks() {
+        let secret = "sk-ant-api03-AbCdEf0123456789AbCdEf0123456789";
+        let blocks = json!([
+            {"type":"thinking","thinking":"first idea","thinkingSignature":"SIGNATURE-OPAQUE-1"},
+            {"type":"thinking","thinking":"REDACTED-OPAQUE-2","redacted":true},
+            {"type":"thinking","thinking":format!("**Plan** use {secret} {}", "largo ".repeat(100)),"thinkingSignature":"SIGNATURE-OPAQUE-3"},
+            {"type":"thinking","thinking":"REDACTED-OPAQUE-4","redacted":true},
+            {"type":"text","text":"done"}]);
+        let l = assistant_line("2026-11-02T03:00:09.000Z", "stop", blocks);
+        assert_eq!(kinds(&parser_with_codex().parse_line(&l, 0, false)), vec![Kind::ModelCall, Kind::Message, Kind::TurnEnd]);
+        let on = parser_with_codex().parse_line(&l, 0, true);
+        let pulses: Vec<&AgentEvent> = on.iter().filter(|e| e.kind == Kind::Reasoning).collect();
+        assert_eq!(pulses.len(), 1, "one pulse per record");
+        let text = pulses[0].text.clone().unwrap();
+        assert!(text.starts_with("Plan use ") && !text.contains("**") && text.chars().count() <= 240, "{text}");
+        assert_eq!(pulses[0].source.as_deref(), Some(SOURCE));
+        let wire = serde_json::to_string(&on).unwrap();
+        for forbidden in ["AbCdEf0123456789", "SIGNATURE-OPAQUE", "REDACTED-OPAQUE", "first idea"] {
+            assert!(!wire.contains(forbidden), "{forbidden} leaked: {wire}");
+        }
     }
 
     #[test]

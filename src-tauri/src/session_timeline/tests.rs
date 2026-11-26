@@ -307,3 +307,107 @@ fn an_entry_longer_than_a_page_is_read_to_its_end_in_pieces() {
     assert!(pages >= 3, "{pages}");
     assert_eq!(seen.trim_end(), long.trim_end(), "every character once, in order");
 }
+
+// ---- reasoning: the plain thinking a harness kept, asked for by kind, masked; opaque blocks never shown ----------
+
+const REASONING_SECRET: &str = "sk-ant-api03-AbCdEf0123456789AbCdEf0123456789";
+
+/// The `#n` of the first row that contains `needle`.
+fn entry_of(rows: &[String], needle: &str) -> usize {
+    let row = rows.iter().find(|r| r.contains(needle)).unwrap_or_else(|| panic!("no row with {needle}: {rows:?}"));
+    row[1..row.find(' ').unwrap()].parse().unwrap()
+}
+fn reasoning_rows(t: &Timeline) -> Vec<String> { rows(&t.page(&Request { view: View::Index, kinds: vec!["reasoning".into()], ..Request::default() })) }
+fn text_at(t: &Timeline, at: usize) -> String { t.page(&Request { view: View::Text, at: Some(at), ..Request::default() })["content"].as_str().unwrap().to_owned() }
+fn whole(t: &Timeline) -> String {
+    let index = rows(&t.page(&Request { view: View::Index, kinds: KINDS.iter().map(|k| (*k).to_owned()).collect(), ..Request::default() })).join("\n");
+    format!("{index}\n{}", text_at(t, 0))
+}
+
+#[test]
+fn a_claude_thinking_block_is_a_reasoning_row_only_when_asked_and_opaque_blocks_never_show() {
+    let text = jsonl(&[
+        user("2026-11-24T02:00:00.000Z", "Arregla la caché"),
+        json!({"type":"assistant","timestamp":"2026-11-24T02:00:05.000Z","message":{"role":"assistant","content":[
+            {"type":"thinking","thinking":format!("**Weighing the cache** against a rebuild.\nThe token {REASONING_SECRET} must not leak."),"signature":"SIGNATURE_OPAQUE_123"},
+            {"type":"redacted_thinking","data":"OPAQUE_REDACTED_DATA"},
+            "[redacted thinking omitted]",
+            {"type":"thinking","thinking":"   ","signature":"EMPTY_SIG"},
+            {"type":"text","text":"Voy a reconstruirla."}]}}),
+        call("2026-11-24T02:00:10.000Z", "t1", "Bash", json!({"command":"cargo test cache"})),
+    ]);
+    let t = Timeline::parse(Format::Claude, &text, None);
+    let default = rows(&t.page(&Request { view: View::Index, ..Request::default() }));
+    assert!(!default.iter().any(|r| r.contains(" reasoning ")), "reasoning is asked for, not in every index: {default:?}");
+    let only = reasoning_rows(&t);
+    assert_eq!(only.len(), 1, "one plain block; the redacted and the empty ones are not reasoning: {only:?}");
+    assert!(only[0].contains("11-24 02:00:05 reasoning Weighing the cache against a rebuild."), "{only:?}");
+    let mixed = rows(&t.page(&Request { view: View::Index, kinds: vec!["reasoning".into(), "test".into()], ..Request::default() }));
+    assert_eq!(mixed.len(), 2, "kinds mixes reasoning with milestones: {mixed:?}");
+    let at = entry_of(&only, " reasoning ");
+    let read = text_at(&t, at);
+    assert!(read.starts_with(&format!("#{at} 11-24 02:00:05 reasoning Weighing")), "{read}");
+    assert!(read.contains("must not leak"), "the text view reads the reasoning body: {read}");
+    let all = whole(&t);
+    for opaque in [REASONING_SECRET, "SIGNATURE_OPAQUE_123", "OPAQUE_REDACTED_DATA", "redacted thinking omitted", "EMPTY_SIG", "**"] {
+        assert!(!all.contains(opaque), "{opaque} leaked: {all}");
+    }
+}
+
+#[test]
+fn a_codex_reasoning_summary_is_a_reasoning_row_and_its_encrypted_content_is_never_read() {
+    let text = jsonl(&[
+        json!({"timestamp":"2026-11-24T04:27:16.000Z","type":"event_msg","payload":{"type":"user_message","message":"Arregla el cierre"}}),
+        json!({"timestamp":"2026-11-24T04:27:17.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":format!("**Choosing a fix**\n\nRetry the close or drop the lock; key {REASONING_SECRET}.")}],"content":null,"encrypted_content":"gAAAAB_ENCRYPTED_BLOB"}}),
+        json!({"timestamp":"2026-11-24T04:27:17.100Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"**Choosing a fix**"}}),
+        json!({"timestamp":"2026-11-24T04:27:18.000Z","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAAAB_ONLY_ENCRYPTED"}}),
+        json!({"timestamp":"2026-11-24T04:27:19.000Z","type":"response_item","payload":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Plain reasoning text kept by the harness."}]}}),
+        json!({"timestamp":"2026-11-24T04:29:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Listo."}}),
+    ]);
+    let t = Timeline::parse(Format::Codex, &text, None);
+    let only = reasoning_rows(&t);
+    assert_eq!(only.len(), 2, "the summary and the plain text, once each; the encrypted-only item is nothing: {only:?}");
+    assert!(only[0].contains("04:27:17 reasoning Choosing a fix Retry the close or drop the lock"), "{only:?}");
+    assert!(only[1].contains("04:27:19 reasoning Plain reasoning text kept by the harness."), "{only:?}");
+    let both = rows(&t.page(&Request { view: View::Index, kinds: vec!["prompt".into(), "reasoning".into()], ..Request::default() }));
+    assert!(both[0].contains(" prompt Arregla el cierre") && both[1].contains(" reasoning "), "{both:?}");
+    let read = text_at(&t, entry_of(&only, "Choosing a fix"));
+    assert!(read.contains("reasoning Choosing a fix"), "{read}");
+    let all = whole(&t);
+    for opaque in [REASONING_SECRET, "ENCRYPTED_BLOB", "ONLY_ENCRYPTED", "encrypted_content"] {
+        assert!(!all.contains(opaque), "{opaque} leaked: {all}");
+    }
+}
+
+#[test]
+fn a_pi_thinking_block_is_a_reasoning_row_without_its_signature_or_a_redacted_block() {
+    let text = jsonl(&[
+        json!({"type":"message","id":"b","message":{"role":"user","timestamp":1_795_485_827_000u64,"content":[{"type":"text","text":"Reduce la espera del arranque"}]}}),
+        json!({"type":"message","id":"c","message":{"role":"assistant","timestamp":1_795_485_830_000u64,"content":[
+            {"type":"thinking","thinking":format!("Lazy-load the plugins or cache the index? Token {REASONING_SECRET}."),"thinkingSignature":"PI_SIGNATURE_OPAQUE"},
+            {"type":"thinking","thinking":"REDACTED_PI_THOUGHT","thinkingSignature":"PI_REDACTED_SIG","redacted":true},
+            {"type":"toolCall","id":"k1","name":"bash","arguments":{"command":"npm test"}}]}}),
+    ]);
+    let t = Timeline::parse(Format::Pi, &text, Some("C:\\w\\boot"));
+    let only = reasoning_rows(&t);
+    assert_eq!(only.len(), 1, "{only:?}");
+    assert!(only[0].contains(" reasoning Lazy-load the plugins or cache the index?"), "{only:?}");
+    let read = text_at(&t, entry_of(&only, " reasoning "));
+    assert!(read.contains("reasoning Lazy-load"), "{read}");
+    let all = whole(&t);
+    for opaque in [REASONING_SECRET, "PI_SIGNATURE_OPAQUE", "REDACTED_PI_THOUGHT", "PI_REDACTED_SIG"] {
+        assert!(!all.contains(opaque), "{opaque} leaked: {all}");
+    }
+}
+
+#[test]
+fn a_long_reasoning_block_is_a_bounded_summary() {
+    let long = format!("Plan. {}", "alternativa ".repeat(1000));
+    let text = jsonl(&[json!({"type":"assistant","timestamp":"2026-11-24T02:00:05.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":long}]}})]);
+    let t = Timeline::parse(Format::Claude, &text, None);
+    let row = &reasoning_rows(&t)[0];
+    assert!(row.chars().count() <= 200 && row.ends_with('…'), "{row}");
+    let read = text_at(&t, 0);
+    // The page is the row plus the bounded body.
+    assert!(read.chars().count() <= REASONING_CHARS + HEAD_CHARS + 60 && read.contains('…'), "{}", read.chars().count());
+}
