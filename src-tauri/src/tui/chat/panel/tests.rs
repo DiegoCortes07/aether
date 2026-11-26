@@ -613,8 +613,9 @@ fn the_panel_draws_the_heart_and_the_name_each_only_when_its_ornament_is_on() {
     use crate::tui::universe::{set_ornaments, Ornaments};
     for (heart, name) in [(false, false), (true, false), (false, true), (true, true)] {
         set_ornaments(Ornaments { heart, name });
-        // Medium figure: the row of words under the planet, in the terminal's own letters.
-        let (terminal, area) = drawn(80, 60, &conversation());
+        // Medium figure (inner width 58, between MEDIUM_MIN_WIDTH 53 and LARGE_MIN_WIDTH 59): the row of words under
+        // the planet, in the terminal's own letters.
+        let (terminal, area) = drawn(60, 60, &conversation());
         let buf = terminal.backend().buffer();
         let figure = universe::layout(crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area)).figure.expect("fits");
         assert_eq!((figure.width, figure.height), (24, 8));
