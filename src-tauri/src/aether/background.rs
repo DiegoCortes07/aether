@@ -1,0 +1,172 @@
+//! Confirmed operations that can take minutes run on a thread of their own (chat-libre-segundo-plano S1): the reply to
+//! the user's «sí» comes back at once, the chat answers anything meanwhile, and the outcome is said in the chat when the
+//! operation ends. This module only keeps the list of what runs: what it is, on what, since when and where it is now.
+//! Running it, auditing it and saying how it ended are `Aether::start_background`'s.
+
+use super::clean;
+use std::sync::{Arc, Mutex};
+
+/// Most characters of the step a job says it is at.
+const STEP_CHARS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Job {
+    pub(super) id: u64,
+    /// The audit kind of the operation (`aether_worktrees_integrate`, …).
+    pub(super) kind: &'static str,
+    /// The repository it acts on: two jobs on the same target never run at once.
+    pub(super) target: String,
+    /// The operation in the user's words, as its question said it.
+    pub(super) summary: String,
+    pub(super) started_ms: u64,
+    /// Where it is now, in the user's language; empty until it says.
+    pub(super) step: String,
+}
+
+/// The jobs that run now. Cloned into each job's thread, which takes its row out when it ends (`Ticket`).
+#[derive(Clone, Default)]
+pub(super) struct Jobs {
+    inner: Arc<Mutex<(u64, Vec<Job>)>>,
+}
+
+impl Jobs {
+    /// Lists a new job, or says why not: something already runs on the same target (the same folder, however it is
+    /// spelled: `same_folder`).
+    pub(super) fn start(&self, kind: &'static str, target: &str, summary: &str, now: u64) -> Result<Ticket, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(busy) = inner.1.iter().find(|job| same_folder(&job.target, target)) {
+            return Err(format!(
+                "ya hay una operación en segundo plano sobre {} («{}», desde hace {}); espera a que termine",
+                clean(target, 160),
+                clean(&busy.summary, 160),
+                elapsed(now.saturating_sub(busy.started_ms))
+            ));
+        }
+        inner.0 += 1;
+        let id = inner.0;
+        inner.1.push(Job { id, kind, target: target.to_owned(), summary: summary.to_owned(), started_ms: now, step: String::new() });
+        Ok(Ticket { jobs: self.clone(), id })
+    }
+
+    pub(super) fn running(&self) -> Vec<Job> {
+        self.inner.lock().unwrap().1.clone()
+    }
+
+    fn set_step(&self, id: u64, step: &str) {
+        if let Some(job) = self.inner.lock().unwrap().1.iter_mut().find(|job| job.id == id) {
+            job.step = clean(step, STEP_CHARS);
+        }
+    }
+
+    fn end(&self, id: u64) {
+        self.inner.lock().unwrap().1.retain(|job| job.id != id);
+    }
+
+    /// The section of the model's world that says what runs in the background, empty when nothing does.
+    pub(super) fn world_text(&self, now: u64) -> String {
+        let jobs = self.running();
+        if jobs.is_empty() {
+            return String::new();
+        }
+        let mut text = String::from(
+            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. They cannot be stopped half-way (git and the verification are left to finish), and the same target cannot get a second one until this one ends.\n",
+        );
+        for job in jobs {
+            let step = if job.step.is_empty() { String::new() } else { format!(" · now: {}", job.step) };
+            text.push_str(&format!("- {} on {} («{}»), running for {}{step}\n", job.kind, clean(&job.target, 200), clean(&job.summary, 200), elapsed(now.saturating_sub(job.started_ms))));
+        }
+        text
+    }
+}
+
+/// A job's row while its thread runs: it says where the job is, and dropping it (the job ended, or its thread
+/// panicked) takes the row out.
+pub(super) struct Ticket {
+    jobs: Jobs,
+    id: u64,
+}
+
+impl Ticket {
+    pub(super) fn step(&self, step: &str) {
+        self.jobs.set_step(self.id, step);
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.jobs.end(self.id);
+    }
+}
+
+/// Whether two spellings name one folder: the same path once resolved (`C:/r`, `C:\r\`, `c:\r` and `\\?\C:\r` alike), or
+/// the same text when either cannot be resolved.
+fn same_folder(a: &str, b: &str) -> bool {
+    let key = |path: &str| {
+        let resolved = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_owned());
+        let text = resolved.trim_start_matches(r"\\?\").replace('\\', "/");
+        let text = text.trim_end_matches('/');
+        if cfg!(windows) { text.to_lowercase() } else { text.to_owned() }
+    };
+    a == b || key(a) == key(b)
+}
+
+/// «3 min 5 s», «40 s».
+pub(super) fn elapsed(ms: u64) -> String {
+    let secs = ms / 1000;
+    match (secs / 3600, (secs / 60) % 60, secs % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_listed_while_its_ticket_lives_and_refuses_a_second_one_on_the_same_target() {
+        let jobs = Jobs::default();
+        let ticket = jobs.start("aether_worktrees_integrate", "C:/repo", "integrar [a, b]", 1_000).unwrap();
+        assert_eq!(jobs.running().len(), 1);
+        let refused = jobs.start("aether_worktrees_integrate", "C:/repo", "otra vez", 66_000).err().unwrap();
+        assert!(refused.contains("ya hay una operación en segundo plano sobre C:/repo") && refused.contains("«integrar [a, b]»") && refused.contains("1 min 5 s"), "{refused}");
+        let other = jobs.start("aether_git_publish", "C:/otro", "publicar", 2_000).unwrap();
+        ticket.step("verificando a");
+        let world = jobs.world_text(61_000);
+        assert!(world.contains("## Background operations (running now)"), "{world}");
+        assert!(world.contains("- aether_worktrees_integrate on C:/repo («integrar [a, b]»), running for 1 min 0 s · now: verificando a"), "{world}");
+        assert!(world.contains("- aether_git_publish on C:/otro («publicar»), running for 59 s\n"), "{world}");
+        drop(ticket);
+        assert_eq!(jobs.running().iter().map(|job| job.target.as_str()).collect::<Vec<_>>(), ["C:/otro"]);
+        assert!(jobs.start("aether_worktrees_integrate", "C:/repo", "ahora sí", 70_000).is_ok(), "the target is free again");
+        drop(other);
+    }
+
+    #[test]
+    fn one_folder_spelled_two_ways_is_one_target() {
+        let dir = std::env::temp_dir().join(format!("aether-background-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.to_string_lossy().into_owned();
+        let other = format!("{}{}", plain.replace('\\', "/"), "/");
+        let jobs = Jobs::default();
+        let _ticket = jobs.start("aether_worktrees_integrate", &plain, "integrar", 0).unwrap();
+        assert!(jobs.start("aether_git_publish", &other, "publicar", 0).is_err(), "{plain} and {other}");
+        assert!(jobs.start("aether_git_publish", &format!("{plain}-otra"), "publicar", 0).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_running_adds_nothing_to_the_world_and_a_panicking_job_still_leaves_the_list() {
+        let jobs = Jobs::default();
+        assert_eq!(jobs.world_text(5), "");
+        let ticket = jobs.start("aether_git_publish", "C:/r", "publicar", 0).unwrap();
+        let _ = std::thread::spawn(move || {
+            let _ticket = ticket;
+            panic!("boom");
+        })
+        .join();
+        assert!(jobs.running().is_empty());
+        assert_eq!((elapsed(0), elapsed(59_999), elapsed(3_600_000 + 120_000)), ("0 s".into(), "59 s".into(), "1 h 2 min".into()));
+    }
+}

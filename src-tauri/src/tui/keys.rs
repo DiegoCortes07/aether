@@ -440,6 +440,9 @@ impl SecretTarget {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) focus: Focus,
+    /// What the radar and the quota panel showed in the last frame, in rows (chat-libre-segundo-plano S3): the layout every
+    /// frame and every click goes through sizes them by it (`sync_fit`).
+    pub(crate) fit: super::layout::Fit,
     pub(crate) input: String,
     /// Byte offset into `input`, always on a char boundary.
     pub(crate) cursor: usize,

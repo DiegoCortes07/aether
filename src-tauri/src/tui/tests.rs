@@ -43,8 +43,9 @@ fn bar_row(buf: &ratatui::buffer::Buffer, w: u16, y: u16) -> String {
     (bar_x(buf, y)..w).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-/// Where the input bar starts at 120 columns while typing: the left edge of AETHER's column (the quota panel's width).
-const BAR_X: u16 = 42;
+/// Where the input bar starts at 120 columns while typing: the left edge of AETHER's column (the width of the left
+/// column, 42 % of the screen: chat-libre-segundo-plano S3).
+const BAR_X: u16 = 50;
 
 /// The input bar's part of a screen's last row. Wide, the bar sits under AETHER's panel (its column), so the row starts with
 /// the border of the panel on its left (the detail's foot); stacked, it is the whole row.
@@ -104,14 +105,17 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let hud = text.lines().next().unwrap();
     assert!(hud.starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura") && !hud.contains("conectado"), "{text}");
     assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
-    // The radar and the quota panel are a band on top; the detail and the AETHER panel share the row under it (T15b, T17a, S21-S23).
-    let title_row = |at: usize| text.lines().nth(at).unwrap();
-    for title in ["Radar", "Cuotas"] {
-        assert!(title_row(1).contains(title), "{}", title_row(1));
+    // AETHER is the right column of the whole body; the left column stacks the radar, the quota panel and the detail
+    // (chat-libre-segundo-plano S3): the radar and AETHER share the row under the HUD, the other two titles have rows of their own.
+    let Screen::Panels(p) = layout::layout_for(Rect::new(0, 0, 120, 30), false) else { panic!("120x30 has panels") };
+    let title_row = |at: u16| text.lines().nth(usize::from(at)).unwrap();
+    assert_eq!((p.radar.y, p.aether.y, p.radar.x, p.quota.x, p.detail.x), (1, 1, 0, 0, 0));
+    for title in ["Radar", "✦ AETHER"] {
+        assert!(title_row(p.radar.y).contains(title), "{}", title_row(p.radar.y));
     }
-    for title in ["Detalle", "✦ AETHER"] {
-        assert!(title_row(13).contains(title), "{}", title_row(13));
-    }
+    assert!(p.radar.y < p.quota.y && p.quota.y < p.detail.y);
+    assert!(title_row(p.quota.y).starts_with("╭ Cuotas") && !title_row(p.quota.y).contains("Detalle"), "{}", title_row(p.quota.y));
+    assert!(title_row(p.detail.y).starts_with("╭ Detalle") && !title_row(p.detail.y).contains("Cuotas"), "{}", title_row(p.detail.y));
     assert_eq!(text.matches(SIN_LECTURA).count(), 6, "HUD, one per panel, Claude's own and the row the other providers share\n{text}");
     let last = text.lines().last().map(input_part).unwrap();
     assert!(last.starts_with(" NORMAL ") && last.contains(" q  salir"), "{text}");
@@ -128,9 +132,11 @@ fn stacked_frame_below_100_columns_puts_titles_on_separate_rows() {
     let rows_with = |t: &str| text.lines().enumerate().filter(|(_, l)| l.contains(t)).map(|(i, _)| i).collect::<Vec<_>>();
     assert_eq!(rows_with("Radar"), [1]);
     assert!(!text.contains("Hilo"), "the thread panel is gone");
-    assert_eq!(rows_with("Cuotas"), [12]);
-    assert_eq!(rows_with("Detalle"), [17]);
-    assert_eq!(rows_with("✦ AETHER"), [0, 28], "the brand of the telemetry bar and the panel title");
+    // The radar as tall as its list (the default fit, 6 rows and its borders), the quota band, then the detail and AETHER
+    // share what is left, AETHER the larger part (chat-libre-segundo-plano S3).
+    assert_eq!(rows_with("Cuotas"), [9]);
+    assert_eq!(rows_with("Detalle"), [14]);
+    assert_eq!(rows_with("✦ AETHER"), [0, 25], "the brand of the telemetry bar and the panel title");
 }
 
 #[test]
@@ -362,18 +368,25 @@ mod finish_tests {
 
 #[test]
 fn the_hud_shows_the_observer_word_and_the_quota_panel_the_providers_without_reading() {
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let area = Rect::new(0, 0, 120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     let model = hud_model("Observador conectado", &[], None, 0);
-    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
+    // As the loop draws it: the quota panel as tall as what it shows (`sync_fit`).
+    let mut state = State::default();
+    sync_fit(&mut state, area, None, Some(&model.quota));
+    terminal.draw(|f| render(f, &state, Some(&model))).unwrap();
     let text = screen(&terminal);
     let rows: Vec<&str> = text.lines().collect();
     assert!(rows[0].starts_with(" ✦ AETHER ") && rows[0].contains("● en línea") && !rows[0].contains("Observador"), "a connected observer is not named\n{text}");
     assert!(!rows[0].contains("Claude"), "the usage strip left the HUD\n{text}");
     assert!(!rows[0].contains("sesi") && !rows[0].contains("aviso"), "no sentence without sessions\n{text}");
-    assert!(rows[1].contains("Radar") && rows[1].contains("Cuotas"), "the HUD takes exactly one row\n{text}");
-    // The quota panel: its own box on the right of the radar, Claude with its reason (S13, S23) and the providers with
-    // nothing to add on one shared row (tui-constelacion S4).
-    let panel = text.lines().skip(2).map(|l| l.chars().skip(78).collect::<String>()).collect::<Vec<_>>().join("\n");
+    assert!(rows[1].contains("Radar") && rows[1].contains("✦ AETHER"), "the HUD takes exactly one row\n{text}");
+    // The quota panel: its own box under the radar, Claude with its reason (S13, S23) and the providers with nothing to
+    // add on one shared row (tui-constelacion S4).
+    let Screen::Panels(p) = screen_for(area, &state) else { panic!("120x30 has panels") };
+    let q = p.quota;
+    let panel = text.lines().skip(usize::from(q.y)).take(usize::from(q.height)).map(|l| l.chars().skip(usize::from(q.x)).take(usize::from(q.width)).collect::<String>()).collect::<Vec<_>>().join("\n");
+    assert!(panel.starts_with("╭ Cuotas"), "{panel}");
     for line in ["✻ Claude", "(Esperando la línea de estado)", "Codex · Antigravity"] {
         assert!(panel.contains(line), "{line}\n{text}");
     }
@@ -388,27 +401,34 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let w = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(now + resets) };
     let usage = [PlanUsage { agent: Agent::Claude, plan: None, windows: vec![w("5 hours", 300, 42.4, 125 * 60_000), w("Weekly", 10_080, 95.0, 5_000 * 60_000)], updated_ms: now, source: "t".into() }];
     let model = hud_model("Observador conectado", &usage, None, now);
-    // 100 columns: the quota box is at its 42-column floor (tui-five-adjustments S2), 40 inside. A battery is one row,
-    // never wrapped: the words give way (the reset time shortens to `↻`) so that the bar keeps its cells; the narrower
-    // ladder is quota.rs's own tests.
-    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    terminal.draw(|f| render(f, &State::default(), Some(&model))).unwrap();
+    // 100 columns: the left column, and so the quota box, is at its 42-column floor (chat-libre-segundo-plano S3), 40
+    // inside. A battery is one row, never wrapped: the words give way (the reset time shortens to `↻`) so that the bar
+    // keeps its cells; the narrower ladder is quota.rs's own tests. The box is as tall as its rows, as the loop measures
+    // it (`sync_fit`).
+    let area = Rect::new(0, 0, 100, 30);
+    let mut state = State::default();
+    sync_fit(&mut state, area, None, Some(&model.quota));
+    let Screen::Panels(p) = screen_for(area, &state) else { panic!("100x30 has panels") };
+    let (q, top) = (p.quota.x..p.quota.x + p.quota.width, p.quota.y);
+    assert_eq!((p.quota.x, p.quota.width), (0, 42));
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal.draw(|f| render(f, &state, Some(&model))).unwrap();
     let text = screen(&terminal);
     let buf = terminal.backend().buffer();
-    let row = |y: u16| (58..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
-    assert!(row(1).starts_with("╭ Cuotas") && row(1).ends_with("╮"), "{}", row(1));
-    assert_eq!(row(2), "│✻ Claude                                │");
-    assert_eq!(row(3), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
-    assert_eq!(row(4), "│ Sem ▋             5% restante  ↻ 3d 11h│");
+    let row = |y: u16| q.clone().map(|x| buf[(x, y)].symbol()).collect::<String>();
+    assert!(row(top).starts_with("╭ Cuotas") && row(top).ends_with("╮"), "{}", row(top));
+    assert_eq!(row(top + 1), "│✻ Claude                                │");
+    assert_eq!(row(top + 2), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
+    assert_eq!(row(top + 3), "│ Sem ▋             5% restante  ↻ 3d 11h│");
     assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 40 cells\n{text}");
     // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
-    let tip = |y: u16| (58..100).map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();
-    assert_eq!(tip(3).fg, theme::CALM);
-    assert_eq!(tip(4).fg, theme::RUBY);
+    let tip = |y: u16| q.clone().map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();
+    assert_eq!(tip(top + 2).fg, theme::CALM);
+    assert_eq!(tip(top + 3).fg, theme::RUBY);
     // The bar is the same cells of track in both rows, from the same column.
-    let track = |y: u16| (58..100).filter(|x| buf[(*x, y)].bg == theme::TRACK || "█▉▊▋▌▍▎▏".contains(buf[(*x, y)].symbol())).collect::<Vec<u16>>();
-    assert_eq!((track(3).first(), track(3).len()), (track(4).first(), track(4).len()), "{:?} {:?}", track(3), track(4));
-    assert!(track(3).len() >= 11, "{:?}", track(3));
+    let track = |y: u16| q.clone().filter(|x| buf[(*x, y)].bg == theme::TRACK || "█▉▊▋▌▍▎▏".contains(buf[(*x, y)].symbol())).collect::<Vec<u16>>();
+    assert_eq!((track(top + 2).first(), track(top + 2).len()), (track(top + 3).first(), track(top + 3).len()), "{:?} {:?}", track(top + 2), track(top + 3));
+    assert!(track(top + 2).len() >= 11, "{:?}", track(top + 2));
 }
 
 #[test]
@@ -654,7 +674,8 @@ mod board_tests {
         board.sync(Some(feed(two_sessions(), 3, Coverage::Incomplete)), NOW);
         let text = drawn_board(&board, 260, 30);
         assert!(text.contains("datos posiblemente incompletos: el observador no está en vivo"), "{text}");
-        assert!(text.contains("hace <1 min · no en vivo"), "the header of the detail says it too\n{text}");
+        // (Beside the mascot the state row has 48 cells: it gives up the word «hace» to keep «no en vivo» whole.)
+        assert!(text.contains("ejecutando herramienta · <1 min · no en vivo"), "the header of the detail says it too\n{text}");
         assert!(board.content().unwrap().detail.iter().any(|l| l.starts_with("motivo: observación perdida")), "and the «Sesión» facts say why");
         // Even with nothing to list the warning is not lost, and no row is invented.
         let mut empty = Board::default();
@@ -713,7 +734,11 @@ mod board_tests {
     fn the_detail_says_so_when_there_is_no_message_or_its_text_was_not_captured() {
         let board = two_projects();
         assert_eq!(board.content().unwrap().session.as_ref().unwrap().message.body, "sin mensajes del agente todavía");
-        assert!(drawn_board(&board, 260, 40).contains("sin mensajes del agente todavía"));
+        // The window of the message is 30 cells at 260×40: the placeholder wraps, «todavía» on the row under the rest.
+        let text = drawn_board(&board, 260, 40);
+        let (x, y) = text.lines().enumerate().find_map(|(y, l)| l.find("sin mensajes del agente").map(|at| (l[..at].chars().count(), y))).unwrap_or_else(|| panic!("{text}"));
+        let under: String = text.lines().nth(y + 1).unwrap().chars().skip(x).collect();
+        assert!(under.starts_with("todavía"), "{text}");
         let mut events = two_sessions();
         events.push(said("alpha", NOW - 10_000, None));
         let mut board = Board::default();
@@ -748,7 +773,9 @@ mod board_tests {
         let text = drawn_board(&board, 120, 30);
         assert!(text.contains("w299"), "the end of what was said\n{text}");
         assert!(!text.contains("w000"), "the beginning was cut\n{text}");
-        assert!(text.contains("4  Mensaje") && text.contains("hace <1 min"), "its window and its age stay\n{text}");
+        // (Its window is 23 cells at 120×30: the title row keeps the age without the word «hace».)
+        let title = text.lines().find(|l| l.contains("4  Mensaje")).unwrap_or_else(|| panic!("its window stays\n{text}"));
+        assert!(title.split_once("4  Mensaje").unwrap().1.contains(" <1 min"), "its window and its age stay\n{text}");
         // Even a panel too short for the windows keeps the age and the end of the message on its Mensaje row.
         let text = drawn_board(&board, 80, 40);
         assert!(text.contains("4  Mensaje     hace <1 min · ") && text.contains("w299") && !text.contains("w000"), "{text}");
@@ -1471,6 +1498,17 @@ mod visual {
         }
     }
 
+    /// The everyday state of a `w`×`h` screen showing `board` as the loop draws it: the radar as tall as its list
+    /// (`sync_fit`, no quota reading), with the panels it puts on screen.
+    fn fitted(w: u16, h: u16, board: &Board) -> (State, layout::Panels) {
+        let mut state = State::default();
+        sync_fit(&mut state, Rect::new(0, 0, w, h), board.content(), None);
+        match screen_for(Rect::new(0, 0, w, h), &state) {
+            Screen::Panels(p) => (state, p),
+            Screen::TooSmall(_) => panic!("too small"),
+        }
+    }
+
     /// The cells of the first `needle` inside `area` (the needle must be made of one-cell characters).
     fn cells<'a>(buf: &'a Buffer, area: Rect, needle: &str) -> Vec<&'a Cell> {
         let n = needle.chars().count() as u16;
@@ -1499,8 +1537,10 @@ mod visual {
 
     #[test]
     fn sessions_at_work_are_bold_in_the_brand_colour_with_their_icon_and_a_resting_one_is_quiet() {
-        let p = panels(260, 100);
-        let buf = buffer(260, 100, &State::default(), &board_of(fleet()), &Picker::default());
+        // The radar as tall as the six projects need, as the loop sizes it.
+        let board = board_of(fleet());
+        let (state, p) = fitted(260, 100, &board);
+        let buf = buffer(260, 100, &state, &board, &Picker::default());
         // The icon sits right before the name, in the same colour. A session that is not idle is bright, whatever it
         // does: working, a tool open, waiting for a permission or ended in an error.
         let brand = [
@@ -1746,40 +1786,41 @@ mod visual {
         let mut typing = State::default();
         typing.handle(KeyEvent::from(KeyCode::Char('i')));
         typing.paste("hola");
-        let text = row(&typing, 140);
+        let text = row(&typing, 160);
         assert!(text.starts_with(" INPUT  ❯ hola "), "{text:?}");
         assert!(words(&text).ends_with("hola Enter envía Esc radar F1 ayuda"), "{text:?}");
         assert!(text.ends_with("F1  ayuda"), "flush with the right edge: {text:?}");
         // The empty input: the placeholder, then the keys.
         let mut empty = State::default();
         empty.handle(KeyEvent::from(KeyCode::Char('i')));
-        assert_eq!(words(&row(&empty, 140)), "INPUT ❯ escribe a AETHER Enter envía Esc radar F1 ayuda");
-        // A draft long enough to need the room takes it: the keys give way first, the end of the list first.
+        assert_eq!(words(&row(&empty, 160)), "INPUT ❯ escribe a AETHER Enter envía Esc radar F1 ayuda");
+        // A draft long enough to need the room takes it: the keys give way first, the end of the list first (the bar is
+        // the 96 cells of AETHER's column at 160 columns, wide enough for every key of every context).
         let mut long = State::default();
         long.handle(KeyEvent::from(KeyCode::Char('i')));
         long.paste(&"x".repeat(50));
-        let text = row(&long, 140);
+        let text = row(&long, 160);
         assert!(words(&text).ends_with("x Enter envía Esc radar"), "{text:?}");
         long.paste(&"x".repeat(25));
-        assert!(!row(&long, 140).contains("Enter"), "no room left");
+        assert!(!row(&long, 160).contains("Enter"), "no room left");
         // A command with its suggestions, the history search, the help window and the picker have keys of their own.
         let mut command = State::default();
         command.handle(KeyEvent::from(KeyCode::Char('i')));
         command.paste("/pro");
-        assert!(words(&row(&command, 140)).ends_with("↑ ↓ elegir Tab completar Enter ejecutar Esc ocultar F1 ayuda"), "{}", row(&command, 140));
+        assert!(words(&row(&command, 160)).ends_with("↑ ↓ elegir Tab completar Enter ejecutar Esc ocultar F1 ayuda"), "{}", row(&command, 160));
         let mut search = State::default();
         search.handle(KeyEvent::from(KeyCode::Char('i')));
         search.handle(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        assert!(words(&row(&search, 140)).ends_with("Ctrl+R anterior Enter usar Esc salir"), "{}", row(&search, 140));
+        assert!(words(&row(&search, 160)).ends_with("Ctrl+R anterior Enter usar Esc salir"), "{}", row(&search, 160));
         let mut help = State::default();
         help.handle(KeyEvent::from(KeyCode::F(1)));
-        assert_eq!(words(&row(&help, 140)), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
+        assert_eq!(words(&row(&help, 160)), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar");
         // The secret entry offers nothing: every key there is the key's own.
         let mut secret = State::default();
         secret.handle(KeyEvent::from(KeyCode::Char('i')));
         secret.paste("/key deepseek");
         secret.handle(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(words(&row(&secret, 140)), "CLAVE clave de DeepSeek (oculta) ❯");
+        assert_eq!(words(&row(&secret, 160)), "CLAVE clave de DeepSeek (oculta) ❯");
     }
 
     // ---- tui-constelacion S8, terminal-manager S10: the help window ----
@@ -1839,7 +1880,7 @@ mod visual {
         // Every panel rests: no halo on a border nor on a title, the radar included (a corner the window does not cover).
         for (title, (x, y)) in [
             ("Radar", (p.radar.x, p.radar.y)),
-            ("Cuotas", (p.quota.x + p.quota.width - 1, p.quota.y)),
+            ("Cuotas", (p.quota.x, p.quota.y + p.quota.height - 1)),
             ("Detalle", (p.detail.x, p.detail.y + p.detail.height - 1)),
             ("✦ AETHER", (p.aether.x + p.aether.width - 1, p.aether.y + p.aether.height - 1)),
         ] {
@@ -2019,8 +2060,9 @@ mod visual {
         let mut event = session(Agent::Claude, Some("gentle-shell"), "g", Kind::Prompt, 1_000, "proj");
         event.model = Some("claude-opus-5-5".into());
         let board = board_of(vec![event]);
-        let buf = buffer(120, 40, &State::default(), &board, &Picker::default());
-        let area = panels(120, 40).radar;
+        // 140 columns: the 56 cells of the radar hold every column of the row whole (at 120 the model gives way first).
+        let buf = buffer(140, 40, &State::default(), &board, &Picker::default());
+        let area = panels(140, 40).radar;
         let row = row_text(&buf, area, 1);
         assert!(row.starts_with(" ❯ ● ❀ gentle-shell "), "{row:?}");
         assert_fg(&cells(&buf, area, "❀ gentle-shell"), ROSE, "the rose");
@@ -2041,12 +2083,21 @@ mod visual {
     }
 
     #[test]
-    fn the_whole_fleet_is_in_view_at_140_by_44_and_what_needs_the_user_is_amber_or_ruby() {
-        // «Every project is in view at 140×44» (tui-constelacion S3) still holds for the list. The fleet: six projects,
-        // one session each (the preview's own fleet, with its sub-agents, is drawn by `preview.rs`).
+    fn the_whole_fleet_is_in_view_when_the_body_gives_its_list_room_and_what_needs_the_user_is_amber_or_ruby() {
+        // tui-constelacion S3 asked for every project in view at 140×44; chat-libre-segundo-plano S3 («el radar ocupa
+        // demasiado espacio… pero no tanto espacio como ahora») caps the radar at 3/10 of the body, so at 140×44 the six
+        // projects (17 rows) scroll and the border says so, and the whole fleet is in view from 140×70. The fleet: six
+        // projects, one session each (the preview's own fleet, with its sub-agents, is drawn by `preview.rs`). The radar
+        // as tall as its list, as the loop sizes it (`sync_fit`).
         let board = board_of(fleet());
-        let buf = buffer(140, 44, &State::default(), &board, &Picker::default());
-        let area = panels(140, 44).radar;
+        let (state, p) = fitted(140, 44, &board);
+        let buf = buffer(140, 44, &state, &board, &Picker::default());
+        assert_eq!(p.radar.height, 12, "3/10 of the 42 body rows");
+        assert!(bottom_border(&buf, p.radar).contains("↓ más"), "{:?}", bottom_border(&buf, p.radar));
+        assert!(row_text(&buf, p.radar, 0).contains("p-rose"), "the list starts at the top");
+        let (state, p) = fitted(140, 70, &board);
+        let buf = buffer(140, 70, &state, &board, &Picker::default());
+        let area = p.radar;
         let list: String = (0..inner(area).height).map(|row| row_text(&buf, area, row)).collect::<Vec<_>>().join("\n");
         for project in ["p-rose", "p-c", "p-x", "p-a", "p-deep", "p-open"] {
             assert!(list.contains(project), "{project}\n{list}");
@@ -3251,8 +3302,13 @@ fn esc_hides_the_popup_then_leaves_focus_without_cancelling_a_running_turn() {
 /// The loop over `events` with the sample fleet of the detail tests mirrored (its orchestrator is the selected session),
 /// at 120×40: how many frames were drawn and the last one.
 fn run_with_fleet(events: Vec<Event>) -> (usize, String) {
+    run_with_fleet_at(120, 40, events)
+}
+
+/// `run_with_fleet` on a `w`×`h` terminal.
+fn run_with_fleet_at(w: u16, h: u16, events: Vec<Event>) -> (usize, String) {
     use crate::tui::detail::tests::{fleet, NOW};
-    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     let mut queue: std::collections::VecDeque<Event> = events.into();
     // The sample events sit at a fixed clock; the loop reads the real one, so they are moved to now.
     let shift = crate::collector::now_ms() - NOW;
@@ -3281,7 +3337,8 @@ fn the_number_keys_open_the_detail_windows_and_esc_goes_back_one_level_through_t
     }
     // In the list the arrows move its cursor, not the radar's; Enter opens the sheet; Esc goes back level by level.
     let keys = |codes: &[KeyCode]| run_with_fleet(codes.iter().map(|c| press(*c)).collect());
-    let (draws, text) = keys(&[KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('j'), KeyCode::Enter]);
+    // 140 columns: the 58 of the detail hold the whole path of the sheet in its top border.
+    let (draws, text) = run_with_fleet_at(140, 40, [KeyCode::Char('1'), KeyCode::Down, KeyCode::Char('j'), KeyCode::Enter].map(press).to_vec());
     assert_eq!(draws, 4, "the second down is clamped: a key that changes nothing draws nothing");
     assert!(text.contains("╭ Detalle › Subagentes › review-risk ─"), "{text}");
     assert!(text.contains("❯ ⚙ ✻ claude "), "the radar's selection never moved\n{text}");
@@ -4116,9 +4173,18 @@ fn the_quota_panel_draws_the_same_lines_before_and_after_the_chat_opens() {
     for (w, h) in [(100, 30), (120, 34), (131, 40), (160, 48), (80, 24)] {
         let day = last_screen(w, h, vec![ctrl_c()]);
         let chat = last_screen(w, h, vec![press(KeyCode::Char('i')), ctrl_c()]);
-        let quota = |chat: bool| match layout_for(Rect::new(0, 0, w, h), chat) {
-            Screen::Panels(p) => p.quota,
-            other => panic!("{other:?}"),
+        // Where the loop draws the quota panel: the radar and the quota panel as tall as what they show (`sync_fit`, with
+        // no board and no reading here).
+        let quota = |chat: bool| {
+            let mut state = State::default();
+            if chat {
+                state.handle(KeyEvent::from(KeyCode::Char('i')));
+            }
+            sync_fit(&mut state, Rect::new(0, 0, w, h), None, None);
+            match screen_for(Rect::new(0, 0, w, h), &state) {
+                Screen::Panels(p) => p.quota,
+                other => panic!("{other:?}"),
+            }
         };
         let cut = |text: &str, r: Rect| -> Vec<String> {
             text.lines().skip(usize::from(r.y)).take(usize::from(r.height)).map(|l| l.chars().skip(usize::from(r.x)).take(usize::from(r.width)).collect()).collect()
@@ -4600,11 +4666,13 @@ fn the_history_search_shows_its_query_and_the_match_in_the_input_bar() {
     for c in "log".chars() {
         state.handle(KeyEvent::from(KeyCode::Char(c)));
     }
-    // The keys of the search at the right end of the row (terminal-manager S10).
-    let row = words(screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap());
+    // The keys of the search at the right end of the row (terminal-manager S10). At 134 columns the bar is the 78 cells of
+    // AETHER's column: room for two of the keys (at 120 it is 70 and only the first stays).
+    let row = words(screen(&drawn(134, 30, &state)).lines().last().map(input_part).unwrap());
     assert_eq!(row, "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior Enter usar");
+    assert_eq!(words(screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap()), "BUSCAR historial ❯ log git log --oneline Ctrl+R anterior");
     state.handle(KeyEvent::from(KeyCode::Char('z')));
-    let row = words(screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap());
+    let row = words(screen(&drawn(134, 30, &state)).lines().last().map(input_part).unwrap());
     assert_eq!(row, "BUSCAR historial ❯ logz sin coincidencias Ctrl+R anterior Enter usar");
 }
 

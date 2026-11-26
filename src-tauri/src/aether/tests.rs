@@ -3236,7 +3236,16 @@ fn publish_branches_asks_once_and_the_yes_answers_with_every_push_and_pr() {
     assert!(question.starts_with("Para esto necesito tu OK") && question.contains("feat/a (2 commit(s) nuevo(s) y PR nueva a main)") && question.contains("¿Lo hago?"), "{question}");
     assert!(!h.calls().iter().any(|c| c.starts_with("git push") || c.starts_with("gh pr create")), "nothing before the yes");
     let prompts = r.prompts().len();
-    let answer = r.aether.say("sí").unwrap().reply;
+    // Pushes and PRs can take minutes: the yes starts them in the background and the outcome comes when they end.
+    let started = r.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Empecé la publicación desde ") && started.contains("en segundo plano"), "{started}");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    let answer = loop {
+        let said = r.says().into_iter().find(|text| text.starts_with("Terminó la publicación desde "));
+        if let Some(text) = said { break text[text.find("Hecho. ").unwrap_or(0)..].to_owned(); }
+        assert!(std::time::Instant::now() < end, "the publish says how it ended: {:?}", r.says());
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(answer.starts_with("Hecho. feat/a: subida (2 commit(s) nuevo(s))") && answer.contains(&format!("feat/a: PR abierta a main: {PR_URL}")), "{answer}");
     assert_eq!(r.prompts().len(), prompts, "the yes runs the op; the model is not asked again");
     assert!(r.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_git_publish" && a.approved_by_user && a.execution_status == "ok"));

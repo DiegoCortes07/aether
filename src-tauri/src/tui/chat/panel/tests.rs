@@ -558,7 +558,9 @@ fn conversation() -> Panel {
 
 #[test]
 fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80x60() {
-    for (w, h, size) in [(120, 60, (30, 12)), (80, 60, (24, 8))] {
+    // The stacked 80×60 panel is the larger share of what the radar and the quota band leave (chat-libre-segundo-plano
+    // S3): it has room for the full figure too.
+    for (w, h, size) in [(120, 60, (30, 12)), (80, 60, (30, 12))] {
         let (terminal, area) = drawn(w, h, &conversation());
         let buf = terminal.backend().buffer();
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
@@ -1979,15 +1981,28 @@ fn verifier_production_history_preserves_draft_through_completed_command() {
 
 #[test]
 fn a_press_that_opens_the_chat_layout_starts_no_selection() {
-    // From navigation focus a press on AETHER focuses the input and the chat layout moves every panel: the cells under
-    // the release are not the ones the press was on, so nothing is copied or highlighted.
+    // Stacked (80×30), from navigation focus a press on AETHER focuses the input and the chat layout gives AETHER a larger
+    // share, so its panel moves: the cells under the release are not the ones the press was on, so nothing is copied or
+    // highlighted.
     let words = "respuesta para copiar";
     let seeded = || fixture(vec![turn("aether", words)], false).2;
-    let (from, to) = find(&drag_run(vec![], None, seeded()), words);
+    let stacked = |drag: Option<((u16, u16), (u16, u16))>| {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let at = |kind, column, row| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        let script: VecDeque<Event> = drag.map(|((x1, y1), (x2, y2))| vec![at(MouseEventKind::Down(MouseButton::Left), x1, y1), at(MouseEventKind::Up(MouseButton::Left), x2, y2)]).unwrap_or_default().into();
+        selection_script(script, seeded(), 80, 30)
+    };
+    let (from, to) = find(&stacked(None), words);
     crate::tui::clipboard::set("antes").unwrap();
-    let terminal = drag_run(vec![], Some((from, to)), seeded());
+    let terminal = stacked(Some((from, to)));
     assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("antes"));
     assert_eq!(reversed(&terminal), 0);
+    // Wide (120×30), AETHER is the right column of the whole body chatting or not (chat-libre-segundo-plano S3): the
+    // press that focuses the input moves no row of the chat, so the drag copies exactly the words it went over.
+    let (from, to) = find(&drag_run(vec![], None, seeded()), words);
+    crate::tui::clipboard::set("antes").unwrap();
+    drag_run(vec![], Some((from, to)), seeded());
+    assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(words));
 }
 
 // ---------- terminal-manager S14: the tool in use ----------

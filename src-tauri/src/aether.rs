@@ -272,6 +272,9 @@ impl Op {
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
     fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::Edit(_) | Op::Run(_)) }
+    /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
+    /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
+    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -286,6 +289,7 @@ struct Followup { task: String, /// Delivered without the user's yes in this cha
 mod launch_selection;
 mod open_question;
 mod backlog;
+mod background;
 #[cfg(test)]
 mod backlog_tests;
 pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
@@ -398,6 +402,8 @@ pub struct Aether {
     memory_client: Mutex<Option<memory::Client>>,
     /// Dispatched missions of this run, newest last (odd/tasks/aether-dispatch.md).
     missions: Arc<Mutex<Vec<dispatch::tools::Mission>>>,
+    /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
+    background: background::Jobs,
     /// The saved Gentle Shell profiles (read-only), so a profile that does not exist is refused before the user is asked.
     profile_source: Mutex<Arc<dyn Fn() -> Vec<crate::terminal::gentle_profiles::ProfileInfo> + Send + Sync>>,
     /// Reads what a launched Gentle Shell session acknowledged about its orchestrator (`dispatch::effective`).
@@ -936,7 +942,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1562,6 +1568,8 @@ impl Aether {
                     format!("No pude hacerlo: {}", e.message)
                 }
             },
+            // Minutes of git, verification or network: the chat must not wait for them (chat-libre-segundo-plano S1).
+            Pending::Op { op, .. } if op.runs_in_background() => self.start_background(op, ran),
             Pending::Op { op, .. } => {
                 let mut duration = None;
                 let result = self.run_op_measured(&op, true, &mut duration);
@@ -1956,7 +1964,7 @@ impl Aether {
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
-        format!("{}{}{}", snapshot.label(), self.open_question_text(now), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        format!("{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -2856,6 +2864,87 @@ impl Aether {
     }
 
     fn run_op_measured(&self, op: &Op, approved: bool, duration: &mut Option<u128>) -> Result<String, String> {
+        let (memory, id) = self.admit_op(op, approved)?;
+        let result = self.execute_op(op, &memory, duration);
+        let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
+        self.record_autonomy_op_result(op, result.is_ok());
+        result
+    }
+
+    /// Starts a confirmed long operation on its own thread (chat-libre-segundo-plano S1) and returns at once what to
+    /// say: that it runs in the background. The same gates as `run_op_measured` come first, on this thread, and so does
+    /// its audit row; when the operation ends its thread updates the row and says the outcome in the chat (the stored
+    /// conversation of the turn that started it and the event sink, like a mission's watch). While it runs the model
+    /// sees it in its world (`background::Jobs::world_text`) and a second one on the same target is refused.
+    fn start_background(&self, op: Op, ran: &mut bool) -> String {
+        // Set again only once its thread is running.
+        *ran = false;
+        let summary = op_summary(&op);
+        // One at a time per repository, whatever branches each one names.
+        let folder = match &op {
+            Op::IntegrateWorktrees(w) => w.repo.to_string_lossy().into_owned(),
+            Op::Publish(p) => p.folder.to_string_lossy().into_owned(),
+            _ => op.target(),
+        };
+        let ticket = match self.background.start(op.kind(), &clean(&folder, 300), &summary, crate::collector::now_ms()) {
+            Ok(ticket) => ticket,
+            Err(why) => return format!("No pude hacerlo: {why}"),
+        };
+        let (memory, id) = match self.admit_op(&op, true) {
+            Ok(admitted) => admitted,
+            Err(why) => return format!("No pude hacerlo: {why}"),
+        };
+        // What the operation needs from the engine is taken here; its thread holds no lock of the turn.
+        let allowed = match &op {
+            Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()),
+            Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()),
+            _ => Err("esta operación no corre en segundo plano".to_owned()),
+        };
+        if let Err(why) = allowed {
+            let _ = memory.audit_update_status(&id, "failed");
+            self.emit_console(AetherEvent::Tool { tool: op.kind().into(), ok: false, summary: clean(&why, 160) }, None, None);
+            return format!("No pude hacerlo: {why}");
+        }
+        *ran = true;
+        let runner = self.runner.clone();
+        let sink = self.sink.clone();
+        let conversation = self.conversation_key();
+        // The question said the whole operation; what starts and ends is named short.
+        let label = match &op {
+            Op::IntegrateWorktrees(w) => format!("la integración de worktrees en {}", clean(&w.repo.to_string_lossy(), 200)),
+            Op::Publish(p) => format!("la publicación desde {}", clean(&p.folder.to_string_lossy(), 200)),
+            _ => clean(&summary, 200),
+        };
+        let said = label.clone();
+        let row = (memory.clone(), id.clone());
+        let spawned = std::thread::Builder::new().name("aether-background".into()).spawn(move || {
+            let result = match &op {
+                Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step)),
+                Op::Publish(p) => git_tools::publish::run(&*runner, p),
+                _ => Err("esta operación no corre en segundo plano".to_owned()),
+            };
+            let _ = memory.audit_update_status(&id, if result.is_ok() { "ok" } else { "failed" });
+            // Off the list before it is said, so a question asked right after the outcome never reads it as running.
+            drop(ticket);
+            let text = match result {
+                Ok(msg) => format!("Terminó {said} (en segundo plano). Hecho. {msg}"),
+                Err(why) => format!("Terminó {said} (en segundo plano). No pude hacerlo: {why}"),
+            };
+            let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
+            sink(&AetherEvent::Say { text, is_final: true });
+        });
+        if spawned.is_err() {
+            // The closure, its ticket with it, is dropped: nothing ran and nothing is listed.
+            let _ = row.0.audit_update_status(&row.1, "failed");
+            *ran = false;
+            return "No pude hacerlo: no se pudo abrir el hilo para trabajar en segundo plano; no se hizo nada".to_owned();
+        }
+        format!("Empecé {label} en segundo plano. Puede tardar varios minutos; mientras, puedes seguir hablándome y preguntarme lo que quieras. Te aviso aquí cuando termine.")
+    }
+
+    /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
+    /// Returns the log and the row's id for the caller to update when the operation ends.
+    fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
@@ -2935,7 +3024,12 @@ impl Aether {
             id: id.clone(), timestamp: crate::collector::now_ms(), action_kind: op.kind().into(), target_session: Some(clean(&op.target(), 300)),
             payload, approved_by_user: approved, execution_status: "pending".into(),
         }).map_err(|_| "no se pudo escribir el registro de auditoría; no se ejecutó nada".to_owned())?;
-        let result: Result<String, String> = match op {
+        Ok((memory, id))
+    }
+
+    /// The operation itself, after `admit_op`.
+    fn execute_op(&self, op: &Op, memory: &crate::persistence::Memory, duration: &mut Option<u128>) -> Result<String, String> {
+        match op {
             Op::MemorySave { request, client } => match client.save(request) {
                 Ok(id) if id > 0 => Ok(format!("Memoria guardada en Engram (id {id}); no es un hecho observado.")),
                 Ok(_) => Err(crate::engram::SaveFailure::Uncertain.message().into()),
@@ -2966,10 +3060,7 @@ impl Aether {
                 result
             }
             Op::Run(r) => self.run_command_op(r, duration),
-        };
-        let _ = memory.audit_update_status(&id, if result.is_ok() { if approved { "ok" } else { "auto_ok" } } else { "failed" });
-        self.record_autonomy_op_result(op, result.is_ok());
-        result
+        }
     }
 
     fn run_edit(&self, e: &EditOp) -> Result<String, String> {

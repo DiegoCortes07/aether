@@ -1,8 +1,9 @@
-//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27). One HUD row on top (the observer status), the input bar at the
-//! bottom (one row, up to `INPUT_MAX_ROWS` for a multiline draft: `layout_with`), and between
-//! them four panels: from 100 columns the radar and the quota panel share a full-width top band (radar left, quota right) with
-//! the detail and AETHER side by side below it (T15b, S21, S22), stacked vertically below that. While the input writes to
-//! AETHER the chat layout takes over (`layout_for`): the conversation gets a column of the whole body.
+//! Pure screen layout (T7b/T8b/T17a/T20c; S15, S23, S27; chat-libre-segundo-plano S3). One HUD row on top (the observer
+//! status), the input bar at the bottom (one row, up to `INPUT_MAX_ROWS` for a multiline draft: `layout_with`), and between
+//! them four panels, the chat first, the detail next and the radar last: from 100 columns AETHER is a column of the whole
+//! body on the right and the left column stacks the radar and the quota panel, each as tall as what it shows (`Fit`,
+//! bounded), over the detail, which takes the rest; below 100 columns they stack, the radar as tall as its list and AETHER
+//! with the larger share. While the input writes to AETHER (`layout_for`) the input bar is the foot of its column.
 
 use ratatui::{layout::Rect, style::Style, text::{Line, Span}};
 
@@ -21,21 +22,106 @@ pub(crate) const HUD_ROWS: u16 = 1;
 const QUOTA_BAND: u16 = 5;
 /// Body rows from which the stacked quota band is `QUOTA_BAND`; below it the band is a fifth of the body.
 const QUOTA_BAND_FROM: u16 = 20;
-/// The narrowest wide quota panel: 40 inner cells, which is also the radar's room beside the chat (the chat layout's
-/// left column is as wide as the quota panel).
+/// The narrowest wide left column (and so the narrowest wide radar, quota panel and detail): 40 inner cells, what the
+/// detail's grid needs.
 const QUOTA_MIN_WIDTH: u16 = 42;
 
-/// Width of the quota panel in both wide layouts (tui-five-adjustments S2): 32 % of the screen, at least `QUOTA_MIN_WIDTH`.
+/// Width of AETHER's column beside an attached terminal, at least (tui-five-adjustments S2): 32 % of the screen, never
+/// under `QUOTA_MIN_WIDTH`.
 fn quota_width(width: u16) -> u16 {
     (width * 32 / 100).max(QUOTA_MIN_WIDTH)
 }
 
-/// Share of the width the detail takes in the everyday wide layout; AETHER, beside it, gets the rest. The detail's grid
-/// needs 40 columns and its text is laid out for the width this gives it, so it stays as it was.
-const DETAIL_SHARE: u16 = 45;
+/// Share of the width the left column (radar, quota panel, detail) takes in both wide layouts (chat-libre-segundo-plano
+/// S3: the chat first, the detail next, the radar last), between `QUOTA_MIN_WIDTH` and `SIDE_MAX_WIDTH` columns. At 120
+/// columns it is 50: the detail keeps the 48×12 its mascot header needs, and AETHER gets the other 70.
+const SIDE_SHARE: u16 = 42;
+/// The widest left column: past it every extra column goes to the chat.
+const SIDE_MAX_WIDTH: u16 = 64;
+
+/// Width of the left column of the wide layouts.
+fn side_width(width: u16) -> u16 {
+    (width * SIDE_SHARE / 100).clamp(QUOTA_MIN_WIDTH, SIDE_MAX_WIDTH)
+}
+
 /// Share of the width AETHER's column takes beside an attached terminal, from the quota panel's width up: the pane keeps
 /// the rest.
 const ATTACHED_SHARE: u16 = 38;
+
+/// Rows the radar's and the quota panel's content want inside their borders, at the widths of `room` (chat-libre-segundo-plano
+/// S3). The layout gives each what it wants, between a floor that keeps it readable and a cap that keeps the room for
+/// the chat and the detail; the loop measures it from what it is about to draw (`sync_fit`), so a click lands where the
+/// frame drew. The default is a short list and the compact quota rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fit {
+    pub(crate) radar: u16,
+    pub(crate) quota: u16,
+}
+
+impl Default for Fit {
+    fn default() -> Self {
+        Fit { radar: 6, quota: 3 }
+    }
+}
+
+/// The smallest radar: its borders and two rows (a project and a session, or the empty notice and the incomplete-data one).
+const RADAR_MIN: u16 = 4;
+/// The smallest quota panel beside the detail: its borders and one row.
+const QUOTA_MIN: u16 = 3;
+/// Most of a wide left column the radar takes, in tenths: past it the list scrolls.
+const RADAR_TENTHS: u16 = 3;
+/// Most of the body the radar takes when the panels stack, in quarters of what the quota band leaves.
+const STACKED_RADAR_QUARTERS: u16 = 1;
+/// Share, in percent, of what the radar and the quota band leave that the detail takes when the panels stack: AETHER
+/// gets the rest, more of it while it is written to.
+const STACKED_DETAIL_SHARE: u16 = 45;
+const STACKED_DETAIL_SHARE_CHAT: u16 = 35;
+
+/// How wide the radar and the quota panel are and how tall the quota panel may grow, inside their borders, for a screen of
+/// `area` with an input bar of `input_rows` rows (`layout_with`'s arguments; chatting or not changes neither): what `Fit`
+/// is measured against. `None` when the screen is too small for panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Room {
+    pub(crate) radar_width: u16,
+    pub(crate) quota_width: u16,
+    pub(crate) quota_rows: u16,
+}
+
+pub(crate) fn room(area: Rect, input_rows: u16) -> Option<Room> {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        return None;
+    }
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(area.height - (MIN_HEIGHT - 1));
+    let bh = area.height - HUD_ROWS - rows;
+    let inner = |outer: u16| outer.saturating_sub(2);
+    // The chat moves neither panel (`layout_with`): their room does not depend on it.
+    if area.width >= WIDE_FROM {
+        let side = side_width(area.width);
+        return Some(Room { radar_width: inner(side), quota_width: inner(side), quota_rows: inner(quota_cap(bh)) });
+    }
+    Some(Room { radar_width: inner(area.width), quota_width: inner(area.width), quota_rows: inner(stacked_band(bh)) })
+}
+
+/// The tallest the radar grows in a wide body of `bh` rows.
+fn radar_cap(bh: u16) -> u16 {
+    (bh * RADAR_TENTHS / 10).max(1)
+}
+
+/// The tallest the quota panel grows in a wide body of `bh` rows.
+fn quota_cap(bh: u16) -> u16 {
+    (bh / 4).max(1)
+}
+
+/// The rows of the stacked quota band in a body of `bh` rows.
+fn stacked_band(bh: u16) -> u16 {
+    if bh >= QUOTA_BAND_FROM { QUOTA_BAND } else { (bh / 5).max(1) }
+}
+
+/// A panel that wants `want` rows inside its borders, given between `floor` and `cap` rows with its borders (the floor
+/// never above the cap).
+fn fitted(want: u16, floor: u16, cap: u16) -> u16 {
+    want.saturating_add(2).clamp(floor.min(cap), cap)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Panels {
@@ -55,31 +141,28 @@ pub(crate) enum Screen {
 }
 
 /// The body is what remains between the HUD and the input row. At `MIN_HEIGHT` it is 4 rows, one for each of four stacked panels.
-/// Wide (width ≥ 100): a top band of 9/20 of the body rows (room for the project cards) holds the radar (left) and the quota
-/// panel (right, `quota_width`: 32 % of the width, never under `QUOTA_MIN_WIDTH` columns, so the radar keeps 56 inner
-/// cells at 100 columns); below it the detail (left, `DETAIL_SHARE` % of the width) and AETHER (right, the rest), both with the
-/// remaining height.
+/// Wide (width ≥ 100): AETHER is the right column of the whole body; the left column (`SIDE_SHARE` % of the width, between
+/// `QUOTA_MIN_WIDTH` and `SIDE_MAX_WIDTH` columns) holds the radar on top, as tall as its list (`Fit::radar` plus its
+/// borders, at least `RADAR_MIN` rows and at most `RADAR_TENTHS` tenths of the column), the quota panel below it (as tall
+/// as its rows, at most a quarter of the column) and the detail with the rest.
 /// Stacked (width < 100): radar, quota, detail, AETHER top to bottom, full width. The quota band is `QUOTA_BAND` rows (borders plus a
-/// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the rest is split in three
-/// and the remainder rows go to the detail (the panel with text to read). Every returned rect lies inside `area`, none
-/// overlap and none is empty, for every size at least `MIN_WIDTH`×`MIN_HEIGHT`.
+/// compact row per provider) from 20 body rows, else a fifth of the body (at least one row); the radar is as tall as its
+/// list, at most a quarter of what the band leaves; the detail takes `STACKED_DETAIL_SHARE` % of the rest and AETHER the
+/// remainder. Every returned rect lies inside `area`, none overlap and none is empty, for every size at least
+/// `MIN_WIDTH`×`MIN_HEIGHT`.
 #[cfg(test)] // the loop and the mouse go through `layout_for`; the tests of the everyday layout use this form
 pub(crate) fn layout(area: Rect) -> Screen {
     layout_for(area, false)
 }
 
-/// `layout` for what the user is doing (T20c, S27). `chat` is true while the input writes to AETHER: the conversation
-/// then gets the room. Wide: AETHER becomes a column of the whole body height on the right and the radar, the quota
-/// panel and the detail stack in the left column, which is as wide as the everyday quota panel (`quota_width`, so the
-/// radar keeps at least 40 inner cells, room for a constellation with its alert line). The quota panel keeps its
-/// everyday height too (9/20 of the body), so opening the chat neither squeezes nor reshapes it (tui-five-adjustments
-/// S2); the radar and the detail share the rest, the remainder row to the detail. The input bar is the foot of AETHER's
-/// column (what is typed is in the chat box, not across the whole screen) and the detail takes the rows beside it. Stacked: the quota band is the
-/// everyday one, AETHER takes half of what it leaves and the radar and the detail share the rest. The same guarantees
-/// hold (inside `area`, no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
+/// `layout` for what the user is doing (T20c, S27). `chat` is true while the input writes to AETHER. Wide: the panels
+/// stay where they are; the input bar becomes the foot of AETHER's column (what is typed is in the chat box, not across
+/// the whole screen) and the left column, the detail at its foot, takes the rows beside it. Stacked: AETHER's share of
+/// what the radar and the quota band leave grows (`STACKED_DETAIL_SHARE_CHAT`). The same guarantees hold (inside `area`,
+/// no overlap, none empty). With `chat` false this is the everyday layout described on `layout`.
 #[cfg(test)] // the loop and the mouse go through `layout_with`, with the rows the input bar has
 pub(crate) fn layout_for(area: Rect, chat: bool) -> Screen {
-    layout_with(area, chat, 1)
+    layout_with(area, chat, 1, Fit::default())
 }
 
 /// Most rows the input bar grows to with a multiline draft (terminal-manager S2); past it the bar scrolls.
@@ -88,7 +171,8 @@ pub(crate) const INPUT_MAX_ROWS: u16 = 6;
 /// `layout_for` with an input bar of `input_rows` rows (S2): one per line of the draft, between 1 and `INPUT_MAX_ROWS`,
 /// and never so many that the body loses the 4 rows `MIN_HEIGHT` guarantees it. The rows come from the body, which
 /// shrinks by them; every guarantee of `layout_for` holds.
-pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
+/// `fit` is what the radar and the quota panel want to show (`Fit`, measured at `room`'s widths).
+pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> Screen {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Screen::TooSmall(area);
     }
@@ -96,55 +180,44 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16) -> Screen {
     let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - (MIN_HEIGHT - 1));
     let hud = Rect::new(x, y, width, HUD_ROWS);
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS - rows);
-    let wide = width >= WIDE_FROM;
     // Wide and chatting: the input bar is the foot of AETHER's column, so what is typed is in the chat box (the panel above it
     // gives the `rows` up) and the detail beside it takes the rows the bar no longer uses. Everyday (the bar then only shows
     // the keys of the radar, whose whole row is needed) and stacked (AETHER and the bar are both full width) it is the
     // full-width row at the bottom, as it always was.
     let mut input = Rect::new(x, y + height - rows, width, rows);
-    let (radar, quota, detail, aether) = if wide && chat {
-        let (side, top) = (quota_width(width), bh * 9 / 20);
-        let rest = bh - top;
-        let upper = rest / 2;
-        input = Rect::new(x + side, y + height - rows, width - side, rows);
+    let (radar, quota, detail, aether) = if width >= WIDE_FROM {
+        // The chat is a column of the whole body on the right in both modes, so opening it moves no panel; the left
+        // column stacks the radar and the quota panel, each as tall as what it shows (bounded), and the detail below
+        // them takes the rest.
+        // Their caps come from the body without the chat's bar, so opening the chat moves neither: only the detail at
+        // the foot of the column takes the rows beside the bar.
+        let side = side_width(width);
+        let column = if chat { bh + rows } else { bh };
+        if chat {
+            input = Rect::new(x + side, y + height - rows, width - side, rows);
+        }
+        let radar_h = fitted(fit.radar, RADAR_MIN, radar_cap(bh));
+        let quota_h = fitted(fit.quota, QUOTA_MIN, quota_cap(bh));
         (
-            Rect::new(x, by, side, upper),
-            Rect::new(x, by + upper, side, top),
-            Rect::new(x, by + upper + top, side, rest - upper + rows),
+            Rect::new(x, by, side, radar_h),
+            Rect::new(x, by + radar_h, side, quota_h),
+            Rect::new(x, by + radar_h + quota_h, side, column - radar_h - quota_h),
             Rect::new(x + side, by, width - side, bh),
         )
-    } else if wide {
-        let top = bh * 9 / 20;
-        let left = width * DETAIL_SHARE / 100;
-        let side = quota_width(width);
-        (
-            Rect::new(x, by, width - side, top),
-            Rect::new(x + width - side, by, side, top),
-            Rect::new(x, by + top, left, bh - top),
-            Rect::new(x + left, by + top, width - left, bh - top),
-        )
-    } else if chat {
-        let band = if bh >= QUOTA_BAND_FROM { QUOTA_BAND } else { (bh / 5).max(1) };
-        let rest = bh - band;
-        let talk = rest / 2;
-        let top = (rest - talk) / 2;
-        let mid = rest - talk - top;
-        (
-            Rect::new(x, by, width, top),
-            Rect::new(x, by + top, width, band),
-            Rect::new(x, by + top + band, width, mid),
-            Rect::new(x, by + top + band + mid, width, talk),
-        )
     } else {
-        let band = if bh >= QUOTA_BAND_FROM { QUOTA_BAND } else { (bh / 5).max(1) };
+        // Stacked, top to bottom: the radar as tall as its list (at most a quarter of what the quota band leaves), the
+        // quota band, the detail and AETHER, which gets the larger share of what is left.
+        let band = stacked_band(bh);
         let rest = bh - band;
-        let third = rest / 3;
-        let mid = third + rest % 3;
+        let radar_h = fitted(fit.radar, RADAR_MIN, (rest * STACKED_RADAR_QUARTERS / 4).max(1));
+        let left = rest - radar_h;
+        let share = if chat { STACKED_DETAIL_SHARE_CHAT } else { STACKED_DETAIL_SHARE };
+        let detail_h = (left * share / 100).clamp(1, left - 1);
         (
-            Rect::new(x, by, width, third),
-            Rect::new(x, by + third, width, band),
-            Rect::new(x, by + third + band, width, mid),
-            Rect::new(x, by + third + band + mid, width, third),
+            Rect::new(x, by, width, radar_h),
+            Rect::new(x, by + radar_h, width, band),
+            Rect::new(x, by + radar_h + band, width, detail_h),
+            Rect::new(x, by + radar_h + band + detail_h, width, left - detail_h),
         )
     };
     Screen::Panels(Panels { hud, radar, quota, detail, aether, input })

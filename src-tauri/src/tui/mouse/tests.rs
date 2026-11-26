@@ -123,29 +123,30 @@ fn a_click_anywhere_on_a_row_picks_its_session_a_listed_sub_agent_its_own_and_an
     let line = |b: &Board, id: &str| b.ids.iter().position(|x| x == id).unwrap_or_else(|| panic!("{id}"));
     // With `alpha` selected the session `beta` is closed: its sub-agent is a count after its name.
     b.act(&Action::Pick { line: line(&b, "alpha"), fold: false }, NOW);
-    let rows = frame(&b, 120, 30, false);
+    let rows = frame(&b, 160, 30, false);
     let (x, y) = find(&rows, "✻ claude +1");
     // The whole row is the session's: its state glyph, its name, its count, what it does and since when.
     let (state, _) = find(std::slice::from_ref(&rows[usize::from(y)]), "trabajando");
     let (age, _) = find(std::slice::from_ref(&rows[usize::from(y)]), "1m");
     for at in [x - 2, x, x + 2, x + 10, state + 3, age + 1] {
-        assert_eq!(act_on(&b, 120, 30, false, click(at, y)), Action::Pick { line: line(&b, "beta"), fold: false }, "cell {at} of the row");
+        assert_eq!(act_on(&b, 160, 30, false, click(at, y)), Action::Pick { line: line(&b, "beta"), fold: false }, "cell {at} of the row");
     }
     // What `gamma` waits for is said on its own row, in the column every state is said in.
     let (wx, wy) = find(&rows, "espera permiso");
-    assert_eq!(act_on(&b, 120, 30, false, click(wx + 3, wy)), Action::Pick { line: line(&b, "gamma"), fold: false });
+    assert_eq!(act_on(&b, 160, 30, false, click(wx + 3, wy)), Action::Pick { line: line(&b, "gamma"), fold: false });
     assert_eq!(find(&rows, "⬡ codex").1, wy);
     assert_eq!(wx + "espera permiso".chars().count() as u16, state + "trabajando".chars().count() as u16, "the words end at the same cell");
-    // Past the end of a row the panel is empty, and so is the rest of a project's row after its name.
-    let p = panels(120, 30);
-    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, y)), Action::None);
-    assert_eq!(act_on(&b, 120, 30, false, click(p.radar.x + p.radar.width - 2, p.radar.y + 1)), Action::None);
+    // Past the end of a row the panel is empty, and so is the rest of a project's row after its name (160 columns: the
+    // radar is wider than the widest row it stretches, so there are cells past its end).
+    let p = panels(160, 30);
+    assert_eq!(act_on(&b, 160, 30, false, click(p.radar.x + p.radar.width - 2, y)), Action::None);
+    assert_eq!(act_on(&b, 160, 30, false, click(p.radar.x + p.radar.width - 2, p.radar.y + 1)), Action::None);
     // Selecting `beta` lists its sub-agent under it: it has its own row and its own click.
     b.act(&Action::Pick { line: line(&b, "beta"), fold: false }, NOW);
-    let rows = frame(&b, 120, 30, false);
+    let rows = frame(&b, 160, 30, false);
     let (x, y) = find(&rows, "└ subagente");
-    assert_eq!(act_on(&b, 120, 30, false, click(x, y)), Action::Pick { line: line(&b, "kid"), fold: false });
-    assert_eq!(act_on(&b, 120, 30, false, click(x + 30, y)), Action::Pick { line: line(&b, "kid"), fold: false }, "its state word too");
+    assert_eq!(act_on(&b, 160, 30, false, click(x, y)), Action::Pick { line: line(&b, "kid"), fold: false });
+    assert_eq!(act_on(&b, 160, 30, false, click(x + 30, y)), Action::Pick { line: line(&b, "kid"), fold: false }, "its state word too");
 }
 
 #[test]
@@ -154,8 +155,9 @@ fn the_click_uses_the_scroll_the_radar_drew() {
     for _ in 0..20 {
         b.act(&Action::Move(Dir::Down), NOW);
     }
-    // A short, narrow terminal: the list is taller than the panel, so it scrolls to keep the selection in view.
-    let (w, h) = (40, 20);
+    // A narrow terminal: the list is taller than the panel (the radar takes at most a quarter of the stacked body), so it
+    // scrolls to keep the selection in view.
+    let (w, h) = (40, 36);
     let rows = frame(&b, w, h, false);
     let p = panels(w, h);
     let tree = &b.content().unwrap().tree;
@@ -258,7 +260,8 @@ fn opened(wins: &[Win], w: u16, h: u16) -> Board {
 #[test]
 fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_the_session_sheet() {
     let b = board_of(fleet());
-    for (w, h) in [(120, 40), (80, 24)] {
+    // 80×28: the stacked detail has the five rows of its compact layout (a header row and the four windows).
+    for (w, h) in [(120, 40), (80, 28)] {
         let rows = frame(&b, w, h, false);
         for (needle, pane) in [("Subagentes", Pane::Subagents), ("Actividad", Pane::Activity), ("Archivos", Pane::Files), ("Mensaje", Pane::Message)] {
             let (x, y) = find(&rows, needle);
@@ -277,7 +280,8 @@ fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_
     // The other header rows open it too, and so does the mascot at their left; the blank cells between the two columns
     // of windows and the blank row under the header open nothing.
     let rows = frame(&b, 120, 40, false);
-    for needle in ["ejecutando herramienta · hace", "one · 2 subagentes", "ficha de la sesión"] {
+    // (Beside the mascot the 48 cells of the panel leave the state row 34: it says «<1 min», without «hace».)
+    for needle in ["ejecutando herramienta · <1 min", "one · 2 subagentes", "ficha de la sesión"] {
         let (x, y) = find(&rows, needle);
         assert_eq!(act_on(&b, 120, 40, false, click(x, y)), Action::Window(Win::Open(Pane::Session)), "{needle}");
     }
@@ -459,19 +463,31 @@ fn with_the_modal_open_the_wheel_moves_the_provider_selection_anywhere() {
 
 #[test]
 fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
-    // 120×40. Everyday: (100, 5) is the quota panel, which ignores clicks. In the chat layout AETHER is the right
-    // column of the whole body, so the same cell focuses the input, and the wheel there scrolls the chat.
+    // 120×40. AETHER is the right column of the whole body in both layouts: a click there focuses the input and the
+    // wheel scrolls the chat, chatting or not. What changes is the bottom row: everyday it is the input bar across the
+    // whole screen; chatting the bar is the foot of AETHER's column and the detail runs to the bottom row beside it.
     let board = board(0);
     let picker = Picker::default();
     let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, help: false, chat, picker: &picker, preview: None, input_rows: 1 };
-    assert_eq!(act(&view(false), click(100, 5)), Action::None);
-    assert_eq!(act(&view(true), click(100, 5)), Action::FocusInput);
-    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollUp, 100, 5)), Action::ChatWheel(3));
-    // The radar is now the top of the left column: the wheel over it still moves the selection.
-    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 10, 5)), Action::Move(Dir::Down));
-    // What was the radar's right half in the everyday layout belongs to AETHER now.
-    assert_eq!(act(&view(false), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::Move(Dir::Down));
-    assert_eq!(act(&view(true), mouse(MouseEventKind::ScrollDown, 70, 5)), Action::ChatWheel(-3));
+    let screen = |chat: bool| match crate::tui::layout::layout_for(area(120, 40), chat) {
+        Screen::Panels(p) => p,
+        Screen::TooSmall(_) => panic!("too small"),
+    };
+    let (everyday, chatting) = (screen(false), screen(true));
+    assert_eq!(everyday.aether, chatting.aether, "opening the chat moves no panel");
+    let (cx, cy) = (chatting.aether.x + chatting.aether.width / 2, chatting.aether.y + 4);
+    for chat in [false, true] {
+        assert_eq!(act(&view(chat), click(cx, cy)), Action::FocusInput, "chat {chat}");
+        assert_eq!(act(&view(chat), mouse(MouseEventKind::ScrollUp, cx, cy)), Action::ChatWheel(3), "chat {chat}");
+        // The radar is the top of the left column: the wheel over it moves the selection.
+        assert_eq!(act(&view(chat), mouse(MouseEventKind::ScrollDown, 10, chatting.radar.y + 2)), Action::Move(Dir::Down), "chat {chat}");
+    }
+    let bottom = everyday.input.y;
+    assert_eq!((everyday.input.x, everyday.input.width, chatting.input), (0, 120, Rect::new(chatting.aether.x, bottom, chatting.aether.width, 1)));
+    assert_eq!(act(&view(false), click(10, bottom)), Action::FocusInput, "everyday the bottom row is the input bar");
+    assert!(chatting.detail.contains(Position::new(10, bottom)), "{chatting:?}");
+    assert_eq!(act(&view(true), click(10, bottom)), Action::None, "chatting the same cell is the detail's bottom border");
+    assert_eq!(act(&view(true), click(chatting.input.x + 2, bottom)), Action::FocusInput, "and the chat's input bar is beside it");
 }
 
 // ---- T21b: the command preview takes the clicks it covers ----
@@ -710,4 +726,42 @@ fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head
         let (x, y) = find(&rows, row);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
     }
+}
+
+/// chat-libre-segundo-plano S3: «el radar ocupa demasiado espacio, cuando no es necesario, hay que tener lo necesario para
+/// que se vea bien». The loop measures the radar's list right before the frame (`sync_fit`): the radar is as tall as that
+/// list, a click on its last session lands on it, the detail takes what the radar does not, and a long list stops at
+/// 3/10 of the body and scrolls.
+#[test]
+fn the_radar_is_as_tall_as_its_list_a_click_lands_on_it_and_a_long_list_stops_at_its_cap() {
+    let area = area(120, 40);
+    let short = board(0);
+    let mut state = State::default();
+    crate::tui::sync_fit(&mut state, area, short.content(), None);
+    let content = short.content().unwrap();
+    let list = crate::tui::roster::roster(&content.tree, content.selected, 48).height;
+    assert!(list >= 2 && list < 9, "two projects of one session each: {list}");
+    assert_eq!(usize::from(state.fit.radar), list);
+    let Screen::Panels(p) = crate::tui::screen_for(area, &state) else { panic!() };
+    assert_eq!(usize::from(p.radar.height), list + 2, "the list and its borders");
+    // What the frame drew is what the click is tested against: the row of `beta` (the session under the name of project
+    // `two`; a row names its agent, not its id) is inside the radar and selects it.
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| render_board_chat(f, &state, None, short.content(), &Picker::default(), None)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let text = |y: u16| (p.radar.x..p.radar.x + p.radar.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    let two = (p.radar.y..p.radar.y + p.radar.height).find(|&y| text(y).contains(" two ")).expect("project two is drawn in the radar");
+    let row = two + 1;
+    assert!(row < p.radar.y + p.radar.height - 1 && text(row).contains("✻ claude"), "beta's row is drawn inside the radar: {:?}", text(row));
+    let view = View { area, content: short.content(), modal: false, help: false, chat: false, picker: &Picker::default(), preview: None, input_rows: 1 };
+    let screen = crate::tui::screen_for(area, &state);
+    let beta = short.ids.iter().position(|x| x == "beta").unwrap();
+    assert_eq!(act_with(&view, screen, click(p.radar.x + 6, row)), Action::Pick { line: beta, fold: false }, "a click on beta's row picks it");
+    // A long list: the radar stops at 3/10 of the body (11 of 38 rows) and the detail keeps the rest.
+    let long = board(30);
+    crate::tui::sync_fit(&mut state, area, long.content(), None);
+    let Screen::Panels(q) = crate::tui::screen_for(area, &state) else { panic!() };
+    assert_eq!(q.radar.height, 11);
+    assert_eq!(q.detail.height, 38 - 11 - q.quota.height);
+    assert!(q.detail.height < p.detail.height && q.aether == p.aether, "the chat does not move");
 }

@@ -66,12 +66,15 @@ fn window(label: &str, mins: u64, percent: f64, now: u64) -> UsageWindow {
     UsageWindow { label: label.into(), used_percent: percent, window_mins: Some(mins), resets_at: Some(now + 90 * 60_000) }
 }
 
-/// The screen as the loop draws it: HUD from the session, panels from the board.
+/// The screen as the loop draws it: HUD from the session, panels from the board, the radar and the quota panel as tall
+/// as what they show (the loop measures them right before each frame, `sync_fit`).
 fn draw(session: &Session, board: &mut Board, w: u16, h: u16) -> String {
     board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
     let hud = session.hud();
+    let mut state = State::default();
+    crate::tui::sync_fit(&mut state, ratatui::layout::Rect::new(0, 0, w, h), board.content(), Some(&hud.quota));
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render_board_with(f, &State::default(), Some(&hud), board.content(), &Picker::default())).unwrap();
+    terminal.draw(|f| render_board_with(f, &state, Some(&hud), board.content(), &Picker::default())).unwrap();
     let buf = terminal.backend().buffer();
     (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
@@ -168,7 +171,9 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
             session.hud().word != "Observador conectado" && board.content().is_some_and(|c| c.header.is_some())
         });
         let down = gone.elapsed();
-        for (w, h) in [(120, 40), (80, 40)] {
+        // 80×44: the stacked radar takes at most a quarter of what the quota band leaves of the body, and with the
+        // incomplete-data row its list needs seven rows (at 80×40 the cap is six and the last row, beta's error, scrolls out).
+        for (w, h) in [(120, 40), (80, 44)] {
             let text = draw(&session, &mut board, w, h);
             let rows: Vec<&str> = text.lines().collect();
             assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida"), "{text}");

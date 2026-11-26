@@ -228,7 +228,77 @@ fn step_summary(step: &verify::StepResult) -> String {
     }
 }
 
-fn format_entry_result(base_branch: &str, r: &integrate::EntryResult) -> String {
+/// Where a verification of `what` is, for `run_integrate_with`'s `step`. Output lines say nothing: a step is named
+/// when it starts and when it ends.
+fn verification_step(what: &str, event: &verify::Event, step: &mut dyn FnMut(&str)) {
+    match event {
+        verify::Event::Waiting { waited, .. } => {
+            step(&format!("{what}: esperando turno de compilación (otra compilación ocupa la máquina, {} s)", waited.as_secs()));
+        }
+        verify::Event::Acquired { .. } => step(&format!("{what}: compilando y probando")),
+        verify::Event::StepStarted { index, total, step: running, .. } => {
+            step(&format!("{what}: paso {}/{total}: {}", index + 1, clean(&redact(&running.command_line()), 120)));
+        }
+        verify::Event::StepFinished { result } => step(&format!("{what}: {}", step_summary(result))),
+        verify::Event::Output { .. } => {}
+    }
+}
+
+/// Most failing test names a failed verification lists before saying how many more there are.
+const FAILED_TESTS_SHOWN: usize = 8;
+
+/// What a failed verification step printed that says why (S2c): the names of the failing tests in the last libtest
+/// `failures:` list of its output and its `test result:` line; without them, the last lines of the output.
+fn failure_digest(tail: &str) -> String {
+    let lines: Vec<&str> = tail.lines().map(|line| line.trim_end_matches('\r')).collect();
+    let names: Vec<&str> = match lines.iter().rposition(|line| line.trim() == "failures:") {
+        Some(at) => lines[at + 1..]
+            .iter()
+            .take_while(|line| line.is_empty() || line.starts_with("    "))
+            .map(|line| line.trim())
+            .filter(|name| !name.is_empty() && !name.contains(' '))
+            .collect(),
+        None => Vec::new(),
+    };
+    let counts = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("test result: FAILED."))
+        .map(|rest| rest.split(';').take(2).map(str::trim).collect::<Vec<_>>().join(", "));
+    let mut parts = Vec::new();
+    if !names.is_empty() {
+        let more = names.len().saturating_sub(FAILED_TESTS_SHOWN);
+        let shown = names.iter().take(FAILED_TESTS_SHOWN).map(|name| clean(name, 140)).collect::<Vec<_>>().join(", ");
+        parts.push(if more > 0 { format!("tests que fallaron: {shown} y {more} más") } else { format!("tests que fallaron: {shown}") });
+    }
+    if let Some(counts) = counts {
+        parts.push(counts);
+    }
+    if parts.is_empty() {
+        let last: Vec<&str> = lines.iter().rev().filter(|line| !line.trim().is_empty()).take(3).copied().collect();
+        let last: Vec<&str> = last.into_iter().rev().collect();
+        if last.is_empty() {
+            return String::new();
+        }
+        return format!("última salida: {}", clean(&redact(&last.join(" · ")), 300));
+    }
+    redact(&parts.join("; "))
+}
+
+/// The failing step's digest of a failed verification, as « — <digest>», or nothing when it printed nothing useful.
+fn verification_why(r: &integrate::EntryResult) -> String {
+    let tail = r
+        .verification
+        .as_ref()
+        .and_then(|report| report.steps.iter().rev().find(|step| step.status != verify::StepStatus::Passed))
+        .map(|step| failure_digest(&step.output_tail))
+        .unwrap_or_default();
+    if tail.is_empty() { String::new() } else { format!(" — {tail}") }
+}
+
+/// One entry of an integration report. `stopped_at` is the branch the run stopped at, which every entry after it names
+/// as the reason it was not attempted (S2b).
+fn format_entry_result(base_branch: &str, r: &integrate::EntryResult, stopped_at: Option<&str>) -> String {
     let name = r.entry.branch.as_deref().unwrap_or("(detached)");
     let cleanup = match &r.cleanup {
         integrate::Cleanup::DoneWithNote(n)
@@ -253,16 +323,27 @@ fn format_entry_result(base_branch: &str, r: &integrate::EntryResult) -> String 
             )
         }
         integrate::Outcome::VerificationFailed => format!(
-            "{name}: verificación falló ({}); la rama base {base_branch} quedó intacta",
-            redact(&r.detail)
+            "{name}: verificación falló ({}{}); la rama base {base_branch} quedó intacta",
+            redact(&r.detail),
+            verification_why(r)
         ),
         integrate::Outcome::Failed => format!("{name}: falló ({})", redact(&r.detail)),
+        integrate::Outcome::NotAttempted if r.detail.trim().is_empty() => match stopped_at {
+            Some(at) => format!("{name}: no intentada (la integración se detuvo antes, en {}; esta rama no se tocó)", redact(at)),
+            None => format!("{name}: no intentada (la integración se detuvo antes de llegar a esta rama; no se tocó)"),
+        },
         integrate::Outcome::NotAttempted => format!("{name}: no intentada ({})", redact(&r.detail)),
         integrate::Outcome::NotCleaned => format!("{name}: mergeada pero no se limpió ({}){cleanup}", redact(&r.detail)),
     }
 }
 
 pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, String> {
+    run_integrate_with(op, &mut |_| {})
+}
+
+/// `run_integrate`, telling `step` where it is in the user's words (chat-libre-segundo-plano S1): the branch being updated
+/// and verified, the verification step running, the waits for the machine's build slot and the rebuild.
+pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnMut(&str)) -> Result<String, String> {
     let plan = integrate::plan(&op.repo, &op.request)?;
     if !plan.blockers.is_empty() {
         return Err(format!("la integración no puede comenzar: {}", plan.blockers.join("; ")));
@@ -275,15 +356,30 @@ pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, Strin
         ));
     }
 
-    let report = integrate::apply(&plan, &mut |_| {});
+    let mut branch = String::new();
+    let report = integrate::apply(&plan, &mut |progress| match progress {
+        integrate::Progress::EntryStarted(entry) => {
+            branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
+            step(&format!("actualizando y verificando {branch}"));
+        }
+        integrate::Progress::Verification(event) => verification_step(&branch, &event, step),
+        integrate::Progress::EntryFinished(result) => {
+            step(&format!("{}: {}", result.entry.branch.as_deref().unwrap_or("(detached)"), result.outcome.token()));
+        }
+    });
     if !report.refused.is_empty() {
         return Err(format!("integración rechazada: {}", report.refused.join("; ")));
     }
 
+    let stopped_at = report
+        .results
+        .iter()
+        .find(|r| matches!(r.outcome, integrate::Outcome::Conflict | integrate::Outcome::VerificationFailed | integrate::Outcome::Failed))
+        .map(|r| r.entry.branch.as_deref().unwrap_or("(detached)"));
     let mut lines: Vec<String> = report
         .results
         .iter()
-        .map(|r| format_entry_result(&plan.base.branch, r))
+        .map(|r| format_entry_result(&plan.base.branch, r, stopped_at))
         .collect();
     if lines.is_empty() {
         lines.push("sin ramas pendientes de integrar ni limpiar".into());
@@ -325,7 +421,8 @@ pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, Strin
             redact(&base_wt.to_string_lossy())
         ));
     }
-    let build_report = verify::run(base_wt, &build_plan, &mut |_| {});
+    step(&format!("recompilando {}", plan.base.branch));
+    let build_report = verify::run(base_wt, &build_plan, &mut |event| verification_step(&format!("recompilación de {}", plan.base.branch), &event, step));
     let step_lines: Vec<String> = build_report.steps.iter().map(step_summary).collect();
     match build_report.outcome() {
         verify::Outcome::Passed => Ok(format!(
@@ -1058,6 +1155,103 @@ mod tests {
         Harness { aether, memory, events, store }
     }
 
+    /// Answers «sí» to the open integration question and returns what AETHER said about how it ended: the yes starts it
+    /// in the background (chat-libre-segundo-plano S1) and the outcome comes later, from its thread, from «Hecho.» or
+    /// «No pude hacerlo:» on.
+    fn integration_outcome(h: &Harness) -> String {
+        let started = h.aether.say("sí").unwrap().reply;
+        assert!(started.starts_with("Empecé la integración de worktrees en ") && started.contains("en segundo plano"), "{started}");
+        background_outcome(h, std::time::Duration::from_secs(120))
+    }
+
+    /// The outcome a background operation said (its final `Say`), from «Hecho.» or «No pude hacerlo:» on.
+    fn background_outcome(h: &Harness, within: std::time::Duration) -> String {
+        let end = std::time::Instant::now() + within;
+        loop {
+            let said = h.events.lock().unwrap().iter().rev().find_map(|e| match e {
+                AetherEvent::Say { text, is_final: true } if text.starts_with("Terminó la ") => Some(text.clone()),
+                _ => None,
+            });
+            if let Some(text) = said {
+                let at = ["(en segundo plano). Hecho. ", "(en segundo plano). No pude hacerlo: "]
+                    .iter()
+                    .find_map(|mark| text.find(mark).map(|at| at + "(en segundo plano). ".len()))
+                    .unwrap_or_else(|| panic!("an outcome says how it ended: {text}"));
+                return text[at..].to_owned();
+            }
+            assert!(std::time::Instant::now() < end, "no background outcome within {within:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A verification step that waits until the file given as its argument exists, and fails after a minute.
+    const WAIT_FOR_FILE: &str = "const fs=require('fs');const t=Date.now();while(!fs.existsSync(process.argv[1])){if(Date.now()-t>60000){process.exit(3)}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)}";
+
+    /// chat-libre-segundo-plano S1: «necesito que aether JAMAS se quede ocupado sin poder responderme». The yes to an
+    /// integration returns at once, the chat answers another question while it verifies, the model's world says what
+    /// runs and where it is, a second one on the same repository is refused, and the outcome comes when it ends: in the
+    /// chat, in the stored conversation and in its audit row.
+    #[test]
+    fn the_chat_answers_while_a_confirmed_integration_runs_and_its_outcome_arrives_when_it_ends() {
+        let repo = temp_repo();
+        let gate = repo.root.join("release-the-verification");
+        write_project_config(&repo.repo, json!([{ "run": ["node", "-e", WAIT_FOR_FILE, gate.to_string_lossy()] }]), json!([]));
+        let wt = add_worktree(&repo, "wt-slow", "feat/slow");
+        commit_file(&wt, "slow.txt", "slow\n");
+        let call_json = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy() }));
+        let h = harness(&[&call_json, r#"{"say":"Sigo aquí: la integración corre en segundo plano."}"#], &repo.root);
+        h.aether.say("integra todo").unwrap();
+
+        let asked = std::time::Instant::now();
+        let started = h.aether.say("sí").unwrap().reply;
+        assert!(asked.elapsed() < std::time::Duration::from_secs(30), "the yes does not wait for the verification");
+        assert!(started.starts_with("Empecé la integración de worktrees en ") && started.contains("puedes seguir hablándome"), "{started}");
+        assert!(!repo.repo.join("slow.txt").exists(), "still verifying: nothing reached the base yet");
+
+        // The model sees it running and where it is.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let world = loop {
+            let world = h.aether.world();
+            if world.contains("now: actualizando y verificando feat/slow") || world.contains("feat/slow: paso 1/1") { break world; }
+            assert!(std::time::Instant::now() < end, "the step is said: {world}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(world.contains("## Background operations (running now)") && world.contains("- aether_worktrees_integrate on "), "{world}");
+        assert!(h.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_worktrees_integrate" && a.execution_status == "pending"));
+
+        // The chat is free: another question gets its answer now.
+        assert_eq!(h.aether.say("¿cómo va?").unwrap().reply, "Sigo aquí: la integración corre en segundo plano.");
+
+        // A second integration of the same repository waits for the first: refused, with no audit row of its own.
+        let rows = h.memory.audit_list(50).len();
+        let op = Op::IntegrateWorktrees(Box::new(IntegrateOp {
+            repo: repo.repo.clone(),
+            request: integrate::Request::default(),
+            rebuild: false,
+            base: "main".into(),
+            strategy: config::Strategy::Merge,
+            to_integrate: vec!["feat/slow".into()],
+            to_cleanup: vec![],
+            skipped: 0,
+            verify_steps: vec![],
+            build_steps: vec![],
+        }));
+        let mut ran = true;
+        let running = h.aether.background.running();
+        let refused = h.aether.start_background(op, &mut ran);
+        assert!(refused.starts_with("No pude hacerlo: ya hay una operación en segundo plano sobre ") && !ran, "{refused}\nrunning: {running:?}");
+        assert_eq!(h.memory.audit_list(50).len(), rows);
+
+        std::fs::write(&gate, "go").unwrap();
+        let outcome = background_outcome(&h, std::time::Duration::from_secs(120));
+        assert!(outcome.starts_with("Hecho. Integración completada") && outcome.contains("feat/slow: integrada"), "{outcome}");
+        assert!(repo.repo.join("slow.txt").exists(), "the branch reached the base");
+        assert!(!h.aether.world().contains("## Background operations"), "nothing runs any more");
+        assert!(h.memory.audit_list(20).iter().any(|a| a.action_kind == "aether_worktrees_integrate" && a.approved_by_user && a.execution_status == "ok"));
+        let stored = h.aether.history().into_iter().rev().find(|turn| turn.role == "aether").map(|turn| turn.text).unwrap_or_default();
+        assert!(stored.starts_with("Terminó la integración de worktrees en ") && stored.contains("feat/slow: integrada"), "the conversation keeps it: {stored}");
+    }
+
     fn one_call(tool: &str, args: Value) -> String {
         json!({ "calls": [{ "tool": tool, "args": args }] }).to_string()
     }
@@ -1259,6 +1453,53 @@ mod tests {
         assert_eq!(git_head(&repo.repo), before_head);
     }
 
+    /// chat-libre-segundo-plano S2c: the failing tests of a libtest run, then its counts; without them its last lines.
+    #[test]
+    fn a_failed_verification_digest_names_the_failing_tests_and_the_counts() {
+        let libtest = "---- a::b stdout ----\nthread panicked\n\nfailures:\n    aether::tests::one\n    tui::tests::two\n\ntest result: FAILED. 4415 passed; 10 failed; 20 ignored; 0 measured\n\nerror: test failed, to rerun pass `--lib`\r\n";
+        assert_eq!(failure_digest(libtest), "tests que fallaron: aether::tests::one, tui::tests::two; 4415 passed, 10 failed");
+        let many: String = (0..11).map(|i| format!("    t::n{i}\n")).collect();
+        let digest = failure_digest(&format!("failures:\n{many}\ntest result: FAILED. 1 passed; 11 failed; 0 ignored\n"));
+        assert!(digest.starts_with("tests que fallaron: t::n0, ") && digest.contains("t::n7 y 3 más; 1 passed, 11 failed"), "{digest}");
+        assert!(!digest.contains("t::n8"), "{digest}");
+        assert_eq!(failure_digest("compilando\n\nerror[E0425]: no existe\nfin\n"), "última salida: compilando · error[E0425]: no existe · fin");
+        assert_eq!(failure_digest("  \n"), "");
+    }
+
+    /// chat-libre-segundo-plano S2b, S2c: the pasted integration said «no intentada ()» and only the exit code of the
+    /// verification. The branch that stopped the run says what its verification printed, and every branch after it says
+    /// it was not attempted because the run stopped at that branch.
+    #[test]
+    fn a_stopped_integration_says_why_each_later_branch_was_not_attempted_and_what_the_verification_printed() {
+        let repo = temp_repo();
+        write_project_config(
+            &repo.repo,
+            json!([{ "run": ["git", "rev-parse", "--verify", "refs/heads/no-such-branch-anywhere"] }]),
+            json!([]),
+        );
+        let first = add_worktree(&repo, "wt-a", "feat/a");
+        commit_file(&first, "a.txt", "a\n");
+        let second = add_worktree(&repo, "wt-b", "feat/b");
+        commit_file(&second, "b.txt", "b\n");
+        let before = git_head(&repo.repo);
+
+        let call_json = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy() }));
+        let h = harness(&[&call_json], &repo.root);
+        h.aether.say("integra todo").unwrap();
+        let answer = integration_outcome(&h);
+        assert!(answer.starts_with("No pude hacerlo: Integración detenida"), "{answer}");
+        assert!(!answer.contains("()"), "no empty reason: {answer}");
+        assert_eq!(answer.matches("verificación falló (").count(), 1, "{answer}");
+        assert!(answer.contains("(código 128") && answer.contains(" — última salida: "), "the verification says what it printed: {answer}");
+        let stopped = if answer.contains("feat/a: verificación falló") { "feat/a" } else { "feat/b" };
+        let other = if stopped == "feat/a" { "feat/b" } else { "feat/a" };
+        assert!(
+            answer.contains(&format!("{other}: no intentada (la integración se detuvo antes, en {stopped}; esta rama no se tocó)")),
+            "{answer}"
+        );
+        assert_eq!(git_head(&repo.repo), before, "the base did not move");
+    }
+
     #[test]
     fn approving_worktrees_integrate_apply_integrates_cleans_up_never_pushes_and_preserves_dirty() {
         let repo = temp_repo();
@@ -1288,7 +1529,7 @@ mod tests {
         let q = h.aether.say("integra los cambios").unwrap().reply;
         assert!(q.contains("feat/ready"), "{q}");
 
-        let answer = h.aether.say("sí").unwrap().reply;
+        let answer = integration_outcome(&h);
         assert!(answer.starts_with("Hecho."), "{answer}");
         assert!(answer.contains("feat/ready") && answer.contains("integrada"), "{answer}");
         assert!(answer.contains("feat/dirty") && answer.contains("omitida"), "{answer}");
@@ -1335,7 +1576,7 @@ mod tests {
         let h_ok = harness(&[&call_ok], &repo.root);
         let q = h_ok.aether.say("integra y recompila").unwrap().reply;
         assert!(q.contains("recompilar"), "{q}");
-        let ans = h_ok.aether.say("sí").unwrap().reply;
+        let ans = integration_outcome(&h_ok);
         assert!(ans.starts_with("Hecho."), "{ans}");
         assert!(ans.contains("Recompilación") && ans.contains("OK"), "{ans}");
 
@@ -1358,7 +1599,7 @@ mod tests {
         );
         let h_c = harness(&[&call_c], &repo_c.root);
         let _ = h_c.aether.say("integra y recompila").unwrap();
-        let ans_c = h_c.aether.say("sí").unwrap().reply;
+        let ans_c = integration_outcome(&h_c);
         assert!(ans_c.starts_with("No pude hacerlo:"), "{ans_c}");
         assert!(ans_c.contains("shared.txt"), "must report conflicted file: {ans_c}");
         assert!(ans_c.contains("intacta"), "must confirm base stayed untouched: {ans_c}");
@@ -1381,7 +1622,7 @@ mod tests {
         );
         let h_f = harness(&[&call_f], &repo_f.root);
         let _ = h_f.aether.say("integra y recompila").unwrap();
-        let ans_f = h_f.aether.say("sí").unwrap().reply;
+        let ans_f = integration_outcome(&h_f);
         assert!(ans_f.starts_with("No pude hacerlo:"), "{ans_f}");
         assert!(ans_f.contains("feat/f") && ans_f.contains("integrada"), "{ans_f}");
         assert!(ans_f.contains("FALLÓ"), "{ans_f}");
