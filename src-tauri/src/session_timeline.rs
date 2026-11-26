@@ -26,6 +26,8 @@ const LINE_CHARS: usize = 160;
 const ROW_CHARS: usize = 150;
 const MAX_PAGE: usize = 16_384;
 const MAX_DIRS: usize = 12;
+/// Characters of a reasoning entry's body: a summary of what the agent was weighing, not its whole thought.
+const REASONING_CHARS: usize = 2000;
 
 /// Which harness wrote the records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,20 +53,22 @@ pub struct Request {
     pub at_char: Option<usize>,
     pub tail: bool,
     pub page_chars: usize,
-    /// The kinds of milestone an index keeps (`KINDS`); empty keeps them all.
+    /// The kinds of milestone an index keeps (`KINDS`); empty keeps them all but the `ASKED_ONLY` ones.
     pub kinds: Vec<String>,
 }
 impl Default for Request {
     fn default() -> Self { Self { view: View::Index, from: None, to: None, query: None, at: None, at_char: None, tail: false, page_chars: 4000, kinds: Vec::new() } }
 }
 /// What the index calls its rows.
-pub const KINDS: [&str; 12] = ["prompt", "report", "edit", "commit", "worktree", "git", "test", "build", "result", "fail", "agent", "notice"];
+pub const KINDS: [&str; 13] = ["prompt", "report", "edit", "commit", "worktree", "git", "test", "build", "result", "fail", "agent", "notice", "reasoning"];
+/// Kinds an index shows only when `kinds` names them: an agent thinks far more often than it reaches a milestone.
+const ASKED_ONLY: [&str; 1] = ["reasoning"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Prompt, Say, Command, Edit, Tool, Result, Fail, Notice }
+enum Kind { Prompt, Say, Reasoning, Command, Edit, Tool, Result, Fail, Notice }
 impl Kind {
     fn name(self) -> &'static str {
-        match self { Self::Prompt => "prompt", Self::Say => "say", Self::Command => "command", Self::Edit => "edit", Self::Tool => "tool", Self::Result => "result", Self::Fail => "fail", Self::Notice => "notice" }
+        match self { Self::Prompt => "prompt", Self::Say => "say", Self::Reasoning => "reasoning", Self::Command => "command", Self::Edit => "edit", Self::Tool => "tool", Self::Result => "result", Self::Fail => "fail", Self::Notice => "notice" }
     }
 }
 
@@ -415,6 +419,15 @@ impl Builder {
         if text.trim().is_empty() { return; }
         self.push(ts, Kind::Say, one_line(text, HEAD_CHARS), text, None);
     }
+    /// A plain-text thinking or reasoning summary the harness kept. Untrusted data like the rest: masked, without its
+    /// Markdown emphasis and bounded. Encrypted or redacted blocks never reach here (the callers read only plain text).
+    fn reasoning(&mut self, ts: Option<u64>, text: &str) {
+        let clean = crate::assistant::redact(&text.replace("**", ""));
+        let clean = clean.trim();
+        if clean.is_empty() { return; }
+        let body: String = if clean.chars().count() > REASONING_CHARS { clean.chars().take(REASONING_CHARS - 1).chain(['…']).collect() } else { clean.to_owned() };
+        self.push(ts, Kind::Reasoning, one_line(&body, HEAD_CHARS), &body, Some("reasoning"));
+    }
     fn notice(&mut self, ts: Option<u64>, head: String, body: &str) {
         self.push(ts, Kind::Notice, head, body, Some("notice"));
     }
@@ -500,6 +513,8 @@ impl Builder {
                 ("user", Some("text")) => if let Some(text) = block["text"].as_str() { self.claude_user(raw, ts, text); },
                 ("user", Some("tool_result")) => self.result(ts, block["tool_use_id"].as_str(), &output_text(&block["content"]), block["is_error"] == true),
                 ("assistant", Some("text")) => if let Some(text) = block["text"].as_str() { self.say(ts, text); },
+                // Only the plain `thinking` text: `redacted_thinking` and the `signature` are opaque.
+                ("assistant", Some("thinking")) => if let Some(text) = block["thinking"].as_str() { self.reasoning(ts, text); },
                 ("assistant", Some("tool_use")) => {
                     let (id, input) = (block["id"].as_str(), &block["input"]);
                     match block["name"].as_str().unwrap_or("tool") {
@@ -543,6 +558,8 @@ impl Builder {
             Some("assistant") => for block in m["content"].as_array().into_iter().flatten() {
                 match block["type"].as_str() {
                     Some("text") => if let Some(text) = block["text"].as_str() { self.say(ts, text); },
+                    // Only the plain `thinking` text, never its `thinkingSignature`; a redacted block carries none.
+                    Some("thinking") if block["redacted"] != true => if let Some(text) = block["thinking"].as_str() { self.reasoning(ts, text); },
                     Some("toolCall") => {
                         let (id, args) = (block["id"].as_str(), &block["arguments"]);
                         match block["name"].as_str().unwrap_or("tool") {
@@ -575,6 +592,14 @@ impl Builder {
             (Some("session_meta" | "turn_context"), _) => if let Some(cwd) = p["cwd"].as_str() { self.enter(cwd); },
             (Some("event_msg"), Some("user_message")) => self.prompt(ts, p["message"].as_str().unwrap_or_default()),
             (Some("event_msg"), Some("agent_message")) => self.say(ts, p["message"].as_str().unwrap_or_default()),
+            // The reasoning item's plain summary (or its plain text); `encrypted_content` is never read. The
+            // `agent_reasoning` event repeats the same summary, so it is not a second entry.
+            (Some("response_item"), Some("reasoning")) => {
+                let parts = |field: &str, kind: &str| p[field].as_array().into_iter().flatten().filter(|s| s["type"] == kind).filter_map(|s| s["text"].as_str()).collect::<Vec<_>>().join("\n\n");
+                let summary = parts("summary", "summary_text");
+                let text = if summary.trim().is_empty() { parts("content", "reasoning_text") } else { summary };
+                self.reasoning(ts, &text);
+            }
             (Some("response_item"), Some("function_call")) => {
                 let args = p["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
                 match p["name"].as_str().unwrap_or("tool") {
@@ -708,7 +733,7 @@ impl Timeline {
     fn index<'a>(&'a self, inside: &[usize], from: usize, page_chars: usize, kinds: &[String]) -> Value {
         // A run of edits with no other milestone between them is one row: (its first entry, the entries in it).
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &n in inside.iter().filter(|n| self.entries[**n].mark.is_some_and(|mark| kinds.is_empty() || kinds.iter().any(|k| k == mark))) {
+        for &n in inside.iter().filter(|n| self.entries[**n].mark.is_some_and(|mark| if kinds.is_empty() { !ASKED_ONLY.contains(&mark) } else { kinds.iter().any(|k| k == mark) })) {
             match groups.last_mut() {
                 Some((first, run)) if self.entries[n].kind == Kind::Edit && self.entries[*first].kind == Kind::Edit => run.push(n),
                 _ => groups.push((n, vec![n])),
