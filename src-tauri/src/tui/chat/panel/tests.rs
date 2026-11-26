@@ -157,6 +157,24 @@ fn held_selection_keeps_bottom_view_still_when_a_message_arrives() {
 }
 
 #[test]
+fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_it() {
+    let (_, tx, mut panel) = fixture(vec![turn("assistant", "hola")], false);
+    panel.set_view(80, 10);
+    let rows = panel.rendered_rows();
+    tx.send(AetherEvent::Tasks { tasks: vec!["revisar".into()] }).unwrap();
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    assert!(panel.poll(), "the header changed, so the frame redraws");
+    assert_eq!(panel.pending_tasks(), ["revisar".to_owned()]);
+    assert_eq!(panel.state, "pensando");
+    assert!(Rc::ptr_eq(&rows, &panel.rendered_rows()), "tasks and state do not touch the transcript layout");
+    tx.send(AetherEvent::Say { text: "nuevo".into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    let relaid = panel.rendered_rows();
+    assert!(!Rc::ptr_eq(&rows, &relaid), "a message relays the transcript");
+    assert!(relaid.iter().any(|row| row.to_string().contains("nuevo")));
+}
+
+#[test]
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();

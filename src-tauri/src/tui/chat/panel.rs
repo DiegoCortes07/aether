@@ -1860,12 +1860,14 @@ impl Panel {
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
-        let mut changed = self.poll_events();
+        let (mut changed, header) = self.poll_events();
         changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
         if changed { self.rendered.take(); }
+        // Tasks, state and the tool in use are drawn around the transcript: the frame redraws, its rows stay laid out.
+        changed |= header;
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
         }
@@ -1885,7 +1887,8 @@ impl Panel {
         changed
     }
 
-    fn poll_events(&mut self) -> bool {
+    /// Drains the events of this tick: whether the transcript changed, then whether only what is drawn around it did.
+    fn poll_events(&mut self) -> (bool, bool) {
         // The result first: every event of a turn is sent before its result, so the drain below then holds all of
         // them and an answer can never land after its own error.
         if let Some(turn) = self.turn.as_mut().filter(|t| t.result.is_none()) {
@@ -1895,7 +1898,7 @@ impl Panel {
                 Err(TryRecvError::Disconnected) => Some(None),
             };
         }
-        let mut changed = false;
+        let (mut changed, mut header) = (false, false);
         let mut drained = true;
         if let Some(events) = &self.events {
             for taken in 0..=MAX_PER_TICK {
@@ -1922,17 +1925,17 @@ impl Panel {
                     AetherEvent::Tasks { tasks } => {
                         if self.pending_tasks != tasks {
                             self.pending_tasks = tasks;
-                            changed = true;
+                            header = true;
                         }
                     }
                     AetherEvent::State { state } => {
-                        changed |= self.state != state;
+                        header |= self.state != state;
                         self.state = state;
                         // A new step («pensando») or the answer («hablando») means the last tool is done, also for the
                         // tools that send no `Tool` of their own (`list_projects`, `memory_status`, …). A tool's own
                         // «investigando» keeps its row.
                         if matches!(state, "pensando" | "hablando") {
-                            changed |= self.using.take().is_some();
+                            header |= self.using.take().is_some();
                             self.tool_started = None;
                         }
                     }
@@ -1940,7 +1943,7 @@ impl Panel {
                     AetherEvent::ToolStart { tool, summary } => {
                         self.tool_started = at.map(|at| (tool.clone(), at));
                         self.using = Some((tool, summary));
-                        changed = true;
+                        header = true;
                     }
                     event => {
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
@@ -1950,14 +1953,14 @@ impl Panel {
                             _ => None,
                         };
                         if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
-                            changed |= self.using.take().is_some();
+                            header |= self.using.take().is_some();
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.scoped_approval = None;
                             self.asking = true;
                             self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
-                            changed |= !self.pending_tasks.is_empty();
+                            header |= !self.pending_tasks.is_empty();
                             self.pending_tasks.clear();
                             self.scoped_approval = None;
                             self.asking = false;
@@ -1988,7 +1991,7 @@ impl Panel {
         if drained {
             changed |= self.finish_turn();
         }
-        changed
+        (changed, header)
     }
 
     /// Joins the turn if `poll` already read its result.

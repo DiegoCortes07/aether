@@ -68,11 +68,11 @@ pub(super) fn save_theme(name: &str) -> io::Result<()> {
 /// The key of the planet's ornaments (planet-ornaments, `universe::Ornaments`): `{"planet": {"heart": true, "name": true}}`.
 const PLANET: &str = "planet";
 
-/// Whether the settings turn on the planet's ornament `name` (`"heart"`, `"name"`): only `true` does; no file, no root,
-/// no such key or any other value leaves it off.
-pub(super) fn saved_ornament(name: &str) -> bool {
-    let Some(root) = root() else { return false };
-    read(&root.join(FILE)).get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false)
+/// Whether the settings turn on each of the planet's ornaments `names` (`"heart"`, `"name"`), in their order, from one
+/// read of the file: only `true` does; no file, no root, no such key or any other value leaves it off.
+pub(super) fn saved_ornaments<const N: usize>(names: [&str; N]) -> [bool; N] {
+    let settings = root().map(|root| read(&root.join(FILE))).unwrap_or_default();
+    names.map(|name| settings.get(PLANET).and_then(|planet| planet.get(name)).and_then(Value::as_bool).unwrap_or(false))
 }
 
 /// Saves the planet's ornament `name` as `on` (`/planet`), keeping the other ornament and every other key of the file;

@@ -173,7 +173,8 @@ pub(super) fn set_ornaments(ornaments: Ornaments) {
 /// At start: the ornaments the settings file turns on (`{"planet": {"heart": true, "name": true}}`), each off when the
 /// file does not say `true` for it.
 pub(super) fn load_saved() {
-    set_ornaments(Ornaments { heart: super::settings::saved_ornament("heart"), name: super::settings::saved_ornament("name") });
+    let [heart, name] = super::settings::saved_ornaments(["heart", "name"]);
+    set_ornaments(Ornaments { heart, name });
 }
 
 /// How the notes say an ornament's state.
