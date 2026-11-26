@@ -25,7 +25,6 @@ use crate::persistence::Memory;
 use crate::store::EventStore;
 use crate::usage::{ClaudeUsageStatus, OauthStatus, UsageStore};
 use crate::{agy_watcher, codex_watcher, collector, pi_watcher, tailer};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -127,7 +126,8 @@ impl Headless {
     pub fn events(&self) -> &EventStore { &self.events }
     pub fn usage(&self) -> &UsageStore { &self.usage }
     pub fn persists(&self) -> bool { self.memory.is_some() }
-    pub fn collector_addr(&self) -> SocketAddr { self.capture.collector.local_addr() }
+    #[cfg(test)]
+    pub fn collector_addr(&self) -> std::net::SocketAddr { self.capture.collector.local_addr() }
 
     /// Read per request, so the reported flag is the one the watchers use; the Claude status is the
     /// collector's latest (`None` until a status line report arrives).

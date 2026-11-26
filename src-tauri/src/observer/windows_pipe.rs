@@ -7,7 +7,7 @@
 //! live handle's owner/DACL metadata. The label is injected: 1..=96 ASCII alphanumeric
 //! or `-` characters (so the full name stays far below the 256-character pipe limit).
 use super::windows_security::{PrivatePipeDescriptor, ProcessIdentity, validate_pipe_metadata};
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{mpsc::RecvTimeoutError, Arc};
 use std::time::{Duration, Instant};
 use std::{ffi::c_void, io, io::{Read, Write}, ptr::null_mut};
@@ -326,8 +326,9 @@ impl LocalPipeEndpoint {
         Ok(())
     }
 
-    /// Borrowed for future unsafe IO only; ownership stays with the endpoint.
-    pub(crate) fn borrowed_handle(&self) -> BorrowedHandle<'_> { self.handle.as_handle() }
+    /// Borrowed for unsafe IO only (today the tests); ownership stays with the endpoint.
+    #[cfg(test)]
+    pub(crate) fn borrowed_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> { self.handle.as_handle() }
 }
 
 #[cfg(test)]

@@ -26,10 +26,12 @@ pub(crate) struct Callbacks {
     pub quota: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
-/// The desktop and future owner receive the very instances shared by both engines.
+/// The terminal client receives the very instances shared by both engines.
 /// This is an assembly seam, not another dispatcher or persistence owner.
 pub(crate) struct Backend {
     pub assistant: Arc<assistant::Assistant>,
+    /// Held so the Jarvis worker lives as long as the backend; nothing reads it since the desktop app was removed.
+    #[allow(dead_code)]
     pub jarvis: Arc<jarvis::Jarvis>,
     pub aether: Arc<aether::Aether>,
 }

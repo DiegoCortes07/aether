@@ -71,6 +71,7 @@ impl Client {
     pub(crate) fn stop(&self) { self.stop.store(true, Ordering::SeqCst); }
 
     /// True once the thread has ended (stopped, or died of a panic); never blocks.
+    #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool { self.thread.as_ref().is_none_or(|t| t.is_finished()) }
 
     /// Signals stop and waits for the thread (bounded, see the module docs). `Err` carries the panic
