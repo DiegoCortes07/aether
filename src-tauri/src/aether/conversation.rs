@@ -157,6 +157,7 @@ impl Aether {
             return Err(format!("no hay ninguna conversación «{}»; /resume las lista", clean(reference, 40)));
         };
         memory.conversation_open(&chosen.id, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        self.drop_backlog();
         self.set_current(&chosen.id);
         let turns = memory.conversation_turns(&chosen.id, SHOWN_TURNS);
         drop(_turn);

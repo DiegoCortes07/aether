@@ -11,6 +11,13 @@ pub struct Reply {
     /// (chat-decision-selector S1b). Never shown as they are: `choices` is what a screen may offer.
     #[serde(deserialize_with = "labels")]
     pub options: Vec<String>,
+    /// Ordered work left over after the calls in this reply.
+    #[serde(deserialize_with = "tasks_list")]
+    pub tasks: Vec<String>,
+}
+
+fn tasks_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    labels(deserializer)
 }
 
 /// Most options a final answer may offer: a screen draws one button each, numbered from 1.
@@ -88,7 +95,7 @@ impl Call {
 pub fn parse_reply(response: &str) -> Reply {
     let payload = crate::assistant::json_payload(response);
     match serde_json::from_str::<Reply>(payload) {
-        Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() => r,
+        Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty() => r,
         _ => Reply { say: response.trim().to_owned(), ..Reply::default() },
     }
 }
@@ -102,20 +109,20 @@ const TOOL_TAGS: &[&str] = &["<tool_call>", "<function_calls>"];
 /// The model answered with a native tool call printed as text instead of the `{"say","calls"}` envelope: DSML markup
 /// anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
 /// any of these is still an answer (`parse_reply` keeps it), and so is a broken object that starts with a key of the
-/// envelope itself (`say`, `calls`, or the `options` of a final answer).
+/// envelope itself (`say`, `calls`, `options`, or `tasks`).
 ///
 /// A reply with no envelope that opens with a tag of the model's own is markup in place of the answer as well
 /// (`opens_with_own_tag`): it is asked again like the rest, never shown.
 pub fn leaked_native_tools(response: &str) -> bool {
     if DSML_MARKERS.iter().any(|m| response.contains(m)) { return true; }
     let payload = crate::assistant::json_payload(response);
-    let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty());
+    let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty());
     if envelope {
         let outside = response.replacen(payload, "", 1);
         return TOOL_TAGS.iter().any(|m| outside.contains(m));
     }
     if TOOL_TAGS.iter().any(|m| response.contains(m)) || opens_with_own_tag(response) { return true; }
-    first_key(response).is_some_and(|key| !["say", "calls", "options"].contains(&key))
+    first_key(response).is_some_and(|key| !["say", "calls", "options", "tasks"].contains(&key))
 }
 
 /// The reply starts with an opening tag (`<notice>`, `<response>`, `<answer lang="es">`): the model wrapped its output

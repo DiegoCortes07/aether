@@ -2,12 +2,22 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
-fn the_chat_header_says_the_state_alone_and_the_engram_reading_sits_in_the_telemetry_bar() {
+fn the_idle_chat_header_is_sky_and_the_engram_reading_stays_in_the_telemetry_bar() {
     let panel = Panel::unavailable("sin backend");
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();
     terminal.draw(|frame| render(frame, frame.area(), &panel)).unwrap();
     let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-    assert!(screen.contains(" en reposo ") && !screen.contains('○') && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
+    let inner = Rect::new(0, 0, 120, 32);
+    let head = universe::layout(inner).head;
+    let mut sky = Buffer::empty(inner);
+    universe::paint_sky(&mut sky, inner);
+    let buf = terminal.backend().buffer();
+    assert!(!screen.contains("en reposo") && !screen.contains('○') && !screen.contains("Engram") && !screen.contains("7437"), "{screen}");
+    for y in head.y..head.bottom() {
+        for x in head.x..head.right() {
+            assert_eq!(buf[(x, y)], sky[(x, y)], "idle header cell ({x}, {y})");
+        }
+    }
     assert_eq!(panel.state_word(), "reposo");
     // The Engram reading is one of the bar's status chips (engram-memory S5: «para el HUD/estado de AETHER»).
     terminal.draw(|frame| crate::tui::render_board_chat(frame, &crate::tui::keys::State::default(), None, None, &Default::default(), Some(&panel))).unwrap();

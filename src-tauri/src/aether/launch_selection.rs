@@ -321,6 +321,7 @@ impl Aether {
         drop(slot);
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(pending) = &taken { self.note_closed("el usuario canceló con Esc", pending); }
+        self.close_backlog();
         true
     }
 

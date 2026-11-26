@@ -2481,6 +2481,170 @@ fn spawns(r: &Rig) -> Vec<String> {
     r.host.log.lock().unwrap().iter().filter(|line| line.starts_with("spawn ")).cloned().collect()
 }
 
+fn chained_start(r: &Rig, program: &str, task: &str) -> String {
+    call("start_agent", serde_json::json!({"program": program, "folder": r.repo(), "task": task}))
+}
+
+fn task_updates(r: &Rig) -> Vec<serde_json::Value> {
+    r.events.lock().unwrap().iter().map(|event| serde_json::to_value(event).unwrap())
+        .filter(|event| event["type"] == "tasks").collect()
+}
+
+fn task_update(tasks: &[&str]) -> serde_json::Value {
+    serde_json::json!({"type": "tasks", "tasks": tasks})
+}
+
+fn confirmation_count(r: &Rig) -> usize {
+    r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count()
+}
+
+#[test]
+fn a_chain_with_one_call_per_confirmation_keeps_the_third_step_and_reports_progress() {
+    let r = rig();
+    let steps = ["crea un agente Codex que ordene los imports", "crea otro Claude que agregue un test"];
+    r.model(&[
+        chained_start(&r, "claude", "revisa el README"),
+        chained_start(&r, "codex", "ordena los imports"),
+        chained_start(&r, "claude", "agrega un test"),
+        DONE.into(),
+    ]);
+    let first = r.aether.say(&format!("crea un agente Claude que revise el README, luego {}, luego {}", steps[0], steps[1])).unwrap().reply;
+    assert!(first.contains("iniciar claude en ") && first.contains("revisa el README"), "{first}");
+    assert_eq!(confirmation_count(&r), 1);
+    assert!(spawns(&r).is_empty());
+    let first_update = task_updates(&r).last().cloned();
+    assert_eq!(r.aether.pending_tasks(), steps);
+
+    let second = r.aether.say("sí").unwrap().reply;
+    assert_eq!(second.split_once("\n\n").map(|(done, _)| done), Some(STARTED), "{second}");
+    assert!(second.contains("iniciar codex en ") && second.contains("ordena los imports"), "{second}");
+    assert_eq!(confirmation_count(&r), 2);
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    let second_update = task_updates(&r).last().cloned();
+    assert_eq!(r.aether.pending_tasks(), [steps[1]]);
+
+    let third = r.aether.say("sí").unwrap().reply;
+    assert_eq!(third.split_once("\n\n").map(|(done, _)| done), Some(STARTED), "{third}");
+    assert!(third.contains("iniciar claude en ") && third.contains("agrega un test"), "{third}");
+    assert_eq!(confirmation_count(&r), 3);
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo()), format!("spawn codex {}", r.repo())]);
+    assert_eq!(task_updates(&r).last(), Some(&task_update(&[])));
+    assert!(r.aether.pending_tasks().is_empty());
+
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo()), format!("spawn codex {}", r.repo()), format!("spawn claude {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 3, "the final confirmation requires no extra model call");
+    assert_eq!(first_update, Some(task_update(&steps)));
+    assert_eq!(second_update, Some(task_update(&steps[1..])));
+    assert_eq!(task_updates(&r).last(), Some(&task_update(&[])));
+    r.aether.stop_all();
+}
+
+#[test]
+fn no_cancels_the_first_action_but_still_runs_the_model_declared_next_task() {
+    let r = rig();
+    let next_task = "crea un agente Codex para ordenar los imports";
+    r.model(&[
+        serde_json::json!({"calls": [{"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "revisa el README"}}], "tasks": [next_task]}).to_string(),
+        chained_start(&r, "codex", "ordena los imports"),
+        DONE.into(),
+    ]);
+    let first = r.aether.say("crea un agente Claude que revise el README y otro Codex para ordenar los imports").unwrap().reply;
+    assert!(first.contains("iniciar claude en ") && first.contains("revisa el README"), "{first}");
+    let waiting = task_updates(&r).last().cloned();
+    let reply = r.aether.say("no").unwrap().reply;
+    assert_eq!(reply.split_once("\n\n").map(|(done, _)| done), Some("Cancelado. No hice nada."), "{reply}");
+    assert!(reply.contains("iniciar codex en ") && reply.contains("ordena los imports"), "{reply}");
+    assert!(spawns(&r).is_empty(), "the cancelled start did not run and the next still needs approval");
+    assert_eq!(confirmation_count(&r), 2);
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(spawns(&r), [format!("spawn codex {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2);
+    assert_eq!(waiting, Some(task_update(&[next_task])));
+    assert_eq!(task_updates(&r).last(), Some(&task_update(&[])));
+    r.aether.stop_all();
+}
+
+#[test]
+fn stopping_after_an_action_without_a_confirmation_nudges_the_model_once() {
+    let r = rig();
+    for session in ["fixture-uno", "fixture-dos"] {
+        r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, session, 5, crate::model::Kind::Prompt));
+    }
+    r.model(&[
+        call("hide_agent", serde_json::json!({"session": "fixture-uno"})),
+        r#"{"say":"Oculté el primer agente."}"#.into(),
+        call("hide_agent", serde_json::json!({"session": "fixture-dos"})),
+        DONE.into(),
+    ]);
+    let reply = r.aether.say("oculta el agente fixture-uno, luego oculta el agente fixture-dos").unwrap().reply;
+    assert_eq!(reply, "Listo.");
+    assert!(r.memory.is_agent_hidden("fixture-uno") && r.memory.is_agent_hidden("fixture-dos"));
+    assert_eq!(confirmation_count(&r), 0);
+    let prompts = r.script.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert!(!prompts[1].contains("Quedan tareas pendientes de la petición del usuario"));
+    assert!(prompts[2].contains("[AETHER] Quedan tareas pendientes de la petición del usuario: oculta el agente fixture-dos. Continúa ahora con la siguiente en orden."));
+}
+
+#[test]
+fn cancelling_the_turn_or_the_launch_picker_publishes_an_empty_queue_once() {
+    for picker in [false, true] {
+        let r = rig();
+        if picker { r.aether.enable_launch_selection(); }
+        r.model(&[two_agents(&r), DONE.into()]);
+        r.aether.say(TWO_AGENTS).unwrap();
+        let before = task_updates(&r);
+        if picker {
+            let view = r.aether.launch_selection().expect("the first start opens a picker");
+            assert!(r.aether.cancel_launch_selection(&view.id));
+            assert!(r.aether.launch_selection().is_none());
+            assert!(!r.aether.cancel_launch_selection(&view.id));
+        } else {
+            assert_eq!(r.aether.cancel_turn(), "pending");
+            assert_eq!(r.aether.cancel_turn(), "idle");
+        }
+        assert!(before.last().is_some_and(|update| update["tasks"].as_array().is_some_and(|tasks| tasks.len() == 1)), "picker={picker}: {before:?}");
+        assert_eq!(task_updates(&r)[before.len()..], [task_update(&[])], "picker={picker}");
+        assert_eq!(r.aether.say("sí").unwrap().reply, "Listo.");
+        assert!(spawns(&r).is_empty() && r.host.launches.lock().unwrap().is_empty());
+        assert_eq!(confirmation_count(&r), if picker { 0 } else { 1 }, "the queued action never got a card");
+        assert_eq!(task_updates(&r).len(), before.len() + 1, "no duplicate empty update");
+    }
+}
+
+#[test]
+fn a_dangerous_continued_step_needs_its_own_typed_radar_authorization() {
+    let r = rig();
+    let outside = temp_repo();
+    let folder = outside.root.to_string_lossy();
+    let original_roots = r.aether.roots();
+    let audited_folder = || r.memory.audit_list(20).iter().any(|entry| entry.action_kind == "aether_root_add" && entry.execution_status == "ok" && entry.payload.contains(&*folder));
+    r.model(&[
+        chained_start(&r, "claude", "revisa el README"),
+        call("add_root", serde_json::json!({"path": &*folder})),
+        DONE.into(),
+    ]);
+    let first = r.aether.say(&format!("crea un agente Claude que revise el README, luego añade {folder} como carpeta raíz de trabajo")).unwrap().reply;
+    assert!(first.contains("iniciar claude en "), "{first}");
+    assert!(spawns(&r).is_empty());
+    assert_eq!(confirmation_count(&r), 1);
+    let second = r.aether.say("sí").unwrap().reply;
+    assert_eq!(second.split_once("\n\n").map(|(done, _)| done), Some(STARTED), "{second}");
+    assert!(second.contains("⚠ Esto es peligroso") && second.contains("carpeta raíz de trabajo"), "{second}");
+    assert_eq!(confirmation_count(&r), 2);
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"));
+    assert!(r.aether.say_with("AUTORIZO PELIGRO", true).unwrap().reply.starts_with("Por seguridad"));
+    assert_eq!(r.aether.roots(), original_roots);
+    assert!(!audited_folder());
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Añadí "));
+    assert_eq!(r.aether.roots().len(), original_roots.len() + 1);
+    assert!(audited_folder());
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2);
+    r.aether.stop_all();
+}
+
 #[test]
 fn two_agents_asked_in_one_reply_both_start_each_after_its_own_yes() {
     let r = rig();
@@ -2505,6 +2669,20 @@ fn two_agents_asked_in_one_reply_both_start_each_after_its_own_yes() {
     let typed = |line: &str| r.host.log.lock().unwrap().iter().filter(|l| l.as_str() == line).count();
     assert!(wait_for(|| typed("n1:revisa el README") == 1 && typed("n2:ordena los imports") == 1), "{:?}", r.host.log.lock().unwrap());
     assert!(wait_for(|| r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count() == 2));
+    r.aether.stop_all();
+}
+
+#[test]
+fn two_calls_covering_two_explicit_clauses_do_not_create_synthetic_work() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say("crea un agente Claude para revisar el README, luego crea uno Codex para ordenar los imports").unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1, "only the queued call is pending");
+    assert!(r.aether.say("sí").unwrap().reply.contains("Siguiente encargo (2 de 2)"));
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo()), format!("spawn codex {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    assert!(r.aether.pending_tasks().is_empty());
     r.aether.stop_all();
 }
 
@@ -2785,6 +2963,86 @@ fn a_no_to_the_folder_or_a_failed_action_gives_the_model_no_continuation() {
     let reply = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
     assert!(reply.starts_with("Pasó más de un minuto"), "{reply}");
     assert_eq!(r.script.prompts.lock().unwrap().len(), before, "an expiry is not a yes that ran");
+}
+
+#[test]
+fn read_only_first_step_then_confirmation_does_not_repeat_the_confirmed_step() {
+    let r = rig();
+    r.model(&[
+        call("git_status", serde_json::json!({"folder": r.repo()})),
+        chained_start(&r, "claude", "agrega un test"),
+        DONE.into(),
+    ]);
+    let first = r.aether.say("revisa el estado del repo, luego crea un agente Claude que agregue un test").unwrap().reply;
+    assert!(first.contains("iniciar claude en ") && first.contains("agrega un test"), "{first}");
+    assert!(r.aether.pending_tasks().is_empty(), "the step awaiting confirmation must not remain in pending_tasks: {:?}", r.aether.pending_tasks());
+
+    let second = r.aether.say("sí").unwrap().reply;
+    assert_eq!(second, STARTED, "no extra continuation or false pending note after the final step");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2, "no third model call after confirming the last step");
+    r.aether.stop_all();
+}
+
+#[test]
+fn read_only_first_step_still_nudges_remaining_action_step() {
+    let r = rig();
+    r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "fixture-uno", 5, crate::model::Kind::Prompt));
+    r.model(&[
+        call("git_status", serde_json::json!({"folder": r.repo()})),
+        r#"{"say":"Estado revisado.","calls":[]}"#.into(),
+        call("hide_agent", serde_json::json!({"session": "fixture-uno"})),
+        DONE.into(),
+    ]);
+    let reply = r.aether.say("revisa el estado del repo, luego oculta el agente fixture-uno").unwrap().reply;
+    assert!(reply.starts_with("Listo.") && !reply.contains("Quedó pendiente"), "{reply}");
+    assert!(r.memory.is_agent_hidden("fixture-uno"));
+    let prompts = r.script.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[2].contains("[AETHER] Quedan tareas pendientes de la petición del usuario: oculta el agente fixture-uno. Continúa ahora con la siguiente en orden."));
+}
+
+#[test]
+fn model_declared_tasks_on_continuation_do_not_duplicate_remaining_steps() {
+    let r = rig();
+    r.model(&[
+        serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "paso 1"}}],
+            "tasks": ["crea un agente Codex para paso 2", "crea un agente Claude para paso 3"]
+        }).to_string(),
+        serde_json::json!({
+            "calls": [{"tool": "start_agent", "args": {"program": "codex", "folder": r.repo(), "task": "paso 2"}}],
+            "tasks": ["crear agente Claude para el paso 3"]
+        }).to_string(),
+        chained_start(&r, "claude", "paso 3"),
+        DONE.into(),
+    ]);
+    r.aether.say("crea un agente Claude para paso 1, luego Codex para paso 2, luego Claude para paso 3").unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 2);
+
+    r.aether.say("sí").unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1, "rephrased tasks on continuation must replace, not duplicate: {:?}", r.aether.pending_tasks());
+
+    r.aether.say("sí").unwrap();
+    assert!(r.aether.pending_tasks().is_empty(), "last confirmation leaves no phantom duplicate: {:?}", r.aether.pending_tasks());
+
+    assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 3, "no fourth model call");
+    r.aether.stop_all();
+}
+
+#[test]
+fn turning_plan_mode_on_clears_pending_tasks_and_backlog() {
+    let r = rig();
+    r.model(&[two_agents(&r), DONE.into()]);
+    r.aether.say(TWO_AGENTS).unwrap();
+    assert_eq!(r.aether.pending_tasks().len(), 1);
+
+    let before = task_updates(&r).len();
+    r.aether.set_plan_mode(true);
+    assert!(r.aether.pending_tasks().is_empty(), "plan mode withdraws pending question and its pending tasks");
+    assert_eq!(task_updates(&r)[before..], [task_update(&[])]);
+    r.aether.stop_all();
 }
 
 

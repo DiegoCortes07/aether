@@ -10,9 +10,44 @@ fn call(tool: &str, task: &str) -> Call { Call { tool: tool.into(), args: json!(
 fn asking() -> Call { call("add_root", "") }
 
 #[test]
+fn splits_only_explicitly_sequenced_requests_in_order() {
+    use super::backlog::split_chained_request;
+
+    assert_eq!(split_chained_request("elimina esto, luego haz esto, luego mergea esto, luego crea un agente en x proyecto"),
+        ["elimina esto", "haz esto", "mergea esto", "crea un agente en x proyecto"]);
+    assert_eq!(split_chained_request("abre el repo y después revisa el README; a continuación corre los tests, por último resume"),
+        ["abre el repo", "revisa el README", "corre los tests", "resume"]);
+    assert_eq!(split_chained_request("open the repo, then check the README, after that run tests, finally summarize"),
+        ["open the repo", "check the README", "run tests", "summarize"]);
+    for request in ["1) revisa el README 2) corre los tests", "1. revisa el README\n2. corre los tests"] {
+        assert_eq!(split_chained_request(request), ["revisa el README", "corre los tests"], "{request}");
+    }
+    for request in ["crea un agente que revise el README", "crea 2 agentes en el repo, cada uno con su trabajo",
+        "lanza una misión en ese otro repo", "crea un agente con la tarea «lee esto, luego corrige aquello»", "recuérdame esto después de comer"] {
+        assert!(split_chained_request(request).len() <= 1, "{request}");
+    }
+}
+
+#[test]
+fn model_tasks_are_optional_and_do_not_invalidate_the_reply() {
+    use super::protocol::{leaked_native_tools, parse_reply};
+    for invalid in [json!(null), json!(42), json!({"unexpected": true})] {
+        let raw = json!({"say": "Listo.", "tasks": invalid}).to_string();
+        let reply = parse_reply(&raw);
+        assert_eq!(reply.say, "Listo.");
+        assert!(reply.tasks.is_empty());
+        assert!(!leaked_native_tools(&raw));
+    }
+    let raw = r#"{"tasks":["paso dos",false,"paso tres"]}"#;
+    assert_eq!(parse_reply(raw).tasks, ["paso dos", "paso tres"]);
+    assert!(!leaked_native_tools(raw));
+    assert!(!leaked_native_tools(r#"{"tasks":"#));
+}
+
+#[test]
 fn it_keeps_the_action_calls_in_order_and_numbers_them_after_the_one_that_asked() {
     let later = [call("read_file", ""), call("start_agent", "uno"), call("git_status", ""), call("message_agent", "dos")];
-    let mut backlog = Backlog::after_ask("la petición", Some("codex-only"), &asking(), &later, &[]).expect("two actions wait");
+    let mut backlog = Backlog::after_ask("la petición", Some("codex-only"), &asking(), &later, &[], &[]).expect("two actions wait");
     assert_eq!((backlog.request.as_str(), backlog.profile.as_deref()), ("la petición", Some("codex-only")));
     let (first, place, total) = backlog.next().unwrap();
     assert_eq!((first.tool.as_str(), first.text("task").as_str(), place, total), ("start_agent", "uno", 2, 3), "the read-only calls are not queued");
@@ -23,22 +58,22 @@ fn it_keeps_the_action_calls_in_order_and_numbers_them_after_the_one_that_asked(
 
 #[test]
 fn a_reply_that_leaves_nothing_to_do_keeps_no_backlog() {
-    assert!(Backlog::after_ask("x", None, &asking(), &[], &[]).is_none());
-    assert!(Backlog::after_ask("x", None, &asking(), &[call("read_file", ""), call("search", "")], &[]).is_none(), "only reads came after");
+    assert!(Backlog::after_ask("x", None, &asking(), &[], &[], &[]).is_none());
+    assert!(Backlog::after_ask("x", None, &asking(), &[call("read_file", ""), call("search", "")], &[], &[]).is_none(), "only reads came after");
     let blocked = [("start_agent".to_owned(), "Bloqueado por seguridad: toca credenciales".to_owned())];
-    assert!(Backlog::after_ask("x", None, &asking(), &[], &blocked).is_none(), "a security block is never something to go back to");
+    assert!(Backlog::after_ask("x", None, &asking(), &[], &blocked, &[]).is_none(), "a security block is never something to go back to");
     let refused = [("dispatch_mission".to_owned(), "esa carpeta no está dentro de tus raíces de trabajo".to_owned())];
-    let backlog = Backlog::after_ask("x", None, &asking(), &[], &refused).expect("a refused action waits");
+    let backlog = Backlog::after_ask("x", None, &asking(), &[], &refused, &[]).expect("a refused action waits");
     assert_eq!(backlog.refused, refused);
     assert!(!backlog.has_calls() && backlog.unfinished());
     // The tool that asks got past what it was refused for earlier in the turn: nothing of it is left to go back to.
-    assert!(Backlog::after_ask("x", None, &call("dispatch_mission", "agrega un test"), &[], &refused).is_none());
+    assert!(Backlog::after_ask("x", None, &call("dispatch_mission", "agrega un test"), &[], &refused, &[]).is_none());
 }
 
 #[test]
 fn calls_past_the_cap_are_not_queued_and_the_model_is_told_about_them() {
     let later: Vec<Call> = (0..MAX_QUEUED + 2).map(|n| call("start_agent", &format!("tarea {n}"))).collect();
-    let mut backlog = Backlog::after_ask("x", None, &asking(), &later, &[]).unwrap();
+    let mut backlog = Backlog::after_ask("x", None, &asking(), &later, &[], &[]).unwrap();
     assert!(backlog.unfinished() && backlog.refused.is_empty());
     let mut places = Vec::new();
     while let Some((queued, place, total)) = backlog.next() {
@@ -58,7 +93,7 @@ fn calls_past_the_cap_are_not_queued_and_the_model_is_told_about_them() {
 #[test]
 fn the_refused_list_follows_what_the_queued_calls_did() {
     let refused = [("dispatch_mission".to_owned(), "fuera de las raíces".to_owned())];
-    let mut backlog = Backlog::after_ask("x", None, &asking(), &[call("start_agent", "uno")], &refused).unwrap();
+    let mut backlog = Backlog::after_ask("x", None, &asking(), &[call("start_agent", "uno")], &refused, &[]).unwrap();
     backlog.record("start_agent", "refused: no hay terminales");
     assert_eq!(backlog.refused.len(), 2);
     backlog.record("dispatch_mission", "Creé el worktree");
@@ -73,7 +108,7 @@ fn the_refused_list_follows_what_the_queued_calls_did() {
 #[test]
 fn the_notes_for_the_model_name_every_task_left_and_why_one_was_refused() {
     let refused = [("dispatch_mission".to_owned(), "esa carpeta no está dentro de tus raíces de trabajo.".to_owned())];
-    let backlog = Backlog::after_ask("crea dos agentes", None, &asking(), &[call("start_agent", "ordena los imports"), call("message_agent", "avisa al otro")], &refused).unwrap();
+    let backlog = Backlog::after_ask("crea dos agentes", None, &asking(), &[call("start_agent", "ordena los imports"), call("message_agent", "avisa al otro")], &refused, &[]).unwrap();
     let left = backlog.left_note().unwrap();
     assert!(left.contains("«crea dos agentes»") && left.contains("start_agent") && left.contains("ordena los imports")
         && left.contains("message_agent") && left.contains("avisa al otro") && left.contains("dispatch_mission (se rechazó: esa carpeta"), "{left}");

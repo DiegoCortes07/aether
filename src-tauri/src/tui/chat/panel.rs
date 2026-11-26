@@ -175,6 +175,7 @@ const STATE_IDLE: &str = "reposo";
 const STATE_HEARD: &str = "escuchando";
 /// How long one frame of the live row of a running turn lasts. The loop ticks every 250 ms too, so no frame is skipped.
 const FRAME: Duration = Duration::from_millis(250);
+const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
 pub(in crate::tui) trait Engine: Send + Sync + 'static {
@@ -454,6 +455,7 @@ pub(in crate::tui) struct Panel {
     state: &'static str,
     memory_state: &'static str,
     note: Option<String>,
+    note_expires: Option<(Instant, String)>,
     /// The frame of the live row the next draw shows (`animate`); 0 when a turn starts.
     frame: usize,
     /// Explicit cancellation was requested and the turn has not ended yet.
@@ -491,6 +493,8 @@ pub(in crate::tui) struct Panel {
     quota: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// Messages Enter queued while a turn ran (S14), oldest first.
     queue: VecDeque<Queued>,
+    /// Tasks still pending in the engine, in execution order.
+    pending_tasks: Vec<String>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
     scoped_approval: Option<String>,
@@ -540,7 +544,7 @@ impl Panel {
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1296,7 +1300,21 @@ impl Panel {
 
     /// A note from the terminal itself (tui-five-adjustments S5: what a copy or a paste did), shown like a command's answer.
     pub(in crate::tui) fn tell(&mut self, note: String) {
+        self.note_expires = None;
         self.note = Some(note);
+    }
+
+    pub(in crate::tui) fn tell_transient(&mut self, note: String) {
+        self.note_expires = Some((Instant::now() + CLIPBOARD_NOTE_TTL, note.clone()));
+        self.note = Some(note);
+    }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn set_note_age(&mut self, age: Duration) {
+        if let Some((expires, _)) = self.note_expires.as_mut() {
+            let end = Instant::now() + CLIPBOARD_NOTE_TTL;
+            *expires = end.checked_sub(age).unwrap_or_else(Instant::now);
+        }
     }
 
     /// `/key <other>` or `/key` alone: a fixed refusal; nothing is written.
@@ -1361,7 +1379,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// For a session that has nothing to build the chat from.
@@ -1412,14 +1430,24 @@ impl Panel {
         self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
     }
 
-    /// Moves the live row of a running turn to the frame the clock is at. True when that frame is not the one last shown,
-    /// so a turn repaints four times a second and a panel at rest never does. Separate from `poll`, which reports events only.
+    /// Advances the live rows and expires a temporary note. True when either needs a redraw; separate from event polling.
     pub(in crate::tui) fn animate(&mut self) -> bool {
         // A running `!` line has a live row of its own (S14), whether or not a turn runs.
         let shell = self.animate_shell();
-        let Some(turn) = &self.turn else { return shell };
+        let mut expired = false;
+        if let Some((deadline, timed_note)) = self.note_expires.as_ref() {
+            // Legacy command handlers can replace the text directly. Their note has no deadline.
+            if self.note.as_ref() != Some(timed_note) {
+                self.note_expires = None;
+            } else if Instant::now() >= *deadline {
+                self.note_expires = None;
+                self.note = None;
+                expired = true;
+            }
+        }
+        let Some(turn) = &self.turn else { return shell || expired };
         let frame = (turn.started.elapsed().as_millis() / FRAME.as_millis()) as usize;
-        (std::mem::replace(&mut self.frame, frame) != frame) || shell
+        (std::mem::replace(&mut self.frame, frame) != frame) || shell || expired
     }
 
     /// Puts the live row at `frame` without waiting for the clock.
@@ -1626,6 +1654,11 @@ impl Panel {
         self.queue.iter().map(|q| q.text.as_str()).collect()
     }
 
+    /// Engine tasks come first, then the follow-up messages waiting to start a turn.
+    pub(in crate::tui) fn pending_tasks(&self) -> Vec<String> {
+        self.pending_tasks.iter().cloned().chain(self.queue.iter().map(|queued| queued.text.clone())).collect()
+    }
+
     /// How many messages wait in the queue (S14).
     pub(in crate::tui) fn queue_len(&self) -> usize {
         self.queue.len()
@@ -1745,9 +1778,11 @@ impl Panel {
             }
         } else if self.scoped_approval.take().is_some() {
             let expired = self.question.is_some_and(|q| crate::collector::now_ms() > q.expires_at);
+            let cleared_tasks = expired && !self.pending_tasks.is_empty();
+            if expired { self.pending_tasks.clear(); }
             self.asking = false;
             self.question = None;
-            return self.log.set_card(if expired { Card::Expired } else { Card::Closed });
+            return self.log.set_card(if expired { Card::Expired } else { Card::Closed }) || cleared_tasks;
         }
         false
     }
@@ -1759,12 +1794,15 @@ impl Panel {
     fn sync_question(&mut self) -> bool {
         let Some(asked) = self.question.filter(|_| self.turn.is_none()) else { return false };
         let live = self.engine.as_ref().is_some_and(|e| e.question_expires().is_some());
+        let mut cleared_tasks = false;
         let card = if live {
             self.asking = true;
             Card::Keys
         } else if crate::collector::now_ms() > asked.expires_at {
             self.asking = false;
             self.question = None;
+            cleared_tasks = !self.pending_tasks.is_empty();
+            self.pending_tasks.clear();
             Card::Expired
         } else if self.asking {
             Card::Ask
@@ -1772,7 +1810,7 @@ impl Panel {
             self.question = None;
             Card::Closed
         };
-        let changed = self.log.set_card(card);
+        let changed = self.log.set_card(card) || cleared_tasks;
         if changed {
             self.rendered.take();
         }
@@ -1875,6 +1913,12 @@ impl Panel {
                     Err(_) => break,
                 };
                 match event {
+                    AetherEvent::Tasks { tasks } => {
+                        if self.pending_tasks != tasks {
+                            self.pending_tasks = tasks;
+                            changed = true;
+                        }
+                    }
                     AetherEvent::State { state } => {
                         changed |= self.state != state;
                         self.state = state;
@@ -1907,6 +1951,8 @@ impl Panel {
                             self.asking = true;
                             self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
+                            changed |= !self.pending_tasks.is_empty();
+                            self.pending_tasks.clear();
                             self.scoped_approval = None;
                             self.asking = false;
                             self.question = None;
@@ -1946,6 +1992,7 @@ impl Panel {
             let _ = turn.handle.join();
         }
         self.note = None;
+        self.note_expires = None;
         self.cancelling = false;
         self.using = None;
         self.refresh_engine_view();
@@ -1965,7 +2012,10 @@ impl Panel {
                         if !self.watch.add(id.clone(), list.as_deref()) { self.note = Some(format!("Ya vigilas t-{id}.")); }
                     }
                     Some(Effect::Profile(name)) => self.profile = Some(name),
-                    Some(Effect::Switched(turns)) => self.show_turns(&turns),
+                    Some(Effect::Switched(turns)) => {
+                        self.pending_tasks.clear();
+                        self.show_turns(&turns);
+                    }
                     Some(Effect::Undone(removed, restored)) => self.drop_exchange(&removed, &restored),
                     None => {}
                 }
