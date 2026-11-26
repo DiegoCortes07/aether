@@ -1,5 +1,5 @@
 //! End-to-end checks of the persistent terminal host through the real launch path:
-//! the client copies the built `agent-radar.exe` into a temporary base directory and
+//! the client copies the built `aether-tui.exe` into a temporary base directory and
 //! starts that copy with `--terminal-host`. Only the test-only `test-shell` program is
 //! used; nothing touches the user's real terminal-host directory.
 #![cfg(windows)]
@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const EXE: &str = env!("CARGO_BIN_EXE_agent-radar");
+const EXE: &str = env!("CARGO_BIN_EXE_aether-tui");
 
 type Events = Arc<Mutex<Vec<TermEvent>>>;
 

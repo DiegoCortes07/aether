@@ -1,16 +1,13 @@
 {
   "name": "aether",
   "version": "1.0.0",
-  "description": "Aether: Centro de mando de escritorio y orquestador Jarvis residente para agentes de programación con IA (Claude Code, OpenAI Codex, OpenCode, Antigravity CLI)",
+  "description": "Aether: Centro de mando en terminal y orquestador Jarvis residente para agentes de programación con IA (Claude Code, OpenAI Codex, OpenCode, Antigravity CLI)",
   "main": "index.js",
   "directories": {
     "doc": "docs"
   },
   "scripts": {
-    "build:desktop": "powershell -ExecutionPolicy Bypass -File ./scripts/build-desktop.ps1",
-    "test": "node --test ui/*.test.cjs scripts/aether-profile-extension.test.cjs scripts/verify.test.mjs",
-    "smoke:app": "node scripts/smoke-app.mjs",
-    "test:smoke": "node --test scripts/smoke-app.test.mjs"
+    "test": "node --test scripts/aether-profile-extension.test.cjs scripts/verify.test.mjs"
   },
   "repository": {
     "type": "git",
@@ -25,7 +22,7 @@
     "codex",
     "opencode",
     "antigravity",
-    "tauri",
+    "tui",
     "rust"
   ],
   "author": "",

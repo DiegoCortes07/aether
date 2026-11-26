@@ -3,13 +3,13 @@
 //! one short prompt of the user's own subscription.
 //!
 //! ```text
-//! cargo build --bin agent-radar
+//! cargo build --bin aether-tui
 //! AETHER_LIVE_AGENT=gentle-shell cargo test --lib -- --ignored --nocapture first_task_live
 //! ```
 //!
 //! `AETHER_LIVE_AGENT` is `gentle-shell` (default), `claude` or `codex`; `AETHER_LIVE_CWD` is the folder the agent
 //! starts in (default: a new empty one); `AETHER_LIVE_TASK` is the prompt (default: a one-word answer); `AETHER_LIVE_HOST_EXE` is a build of Radar that understands
-//! `--terminal-host` (default: `target/debug/agent-radar.exe`, then `target/release`).
+//! `--terminal-host` (default: `target/debug/aether-tui.exe`, then `target/release`).
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,8 +52,8 @@ impl Terminals for Live {
 fn host_exe() -> PathBuf {
     if let Ok(exe) = std::env::var("AETHER_LIVE_HOST_EXE") { return PathBuf::from(exe); }
     let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-    ["debug", "release"].iter().map(|profile| target.join(profile).join("agent-radar.exe")).find(|exe| exe.is_file())
-        .expect("build Radar first (cargo build --bin agent-radar) or set AETHER_LIVE_HOST_EXE")
+    ["debug", "release"].iter().map(|profile| target.join(profile).join("aether-tui.exe")).find(|exe| exe.is_file())
+        .expect("build the terminal client first (cargo build --bin aether-tui) or set AETHER_LIVE_HOST_EXE")
 }
 
 #[test]

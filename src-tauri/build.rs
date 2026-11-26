@@ -12,5 +12,4 @@ fn main() {
     // running host's before a launch, so a host left from another build never starts a session its own old way.
     let terminal = digest::of_tree(&src.join("terminal")).expect("hash src/terminal for the host build id");
     println!("cargo:rustc-env=AETHER_TERMINAL_BUILD_ID={terminal}");
-    tauri_build::build()
 }

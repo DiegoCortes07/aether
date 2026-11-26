@@ -3,7 +3,7 @@
 //! machine and spends one short prompt of the user's own subscription.
 //!
 //! ```text
-//! cargo build --bin agent-radar
+//! cargo build --bin aether-tui
 //! AETHER_LIVE_AGENT=claude AETHER_LIVE_CWD=<a folder the agent already trusts> cargo test --lib -- --ignored --nocapture message_live
 //! ```
 //!
@@ -11,7 +11,7 @@
 //! agent starts in (default: a new empty one, where most agents first ask whether the folder is trusted and the run
 //! stops there); `AETHER_LIVE_ATTACHED=1` keeps a client attached to the terminal, as an open terminal screen does;
 //! `AETHER_LIVE_HOST_EXE` is a build of Radar that understands `--terminal-host` (default:
-//! `target/debug/agent-radar.exe`, then `target/release`).
+//! `target/debug/aether-tui.exe`, then `target/release`).
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,8 +38,8 @@ impl Terminals for Live {
 fn host_exe() -> PathBuf {
     if let Ok(exe) = std::env::var("AETHER_LIVE_HOST_EXE") { return PathBuf::from(exe); }
     let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
-    ["debug", "release"].iter().map(|profile| target.join(profile).join("agent-radar.exe")).find(|exe| exe.is_file())
-        .expect("build Radar first (cargo build --bin agent-radar) or set AETHER_LIVE_HOST_EXE")
+    ["debug", "release"].iter().map(|profile| target.join(profile).join("aether-tui.exe")).find(|exe| exe.is_file())
+        .expect("build the terminal client first (cargo build --bin aether-tui) or set AETHER_LIVE_HOST_EXE")
 }
 
 /// The sum the agent is asked for: its digits are nowhere in the message, so they show only in an answer.

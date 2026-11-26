@@ -1,28 +1,21 @@
 [package]
 name = "agent-radar"
 version = "0.1.0"
-description = "Real-time desktop view of AI coding agent activity"
+description = "Real-time terminal view of AI coding agent activity"
 edition = "2021"
-# More than one binary exists (aether-observer); keep `cargo run` / Tauri on the desktop app.
-default-run = "agent-radar"
+# More than one binary exists (aether-observer, agent-radar-history); `cargo run` starts the terminal client.
+default-run = "aether-tui"
 
 [lib]
 name = "agent_radar_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Only the binaries of this package link the library (the staticlib/cdylib kinds served the removed Tauri app).
+crate-type = ["rlib"]
 
 [[bin]]
 name = "agent-radar-history"
 path = "src/bin/history.rs"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-# Residency (Step 1): the tray, native notifications, one instance and the optional login start are used from Rust only.
-tauri-plugin-single-instance = "2"
-tauri-plugin-notification = "2"
-tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny_http = "0.12"
@@ -36,7 +29,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 crossterm = "0.29"
 # The screen model of a hosted terminal attached inside the TUI (src/tui/terminal_view/): cells, colours, scrollback.
 vt100 = "0.18"
-# A copied image pasted into the TUI's input is saved as a PNG (src/tui/clipboard/dib.rs); already in the lock through tauri.
+# A copied image pasted into the TUI's input is saved as a PNG (src/tui/clipboard/dib.rs).
 png = "0.18"
 # The generic worktree status and integration tool (crates/aether-worktrees): a mission's report says whether its branch
 # is ready to integrate with the same facts `aether-worktrees status` reads.

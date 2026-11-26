@@ -62,63 +62,62 @@ fn piped_stdin_also_refuses_and_prints_nothing_on_stdout() {
     assert_eq!(err, REFUSAL);
 }
 
-/// `aether-tui --observer ...` must be the observer entry, not the TUI: identical to `agent-radar --observer`.
+/// `aether-tui --observer ...` must be the observer entry, not the TUI: identical to the `aether-observer` binary.
 #[cfg(windows)]
 mod helper_dispatch {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::process::{Command, Stdio};
 
-    fn run(exe: &str, args: &[OsString]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
-        let o = Command::new(exe).arg("--observer").args(args).stdin(Stdio::null())
-            .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
+    fn run(mut command: Command, args: &[OsString]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+        let o = command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
         (o.status.code(), o.stdout, o.stderr)
     }
 
-    fn same_as_desktop(args: Vec<OsString>) -> (Option<i32>, Vec<u8>, Vec<u8>) {
-        let tui = run(env!("CARGO_BIN_EXE_aether-tui"), &args);
-        let desktop = run(env!("CARGO_BIN_EXE_agent-radar"), &args);
-        assert_eq!(tui, desktop, "args {args:?}");
+    fn same_as_observer(args: Vec<OsString>) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+        let mut tui = Command::new(env!("CARGO_BIN_EXE_aether-tui"));
+        tui.arg("--observer");
+        let tui = run(tui, &args);
+        let observer = run(Command::new(env!("CARGO_BIN_EXE_aether-observer")), &args);
+        assert_eq!(tui, observer, "args {args:?}");
         tui
     }
 
     #[test]
-    fn observer_without_args_matches_desktop() {
-        assert_ne!(same_as_desktop(vec![]).2, super::REFUSAL);
+    fn observer_without_args_matches_the_observer_binary() {
+        assert_ne!(same_as_observer(vec![]).2, super::REFUSAL);
     }
 
     #[test]
-    fn observer_relative_root_matches_desktop() {
-        let r = same_as_desktop(vec!["--data-root".into(), "relative".into()]);
+    fn observer_relative_root_matches_the_observer_binary() {
+        let r = same_as_observer(vec!["--data-root".into(), "relative".into()]);
         assert_eq!(r.0, Some(2));
     }
 
     #[test]
-    fn observer_lone_surrogate_relative_root_matches_desktop() {
+    fn observer_lone_surrogate_relative_root_matches_the_observer_binary() {
         let v = OsString::from_wide(&['r' as u16, 0xD800, 'x' as u16]);
-        let r = same_as_desktop(vec!["--data-root".into(), v]);
+        let r = same_as_observer(vec!["--data-root".into(), v]);
         assert_eq!(r.0, Some(2));
     }
 
     #[test]
-    fn observer_missing_absolute_root_matches_desktop() {
+    fn observer_missing_absolute_root_matches_the_observer_binary() {
         let missing = std::env::temp_dir().join(format!("t8f-missing-{}", std::process::id())).join("none");
-        let r = same_as_desktop(vec!["--data-root".into(), missing.clone().into_os_string()]);
+        let r = same_as_observer(vec!["--data-root".into(), missing.clone().into_os_string()]);
         assert_eq!(r.0, Some(1));
         assert!(!missing.exists());
     }
 }
 
 /// `--terminal-host` has no early-exit path (it would start a real host in the user's base dir), so the
-/// dispatch is pinned structurally: both binaries call the one shared function before their normal entry.
+/// dispatch is pinned structurally: the client binary calls the one shared function before its normal entry.
 #[test]
-fn both_binaries_use_the_shared_dispatch_before_their_entry() {
+fn the_client_binary_uses_the_shared_dispatch_before_its_entry() {
     let tui = include_str!("../src/bin/aether-tui.rs");
-    let desktop = include_str!("../src/main.rs");
     let lib = include_str!("../src/lib.rs");
     let at = |s: &str, p: &str| s.find(p).unwrap_or_else(|| panic!("missing {p}"));
     assert!(at(tui, "dispatch_helper(") < at(tui, "run_tui()"));
-    assert!(at(desktop, "dispatch_helper(") < at(desktop, "agent_radar_lib::run()"));
     let f = &lib[at(lib, "pub fn dispatch_helper")..];
     assert!(at(f, "terminal::HOST_FLAG") < at(f, "OBSERVER_FLAG"));
     assert!(f.contains("terminal::host::main()"));

@@ -356,8 +356,6 @@ impl Notifier {
 
 mod events;
 pub use events::{agent_key, coverage, quota_notices, Coverage, Support, TurnTracker, FRESH_MS, QUOTA_FRESH_MS, QUOTA_RED_PERCENT, RELEVANT_MS};
-mod surface;
-pub use surface::TauriSurface;
 
 #[cfg(test)]
 mod tests;
