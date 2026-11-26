@@ -53,6 +53,28 @@ fn without_a_data_root_nothing_is_read_and_saving_says_it_failed() {
     assert!(save_theme("claro").is_err());
     assert!(saved_aliases().is_empty());
     assert!(save_alias("a1", Some("revisor")).is_err());
+    assert!(!saved_ornament("heart") && !saved_ornament("name"), "planet-ornaments: off");
+    assert!(save_ornament("heart", true).is_err());
+}
+
+// planet-ornaments: `/planet` saves each ornament on its own.
+#[test]
+fn an_ornament_is_saved_on_its_own_keeping_the_other_one_and_every_other_key() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme": "claro", "planet": {"name": true, "futuro": 1}}"#).unwrap();
+    save_ornament("heart", true).unwrap();
+    assert!(saved_ornament("heart") && saved_ornament("name"));
+    save_ornament("name", false).unwrap();
+    assert!(saved_ornament("heart") && !saved_ornament("name"));
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "theme": "claro", "planet": { "name": false, "futuro": 1, "heart": true } }));
+    // A `planet` that is not an object is replaced by one.
+    std::fs::write(dir.join(FILE), r#"{"planet": true}"#).unwrap();
+    save_ornament("name", true).unwrap();
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), serde_json::json!({ "planet": { "name": true } }));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // ---------- terminal-manager S8: the names of the hosted terminals (`/alias`, `r`) ----------

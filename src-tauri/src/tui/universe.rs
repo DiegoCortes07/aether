@@ -7,10 +7,12 @@
 //! stays readable; the stars are foreground only.
 //!
 //! The figure (`figure.rs`). `LARGE` is 30 columns × 12 text rows (30×24 pixels): a shaded lavender planet with a glow
-//! halo, a tilted ring and satellite sparkles, «Nikolsita» in lavender pixel letters on one line under it and a pink
-//! heart as its moon. `MEDIUM` (24×8) is the same planet over seven rows and, on the eighth, `Nikolsita ♥` in the
-//! terminal's own letters; `SMALL` (12×4) is the initial «N» with the pixel heart. A transparent pixel takes the night
-//! colour as background, never the terminal's own, so the panel stays one sheet.
+//! halo, a tilted ring and satellite sparkles. `MEDIUM` (24×8) is the same planet over seven rows and `SMALL` (12×4) a
+//! smaller one over three; the last row of both is a row of words. By default the figure is the planet alone: two
+//! ornaments, each on its own (`Ornaments`, from the settings file; `/planet` turns them on or off), add a pink heart
+//! (the large planet's moon, `♥` in the row of words) and «Nikolsita» (lavender pixel letters under the large planet,
+//! the terminal's own letters in the row of words). A transparent pixel takes the night colour as background, never the
+//! terminal's own, so the panel stays one sheet.
 //!
 //! Placement (`layout`). The figure goes top right, one column in from the border; the header (the state; the name is the block title) sits to its
 //! left on the same rows and the messages start below it, so text never covers the figure:
@@ -129,11 +131,91 @@ pub(super) fn paint_sky(buf: &mut Buffer, area: Rect) {
     }
 }
 
-/// The sky over `area` and, where `layout` gives one, the figure over the sky.
+/// What the figure adds to the ringed planet, each on its own (planet-ornaments): `heart`, the pink heart (the large
+/// planet's moon, `♥` in the row of words of the other two), and `name`, «Nikolsita» (pixel letters under the large
+/// planet, the terminal's own letters in the row of words). Both are off by default: the figure is the planet alone.
+/// They never change the size of the figure, so `layout` does not depend on them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Ornaments {
+    pub(super) heart: bool,
+    pub(super) name: bool,
+}
+
+// The ornaments in use: per test thread under `cfg(test)` (tests run in parallel), for the process otherwise, as the
+// theme in use (`theme::active`).
+#[cfg(test)]
+thread_local! {
+    static ORNAMENTS: std::cell::Cell<Ornaments> = const { std::cell::Cell::new(Ornaments { heart: false, name: false }) };
+}
+#[cfg(not(test))]
+static HEART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static NAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The ornaments `paint` draws.
+pub(super) fn ornaments() -> Ornaments {
+    #[cfg(test)]
+    return ORNAMENTS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    return Ornaments { heart: HEART.load(std::sync::atomic::Ordering::Relaxed), name: NAME.load(std::sync::atomic::Ordering::Relaxed) };
+}
+
+pub(super) fn set_ornaments(ornaments: Ornaments) {
+    #[cfg(test)]
+    ORNAMENTS.with(|cell| cell.set(ornaments));
+    #[cfg(not(test))]
+    {
+        HEART.store(ornaments.heart, std::sync::atomic::Ordering::Relaxed);
+        NAME.store(ornaments.name, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// At start: the ornaments the settings file turns on (`{"planet": {"heart": true, "name": true}}`), each off when the
+/// file does not say `true` for it.
+pub(super) fn load_saved() {
+    set_ornaments(Ornaments { heart: super::settings::saved_ornament("heart"), name: super::settings::saved_ornament("name") });
+}
+
+/// How the notes say an ornament's state.
+fn state(on: bool) -> &'static str {
+    if on {
+        "encendido"
+    } else {
+        "apagado"
+    }
+}
+
+/// `/planet` alone (planet-ornaments): which ornaments are on.
+pub(super) fn summary() -> String {
+    let ornaments = ornaments();
+    format!("Planeta: corazón {}, nombre {}. Enciende o apaga cada uno con /planet corazón o /planet nombre.", state(ornaments.heart), state(ornaments.name))
+}
+
+/// `/planet <corazón|nombre>` (planet-ornaments): turns that ornament on when it is off and off when it is on, the
+/// other one untouched, from the next frame on, and saves it in the settings file for the next start. Case, accents and
+/// blanks do not matter. A choice that cannot be saved still applies to this session and the sentence says so; a word
+/// that names no ornament changes nothing.
+pub(super) fn toggle(word: &str) -> Result<String, String> {
+    let mut ornaments = ornaments();
+    let (key, label, on) = match super::radar::fold(word.trim()).as_str() {
+        "corazon" => ("heart", "Corazón", &mut ornaments.heart),
+        "nombre" => ("name", "Nombre", &mut ornaments.name),
+        _ => return Err(format!("No hay ningún adorno «{}». El planeta tiene dos: /planet corazón o /planet nombre.", word.trim())),
+    };
+    *on = !*on;
+    let on = *on;
+    set_ornaments(ornaments);
+    Ok(match super::settings::save_ornament(key, on) {
+        Ok(()) => format!("{label} del planeta {}.", state(on)),
+        Err(_) => format!("{label} del planeta {} solo en esta sesión: no se pudo guardar la elección.", state(on)),
+    })
+}
+
+/// The sky over `area` and, where `layout` gives one, the figure over the sky with the ornaments in use.
 pub(super) fn paint(buf: &mut Buffer, area: Rect) {
     paint_sky(buf, area);
     let Some(rect) = layout(area).figure else { return };
-    for (dy, line) in figure::drawn(rect.width).iter().enumerate() {
+    for (dy, line) in figure::drawn(rect.width, ornaments()).iter().enumerate() {
         for (dx, span) in line.spans.iter().enumerate() {
             let (x, y) = (rect.x + dx as u16, rect.y + dy as u16);
             if rect.contains((x, y).into()) && buf.area.contains((x, y).into()) {

@@ -614,6 +614,7 @@ impl Panel {
             "help" => self.help_command(arg),
             "status" => self.status_command(arg, session),
             "theme" => self.note = Some(theme_note(arg)),
+            "planet" => self.note = Some(planet_note(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "tools" => self.tools_command(arg),
@@ -2004,6 +2005,15 @@ fn theme_note(arg: &str) -> String {
         return format!("Temas: {}. Cambia con /theme <nombre>.", names.join(", "));
     }
     theme::set_theme(arg).map_or_else(|refusal| refusal, |applied| applied.sentence())
+}
+
+/// `/planet [corazón|nombre]` (planet-ornaments): alone, which ornaments of the figure are on; with one, that one turned
+/// on or off and saved for the next start (`universe::toggle`). Works with or without a chat: the figure is the panel's.
+fn planet_note(arg: &str) -> String {
+    if arg.trim().is_empty() {
+        return super::universe::summary();
+    }
+    super::universe::toggle(arg).unwrap_or_else(|refusal| refusal)
 }
 
 /// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.

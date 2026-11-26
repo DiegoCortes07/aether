@@ -2737,6 +2737,18 @@ fn the_slash_preview_and_enter_on_a_message_keep_their_rules() {
 
 // ---- terminal-manager S14: own commands in the `/` preview, and `/prompt`'s fill --------------------------------------
 
+// planet-ornaments: `/planet` shares `/plan`'s first letters; the whole `/plan` still runs on Enter, never `/planet`.
+#[test]
+fn plan_typed_whole_still_runs_on_enter_now_that_planet_shares_its_letters() {
+    let mut s = typing();
+    type_str(&mut s, "/plan");
+    assert_eq!(listed(&s), ["plan", "planet"]);
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("plan".to_owned()));
+    let mut s = typing();
+    type_str(&mut s, "/planet");
+    assert_eq!(s.handle(key(K::Enter)), Action::Command("planet".to_owned()));
+}
+
 #[test]
 fn own_commands_complete_after_the_built_ins_and_a_complete_one_runs_on_enter() {
     let mut s = typing();
@@ -2744,8 +2756,9 @@ fn own_commands_complete_after_the_built_ins_and_a_complete_one_runs_on_enter() 
     assert!(!s.wants_own_commands());
     type_str(&mut s, "/pl");
     assert!(s.wants_own_commands());
-    assert_eq!(listed(&s), ["plan"], "the built-ins first");
+    assert_eq!(listed(&s), ["plan", "planet"], "the built-ins first");
     assert!(matches!(s.preview(), Some(Preview::List { ref own, .. }) if own == &["plantilla".to_owned()]));
+    s.handle(key(K::Down));
     s.handle(key(K::Down));
     assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
     assert_eq!(s.input, "/plantilla ", "a space waits for its text");
