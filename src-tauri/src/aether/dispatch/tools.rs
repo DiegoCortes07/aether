@@ -165,6 +165,8 @@ pub(crate) struct Mission {
     pub started_ms: u64,
     /// Why it settled, once it has.
     pub settled: Option<String>,
+    /// Failure reason when the watch settled with an error, timeout, or early stop.
+    pub failed: Option<String>,
     /// The merge commit, once the user's typed `/merge` integrated its branch into the source repository.
     pub merged: Option<String>,
     /// The user's typed `/discard` removed its worktree and its branch.
@@ -507,7 +509,7 @@ impl Aether {
         let started_ms = now_ms();
         {
             let mut missions = self.missions.lock().unwrap();
-            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, merged: None, discarded: false });
+            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false });
             while missions.len() > MAX_KEPT {
                 let Some(i) = missions.iter().position(|x| x.settled.is_some()) else { break };
                 missions.remove(i);
@@ -548,6 +550,7 @@ impl Aether {
         let settle = *self.settle.lock().unwrap();
         let ack = self.launch_ack.lock().unwrap().clone();
         let approved = effective::Approved::of(&m.launch, &self.profiles());
+        let engine = self.me.clone();
         std::thread::spawn(move || {
             // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
             let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
@@ -561,17 +564,37 @@ impl Aether {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
                 sink(&AetherEvent::Say { text, is_final: true });
             };
-            let settle_as = |why: &str| {
-                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) { x.settled = Some(why.to_owned()); }
+            let settle_as = |why: &str, failed: Option<String>| {
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
+                    x.settled = Some(why.to_owned());
+                    if failed.is_some() {
+                        x.failed = failed;
+                    }
+                }
+            };
+            let tick = || {
+                if let Some(aether) = engine.upgrade() {
+                    aether.scheduled_tick();
+                }
             };
             let poll = Duration::from_millis((settle.active_ms / 2).clamp(10, 2_000));
             let mut watch = watch::Watch::new(now_ms(), settle);
             let mut told_waiting = false;
             let verdict = loop {
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
-                if epoch.load(Ordering::SeqCst) != born { settle_as("vigilancia detenida por «parar todo»"); return; }
+                if epoch.load(Ordering::SeqCst) != born {
+                    let why = "vigilancia detenida por «parar todo»";
+                    settle_as(why, Some(why.to_owned()));
+                    tick();
+                    return;
+                }
                 std::thread::sleep(poll);
-                let Some(term) = assistant.terminals() else { settle_as("vigilancia interrumpida: sin conexión con las terminales"); return };
+                let Some(term) = assistant.terminals() else {
+                    let why = "vigilancia interrumpida: sin conexión con las terminales";
+                    settle_as(why, Some(why.to_owned()));
+                    tick();
+                    return;
+                };
                 // A failed listing is not a closed terminal.
                 let Ok(list) = term.list() else { continue };
                 // The effective model is said as soon as the session shows it, and again only if that answer changes
@@ -600,11 +623,12 @@ impl Aether {
                     say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal; sigo vigilando.", m.plan.slug, clean(&m.label, 40)));
                 }
             };
-            settle_as(&verdict.describe());
+            settle_as(&verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict));
             // What the user's typed /merge or /discard already did to it, so the announcement stays true.
             let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
             if discarded {
                 say(format!("Misión «{}» con {}: {}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40), verdict.describe()));
+                tick();
                 return;
             }
             let merged_already = merged.is_some();
@@ -620,6 +644,7 @@ impl Aether {
                 "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), settle_headline(&verdict, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
+            tick();
         });
     }
 

@@ -611,88 +611,9 @@ impl Aether {
             Ok(p) => p,
             Err(why) => return self.refuse(TOOL, &why),
         };
-        if !plan.blockers.is_empty() {
-            return self.refuse(TOOL, &format!("no se puede integrar todavía: {}", plan.blockers.join("; ")));
-        }
-        if plan.verification_missing() {
-            return self.refuse(
-                TOOL,
-                &format!(
-                    "no hay verificación configurada ni detectada para el nivel {} en {}; define .aether/project.json o elige otro nivel",
-                    plan.verify.token(),
-                    redact(&plan.checkout.to_string_lossy())
-                ),
-            );
-        }
-
-        let to_integrate: Vec<String> = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Integrate)
-            .filter_map(|e| e.branch.clone())
-            .collect();
-        let to_cleanup: Vec<String> = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Cleanup)
-            .filter_map(|e| e.branch.clone())
-            .collect();
-        let skipped = plan
-            .entries
-            .iter()
-            .filter(|e| e.action == integrate::Action::Skip)
-            .count();
-
-        if to_integrate.is_empty() && to_cleanup.is_empty() && !rebuild {
-            let skipped_notes: Vec<String> = plan
-                .entries
-                .iter()
-                .filter(|e| e.action == integrate::Action::Skip)
-                .take(5)
-                .map(|e| format!("{}: {}", e.branch.as_deref().unwrap_or("(detached)"), e.reason))
-                .collect();
-            let detail = if skipped_notes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", skipped_notes.join("; "))
-            };
-            return self.refuse(TOOL, &format!("no hay ramas pendientes de integrar ni worktrees que limpiar{detail}"));
-        }
-
-        let verify_steps: Vec<String> = plan
-            .verification
-            .as_ref()
-            .map(|v| v.steps.iter().map(|s| s.command_line()).collect())
-            .unwrap_or_default();
-        let build_steps: Vec<String> = if rebuild {
-            match build_plan_for(&plan) {
-                Ok(Some(bp)) => bp.steps.iter().map(|s| s.command_line()).collect(),
-                Ok(None) => Vec::new(),
-                Err(why) => return self.refuse(TOOL, &why),
-            }
-        } else {
-            Vec::new()
-        };
-
-        let mut danger = Vec::new();
-        if request.verify == integrate::VerifyChoice::None {
-            danger.push("integra ramas sin ejecutar verificación previa (verify=none)".into());
-        }
-        if request.discard_ignored {
-            danger.push("puede descartar archivos ignorados por git en worktrees que se eliminen".into());
-        }
-
-        let op = IntegrateOp {
-            repo: Path::new(&plan.checkout).to_path_buf(),
-            request,
-            rebuild,
-            base: plan.base.branch.clone(),
-            strategy: plan.strategy,
-            to_integrate,
-            to_cleanup,
-            skipped,
-            verify_steps,
-            build_steps,
+        let (op, danger) = match prepare_integrate_op(&plan, request, rebuild) {
+            Ok(prepared) => prepared,
+            Err(why) => return self.refuse(TOOL, &why),
         };
         self.ask_op(Op::IntegrateWorktrees(Box::new(op)), danger)
     }
@@ -970,6 +891,93 @@ impl ResolveConflictsOp {
             ),
         ]
     }
+}
+
+pub(in crate::aether) fn prepare_integrate_op(
+    plan: &integrate::Plan,
+    request: integrate::Request,
+    rebuild: bool,
+) -> Result<(IntegrateOp, Vec<String>), String> {
+    if !plan.blockers.is_empty() {
+        return Err(format!("no se puede integrar todavía: {}", plan.blockers.join("; ")));
+    }
+    if plan.verification_missing() {
+        return Err(format!(
+            "no hay verificación configurada ni detectada para el nivel {} en {}; define .aether/project.json o elige otro nivel",
+            plan.verify.token(),
+            redact(&plan.checkout.to_string_lossy())
+        ));
+    }
+
+    let to_integrate: Vec<String> = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Integrate)
+        .filter_map(|e| e.branch.clone())
+        .collect();
+    let to_cleanup: Vec<String> = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Cleanup)
+        .filter_map(|e| e.branch.clone())
+        .collect();
+    let skipped = plan
+        .entries
+        .iter()
+        .filter(|e| e.action == integrate::Action::Skip)
+        .count();
+
+    if to_integrate.is_empty() && to_cleanup.is_empty() && !rebuild {
+        let skipped_notes: Vec<String> = plan
+            .entries
+            .iter()
+            .filter(|e| e.action == integrate::Action::Skip)
+            .take(5)
+            .map(|e| format!("{}: {}", e.branch.as_deref().unwrap_or("(detached)"), e.reason))
+            .collect();
+        let detail = if skipped_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", skipped_notes.join("; "))
+        };
+        return Err(format!("no hay ramas pendientes de integrar ni worktrees que limpiar{detail}"));
+    }
+
+    let verify_steps: Vec<String> = plan
+        .verification
+        .as_ref()
+        .map(|v| v.steps.iter().map(|s| s.command_line()).collect())
+        .unwrap_or_default();
+    let build_steps: Vec<String> = if rebuild {
+        match build_plan_for(plan)? {
+            Some(bp) => bp.steps.iter().map(|s| s.command_line()).collect(),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut danger = Vec::new();
+    if request.verify == integrate::VerifyChoice::None {
+        danger.push("integra ramas sin ejecutar verificación previa (verify=none)".into());
+    }
+    if request.discard_ignored {
+        danger.push("puede descartar archivos ignorados por git en worktrees que se eliminen".into());
+    }
+
+    let op = IntegrateOp {
+        repo: Path::new(&plan.checkout).to_path_buf(),
+        request,
+        rebuild,
+        base: plan.base.branch.clone(),
+        strategy: plan.strategy,
+        to_integrate,
+        to_cleanup,
+        skipped,
+        verify_steps,
+        build_steps,
+    };
+    Ok((op, danger))
 }
 
 /// Pure in-memory 3-way merge conflict probe via `git merge-tree --write-tree --name-only`.
