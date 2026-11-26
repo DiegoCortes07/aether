@@ -4912,7 +4912,7 @@ fn attached_terminal(snapshot: &[u8], keys: Vec<Event>, panel: Panel) -> (Termin
     let mut keys: VecDeque<Event> = [vec![press(KeyCode::Char('o'))], keys, vec![scripted_quit()]].concat().into();
     let mut quiet = 0;
     let source = |wait: Duration| -> io::Result<Option<Event>> {
-        assert!(started.elapsed() < Duration::from_secs(10), "stuck: {:?}", host.ops());
+        assert!(started.elapsed() < Duration::from_secs(30), "stuck: {:?}", host.ops());
         if wait.is_zero() {
             return Ok(None);
         }

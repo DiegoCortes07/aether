@@ -2410,7 +2410,9 @@ fn a_bang_line_runs_in_its_folder_and_its_output_says_the_exit_code_and_the_fold
         std::thread::sleep(Duration::from_millis(5));
     }
     let (title, body) = last_output(&panel);
-    assert_eq!(title, format!("!git status · terminó con código 0 · en {}", here().display()));
+    // The folder is cut like any long one (`bang::title`): a worktree's path can be longer than the title shows.
+    let folder = crate::tui::radar::clean(&here().display().to_string(), super::bang::LINE_CHARS);
+    assert_eq!(title, format!("!git status · terminó con código 0 · en {folder}"));
     assert_eq!(body, "salida de git status");
     assert_eq!(calls(&runner), [("git status".to_owned(), here())]);
     assert!(said(&fake).is_empty(), "AETHER heard nothing");

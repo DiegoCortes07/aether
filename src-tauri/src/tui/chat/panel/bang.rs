@@ -26,7 +26,7 @@ pub(in crate::tui) const CUT: &str = "[… salida anterior omitida: se muestran 
 /// The body of a run that printed nothing.
 pub(in crate::tui) const NOTHING: &str = "(sin salida)";
 /// Characters of the line a title and the live row show.
-const LINE_CHARS: usize = 80;
+pub(super) const LINE_CHARS: usize = 80;
 /// Characters an output entry keeps: `shell::MAX_BYTES` and the line that says it was cut.
 const OUTPUT_CHARS: usize = shell::MAX_BYTES + 200;
 

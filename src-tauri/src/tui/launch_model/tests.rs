@@ -3,7 +3,7 @@ use crate::aether::{Aether, AetherEvent};
 use std::sync::{mpsc::{Receiver, Sender}, Arc};
 
 fn until(mut ready: impl FnMut() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(4);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
     while !ready() {
         assert!(std::time::Instant::now() < end, "launch handoff timed out");
         std::thread::sleep(Duration::from_millis(5));

@@ -1361,9 +1361,10 @@ fn advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_auton
         idle_ms: None,
         agents: vec![],
     };
+    // The radar names a hosted terminal's row `t-<id>` (ebf4bcf); a bare id is a session id.
     let line_ledger = rig
         .aether
-        .autonomy_status_line(Some("gs-sub"), &[idle_sub])
+        .autonomy_status_line(Some("t-gs-sub"), &[idle_sub])
         .expect("status line");
     assert!(
         line_ledger.contains("src_a.rs"),
@@ -1385,7 +1386,7 @@ fn advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_auton
     };
     let line_live = rig
         .aether
-        .autonomy_status_line(Some("gs-live"), &[live_sub])
+        .autonomy_status_line(Some("t-gs-live"), &[live_sub])
         .expect("status line");
     assert!(line_live.contains("T3 · delegar"), "{line_live}");
     assert!(line_live.contains("agentes vivos: 1"), "{line_live}");

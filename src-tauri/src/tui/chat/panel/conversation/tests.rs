@@ -452,7 +452,8 @@ fn context_says_what_the_model_sees_now() {
     assert!(lines[0].starts_with("Proveedor: auto (responde agy) · modelo: "), "{body}");
     assert_eq!(lines[1..], [
         "Conversación: «hola» (tui) · 2 turnos guardados",
-        "Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo 12; los tuyos hasta 2000 caracteres, los de AETHER hasta 800), tu mensaje (hasta 2000 caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+        // AGY reads as much as DeepSeek since 7f4d163, so its user budget is the large one.
+        "Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo 12; los tuyos hasta 12000 caracteres, los de AETHER hasta 800), tu mensaje (hasta 12000 caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
         "Modo plan: desactivado",

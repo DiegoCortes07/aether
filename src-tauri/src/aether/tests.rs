@@ -70,6 +70,14 @@ impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
     }
+    /// The scripted provider answers as the Claude Code CLI, an engine of the default 64 KiB budget (`USER_CHARS`). The
+    /// rig's default engine (auto, answered by AGY) reads as much as DeepSeek since 7f4d163, so a test of the small
+    /// budget names a small engine.
+    fn on_a_64_kib_engine(&self) {
+        self.aether.assistant.set_claude(self.seq.clone() as Arc<dyn Provider>);
+        self.aether.assistant.set_engine("claude", false, 1).unwrap();
+        assert_eq!(self.aether.message_chars(), USER_CHARS);
+    }
 }
 
 impl Drop for Rig { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.folder); } }
@@ -3132,7 +3140,8 @@ fn staff_engineer_answer_goes_from_product_to_detail() {
     let rules = delivered_status_guidance();
     let parts = [
         "the real goal and the big picture (the problem it solves and the active branch or worktree; never open with bash commands)",
-        "what is already delivered (concrete commits with short hash and the value each adds, or closed documents/modules)",
+        // e4b3455 asked for the delivered commits as a Markdown table.
+        "what is already delivered (present concrete commits in a clean Markdown table with columns `| Commit | Tipo | Descripción | Archivos clave |`, or list closed documents/modules with the value each adds)",
         "what it is doing now (the milestone in progress and its intent; quote literal commands only for a blocker or a recurring failure)",
         "the state of the tree and the next step (clean or dirty, whether it needs the user's action or is on its way to closing)",
     ];
@@ -5208,6 +5217,7 @@ fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_f
     assert!(deepseek.prompts.lock().unwrap()[1].contains("Linea 150: el veloz"), "the follow-up turn's history keeps the end");
     // An engine of the default 64 KiB budget gets the first 2,000 characters, its lines kept.
     let r = rig(&[r#"{"say":"recibido"}"#], none());
+    r.on_a_64_kib_engine();
     r.aether.say(&text).unwrap();
     let head: String = text.chars().take(USER_CHARS).collect();
     let cut = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {} characters", text.chars().count());
@@ -5222,6 +5232,7 @@ fn a_message_cut_at_the_engine_limit_tells_the_model_that_aether_cut_it() {
     let total = text.trim().chars().count();
     assert!(total > USER_CHARS);
     let r = rig(&[r#"{"say":"recibido"}"#, r#"{"say":"vale"}"#], none());
+    r.on_a_64_kib_engine();
     r.aether.say(&text).unwrap();
     let note = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {total} characters, so the rest never reached you.");
     assert!(r.prompts()[0].contains(&note), "{}", r.prompts()[0]);
@@ -5632,6 +5643,7 @@ fn session_of_long_entries(r: &Rig, id: &str) {
 #[test]
 fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_says_so() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
+    r.on_a_64_kib_engine();
     session_of_long_entries(&r, CLAUDE_AUDITED);
     let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
     let mut replies: VecDeque<String> = (0..6).map(read).collect();
@@ -5662,6 +5674,7 @@ fn shortening_keeps_the_start_of_the_oldest_whole_result_and_stops_when_all_are_
 #[test]
 fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
+    r.on_a_64_kib_engine();
     assert_eq!(r.aether.message_chars(), USER_CHARS, "a CLI engine keeps the default budget");
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(r.seq.clone())));
     r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
