@@ -17,6 +17,7 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 | Project / git_status | The repository's git state read now (branch, distances, unpushed commits, changed files, unmerged branches, open PRs when `gh` answers) | Fresh remote state unless `fetch:true` ran; who changed each file |
 | Project / git | The output of one read-only git command run now | Anything the command did not print |
 | Aether / read_file | Successful bounded file content read through existing guards | Reading every project file |
+| Aether / list_dir, search | `list_dir`: entries only, `partial` when the listing was cut. `search`: always `partial`, a bounded match list | File contents, or a complete project inventory |
 
 `available` describes this query, not universal coverage. `partial` preserves truncation, pagination and incomplete coverage. `unavailable` and `refused` do not count as consulted content; a failed memory lookup is **not** evidence that no memories exist. If earlier results are evicted from the model's context budget, the footer discloses that limit.
 
@@ -38,3 +39,14 @@ The radar selection that travels with a message is where the cursor rests, not w
 - The focus moves only when the user's own words name another session: a fragment of its id (six characters or more), the folder it works in (its whole name when that has eight characters or more, or a start of it of twelve or more; never the folder the focus already works in), its harness when that is a different one (Claude, Codex, Gentle Shell, Antigravity, OpenCode), or «la seleccionada» when the radar is on it.
 - A read of another session that the user did not name does not move the focus, and its result carries `notThreadFocus`: the model has to say which session that evidence is from before using it.
 - The focus lives in the running client, per conversation. Clearing the conversation clears it.
+
+## Code target: which project a code question reads (U1)
+
+Before the first read of a turn the engine binds the question to a recognized project or worktree and shows the model a `## Code target (untrusted labels; engine-verified paths)` block (JSON, one of `resolved`, `ambiguous`, `unresolved`).
+
+- **Recognized folders** are saved roots plus observed projects that pass the project guard, deduplicated by real path. Aether's own working directory is never one. A folder that only contains another recognized folder is a container, not a destination; an unsaved default root is not recognized.
+- **Explicit** means the user's words contain a recognized folder's full path or, failing that, its folder name as a whole word (case-insensitive). One match resolves (`explicit: true`); two or more are `ambiguous` (`multiple_matches`). With no match, a single recognized folder resolves (`explicit: false`) and several are `ambiguous` (`missing_target`); none is `unresolved`.
+- **Guard.** In a turn, a `read_file`, `list_dir` or `search` that would reach another recognized project than an explicit target, or any recognized project while the target is ambiguous, is refused before the disk is touched (no read, no lookup audit, no outside-read event). The refusal tells the model to ask the user to choose and lists the verified candidates. Reads outside every recognized project keep the read-anywhere behavior, and direct or queued calls are not held to the block.
+- **Passive.** Answering never messages agents, runs commands, edits files or adds projects.
+
+Local read rows in the footer: `read_file`, `list_dir` and `search` say `partial` when the reader cut the result (`…[recortado]`, `…[enumeración acotada]`) or the search is bounded, `available` for a full bounded read, `unavailable` when the read failed and `refused` when the guard stopped it. Refused and unavailable rows never echo paths, arguments or content. A name that the redaction pass masks (long hash-like tokens) cannot be matched as explicit.

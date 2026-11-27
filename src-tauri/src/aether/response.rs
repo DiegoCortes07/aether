@@ -22,6 +22,22 @@ impl Sources {
         self.push(format!("Aether · {tool} · {}: {}", if ok { "available" } else { "unavailable" },
             if ok { detail } else { "sin contenido consultado" }));
     }
+    /// Like `local`, but a bounded read, listing or search that succeeded says it is `partial`: `text` is only inspected for the
+    /// markers the reader itself appends when it cut the result, never for what the file says.
+    pub(super) fn local_outcome(&mut self, tool: &str, ok: bool, text: &str) {
+        let cut = |marker: &str| text.trim_end().ends_with(marker);
+        let detail = match tool {
+            "read_file" if ok && cut("…[recortado]") => "contenido leído parcialmente (límite de lectura)",
+            "list_dir" if ok && cut("…[enumeración acotada]") => "entradas enumeradas parcialmente; no contenido de archivos",
+            "search" if ok => "búsqueda acotada; no proyecto completo",
+            _ => return self.local(tool, ok),
+        };
+        self.push(format!("Aether · {tool} · partial: {detail}"));
+    }
+    /// A read the engine refused before touching the disk (the turn's destination guard): nothing was consulted.
+    pub(super) fn local_refused(&mut self, tool: &str) {
+        if matches!(tool, "read_file" | "list_dir" | "search") { self.push(format!("Aether · {tool} · refused: sin contenido consultado")); }
+    }
     pub(super) fn record(&mut self, call: &Call, text: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
         let state = state(&v);

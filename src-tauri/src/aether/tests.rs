@@ -5832,3 +5832,106 @@ fn rules_describe_the_live_thinking_line_as_masked_untrusted_and_capture_gated()
     assert!(rule.contains("what it thought is not what it did"), "{rule}");
     assert!(RULES.contains("World shows every session as a tree"), "the existing rule stays");
 }
+
+/// A second recognized repository (beta) beside the rig's own folder (alpha), both visible to Aether as observed projects.
+/// Owns the temp parent of both repositories; `.0` is the beta repository (names stay readable: long tokens get redacted).
+struct U1Beta(std::path::PathBuf, std::path::PathBuf);
+impl Drop for U1Beta { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.1); } }
+fn u1_two_repos() -> (Rig, U1Beta) {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let parent = std::env::current_dir().unwrap().join(".tmp").join(format!("u1-{}", uuid::Uuid::new_v4()));
+    let (alpha, beta) = (parent.join("alpha-repo"), parent.join("beta-repo"));
+    std::fs::create_dir_all(&beta).unwrap();
+    std::fs::write(beta.join("b-notes.md"), "BETA_ONLY_MARKER lives in beta\n").unwrap();
+    let project = beta.to_string_lossy().into_owned();
+    let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), Arc::new(workspace::SystemRunner), alpha, |store, _| {
+        let mut e = AgentEvent::new(Agent::Claude, "radar-2", crate::collector::now_ms(), Kind::Prompt);
+        e.project = Some(project);
+        store.push(e);
+    });
+    (r, U1Beta(beta, parent))
+}
+fn u1_name(path: &std::path::Path) -> String { path.file_name().unwrap().to_string_lossy().into_owned() }
+fn u1_read(folder: &std::path::Path, path: &str) -> serde_json::Value { serde_json::json!({"tool":"read_file","args":{"folder":folder,"path":path}}) }
+fn u1_script(r: &Rig, calls: Vec<serde_json::Value>, answer: &str) {
+    *r.seq.replies.lock().unwrap() = [serde_json::json!({"say":"Reviso.","calls":calls}).to_string(), serde_json::json!({"say":answer}).to_string()].into_iter().collect();
+}
+/// Nothing was looked up in `folder`: no lookup audit row, no outside read, no marker handed to the model.
+fn u1_assert_untouched(r: &Rig, folder: &std::path::Path, marker: &str) {
+    let name = u1_name(folder);
+    assert!(!r.memory.audit_list(100).iter().any(|row| row.target_session.as_deref().is_some_and(|t| t.contains(&name))), "audited a read of {name}");
+    assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
+    assert!(!r.prompts().iter().any(|p| p.contains(marker)), "{marker} reached the model");
+}
+fn u1_passive(r: &Rig) { assert!(r.host.log.lock().unwrap().is_empty()); assert!(r.host.tail_calls().is_empty()); }
+
+#[test]
+fn u1_code_question_about_a_reads_a_and_never_reads_b() {
+    let (r, beta) = u1_two_repos();
+    let alpha = u1_name(&r.folder);
+    u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "En notes.md está FOUND_ME.");
+    let reply = r.aether.say(&format!("¿Cómo funciona notes.md en {alpha}?")).unwrap().reply;
+    assert!(reply.starts_with("En notes.md está FOUND_ME."), "{reply}");
+    assert!(reply.contains("read_file · available: contenido leído (acotado)"), "{reply}");
+    assert!(reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    let prompts = r.prompts();
+    assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"explicit\":true"), "{}", prompts[0]);
+    assert!(prompts.iter().any(|p| p.contains("FOUND_ME")), "alpha content reached the model");
+    assert!(prompts[1].contains("refused: el destino de la pregunta es") && prompts[1].contains(&alpha), "{}", prompts[1]);
+    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    assert!(!reply.contains(&*r.folder.to_string_lossy()) && !reply.contains(&*beta.0.to_string_lossy()));
+    u1_passive(&r);
+}
+
+#[test]
+fn u1_code_question_ambiguous_target_refuses_reads_and_offers_verified_candidates() {
+    let (r, beta) = u1_two_repos();
+    let (alpha, other) = (u1_name(&r.folder), u1_name(&beta.0));
+    u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "¿Sobre cuál proyecto?");
+    let reply = r.aether.say("¿Cómo funciona el módulo de notas?").unwrap().reply;
+    let prompts = r.prompts();
+    assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"state\":\"ambiguous\"") && prompts[0].contains("missing_target"), "{}", prompts[0]);
+    assert!(prompts[1].contains("refused: ") && prompts[1].contains(&alpha) && prompts[1].contains(&other), "{}", prompts[1]);
+    assert_eq!(reply.matches("read_file · refused: sin contenido consultado").count(), 1, "{reply}");
+    assert!(!reply.contains("available: contenido leído"), "{reply}");
+    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
+    u1_passive(&r);
+}
+
+#[test]
+fn u1_code_question_naming_both_repos_is_ambiguous_with_multiple_matches() {
+    let (r, beta) = u1_two_repos();
+    u1_script(&r, vec![u1_read(&beta.0, "b-notes.md")], "¿Cuál de los dos?");
+    r.aether.say(&format!("Compara {} con {}", u1_name(&r.folder), u1_name(&beta.0))).unwrap();
+    let prompts = r.prompts();
+    assert!(prompts[0].contains("\"state\":\"ambiguous\"") && prompts[0].contains("multiple_matches"), "{}", prompts[0]);
+    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+}
+
+#[test]
+fn u1_code_question_reports_partial_reads_and_never_shows_failed_reads_as_content() {
+    let r = rig(&[], none());
+    std::fs::write(r.folder.join("big.md"), "BIG_LINE_OF_CODE ".repeat(1000)).unwrap();
+    std::fs::write(r.folder.join(".env"), "TOKEN=ENV_SECRET_MARKER").unwrap();
+    u1_script(&r, vec![u1_read(&r.folder, "big.md"), u1_read(&r.folder, "missing.md"), u1_read(&r.folder, ".env")], "Solo vi el inicio de big.md.");
+    let reply = r.aether.say("¿Cómo funciona big.md?").unwrap().reply;
+    assert!(reply.contains("read_file · partial: contenido leído parcialmente (límite de lectura)"), "{reply}");
+    assert!(reply.contains("read_file · unavailable: sin contenido consultado"), "{reply}");
+    assert!(!reply.contains("read_file · available"), "{reply}");
+    assert!(!reply.contains("ENV_SECRET_MARKER") && !r.prompts().iter().any(|p| p.contains("ENV_SECRET_MARKER")));
+    u1_passive(&r);
+}
+
+#[test]
+fn u1_code_question_followed_by_a_greeting_keeps_the_legacy_reply() {
+    let (r, _beta) = u1_two_repos();
+    u1_script(&r, vec![u1_read(&r.folder, "notes.md")], "Es FOUND_ME.");
+    let first = r.aether.say(&format!("Lee notes.md de {}", u1_name(&r.folder))).unwrap().reply;
+    assert!(first.contains("### Fuentes consultadas (este turno)"), "{first}");
+    *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert_eq!(reply, "Hola.");
+    assert_eq!(r.says().last(), Some(&reply));
+    u1_passive(&r);
+}

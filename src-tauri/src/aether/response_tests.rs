@@ -47,3 +47,27 @@ fn source_rows_have_a_hard_turn_bound_and_ignore_unknown_tools() {
     empty.record(&call("invented_tool"), r#"{"state":"available","project":"secret"}"#);
     assert_eq!(empty.finish("No consulté archivos.", false, false), "No consulté archivos.");
 }
+#[test]
+fn u1_local_outcome_distinguishes_partial_available_unavailable_and_refused() {
+    let rows = |tool: &str, ok: bool, text: &str| { let mut s = Sources::default(); s.local_outcome(tool, ok, text); s.finish("R", false, false) };
+    let cut = rows("read_file", true, "### lookup 1 (read_file x)\nabc\n…[recortado]");
+    assert!(cut.contains("Aether · read_file · partial: contenido leído parcialmente (límite de lectura)"), "{cut}");
+    assert!(rows("read_file", true, "### lookup 1 (read_file x)\nabc").contains("Aether · read_file · available: contenido leído (acotado)"));
+    let listed = rows("list_dir", true, "a\nb\n…[enumeración acotada]");
+    assert!(listed.contains("list_dir · partial: entradas enumeradas parcialmente; no contenido de archivos"), "{listed}");
+    assert!(rows("list_dir", true, "a\nb").contains("list_dir · available: entradas enumeradas; no contenido de archivos"));
+    assert!(rows("search", true, "a.rs:1: x").contains("search · partial: búsqueda acotada; no proyecto completo"));
+    let failed = rows("read_file", false, "refused: lectura local no disponible o ruta no permitida");
+    assert!(failed.contains("read_file · unavailable: sin contenido consultado") && !failed.contains("lectura local"), "{failed}");
+    let mut guard = Sources::default(); guard.local_refused("read_file");
+    let refused = guard.finish("R", false, false);
+    assert!(refused.contains("Aether · read_file · refused: sin contenido consultado"), "{refused}");
+}
+
+#[test]
+fn u1_legacy_local_rows_and_zero_tool_answers_are_unchanged() {
+    let mut s = Sources::default(); s.local("read_file", true); s.local("terminal_tail", false);
+    let text = s.finish("R", false, false);
+    assert!(text.contains("read_file · available: contenido leído (acotado)") && text.contains("terminal_tail · unavailable: sin contenido consultado"), "{text}");
+    assert_eq!(Sources::default().finish("Hola.", false, false), "Hola.");
+}
