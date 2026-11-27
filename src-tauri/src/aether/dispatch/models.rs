@@ -91,30 +91,30 @@ pub fn choices(program: &str) -> Vec<(&'static str, Vec<&'static str>)> {
 fn preferred_profiles(role: Role) -> (&'static [&'static str], &'static str) {
     match role {
         Role::Design => (
-            &["opus-sonnet-deepseek", "claude-gemini", "openai-gemini", "deepseek-gemini", "solo-gemini"],
+            &["opus-sonnet-deepseek", "gemini-anthropic-mix", "gemini-openai-mix", "gemini-deepseek-mix", "gemini-only"],
             "Opus diseña y Sonnet o Gemini programan, con subagentes multi-proveedor",
         ),
         Role::Explore => (
-            &["opus-deepseek-fleet", "deepseek-only", "deepseek-gemini", "solo-gemini", "claude-gemini", "openai-gemini"],
+            &["opus-deepseek-fleet", "deepseek-only", "gemini-deepseek-mix", "gemini-only", "gemini-anthropic-mix", "gemini-openai-mix"],
             "consulta o exploración larga al coste mínimo",
         ),
         // Two judges of different families: Gemini 4 Neon and Opus 5.5. The two Anthropic + OpenAI rows of the
         // document cannot be told apart by quota alone, so the first one saved wins.
         Role::Review | Role::HighRisk => (
-            &["claude-gemini", "openai-anthropic-latest", "opus-sol-cross", "openai-gemini", "deepseek-gemini", "solo-gemini"],
+            &["gemini-anthropic-mix", "openai-anthropic-latest", "opus-sol-cross", "gemini-openai-mix", "gemini-deepseek-mix", "gemini-only"],
             if role == Role::Review { "revisión de un diff: dos jueces de familias distintas (Neon y Opus)" } else { "alto riesgo (concurrencia, datos persistidos o seguridad): verificación con dos familias de modelos" },
         ),
         Role::LongSession | Role::Docs => (
             &[
                 "opus-deepseek-fleet", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced", "opus-terra-economy",
-                "astra-terra-balanced", "deepseek-only", "solo-gemini",
+                "astra-terra-balanced", "deepseek-only", "gemini-only",
             ],
             if role == Role::Docs { "documentación o presentaciones: sesión larga de un hilo al coste mínimo" } else { "sesión larga de un solo hilo: Opus orquesta y DeepSeek absorbe el trabajo" },
         ),
         Role::Code(_) => (
             &[
                 "opus-sonnet-deepseek", "opus-terra-deepseek", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced",
-                "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "solo-gemini",
+                "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "gemini-only",
             ],
             "trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan",
         ),
@@ -142,10 +142,10 @@ fn blocks(profile: &ProfileInfo, agent: Agent, quota: &QuotaRemaining) -> bool {
 /// Providers a Gentle Shell profile relies on, from its canonical name and orchestrator/worker models.
 pub fn profile_providers(profile: &ProfileInfo) -> Vec<Agent> {
     let mut out: Vec<Agent> = match crate::terminal::gentle_profiles::canonical_name(&profile.name) {
-        "claude-gemini" => vec![Agent::Claude, Agent::Agy],
-        "openai-gemini" => vec![Agent::Codex, Agent::Agy],
-        "deepseek-gemini" => vec![Agent::Agy, Agent::Deepseek],
-        "solo-gemini" => vec![Agent::Agy],
+        "gemini-anthropic-mix" => vec![Agent::Claude, Agent::Agy],
+        "gemini-openai-mix" => vec![Agent::Codex, Agent::Agy],
+        "gemini-deepseek-mix" => vec![Agent::Agy, Agent::Deepseek],
+        "gemini-only" => vec![Agent::Agy],
         "opus-sonnet-deepseek" | "opus-deepseek-fleet" => vec![Agent::Claude, Agent::Deepseek],
         "opus-terra-deepseek" => vec![Agent::Claude, Agent::Codex, Agent::Deepseek],
         "astra-deepseek-hybrid" | "sol-deepseek-economy" | "codex-deepseek-mix" => vec![Agent::Codex, Agent::Deepseek],

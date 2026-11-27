@@ -89,26 +89,26 @@ fn design_and_exploration_words_change_the_role_otherwise_the_kind_decides() {
 fn gentle_shell_derives_across_gemini_profiles_when_provider_quota_is_low() {
     let presets = crate::terminal::gentle_profiles::preset_profiles();
 
-    // 1. All providers healthy -> claude-gemini for high-risk work
+    // 1. All providers healthy -> gemini-anthropic-mix for high-risk work
     let healthy = QuotaRemaining { claude: Some(80.0), codex: Some(80.0), agy: Some(90.0), deepseek: Some(90.0) };
     let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &healthy);
-    assert_eq!(pick.profile.as_deref(), Some("claude-gemini"));
+    assert_eq!(pick.profile.as_deref(), Some("gemini-anthropic-mix"));
 
-    // 2. Claude exhausted (5% left) -> derives to openai-gemini
+    // 2. Claude exhausted (5% left) -> derives to gemini-openai-mix
     let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
     let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &no_claude);
-    assert_eq!(pick.profile.as_deref(), Some("openai-gemini"));
+    assert_eq!(pick.profile.as_deref(), Some("gemini-openai-mix"));
     assert!(pick.reason.contains("cuota"), "{}", pick.reason);
 
-    // 3. Claude (5%) and OpenAI (8%) both exhausted -> derives to deepseek-gemini
+    // 3. Claude (5%) and OpenAI (8%) both exhausted -> derives to gemini-deepseek-mix
     let no_claude_or_openai = QuotaRemaining { claude: Some(5.0), codex: Some(8.0), agy: Some(85.0), deepseek: Some(80.0) };
     let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &no_claude_or_openai);
-    assert_eq!(pick.profile.as_deref(), Some("deepseek-gemini"));
+    assert_eq!(pick.profile.as_deref(), Some("gemini-deepseek-mix"));
 
-    // 4. Claude, OpenAI, and DeepSeek exhausted -> derives to solo-gemini
+    // 4. Claude, OpenAI, and DeepSeek exhausted -> derives to gemini-only
     let only_gemini = QuotaRemaining { claude: Some(4.0), codex: Some(6.0), agy: Some(88.0), deepseek: Some(3.0) };
     let pick = advise_with_quota("gentle-shell", Role::HighRisk, &presets, &only_gemini);
-    assert_eq!(pick.profile.as_deref(), Some("solo-gemini"));
+    assert_eq!(pick.profile.as_deref(), Some("gemini-only"));
 }
 
 fn bare(name: &str) -> ProfileInfo {
@@ -119,8 +119,8 @@ fn bare(name: &str) -> ProfileInfo {
 fn saved() -> Vec<ProfileInfo> {
     [
         "opus-sonnet-deepseek", "opus-terra-deepseek", "astra-deepseek-hybrid", "sol-deepseek-economy", "opus-sonnet-balanced",
-        "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "solo-gemini", "opus-deepseek-fleet", "claude-gemini",
-        "openai-anthropic-latest", "opus-sol-cross", "openai-gemini", "deepseek-gemini",
+        "opus-terra-economy", "astra-terra-balanced", "deepseek-only", "gemini-only", "opus-deepseek-fleet", "gemini-anthropic-mix",
+        "openai-anthropic-latest", "opus-sol-cross", "gemini-openai-mix", "gemini-deepseek-mix",
     ].iter().map(|n| bare(n)).collect()
 }
 
@@ -145,7 +145,7 @@ fn normal_work_follows_the_quota_table_of_the_routing_decisions() {
     assert_eq!(pick(w, quota(low, hi, None, out)), "opus-terra-economy", "A low + O, no D");
     assert_eq!(pick(w, quota(out, hi, None, out)), "astra-terra-balanced", "O only");
     assert_eq!(pick(w, quota(out, out, None, hi)), "deepseek-only", "D only");
-    assert_eq!(pick(w, quota(out, out, hi, out)), "solo-gemini", "G only");
+    assert_eq!(pick(w, quota(out, out, hi, out)), "gemini-only", "G only");
     assert_eq!(pick(Role::Code(Kind::Frontend), quota(hi, hi, hi, hi)), "opus-sonnet-deepseek", "frontend uses the default profile");
     assert_eq!(pick(w, QuotaRemaining::default()), "opus-sonnet-deepseek", "no readings never block a profile");
 }
@@ -154,14 +154,14 @@ fn normal_work_follows_the_quota_table_of_the_routing_decisions() {
 fn high_risk_work_and_diff_review_get_claude_gemini_and_derive_by_quota() {
     let (hi, low, out) = (Some(80.0), Some(10.0), Some(0.0));
     for role in [Role::HighRisk, Role::Review] {
-        assert_eq!(pick(role, quota(hi, hi, hi, hi)), "claude-gemini", "{role:?}: A + G");
+        assert_eq!(pick(role, quota(hi, hi, hi, hi)), "gemini-anthropic-mix", "{role:?}: A + G");
         assert_eq!(pick(role, quota(hi, hi, low, hi)), "openai-anthropic-latest", "{role:?}: A + O, G low");
-        assert_eq!(pick(role, quota(low, hi, hi, hi)), "openai-gemini", "{role:?}: A low + O + G");
-        assert_eq!(pick(role, quota(low, low, hi, hi)), "deepseek-gemini", "{role:?}: A and O low + G + D");
-        assert_eq!(pick(role, quota(out, out, hi, out)), "solo-gemini", "{role:?}: G only");
+        assert_eq!(pick(role, quota(low, hi, hi, hi)), "gemini-openai-mix", "{role:?}: A low + O + G");
+        assert_eq!(pick(role, quota(low, low, hi, hi)), "gemini-deepseek-mix", "{role:?}: A and O low + G + D");
+        assert_eq!(pick(role, quota(out, out, hi, out)), "gemini-only", "{role:?}: G only");
     }
     let a = advise_with_quota("gentle-shell", Role::Review, &saved(), &QuotaRemaining::default());
-    assert!(a.reason.contains("claude-gemini") && a.reason.contains("revisión"), "{}", a.reason);
+    assert!(a.reason.contains("gemini-anthropic-mix") && a.reason.contains("revisión"), "{}", a.reason);
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn every_suggestion_carries_a_short_reason_of_its_own() {
     let presets = crate::terminal::gentle_profiles::preset_profiles();
     let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
     let derived = advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &presets, &no_claude);
-    assert_eq!(derived.profile.as_deref(), Some("solo-gemini"));
+    assert_eq!(derived.profile.as_deref(), Some("gemini-only"));
     assert!(derived.reason.contains("cuota"), "{}", derived.reason);
     assert!(derived.why.chars().count() <= 120, "short enough for one line: {}", derived.why);
     // Nothing recommended, nothing to explain.

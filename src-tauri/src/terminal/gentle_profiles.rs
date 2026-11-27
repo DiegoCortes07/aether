@@ -31,14 +31,14 @@ pub fn validate_name(name: &str) -> Result<&str, TermError> {
 }
 
 /// Maps user-facing multi-provider profile aliases (`claude+gemini`, `openai+gemini`, `deepseek+gemini`, `solo gemini`)
-/// to their `gentle-pi`-safe canonical identifiers (`claude-gemini`, `openai-gemini`, `deepseek-gemini`, `solo-gemini`).
+/// to their Gentle Shell `profiles.json` canonical identifiers (`gemini-anthropic-mix`, `gemini-openai-mix`, `gemini-deepseek-mix`, `gemini-only`).
 pub fn canonical_name(name: &str) -> &str {
     let trimmed = name.trim();
     match trimmed.to_ascii_lowercase().as_str() {
-        "claude+gemini" | "claude-gemini" | "gemini+claude" | "gemini-claude" => "claude-gemini",
-        "openai+gemini" | "openai-gemini" | "codex+gemini" | "codex-gemini" | "gemini+openai" | "gemini-openai" => "openai-gemini",
-        "deepseek+gemini" | "deepseek-gemini" | "gemini+deepseek" | "gemini-deepseek" => "deepseek-gemini",
-        "solo gemini" | "solo-gemini" | "gemini-only" | "solo_gemini" => "solo-gemini",
+        "claude+gemini" | "claude-gemini" | "gemini+claude" | "gemini-claude" | "gemini-anthropic-mix" => "gemini-anthropic-mix",
+        "openai+gemini" | "openai-gemini" | "codex+gemini" | "codex-gemini" | "gemini+openai" | "gemini-openai" | "gemini-openai-mix" => "gemini-openai-mix",
+        "deepseek+gemini" | "deepseek-gemini" | "gemini+deepseek" | "gemini-deepseek" | "gemini-deepseek-mix" => "gemini-deepseek-mix",
+        "solo gemini" | "solo-gemini" | "gemini-only" | "solo_gemini" => "gemini-only",
         _ => trimmed,
     }
 }
@@ -74,94 +74,94 @@ fn preset_profile_table() -> [(&'static str, &'static str, &'static str, &'stati
     use serde_json::json;
     [
         (
-            "claude-gemini",
-            "claude-bridge/claude-opus-5-5",
-            "medium",
+            "gemini-anthropic-mix",
             "antigravity/gemini-4-neon",
+            "high",
+            "claude-bridge/claude-sonnet-5-5",
             json!({
-                "orchestrator": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium" },
+                "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
                 "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "gentle-ai-verify": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "high" },
-                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "gentle-ai-worker": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-risk": { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium" },
+                "review-resilience": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
                 "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-reliability": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
                 "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
                 "review-validator": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
-                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "jd-judge-a": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
                 "jd-fix-agent": { "model": "claude-bridge/claude-sonnet-5-5", "thinking": "medium" },
                 "jd-judge-b": { "model": "claude-bridge/claude-opus-5-5", "thinking": "high" }
             }),
         ),
         (
-            "deepseek-gemini",
+            "gemini-deepseek-mix",
             "antigravity/gemini-4-neon",
             "high",
-            "deepseek/deepseek-flash",
+            "antigravity/gemini-4-hydrogen",
             json!({
                 "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
                 "gentle-ai-explore": { "model": "deepseek/deepseek-flash", "thinking": "low" },
-                "gentle-ai-worker": { "model": "deepseek/deepseek-flash", "thinking": "high" },
-                "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "gentle-ai-worker": { "model": "antigravity/gemini-4-hydrogen", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "deepseek/deepseek-flash", "thinking": "max" },
+                "review-risk": { "model": "deepseek/deepseek-flash", "thinking": "max" },
                 "review-resilience": { "model": "deepseek/deepseek-flash", "thinking": "high" },
-                "review-readability": { "model": "deepseek/deepseek-flash", "thinking": "low" },
+                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
                 "review-reliability": { "model": "deepseek/deepseek-flash", "thinking": "high" },
                 "review-refuter": { "model": "deepseek/deepseek-flash", "thinking": "max" },
-                "review-validator": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-validator": { "model": "deepseek/deepseek-flash", "thinking": "high" },
                 "jd-judge-a": { "model": "deepseek/deepseek-flash", "thinking": "high" },
-                "jd-fix-agent": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "jd-fix-agent": { "model": "antigravity/gemini-4-hydrogen", "thinking": "medium" },
                 "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
             }),
         ),
         (
-            "openai-gemini",
-            "openai-codex/gpt-6-astra",
-            "medium",
-            "antigravity/gemini-4-neon",
-            json!({
-                "orchestrator": { "model": "openai-codex/gpt-6-astra", "thinking": "medium" },
-                "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "gentle-ai-verify": { "model": "openai-codex/gpt-6.2-sol", "thinking": "high" },
-                "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-validator": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
-                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "jd-fix-agent": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
-                "jd-judge-b": { "model": "openai-codex/gpt-6-astra", "thinking": "high" }
-            }),
-        ),
-        (
-            "solo-gemini",
+            "gemini-openai-mix",
             "antigravity/gemini-4-neon",
             "high",
-            "antigravity/gemini-4-neon",
+            "openai-codex/gpt-6.2-sol",
             json!({
                 "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
                 "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "gentle-ai-worker": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "gentle-ai-worker": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-risk": { "model": "openai-codex/gpt-6.2-astra", "thinking": "medium" },
+                "review-resilience": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
+                "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "review-reliability": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "review-validator": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "jd-judge-a": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "jd-fix-agent": { "model": "openai-codex/gpt-6.2-sol", "thinking": "medium" },
+                "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
+            }),
+        ),
+        (
+            "gemini-only",
+            "antigravity/gemini-4-neon",
+            "high",
+            "antigravity/gemini-4-hydrogen",
+            json!({
+                "orchestrator": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
+                "gentle-ai-explore": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
+                "gentle-ai-worker": { "model": "antigravity/gemini-4-hydrogen", "thinking": "medium" },
                 "gentle-ai-verify": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
                 "review-risk": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-resilience": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-resilience": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
                 "review-readability": { "model": "antigravity/gemini-3-8-flash", "thinking": "low" },
-                "review-reliability": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-reliability": { "model": "antigravity/gemini-4-hydrogen", "thinking": "high" },
                 "review-refuter": { "model": "antigravity/gemini-4-neon", "thinking": "high" },
-                "review-validator": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "jd-judge-a": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
-                "jd-fix-agent": { "model": "antigravity/gemini-4-neon", "thinking": "medium" },
+                "review-validator": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
+                "jd-judge-a": { "model": "antigravity/gemini-4-argon", "thinking": "medium" },
+                "jd-fix-agent": { "model": "antigravity/gemini-4-hydrogen", "thinking": "medium" },
                 "jd-judge-b": { "model": "antigravity/gemini-4-neon", "thinking": "high" }
             }),
         ),
     ]
 }
 
-/// Built-in multi-provider Gemini profiles requested for Gentle Shell (`claude-gemini`, `openai-gemini`,
-/// `deepseek-gemini`, `solo-gemini`).
+/// Built-in multi-provider Gemini profiles aligned with Gentle Shell (`gemini-anthropic-mix`, `gemini-openai-mix`,
+/// `gemini-deepseek-mix`, `gemini-only`).
 pub fn preset_profiles() -> Vec<ProfileInfo> {
     preset_profile_table()
         .into_iter()
@@ -413,11 +413,11 @@ mod tests {
     #[test]
     fn preset_gemini_profiles_and_antigravity_bridge_models_resolve_and_canonicalize() {
         for (alias, canonical, expected_orch, expected_worker) in [
-            ("claude+gemini", "claude-gemini", "claude-bridge/claude-opus-5-5", "antigravity/gemini-4-neon"),
-            ("openai+gemini", "openai-gemini", "openai-codex/gpt-6-astra", "antigravity/gemini-4-neon"),
-            ("deepseek+gemini", "deepseek-gemini", "antigravity/gemini-4-neon", "deepseek/deepseek-flash"),
-            ("solo gemini", "solo-gemini", "antigravity/gemini-4-neon", "antigravity/gemini-4-neon"),
-            ("gemini-only", "solo-gemini", "antigravity/gemini-4-neon", "antigravity/gemini-4-neon"),
+            ("claude+gemini", "gemini-anthropic-mix", "antigravity/gemini-4-neon", "claude-bridge/claude-sonnet-5-5"),
+            ("openai+gemini", "gemini-openai-mix", "antigravity/gemini-4-neon", "openai-codex/gpt-6.2-sol"),
+            ("deepseek+gemini", "gemini-deepseek-mix", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
+            ("solo gemini", "gemini-only", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
+            ("solo-gemini", "gemini-only", "antigravity/gemini-4-neon", "antigravity/gemini-4-hydrogen"),
         ] {
             assert_eq!(canonical_name(alias), canonical);
             let (orch, thinking) = orchestrator(&|_: &str| None, alias).unwrap();
@@ -429,7 +429,7 @@ mod tests {
         }
         let presets = list_with_presets(&|_: &str| None);
         let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
+        assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
         assert_eq!(
             normalize_bridge_model("antigravity-bridge/gemini-4-neon-high", None),
             ("antigravity/gemini-4-neon".to_string(), Some("high".to_string()))

@@ -246,10 +246,10 @@ test('a failing appendEntry or session manager is swallowed', async t => {
 
 test('preset multi-provider Gemini profiles bind and normalize antigravity-bridge routes', async t => {
   for (const [name, expectedOrch, expectedWorker] of [
-    ['claude-gemini', 'claude-bridge/claude-opus-5-5', 'antigravity/gemini-4-neon'],
-    ['openai-gemini', 'openai-codex/gpt-6-astra', 'antigravity/gemini-4-neon'],
-    ['deepseek-gemini', 'antigravity/gemini-4-neon', 'deepseek/deepseek-flash'],
-    ['solo-gemini', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-neon'],
+    ['gemini-anthropic-mix', 'antigravity/gemini-4-neon', 'claude-bridge/claude-sonnet-5-5'],
+    ['gemini-openai-mix', 'antigravity/gemini-4-neon', 'openai-codex/gpt-6.2-sol'],
+    ['gemini-deepseek-mix', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-hydrogen'],
+    ['gemini-only', 'antigravity/gemini-4-neon', 'antigravity/gemini-4-hydrogen'],
   ]) {
     const env = setup(t);
     (await load()).default(env.pi);

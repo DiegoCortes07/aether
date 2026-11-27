@@ -195,8 +195,8 @@ Three more roles come from the kind of task (`dispatch/router.rs`) and its words
 
 | Role | When | Claude Code | Codex | Antigravity | Gentle Shell profile |
 |------|------|-------------|-------|-------------|----------------------|
-| Diff review | review words (revisa, review, diff, juzga) | Opus 5.5 | Astra | Neon (xhigh) | `claude-gemini` |
-| High risk | backend work or a refactor that names concurrency, persisted data (migración, persistencia) or security (seguridad, permisos, credenciales) | Opus 5.5 | Astra | Neon (high) | `claude-gemini` |
+| Diff review | review words (revisa, review, diff, juzga) | Opus 5.5 | Astra | Neon (xhigh) | `gemini-anthropic-mix` |
+| High risk | backend work or a refactor that names concurrency, persisted data (migración, persistencia) or security (seguridad, permisos, credenciales) | Opus 5.5 | Astra | Neon (high) | `gemini-anthropic-mix` |
 | Long session | a refactor with none of those words; documentation also uses the fleet profile | Opus 5.5 | Astra | Neon (high) | `opus-deepseek-fleet` |
 
 Quick search (a `Search` kind) is the exploration role: Claude Code with Haiku, or agy with Hydrogen (low).
@@ -207,8 +207,8 @@ The profile is the first one of its list that is saved and whose providers all h
 
 | Work | Order tried |
 |------|-------------|
-| Normal (code) | `opus-sonnet-deepseek`, `opus-terra-deepseek`, `astra-deepseek-hybrid`, `sol-deepseek-economy`, `opus-sonnet-balanced`, `opus-terra-economy`, `astra-terra-balanced`, `deepseek-only`, `solo-gemini` |
-| High risk and diff review | `claude-gemini`, `openai-anthropic-latest`, `opus-sol-cross`, `openai-gemini`, `deepseek-gemini`, `solo-gemini` |
+| Normal (code) | `opus-sonnet-deepseek`, `opus-terra-deepseek`, `astra-deepseek-hybrid`, `sol-deepseek-economy`, `opus-sonnet-balanced`, `opus-terra-economy`, `astra-terra-balanced`, `deepseek-only`, `gemini-only` |
+| High risk and diff review | `gemini-anthropic-mix`, `openai-anthropic-latest`, `opus-sol-cross`, `gemini-openai-mix`, `gemini-deepseek-mix`, `gemini-only` |
 | Long session and docs | `opus-deepseek-fleet`, then the order of normal work from `astra-deepseek-hybrid` on |
 
 The two rows of the decisions that need Anthropic and OpenAI without Gemini (`openai-anthropic-latest` when Gemini is low, `opus-sol-cross` when there is no Gemini or DeepSeek) cannot be told apart by quota, so the first one that is saved wins. Not done: low-usage mode (only when the user asks for it explicitly) and the checks of `profiles.json` for the `astra-*` profiles (pending task 4 of the decisions).

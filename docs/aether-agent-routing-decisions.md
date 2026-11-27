@@ -18,11 +18,11 @@ An arrow means "if the previous subscription is not active".
 | Task | Chain | Gentle Shell profile |
 |---|---|---|
 | Frontend/UI | Claude (Opus 5.5) → Gentle Shell → AGY (Gemini 4 Neon) → Codex → OpenCode | `opus-sonnet-deepseek` |
-| Rust backend | Gentle Shell → Claude (Opus 5.5) → AGY (Neon) → Codex → OpenCode | `opus-sonnet-deepseek`; high risk (concurrency, persisted data, security): `claude-gemini` |
-| Large refactor | Gentle Shell → Claude (Fable 5.2 / Opus 5.5) → AGY → Codex → OpenCode | long single-thread session: `opus-deepseek-fleet`; many areas needing strong verification: `claude-gemini` |
+| Rust backend | Gentle Shell → Claude (Opus 5.5) → AGY (Neon) → Codex → OpenCode | `opus-sonnet-deepseek`; high risk (concurrency, persisted data, security): `gemini-anthropic-mix` |
+| Large refactor | Gentle Shell → Claude (Fable 5.2 / Opus 5.5) → AGY → Codex → OpenCode | long single-thread session: `opus-deepseek-fleet`; many areas needing strong verification: `gemini-anthropic-mix` |
 | Docs and presentations | Claude (Opus 5.5 + `pptx` skill) → Gentle Shell → AGY (Neon) → Codex | `opus-deepseek-fleet` |
 | Quick search | Claude (Explore + Haiku 5.5 + CodeGraph) → AGY (Hydrogen `low`) | none: starting an orchestrator costs more than the search |
-| Diff review | Gentle Shell → Claude (`review-*` agents) → AGY (Neon `xhigh`) → Codex (`codex-auto-review`) | `claude-gemini` (judges from two families: Neon `xhigh` and Opus 5.5) |
+| Diff review | Gentle Shell → Claude (`review-*` agents) → AGY (Neon `xhigh`) → Codex (`codex-auto-review`) | `gemini-anthropic-mix` (judges from two families: Argon/Neon and Opus 5.5) |
 
 When each CLI is worth it:
 - **AGY:** when Gentle Shell and Claude are unavailable, or for quick searches. Neon is on par with Opus 5.5 in public benchmarks.
@@ -45,17 +45,17 @@ A = Anthropic, O = OpenAI/Codex, G = AGY/Gemini, D = DeepSeek. "Low" means under
 | A low + O, no D | `opus-terra-economy` | proposed |
 | O only | `astra-terra-balanced` | repo |
 | D only | `deepseek-only` | repo |
-| G only | `solo-gemini` | proposed |
+| G only | `gemini-only` | repo |
 
 ### High risk and diff review
 
 | Quota available | Profile | Source |
 |---|---|---|
-| A + G | `claude-gemini` | proposed |
+| A + G | `gemini-anthropic-mix` | repo |
 | A + O, G low | `openai-anthropic-latest` | proposed |
 | A + O, no G or D | `opus-sol-cross` | proposed |
-| A low + O + G | `openai-gemini` | repo |
-| A and O low + G + D | `deepseek-gemini` | repo |
+| A low + O + G | `gemini-openai-mix` | repo |
+| A and O low + G + D | `gemini-deepseek-mix` | repo |
 
 ### Long sessions, docs, single-thread refactor
 

@@ -337,7 +337,7 @@ fn launch_selection_gentle_offers_antigravity_bridge_gemini_and_accepts_hybrid_p
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert_eq!(
         *r.host.launches.lock().unwrap(),
-        [format!("gentle-shell {} Some(\"antigravity/gemini-4-neon\")/Some(\"high\")/Some(\"solo-gemini\")", r.repo())]
+        [format!("gentle-shell {} Some(\"antigravity/gemini-4-neon\")/Some(\"high\")/Some(\"gemini-only\")", r.repo())]
     );
 }
 
@@ -1856,21 +1856,21 @@ fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_q
     };
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 75.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
     let healthy = rec("implementa el parser con TDD y su migración");
-    assert_eq!(healthy["profile"], "claude-gemini");
+    assert_eq!(healthy["profile"], "gemini-anthropic-mix");
     assert!(healthy["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-4-neon"));
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 4.0%; ventana 7d resta 80.0%\n- Codex: ventana 5h resta 65.0%; ventana 7d resta 70.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
     let low_claude = rec("implementa el parser con TDD y su migración");
-    assert_eq!(low_claude["profile"], "openai-gemini");
+    assert_eq!(low_claude["profile"], "gemini-openai-mix");
     assert!(low_claude["modelReason"].as_str().unwrap().contains("falta de cuota en Claude"), "{}", low_claude["modelReason"]);
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 3.0%\n- Codex: ventana 5h resta 5.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $12.00\n".into()));
     let low_claude_and_openai = rec("implementa el parser con TDD y su migración");
-    assert_eq!(low_claude_and_openai["profile"], "deepseek-gemini");
+    assert_eq!(low_claude_and_openai["profile"], "gemini-deepseek-mix");
 
     r.aether.set_quota_source(Arc::new(|| "## Quota\n- Claude Code: ventana 5h resta 2.0%\n- Codex: ventana 5h resta 4.0%\n- Antigravity: ventana Gemini Pro resta 88.0%\n- DeepSeek: saldo $0.00\n".into()));
     let only_gemini = rec("implementa el parser con TDD y su migración");
-    assert_eq!(only_gemini["profile"], "solo-gemini");
+    assert_eq!(only_gemini["profile"], "gemini-only");
 }
 
 #[test]

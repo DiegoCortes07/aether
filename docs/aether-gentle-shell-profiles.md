@@ -71,10 +71,10 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Perfil de Coste:** Mínimo.
 
 4. **`astra-deepseek-hybrid`** *(Recomendado cuando OpenAI es el stack principal)*
-   - **Orchestrator:** `openai-codex/gpt-6.2-astra` (thinking: `medium`)
+   - **Orchestrator:** `openai-codex/gpt-6-astra` (thinking: `medium`)
    - **Worker:** `openai-codex/gpt-6.1-terra` (thinking: `medium`)
    - **Explore & Verify:** `deepseek/deepseek-flash`
-   - **Judges:** Judge A: DeepSeek Flash | Fix: Terra | Judge B: Astra (`high`)
+   - **Judges:** Judge A: DeepSeek Flash | Fix: Terra | Judge B: Claude Opus 5.5 (`high`)
    - **Perfil de Coste:** Bajo.
 
 5. **`sol-deepseek-economy`** *(El caballo de batalla sin modelos flagship)*
@@ -98,7 +98,7 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 7. **`opus-terra-economy`** *(Opus al mando + Subagentes OpenAI Baratos)*
    - **Orchestrator:** `claude-bridge/claude-opus-5-5`
    - **Worker:** `openai-codex/gpt-6.1-terra`
-   - **Explore:** `openai-codex/gpt-6-luna`
+   - **Explore:** `deepseek/deepseek-flash` (`high`)
    - **Verify & Lentes:** `openai-codex/gpt-6.2-sol`
    - **Judges:** Sol (A) / Terra (Fix) / Opus 5.5 (B).
 
@@ -110,7 +110,7 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
    - **Judges:** Sol (A y Fix) / Opus 5.5 (B).
 
 9. **`astra-terra-balanced`** *(Puro OpenAI de Gama Alta)*
-   - **Orchestrator:** `openai-codex/gpt-6.2-astra`
+   - **Orchestrator:** `openai-codex/gpt-6-astra`
    - **Worker:** `openai-codex/gpt-6.1-terra`
    - **Explore:** `openai-codex/gpt-6-luna`
    - **Verify:** `openai-codex/gpt-6.1-sol`
@@ -142,40 +142,40 @@ En estos perfiles, las 6 lentes de revisión RDD (`review-risk`, `review-resilie
 
 ### Bloque C: Perfiles Integrados con Antigravity Gemini (`antigravity-bridge`)
 
-AETHER incluye de serie cuatro perfiles integrados que combinan proveedores con los modelos Gemini servidos por `@estebanforge/pi-antigravity-bridge` (`antigravity/*`). Se recuerdan automáticamente en `radar_memory.db` (`gentle_shell_profiles_v1`) y aceptan tanto el nombre canónico compatible con `gentle-pi` como los alias pedidos por el usuario:
+AETHER incluye de serie cuatro perfiles integrados alineados con `profiles.json` de Gentle Shell que combinan proveedores con los modelos Gemini servidos por `@estebanforge/pi-antigravity-bridge` (`antigravity/*`). Se recuerdan automáticamente en `radar_memory.db` (`gentle_profiles`) y aceptan tanto el nombre canónico de Gentle Shell como los alias pedidos por el usuario:
 
-14. **`claude-gemini`** *(alias: `claude+gemini`)*
-    - **Orchestrator:** `claude-bridge/claude-opus-5-5` (thinking: `high`)
-    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
+14. **`gemini-anthropic-mix`** *(alias: `claude+gemini`, `claude-gemini`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Worker:** `claude-bridge/claude-sonnet-5-5` (thinking: `medium`)
     - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
-    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
-    - **Judges:** Judge A: `antigravity/gemini-4-neon-xhigh` (`xhigh`) | Fix: `claude-bridge/claude-sonnet-5-5` (`medium`) | Judge B: `claude-bridge/claude-opus-5-5` (`high`)
-
-15. **`openai-gemini`** *(alias: `openai+gemini`, `codex+gemini`)*
-    - **Orchestrator:** `openai-codex/gpt-6.2-astra` (thinking: `high`)
-    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
-    - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
-    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
-    - **Judges:** Judge A: `antigravity/gemini-4-neon-xhigh` (`xhigh`) | Fix: `openai-codex/gpt-6.2-sol` (`medium`) | Judge B: `openai-codex/gpt-6.2-astra` (`high`)
-
-16. **`deepseek-gemini`** *(alias: `deepseek+gemini`)*
-    - **Orchestrator:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
-    - **Worker:** `deepseek/deepseek-flash` (thinking: `high`)
-    - **Explore:** `deepseek/deepseek-flash` (thinking: `low`)
     - **Verify:** `antigravity/gemini-4-neon` (thinking: `high`)
-    - **Judges:** Judge A: `deepseek/deepseek-flash` (`high`) | Fix: `deepseek/deepseek-flash` (`high`) | Judge B: `antigravity/gemini-4-neon-xhigh` (`xhigh`)
+    - **Judges:** Judge A: `antigravity/gemini-4-argon` (`medium`) | Fix: `claude-bridge/claude-sonnet-5-5` (`medium`) | Judge B: `claude-bridge/claude-opus-5-5` (`high`)
 
-17. **`solo-gemini`** *(alias: `solo gemini`, `gemini-only`)*
-    - **Orchestrator:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
-    - **Worker:** `antigravity/gemini-4-neon` (thinking: `high`)
+15. **`gemini-openai-mix`** *(alias: `openai+gemini`, `openai-gemini`, `codex+gemini`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Worker:** `openai-codex/gpt-6.2-sol` (thinking: `medium`)
     - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
-    - **Verify:** `antigravity/gemini-4-neon-xhigh` (thinking: `xhigh`)
-    - **Judges:** Judge A: `antigravity/gemini-4-hydrogen-xhigh` (`xhigh`) | Fix: `antigravity/gemini-4-neon` (`high`) | Judge B: `antigravity/gemini-4-neon-xhigh` (`xhigh`)
+    - **Verify:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Judges:** Judge A: `openai-codex/gpt-6.2-sol` (`medium`) | Fix: `openai-codex/gpt-6.2-sol` (`medium`) | Judge B: `antigravity/gemini-4-neon` (`high`)
+
+16. **`gemini-deepseek-mix`** *(alias: `deepseek+gemini`, `deepseek-gemini`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Worker:** `antigravity/gemini-4-hydrogen` (thinking: `medium`)
+    - **Explore:** `deepseek/deepseek-flash` (thinking: `low`)
+    - **Verify:** `deepseek/deepseek-flash` (thinking: `max`)
+    - **Judges:** Judge A: `deepseek/deepseek-flash` (`high`) | Fix: `antigravity/gemini-4-hydrogen` (`medium`) | Judge B: `antigravity/gemini-4-neon` (`high`)
+
+17. **`gemini-only`** *(alias: `solo gemini`, `solo-gemini`)*
+    - **Orchestrator:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Worker:** `antigravity/gemini-4-hydrogen` (thinking: `medium`)
+    - **Explore:** `antigravity/gemini-3-8-flash` (thinking: `low`)
+    - **Verify:** `antigravity/gemini-4-neon` (thinking: `high`)
+    - **Judges:** Judge A: `antigravity/gemini-4-argon` (`medium`) | Fix: `antigravity/gemini-4-hydrogen` (`medium`) | Judge B: `antigravity/gemini-4-neon` (`high`)
 
 ### Derivación por Cuota Restante
 
 Cuando `recommend_agent` evalúa `gentle-shell`, cruza los proveedores de cada perfil (`claude`, `codex`, `agy`, `deepseek`) con la cuota restante (`quota::remaining_from_brief`, umbral de cuota baja `< 15%`):
-- Si un proveedor tiene cuota baja o agotada, AETHER penaliza los perfiles que dependen de él y deriva automáticamente a los perfiles cuyos proveedores conservan cuota holgada (`claude-gemini` → `openai-gemini` → `deepseek-gemini` → `solo-gemini`).
+- Si un proveedor tiene cuota baja o agotada, AETHER penaliza los perfiles que dependen de él y deriva automáticamente a los perfiles cuyos proveedores conservan cuota holgada (`gemini-anthropic-mix` → `gemini-openai-mix` → `gemini-deepseek-mix` → `gemini-only`).
 - Una ventana o proveedor `"sin datos"` nunca se trata como `0%`.
 
 ---

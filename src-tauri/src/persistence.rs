@@ -812,8 +812,8 @@ impl Memory {
             .map_err(|e| e.to_string())
     }
 
-    /// Seeds and remembers AETHER's built-in multi-provider Gemini profiles (`claude-gemini`, `openai-gemini`,
-    /// `deepseek-gemini`, `solo-gemini`) in `radar_memory.db`.
+    /// Seeds and remembers AETHER's built-in multi-provider Gemini profiles (`gemini-anthropic-mix`, `gemini-openai-mix`,
+    /// `gemini-deepseek-mix`, `gemini-only`) in `radar_memory.db`.
     pub fn seed_gentle_profiles(&self) -> Result<Vec<crate::terminal::gentle_profiles::ProfileInfo>, String> {
         self.remember_gentle_profiles(&crate::terminal::gentle_profiles::preset_profiles())?;
         Ok(self.remembered_gentle_profiles())
@@ -1246,16 +1246,16 @@ mod forget_tests {
             assert!(m.remembered_gentle_profiles().is_empty());
             let seeded = m.seed_gentle_profiles().unwrap();
             let names: Vec<&str> = seeded.iter().map(|p| p.name.as_str()).collect();
-            assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
             m.set_selected_gentle_profile(Some("claude+gemini")).unwrap();
-            assert_eq!(m.selected_gentle_profile().as_deref(), Some("claude-gemini"));
+            assert_eq!(m.selected_gentle_profile().as_deref(), Some("gemini-anthropic-mix"));
         }
         {
             let reopened = Memory::open(&db).unwrap();
             let remembered = reopened.remembered_gentle_profiles();
             let names: Vec<&str> = remembered.iter().map(|p| p.name.as_str()).collect();
-            assert_eq!(names, ["claude-gemini", "deepseek-gemini", "openai-gemini", "solo-gemini"]);
-            assert_eq!(reopened.selected_gentle_profile().as_deref(), Some("claude-gemini"));
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+            assert_eq!(reopened.selected_gentle_profile().as_deref(), Some("gemini-anthropic-mix"));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
