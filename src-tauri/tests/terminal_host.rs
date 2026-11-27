@@ -385,8 +385,9 @@ fn rejected_dimensions_and_shutdown_do_not_accept_work() {
 fn idle_host_of_another_build(scratch: &Scratch) -> Arc<Mutex<Vec<String>>> {
     use std::io::BufRead;
     use serde_json::{json, Value};
+    use agent_radar_lib::terminal::protocol::PROTOCOL_VERSION;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let info = HostInfo { pid: 4242, port: listener.local_addr().unwrap().port(), token: "ab".repeat(32), version: 1 };
+    let info = HostInfo { pid: 4242, port: listener.local_addr().unwrap().port(), token: "ab".repeat(32), version: PROTOCOL_VERSION };
     agent_radar_lib::terminal::protocol::write_host_info(&host_file(&scratch.dir), &info).unwrap();
     let (ops, file) = (Arc::new(Mutex::new(Vec::<String>::new())), host_file(&scratch.dir));
     let record = ops.clone();
@@ -398,7 +399,7 @@ fn idle_host_of_another_build(scratch: &Scratch) -> Arc<Mutex<Vec<String>>> {
             let request: Value = serde_json::from_str(&line).unwrap();
             let op = request["op"].as_str().unwrap_or_default().to_owned();
             record.lock().unwrap().push(op.clone());
-            let result = if op == "hello" { json!({"pid": 4242, "version": 1, "build": "another-build"}) } else { Value::Null };
+            let result = if op == "hello" { json!({"pid": 4242, "version": PROTOCOL_VERSION, "build": "another-build"}) } else { Value::Null };
             writeln!(writer, "{}", json!({"rid": request["rid"], "ok": true, "result": result})).unwrap();
             if op == "shutdown" {
                 let _ = std::fs::remove_file(&file);
