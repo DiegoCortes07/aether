@@ -14,6 +14,7 @@ pub mod host;
 pub mod mirror;
 pub mod protocol;
 pub(crate) mod win;
+pub(crate) mod worktree_target;
 pub(crate) mod launch_models;
 
 use std::path::PathBuf;

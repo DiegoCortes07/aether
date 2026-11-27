@@ -87,7 +87,8 @@ impl Request {
             Self::Mission(m) => &m.task,
             Self::Delegation(m) => &m.mission.task,
         };
-        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).map_or(task, str::trim_end)
+        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
+            .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
     }
 
     /// The task as the router read it, what the agent tabs and the recommendations are worked out from: `task` for every
@@ -130,7 +131,7 @@ impl Request {
         match self {
             Self::Agent { raw, recommended: rec, .. } => {
                 raw.payload = program.to_owned();
-                raw.launch = LaunchOptions::default();
+                raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..LaunchOptions::default() };
                 *rec = recommended.clone();
             }
             Self::Mission(m) => mission(m),
@@ -254,6 +255,7 @@ impl Aether {
                     model: options.model.as_deref().map(canonical_model).filter(|m| models.contains(m)),
                     effort: options.effort.clone(),
                     profile: profile.map(|p| p.name.clone()),
+                    ..LaunchOptions::default()
                 },
                 recommended: recommended.unwrap_or_default(),
                 profiles,
@@ -379,7 +381,7 @@ impl Aether {
         let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
-                raw.launch = launch;
+                raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..launch };
                 let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
                 let Some(IssuedProposal { token, proposal, target_label, danger: gate, expires_at, .. }) = proposal else {
                     return Err(rejected.unwrap_or_else(|| "No se pudo validar el inicio.".into()));

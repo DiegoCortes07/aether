@@ -134,7 +134,7 @@ mod tests {
     use super::*;
 
     fn launch(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> LaunchOptions {
-        LaunchOptions { model: model.map(Into::into), effort: effort.map(Into::into), profile: profile.map(Into::into) }
+        LaunchOptions { model: model.map(Into::into), effort: effort.map(Into::into), profile: profile.map(Into::into), ..LaunchOptions::default() }
     }
     fn profiles() -> Vec<ProfileInfo> {
         vec![ProfileInfo { name: "opus-sonnet-deepseek".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()),

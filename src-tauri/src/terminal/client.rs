@@ -207,12 +207,13 @@ impl TerminalClient {
     /// Like `spawn_resume`, with the model and effort in `options`. A separate operation makes an older host reject rather than
     /// ignore the choice, and that rejection is reported as an outdated host.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
-        if options.is_empty() {
+        if options.is_empty() && !options.shared_cargo_target {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
         // Gentle Shell takes a chosen profile or model through the host's own extension and handoff: only a host of this
         // build applies them. Other programs take the choice on their command line and may use a busy older host.
-        let required = program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some());
+        let required = options.shared_cargo_target
+            || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
         self.inner.ensure_current_host(required)?;
         let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
         parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
@@ -554,6 +555,9 @@ fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&
             fields[name] = json!(value);
         }
     }
+    if options.shared_cargo_target {
+        fields["sharedCargoTarget"] = json!(true);
+    }
     fields
 }
 
@@ -768,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_launch_request_carries_the_model_and_effort_only_when_chosen() {
-        let both = protocol::LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()), profile: None };
+        let both = protocol::LaunchOptions { model: Some("claude-opus-5-5".into()), effort: Some("high".into()), profile: None, ..Default::default() };
         assert_eq!(
             launch_fields("claude", "C:\\w", Some("t"), Some("abcdefgh"), &both, 120, 30),
             json!({"program": "claude", "cwd": "C:\\w", "title": "t", "cols": 120, "rows": 30, "resume": "abcdefgh", "model": "claude-opus-5-5", "effort": "high"})

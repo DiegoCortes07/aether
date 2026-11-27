@@ -92,6 +92,16 @@ fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path) -> CommandBuilder 
     cmd
 }
 
+fn apply_shared_cargo_target(cmd: &mut CommandBuilder, cwd: &Path, enabled: bool) {
+    const KEY: &str = "CARGO_TARGET_DIR";
+    // Check the actual child environment, including a value inherited by the persistent host.
+    if enabled && cmd.get_env(KEY).is_none() {
+        if let Some(target) = super::worktree_target::for_checkout(cwd) {
+            cmd.env(KEY, target);
+        }
+    }
+}
+
 fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -534,6 +544,9 @@ impl Host {
             .take(120)
             .collect();
 
+        let mut cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
+        apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
+
         // Serialize shutdown acceptance with the entire spawn transaction.
         let mut life = self.lifecycle.lock().unwrap();
         if life.exiting {
@@ -547,7 +560,6 @@ impl Host {
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|_| TermError::spawn_failed())?;
-        let cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
         // Capture before the child can emit its first hook: fast-start telemetry must not predate its host.
         let started_ms = now_ms();
         let mut child = pair.slave.spawn_command(cmd).map_err(|_| TermError::spawn_failed())?;
@@ -797,6 +809,41 @@ mod tests {
         ] {
             assert!(cmd.get_env(key) == Some(OsStr::new(expected)), "unexpected {key}");
         }
+    }
+
+    #[test]
+    fn mission_pty_defaults_to_one_cargo_target_per_repository() {
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let temp = Temp(std::env::temp_dir().join(format!("mission-cargo-{}", uuid::Uuid::new_v4())));
+        let repo = temp.0.join("repo");
+        let git = repo.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let expected = temp.0.canonicalize().unwrap().join("repo.aether-target");
+        let key = "CARGO_TARGET_DIR";
+        for name in ["one", "two"] {
+            let wt = temp.0.join(name);
+            let admin = git.join("worktrees").join(name);
+            std::fs::create_dir_all(wt.join("src-tauri")).unwrap();
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+            std::fs::write(admin.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
+            cmd.env_remove(key);
+            apply_shared_cargo_target(&mut cmd, &wt, false);
+            assert_eq!(cmd.get_env(key), None, "ordinary spawn is unchanged");
+            apply_shared_cargo_target(&mut cmd, &wt.join("src-tauri"), true);
+            assert_eq!(cmd.get_env(key), Some(expected.as_os_str()));
+            for existing in ["chosen-target", ""] {
+                cmd.env(key, existing);
+                apply_shared_cargo_target(&mut cmd, &wt, true);
+                assert_eq!(cmd.get_env(key), Some(OsStr::new(existing)));
+            }
+        }
+        assert!(!expected.exists(), "launch configuration does not create the target folder");
     }
 
     #[test]
