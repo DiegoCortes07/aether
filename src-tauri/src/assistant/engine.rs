@@ -14,7 +14,9 @@
 use super::*;
 use crate::assistant::models;
 
-/// Large prompt budget for DeepSeek, direct APIs and AGY (all serve large-context models; Claude/Codex CLIs keep 64 KiB).
+/// Large prompt budget of every engine a turn can run on: DeepSeek, AGY, the direct APIs and the Claude Code and Codex
+/// CLIs all serve large-context models. The CLIs kept 64 KiB until 2026-11-27: beside the rules that left room for about
+/// one page of a file, so a question about how a project works could not be read across its files.
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
 /// What a turn says when the chosen CLI engine was not wired into this client (the terminal wires both).
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
@@ -299,10 +301,11 @@ impl EngineSnapshot {
 
     fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
-        // DeepSeek, AGY and the direct APIs all serve large-context models: with 64 KiB the rules and the world leave room
-        // for only two or three tool results, forcing many extra round-trips during a session audit.
+        // Every engine serves a large-context model: with 64 KiB the rules and the world leave room for only one or two
+        // tool results, forcing many extra round-trips during a session audit or the reading of a project. A name that is
+        // no engine reaches no provider and keeps the configured default.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
-        if matches!(engine, "deepseek" | "agy") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        if matches!(engine, "deepseek" | "agy" | "claude" | "openai") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         limits
     }
 
@@ -459,7 +462,7 @@ mod tests {
 
         let disabled = rig(&agy, Some(&old), "claude", true).engine_snapshot();
         let before = (agy.runs(), old.runs());
-        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(Limits::default().input_bytes + 1), false, "oversize")] {
+        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(DEEPSEEK_INPUT_BYTES + 1), false, "oversize")] {
             let (reply, used) = disabled.complete(&prompt, &AtomicBool::new(stop), None);
             assert_eq!(reply.unwrap_err().code, code);
             assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
@@ -672,7 +675,7 @@ mod tests {
             assert_eq!(go(&a, None).1.engine, "deepseek");
             assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
             a.set_engine(name, true, 10).unwrap();
-            assert_eq!(a.engine_input_limit(None), Limits::default().input_bytes);
+            assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES, "a CLI engine reads as much as the others");
         }
     }
 

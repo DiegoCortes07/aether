@@ -58,7 +58,8 @@ const MAX_CALLS_PER_STEP: usize = 3;
 pub(crate) const HISTORY_TURNS: usize = 12;
 pub(crate) const TURN_CHARS: usize = 800;
 /// Characters of the user's message a prompt carries, and a stored turn keeps, with an engine of the default 64 KiB input
-/// budget: about what fits beside RULES (≈33 KB), the world, the tool results and twelve turns of history.
+/// budget: about what fits beside RULES (≈33 KB), the world, the tool results and twelve turns of history. No engine a
+/// turn runs on has that budget since 2026-11-27 (`engine::limits_for`): it is what a name that is no engine reads.
 pub(crate) const USER_CHARS: usize = 2_000;
 /// The same with an engine whose budget is DeepSeek's 256 KiB or more: a long pasted text goes whole up to here
 /// (fix-paste-and-terminal-keys; the user chose a limit by engine). A full prompt at this size stays under that budget.
