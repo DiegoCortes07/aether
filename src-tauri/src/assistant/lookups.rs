@@ -21,8 +21,8 @@ pub const MAX_ROUNDS: usize = 2;
 /// As much as a search inspects of a file, so every line a hit names can be read.
 const READ_BYTES: u64 = SEARCH_FILE_BYTES;
 const RESULT_CHARS: usize = 6_000;
-/// The text of one page of a file that does not fit a result; the rest of `RESULT_CHARS` is its header and notice.
-const PAGE_CHARS: usize = RESULT_CHARS - 400;
+/// What the header and the notice of a page of a file take of the bytes a result may be.
+const PAGE_NOTICE_BYTES: usize = 400;
 /// Lines shown before the line a read asks for.
 const CONTEXT_LINES: usize = 3;
 const FRAGMENT_CHARS: usize = 240;
@@ -31,7 +31,8 @@ const ROUND_CHARS: usize = 14_000;
 const LIST_ENTRIES: usize = 100;
 const SEARCH_HITS: usize = 20;
 const SEARCH_FILES: usize = 2_000;
-const SEARCH_FILE_BYTES: u64 = 256 * 1024;
+/// The largest text file a search inspects and a read pages through: far more than any source file or document.
+const SEARCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TAIL_LINES: usize = 100;
 const AUDIT_ROWS: usize = 20;
 
@@ -50,6 +51,11 @@ pub struct RawLookup {
     /// `read_file` only: where a page that was cut continues, in characters of the masked text (0 = the start).
     #[serde(deserialize_with = "lenient_number")]
     pub offset: u64,
+    /// `list_dir` only: entries of the folder already shown (0 = the start).
+    #[serde(deserialize_with = "lenient_number")]
+    pub skip: u64,
+    /// `search` only: where a search that did not finish continues, as its result named it ("" = the start).
+    pub after: String,
 }
 
 /// A line or an offset as the model wrote it: a number, or digits in a string. Anything else (null, a negative, a
@@ -228,14 +234,16 @@ pub(crate) fn fragment(line: &str, pattern: &str) -> String {
     format!("{}{}{}", if start > 0 { "…" } else { "" }, chars[start..end].iter().collect::<String>(), if end < chars.len() { "…" } else { "" })
 }
 
-/// What `read_file` hands back: the masked text whole when it fits one result, otherwise one page of it that says
-/// which lines and characters it holds and how to ask for the rest. `line` (1-based, 0 = none) starts a few lines
-/// before that line, so a search hit is read with its paragraph; `offset` (characters of the masked text, wins over
-/// `line`) continues a page that was cut. `bytes` is the size of the file on disk: past `READ_BYTES` the text is only
-/// its start, and the page says so instead of passing for the whole file.
-pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64) -> Result<String, String> {
+/// What `read_file` hands back, in at most `max_bytes`: the masked text whole when it fits, otherwise one page of it
+/// that says which lines and characters it holds and how to ask for the rest. `line` (1-based, 0 = none) starts a few
+/// lines before that line, so a search hit is read with its paragraph; `offset` (characters of the masked text, wins
+/// over `line`) continues a page that was cut. `bytes` is the size of the file on disk: past `READ_BYTES` the text is
+/// only its start, and the page says so instead of passing for the whole file.
+pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64, max_bytes: usize) -> Result<String, String> {
     let chars: Vec<char> = redact(text).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
     let total = chars.len();
+    let size = |part: &[char]| part.iter().map(|c| c.len_utf8()).sum::<usize>();
+    let room = max_bytes.saturating_sub(PAGE_NOTICE_BYTES).max(1);
     let lines = chars.split(|c| *c == '\n').count() - usize::from(chars.last().is_none_or(|c| *c == '\n'));
     let beyond = bytes > READ_BYTES;
     let start = if offset > 0 {
@@ -248,13 +256,15 @@ pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64) -> Result<Str
         let start_of = |n: usize| if n <= 1 { 0 } else { chars.iter().enumerate().filter(|(_, c)| **c == '\n').nth(n - 2).map_or(total, |(i, _)| i + 1) };
         let (hit, before) = (start_of(wanted), start_of(wanted.saturating_sub(CONTEXT_LINES)));
         // The lines before it are context: never at the cost of the line that was asked for.
-        if hit - before <= PAGE_CHARS / 2 { before } else { hit }
+        if size(&chars[before..hit]) <= room / 2 { before } else { hit }
     } else { 0 };
-    if start == 0 && total <= RESULT_CHARS && !beyond { return Ok(chars.into_iter().collect()); }
-    let mut end = (start + PAGE_CHARS).min(total);
+    if start == 0 && !beyond && size(&chars) <= max_bytes { return Ok(chars.into_iter().collect()); }
+    let (mut end, mut used) = (start, 0);
+    while end < total && used + chars[end].len_utf8() <= room { used += chars[end].len_utf8(); end += 1; }
+    end = end.max(start + 1).min(total);
     if end < total {
         // Stop at the end of a line when one is near, so the next page starts on a whole line.
-        if let Some(newline) = chars[start..end].iter().rposition(|c| *c == '\n').filter(|at| *at >= PAGE_CHARS / 2) { end = start + newline + 1; }
+        if let Some(newline) = chars[start..end].iter().rposition(|c| *c == '\n').filter(|at| *at >= (end - start) / 2) { end = start + newline + 1; }
     }
     let shown = &chars[start..end];
     let first = 1 + chars[..start].iter().filter(|c| **c == '\n').count();
@@ -304,7 +314,7 @@ fn read_file(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
     let (_, file) = resolve(env, &l.project, &l.path)?;
     if !file.is_file() { return Err("no es un archivo".into()); }
     let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-    page(&read_text(&file, READ_BYTES)?, l.line, l.offset, bytes)
+    page(&read_text(&file, READ_BYTES)?, l.line, l.offset, bytes, RESULT_CHARS)
 }
 
 fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {

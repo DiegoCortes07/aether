@@ -3456,9 +3456,9 @@ fn later_steps_carry_the_step_number_and_the_notes_already_given() {
     assert_eq!(p.len(), 3);
     assert!(!p[0].contains("<progress>"), "the first step's prompt is unchanged");
     let tail = |s: &str| s[s.len().saturating_sub(700)..].to_owned();
-    assert!(p[1].contains("<progress>\nStep 2 of 10."), "{}", tail(&p[1]));
+    assert!(p[1].contains(&format!("<progress>\nStep 2 of {MAX_STEPS}.")), "{}", tail(&p[1]));
     assert!(p[1].contains("- Voy a mirar el parser de Antigravity.\n"), "{}", tail(&p[1]));
-    assert!(p[2].contains("Step 3 of 10.") && p[2].contains("- Voy a mirar el parser de Antigravity.\n- Ahora reviso el watcher.\n"), "{}", tail(&p[2]));
+    assert!(p[2].contains(&format!("Step 3 of {MAX_STEPS}.")) && p[2].contains("- Voy a mirar el parser de Antigravity.\n- Ahora reviso el watcher.\n"), "{}", tail(&p[2]));
     assert!(out.reply.starts_with("Listo: el padre"), "{}", out.reply);
 }
 
