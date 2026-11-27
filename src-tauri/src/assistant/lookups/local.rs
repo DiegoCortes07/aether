@@ -72,19 +72,20 @@ impl Reader<'_> {
         if let Some(id)=id {self.memory.ok_or("auditoría no disponible")?.audit_update_status(&id,if ok {"ok"} else {"failed"}).map_err(|_|"auditoría no disponible")?;}
         Ok(())
     }
-    fn read(&mut self,path: &Path,limit: u64) -> Result<String,String> {
+    /// The text of the first `limit` bytes of the file, and its size on disk.
+    fn read(&mut self,path: &Path,limit: u64) -> Result<(String,u64),String> {
         let mut options=OpenOptions::new();options.read(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;options.custom_flags(0x00200000).share_mode(3);}
         let file=options.open(path).map_err(|_|REFUSED)?;
-        if !file.metadata().is_ok_and(|m|m.is_file()) {return Err(REFUSED.into());}
+        let Some(size)=file.metadata().ok().filter(|m|m.is_file()).map(|m|m.len()) else {return Err(REFUSED.into());};
         let real=opened_path(&file,path)?;
         if !permitted(&real,true) || !plain(&real) {return Err(REFUSED.into());}
         let audit=self.audit(&real,"local_file")?;let outside=self.outside(&real);
         let mut bytes=Vec::new();let result=file.take(limit).read_to_end(&mut bytes);
         if outside && (result.is_ok() || !bytes.is_empty()) {self.outside_reads+=1;}
         self.finish(audit,result.is_ok())?;result.map_err(|_|REFUSED)?;
-        if looks_binary(&bytes) {return Err("no es un archivo de texto".into());}
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        if looks_binary(&bytes) {return Err(NOT_TEXT.into());}
+        Ok((String::from_utf8_lossy(&bytes).into_owned(),size))
     }
     fn list(&mut self,dir: &Path) -> Result<Vec<PathBuf>,String> {
         let audit=self.audit(dir,"local_directory")?;
@@ -100,30 +101,64 @@ impl Reader<'_> {
     fn search(&mut self,root: &Path,pattern: &str) -> Result<String,String> {
         let pattern=pattern.trim().to_lowercase();
         if !(3..=100).contains(&pattern.chars().count()) {return Err("el texto a buscar debe tener entre 3 y 100 caracteres".into());}
-        let mut pending=vec![(root.to_path_buf(),0)];let mut hits=Vec::new();let mut files=0;let mut entries=0;
+        let too_many=format!("se alcanzó el máximo de {SEARCH_FILES} entradas recorridas y quedaron carpetas sin revisar");
+        let mut pending=vec![(root.to_path_buf(),0)];let mut hits=Vec::new();let mut entries=0;
+        let (mut files,mut hit_chars,mut deep,mut stopped)=(0usize,0usize,0usize,None::<String>);
+        let (mut large,mut not_text,mut unread)=(Vec::new(),Vec::new(),Vec::new());
         'walk: while let Some((dir,depth))=pending.pop() {
-            if self.remaining_entries==0 {break;}
+            if self.remaining_entries==0 {stopped=Some(too_many);break;}
             for path in self.list(&dir)? {
-                entries+=1;if entries>SEARCH_FILES {break 'walk;}
+                entries+=1;if entries>SEARCH_FILES {stopped=Some(too_many);break 'walk;}
                 let name=path.file_name().unwrap_or_default().to_string_lossy();
-                if path.is_dir() {if depth<8 && !SKIP_DIRS.contains(&name.as_ref()) {pending.push((path,depth+1));}continue;}
-                if files>=SEARCH_FILES {break 'walk;}
-                if std::fs::metadata(&path).map_or(true,|m|m.len()>SEARCH_FILE_BYTES) {continue;}
-                files+=1;
+                let shown=path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                if path.is_dir() {
+                    if SKIP_DIRS.contains(&name.as_ref()) {continue;}
+                    if depth<SEARCH_DEPTH {pending.push((path,depth+1));} else {deep+=1;}
+                    continue;
+                }
+                match std::fs::metadata(&path) {
+                    Ok(m) if m.len()>SEARCH_FILE_BYTES=>{large.push(shown);continue;}
+                    Ok(_)=>{}
+                    Err(_)=>{unread.push(shown);continue;}
+                }
                 let text=match self.read(&path,SEARCH_FILE_BYTES) {
-                    Ok(text)=>text,Err(why) if why=="auditoría no disponible"=>return Err(why),Err(_)=>continue,
+                    Ok((text,_))=>text,Err(why) if why=="auditoría no disponible"=>return Err(why),
+                    Err(why)=>{if why==NOT_TEXT {not_text.push(shown);} else {unread.push(shown);}continue;}
                 };
+                files+=1;
                 for (i,line) in text.lines().enumerate() {
                     if line.to_lowercase().contains(&pattern) {
-                        hits.push(format!("{}:{}: {}",path.strip_prefix(root).unwrap_or(&path).display(),i+1,clean(line.trim(),160)));
-                        if hits.len()>=SEARCH_HITS {break 'walk;}
+                        let hit=format!("{shown}:{}: {}",i+1,fragment(line,&pattern));
+                        hit_chars+=hit.chars().count()+1;
+                        if hit_chars>HITS_CHARS {stopped=Some("el resultado llegó a su tamaño máximo y puede haber más aciertos".into());break 'walk;}
+                        hits.push(hit);
+                        if hits.len()>=SEARCH_HITS {stopped=Some(format!("se alcanzó el máximo de {SEARCH_HITS} aciertos y puede haber más"));break 'walk;}
                     }
                 }
             }
         }
-        Ok(if hits.is_empty() {"sin coincidencias en la búsqueda acotada; no es un inventario completo".into()} else {format!("{}\n…[búsqueda acotada; no es un inventario completo]",hits.join("\n"))})
+        // What was left out, with its reason: the answer may only call unread what is named here.
+        let mut limits:Vec<String>=stopped.into_iter().collect();
+        if deep>0 {limits.push(format!("{deep} carpeta(s) a más de {SEARCH_DEPTH} niveles sin revisar"));}
+        for (paths,why) in [(&large,format!("sin revisar por pesar más de {} KiB",SEARCH_FILE_BYTES/1024)),
+            (&not_text,"que no son texto y no se leyeron".to_owned()),(&unread,"que no se pudieron abrir".to_owned())] {
+            if paths.is_empty() {continue;}
+            let names=paths.iter().take(NAMED_FILES).map(|path|clean(path,60)).collect::<Vec<_>>().join(", ");
+            limits.push(format!("{} archivo(s) {why}: {names}{}",paths.len(),if paths.len()>NAMED_FILES {" y otros"} else {""}));
+        }
+        let coverage=if limits.is_empty() {format!("búsqueda terminada: {files} archivo(s) de texto revisados, sin límites alcanzados")}
+            else {format!("búsqueda acotada tras revisar {files} archivo(s) de texto: {}",limits.join("; "))};
+        Ok(if hits.is_empty() {format!("sin coincidencias [{coverage}]")} else {
+            format!("{}\n…[{coverage}. Cada acierto es solo un fragmento de su línea: para leer el párrafo completo usa read_file con ese archivo y \"line\" igual al número del acierto.]",hits.join("\n"))
+        })
     }
 }
+/// Folders below the searched one that a search enters.
+const SEARCH_DEPTH: usize = 8;
+/// Files a search names for each reason it left some out.
+const NAMED_FILES: usize = 3;
+/// The hits of one search; the rest of `RESULT_CHARS` says what the search covered and how to read a hit.
+const HITS_CHARS: usize = RESULT_CHARS - 1_200;
 pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>) -> Outcome {
     let mut known_project=known.iter().any(|root|root==&lookup.project) && !Path::new(&lookup.path).is_absolute();
     let known=known.iter().filter_map(|root|resolve_local(Path::new(root)).ok()).collect();
@@ -131,15 +166,16 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>)
     let raw=Path::new(&lookup.path);
     let path=if raw.is_absolute() {raw.to_path_buf()} else {Path::new(&lookup.project).join(raw)};
     let result=resolve_local(&path).and_then(|path|{known_project=!reader.outside(&path);match lookup.kind.as_str() {
-        "read_file"=>reader.read(&path,READ_BYTES),
+        // A file comes back masked and cut to its page, with the notice that continues it at the end.
+        "read_file"=>reader.read(&path,READ_BYTES).and_then(|(text,bytes)|page(&text,lookup.line,lookup.offset,bytes)),
         "list_dir"=>reader.list(&path).map(|paths|{
             let mut text=paths.iter().take(LIST_ENTRIES).map(|path|
                 format!("{}{}",path.file_name().unwrap_or_default().to_string_lossy(),if path.is_dir(){"/"}else{""})).collect::<Vec<_>>().join("\n");
-            if paths.len()>LIST_ENTRIES || reader.remaining_entries==0 {text.push_str("\n…[enumeración acotada]");}text
+            if paths.len()>LIST_ENTRIES || reader.remaining_entries==0 {text.push_str("\n…[enumeración acotada]");}sanitize(&text,RESULT_CHARS)
         }),
-        "search"=>reader.search(&path,&lookup.pattern),_=>Err(REFUSED.into()),
+        "search"=>reader.search(&path,&lookup.pattern).map(|text|sanitize(&text,RESULT_CHARS)),_=>Err(REFUSED.into()),
     }});
-    let ok=result.is_ok();let body=match result {Ok(text)=>sanitize(&text,RESULT_CHARS),Err(why)=>format!("refused: {why}")};
+    let ok=result.is_ok();let body=match result {Ok(text)=>text,Err(why)=>format!("refused: {why}")};
     let what=if known_project && reader.outside_audits==0 {
         let what=if lookup.kind=="search" {clean(&format!("\"{}\" en {}",lookup.pattern,lookup.project),160)}
             else {clean(&format!("{}{}{}",lookup.project,if lookup.path.is_empty(){""}else{" › "},lookup.path),160)};
