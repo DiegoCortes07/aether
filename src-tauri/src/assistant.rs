@@ -1073,6 +1073,8 @@ pub struct Assistant {
     claude: Mutex<Option<Arc<dyn Provider>>>,
     openai: Mutex<Option<Arc<dyn Provider>>>,
     direct_api: Mutex<HashMap<api::Engine, Arc<dyn Provider>>>,
+    #[cfg(test)]
+    test_input_cap: std::sync::atomic::AtomicUsize,
 }
 
 /// Returns the plain-text tail of the Radar-hosted terminal linked to a session id, if there is one.
@@ -1083,8 +1085,11 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), direct_api: Mutex::new(HashMap::new()) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_input_cap(&self, bytes: usize) { self.test_input_cap.store(bytes, Ordering::SeqCst); }
 
     /// Wires the terminal host in; until then a requested terminal tail reads as "not attached".
     pub fn set_terminal_tail(&self, tail: TerminalTail) { *self.terminal_tail.lock().unwrap() = Some(tail); }

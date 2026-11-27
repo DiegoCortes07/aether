@@ -109,3 +109,38 @@ fn the_message_limit_follows_the_engines_input_budget_and_a_full_large_prompt_st
     assert!(prompt.len() < large, "{} bytes", prompt.len());
     assert_eq!(section(&prompt, "history").matches(&"u".repeat(USER_CHARS_LARGE)).count(), 6, "each long user turn kept whole");
 }
+
+#[test]
+fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit() {
+    use crate::aether::{fit_prompt, USER_CHARS};
+    let limit = crate::assistant::Limits::default().input_bytes; // 64 KiB tight budget
+    let history: Vec<(String, String)> = (0..12)
+        .map(|i| {
+            let tag = format!("turn-{i:02} ");
+            if i % 2 == 0 { ("user".into(), format!("{tag}{}", "u".repeat(1_500))) } else { ("aether".into(), format!("{tag}{}", "a".repeat(700))) }
+        })
+        .collect();
+    let world = format!("HEAD-WORLD {}", "w".repeat(8_000));
+    let user = "quiero 3 agentes mas en aether";
+    let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
+    let (prompt, _) = fit_prompt(&world, &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "");
+    assert!(prompt.len() <= limit, "prompt {} must fit inside {limit}", prompt.len());
+    assert!(prompt.contains(user), "current user message is preserved");
+    assert!(section(&prompt, "history").contains("turn-11"), "newest history turn is kept");
+    assert!(!section(&prompt, "history").contains("turn-00"), "oldest history turns are dropped first");
+
+    // Even with empty history and an oversized world (e.g. 20 KB world on a 64 KiB cap), world is truncated to fit.
+    let huge_world = format!("WORLD-START {}", "é".repeat(15_000));
+    let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
+    let (prompt, _) = fit_prompt(&huge_world, &[], user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "");
+    assert!(prompt.len() <= limit, "prompt {} must fit inside {limit}", prompt.len());
+    assert!(prompt.contains(user));
+    assert!(section(&prompt, "world").starts_with("WORLD-START"));
+    assert!(section(&prompt, "world").contains("[world truncated due to context limit]"));
+
+    // Safety: a synthetic limit smaller than RULES alone must still terminate cleanly.
+    let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
+    let (prompt, _) = fit_prompt("small world", &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, 100, "", "");
+    assert!(section(&prompt, "history").is_empty());
+    assert!(section(&prompt, "world").trim().is_empty());
+}

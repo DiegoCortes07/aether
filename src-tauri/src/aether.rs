@@ -677,6 +677,72 @@ fn build_prompt_sized(world: &str, history: &[(String, String)], user: &str, res
     )
 }
 
+const WORLD_CLIP: &str = "\n[world truncated due to context limit]";
+
+/// Fits one step's prompt inside `limit` bytes: shortens then drops oldest tool results first, then drops oldest
+/// history turns, and finally truncates `world` on a char boundary if the base prompt still exceeds `limit`.
+/// Returns `(prompt, base_len)` where `base_len` reflects the effective history and world kept for `per_result`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_prompt(
+    world: &str,
+    history: &[(String, String)],
+    user: &str,
+    results: &mut Vec<String>,
+    omitted: &mut bool,
+    shortened: &mut bool,
+    last: bool,
+    user_limit: usize,
+    limit: usize,
+    suffix: &str,
+    digest: &str,
+) -> (String, usize) {
+    const NOTICE: &str = "[tool results omitted due to context limit]\n";
+    let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    let mut hist_skip = 0usize;
+    let mut world_buf: Option<String> = None;
+    let prompt = loop {
+        let active_world = world_buf.as_deref().unwrap_or(world);
+        let active_hist = &recent[hist_skip..];
+        let text = format!("{}{}", if *omitted { NOTICE } else { "" }, results.concat());
+        // Keep complete recent envelopes ahead of older ones. The public builder's
+        // head/tail fallback also accepts arbitrary text with no envelope boundaries.
+        if text.len() <= context::results_budget(limit) || results.len() <= 1 {
+            let mut prompt = format!(
+                "{}{suffix}",
+                build_prompt_sized(active_world, active_hist, user, &text, last, user_limit, context::results_budget(limit)),
+            );
+            if prompt.len() <= limit {
+                if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(digest); }
+                break prompt;
+            }
+            if results.is_empty() {
+                if hist_skip < recent.len() {
+                    hist_skip += 1;
+                    continue;
+                }
+                if !active_world.is_empty() {
+                    let excess = prompt.len() - limit;
+                    if active_world.len() > excess + WORLD_CLIP.len() {
+                        let keep = active_world.floor_char_boundary(active_world.len() - excess - WORLD_CLIP.len());
+                        world_buf = Some(format!("{}{WORLD_CLIP}", &active_world[..keep]));
+                    } else {
+                        world_buf = Some(String::new());
+                    }
+                    continue;
+                }
+                break prompt;
+            }
+        }
+        if context::shorten_oldest(results) { *shortened = true; continue; }
+        results.remove(0);
+        *omitted = true;
+    };
+    let active_world = world_buf.as_deref().unwrap_or(world);
+    let active_hist = &recent[hist_skip..];
+    let base = build_prompt_with(active_world, active_hist, user, NOTICE, true, user_limit).len() + suffix.len();
+    (prompt, base)
+}
+
 /// What the model is told when AETHER cut the user's message at the engine's limit (`user_chars`): the rest never reached
 /// it, and the cut is AETHER's, not the user's. `total` is the message's length before the cut (0: not cut). Only the
 /// turn's own message carries it: a seeded follow-up asks in words of its own. 2026-11-23: a reply told the user «tu
@@ -1730,7 +1796,6 @@ impl Aether {
             self.state("pensando");
             let last = synthesis_only || step == max_steps;
             let limit = engine.input_limit(sticky);
-            let notice = "[tool results omitted due to context limit]\n";
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
             let progress = progress_block(step, &notes);
@@ -1745,22 +1810,10 @@ impl Aether {
             } else {
                 String::new()
             };
-            let prompt = loop {
-                let text = format!("{}{}", if omitted { notice } else { "" }, results.concat());
-                // Keep complete recent envelopes ahead of older ones. The public builder's
-                // head/tail fallback also accepts arbitrary text with no envelope boundaries.
-                if text.len() <= context::results_budget(limit) || results.len() <= 1 {
-                    let mut prompt = format!("{}{cut}{plan}{autonomy}{progress}{nudge}{chain}", build_prompt_sized(&world, history, user, &text, last, user_limit, context::results_budget(limit)));
-                    if prompt.len() <= limit || results.is_empty() {
-                        if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(&digest); }
-                        break prompt;
-                    }
-                }
-                if context::shorten_oldest(&mut results) { shortened = true; continue; }
-                results.remove(0);
-                omitted = true;
-            };
-            let base = build_prompt_with(&world, history, user, notice, true, user_limit).len() + cut.len() + plan.len() + autonomy.len() + progress.len() + nudge.len() + chain.len();
+            let suffix = format!("{cut}{plan}{autonomy}{progress}{nudge}{chain}");
+            let (prompt, base) = fit_prompt(
+                &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
+            );
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);

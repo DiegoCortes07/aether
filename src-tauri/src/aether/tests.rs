@@ -78,6 +78,15 @@ impl Rig {
         self.aether.assistant.set_engine("claude", false, 1).unwrap();
         assert_eq!(self.aether.message_chars(), USER_CHARS_LARGE);
     }
+
+    /// Caps the rig's engine budget to 64 KiB (`USER_CHARS`) so tests of the small-budget trimming path remain deterministic
+    /// now that all large-context engines (including Claude/Codex CLIs) use the 256 KiB budget.
+    fn on_a_64_kib_engine(&self) {
+        self.aether.assistant.set_claude(self.seq.clone() as Arc<dyn Provider>);
+        self.aether.assistant.set_engine("claude", false, 1).unwrap();
+        self.aether.assistant.set_test_input_cap(crate::assistant::Limits::default().input_bytes);
+        assert_eq!(self.aether.message_chars(), USER_CHARS);
+    }
 }
 
 impl Drop for Rig { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.folder); } }
@@ -5740,6 +5749,9 @@ fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
     r.on_the_claude_code_engine();
     assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "a CLI engine reads as much as a direct API");
+    r.on_a_64_kib_engine();
+    assert_eq!(r.aether.message_chars(), USER_CHARS, "a 64 KiB budget keeps USER_CHARS");
+    r.aether.assistant.set_test_input_cap(0);
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(r.seq.clone())));
     r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
     assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE);

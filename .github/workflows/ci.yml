@@ -35,12 +35,23 @@ jobs:
 
       # The generic worktree tool is its own small crate: the main crate's test run does not include its suite.
       - name: cargo test (aether-worktrees)
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
       # The two suites are independent: the script tests (`npm test`) read nothing the Rust
       # suite writes, so either order works; this one is simply the order they always ran in.
+      # Run from `src-tauri` so cargo reads `src-tauri/.cargo/config.toml` (rust-lld), and point
+      # TEMP/TMP at `runner.temp` (outside AppData, which the working-root/folder security guards refuse).
       - name: cargo test
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        working-directory: src-tauri
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test
 
       - name: npm test
         run: npm test

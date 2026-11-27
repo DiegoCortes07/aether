@@ -252,7 +252,7 @@ impl Assistant {
         let openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone() }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
@@ -284,6 +284,8 @@ pub(crate) struct EngineSnapshot {
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
     api_fallback: Option<&'static str>,
     limits: Limits,
+    #[cfg(test)]
+    test_input_cap: usize,
 }
 
 impl EngineSnapshot {
@@ -306,6 +308,8 @@ impl EngineSnapshot {
         // no engine reaches no provider and keeps the configured default.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
         if matches!(engine, "deepseek" | "agy" | "claude" | "openai") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        #[cfg(test)]
+        if self.test_input_cap > 0 { limits.input_bytes = limits.input_bytes.min(self.test_input_cap); }
         limits
     }
 
@@ -462,7 +466,7 @@ mod tests {
 
         let disabled = rig(&agy, Some(&old), "claude", true).engine_snapshot();
         let before = (agy.runs(), old.runs());
-        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(DEEPSEEK_INPUT_BYTES + 1), false, "oversize")] {
+        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(disabled.input_limit(None) + 1), false, "oversize")] {
             let (reply, used) = disabled.complete(&prompt, &AtomicBool::new(stop), None);
             assert_eq!(reply.unwrap_err().code, code);
             assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
