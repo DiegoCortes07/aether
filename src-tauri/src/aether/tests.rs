@@ -70,12 +70,12 @@ impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
     }
-    /// The scripted provider answers as the Claude Code CLI, an engine of the default 64 KiB budget (`USER_CHARS`). The
-    /// rig's default engine (auto, answered by AGY) reads as much as DeepSeek since 7f4d163, so a test of the small
-    /// budget names a small engine.
+    /// Caps the rig's engine budget to 64 KiB (`USER_CHARS`) so tests of the small-budget trimming path remain deterministic
+    /// now that all large-context engines (including Claude/Codex CLIs) use the 256 KiB budget.
     fn on_a_64_kib_engine(&self) {
         self.aether.assistant.set_claude(self.seq.clone() as Arc<dyn Provider>);
         self.aether.assistant.set_engine("claude", false, 1).unwrap();
+        self.aether.assistant.set_test_input_cap(crate::assistant::Limits::default().input_bytes);
         assert_eq!(self.aether.message_chars(), USER_CHARS);
     }
 }
@@ -5731,8 +5731,12 @@ fn shortening_keeps_the_start_of_the_oldest_whole_result_and_stops_when_all_are_
 #[test]
 fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
+    r.aether.assistant.set_claude(r.seq.clone() as Arc<dyn Provider>);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "Claude CLI also uses the large budget");
     r.on_a_64_kib_engine();
-    assert_eq!(r.aether.message_chars(), USER_CHARS, "a CLI engine keeps the default budget");
+    assert_eq!(r.aether.message_chars(), USER_CHARS, "a 64 KiB budget keeps USER_CHARS");
+    r.aether.assistant.set_test_input_cap(0);
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(r.seq.clone())));
     r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
     assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE);
