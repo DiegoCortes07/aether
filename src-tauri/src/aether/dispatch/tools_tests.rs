@@ -2219,6 +2219,9 @@ fn a_gentle_shell_launch_carries_the_recommendation_recommend_agent_gives_for_it
     // What the request itself asked for, the saved profiles and the levels of each model are there to choose among.
     assert_eq!(gentle.asked, options(Some("antigravity/gemini-4-neon"), None, None));
     assert_eq!(gentle.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["deepseek-only", "opus-sonnet-deepseek"]);
+    // Each profile with the providers its own models say (here only its orchestrator's: no profile file is read in tests),
+    // never the ones its name suggests.
+    assert_eq!(gentle.providers, [vec!["deepseek".to_owned()], vec!["claude".to_owned()]]);
     assert_eq!(gentle.efforts.len(), view.models.len());
     assert!(gentle.efforts.iter().all(|levels| levels.iter().any(|l| l == "medium")), "{:?}", gentle.efforts);
     assert!(r.host.launches.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists(), "choosing starts nothing");
@@ -2416,10 +2419,9 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert_eq!(view.about.len(), 3, "{:?}", view.about);
-    assert_eq!(view.about[0], format!("Claude Code: {}", super::router::describe("claude")));
-    assert_eq!(view.about[1], "Por qué: el encargo es de interfaz (UI, TUI o frontend)");
-    assert!(view.about[2].starts_with("Recomendación: "), "{:?}", view.about);
+    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.reason);
+    // What the recommended model is for, in a few words and without naming it: what its row says in the choice.
+    assert_eq!(view.brief, "para interfaz");
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
     let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
     assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into() });
@@ -2440,12 +2442,11 @@ fn a_launch_choice_has_a_tab_per_startable_agent_of_the_chain_each_described_and
     assert_eq!((view.program.as_str(), view.star), ("codex", false), "the choice opens on the agent the request named");
     for tab in &view.tabs {
         let label = crate::assistant::actions::launch::label(&tab.program);
-        assert_eq!(tab.about[0], format!("{label}: {}", super::router::describe(&tab.program)), "{:?}", tab.about);
-        assert!(tab.about[1].starts_with("Por qué: "), "{:?}", tab.about);
+        assert!(tab.reason.starts_with(&format!("{label}: ")) && tab.reason.len() > label.len() + 2, "{}", tab.reason);
         assert_eq!(tab.id, view.id);
         assert!(tab.tabs.is_empty());
     }
-    assert_eq!(view.tabs[2].about[1], "Por qué: opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)");
+    assert!(view.tabs[2].reason.ends_with(": opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.tabs[2].reason);
     assert!(view.tabs[1].gentle.is_some(), "Gentle Shell's tab chooses profile, model and effort");
     assert!(view.tabs[1].gentle.as_ref().unwrap().asked == crate::terminal::protocol::LaunchOptions::default(), "nothing asked of another agent");
 }

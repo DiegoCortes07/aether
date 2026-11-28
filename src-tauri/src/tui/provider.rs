@@ -4,17 +4,28 @@
 //! spawns no CLI). The picker never saves anything itself: the loop applies the choice through `Panel` and closes it.
 //! A third mode (T6, S6) is the effort modal of a bare `/effort`: the same step machinery, frame and window over the levels of one model
 //! (`Picker::for_efforts`), with its own title and keys; Esc closes it (there is no step 1 to go back to).
-//! A fourth mode is the launch choice of a pending `start_agent` or `dispatch_mission` (`Picker::for_launch`): the models of the
-//! program in one step or, for Gentle Shell, its profile, model and effort in three (`Flow`), with what is recommended and what
-//! the request asked for marked. It chooses nothing by itself either: Enter on its last step hands the loop a `Launch`.
+//! A fourth mode is the launch choice of a pending `start_agent` or `dispatch_mission` (`Picker::for_launch`): the family and
+//! then the model of the program in two steps (`Families`: Claude's fable, opus, haiku and sonnet, Codex's astra, sol, terra
+//! and luna, Antigravity's models without their level) or, for Gentle Shell, its provider, profile, model and effort in four
+//! (`Flow`: only the profiles that use the provider chosen are listed), with what is recommended and what the request asked
+//! for marked. The families come from the catalogue (`assistant::models::family`) and the providers from the models each
+//! profile gives its roles (`GentleLaunchChoice::providers`): nothing is listed by hand or read from a profile's name. A
+//! catalogue that names no family is listed whole in one step, and says so. The last row of a family's models and of a
+//! provider's profiles goes back to the step before. It chooses nothing by itself either: Enter on its last step hands the
+//! loop a `Launch`.
 //!
 //! The terminal has no providers and no Memory, so two facts are deliberately unknown here: DeepSeek's readiness
 //! (read as «Disponibilidad no comprobada.», never «Sin clave.») and the current selection (fixed copy, no «(actual)»).
 //! With a chat the rows come from the passive probe (`assistant::availability`): opening the modal only stats files.
 //!
 //! Every list of models, profiles or efforts can be searched (`Picker::set_filter`, typed after `/`): only the rows whose
-//! name matches, without minding case or accents, are drawn, moved over, clicked and chosen. A launch choice draws its
-//! explanation as labelled blocks (the label in its own colour, a wrapped text under its first line) and a rule before the rows.
+//! name matches, without minding case or accents, are drawn, moved over, clicked and chosen.
+//!
+//! A launch choice explains itself in two places and nowhere else. Above its rows, one line of path (`Head::Crumb`): the
+//! agent, what was chosen in the steps already passed, and what this step chooses («Gentle Shell › Claude › perfil»). And
+//! beside the recommended row, after a ★, what the recommendation is for in a few words (`LaunchSelection::brief`: «para
+//! interfaz»), so the reason is always about the row it is written on; a modal too narrow to hold it there draws it on
+//! a line of its own under that row.
 
 use super::keys::Dir;
 use super::theme;
@@ -64,6 +75,30 @@ struct ModelRow {
     default: bool,
     /// A launch choice: what AETHER recommends for the task (« (recomendado)»).
     recommended: bool,
+    /// A launch choice: what follows the name in the muted ink (how many models a family holds, how many profiles use
+    /// a provider). Empty for every other row.
+    detail: Cow<'static, str>,
+    /// A launch choice: the row's own colour instead of the step's brand (each provider wears its own).
+    tint: Option<Color>,
+    /// A launch choice: Enter on this row goes back to the step before instead of choosing.
+    back: bool,
+}
+
+impl ModelRow {
+    /// A row with nothing marked.
+    fn plain(name: impl Into<Cow<'static, str>>, display: impl Into<Cow<'static, str>>) -> Self {
+        Self { name: name.into(), display: display.into(), default: false, recommended: false, detail: Cow::Borrowed(""), tint: None, back: false }
+    }
+
+    /// The last row of a group's list: back to the step that chose the group.
+    fn back(display: &'static str) -> Self {
+        Self { tint: Some(theme::MUTED), back: true, ..Self::plain("", display) }
+    }
+}
+
+/// `n` of something, as a row's detail: ` · 1 modelo`, ` · 3 modelos`.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!(" · {n} {}", if n == 1 { one } else { many })
 }
 
 /// What Enter on the last step of a launch picker hands the engine.
@@ -82,24 +117,128 @@ pub(super) struct Launch {
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente · ";
-/// The most lines of warning and explanation a launch choice draws above its rows (its tab strip and rules are apart).
-const HEAD_LINES: usize = 8;
+/// The most lines of warning a launch choice draws above its rows (its tab strip, its path and its rules are apart).
+const HEAD_LINES: usize = 6;
 /// What a list that can be searched adds last to its bottom border (a narrow modal clips it first).
 const SEARCH_HINT: &str = "/ busca";
-/// The marks of a row that wear their own colour: what is recommended, what the request asked for, what is saved.
-const MARKS: [(&str, Color); 3] = [(RECOMMENDED, theme::EMERALD), (REQUESTED, theme::CYAN), (" (actual)", theme::GOLD)];
+/// The marks of a row that wear their own colour: what the request asked for, what is saved. What is recommended is
+/// marked with `BEST`, last on its row.
+const MARKS: [(&str, Color); 2] = [(REQUESTED, theme::CYAN), (" (actual)", theme::GOLD)];
 /// What marks the tab of the agent the router puts first for the task.
 const STAR: &str = "★ ";
 /// The profile row that starts Gentle Shell with no profile, and the effort row that leaves the effort to the model.
 const NO_PROFILE: &str = "sin perfil";
 const DEFAULT_EFFORT: &str = "por defecto";
-const RECOMMENDED: &str = " (recomendado)";
+/// What marks the recommended row of a launch choice, last on it (or on a line of its own under it, `hanging`): the
+/// star and then what it is recommended for (`ModelStep::why`), or `RECOMMENDED` when the step has nothing to say.
+const BEST: &str = "  ★";
+const RECOMMENDED: &str = "recomendado";
 const REQUESTED: &str = " (solicitado)";
+/// What joins the parts of a launch choice's path.
+const CRUMB: &str = " › ";
+/// The rows that go back to the step before: the last one of a family's models and of a provider's profiles.
+const OTHER_FAMILY: &str = "‹ otra familia";
+const OTHER_PROVIDER: &str = "‹ otro proveedor";
+/// The group of the models that name no family, last among the families of a catalogue that names some.
+const NO_FAMILY: &str = "sin familia";
+/// The group of the profiles none of whose models says a provider.
+const NO_PROVIDER: &str = "sin proveedor identificado";
+/// What a launch choice says under its models when its catalogue names no family at all: they are listed whole.
+const NO_FAMILIES: &str = "El catálogo de este agente no trae familias: se listan todos sus modelos.";
+/// The providers AETHER has an agent for, as `GentleLaunchChoice::providers` names them, with what the provider step
+/// calls each; they are listed first and in this order. Any other provider keeps its own name, after them.
+const PROVIDERS: [(&str, &str); 4] = [("claude", "Claude"), ("codex", "Codex"), ("agy", "Gemini (Antigravity)"), ("deepseek", "DeepSeek")];
 
-/// A Gentle Shell launch choice: three steps of the same modal (profile, model, effort), each with its recommended row and
-/// the row the request asked for marked. The cursor of each step starts on what the request asked for, else on what the
-/// profile just chosen brings (its orchestrator's model and thinking, when the request named no model), else on the
-/// recommended value: Enter through the three launches exactly that.
+/// What the provider step calls the provider `key` (the empty one: the profiles without an identified provider).
+fn provider_label(key: &str) -> &str {
+    if key.is_empty() { return NO_PROVIDER; }
+    PROVIDERS.iter().find(|(k, _)| *k == key).map_or(key, |(_, label)| label)
+}
+
+/// A launch choice of a program whose catalogue names families (Claude Code, Codex, Antigravity): two steps of the same
+/// modal, the family and then the models of that family alone, each with its recommended row and the row the request asked
+/// for marked. The cursor starts on the family of the model the request asked for, else on the recommended one's, and
+/// then on that model: Enter through the two launches exactly what the one list used to preselect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Families {
+    id: String,
+    label: String,
+    engine: &'static str,
+    /// Each family with its models, in the catalogue's order; the models that name none go last, under the empty name.
+    groups: Vec<(String, Vec<String>)>,
+    /// What the request asked for and what is recommended for the task.
+    preferred: Option<String>,
+    recommended: Option<String>,
+    /// Why what the request chose was dropped, above both steps.
+    note: Option<String>,
+    /// What the recommendation is for (`LaunchSelection::brief`), beside the recommended row of both steps.
+    brief: String,
+    /// Chosen in the step already passed.
+    family: Option<String>,
+}
+
+impl Families {
+    /// The models of a catalogue by family, each family where its first model is listed. `None` when no model names one
+    /// (a program without a catalogue of its own, or models the table does not list): there is nothing to group.
+    fn groups(engine: &str, models: &[String]) -> Option<Vec<(String, Vec<String>)>> {
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut loose: Vec<String> = Vec::new();
+        for model in models {
+            let Some(family) = models::family(engine, model) else { loose.push(model.clone()); continue };
+            match groups.iter_mut().find(|(name, _)| name == family) {
+                Some((_, list)) => list.push(model.clone()),
+                None => groups.push((family.to_owned(), vec![model.clone()])),
+            }
+        }
+        if groups.is_empty() { return None; }
+        if !loose.is_empty() { groups.push((String::new(), loose)); }
+        Some(groups)
+    }
+
+    /// The family that holds `model`.
+    fn family_of(&self, model: Option<&str>) -> Option<String> {
+        let model = model?;
+        self.groups.iter().find(|(_, list)| list.iter().any(|m| m == model)).map(|(family, _)| family.clone())
+    }
+
+    /// The step that is open, with its cursor on the preselected row.
+    fn step(&self) -> ModelStep {
+        let said = |family: &str| if family.is_empty() { NO_FAMILY.to_owned() } else { family.to_owned() };
+        let (preferred, recommended) = (self.preferred.as_deref(), self.recommended.as_deref());
+        // `passed`: what the steps already passed chose, for the path above the rows.
+        let (n, title, rows, saved, wanted, passed): (u8, &str, Vec<ModelRow>, Option<String>, [Option<String>; 2], Vec<String>) = match &self.family {
+            None => {
+                let rows = self.groups.iter().map(|(family, list)| ModelRow {
+                    recommended: recommended.is_some_and(|r| list.iter().any(|m| m == r)),
+                    detail: counted(list.len(), "modelo", "modelos").into(),
+                    ..ModelRow::plain(family.clone(), said(family))
+                }).collect();
+                let asked = self.family_of(preferred);
+                (1, "Familia", rows, asked.clone(), [asked, self.family_of(recommended)], Vec::new())
+            }
+            Some(family) => {
+                let list = self.groups.iter().find(|(name, _)| name == family).map_or(&[][..], |(_, list)| list.as_slice());
+                let mut rows: Vec<ModelRow> = list.iter().map(|m| ModelRow { recommended: recommended == Some(m.as_str()), ..ModelRow::plain(m.clone(), m.clone()) }).collect();
+                rows.push(ModelRow::back(OTHER_FAMILY));
+                (2, "Modelo", rows, self.preferred.clone(), [self.preferred.clone(), self.recommended.clone()], vec![said(family)])
+            }
+        };
+        let cursor = wanted.into_iter().flatten().find_map(|w| rows.iter().position(|r| !r.back && r.name == w)).unwrap_or(0);
+        ModelStep {
+            engine: self.engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: None,
+            launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/2)", self.label))),
+            note: self.note.clone(), crumb: crumb(&self.label, passed, title), why: self.brief.clone(), more: n < 2,
+        }
+    }
+}
+
+/// A Gentle Shell launch choice: four steps of the same modal (provider, profile, model, effort), each with its recommended
+/// row and the row the request asked for marked. The profile step lists only the profiles that use the provider chosen
+/// (`GentleLaunchChoice::providers`: what the models of their roles say, never their names); the profiles whose models say
+/// none are one more group, «sin proveedor identificado». Without saved profiles there is no provider to choose and the
+/// steps are the last three. The cursor of each step starts on what the request asked for, else on what the profile just
+/// chosen brings (its orchestrator's model and thinking, when the request named no model), else on the recommended
+/// value: Enter through the four launches exactly that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Flow {
     id: String,
@@ -108,9 +247,11 @@ struct Flow {
     choice: crate::aether::GentleLaunchChoice,
     /// Why what the request chose was dropped, above every step.
     note: Option<String>,
-    /// What the agent is and why it is offered (`LaunchSelection::about`), above every step.
-    about: Vec<String>,
-    /// Chosen in the steps already passed: the profile (empty for none), then the model.
+    /// What the recommendation is for (`LaunchSelection::brief`), beside the recommended profile.
+    brief: String,
+    /// Chosen in the steps already passed: the provider (empty for the profiles without one; already chosen when there
+    /// are no profiles), the profile (empty for none), then the model.
+    provider: Option<String>,
     profile: Option<String>,
     model: Option<String>,
 }
@@ -121,31 +262,77 @@ impl Flow {
         self.choice.profiles.iter().find(|p| p.name == name)
     }
 
+    /// The providers profile `i` uses; none when no model of its roles says one.
+    fn providers_of(&self, i: usize) -> &[String] {
+        self.choice.providers.get(i).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// Whether profile `i` is listed under `provider` (the empty one lists the profiles without any).
+    fn uses(&self, i: usize, provider: &str) -> bool {
+        let own = self.providers_of(i);
+        if provider.is_empty() { own.is_empty() } else { own.iter().any(|p| p == provider) }
+    }
+
+    /// Every provider the saved profiles use, with how many profiles use it: the known ones first (`PROVIDERS`), then
+    /// the others by name, then the group of the profiles without an identified provider (the empty name).
+    fn providers(&self) -> Vec<(String, usize)> {
+        let count = |provider: &str| (0..self.choice.profiles.len()).filter(|&i| self.uses(i, provider)).count();
+        let mut others: Vec<&str> = self.choice.providers.iter().flatten().map(String::as_str).filter(|p| !p.is_empty() && PROVIDERS.iter().all(|(k, _)| k != p)).collect();
+        others.sort_unstable();
+        others.dedup();
+        PROVIDERS.iter().map(|(key, _)| *key).chain(others).chain(std::iter::once(""))
+            .map(|key| (key.to_owned(), count(key))).filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// The provider profile `name` is first listed under: its orchestrator's (the empty one when its models say none).
+    fn home(&self, name: Option<&str>) -> Option<String> {
+        let i = self.choice.profiles.iter().position(|p| Some(p.name.as_str()) == name)?;
+        Some(self.providers_of(i).first().cloned().unwrap_or_default())
+    }
+
+    /// How many steps the choice has: the provider is one of them only when there are profiles to list under it.
+    fn steps(&self) -> u8 {
+        if self.choice.profiles.is_empty() { 3 } else { 4 }
+    }
+
     /// The step that is open, with its cursor on the preselected row.
     fn step(&self) -> ModelStep {
         use crate::terminal::gentle_profiles::canonical_model;
         let (asked, rec) = (&self.choice.asked, &self.choice.recommended);
-        let row = |name: &str, display: String, recommended: bool| ModelRow { name: name.to_owned().into(), display: display.into(), default: false, recommended };
+        let row = |name: &str, display: String, recommended: bool| ModelRow { recommended, ..ModelRow::plain(name.to_owned(), display) };
         let said = |profile: &str| if profile.is_empty() { NO_PROFILE.to_owned() } else { profile.to_owned() };
         // `wanted`: the rows to start on, best first. `last`: with none of them listed the step starts on its last row
-        // (no profile, the default effort) instead of its first.
-        let (n, title, rows, saved, wanted, last, about): (u8, &str, Vec<ModelRow>, Option<String>, [Option<String>; 3], bool, Vec<String>) = match (&self.profile, &self.model) {
-            (None, _) => {
-                let mut rows: Vec<ModelRow> = self.choice.profiles.iter().map(|p| {
+        // (the default effort) instead of its first. `passed`: what the steps already passed chose, for the path above
+        // the rows. `why`: what the recommended row says after its star: the provider says which profile it is
+        // recommended for, the profile what the recommendation is for; a model and an effort say nothing more.
+        let (n, title, rows, saved, wanted, last, passed, why): (u8, &str, Vec<ModelRow>, Option<String>, [Option<String>; 3], bool, Vec<String>, String) = match (&self.provider, &self.profile, &self.model) {
+            (None, ..) => {
+                let (asked, recommended) = (self.home(asked.profile.as_deref()), self.home(rec.profile.as_deref()));
+                let rows = self.providers().into_iter().map(|(key, n)| ModelRow {
+                    recommended: recommended.as_deref() == Some(key.as_str()),
+                    detail: counted(n, "perfil", "perfiles").into(),
+                    tint: Some(if key.is_empty() { theme::NEUTRAL } else { theme::identity(&key).color }),
+                    ..ModelRow::plain(key.clone(), provider_label(&key).to_owned())
+                }).collect();
+                (1, "Proveedor", rows, asked.clone(), [asked, recommended, None], false, Vec::new(), rec.profile.clone().unwrap_or_default())
+            }
+            (Some(provider), None, _) => {
+                let mut rows: Vec<ModelRow> = self.choice.profiles.iter().enumerate().filter(|(i, _)| self.uses(*i, provider)).map(|(_, p)| {
                     let orchestrator: Vec<String> = [p.orchestrator_model.as_deref().map(canonical_model), p.orchestrator_thinking.clone()].into_iter().flatten().collect();
                     let display = std::iter::once(p.name.clone()).chain(orchestrator).collect::<Vec<_>>().join(" · ");
                     row(&p.name, display, rec.is_profile(&p.name))
                 }).collect();
                 rows.push(row("", NO_PROFILE.into(), false));
-                let about = (!rec.reason.trim().is_empty()).then(|| format!("Recomendación: {}", rec.reason.trim())).into_iter().collect();
-                (1, "Perfil", rows, asked.profile.clone(), [asked.profile.clone(), rec.profile.clone(), None], true, about)
+                // With profiles there was a provider step to go back to.
+                let chosen = (self.steps() == 4).then(|| { rows.push(ModelRow::back(OTHER_PROVIDER)); provider_label(provider).to_owned() });
+                (2, "Perfil", rows, asked.profile.clone(), [asked.profile.clone(), rec.profile.clone(), None], false, chosen.into_iter().collect(), self.brief.clone())
             }
-            (Some(profile), None) => {
+            (_, Some(profile), None) => {
                 let rows = self.models.iter().map(|m| row(m, m.clone(), rec.is_model(m))).collect();
                 let orchestrator = self.profile_info().and_then(|p| p.orchestrator_model.as_deref().map(canonical_model));
-                (2, "Modelo", rows, asked.model.clone(), [asked.model.clone(), orchestrator, rec.model.clone()], false, vec![format!("Perfil: {}", said(profile))])
+                (3, "Modelo", rows, asked.model.clone(), [asked.model.clone(), orchestrator, rec.model.clone()], false, vec![said(profile)], String::new())
             }
-            (Some(profile), Some(model)) => {
+            (_, Some(profile), Some(model)) => {
                 let levels = self.models.iter().position(|m| m == model).and_then(|i| self.choice.efforts.get(i)).cloned().unwrap_or_default();
                 let mut rows: Vec<ModelRow> = levels.iter().map(|l| row(l, l.clone(), rec.is_effort(l))).collect();
                 // With a profile and no effort the host starts with the profile's thinking: the row says so.
@@ -156,17 +343,25 @@ impl Flow {
                 rows.push(row("", unset, false));
                 // The profile's thinking goes with its orchestrator: a model the request named keeps the recommended effort.
                 let thinking = self.profile_info().filter(|_| asked.model.is_none()).and_then(|p| p.orchestrator_thinking.clone());
-                (3, "Esfuerzo", rows, asked.effort.clone(), [asked.effort.clone(), thinking, rec.effort.clone()], true, vec![format!("Perfil: {}", said(profile)), format!("Modelo: {model}")])
+                (4, "Esfuerzo", rows, asked.effort.clone(), [asked.effort.clone(), thinking, rec.effort.clone()], true, vec![said(profile), model.clone()], String::new())
             }
         };
-        let cursor = wanted.into_iter().flatten().filter(|w| !w.is_empty()).find_map(|w| rows.iter().position(|r| r.name == w))
+        // The empty name is a row of its own only among the providers (the profiles without one).
+        let cursor = wanted.into_iter().flatten().filter(|w| n == 1 || !w.is_empty()).find_map(|w| rows.iter().position(|r| !r.back && r.name == w))
             .unwrap_or(if last { rows.len() - 1 } else { 0 });
+        let (steps, n) = (self.steps(), n - (4 - self.steps()));
         ModelStep {
             engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), query: None, effort: None,
-            launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/3)", self.label))),
-            note: self.note.clone(), about: self.about.iter().cloned().chain(about).collect(), more: n < 3,
+            launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/{steps})", self.label))),
+            note: self.note.clone(), crumb: crumb(&self.label, passed, title), why, more: n < steps,
         }
     }
+}
+
+/// The path of a launch choice's step: the agent, what the steps already passed chose, and what this one chooses (its
+/// title's word, in lower case).
+fn crumb(agent: &str, passed: Vec<String>, title: &str) -> Vec<String> {
+    std::iter::once(agent.to_owned()).chain(passed).chain(std::iter::once(title.to_lowercase())).collect()
 }
 
 /// Step 2: the models of one engine, its saved model (the «(actual)» one) and where the cursor and the visible window are.
@@ -188,9 +383,12 @@ struct ModelStep {
     launch: Option<(String, String)>,
     /// A launch choice: why what the request chose was dropped, drawn above the rows.
     note: Option<String>,
-    /// A launch choice of several steps: what this step is about (the recommendation's reason, what was already chosen),
-    /// drawn above the rows.
-    about: Vec<String>,
+    /// A launch choice of several steps: its path, drawn in one line above the rows (the agent, what was already chosen,
+    /// what this step chooses). Empty for every other list.
+    crumb: Vec<String>,
+    /// A launch choice: what the recommended row says after its star (what it is recommended for). Empty: the row says
+    /// only that it is recommended.
+    why: String,
     /// A launch choice of several steps: Enter here opens the next one instead of choosing.
     more: bool,
 }
@@ -206,6 +404,11 @@ impl ModelStep {
     /// The row under the cursor, unless the search hides it (nothing is left to choose).
     fn current(&self) -> Option<&ModelRow> {
         self.visible().contains(&self.cursor).then(|| self.rows.get(self.cursor)).flatten()
+    }
+
+    /// What the recommended row of a launch choice says after its star.
+    fn reason(&self) -> &str {
+        if self.why.trim().is_empty() { RECOMMENDED } else { self.why.trim() }
     }
 }
 
@@ -224,57 +427,26 @@ pub(super) struct Picker {
     models: Option<ModelStep>,
     /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
     flow: Option<Flow>,
+    /// `Some` while the launch choice of a program whose catalogue names families is open: `models` is then its step.
+    families: Option<Families>,
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
     tab: usize,
 }
 
-/// One line above the rows: a launch choice's agent tabs and the rule under them, a warning, what it is about, the rule
-/// before its rows; and the search line of any list being searched.
+/// One line above the rows: a launch choice's agent tabs and the rule under them, a warning, its path, the rule before
+/// its rows; and the search line of any list being searched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Head {
     Tabs,
     Rule,
     Warn(String),
-    /// One line of an explanation: `lead` is its label on the first line (`Por qué: `) and as many blanks on the next ones.
-    About { lead: String, tone: Tone, text: String },
-    /// The rule between the explanation and the rows.
+    /// The path of a launch choice of several steps (`ModelStep::crumb`).
+    Crumb,
+    /// The rule between what is said above the rows and the rows.
     Split,
     Search,
-}
-
-/// The colour of an explanation's label: the agent (its brand), why it is offered, what is recommended, what is chosen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tone {
-    Agent,
-    Why,
-    Advice,
-    Chosen,
-    Plain,
-}
-
-/// The lines of explanation `text` (the `n`th of its step) takes in `width` cells: a known `Label: text` keeps its label
-/// on the first line and wraps the text under itself (a hanging indent); anything else wraps whole and muted.
-fn about_lines(n: usize, text: &str, width: usize) -> Vec<Head> {
-    let labelled = text.split_once(": ").and_then(|(label, rest)| {
-        let tone = match label {
-            "Por qué" => Tone::Why,
-            "Recomendación" => Tone::Advice,
-            "Perfil" | "Modelo" => Tone::Chosen,
-            _ if n == 0 && label.chars().count() <= 24 => Tone::Agent,
-            _ => return None,
-        };
-        let lead = format!("{label}: ");
-        (lead.chars().count() * 2 <= width).then_some((lead, tone, rest))
-    });
-    let Some((lead, tone, rest)) = labelled else {
-        return wrap(text, width).into_iter().map(|text| Head::About { lead: String::new(), tone: Tone::Plain, text }).collect();
-    };
-    let indent = lead.chars().count();
-    wrap(rest, width - indent).into_iter().enumerate()
-        .map(|(i, text)| Head::About { lead: if i == 0 { lead.clone() } else { " ".repeat(indent) }, tone, text })
-        .collect()
 }
 
 impl Default for Picker {
@@ -286,7 +458,12 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, tabs: Vec::new(), tab: 0 }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, families: None, tabs: Vec::new(), tab: 0 }
+    }
+
+    /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
+    fn of_step(step: ModelStep, notice: Option<String>) -> Self {
+        Self { models: Some(step), notice, ..Self::new(&[], None) }
     }
 
     /// The engines of step 1.
@@ -305,18 +482,19 @@ impl Picker {
         }
         let in_model = models::effort_is_in_model(engine);
         let default = default.filter(|_| !in_model);
-        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { name: (*l).into(), display: (*l).into(), default: default == Some(*l), recommended: false }).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow { default: default == Some(*l), ..ModelRow::plain(*l, *l) }).collect();
         if !in_model {
-            rows.push(ModelRow { name: DEFAULT_ROW.into(), display: DEFAULT_ROW.into(), default: false, recommended: false });
+            rows.push(ModelRow::plain(DEFAULT_ROW, DEFAULT_ROW));
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: Some(title), launch: None, note: None, about: Vec::new(), more: false };
-        Some(Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 })
+        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: Some(title), launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false };
+        Some(Self::of_step(step, None))
     }
 
-    /// The launch choice of a pending request: the models of its program in one step or, for Gentle Shell, the profile, the
-    /// model and the effort in three (`Flow`). What the request asked for is marked « (solicitado)» and starts under the cursor.
+    /// The launch choice of a pending request: the family and the model of its program in two steps (`Families`) or, for
+    /// Gentle Shell, the provider, the profile, the model and the effort in four (`Flow`). What the request asked for is
+    /// marked « (solicitado)» and starts under the cursor.
     /// With agent tabs (`LaunchSelection::tabs`) it opens on the request's own agent, its tab among the others.
     pub(super) fn for_launch(mut view: crate::aether::LaunchSelection) -> Self {
         let tabs = std::mem::take(&mut view.tabs);
@@ -350,25 +528,34 @@ impl Picker {
     fn launch_choice(view: crate::aether::LaunchSelection) -> Self {
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
-            let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, about: view.about, profile: None, model: None };
-            return Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice: None, models: Some(flow.step()), flow: Some(flow), tabs: Vec::new(), tab: 0 };
+            // Without profiles there is no provider to choose: the choice opens on its profile step («sin perfil»).
+            let provider = choice.profiles.is_empty().then(String::new);
+            let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, brief: view.brief, provider, profile: None, model: None };
+            return Self { flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) };
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
+        if let Some(groups) = Families::groups(engine, &view.models) {
+            let families = Families {
+                id: view.id, label: label.to_owned(), engine, groups, preferred: view.preferred, recommended: view.recommended,
+                note: view.note, brief: view.brief, family: None,
+            };
+            return Self { families: Some(families.clone()), ..Self::of_step(families.step(), None) };
+        }
         let recommended = view.recommended.as_deref();
-        let rows: Vec<_> = view.models.into_iter().map(|id| {
-            let marked = recommended == Some(id.as_str());
-            ModelRow { display: id.clone().into(), name: id.into(), default: false, recommended: marked }
-        }).collect();
+        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { recommended: recommended == Some(id.as_str()), ..ModelRow::plain(id.clone(), id) }).collect();
         // What the request asked for, else the recommended model, else the first.
         let cursor = [view.preferred.as_deref(), recommended].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
+        // A catalogue without families is listed whole, and says so: no family is made up for its models.
         let notice = if !view.catalog_available {
-            Some("Catálogo no disponible para este agente.".into())
+            "Catálogo no disponible para este agente."
+        } else if rows.is_empty() {
+            "No hay modelos disponibles para este agente."
         } else {
-            rows.is_empty().then(|| "No hay modelos disponibles para este agente.".into())
+            NO_FAMILIES
         };
         let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, effort: None,
-            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, about: view.about, more: false };
-        Self { rows: Vec::new(), current: None, cursor: 0, chose: false, notice, models: Some(step), flow: None, tabs: Vec::new(), tab: 0 }
+            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, crumb: Vec::new(), why: view.brief, more: false };
+        Self::of_step(step, Some(notice.to_owned()))
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
@@ -376,30 +563,49 @@ impl Picker {
     }
 
     /// The model the launch choice stands on: the row under the cursor of its model step, the model already chosen once
-    /// a Gentle Shell choice is past it, none before it.
+    /// a Gentle Shell choice is past it, none before it (on a family, a provider or a profile, or on a row that goes back).
     #[cfg(test)]
     pub(super) fn launch_model(&self) -> Option<&str> {
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
-        match &self.flow {
-            Some(Flow { profile: None, .. }) => None,
-            Some(Flow { model: Some(model), .. }) => Some(model),
-            _ => Some(step.rows.get(step.cursor)?.name.as_ref()),
+        match (&self.flow, &self.families) {
+            (Some(Flow { profile: None, .. }), _) | (_, Some(Families { family: None, .. })) => None,
+            (Some(Flow { model: Some(model), .. }), _) => Some(model),
+            _ => step.rows.get(step.cursor).filter(|row| !row.back).map(|row| row.name.as_ref()),
         }
     }
 
-    /// Enter in a launch choice. On its last step: what to launch. On an earlier step of a Gentle Shell choice: the row
-    /// under the cursor is kept, the next step opens with its own preselection, and nothing is chosen yet.
+    /// Enter in a launch choice. On its last step: what to launch. On an earlier step (a family, or the provider, the
+    /// profile and the model of a Gentle Shell choice): the row under the cursor is kept, the next step opens with its own
+    /// preselection, and nothing is chosen yet. On the row that goes back: the step before opens again, on what was chosen
+    /// in it, and nothing is chosen either.
     pub(super) fn launch_enter(&mut self) -> Option<Launch> {
         let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
-        let name = step.current()?.name.to_string();
-        let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
-        match (&flow.profile, &flow.model) {
-            (None, _) => flow.profile = Some(name),
-            (Some(_), None) => flow.model = Some(name),
-            (Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program }),
-        }
-        self.models = Some(flow.step());
+        let row = step.current()?;
+        let (name, back) = (row.name.to_string(), row.back);
+        // What the step gone back to starts on: the group that was open.
+        let mut left = None;
+        let next = if let Some(families) = self.families.as_mut() {
+            match &families.family {
+                None => families.family = Some(name),
+                Some(_) if back => left = families.family.take(),
+                Some(_) => return Some(Launch { model: name, rest: None, program }),
+            }
+            families.step()
+        } else if let Some(flow) = self.flow.as_mut() {
+            match (&flow.provider, &flow.profile, &flow.model) {
+                (None, ..) => flow.provider = Some(name),
+                (Some(_), None, _) if back => left = flow.provider.take(),
+                (Some(_), None, _) => flow.profile = Some(name),
+                (_, Some(_), None) => flow.model = Some(name),
+                (_, Some(profile), Some(model)) => return Some(Launch { model: model.clone(), rest: Some((name, profile.clone())), program }),
+            }
+            flow.step()
+        } else {
+            return Some(Launch { model: name, rest: None, program });
+        };
+        let at = left.and_then(|left| next.rows.iter().position(|r| r.name == left));
+        self.models = Some(ModelStep { cursor: at.unwrap_or(next.cursor), ..next });
         self.notice = None;
         None
     }
@@ -441,6 +647,7 @@ impl Picker {
         self.notice = None;
         self.models = None;
         self.flow = None;
+        self.families = None;
     }
 
     /// The engine under the cursor of step 1.
@@ -468,13 +675,13 @@ impl Picker {
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
     /// False, and nothing changes, for an engine without models (`auto`).
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
-        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { name: m.name.into(), display: m.display.into(), default: i == 0, recommended: false }).collect();
+        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { default: i == 0, ..ModelRow::plain(m.name, m.display) }).collect();
         if rows.is_empty() {
             return false;
         }
         let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
         let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: None, launch: None, note: None, about: Vec::new(), more: false });
+        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: None, launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false });
         self.chose = false;
         self.notice = None;
         true
@@ -548,9 +755,16 @@ impl Picker {
         self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
     }
 
+    /// The recommended row of the open launch step whose reason does not fit beside it in `inner` cells. `None` when it
+    /// fits, when nothing is recommended and when the search hides that row.
+    fn long_reason(&self, inner: usize) -> Option<usize> {
+        let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
+        step.visible().into_iter().find(|&i| step.rows[i].recommended).filter(|&i| self.row_text(i).chars().count() > inner)
+    }
+
     /// The lines above the rows. A launch choice: its agent tabs and a rule (when it has tabs), why what the request chose
-    /// was dropped (a warning), then what the agent and the step are about, and a rule before the rows. At most
-    /// `HEAD_LINES` of warning and explanation, so the rows always keep room. Any list being searched: its search line.
+    /// was dropped (a warning of at most `HEAD_LINES` lines, so the rows always keep room), then its path in one line
+    /// (a choice of several steps), and a rule before the rows. Any list being searched: its search line.
     fn head_lines(&self, width: usize) -> Vec<Head> {
         let Some(step) = self.models.as_ref() else { return Vec::new() };
         let search = step.query.is_some().then_some(Head::Search);
@@ -558,11 +772,10 @@ impl Picker {
             return search.into_iter().collect();
         }
         let tabs = (!self.tabs.is_empty()).then_some([Head::Tabs, Head::Rule]).into_iter().flatten();
-        let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn);
-        let about = step.about.iter().enumerate().flat_map(|(n, text)| about_lines(n, text, width));
-        let explained: Vec<Head> = note.chain(about).take(HEAD_LINES).collect();
-        let split = (!explained.is_empty()).then_some(Head::Split);
-        tabs.chain(explained).chain(split).chain(search).collect()
+        let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn).take(HEAD_LINES);
+        let said: Vec<Head> = note.chain((!step.crumb.is_empty()).then_some(Head::Crumb)).collect();
+        let split = (!said.is_empty()).then_some(Head::Split);
+        tabs.chain(said).chain(split).chain(search).collect()
     }
 
     /// The tab strip of a choice with agent tabs: each agent's label (★ on the router's first), the open one bracketed.
@@ -596,16 +809,24 @@ impl Picker {
     }
 
     /// One text line per row of the open step. Step 1: gutter, label, «(actual)» only for a known selection, availability.
-    /// Step 2: gutter, display name, id, «(predeterminado)» on the default, «(actual)» on the saved model.
+    /// Step 2: gutter, display name, id, «(predeterminado)» on the default, «(actual)» on the saved model. A launch
+    /// choice: gutter, name, how many it holds, « (solicitado)» on what the request asked for and, last on the
+    /// recommended row, the star and what it is recommended for.
     pub(super) fn row_text(&self, i: usize) -> String {
+        self.row_said(i, true)
+    }
+
+    /// `row_text`, with the star and the reason of a launch choice's recommended row (`reason`) or without them (they
+    /// are then drawn on a line of their own under the row).
+    fn row_said(&self, i: usize, reason: bool) -> String {
         if let Some(step) = &self.models {
             let m = &step.rows[i];
             let gutter = if i == step.cursor { CURSOR } else { "  " };
             let default = if m.default { " (predeterminado)" } else { "" };
             if step.launch.is_some() {
-                let recommended = if m.recommended { RECOMMENDED } else { "" };
-                let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { REQUESTED } else { "" };
-                return format!("{gutter}{}{recommended}{mark}", m.display);
+                let mark = if !m.back && step.saved.as_deref() == Some(m.name.as_ref()) { REQUESTED } else { "" };
+                let best = if m.recommended && reason { format!("{BEST} {}", step.reason()) } else { String::new() };
+                return format!("{gutter}{}{}{mark}{best}", m.display, m.detail);
             }
             let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (actual)" } else { "" };
             if step.effort.is_some() {
@@ -686,13 +907,16 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     // The border text of step 2 (hint and efforts, a space on each side, the two corners) fits too, up to `MAX_WIDTH`.
     let tabs_hint = if picker.tabs.len() > 1 { TABS_HINT.chars().count() } else { 0 };
     let longest = longest.max(picker.models.as_ref().map_or(0, |m| widest_border(m) + tabs_hint + 4));
-    // And the tab strip, whole when it can be.
+    // And the tab strip and the path of a launch choice, whole when they can be.
     let longest = if picker.tabs.is_empty() { longest } else { longest.max(picker.tab_strip().0.chars().count() + 2) };
+    let longest = longest.max(picker.models.as_ref().map_or(0, |m| m.crumb.join(CRUMB).chars().count() + 2));
     let base = body.width.min(BASE_WIDTH);
     let room = body.width.saturating_sub(4).max(base);
     let width = u16::try_from(longest).unwrap_or(MAX_WIDTH).clamp(base, MAX_WIDTH).min(room);
     let inner = usize::from(width.saturating_sub(2));
-    let height = u16::try_from(2 + picker.len() + picker.extra_lines(inner)).unwrap_or(u16::MAX).min(body.height);
+    // A reason too long for its row takes a line of its own under it.
+    let hung = usize::from(picker.long_reason(inner).is_some());
+    let height = u16::try_from(2 + picker.len() + picker.extra_lines(inner) + hung).unwrap_or(u16::MAX).min(body.height);
     Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height)
 }
 
@@ -753,14 +977,30 @@ fn title(picker: &Picker) -> String {
 /// How many model rows fit inside the modal `area` (the notice and a launch choice's head lines, when there are any, keep
 /// their lines); at least one.
 fn capacity(picker: &Picker, area: Rect) -> usize {
+    let hung = usize::from(hanging(picker, area).is_some());
+    rows_room(picker, area).saturating_sub(hung).max(1)
+}
+
+/// The lines the modal `area` leaves for its rows, under its head lines and above its notice.
+fn rows_room(picker: &Picker, area: Rect) -> usize {
     let inner = theme::block(TITLE).inner(area);
     let width = usize::from(inner.width);
-    usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + head_in(picker, area).len()).max(1)
+    usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + head_in(picker, area).len())
+}
+
+/// The recommended row whose reason is drawn on a line of its own under it in the modal `area`: the reason does not fit
+/// beside the row (`Picker::long_reason`) and every row the search leaves is on screen with a line to spare. In a list
+/// that scrolls the reason stays on its row, cut: the window keeps one line per row.
+fn hanging(picker: &Picker, area: Rect) -> Option<usize> {
+    let width = usize::from(theme::block(TITLE).inner(area).width);
+    let row = picker.long_reason(width)?;
+    let shown = picker.models.as_ref()?.visible().len();
+    (shown < rows_room(picker, area)).then_some(row)
 }
 
 /// The head lines that fit in the modal `area` beside its notice with one row still drawn under them: on a short screen the
-/// rule before the rows goes first, then the explanation from its end, then the rule under the tabs; the tabs and the
-/// search line stay. The row under the cursor is never pushed out of sight.
+/// rule before the rows goes first, then the warning from its end, then the path, then the rule under the tabs; the tabs
+/// and the search line stay. The row under the cursor is never pushed out of sight.
 fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
     let inner = theme::block(TITLE).inner(area);
     let width = usize::from(inner.width);
@@ -768,7 +1008,8 @@ fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
     let mut head = picker.head_lines(width);
     while head.len() > room {
         let drop = head.iter().position(|h| *h == Head::Split)
-            .or_else(|| head.iter().rposition(|h| matches!(h, Head::About { .. } | Head::Warn(_))))
+            .or_else(|| head.iter().rposition(|h| matches!(h, Head::Warn(_))))
+            .or_else(|| head.iter().position(|h| *h == Head::Crumb))
             .or_else(|| head.iter().position(|h| *h == Head::Rule))
             .unwrap_or(0);
         head.remove(drop);
@@ -801,6 +1042,9 @@ pub(super) fn row_at(picker: &Picker, modal: Rect, at: ratatui::layout::Position
         Some(step) => {
             let (cap, visible) = (capacity(picker, modal), step.visible());
             let top = step.top.get().min(visible.len().saturating_sub(cap));
+            // The line a reason hangs on belongs to the row above it: a click there lands on that row.
+            let hung = hanging(picker, modal).and_then(|row| visible.iter().position(|&i| i == row));
+            let visual = visual - usize::from(hung.is_some_and(|at| visual > at));
             visible.get(top + visual).copied().filter(|_| visual < cap)
         }
     }
@@ -836,10 +1080,11 @@ fn row_line(picker: &Picker, i: usize, width: usize) -> Line<'static> {
 }
 
 /// One model row of step 2: the display name in the provider's brand colour, the id and the marks after it, cut to `width` with the
-/// same cursor styling as the engine rows.
-fn model_line(picker: &Picker, step: &ModelStep, i: usize, width: usize) -> Line<'static> {
-    let text = clip(&picker.row_text(i), width);
-    let color = theme::identity(step.engine).color;
+/// same cursor styling as the engine rows. `hung`: the star and the reason of this recommended row are drawn under it
+/// (`reason_line`), not on it.
+fn model_line(picker: &Picker, step: &ModelStep, i: usize, width: usize, hung: bool) -> Line<'static> {
+    let text = clip(&picker.row_said(i, !hung), width);
+    let color = step.rows[i].tint.unwrap_or_else(|| theme::identity(step.engine).color);
     let selected = i == step.cursor;
     let chars: Vec<char> = text.chars().collect();
     let (gutter, rest) = chars.split_at(2.min(chars.len()));
@@ -855,10 +1100,11 @@ fn model_line(picker: &Picker, step: &ModelStep, i: usize, width: usize) -> Line
     if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
 }
 
-/// The rest of a model row in `base`, each of its `MARKS` in its own colour and bold (a mark the clip cut stays `base`).
+/// The rest of a model row in `base`, each of its `MARKS` in its own colour and bold (a mark the clip cut stays `base`),
+/// and from the star of a recommended row to its end in the colour of what is recommended (the star bold).
 fn marked(rest: &str, base: Color) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    let mut rest = rest;
+    let (mut rest, best) = rest.split_at(rest.find(BEST).unwrap_or(rest.len()));
     while let Some((at, mark, color)) = MARKS.iter().filter_map(|(m, c)| rest.find(m).map(|at| (at, *m, *c))).min_by_key(|(at, ..)| *at) {
         if at > 0 {
             out.push(Span::styled(rest[..at].to_owned(), Style::new().fg(base)));
@@ -869,19 +1115,43 @@ fn marked(rest: &str, base: Color) -> Vec<Span<'static>> {
     if !rest.is_empty() {
         out.push(Span::styled(rest.to_owned(), Style::new().fg(base)));
     }
+    if let Some(reason) = best.strip_prefix(BEST) {
+        out.push(Span::styled(BEST, Style::new().fg(theme::EMERALD).add_modifier(Modifier::BOLD)));
+        out.push(Span::styled(reason.to_owned(), Style::new().fg(theme::EMERALD)));
+    }
     out
 }
 
-/// One line of explanation: its label bold in the colour of its tone, its text in the bright ink (muted when unlabelled).
-fn about_line(step: &ModelStep, lead: String, tone: Tone, text: String) -> Line<'static> {
-    let color = match tone {
-        Tone::Agent => theme::identity(step.engine).color,
-        Tone::Why => theme::CYAN,
-        Tone::Advice => theme::EMERALD,
-        Tone::Chosen => theme::LAVENDER,
-        Tone::Plain => return Line::styled(text, Style::new().fg(theme::MUTED)),
-    };
-    Line::from(vec![Span::styled(lead, Style::new().fg(color).add_modifier(Modifier::BOLD)), Span::styled(text, Style::new().fg(theme::TEXT))])
+/// The star and the reason of a recommended row on a line of their own under it (`hanging`): under the row's name, in
+/// the colour of what is recommended, cut to `width`; on the active background when its row is the one under the cursor.
+fn reason_line(step: &ModelStep, selected: bool, width: usize) -> Line<'static> {
+    let text = clip(&format!("  {BEST} {}", step.reason()), width);
+    let pad = " ".repeat(width.saturating_sub(text.chars().count()));
+    let mut spans = marked(&text, theme::EMERALD);
+    spans.push(Span::raw(pad));
+    let line = Line::from(spans);
+    if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
+}
+
+/// The path of a launch choice in one line of `width` cells: the agent bold in its brand colour, what was already chosen
+/// in the bright ink, what this step chooses muted, cut at the right edge when it does not fit.
+fn crumb_line(step: &ModelStep, width: usize) -> Line<'static> {
+    let last = step.crumb.len().saturating_sub(1);
+    let mut room = width;
+    let mut out = Vec::new();
+    for (i, part) in step.crumb.iter().enumerate() {
+        let style = match i {
+            0 => Style::new().fg(theme::identity(step.engine).color).add_modifier(Modifier::BOLD),
+            i if i == last => Style::new().fg(theme::MUTED),
+            _ => Style::new().fg(theme::TEXT),
+        };
+        for (text, style) in [(if i == 0 { "" } else { CRUMB }, Style::new().fg(theme::FAINT)), (part.as_str(), style)] {
+            let text = clip(text, room);
+            room -= text.chars().count();
+            if !text.is_empty() { out.push(Span::styled(text, style)); }
+        }
+    }
+    Line::from(out)
 }
 
 /// The search line of a list being searched: what was typed, a caret, and how many rows it leaves of how many.
@@ -959,8 +1229,13 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         Some(step) => {
             let top = window_top(step, capacity(picker, area));
             let visible = step.visible();
-            let mut rows: Vec<Line> = visible.iter().skip(top).take(capacity(picker, area)).map(|&i| model_line(picker, step, i, inner)).collect();
-            border = Some(models_border(step, top, rows.len(), picker.tabs.len() > 1));
+            let hung = hanging(picker, area);
+            let shown: Vec<usize> = visible.iter().skip(top).take(capacity(picker, area)).copied().collect();
+            let mut rows: Vec<Line> = shown.iter().flat_map(|&i| {
+                let under = (hung == Some(i)).then(|| reason_line(step, i == step.cursor, inner));
+                std::iter::once(model_line(picker, step, i, inner, hung == Some(i))).chain(under)
+            }).collect();
+            border = Some(models_border(step, top, shown.len(), picker.tabs.len() > 1));
             if visible.is_empty() && !step.rows.is_empty() {
                 let query = step.query.as_deref().unwrap_or_default();
                 rows.push(Line::styled(clip(&format!("  Sin coincidencias para «{query}»"), inner), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)));
@@ -970,7 +1245,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
                 Head::Rule => Line::styled("─".repeat(inner), Style::new().fg(theme::MUTED)),
                 Head::Split => Line::styled("─".repeat(inner), Style::new().fg(theme::FAINT)),
                 Head::Warn(l) => Line::styled(l, Style::new().fg(theme::AMBER)),
-                Head::About { lead, tone, text } => about_line(step, lead, tone, text),
+                Head::Crumb => crumb_line(step, inner),
                 Head::Search => search_line(step, inner),
             });
             head.chain(rows).collect()

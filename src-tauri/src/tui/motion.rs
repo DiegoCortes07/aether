@@ -1,5 +1,6 @@
 //! The clock of the TUI's few small animations: the spinners of the chat's live rows (a running turn, its tool row, a
-//! running `!` line) and the turning dot of a working session on the radar. Nothing else animates (the sky of
+//! running `!` line), the star of the pending task in course, which twinkles on the frames of that same running turn
+//! (`chat::constellation`), and the turning dot of a working session on the radar. Nothing else animates (the sky of
 //! `universe.rs` stays still).
 //!
 //! The cap. One frame lasts `FRAME` (100 ms): the animations run at 10 fps at most, never above the 15 fps maximum
