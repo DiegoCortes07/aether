@@ -18,10 +18,7 @@ pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<Aet
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
-    // The first Enter keeps the family under the cursor and opens its models: nothing is chosen yet.
-    let action = state.handle(key(KeyCode::Enter));
-    assert_eq!(action, Action::ModalChoose);
-    act_launch_picker(&action, &mut picker, &mut panel);
+    // No family has to be chosen first: the one Enter chooses the model under the cursor.
     assert!(aether.launch_approval().is_none() && !panel.busy() && picker.launch_id().is_some());
     let action = state.handle(key(KeyCode::Enter));
     assert_eq!(action, Action::ModalChoose);
@@ -74,10 +71,16 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     let mut state = State::default();
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    // The choice opens on the family of the recommended model; Enter on it opens its models, on that model.
-    assert_eq!(picker.launch_model(), None);
-    act_launch_picker(&Action::ModalChoose, &mut picker, &mut panel);
-    assert!(aether.launch_approval().is_none() && !panel.busy(), "a family is not a choice");
+    // The choice opens on the recommended model with every model listed: no family has to be chosen first. Its
+    // families are a filter: Tab turns one on and Shift+Tab back to «todas», and neither is a choice.
+    assert_eq!((picker.launch_model(), picker.group_on()), (Some("claude-opus-5-5"), Some(0)));
+    let tab = state.handle(event::KeyEvent::new(KeyCode::Tab, event::KeyModifiers::NONE));
+    assert_eq!(tab, Action::ModalGroup(true));
+    assert!(picker.cycle_group(true) && picker.group_on() == Some(1));
+    assert!(aether.launch_approval().is_none() && !panel.busy() && picker.launch_id().is_some(), "a family is not a choice");
+    assert_eq!(state.handle(event::KeyEvent::new(KeyCode::BackTab, event::KeyModifiers::SHIFT)), Action::ModalGroup(false));
+    assert!(picker.cycle_group(false) && picker.group_on() == Some(0));
+    assert!(picker.pick(1));
     assert_eq!(picker.launch_model(), Some("claude-opus-5-5"));
     // A click outside the picker is not a choice nor a cancel: the request stays pending and the picker stays open.
     let stray = event::MouseEvent { kind: event::MouseEventKind::Down(event::MouseButton::Left), column: 0, row: 29, modifiers: event::KeyModifiers::NONE };
@@ -119,10 +122,10 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     until(|| { panel.poll(); !panel.busy() });
 }
 
-/// A Gentle Shell mission through the picker's four steps (provider, profile, model, effort) with the keys alone: Enter
-/// on each keeps what is preselected, nothing is chosen before the last one, and one confirmation card follows that says
-/// the profile, the model and the effort. The request named `antigravity/gemini-4-neon` and nothing else;
-/// `opus-sonnet-deepseek` (Opus, medium) is what is recommended for `task`, so its orchestrator's provider is too.
+/// A Gentle Shell mission through the picker's three steps (profile, model, effort) with the keys alone: Enter on each
+/// keeps what is preselected, no provider has to be chosen first, nothing is chosen before the last one, and one
+/// confirmation card follows that says the profile, the model and the effort. The request named
+/// `antigravity/gemini-4-neon` and nothing else; `opus-sonnet-deepseek` (Opus, medium) is what is recommended for `task`.
 pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, task: &str) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit(task);
@@ -133,8 +136,8 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
     let under_cursor = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
     let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
+    assert_eq!(picker.group_on(), Some(0), "the providers are a filter with «todos» on, not a step");
     let steps = [
-        ("Claude · 1 perfil  ★ opus-sonnet-deepseek", "  DeepSeek · 1 perfil"),
         ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para backend", "  sin perfil"),
         ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
         ("medium  ★ recomendado", "  por defecto (el del perfil: medium)"),
@@ -151,7 +154,7 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     until(|| aether.launch_approval().is_some());
     until(|| { panel.poll(); !panel.busy() });
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
-    assert!(state.modal.is_none(), "one card follows the four steps");
+    assert!(state.modal.is_none(), "one card follows the three steps");
     let AetherEvent::Confirm { what, .. } = aether.launch_approval().expect("the card").card else { panic!("not a card") };
     assert!(
         what.contains("con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado)"),

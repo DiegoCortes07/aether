@@ -350,6 +350,9 @@ pub(crate) enum Action {
     ModalMove(Dir),
     /// ←/→ (h/l) in a modal: the next (`true`) or previous tab of a launch choice with agent tabs; nothing anywhere else.
     ModalTab(bool),
+    /// Tab / Shift+Tab in a modal: the next (`true`) or previous button of a launch choice's filter (its families, its
+    /// providers) is on; nothing in a list without one.
+    ModalGroup(bool),
     ModalChoose,
     ModalClose,
     /// A chat scroll key (rule 6).
@@ -362,6 +365,9 @@ pub(crate) enum Action {
     ChatWheel(isize),
     /// Mouse: a click on provider row `i` of the open modal moves the cursor there (nothing is chosen).
     ModalPick(usize),
+    /// Mouse: a click on button `i` of the filter of the open launch choice turns it on, or off when it already was
+    /// (0 is «todas»).
+    ModalChip(usize),
     /// Mouse (T21b, S28): a click on suggestion `i` of the command preview; it fills the input like Tab.
     PreviewPick(usize),
     /// A key or a click for the windows of the detail panel (rule 9).
@@ -1409,6 +1415,9 @@ impl State {
                     self.modal_search = None;
                     Action::ModalTab(key.code == KeyCode::Right)
                 }
+                // The filter and the search narrow together: the search stays open.
+                KeyCode::Tab => Action::ModalGroup(true),
+                KeyCode::BackTab => Action::ModalGroup(false),
                 _ => Action::None,
             };
         }
@@ -1424,6 +1433,8 @@ impl State {
             KeyCode::Up | KeyCode::Char('k') => Action::ModalMove(Dir::Up),
             KeyCode::Right | KeyCode::Char('l') => Action::ModalTab(true),
             KeyCode::Left | KeyCode::Char('h') => Action::ModalTab(false),
+            KeyCode::Tab => Action::ModalGroup(true),
+            KeyCode::BackTab => Action::ModalGroup(false),
             KeyCode::Enter => Action::ModalChoose,
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.modal = None;

@@ -431,7 +431,9 @@ fn modal_table() {
         (ch('h'), Action::ModalTab(false)),
         (key(K::Enter), Action::ModalChoose),
         (ch('x'), Action::None),
-        (key(K::Tab), Action::None),
+        (key(K::Tab), Action::ModalGroup(true)),
+        (KeyEvent::new(K::BackTab, M::SHIFT), Action::ModalGroup(false)),
+        (key(K::BackTab), Action::ModalGroup(false)),
         (ch('m'), Action::None),
         (ch(':'), Action::None),
     ];
@@ -603,7 +605,7 @@ fn space_and_tab_never_toggle_while_the_input_has_focus_or_a_modal_is_open() {
     assert_eq!(c.handle(key(K::Tab)), Action::None);
     let mut m = with_modal();
     assert_eq!(m.handle(ch(' ')), Action::None);
-    assert_eq!(m.handle(key(K::Tab)), Action::None);
+    assert_eq!(m.handle(key(K::Tab)), Action::ModalGroup(true), "Tab is the picker's own key (the filter of a launch choice), never the radar's");
 }
 
 #[test]
@@ -3086,6 +3088,10 @@ fn slash_in_a_modal_starts_a_search_where_letters_are_text_and_esc_clears_it_bef
     // The arrows still move through what is left.
     assert_eq!(s.handle(key(K::Down)), Action::ModalMove(Dir::Down));
     assert_eq!(s.handle(key(K::Up)), Action::ModalMove(Dir::Up));
+    // Tab still turns the filter of a launch choice, and the search stays: the two narrow together.
+    assert_eq!(s.handle(key(K::Tab)), Action::ModalGroup(true));
+    assert_eq!(s.handle(KeyEvent::new(K::BackTab, M::SHIFT)), Action::ModalGroup(false));
+    assert_eq!(s.modal_query(), Some("jkhl"));
     // Esc clears the search and keeps the modal; a second Esc closes it.
     assert_eq!(s.handle(key(K::Esc)), Action::Redraw);
     assert_eq!((s.modal_query(), s.modal), (None, Some(Modal::Provider)));

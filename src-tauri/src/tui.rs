@@ -2546,6 +2546,9 @@ where
             Action::ModalMove(dir) => picker.step(*dir),
             // Another agent's tab of a launch choice; no other picker has tabs, so it does nothing there.
             Action::ModalTab(forward) => { picker.switch_tab(*forward); }
+            // The filter of a launch choice (its families, its providers): it only narrows the rows, nothing is chosen.
+            Action::ModalGroup(forward) => { picker.cycle_group(*forward); }
+            Action::ModalChip(chip) => { picker.toggle_group(*chip); }
             // The row under the cursor goes through the audited `/provider` path and the rows are rebuilt for this same
             // redraw; without a chat there is nothing to apply and Enter only shows the footer.
             Action::ModalChoose | Action::ModalClose if picker.launch_id().is_some() => {
@@ -2707,8 +2710,8 @@ fn act_launch_picker(action: &Action, picker: &mut Picker, panel: &mut Panel) {
     let Some(id) = picker.launch_id().map(str::to_owned) else { return };
     let id = id.as_str();
     match action {
-        // Enter chooses on the last step; before it a choice walks its family (or, for Gentle Shell, its provider, profile
-        // and model): nothing is chosen until the model (the effort, for Gentle Shell).
+        // Enter chooses on the last step: the model at once, or for Gentle Shell after its profile and its model (nothing
+        // is chosen until the effort). A family or a provider is only a filter of the rows, never a step.
         Action::ModalChoose => {
             if let Some(chosen) = picker.launch_enter() {
                 let rest = chosen.rest.as_ref().map(|(effort, profile)| (effort.as_str(), profile.as_str()));
