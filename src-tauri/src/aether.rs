@@ -1024,12 +1024,15 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 /// seconds, and a model that keeps finding one more file to read would otherwise spend twenty of them. The answer is
 /// written from what was read by then.
 const READING_BUDGET: Duration = Duration::from_secs(10);
+/// The same budget for a turn that started from evidence read before its first step (`prefetch`): most of what it needs
+/// is already in front of the model.
+const SEEDED_READING_BUDGET: Duration = Duration::from_secs(6);
 #[cfg(test)]
 thread_local!(static TEST_READING_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
-fn reading_budget() -> Duration {
+fn reading_budget(seeded: bool) -> Duration {
     #[cfg(test)]
     if let Some(budget) = TEST_READING_BUDGET.with(std::cell::Cell::get) { return budget; }
-    READING_BUDGET
+    if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
 }
 
 /// What the step after a reply that only announced work is told (`announces_work`).
@@ -2080,6 +2083,7 @@ impl Aether {
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         // What the question itself says to read, read before the first model step (S6): the same guarded dispatch as the
         // model's own calls, so the first step starts from the evidence instead of spending a whole call to ask for it.
+        let mut seeded = false;
         if !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst) && self.prefetch.load(Ordering::SeqCst) {
             let seeds = prefetch::seeds(user, &turn_target, &events);
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
@@ -2119,6 +2123,7 @@ impl Aether {
                     results.push(envelope);
                 }
             }
+            seeded = n > 0;
             if !seeds.is_empty() {
                 results.push("[0] Radar ran the calls above for your question before your first step: use them, do not ask for them again.\n".into());
             }
@@ -2127,7 +2132,7 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
             self.state("pensando");
             // A question that has only read so far gets its answer once its reading budget is spent (S6).
-            let budget_spent = step > 1 && !acted && reading_turn && turn_started.elapsed() >= reading_budget();
+            let budget_spent = step > 1 && !acted && reading_turn && turn_started.elapsed() >= reading_budget(seeded);
             let last = synthesis_only || step == max_steps || budget_spent;
             let limit = engine.input_limit(sticky);
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.

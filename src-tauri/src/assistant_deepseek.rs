@@ -343,7 +343,12 @@ impl DeepseekProvider {
         }
         // JSON mode promises an object: content that does not even start as one is no answer (S6: a fragment from mid-sentence).
         let json_mode = body.get("response_format").is_some();
+        // The same request without JSON mode: what the retry after an empty JSON-mode answer sends (S6: empty content came
+        // back two or three times a battery and cost 4-7 s each; the rules still ask for the envelope, and AETHER reads both).
+        let plain = { let mut b = body.clone(); if let Some(o) = b.as_object_mut() { o.remove("response_format"); } b.to_string() };
         let body = body.to_string();
+        let plain_used = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let plain_flag = plain_used.clone();
         let request_body_bytes = body.len();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
@@ -351,21 +356,25 @@ impl DeepseekProvider {
             let started = Instant::now();
             // DeepSeek JSON mode occasionally returns empty content with finish_reason="stop"; retry once automatically
             // (only before any content delta was emitted and while time remains).
-            let attempt = || -> Result<Answer, EmptyContent> {
+            let attempt = |body: &str| -> Result<Answer, EmptyContent> {
                 if streaming {
-                    let resp = send_request(&url, &key, &body, timeout, "text/event-stream").map_err(EmptyContent::Err)?;
+                    let resp = send_request(&url, &key, body, timeout, "text/event-stream").map_err(EmptyContent::Err)?;
                     return sse::consume(resp.into_reader(), cap, |chunk| tx.send(Update::Content(chunk)).map_err(|_| cancelled()));
                 }
-                let raw = post(&url, &key, &body, timeout, cap).map_err(EmptyContent::Err)?;
+                let raw = post(&url, &key, body, timeout, cap).map_err(EmptyContent::Err)?;
                 parse_answer_with_usage(&raw)
             };
-            let result = match attempt() {
+            let result = match attempt(&body) {
                 Ok(ans) => Ok(ans),
-                Err(EmptyContent::Empty) if started.elapsed() < timeout => match attempt() {
-                    Ok(ans) => Ok(ans),
-                    Err(EmptyContent::Empty) => Err(invalid()),
-                    Err(EmptyContent::Err(e)) => Err(e),
-                },
+                Err(EmptyContent::Empty) if started.elapsed() < timeout => {
+                    // The retry leaves JSON mode out: its empty answers were what made it fail.
+                    plain_flag.store(json_mode, Ordering::SeqCst);
+                    match attempt(if json_mode { &plain } else { &body }) {
+                        Ok(ans) => Ok(ans),
+                        Err(EmptyContent::Empty) => Err(invalid()),
+                        Err(EmptyContent::Err(e)) => Err(e),
+                    }
+                }
                 Err(EmptyContent::Empty) => Err(invalid()),
                 Err(EmptyContent::Err(e)) => Err(e),
             };
@@ -399,7 +408,7 @@ impl DeepseekProvider {
         let ts = crate::deepseek_balance::now_ms();
         self.spend.record(&self.model, ts, usage, Some(diagnostics));
         self.spend.usage.record(self.name(), &self.model, ts, diagnostics.usage);
-        if json_mode && !starts_as_object(&response) { return Err(invalid()); }
+        if json_mode && !plain_used.load(Ordering::SeqCst) && !starts_as_object(&response) { return Err(invalid()); }
         Ok(ProviderReply { response, model: self.model.clone(), usage: Some(diagnostics.usage) })
     }
 }
@@ -908,16 +917,18 @@ mod tests {
         let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", http.server_addr().to_ip().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = hits.clone();
+        let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let (hits_bg, bodies_bg) = (hits.clone(), bodies.clone());
         std::thread::spawn(move || {
             for mut rq in http.incoming_requests() {
                 let mut text = String::new();
                 let _ = std::io::Read::read_to_string(rq.as_reader(), &mut text);
+                bodies_bg.lock().unwrap().push(serde_json::from_str(&text).unwrap_or(Value::Null));
                 let n = hits_bg.fetch_add(1, Ordering::SeqCst);
                 let body = if n == 0 {
                     r#"{"choices":[{"finish_reason":"stop","message":{"content":""}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#
                 } else {
-                    r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"say\":\"ok\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+                    r#"{"choices":[{"finish_reason":"stop","message":{"content":"Prosa, sin sobre: {\"say\":\"ok\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
                 };
                 let mut resp = tiny_http::Response::from_string(body).with_status_code(200);
                 resp.add_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
@@ -926,8 +937,13 @@ mod tests {
         });
         let p = DeepseekProvider::with_base(&base, key(), Arc::new(SpendLog::new()));
         let reply = run(&p, PROMPT).unwrap();
-        assert_eq!(reply.response, r#"{"say":"ok"}"#);
+        assert_eq!(reply.response, r#"Prosa, sin sobre: {"say":"ok"}"#, "the answer of the retry stands, JSON mode or not");
         assert_eq!(hits.load(Ordering::SeqCst), 2, "must retry once after empty JSON-mode content");
+        // S6: the retry leaves JSON mode out; everything else is the same request.
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["response_format"], json!({"type": "json_object"}));
+        assert!(bodies[1].get("response_format").is_none(), "{}", bodies[1]);
+        assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
     }
 
     /// odd/tasks/aether-haiku-latency-live-detection.md S6: JSON mode content that does not open as an object (a fragment
