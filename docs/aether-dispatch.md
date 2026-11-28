@@ -78,6 +78,8 @@ A user's typed `/new` may open an agent without a task: `run_direct` sends `star
 
 ## Choosing the model, effort and profile
 
+A sequence marker inside a feature description does not ask for another agent. For example, «poder seleccionar la familia y luego seleccionar el modelo» and «y luego al darle a Claude…» stay in the same task. Independent commands such as «elimina X, luego haz Y, luego mergea Z, luego crea un agente» still form a chain. Once a launch succeeds in a turn, an automatic reminder about pending steps cannot start another agent unless the user explicitly listed separate launch commands (for example, «lanza un agente…, luego lanza otro agente…»). A refused launch is named in the reply. Normal approval rules still apply.
+
 **TUI chat:** `start_agent` and `dispatch_mission` pause for a model choice (for Gentle Shell: profile, model and effort) before any launch approval, even with autonomy enabled. Selection is scoped to that request; no worktree or terminal is created until the separate approval. A new conversation, reset, cancellation or expiry invalidates the choice. Desktop and typed launch commands do not opt in.
 
 The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mission` accept three optional arguments, checked **before** the user is asked anything (`assistant/actions/launch.rs`):
