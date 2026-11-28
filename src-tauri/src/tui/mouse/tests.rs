@@ -708,8 +708,13 @@ fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head
         }),
         ..Default::default()
     });
+    // The first step is the provider: none of these profiles' models says one, so they are one group.
     let rows = models_frame(&picker, 120, 30);
-    for (i, row) in ["alfa-uno", "beta-dos (recomendado)", "sin perfil"].iter().enumerate() {
+    let (x, y) = find(&rows, "sin proveedor identificado · 2 perfiles (recomendado)");
+    assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(0));
+    assert_eq!(picker.launch_enter(), None);
+    let rows = models_frame(&picker, 120, 30);
+    for (i, row) in ["alfa-uno", "beta-dos (recomendado)", "sin perfil", "‹ otro proveedor"].iter().enumerate() {
         let (x, y) = find(&rows, row);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
     }
