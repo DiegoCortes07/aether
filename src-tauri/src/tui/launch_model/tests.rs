@@ -134,10 +134,10 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     let under_cursor = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
     let all = |picker: &Picker| (0..picker.len()).map(|i| picker.row_text(i)).collect::<Vec<_>>();
     let steps = [
-        ("Claude · 1 perfil (recomendado)", "  DeepSeek · 1 perfil"),
-        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium (recomendado)", "  sin perfil"),
-        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5 (recomendado)"),
-        ("medium (recomendado)", "  por defecto (el del perfil: medium)"),
+        ("Claude · 1 perfil  ★ opus-sonnet-deepseek", "  DeepSeek · 1 perfil"),
+        ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para backend", "  sin perfil"),
+        ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
+        ("medium  ★ recomendado", "  por defecto (el del perfil: medium)"),
     ];
     for (n, (preselected, also)) in steps.into_iter().enumerate() {
         assert_eq!(under_cursor(&picker), format!("{}{preselected}", tree::CURSOR), "step {}: {:?}", n + 1, all(&picker));

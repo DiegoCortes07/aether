@@ -710,16 +710,16 @@ fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head
     });
     // The first step is the provider: none of these profiles' models says one, so they are one group.
     let rows = models_frame(&picker, 120, 30);
-    let (x, y) = find(&rows, "sin proveedor identificado · 2 perfiles (recomendado)");
+    let (x, y) = find(&rows, "sin proveedor identificado · 2 perfiles  ★ beta-dos");
     assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(0));
     assert_eq!(picker.launch_enter(), None);
     let rows = models_frame(&picker, 120, 30);
-    for (i, row) in ["alfa-uno", "beta-dos (recomendado)", "sin perfil", "‹ otro proveedor"].iter().enumerate() {
+    for (i, row) in ["alfa-uno", "beta-dos  ★ recomendado", "sin perfil", "‹ otro proveedor"].iter().enumerate() {
         let (x, y) = find(&rows, row);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
     }
     // The note and the reason above the rows are not rows; outside the picker a click neither chooses nor cancels.
-    for head in ["el perfil «nope»", "Recomendación: perfil beta-dos"] {
+    for head in ["el perfil «nope»", "Gentle Shell › sin proveedor identificado › perfil"] {
         let (x, y) = find(&rows, head);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::None, "{head}");
     }
