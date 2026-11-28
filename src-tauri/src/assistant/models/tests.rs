@@ -253,3 +253,46 @@ fn auto_and_unknown_engines_have_no_efforts() {
         assert_eq!(with_effort(engine, "deepseek-flash", "low"), None);
     }
 }
+
+/// The families of a catalogue, in the order their first model is listed.
+fn families(engine: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for name in names(engine) {
+        if let Some(f) = family(engine, name).filter(|f| !out.contains(f)) { out.push(f); }
+    }
+    out
+}
+
+#[test]
+fn each_catalogue_names_the_families_of_its_models() {
+    assert_eq!(families("claude"), ["sonnet", "opus", "fable", "haiku"]);
+    assert_eq!(families("anthropic-api"), families("claude"));
+    assert_eq!(families("openai"), ["sol", "astra", "terra", "luna"]);
+    assert_eq!(families("openai-api"), ["sol", "astra", "terra", "luna"]);
+    assert_eq!(families("agy"), [
+        "Gemini 3.8 Flash", "Gemini 4 Argon", "Gemini 4 Hydrogen", "Gemini 4 Neon", "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5", "GPT-OSS 120B",
+    ]);
+    // A dated id and a dotted version keep their line; AGY groups the levels of one model and its two orchestrators.
+    assert_eq!(family("claude", "claude-opus-4-5-20251101"), Some("opus"));
+    assert_eq!(family("openai", "gpt-6.1-terra"), Some("terra"));
+    assert_eq!(family("agy", "gemini-4-neon-xhigh"), Some("Gemini 4 Neon"));
+    assert_eq!(family("agy", "gemini-pro-orchestrator-g1-pro"), family("agy", "gemini-pro-orchestrator-neon"));
+    // Every model a launch can name belongs to one; Codex's `default` is no exact model and names none.
+    for engine in ["claude", "openai", "agy"] {
+        for name in names(engine) {
+            assert_eq!(family(engine, name).is_some(), name != "default", "{engine} {name}");
+        }
+    }
+}
+
+#[test]
+fn a_model_that_is_not_listed_and_an_engine_without_families_name_none() {
+    assert_eq!(family("claude", "claude-opus-9"), None, "only the table's own models: nothing is guessed from a name");
+    assert_eq!(family("claude", "opus"), None, "an alias is not listed");
+    assert_eq!(family("openai", "claude-opus-5-5"), None);
+    for name in names("deepseek") {
+        assert_eq!(family("deepseek", name), None, "{name}");
+    }
+    assert_eq!(family("auto", "claude-opus-5-5"), None);
+    assert_eq!(family("", ""), None);
+}
