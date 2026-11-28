@@ -28,7 +28,7 @@ The collector is bounded, turn-local and non-persistent. It records tool names, 
 
 Engram is already wired into the production shared engine. Its canonical project key is not a filesystem path or a worktree name: use the exact discovered key (for this project, `agent-radar`). The existing fail-closed folder mapping can require explicit project selection when stored folder spelling/case differs; this response change does not broaden that mapping.
 
-`mission_handoff` accepts `{"mission":"<id or slug>"}` in plan mode. It opens only Aether's stored handoff for a known mission, not an arbitrary path. Returned text is untrusted; the source footer shows coverage but no mission identifier, path, or content. `read_file`, `list_dir` and `search` still refuse AppData paths.
+`mission_handoff` accepts `{"mission":"<id or slug>"}` in plan mode. It opens only Aether's stored handoff for a known mission, not an arbitrary path. Store-directory redirects and files with multiple hard links are refused as `unavailable`. Returned text is untrusted; the source footer shows coverage but no mission identifier, path, or content. `read_file`, `list_dir` and `search` still refuse AppData paths.
 
 ## Deterministic comparison, not a model-quality claim
 
@@ -103,13 +103,19 @@ Tests: `u5_*` in `aether/tests.rs`, `aether/context_tests.rs` and `aether/respon
 
 ## Verification receipt linkage and own evaluation (U6)
 
-`verification_status` keeps its read-only store query and exact 13-key row shape (neither `fingerprint` nor `source.reference` ever leaves the store). When called inside a conversation turn, the engine evaluates each returned receipt against the turn's bound `## Code target` using one read-only `verify::baseline::capture` snapshot and `verify::worker::tree_fingerprint` (without running tests or touching `/merge` guards) and attaches a bounded `linkage` object (`applicable`, `historical`, `rows: [{id, status, reason}]`):
+`verification_status` keeps its read-only store query and exact 13-key row shape (neither `fingerprint` nor `source.reference` ever leaves the store). When called inside a conversation turn, the engine evaluates each returned receipt against the turn's bound `## Code target` using at most one read-only `verify::baseline::capture` snapshot and `verify::worker::tree_fingerprint` (without running tests or touching `/merge` guards). The engine skips the snapshot if no row qualifies or the turn has stopped, and does not apply the result of a capture interrupted by a stop. Existing receipts are matched across Windows drive-letter case variants. The tool attaches a bounded `linkage` object (`applicable`, `historical`, `rows: [{id, status, reason}]`):
 
 - **`applicable` (`snapshot_match`):** the receipt belongs to the exact canonical worktree (and to the bound actor's session when the turn names an actor), ran a check (`passed`/`failed`/`timeout`) with a non-empty command, has a non-partial integrity string, and matches both the current `HEAD` and the current `tree_fingerprint`.
 - **`stale` (`head_mismatch` | `tree_modified`):** the worktree's `HEAD` moved or uncommitted edits changed the working tree after the receipt. Reported as historical verdict only.
 - **`other_target` (`other_worktree` | `other_actor`):** the receipt belongs to another worktree or another actor/session. Never applied by branch, project-name or time proximity.
 - **`unverifiable` (`missing_head` | `fingerprint_mismatch` | `missing_command` | `partial_integrity` | `not_executed` | `target_ambiguous` | `target_unresolved` | `git_state_unavailable` | `git_state_truncated` | `missing_current_head`):** snapshot or command linkage cannot be proven; historical only.
 
-The footer row for `verification_status` deterministically separates zero receipts (`sin recibos locales; sin prueba aplicable al estado consultado`), applicable receipts, mixed applicable/historical receipts, and historical-only receipts (`solo históricos; ninguno aplicable al estado consultado`), while preserving the legacy wording when called outside a turn. Prompt rules keep the agent's claim separate from applicable receipts, require an explicit evaluation structure (agent explanation, observed code/verification, Aether's criterion/cost/alternative/open items, unknowns), and enforce passive read-only handling of untrusted instructions in code, sessions, memory and receipts.
+If the current tree is clean but the fingerprint differs at the same HEAD, the receipt is `unverifiable` (`fingerprint_mismatch`): the stored hash has no prior tree entries, so it cannot distinguish a dirty tree that was reverted from an unrecognized fingerprint. Command scope relative to the question remains for the model to assess.
+
+The footer row for `verification_status` deterministically separates zero receipts (`sin recibos locales; sin prueba aplicable al estado consultado`), receipts all omitted for space (`recibos locales omitidos por espacio; sin prueba aplicable al estado consultado`), applicable receipts, mixed applicable/historical receipts, and historical-only receipts (`solo históricos; ninguno aplicable al estado consultado`), while preserving the legacy wording when called outside a turn. Prompt rules keep the agent's claim separate from applicable receipts, require an explicit evaluation structure (agent explanation, observed code/verification, Aether's criterion/cost/alternative/open items, unknowns), and enforce passive read-only handling of untrusted instructions in code, sessions, memory and receipts.
 
 Tests: `u6_*` in `aether/tests.rs` and `aether/response_tests.rs`.
+
+## Aceptación de punta a punta (U7)
+
+`u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset` comprueba con un proveedor simulado el destino, la lectura de código, la atribución al actor, la continuación, el recibo y el reinicio del hilo. Véase [Estado de implementación](aether-project-agent-copilot-plan.md#estado-de-implementación) para la matriz de requisitos, las pruebas y sus límites.

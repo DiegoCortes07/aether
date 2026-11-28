@@ -4661,30 +4661,65 @@ fn verification_row_value(row: &ReceiptRow, command_chars: usize, excerpt_chars:
 /// Never exposes fingerprints, source references or raw paths.
 struct RowLinkage { id: i64, status: &'static str, reason: &'static str }
 
-fn matches_tree_fingerprint(target: &Path, row: &ReceiptRow, baseline: &crate::verify::Baseline) -> bool {
-    let raw = target.to_string_lossy();
+fn receipt_path_keys(target: &Path) -> Vec<String> {
+    let raw = target.to_string_lossy().into_owned();
     let display = projects::display_path(target);
-    let fwd = raw.replace('\\', "/");
-    let back = raw.replace('/', "\\");
-    let keys = [raw.as_ref(), display.as_str(), fwd.as_str(), back.as_str(), row.project.as_str()];
-    let matched = keys.into_iter().any(|key| crate::verify::worker::tree_fingerprint(key, baseline) == row.fingerprint);
-    matched
+    let mut keys = vec![raw, display];
+    #[cfg(windows)]
+    {
+        for key in keys.clone() {
+            keys.push(key.replace('\\', "/"));
+            keys.push(key.replace('/', "\\"));
+        }
+        // Existing receipts hash the literal project spelling. Try both drive cases
+        // without folding the rest of the path (which can include case-sensitive directories).
+        for mut key in keys.clone() {
+            let offset = if key.starts_with(r"\\?\") || key.starts_with("//?/") { 4 } else { 0 };
+            if let Some(&drive) = key.as_bytes().get(offset).filter(|b| b.is_ascii_alphabetic()) {
+                if key.as_bytes().get(offset + 1) == Some(&b':') {
+                    let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
+                    key.replace_range(offset..offset + 1, &char::from(flipped).to_string());
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn matches_tree_fingerprint(keys: &[String], row: &ReceiptRow, baseline: &crate::verify::Baseline) -> bool {
+    keys.iter().map(String::as_str).chain(std::iter::once(row.project.as_str()))
+        .any(|key| crate::verify::worker::tree_fingerprint(key, baseline) == row.fingerprint)
 }
 
 fn link_receipts(rows: &[ReceiptRow], target: &CodeTarget, stop: &AtomicBool) -> Vec<RowLinkage> {
+    link_receipts_with_snapshot(rows, target, stop, |path, stop| {
+        crate::verify::baseline::capture(&crate::verify::SystemGit, path, stop)
+    })
+}
+
+fn link_receipts_with_snapshot(
+    rows: &[ReceiptRow], target: &CodeTarget, stop: &AtomicBool,
+    capture: impl FnOnce(&Path, &AtomicBool) -> crate::verify::Baseline,
+) -> Vec<RowLinkage> {
     if rows.is_empty() { return Vec::new(); }
-    let snapshot = match target {
-        CodeTarget::Resolved { target, .. } => Some(crate::verify::baseline::capture(&crate::verify::SystemGit, target, stop)),
-        _ => None,
+    let keys = match target {
+        CodeTarget::Resolved { target, .. } => receipt_path_keys(target),
+        _ => Vec::new(),
     };
+    let projects: Vec<_> = keys.iter().map(|key| crate::persistence::verify_receipts::masked_project(key)).collect();
+    let snapshot = std::cell::LazyCell::new(|| match target {
+        CodeTarget::Resolved { target, .. } => capture(target, stop),
+        _ => unreachable!("snapshot requires a resolved receipt target"),
+    });
     rows.iter().map(|row| {
         let (status, reason) = match target {
             CodeTarget::Ambiguous { .. } => ("unverifiable", "target_ambiguous"),
             CodeTarget::Unresolved => ("unverifiable", "target_unresolved"),
-            CodeTarget::Resolved { target, actor, .. } => {
-                let raw_key = crate::persistence::verify_receipts::masked_project(&target.to_string_lossy());
-                let disp_key = crate::persistence::verify_receipts::masked_project(&projects::display_path(target));
-                if row.project != raw_key && row.project != disp_key {
+            CodeTarget::Resolved { actor, .. } => {
+                if !projects.contains(&row.project) {
                     ("other_target", "other_worktree")
                 } else if actor.as_ref().is_some_and(|a| thread::bare(&row.session_id) != a.session_id) {
                     ("other_target", "other_actor")
@@ -4696,16 +4731,19 @@ fn link_receipts(rows: &[ReceiptRow], target: &CodeTarget, stop: &AtomicBool) ->
                     ("unverifiable", "missing_head")
                 } else if row.integrity.split(';').any(|part| part == "partial=true") {
                     ("unverifiable", "partial_integrity")
+                } else if stop.load(Ordering::SeqCst) {
+                    ("unverifiable", "git_state_unavailable")
                 } else {
-                    match snapshot.as_ref() {
-                        None => ("unverifiable", "git_state_unavailable"),
-                        Some(b) if b.unavailable.is_some() => ("unverifiable", "git_state_unavailable"),
-                        Some(b) if b.truncated => ("unverifiable", "git_state_truncated"),
-                        Some(b) => match b.head.as_deref() {
+                    match &*snapshot {
+                        b if stop.load(Ordering::SeqCst) || b.unavailable.is_some() => ("unverifiable", "git_state_unavailable"),
+                        b if b.truncated => ("unverifiable", "git_state_truncated"),
+                        b => match b.head.as_deref() {
                             None => ("unverifiable", "missing_current_head"),
                             Some(cur_head) if row.head.as_deref() != Some(cur_head) => ("stale", "head_mismatch"),
-                            Some(_) if matches_tree_fingerprint(target, row, b) => ("applicable", "snapshot_match"),
+                            Some(_) if matches_tree_fingerprint(&keys, row, b) => ("applicable", "snapshot_match"),
                             Some(_) if !b.entries.is_empty() => ("stale", "tree_modified"),
+                            // A receipt stores an opaque hash, not the old baseline's entries. With a clean
+                            // current tree we cannot distinguish a reverted dirty tree from an unknown hash.
                             Some(_) => ("unverifiable", "fingerprint_mismatch"),
                         },
                     }

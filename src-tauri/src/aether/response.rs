@@ -73,7 +73,10 @@ impl Sources {
             "mission_handoff" => ("Aether", if state == "partial" { "handoff incompleto (límite de lectura)" } else { "handoff de misión redactado; no prueba de ejecución" }),
             "verification_status" => {
                 let detail = if unavailable { "sin contenido consultado".to_owned() }
-                    else if let Some(link) = v.get("linkage").filter(|x| x.is_object()) {
+                    else if v["truncated"] == true && v["rows"].as_array().is_some_and(Vec::is_empty) {
+                        // An empty truncated page had rows before the result budget was applied.
+                        "recibos locales omitidos por espacio; sin prueba aplicable al estado consultado".to_owned()
+                    } else if let Some(link) = v.get("linkage").filter(|x| x.is_object()) {
                         let app = link["applicable"].as_u64().unwrap_or(0);
                         let hist = link["historical"].as_u64().unwrap_or(0);
                         match (app, hist) {

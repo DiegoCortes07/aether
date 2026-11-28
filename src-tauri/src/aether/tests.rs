@@ -6471,6 +6471,104 @@ fn u6_receipt_for(session: &str, dir: &std::path::Path, verdict: &str, excerpt: 
     input
 }
 
+#[cfg(windows)]
+#[test]
+fn u6_drive_letter_case_preserves_applicability_for_the_same_dirty_tree() {
+    let (r, _w) = u3_rig();
+    std::fs::write(r.folder.join("notes.md"), "dirty receipt fixture\n").unwrap();
+    let (baseline, _) = u6_snapshot(&r.folder);
+    assert!(!baseline.entries.is_empty());
+    let mut path = projects::display_path(&r.folder);
+    assert_eq!(path.as_bytes()[1], b':');
+    let drive = path.as_bytes()[0];
+    let flipped = if drive.is_ascii_uppercase() { drive.to_ascii_lowercase() } else { drive.to_ascii_uppercase() };
+    path.replace_range(..1, &char::from(flipped).to_string());
+    let fingerprint = crate::verify::worker::tree_fingerprint(&path, &baseline);
+    let id = seed_receipt(&r.memory, u6_receipt_for("radar-1", Path::new(&path), "passed", "", baseline.head, fingerprint), 10);
+    let (_, prompts) = u3_turn(&r, "¿Pasaron las pruebas en main-repo?", None, vec![u6_verify_call(serde_json::json!({}))]);
+    let result = u6_verify_json(&prompts[1]);
+    assert_eq!(result["linkage"]["rows"], serde_json::json!([{"id":id,"status":"applicable","reason":"snapshot_match"}]));
+    u1_passive(&r);
+}
+
+#[test]
+fn u6_dirty_to_clean_without_stored_baseline_is_unverifiable() {
+    let (r, _w) = u3_rig();
+    let path = r.folder.join("notes.md");
+    let clean = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "dirty then reverted\n").unwrap();
+    let (baseline, fp) = u6_snapshot(&r.folder);
+    assert!(!baseline.entries.is_empty());
+    let id = seed_receipt(&r.memory, u6_receipt_for("radar-1", &r.folder, "passed", "", baseline.head, fp), 10);
+    std::fs::write(&path, clean).unwrap();
+    assert!(u6_snapshot(&r.folder).0.entries.is_empty());
+    let (_, prompts) = u3_turn(&r, "¿Pasaron las pruebas en main-repo?", None, vec![u6_verify_call(serde_json::json!({}))]);
+    assert_eq!(u6_verify_json(&prompts[1])["linkage"]["rows"], serde_json::json!([{"id":id,"status":"unverifiable","reason":"fingerprint_mismatch"}]));
+    u1_passive(&r);
+}
+
+#[test]
+fn u6_snapshot_is_skipped_for_ineligible_rows_and_stopped_turns() {
+    let (r, w) = u3_rig();
+    let (baseline, fp) = u6_snapshot(&r.folder);
+    let make = |session, dir| u6_receipt_for(session, dir, "passed", "", baseline.head.clone(), fp.clone());
+    let target = CodeTarget::Resolved { target: r.folder.clone(), via: Via::User, actor: None };
+    seed_receipt(&r.memory, make("radar-1", &w.0), 20);
+    let mut empty = make("radar-1", &r.folder);
+    empty.command = "   ".into();
+    seed_receipt(&r.memory, empty, 10);
+    let rows = r.memory.verify_receipts(Default::default(), 10).unwrap();
+    let skip = |_: &Path, _: &AtomicBool| panic!("ineligible rows must not capture git state");
+    let links = link_receipts_with_snapshot(&rows, &target, &AtomicBool::new(false), skip);
+    assert_eq!(links.iter().map(|l| l.reason).collect::<Vec<_>>(), ["missing_command", "other_worktree"]);
+    seed_receipt(&r.memory, make("radar-1", &r.folder), 1);
+    let rows = r.memory.verify_receipts(Default::default(), 10).unwrap();
+    let links = link_receipts_with_snapshot(&rows, &target, &AtomicBool::new(true), skip);
+    assert_eq!((links[0].status, links[0].reason), ("unverifiable", "git_state_unavailable"));
+    assert!(links.iter().all(|l| l.status != "applicable"));
+    let links = link_receipts_with_snapshot(&rows, &target, &AtomicBool::new(false), |_, stop| {
+        stop.store(true, Ordering::SeqCst);
+        baseline
+    });
+    assert_eq!((links[0].status, links[0].reason), ("unverifiable", "git_state_unavailable"));
+    assert!(links.iter().all(|l| l.status != "applicable"));
+    u1_passive(&r);
+}
+
+#[test]
+fn u6_ambiguous_target_keeps_only_aligned_historical_linkage_under_budget() {
+    use serde_json::{json, Value};
+    let (r, w) = u3_rig();
+    let (baseline, fp) = u6_snapshot(&r.folder);
+    for age in 1..=4 {
+        seed_receipt(&r.memory, u6_receipt_for("radar-1", &r.folder, "passed", &"evidence ".repeat(60), baseline.head.clone(), fp.clone()), age);
+    }
+    let (_, prompts) = u3_turn(&r, "¿Pasaron las pruebas en main-repo y second-tree?", None, vec![u6_verify_call(json!({}))]);
+    let all = u6_verify_json(&prompts[1]);
+    assert_eq!(all["linkage"]["applicable"], 0);
+    assert_eq!(all["linkage"]["historical"], 4);
+    for (row, link) in all["rows"].as_array().unwrap().iter().zip(all["linkage"]["rows"].as_array().unwrap()) {
+        assert_eq!(*link, json!({"id":row["id"],"status":"unverifiable","reason":"target_ambiguous"}));
+    }
+    // Exercise the actual tool with the ambiguous target at a budget that fits some but not all rows.
+    *r.aether.code_target.lock().unwrap() = Some(TurnTarget {
+        target: CodeTarget::Ambiguous { candidates: vec![r.folder.clone(), w.0.clone()], reason: "test" },
+        recognized: vec![r.folder.clone(), w.0.clone()],
+    });
+    let budget = 850;
+    let compact = verification_text(&r, json!({}), budget);
+    assert!(block(&compact, "tool_results").len() <= budget);
+    let compact: Value = serde_json::from_str(&compact).unwrap();
+    let kept = compact["rows"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept.len() < 4, "{compact}");
+    assert_eq!(compact["truncated"], true);
+    assert_eq!(compact["linkage"]["applicable"], 0);
+    assert_eq!(compact["linkage"]["historical"], kept.len());
+    let expected: Vec<_> = kept.iter().map(|row| json!({"id":row["id"],"status":"unverifiable","reason":"target_ambiguous"})).collect();
+    assert_eq!(compact["linkage"]["rows"], json!(expected));
+    u1_passive(&r);
+}
+
 #[test]
 fn u6_agent_claim_without_receipt_stays_separate_from_applicable_proof() {
     let (r, _w) = u3_rig();
@@ -6839,6 +6937,179 @@ fn t8_appdata_handoff_remains_refused_by_general_lookup_tools() {
         let text = local_tool(&r, tool, args);
         assert!(text.contains("refused") && !text.contains("abc123.md"), "{tool}: {text}");
     }
+    assert_eq!(r.memory.audit_list(100).len(), audits);
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_hostile_references_are_refused_before_the_store() {
+    use serde_json::{json, Value};
+    let (r, path) = t8_fixture();
+    let stored = std::fs::read(&path).unwrap();
+    let audit = r.memory.audit_list(100);
+    *r.aether.handoff_store.lock().unwrap() = None;
+    let long = "a".repeat(300);
+    for mission in ["..", "../abc123", r"..\abc123", "C:", r"C:\abc123", r"\\server\share\abc123",
+        r"\\?\C:\x", "abc123:stream", "abc123.md", "\u{0430}bc123", "abc12\u{ff13}",
+        "abc123\u{200b}", "ABC123", &long, ""].into_iter().map(Value::from).chain([Value::Null, json!(123)]) {
+        assert_eq!(local_tool(&r, "mission_handoff", json!({"mission":mission})), r#"{"state":"refused"}"#);
+    }
+    assert_eq!(local_tool(&r, "mission_handoff", json!({"mission":"abc123","path":path})), r#"{"state":"refused"}"#);
+    assert_eq!(local_tool(&r, "mission_handoff", json!({"mission":"abc123"})), r#"{"state":"unavailable"}"#);
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    assert_eq!(r.memory.audit_list(100), audit);
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_ambiguous_slug_is_refused() {
+    let (r, path) = t8_fixture();
+    let stored = std::fs::read(&path).unwrap();
+    let audit = r.memory.audit_list(100);
+    t8_record(&r, "bcd234", "moon-inventory");
+    let read = |mission| local_tool(&r, "mission_handoff", serde_json::json!({"mission":mission}));
+    assert_eq!(read("moon-inventory"), r#"{"state":"refused"}"#);
+    assert!(read("abc123").contains(T8_OBJECTIVE));
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    assert_eq!(r.memory.audit_list(100), audit);
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_handoff_size_budget_and_encoding_bounds() {
+    use serde_json::{json, Value};
+    let (r, path) = t8_fixture();
+    let audit = r.memory.audit_list(100);
+    let read = |budget| {
+        let ToolOutcome::Result(text) = r.aether.run_tool(&Call { tool: "mission_handoff".into(), args: json!({"mission":"abc123"}) }, budget)
+            else { panic!("expected result") };
+        assert!(text.len() <= budget && !text.contains(T8_SECRET));
+        text
+    };
+    std::fs::write(&path, vec![b'x'; 128 * 1024 + 1]).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&read(4096)).unwrap(), json!({"state":"partial","untrusted":true,"text":""}));
+    let encoding_fixture = format!("{T8_OBJECTIVE}\r\nclean\tcolumn\u{0000}\u{001b}\u{007f}\napi_key={T8_SECRET}\n{}", "🌓é".repeat(200));
+    std::fs::write(&path, &encoding_fixture).unwrap();
+    for budget in 0..400 {
+        let text = read(budget);
+        if !text.is_empty() {
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["state"], "partial");
+            if let Some(body) = result["text"].as_str() {
+                assert_eq!(result["untrusted"], true);
+                assert!(!body.contains("sk-synthetic"));
+            } else {
+                assert_eq!(result, json!({"state":"partial"}));
+                assert!(budget < r#"{"state":"partial","text":"","untrusted":true}"#.len());
+            }
+        }
+    }
+    let full: Value = serde_json::from_str(&read(4096)).unwrap();
+    assert_eq!(full["state"], "available");
+    let text = full["text"].as_str().unwrap();
+    assert!(text.starts_with(&format!("{T8_OBJECTIVE}\r\nclean\tcolumn\n")), "{text:?}");
+    assert!(text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')));
+    assert_eq!(std::fs::read(&path).unwrap(), encoding_fixture.as_bytes());
+    std::fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert_eq!(read(4096), r#"{"state":"unavailable"}"#);
+    assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
+    assert_eq!(r.memory.audit_list(100), audit);
+    u1_passive(&r);
+}
+
+#[cfg(windows)]
+#[test]
+fn t8_handoff_junctions_never_redirect_the_read() {
+    let (r, path) = t8_fixture();
+    let audit = r.memory.audit_list(100);
+    let content = std::fs::read(&path).unwrap();
+    let read = || local_tool(&r, "mission_handoff", serde_json::json!({"mission":"abc123"}));
+    for (index, directory) in path.ancestors().skip(1).take(3).enumerate() {
+        let backup = r.folder.join(format!("junction-target-{index}"));
+        std::fs::rename(directory, &backup).unwrap();
+        let made = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"])
+            .arg(directory.to_string_lossy().replace('/', "\\")).arg(&backup).output().unwrap();
+        assert!(made.status.success(), "fixture junction: {}", String::from_utf8_lossy(&made.stderr));
+        let refused = read();
+        std::fs::remove_dir(directory).unwrap(); // Remove only the fixture junction, not its target.
+        std::fs::rename(&backup, directory).unwrap();
+        assert_eq!(refused, r#"{"state":"unavailable"}"#, "{directory:?}");
+        assert!(read().contains(T8_OBJECTIVE));
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+    }
+    assert_eq!(r.memory.audit_list(100), audit);
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_plan_turn_hides_the_argument_and_writes_nothing() {
+    use serde_json::json;
+    let (r, path) = t8_fixture();
+    let stored = std::fs::read(&path).unwrap();
+    let audit = r.memory.audit_list(100);
+    let hostile = "../hostile-argument-marker";
+    let slug = "moon-inventory";
+    r.aether.set_plan_mode(true);
+    u1_script(&r, [hostile, slug].into_iter().map(|mission| json!({"tool":"mission_handoff","args":{"mission":mission}})).collect(), "Listo.");
+    let reply = r.aether.say("¿Qué envié en esa misión?").unwrap().reply;
+    let (_, footer) = reply.split_once("### Fuentes consultadas (este turno)").unwrap();
+    assert!(footer.contains("mission_handoff · refused: sin contenido consultado"), "{footer}");
+    assert!(footer.contains("mission_handoff · available:"), "{footer}");
+    for value in [hostile, slug, "abc123", "handoffs", T8_OBJECTIVE] {
+        assert!(!footer.contains(value), "{footer}");
+    }
+    assert!(!serde_json::to_string(&*r.events.lock().unwrap()).unwrap().contains(hostile));
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    assert_eq!(r.memory.audit_list(100), audit);
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_general_tools_refuse_handoff_path_spellings() {
+    use serde_json::json;
+    let (r, path) = t8_fixture();
+    let stored = std::fs::read(&path).unwrap();
+    let control = r.folder.join("fixture-copy.md");
+    std::fs::copy(&path, &control).unwrap();
+    assert!(local_tool(&r, "read_file", json!({"path":control})).contains(T8_OBJECTIVE));
+    let audit = r.memory.audit_list(100);
+    let relative = "AppData/Local/agent-radar/aether/handoffs/abc123.md";
+    let spelling = path.to_str().unwrap();
+    let mut attempts = vec![
+        ("read_file", json!({"path":spelling.replace('\\', "/")})),
+        ("read_file", json!({"path":spelling.to_ascii_uppercase()})),
+        ("read_file", json!({"folder":r.folder,"path":relative})),
+        ("read_file", json!({"folder":r.folder,"path":relative.to_ascii_lowercase(),"startLine":1,"endLine":3})),
+        ("search", json!({"folder":r.folder.join("AppData"),"pattern":T8_OBJECTIVE})),
+    ];
+    #[cfg(windows)]
+    attempts.push(("read_file", json!({"path":format!(r"\\?\{}", spelling.trim_start_matches(r"\\?\"))})));
+    for (tool, args) in attempts {
+        let result = local_tool(&r, tool, args);
+        assert!(result.contains("refused") && !result.contains(T8_OBJECTIVE) && !result.contains("# AETHER handoff"), "{tool}: {result}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    // Explicit-folder lookups are audited even when refused; none was a successful read.
+    let rows = r.memory.audit_list(100);
+    let (new, previous) = rows.split_at(rows.len() - audit.len());
+    assert_eq!(previous, audit);
+    assert_eq!(new.len(), 2);
+    assert!(new.iter().all(|row| row.action_kind == "lookup" && row.execution_status == "refused" && row.payload.is_empty()));
+    u1_passive(&r);
+}
+
+#[test]
+fn t8_handoff_refuses_multiple_hard_links() {
+    let (r, path) = t8_fixture();
+    let stored = std::fs::read(&path).unwrap();
+    let audits = r.memory.audit_list(100).len();
+    let read = || local_tool(&r, "mission_handoff", serde_json::json!({"mission":"abc123"}));
+    assert!(read().contains(T8_OBJECTIVE));
+    let linked = r.folder.join("linked-fixture.md");
+    std::fs::hard_link(&path, &linked).unwrap();
+    assert_eq!(read(), r#"{"state":"unavailable"}"#);
+    assert_eq!(std::fs::read(&path).unwrap(), stored);
+    assert_eq!(std::fs::read(&linked).unwrap(), stored);
     assert_eq!(r.memory.audit_list(100).len(), audits);
     u1_passive(&r);
 }

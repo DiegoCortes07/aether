@@ -224,7 +224,7 @@ impl HandoffStore {
         }
         let file = options.open(file_path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || redirected(&meta) { return Err(denied()); }
+        if !meta.is_file() || redirected(&meta) || !has_single_link(&file, &meta)? { return Err(denied()); }
         let mut bytes = Vec::new();
         file.take(MAX_READ as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -255,6 +255,43 @@ impl HandoffStore {
             .and_then(|mut file| file.write_all(handoff.markdown().as_bytes())).map_err(problem)?;
         Ok(destination)
     }
+}
+
+#[cfg(windows)]
+fn has_single_link(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
+    use std::{ffi::c_void, mem::MaybeUninit, os::windows::io::AsRawHandle};
+
+    // BY_HANDLE_FILE_INFORMATION (FILETIME is two DWORDs).
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut FileInformation) -> i32;
+    }
+
+    let mut info = MaybeUninit::uninit();
+    // This is the same live handle that will be read; Win32 initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() }.number_of_links == 1)
+}
+
+#[cfg(not(windows))]
+fn has_single_link(_: &fs::File, meta: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.nlink() == 1)
 }
 
 pub(in crate::aether) fn read_state(state: &str, budget: usize) -> String {

@@ -147,6 +147,15 @@ fn u5_a_partial_stop_names_its_limit_and_keeps_the_real_rows() {
 }
 
 #[test]
+fn u6_footer_reports_receipts_omitted_for_space() {
+    let mut sources = Sources::default();
+    sources.record(&call("verification_status"), r#"{"state":"verification_receipts","rows":[],"truncated":true,"linkage":{"applicable":0,"historical":0,"rows":[]}}"#);
+    let reply = sources.finish("R", false, false);
+    assert!(reply.contains("recibos locales omitidos por espacio; sin prueba aplicable al estado consultado"), "{reply}");
+    assert!(!reply.contains("sin recibos locales"), "{reply}");
+}
+
+#[test]
 fn u6_verification_status_rows_distinguish_applicable_historical_and_empty_receipts() {
     let row = |json: &str| { let mut s = Sources::default(); s.record(&call("verification_status"), json); s.finish("R", false, false) };
     let empty = row(r#"{"state":"verification_receipts","rows":[],"truncated":false,"linkage":{"applicable":0,"historical":0,"rows":[]}}"#);
