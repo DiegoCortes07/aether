@@ -59,7 +59,7 @@ fn a_spawn_with_a_choice_goes_through_spawn_launch_and_the_card_carries_it() {
     let mem = memory();
     let project = dir();
     w.sessions.lock().unwrap().push(session_in("spawned-before", &project));
-    let chosen = RawProposal { launch: LaunchOptions { model: Some("opus".into()), effort: Some("high".into()), profile: None }, ..raw("term_spawn", &project, "claude") };
+    let chosen = RawProposal { launch: LaunchOptions { model: Some("opus".into()), effort: Some("high".into()), profile: None, ..Default::default() }, ..raw("term_spawn", &project, "claude") };
     let issued = reg.issue(&chosen, &w, &[project.clone()], NOW).unwrap();
     assert_eq!(issued.proposal.launch.model.as_deref(), Some("claude-opus-5-5"), "validated and canonical in what the user sees");
     assert!(reg.execute(&issued.token, &issued.proposal, &w, Some(&mem), NOW + 1).is_ok());

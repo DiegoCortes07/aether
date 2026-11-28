@@ -160,6 +160,22 @@ pub fn display_name(engine: &str, name: &str) -> Option<&'static str> {
     models_for(engine).iter().find(|m| m.name == name).map(|m| m.display)
 }
 
+/// The family a LISTED model belongs to, what the launch choice groups a catalogue by: Claude's line (`claude-opus-5-5` is
+/// `opus`), Codex's (`gpt-6.2-astra` is `astra`) and, for AGY, the model without its level («Gemini 4 Neon»: its display
+/// name, whose parenthesis is the level). It is read from the table's own names, never from a list written apart, so a
+/// model joins its family by being added to the table. `None` for a model that names no family (Codex's `default`), for
+/// one that is not listed and for an engine whose catalogue has none (DeepSeek, `auto`).
+pub fn family(engine: &str, name: &str) -> Option<&'static str> {
+    let m = models_for(engine).iter().find(|m| m.name == name)?;
+    let word = |w: &'static str| (!w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic())).then_some(w);
+    match engine {
+        "claude" | "anthropic-api" => m.name.strip_prefix("claude-")?.split('-').next().and_then(word),
+        "openai" | "openai-api" => m.name.strip_prefix("gpt-")?.rsplit('-').next().and_then(word),
+        "agy" => m.display.split(" (").next().map(str::trim).filter(|family| !family.is_empty()),
+        _ => None,
+    }
+}
+
 /// Every spelling `engine` accepts: the listed names, then its aliases.
 fn accepted<'a>(engine: &'a str) -> impl Iterator<Item = &'static str> + 'a {
     models_for(engine).iter().map(|m| m.name).chain(ALIASES.iter().filter(move |(e, ..)| *e == engine).map(|(_, a, _)| *a))

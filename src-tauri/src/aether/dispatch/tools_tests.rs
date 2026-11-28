@@ -99,8 +99,13 @@ impl Terminals for Host {
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
     }
-    fn spawn_launch(&self, program: &str, cwd: &str, _: &str, o: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, o: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
         if let Some(e) = self.launch_error.lock().unwrap().clone() { return Err(e); }
+        if o.shared_cargo_target && o.is_empty() {
+            let id = self.spawn(program, cwd, title)?;
+            self.log.lock().unwrap().push(format!("shared Cargo target {cwd}"));
+            return Ok(id);
+        }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
         self.launches.lock().unwrap().push(format!("{program} {cwd} {:?}/{:?}/{:?}", o.model, o.effort, o.profile));
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
@@ -1088,7 +1093,7 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     assert!(worktree.join("README.md").is_file());
     assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/menu-css-"));
     assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 3), "{:?}", r.host.log.lock().unwrap());
-    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {}", crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("shared Cargo target {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {}", crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
     let audit = r.memory.audit_list(20);
     assert!(audit.iter().any(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok"));
     assert!(audit.iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
@@ -1331,7 +1336,7 @@ fn an_explicit_no_task_mission_asks_first_then_creates_the_worktree_and_agent_wi
     assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("sin tarea") && !done.contains("queda pendiente"), "{done}");
     assert!(worktree.join("README.md").is_file());
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy())], "started, and nothing typed into it");
+    assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("shared Cargo target {}", worktree.to_string_lossy())], "started, and nothing typed into it");
     assert!(!r.memory.audit_list(100).iter().any(|e| e.action_kind == "aether_task"));
 }
 
@@ -1437,11 +1442,11 @@ fn a_mission_refuses_a_bad_choice_before_creating_anything() {
 }
 
 #[test]
-fn a_mission_without_a_choice_still_starts_with_plain_spawn() {
+fn a_mission_without_a_model_choice_still_requests_a_shared_cargo_target() {
     let r = rig();
     assert!(dispatch(&r, "plain").starts_with("Hecho."));
     assert!(r.host.launches.lock().unwrap().is_empty());
-    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l.starts_with("spawn claude "))), "{:?}", r.host.log.lock().unwrap());
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l.starts_with("shared Cargo target "))), "{:?}", r.host.log.lock().unwrap());
 }
 
 #[test]
@@ -1451,7 +1456,7 @@ fn a_mission_whose_start_the_host_refuses_says_the_cause_and_undoes_the_worktree
     let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "viejo"}));
     assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
     let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("No pude hacerlo: no pude lanzar el agente") && done.contains("versión anterior") && done.contains("deshice el worktree"), "{done}");
+    assert!(done.starts_with("No pude hacerlo: no pude lanzar el agente") && done.contains("versión anterior") && done.contains("directorio de Cargo compartido") && done.contains("deshice el worktree"), "{done}");
     assert!(!r.t.root.join("proj-worktrees").join("viejo").exists());
 }
 
@@ -1893,7 +1898,7 @@ fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::L
 }
 
 fn options(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
-    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned) }
+    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), ..Default::default() }
 }
 
 fn opus_recommended() -> Recommended {
@@ -2219,6 +2224,9 @@ fn a_gentle_shell_launch_carries_the_recommendation_recommend_agent_gives_for_it
     // What the request itself asked for, the saved profiles and the levels of each model are there to choose among.
     assert_eq!(gentle.asked, options(Some("antigravity/gemini-4-neon"), None, None));
     assert_eq!(gentle.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["deepseek-only", "opus-sonnet-deepseek"]);
+    // Each profile with the providers its own models say (here only its orchestrator's: no profile file is read in tests),
+    // never the ones its name suggests.
+    assert_eq!(gentle.providers, [vec!["deepseek".to_owned()], vec!["claude".to_owned()]]);
     assert_eq!(gentle.efforts.len(), view.models.len());
     assert!(gentle.efforts.iter().all(|levels| levels.iter().any(|l| l == "medium")), "{:?}", gentle.efforts);
     assert!(r.host.launches.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists(), "choosing starts nothing");
@@ -2406,6 +2414,11 @@ fn a_task_too_long_for_the_closing_line_is_typed_as_it_is_and_a_mission_with_no_
     assert_eq!(super::tools::with_finish(long.clone()), long);
     assert_eq!(super::tools::with_finish(String::new()), "");
     let once = super::tools::with_finish("arregla el menú".into());
+    assert!(once.contains("node scripts/verify.mjs quick"));
+    assert!(once.contains("node scripts/verify.mjs full"));
+    let short = crate::aether::edit::handoff::SHORT_FINISH_LINE;
+    let boundary = "a".repeat(crate::aether::FIRST_TASK_CHARS - short.chars().count() - 1);
+    assert_eq!(super::tools::with_finish(boundary.clone()), format!("{boundary} {short}"));
     assert_eq!(super::tools::with_finish(once.clone()), once, "never added twice");
 }
 
@@ -2416,10 +2429,9 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert_eq!(view.about.len(), 3, "{:?}", view.about);
-    assert_eq!(view.about[0], format!("Claude Code: {}", super::router::describe("claude")));
-    assert_eq!(view.about[1], "Por qué: el encargo es de interfaz (UI, TUI o frontend)");
-    assert!(view.about[2].starts_with("Recomendación: "), "{:?}", view.about);
+    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.reason);
+    // What the recommended model is for, in a few words and without naming it: what its row says in the choice.
+    assert_eq!(view.brief, "para interfaz");
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
     let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
     assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into() });
@@ -2440,12 +2452,11 @@ fn a_launch_choice_has_a_tab_per_startable_agent_of_the_chain_each_described_and
     assert_eq!((view.program.as_str(), view.star), ("codex", false), "the choice opens on the agent the request named");
     for tab in &view.tabs {
         let label = crate::assistant::actions::launch::label(&tab.program);
-        assert_eq!(tab.about[0], format!("{label}: {}", super::router::describe(&tab.program)), "{:?}", tab.about);
-        assert!(tab.about[1].starts_with("Por qué: "), "{:?}", tab.about);
+        assert!(tab.reason.starts_with(&format!("{label}: ")) && tab.reason.len() > label.len() + 2, "{}", tab.reason);
         assert_eq!(tab.id, view.id);
         assert!(tab.tabs.is_empty());
     }
-    assert_eq!(view.tabs[2].about[1], "Por qué: opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)");
+    assert!(view.tabs[2].reason.ends_with(": opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.tabs[2].reason);
     assert!(view.tabs[1].gentle.is_some(), "Gentle Shell's tab chooses profile, model and effort");
     assert!(view.tabs[1].gentle.as_ref().unwrap().asked == crate::terminal::protocol::LaunchOptions::default(), "nothing asked of another agent");
 }
@@ -2476,7 +2487,7 @@ fn picking_on_another_agents_tab_launches_that_agent_with_its_own_catalog() {
 #[test]
 fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
     use crate::terminal::protocol::LaunchOptions;
-    let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()) };
+    let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), ..Default::default() };
     let gentle = crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README");
     assert_eq!(gentle, crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "claude-bridge/claude-opus-5-5".into(),
         effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into() });

@@ -21,10 +21,10 @@ pub(crate) struct View {
     /// Gentle Shell only: the profile and the effort are chosen beside the model. `None` for every other program (the
     /// model alone is chosen, as before) and when there is no model to choose.
     pub gentle: Option<GentleChoice>,
-    /// What this agent is and why it is offered for the task («Claude Code: …», «Por qué: …») and, for every program but
-    /// Gentle Shell (whose profile step says it), why this model («Recomendación: …»): drawn inside the choice, above its
-    /// rows, so the recommendation is explained where it is made. Empty when nothing is known about it.
-    pub about: Vec<String>,
+    /// What the recommendation is for, in a few words («para interfaz», «para revisión de un diff · cuota baja en
+    /// Claude»): written beside the recommended row, so the reason is read where the choice is made and is about that
+    /// row. It names no model. Empty when nothing is recommended.
+    pub brief: String,
     /// Every program but Gentle Shell: the model suggested for the task, marked « (recomendado)» when it is listed.
     pub recommended: Option<String>,
     /// The task the launch carries, on one line (empty when there is none).
@@ -44,6 +44,10 @@ pub(crate) struct View {
 pub(crate) struct GentleChoice {
     /// The saved profiles, as the launch validates them.
     pub profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// The providers each of `profiles` observably uses, in the same order: `claude`, `codex`, `agy`, `deepseek` or
+    /// another provider's own prefix, read from the models of its roles and never from its name. None where no model
+    /// says: the profile is then offered as one without an identified provider.
+    pub providers: Vec<Vec<String>>,
     /// The levels each of `View::models` accepts, in the same order; none where the catalog confirms none.
     pub efforts: Vec<Vec<String>>,
     /// What the request itself asked for (« (solicitado)»): the preselection where it asked for something.
@@ -87,7 +91,8 @@ impl Request {
             Self::Mission(m) => &m.task,
             Self::Delegation(m) => &m.mission.task,
         };
-        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).map_or(task, str::trim_end)
+        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
+            .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
     }
 
     /// The task as the router read it, what the agent tabs and the recommendations are worked out from: `task` for every
@@ -130,7 +135,7 @@ impl Request {
         match self {
             Self::Agent { raw, recommended: rec, .. } => {
                 raw.payload = program.to_owned();
-                raw.launch = LaunchOptions::default();
+                raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..LaunchOptions::default() };
                 *rec = recommended.clone();
             }
             Self::Mission(m) => mission(m),
@@ -254,30 +259,26 @@ impl Aether {
                     model: options.model.as_deref().map(canonical_model).filter(|m| models.contains(m)),
                     effort: options.effort.clone(),
                     profile: profile.map(|p| p.name.clone()),
+                    ..LaunchOptions::default()
                 },
                 recommended: recommended.unwrap_or_default(),
+                providers: self.observed_providers(&profiles),
                 profiles,
             })
         } else { None };
-        let said = |prefix: &str, text: &str| Some(text.trim()).filter(|t| !t.is_empty()).map(|t| format!("{prefix}: {t}"));
-        // What the agent is and why it is offered; without the host's list, the request's own reason, as before.
-        let mut about: Vec<String> = match ranked {
-            Some(r) => vec![format!("{}: {}", r.label, r.description), format!("Por qué: {}", r.why)],
-            None => request.agent_reason().filter(|_| own && gentle.is_none() && !models.is_empty()).and_then(|r| said("Agente", r)).into_iter().collect(),
+        // Which model suits the task (every program but Gentle Shell, whose profile is what is recommended), and what
+        // the recommendation is for.
+        let (recommended, brief) = if models.is_empty() { (None, String::new()) } else {
+            let (model, brief) = self.model_advice(program, routed);
+            (model.filter(|m| gentle.is_none() && models.contains(m)), brief)
         };
-        // Every other program: which model suits the task, and why.
-        let recommended = if gentle.is_none() && !models.is_empty() {
-            let (model, why) = self.model_advice(program, routed);
-            about.extend(said("Recomendación", &why));
-            model.filter(|m| models.contains(m))
-        } else { None };
         let reason = match ranked {
             Some(r) => format!("{}: {}", r.label, r.why),
             None => request.agent_reason().filter(|_| own).unwrap_or_default().to_owned(),
         };
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note,
-            gentle, about, recommended, task: dispatch::router::brief(task, dispatch::router::TITLE_CHARS), reason, star, tabs: Vec::new(),
+            gentle, brief, recommended, task: dispatch::router::brief(task, dispatch::router::TITLE_CHARS), reason, star, tabs: Vec::new(),
         };
         (view, catalog)
     }
@@ -379,7 +380,7 @@ impl Aether {
         let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
-                raw.launch = launch;
+                raw.launch = LaunchOptions { shared_cargo_target: raw.launch.shared_cargo_target, ..launch };
                 let (proposal, rejected, _) = self.assistant.propose_with(raw, None, true);
                 let Some(IssuedProposal { token, proposal, target_label, danger: gate, expires_at, .. }) = proposal else {
                     return Err(rejected.unwrap_or_else(|| "No se pudo validar el inicio.".into()));

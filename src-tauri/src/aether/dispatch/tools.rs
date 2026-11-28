@@ -65,7 +65,8 @@ const NO_SESSION: &str = "sin datos: no se observó ninguna sesión de su agente
 /// The mission as AETHER records it at the launch and explains it later: what it was asked (the handoff's objective,
 /// else the task typed to the agent without AETHER's closing line) and why (the handoff's context; a typed task has none).
 fn brief_of(m: &MissionRequest, created_ms: u64) -> crate::persistence::MissionBrief {
-    let typed = m.task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE).unwrap_or(&m.task);
+    let typed = m.task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
+        .or_else(|| m.task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).unwrap_or(&m.task);
     let (objective, why) = match &m.motive {
         Some(motive) => (motive.objective.as_str(), Some(motive.why.as_str())),
         None => (typed, None),
@@ -146,9 +147,13 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
 
 /// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
 pub(super) fn with_finish(task: String) -> String {
-    let line = crate::aether::edit::handoff::FINISH_LINE;
-    if task.is_empty() || task.contains(line) || task.chars().count() + 1 + line.chars().count() > crate::aether::FIRST_TASK_CHARS { return task; }
-    format!("{task} {line}")
+    use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE};
+    if task.is_empty() || task.contains(FINISH_LINE) || task.contains(SHORT_FINISH_LINE) { return task; }
+    let remaining = crate::aether::FIRST_TASK_CHARS.saturating_sub(task.chars().count() + 1);
+    match [FINISH_LINE, SHORT_FINISH_LINE].into_iter().find(|line| line.chars().count() <= remaining) {
+        Some(line) => format!("{task} {line}"),
+        None => task,
+    }
 }
 
 fn plan_refusal(why: &str) -> String {
@@ -312,12 +317,12 @@ impl Aether {
         })
     }
 
-    /// The model suggested for a launch of any program other than Gentle Shell (whose recommendation travels as
-    /// `launch::Recommended`), and why: what the one-step launch choice marks and explains. The model is `None` when
-    /// the catalog suggests none; the reason is then why.
+    /// What the launch choice marks for `program` and `task`: the model suggested (for every program but Gentle Shell,
+    /// whose recommendation travels as `launch::Recommended`; `None` when the catalog suggests none) and what the
+    /// recommendation is for in a few words (`Advice::brief`; empty when nothing is recommended).
     pub(in crate::aether) fn model_advice(&self, program: &str, task: &str) -> (Option<String>, String) {
         let advice = self.advise_launch(program, task, router::classify(task)).advice;
-        (advice.model, advice.reason)
+        (advice.model, advice.brief)
     }
 
     /// `recommend_agent`: which agent fits a task, among the ones the host can start, and which model (or Gentle Shell
@@ -480,7 +485,7 @@ impl Aether {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
-            launch: m.launch.clone(),
+            launch: LaunchOptions { shared_cargo_target: true, ..m.launch.clone() },
         };
         // Always through the gate's own question, answered by the yes the user already gave to the whole mission:
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.

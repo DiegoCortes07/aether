@@ -16,6 +16,13 @@ pub(crate) fn system_profiles() -> Vec<ProfileInfo> {
     #[cfg(not(test))] { crate::terminal::gentle_profiles::list_with_presets(&|key| std::env::var(key).ok()) }
 }
 
+/// The models each of those profiles gives its roles (`gentle_profiles::role_models`): what says which providers a profile
+/// really uses. Tests start with none, like `system_profiles`, so no real file is read.
+fn system_role_models() -> Vec<(String, Vec<String>)> {
+    #[cfg(test)] { Vec::new() }
+    #[cfg(not(test))] { crate::terminal::gentle_profiles::role_models(&|key| std::env::var(key).ok()) }
+}
+
 /// Terminals listed in one answer (alive ones first, then the newest).
 const MAX_ROWS: usize = 12;
 const DEFAULT_LINES: usize = 40;
@@ -45,6 +52,17 @@ impl Aether {
 
     pub(in crate::aether) fn quota_remaining(&self) -> crate::aether::quota::QuotaRemaining {
         crate::aether::quota::remaining_from_brief(&self.quota_text())
+    }
+
+    /// The providers each of `profiles` observably uses, in the same order (`models::observed_providers`): read from the
+    /// models of its roles, never from its name. A profile that is only remembered (its file is gone) says its
+    /// orchestrator's and its worker's.
+    pub(crate) fn observed_providers(&self, profiles: &[ProfileInfo]) -> Vec<Vec<String>> {
+        let roles = system_role_models();
+        profiles.iter().map(|p| {
+            let own = roles.iter().find(|(name, _)| *name == p.name).map_or(&[][..], |(_, models)| models.as_slice());
+            super::models::observed_providers(p, own)
+        }).collect()
     }
 
     #[cfg(test)]

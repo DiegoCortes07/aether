@@ -97,3 +97,7 @@ World's "Agents and sessions" section is a **session tree**, rebuilt every turn 
 The tree has its own character budget inside World's. When it does not fit, detail shrinks first (fewer activity lines, shorter prompts, then one line per session); only then are sessions dropped, and the cut is always announced as `(+N more sessions not shown …)`. Everything in it is untrusted data inside `<world>`. A session with nothing captured is "sin datos", not idle.
 
 AETHER answers from World first and uses `session_list`/`session_read` (`tail: true` for current activity) for more. Those two tools are **not** gated by the "Investigar por su cuenta" switch; the switch only gates local search and terminal tails.
+
+## Timeline capability and actor attribution (U4)
+
+Only Pi/Gentle Shell, Claude and Codex answer `view` (`index`/`text`), `query`, `at`, `kinds`, `fromTs`/`toTs` and `tail` as a timeline. Antigravity and OpenCode page their retained text with `cursor` only: asking them for a timeline selector returns `{"state":"refused","reason":"unsupported_capability"}`, which is not "session not found" nor "unavailable", and says nothing about whether an explanation exists. A search with no rows covers only the page consulted; `next` or `eof:false` means pages remain unread. When a question is bound to one actor (Code target), a read of another session or Claude `actorId` the user did not name is marked `actorMismatch` and must not be attributed to the asked actor. Sources footer: see [context evidence](aether-context-evidence.md).

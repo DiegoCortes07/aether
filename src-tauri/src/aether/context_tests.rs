@@ -144,3 +144,28 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
     assert!(section(&prompt, "history").is_empty());
     assert!(section(&prompt, "world").trim().is_empty());
 }
+
+#[test]
+fn u5_tool_text_reports_a_clip_only_when_the_middle_was_cut() {
+    use crate::aether::context::{tool_text, tool_text_flagged, TOOL_RESULT_BYTES};
+    let (text, clipped) = tool_text_flagged("[1.1] read_file -> short\n", TOOL_RESULT_BYTES);
+    assert!(!clipped && text == tool_text("[1.1] read_file -> short\n", TOOL_RESULT_BYTES));
+    let long = format!("[1.1] read_file -> {}\n", "x".repeat(2 * TOOL_RESULT_BYTES));
+    let (text, clipped) = tool_text_flagged(&long, TOOL_RESULT_BYTES);
+    assert!(clipped && text.len() <= TOOL_RESULT_BYTES && text.contains("[tool output truncated: middle omitted]"), "{}", text.len());
+    assert_eq!(text, tool_text(&long, TOOL_RESULT_BYTES), "the legacy helper returns the same text");
+}
+
+#[test]
+fn u5_a_small_budget_trims_whole_results_and_a_large_one_keeps_them_all() {
+    use crate::aether::{fit_prompt, USER_CHARS, USER_CHARS_LARGE};
+    let envelope = |n: usize| format!("[{n}.1] read_file -> {}\n", "x".repeat(10_000));
+    for (limit, user_chars, trims) in [(crate::assistant::Limits::default().input_bytes, USER_CHARS, true), (crate::assistant::engine::DEEPSEEK_INPUT_BYTES, USER_CHARS_LARGE, false)] {
+        let mut results: Vec<String> = (1..=9).map(envelope).collect();
+        let (mut omitted, mut shortened) = (false, false);
+        let (prompt, _) = fit_prompt("w", &[], "pregunta", &mut results, &mut omitted, &mut shortened, false, user_chars, limit, "", "");
+        assert!(prompt.len() <= limit, "{} > {limit}", prompt.len());
+        assert_eq!(omitted || shortened, trims, "limit {limit}");
+        if !trims { assert_eq!((1..=9).filter(|n| prompt.contains(&format!("[{n}.1] read_file"))).count(), 9); }
+    }
+}

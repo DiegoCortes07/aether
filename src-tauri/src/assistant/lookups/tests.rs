@@ -340,3 +340,326 @@ fn read_file_takes_a_line_or_an_offset_and_a_cut_page_names_how_to_continue() {
     // A wrong type for the new fields does not lose the lookup: it reads from the start.
     assert!(one(&e, ask(r#","line":null,"offset":"x""#)).0.contains("Renglón 1:"));
 }
+
+// ---- U2: exact, paginated `read_file` (ranges and cursors) --------------------------------------------------------
+use serde_json::{json, Value};
+
+struct U2 { base: PathBuf, root: PathBuf, cursors: local::Cursors, memory: Memory }
+impl U2 {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!("agent-radar-u2-{}", uuid::Uuid::new_v4()));
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("outside.txt"), "OUTSIDE_MARKER\n").unwrap();
+        Self { base, root, cursors: local::Cursors::default(), memory: Memory::open_in_memory().unwrap() }
+    }
+    fn put(&self, name: &str, bytes: impl AsRef<[u8]>) { std::fs::write(self.root.join(name), bytes).unwrap(); }
+    fn known(&self) -> Vec<String> { vec![self.root.to_string_lossy().into_owned()] }
+    fn raw(&self, args: Value, budget: usize) -> String { local::run_ranged(&args, &self.known(), budget, &self.cursors, Some(&self.memory)).json }
+    fn call(&self, args: Value) -> Value { serde_json::from_str(&self.raw(args, 8192)).expect("valid JSON") }
+    fn range(&self, path: &str, start: u32, end: u32) -> Value {
+        self.call(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}))
+    }
+    fn next(&self, path: &str, cursor: &str) -> Value { self.call(json!({"folder": self.root, "path": path, "cursor": cursor})) }
+    /// Every page of one range, following `next` until it is null.
+    fn pages(&self, path: &str, start: u32, end: u32, budget: usize) -> Vec<Value> {
+        let mut out = vec![serde_json::from_str::<Value>(&self.raw(json!({"folder": self.root, "path": path, "startLine": start, "endLine": end}), budget)).unwrap()];
+        while let Some(cursor) = out.last().unwrap()["next"].as_str().map(str::to_owned) {
+            assert!(out.len() < 400, "pagination does not end");
+            out.push(serde_json::from_str(&self.raw(json!({"folder": self.root, "path": path, "cursor": cursor}), budget)).unwrap());
+        }
+        out
+    }
+    fn audits(&self) -> usize { self.memory.audit_list(1000).len() }
+}
+impl Drop for U2 { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.base); } }
+fn u2_text(pages: &[Value]) -> String { pages.iter().map(|p| p["text"].as_str().unwrap()).collect() }
+
+#[test]
+fn u2_legacy_read_file_without_range_keys_is_unchanged() {
+    let p = Project::new();
+    for args in [json!({"folder":"x","path":"README.md"}), json!({"folder":"x","path":"README.md","startline":3}), json!({})] {
+        assert!(!local::is_ranged(&args), "{args}");
+    }
+    for key in ["startLine", "endLine", "cursor"] { assert!(local::is_ranged(&json!({ key: null })), "{key}"); }
+    let memory = Memory::open_in_memory().unwrap();
+    let out = local::run(&lookup("read_file", &p.name(), "README.md"), &[p.name()], Some(&memory), RESULT_CHARS);
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.starts_with("### lookup 1 (read_file ") && out.text.ends_with(")\n# Demo\nsee NEEDLE_TOKEN here\n\n\n"), "{:?}", out.text);
+}
+
+#[test]
+fn u2_lines_utf8_lf_crlf_and_final_line_without_newline() {
+    let u = U2::new();
+    u.put("mixed.txt", "á é\n😀 ñ\r\ntercera\n");
+    let all = u.range("mixed.txt", 1, 3);
+    assert_eq!(all, json!({"state":"ok","requested":{"startLine":1,"endLine":3},
+        "covered":{"startLine":1,"endLine":3,"startsMidLine":false,"endsMidLine":false},
+        "text":"á é\n😀 ñ\ntercera\n","eof":true,"next":null,"coverage":"complete","reason":null}));
+    let before_eof = u.range("mixed.txt", 2, 2);
+    assert_eq!(before_eof["text"], "😀 ñ\n");
+    assert_eq!((before_eof["covered"]["startLine"].as_u64(), before_eof["covered"]["endLine"].as_u64()), (Some(2), Some(2)));
+    assert_eq!((&before_eof["eof"], &before_eof["next"], &before_eof["coverage"], &before_eof["reason"]), (&json!(false), &Value::Null, &json!("complete"), &Value::Null));
+    u.put("tail.txt", "uno\ndos");
+    let tail = u.range("tail.txt", 1, 9);
+    assert_eq!((tail["text"].as_str(), tail["covered"]["endLine"].as_u64(), &tail["eof"], &tail["next"]), (Some("uno\ndos"), Some(2), &json!(true), &Value::Null));
+    assert_eq!(u.range("tail.txt", 2, 2)["text"], "dos");
+    u.put("blank.txt", "a\n\nb\n");
+    assert_eq!(u.range("blank.txt", 2, 2)["text"], "\n");
+    assert_eq!(u.range("blank.txt", 4, 4)["covered"], Value::Null, "the trailing terminator makes no phantom line");
+}
+
+#[test]
+fn u2_empty_file_and_ranges_past_eof_are_complete_and_empty() {
+    let u = U2::new();
+    u.put("empty.txt", "");
+    u.put("two.txt", "a\nb\n");
+    for (path, start) in [("empty.txt", 1), ("two.txt", 3), ("two.txt", 999)] {
+        assert_eq!(u.range(path, start, start + 5), json!({"state":"ok","requested":{"startLine":start,"endLine":start + 5},
+            "covered":null,"text":"","eof":true,"next":null,"coverage":"complete","reason":null}), "{path} {start}");
+    }
+    let crossing = u.range("two.txt", 2, 50);
+    assert_eq!((crossing["text"].as_str(), crossing["covered"]["startLine"].as_u64(), crossing["covered"]["endLine"].as_u64()), (Some("b\n"), Some(2), Some(2)));
+    assert_eq!((&crossing["eof"], &crossing["next"], &crossing["coverage"], &crossing["reason"]), (&json!(true), &Value::Null, &json!("complete"), &Value::Null));
+}
+
+#[test]
+fn u2_width_200_is_accepted_and_201_refused() {
+    let u = U2::new();
+    u.put("many.txt", (1..=400).map(|n| format!("l{n}\n")).collect::<String>());
+    let ok = u.range("many.txt", 10, 209);
+    assert_eq!((ok["state"].as_str(), ok["covered"]["startLine"].as_u64(), ok["covered"]["endLine"].as_u64(), ok["coverage"].as_str()), (Some("ok"), Some(10), Some(209), Some("complete")));
+    assert!(ok["text"].as_str().unwrap().starts_with("l10\n") && ok["text"].as_str().unwrap().ends_with("l209\n"));
+    assert_eq!(u.raw(json!({"folder":u.root,"path":"many.txt","startLine":10,"endLine":210}), 8192), r#"{"state":"refused","reason":"invalid_range"}"#);
+    assert_eq!(u.range("many.txt", 2_147_483_647, 2_147_483_647)["covered"], Value::Null, "the numeric edge is valid and past EOF");
+}
+
+/// A long line of text that is not hash-like, with multibyte letters and a CRLF.
+fn u2_long(pad: usize) -> (String, String) {
+    let line: String = format!("{}{}", "é".repeat(pad) + " ", (0..9000).map(|n| format!("áé😀w{n} ")).collect::<String>());
+    (format!("{line}\r\nsegunda\n"), format!("{line}\nsegunda\n"))
+}
+
+#[test]
+fn u2_a_line_longer_than_32_kib_paginates_to_eof_without_repeating_or_dropping_text() {
+    let u = U2::new();
+    for pad in (0..40).chain([8190, 8191, 8192, 8193, 8194, 31_743, 31_744, 31_745]) {
+        let (raw, expected) = u2_long(pad);
+        assert!(raw.len() > 32 * 1024);
+        u.put("long.txt", &raw);
+        let pages = u.pages("long.txt", 1, 2, 8192);
+        assert!(pages.len() >= 5, "pad {pad}: {} pages", pages.len());
+        assert_eq!(u2_text(&pages), expected, "pad {pad}");
+        let last = pages.last().unwrap();
+        assert_eq!((&last["eof"], &last["next"], &last["coverage"], &last["reason"]), (&json!(true), &Value::Null, &json!("complete"), &Value::Null), "pad {pad}");
+        assert_eq!(pages[0]["covered"]["startsMidLine"], false);
+        assert_eq!(pages[0]["covered"]["endsMidLine"], true);
+        assert_eq!(pages[0]["reason"], "page_budget");
+        assert_eq!(pages[1]["covered"]["startsMidLine"], true);
+        assert!(pages.iter().all(|p| p["requested"] == json!({"startLine":1,"endLine":2})));
+        assert!(pages.iter().all(|p| p.to_string().len() <= 8192 + 128 && p["text"].as_str().unwrap().len() < 8192));
+    }
+}
+
+#[test]
+fn u2_an_unbroken_line_is_never_cut_into_pieces_that_hide_a_credential() {
+    let u = U2::new();
+    u.put("blob.txt", "é".repeat(40_000));
+    let pages = u.pages("blob.txt", 1, 1, 8192);
+    assert_eq!(u2_text(&pages), "é".repeat(40_000), "text that cannot be a credential is delivered whole");
+    u.put("hash.txt", format!("{}\n", "a1".repeat(30_000)));
+    let pages = u.pages("hash.txt", 1, 1, 8192);
+    assert!(!u2_text(&pages).contains("a1a1a1a1"), "hash-like pieces must not appear");
+    assert!(pages.iter().any(|p| p["reason"] == "redacted"));
+    assert_eq!(pages.last().unwrap()["eof"], true);
+}
+
+#[test]
+fn u2_a_range_after_32_kib_reports_scan_budget_and_the_cursor_reaches_it() {
+    let u = U2::new();
+    u.put("big.txt", (1..=1000).map(|n| format!("line {n:04} {}\n", "w".repeat(88))).collect::<String>());
+    let first = u.range("big.txt", 700, 701);
+    assert_eq!((&first["covered"], first["text"].as_str(), &first["eof"], first["coverage"].as_str(), first["reason"].as_str()), (&Value::Null, Some(""), &json!(false), Some("partial"), Some("scan_budget")), "{first}");
+    assert!(first["next"].as_str().is_some_and(|c| !c.is_empty()));
+    assert_eq!(first["requested"], json!({"startLine":700,"endLine":701}));
+    let mut page = first;
+    let mut calls = 1;
+    while page["covered"].is_null() {
+        let cursor = page["next"].as_str().expect("a cursor while scanning").to_owned();
+        assert_eq!(page["reason"], "scan_budget");
+        page = u.next("big.txt", &cursor);
+        calls += 1;
+        assert!(calls <= 5, "no forward progress");
+    }
+    assert!(calls >= 2);
+    assert_eq!(page["text"].as_str().unwrap(), format!("line 0700 {}\nline 0701 {}\n", "w".repeat(88), "w".repeat(88)));
+    assert_eq!((page["covered"]["startLine"].as_u64(), page["covered"]["endLine"].as_u64(), page["covered"]["startsMidLine"].as_bool()), (Some(700), Some(701), Some(false)));
+    assert_eq!((&page["next"], &page["eof"], page["coverage"].as_str()), (&Value::Null, &json!(false), Some("complete")));
+}
+
+#[test]
+fn u2_invalid_ranges_are_refused_without_echo_audit_or_cursor_changes() {
+    let u = U2::new();
+    u.put("a.txt", "one\ntwo\nthree\n");
+    let folder = u.root.to_string_lossy().into_owned();
+    let secret = "REJECTED_VALUE_77";
+    let cases = vec![
+        json!({"folder":folder,"path":"a.txt","startLine":0,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":-4,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":3,"endLine":1}),
+        json!({"folder":folder,"path":"a.txt","startLine":1.5,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":1.0,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":1,"endLine":2_147_483_648u64}),
+        json!({"folder":folder,"path":"a.txt","startLine":2_147_483_648u64,"endLine":2_147_483_648u64}),
+        json!({"folder":folder,"path":"a.txt","startLine":secret,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":"2","endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":null,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":true,"endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":1}),
+        json!({"folder":folder,"path":"a.txt","endLine":3}),
+        json!({"folder":folder,"path":"a.txt","startLine":1,"endLine":3,"extra":secret}),
+        json!({"folder":folder,"path":"a.txt","startLine":1,"endLine":3,"cursor":secret}),
+        json!({"folder":folder,"path":"a.txt","startLine":1,"endLine":300}),
+        json!({"folder":folder,"startLine":1,"endLine":3}),
+        json!({"folder":folder,"path":7,"startLine":1,"endLine":3}),
+    ];
+    for args in cases {
+        let out = u.raw(args.clone(), 8192);
+        assert_eq!(out, r#"{"state":"refused","reason":"invalid_range"}"#, "{args}");
+        assert!(!out.contains(secret) && !out.contains("a.txt"));
+    }
+    assert_eq!((u.audits(), u.cursors.len()), (0, 0), "validation failures leave no trace");
+}
+
+#[test]
+fn u2_invalid_cursors_are_refused_and_cross_target_expired_and_stale_are_distinguished() {
+    let u = U2::new();
+    u.put("long.txt", u2_long(0).1);
+    u.put("other.txt", "otro\n");
+    let folder = u.root.to_string_lossy().into_owned();
+    let invalid = r#"{"state":"refused","reason":"invalid_cursor"}"#;
+    let unknown = format!("c-{}", "ab".repeat(16));
+    for args in [
+        json!({"folder":folder,"path":"long.txt","cursor":""}), json!({"folder":folder,"path":"long.txt","cursor":"REJECTED_VALUE_77"}),
+        json!({"folder":folder,"path":"long.txt","cursor":unknown}), json!({"folder":folder,"path":"long.txt","cursor":5}),
+        json!({"folder":folder,"path":"long.txt","cursor":null}), json!({"folder":folder,"path":"long.txt","cursor":unknown,"extra":1}),
+    ] {
+        let out = u.raw(args.clone(), 8192);
+        assert_eq!(out, invalid, "{args}");
+        assert!(!out.contains("REJECTED_VALUE_77"));
+    }
+    assert_eq!((u.audits(), u.cursors.len()), (0, 0));
+    let first = u.range("long.txt", 1, 2);
+    let cursor = first["next"].as_str().unwrap().to_owned();
+    let (audits, held) = (u.audits(), u.cursors.len());
+    assert_eq!(u.raw(json!({"folder":folder,"path":"other.txt","cursor":cursor}), 8192), invalid, "cursor of another file");
+    assert_eq!(u.raw(json!({"folder":folder,"path":"long.txt","cursor":cursor,"startLine":1,"endLine":2}), 8192), r#"{"state":"refused","reason":"invalid_range"}"#);
+    assert_eq!((u.audits(), u.cursors.len()), (audits, held), "refusals change neither audit nor cursors");
+    assert_eq!(u.next("long.txt", &cursor)["state"], "ok", "a refused try does not consume the cursor");
+    // Stale: the file changed after the cursor was issued.
+    let (audits, held) = (u.audits(), u.cursors.len());
+    u.put("long.txt", format!("{}!", u2_long(0).1));
+    assert_eq!(u.raw(json!({"folder":folder,"path":"long.txt","cursor":cursor}), 8192), r#"{"state":"refused","reason":"stale_cursor"}"#);
+    assert_eq!((u.audits(), u.cursors.len()), (audits, held), "a stale cursor changes neither audit nor cursors");
+    // Expired: the bounded store forgets the oldest cursors.
+    u.put("long.txt", u2_long(0).1);
+    let old = u.range("long.txt", 1, 2)["next"].as_str().unwrap().to_owned();
+    for _ in 0..70 { u.range("long.txt", 1, 2); }
+    assert!(u.cursors.len() <= 64, "{}", u.cursors.len());
+    assert_eq!(u.raw(json!({"folder":folder,"path":"long.txt","cursor":old}), 8192), invalid);
+}
+
+#[test]
+fn u2_secret_binary_missing_and_unconfined_paths_return_no_content() {
+    let u = U2::new();
+    u.put("my_secrets.txt", "TOKEN=SECRET_FILE_MARKER\n");
+    u.put("bin.dat", [b'a', 0, b'b', b'\n']);
+    u.put("latin.txt", [b'o', b'k', 0xff, 0xfe, b'\n']);
+    std::fs::create_dir_all(u.root.join("dir")).unwrap();
+    let denied = r#"{"state":"refused","reason":"access_denied"}"#;
+    let folder = u.root.to_string_lossy().into_owned();
+    let outside = u.base.to_string_lossy().into_owned();
+    for (folder_arg, path) in [(folder.clone(), "my_secrets.txt".to_owned()), (folder.clone(), "../outside.txt".to_owned()), (folder.clone(), u.base.join("outside.txt").to_string_lossy().into_owned()),
+        (outside.clone(), "outside.txt".to_owned()), ("relative/dir".to_owned(), "a.txt".to_owned()), (folder.clone(), ".git/config".to_owned())] {
+        let out = u.raw(json!({"folder":folder_arg,"path":path,"startLine":1,"endLine":2}), 8192);
+        assert_eq!(out, denied, "{folder_arg} {path}");
+    }
+    assert_eq!(u.raw(json!({"folder":folder,"path":"bin.dat","startLine":1,"endLine":2}), 8192), r#"{"state":"refused","reason":"not_text"}"#);
+    assert_eq!(u.raw(json!({"folder":folder,"path":"latin.txt","startLine":1,"endLine":2}), 8192), r#"{"state":"refused","reason":"not_text"}"#);
+    assert_eq!(u.raw(json!({"folder":folder,"path":"dir","startLine":1,"endLine":2}), 8192), r#"{"state":"refused","reason":"not_text"}"#);
+    assert_eq!(u.raw(json!({"folder":folder,"path":"missing.txt","startLine":1,"endLine":2}), 8192), r#"{"state":"unavailable","reason":"io_error"}"#);
+}
+
+#[test]
+fn u2_a_valid_read_keeps_the_lookup_audit_and_never_counts_as_an_outside_read() {
+    let u = U2::new();
+    u.put("a.txt", "one\n");
+    assert_eq!(u.audits(), 0);
+    assert_eq!(u.range("a.txt", 1, 1)["text"], "one\n");
+    let rows = u.memory.audit_list(10);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].action_kind.as_str(), rows[0].execution_status.as_str()), ("lookup", "ok"));
+    assert!(rows[0].target_session.as_deref().is_some_and(|t| t.starts_with("read_file ")));
+    u.put("my_secrets.txt", "x\n");
+    u.range("my_secrets.txt", 1, 1);
+    assert!(u.memory.audit_list(10).iter().all(|r| r.action_kind == "lookup"), "no read_outside_project row");
+}
+
+#[test]
+fn u2_a_credential_split_across_a_page_boundary_is_never_delivered() {
+    let u = U2::new();
+    let secret = "ghp_ZXCVBNMASDFGHJKLQWERTYUIOP0123456789";
+    for pad in (8000..8250).step_by(5) {
+        let body = format!("{}{secret} tail\npassword: hunter2SENTINEL end\n", "ab ".repeat(pad / 3));
+        u.put("cred.txt", &body);
+        let pages = u.pages("cred.txt", 1, 3, 8192);
+        let text = u2_text(&pages);
+        for leak in ["ZXCVBNMASD", "RTYUIOP0123", "hunter2SENT", "0123456789"] { assert!(!text.contains(leak), "pad {pad}: {leak} leaked"); }
+        assert!(text.contains("[redacted]") && text.contains("tail"), "pad {pad}");
+        assert!(pages.iter().any(|p| p["reason"] == "redacted"), "pad {pad}: redaction must be reported");
+        assert!(pages.iter().all(|p| p["coverage"] == "partial" || !p["text"].as_str().unwrap().contains("[redacted]")));
+    }
+}
+
+#[test]
+fn u2_the_json_always_fits_the_caller_budget_and_a_tiny_budget_fails_boundedly() {
+    let u = U2::new();
+    let expected = (1..=200).map(|n| format!("línea {n} con 😀 y \"comillas\" y \\barras\n")).collect::<String>();
+    u.put("many.txt", &expected);
+    for budget in [700, 1500, 4000] {
+        let pages = u.pages("many.txt", 1, 200, budget);
+        assert!(pages.len() > 1);
+        for page in &pages { assert!(page.to_string().len() <= budget + 40, "budget {budget}"); }
+        let raw = u.raw(json!({"folder":u.root,"path":"many.txt","startLine":1,"endLine":200}), budget);
+        assert!(raw.len() <= budget, "{} > {budget}", raw.len());
+        assert_eq!(u2_text(&pages), expected);
+    }
+    assert_eq!(u.raw(json!({"folder":u.root,"path":"many.txt","startLine":1,"endLine":200}), 60), r#"{"state":"unavailable","reason":"page_budget"}"#);
+}
+
+#[test]
+fn u2_pem_private_key_longer_than_context_window_is_never_leaked_across_pages() {
+    let u = U2::new();
+    let body = (0..40).map(|n| format!("{}{n:02}\n", "MIIEowIBAAKCAQEA".repeat(4))).collect::<String>();
+    let filler = format!("{}\n", "lorem ipsum ".repeat(21)).repeat(119);
+    u.put("notes.txt", format!("start\n{filler}-----BEGIN RSA PRIVATE KEY-----\n{body}SHORT_PEM_TAIL\n-----END RSA PRIVATE KEY-----\nafter_pem_marker\n"));
+    let pages = u.pages("notes.txt", 150, 200, 8192);
+    assert_eq!(pages[0]["reason"], "scan_budget", "the key must start inside the first 31 KiB window and end after it");
+    let text = u2_text(&pages);
+    assert!(!text.contains("SHORT_PEM_TAIL") && !text.contains("MIIEow") && !text.contains("END RSA PRIVATE KEY"), "{text}");
+    assert!(text.contains("after_pem_marker"));
+    let last = pages.last().unwrap();
+    assert_eq!((last["coverage"].as_str(), last["reason"].as_str()), (Some("partial"), Some("redacted")));
+}
+
+#[test]
+fn u2_forced_mid_run_cut_ending_in_sensitive_key_still_redacts_following_value() {
+    for line in [format!("{}_password: SUPERSECRET_LEAK\n", "a".repeat(8150)), format!("\"{}_password\": \"SUPERSECRET_LEAK\"\n", "a".repeat(8150))] {
+        let u = U2::new();
+        u.put("k.txt", &line);
+        let pages = u.pages("k.txt", 1, 1, 8192);
+        assert!(pages.len() > 1, "the line must be cut");
+        assert!(!u2_text(&pages).contains("SUPERSECRET_LEAK"), "{line:.20}");
+        assert_eq!(pages.last().unwrap()["reason"], "redacted");
+    }
+}

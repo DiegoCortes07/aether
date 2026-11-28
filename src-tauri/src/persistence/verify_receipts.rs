@@ -175,7 +175,7 @@ fn valid_project(p: &str) -> bool {
 
 /// Masked before it is stored or compared, so a key planted in a path is neither saved nor echoed,
 /// and the same spelling still finds its own row.
-fn masked_project(p: &str) -> String {
+pub(crate) fn masked_project(p: &str) -> String {
     norm(&finish_redacted(&store_redact(p), IDENTITY_CHARS))
 }
 
