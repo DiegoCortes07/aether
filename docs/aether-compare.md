@@ -62,3 +62,28 @@ many pairs each condition wins (lower time wins; more words, file references, co
 
 Detail is a measure of how much an answer says, not of whether it is right: a longer answer is not a better one.
 Quality is only what coverage and the manual score measure.
+
+## Capturing AETHER's answers
+
+The harness compares; it does not capture. AETHER's side can be captured with an ignored live test that asks a battery
+(a JSON array of `{"question", "expected"?}`) to the real AETHER with one Claude Code model and writes the records above
+(`condition: "aether"`, `durationMs`, `expected`). It spends real turns of your own Claude subscription, so it never
+runs in `cargo test` or `verify.mjs`:
+
+```sh
+cd src-tauri
+AETHER_EVAL_BATTERY=battery.json AETHER_EVAL_OUT=aether.jsonl cargo test --lib -- --ignored --nocapture eval_live
+```
+
+- `AETHER_EVAL_MODEL` (default `claude-haiku-5-5`) and `AETHER_EVAL_EFFORT` pick the model; `AETHER_EVAL_ONLY` the
+  questions (`1-6`, `7,9`); `AETHER_EVAL_CWD` the working root AETHER reads (default: this repository). Point it at a
+  clean checkout when the comparison's baseline ran on one: AETHER reads `git diff` too.
+- `AETHER_EVAL_AGENT=<prompt>` starts a real `claude -p <prompt> --permission-mode dontAsk` in that root before the
+  first question, without hooks and outside any terminal host, and prints `Live session detected by Tailer: <bool>
+  (after <ms>)` once the in-process observer sees it (or after `AETHER_EVAL_AGENT_WAIT_SECS`, default 60).
+- Next to the records, `<out>.trace.jsonl` keeps AETHER's events per question (states, tool starts and results with
+  their milliseconds), to see how many model steps a turn took and which calls it made.
+
+The observer runs in the test process over your real `~/.claude/projects`, with an ephemeral collector port; AETHER's
+memory is in memory, with the working root as its only root and every switch off. The source is
+`src-tauri/src/aether/eval_live.rs`.

@@ -124,6 +124,9 @@ impl Headless {
     }
 
     pub fn events(&self) -> &EventStore { &self.events }
+    /// The same store, shared: the live evaluation (`aether::eval_live`) builds AETHER over what this observer sees.
+    #[cfg(test)]
+    pub fn events_arc(&self) -> Arc<EventStore> { self.events.clone() }
     pub fn usage(&self) -> &UsageStore { &self.usage }
     pub fn persists(&self) -> bool { self.memory.is_some() }
     #[cfg(test)]

@@ -36,6 +36,11 @@ mod mediation;
 mod profile_intent;
 #[cfg(test)]
 mod first_task_live;
+#[cfg(test)]
+mod eval_live;
+/// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
+#[cfg(test)]
+pub(crate) static REAL_NATIVE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 mod push_safety;
 pub mod quota;
 pub mod workspace;
@@ -2637,6 +2642,8 @@ impl Aether {
     fn native_source_store(&self) -> crate::native_transcript::NativeTranscriptStore {
         #[cfg(test)] {
             use crate::native_transcript::NativeSource;
+            // The live evaluation reads the real stores, as the app does (`eval_live`).
+            if REAL_NATIVE_ROOTS.load(Ordering::SeqCst) { return crate::native_transcript::NativeTranscriptStore::default_roots(); }
             let roots=self.transcript_roots.lock().unwrap().clone().unwrap_or_default().into_iter().flat_map(|p| [
                 (NativeSource::Claude,p.join("native-claude")),(NativeSource::Codex,p.join("native-codex")),(NativeSource::Agy,p.join("native-agy"))]).collect();
             crate::native_transcript::NativeTranscriptStore::new(roots)
