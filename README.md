@@ -170,6 +170,7 @@ Si Aether está cerrado, los hooks usan `onFailure: "continue"` para no bloquear
 - [docs/terminal-host.md](docs/terminal-host.md): Protocolo ConPTY, aislamiento y seguridad del terminal host.
 - [docs/thread-hierarchy.md](docs/thread-hierarchy.md): Reglas de linaje y jerarquía de subagentes.
 - [docs/history-cli.md](docs/history-cli.md): Uso de la CLI `agent-radar-history`.
+- [docs/aether-compare.md](docs/aether-compare.md): Comparar respuestas ya capturadas con y sin Aether (tiempo, detalle, cobertura).
 - [design/system.md](design/system.md): Sistema de diseño visual, tokens y tipografías.
 - [odd/tasks/aether.md](odd/tasks/aether.md): Registro de requerimientos y tareas de AETHER.
 
