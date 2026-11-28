@@ -203,3 +203,25 @@ test('the command reads files, prints the report or JSON, and fails with usage o
   assert.equal(missing.stdout, '');
   assert.equal(missing.stderr, `cannot read ${path.join(dir, 'nope.jsonl')}: ENOENT\n`);
 });
+
+test('the command pairs across files, reports unmeasured time and lists duplicate keys without failing', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-compare-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const withAether = path.join(dir, 'with.jsonl');
+  const without = path.join(dir, 'without.jsonl');
+  const extra = path.join(dir, 'extra.jsonl');
+  const line = (fields) => JSON.stringify({ model: 'm1', ...fields }) + '\n';
+  fs.writeFileSync(withAether, line({ question: 'What changed?', condition: 'aether', answer: 'It edited src/main.rs.' })
+    + line({ question: 'Duplicated?', condition: 'aether', answer: 'one' })
+    + line({ question: 'Duplicated?', condition: 'aether', answer: 'two' }));
+  fs.writeFileSync(without, line({ question: '  what CHANGED? ', condition: 'baseline', answer: 'Things.' }));
+  fs.writeFileSync(extra, line({ question: 'Duplicated?', condition: 'baseline', answer: 'base' }));
+
+  const out = run([withAether, without, extra]);
+  assert.equal(out.status, 0);
+  assert.equal(out.stderr, '');
+  assert.match(out.stdout, /pairs compared: 1\n/);
+  assert.match(out.stdout, /  aether {3}time not measured · /);
+  assert.match(out.stdout, /  baseline time not measured · /);
+  assert.match(out.stdout, /# Not compared \(1\)\n- with\.jsonl:2, with\.jsonl:3: "Duplicated\?" \(m1\): 2 aether answers, expected one\n$/);
+});

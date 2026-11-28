@@ -193,3 +193,8 @@ test('build semaphore waits visibly while another live PID holds the slot until 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('npm test and quick run the same script-test files, so CI and quick never drift', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(pkg.scripts.test.split(/\s+/).slice(2), steps('quick')[2][1].slice(1));
+});
