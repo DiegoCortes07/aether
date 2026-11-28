@@ -8,9 +8,13 @@
 //! - **The session the thread is reading.** A follow-up means the session the conversation was already investigating,
 //!   not the row the radar's cursor rests on. The first session a turn reads becomes the focus; it moves only when the
 //!   user's own words name another one.
+//! - **The destination it is reading.** The recognized worktree a code question was bound to (and the actor, when the
+//!   question was about one): a follow-up stays there, not on the radar's cursor, until the user names another one or
+//!   the worktree stops being recognized (odd/tasks/aether-project-agent-copilot.md S7).
 use super::Call;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Lines of one conversation kept in memory, and the characters each keeps.
@@ -21,22 +25,37 @@ const MIN_FRAGMENT: usize = 6;
 /// The shortest folder name that names a session by itself, and the shortest start of a longer one that does.
 const MIN_FOLDER: usize = 8;
 const MIN_FOLDER_START: usize = 12;
+/// Words that name the session the radar's cursor rests on.
+const CURSOR_WORDS: [&str; 5] = ["seleccionad", "selected", "esta sesión", "esta sesion", "del radar"];
 
 /// One session, as the stores know it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Focus { pub(super) source: String, pub(super) session_id: String, pub(super) actor: Option<String> }
+
+/// A verified code destination: the canonical worktree, its safe label, and the actor it was resolved from, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Destination { pub(super) worktree: PathBuf, pub(super) label: String, pub(super) actor: Option<Focus> }
 
 #[derive(Default)]
 pub(super) struct State {
     /// Conversation key -> (time, role, text), oldest first.
     turns: Mutex<HashMap<String, Vec<(u64, String, String)>>>,
     focus: Mutex<HashMap<String, Focus>>,
+    destination: Mutex<HashMap<String, Destination>>,
 }
 
 /// The unbound legacy conversation (`aether_turns`) has no key.
 fn key(conversation: Option<&String>) -> String { conversation.cloned().unwrap_or_default() }
 
-fn bare(id: &str) -> &str { id.rsplit(':').next().unwrap_or(id) }
+pub(super) fn bare(id: &str) -> &str { id.rsplit(':').next().unwrap_or(id) }
+
+/// How the user calls the harness of a session source.
+pub(super) fn harness_words(source: &str) -> &'static [&'static str] {
+    match source {
+        "claude" => &["claude"], "codex" => &["codex"], "pi" => &["gentle shell", "gentle-shell", "gentleshell"],
+        "agy" => &["antigravity", "agy"], "opencode" => &["opencode"], _ => &[],
+    }
+}
 
 impl State {
     pub(super) fn add_turn(&self, conversation: Option<&String>, role: &str, text: &str, ts: u64) {
@@ -55,10 +74,20 @@ impl State {
     pub(super) fn set_focus(&self, conversation: Option<&String>, focus: Focus) {
         self.focus.lock().unwrap().insert(key(conversation), focus);
     }
-    /// "Olvida lo que hablamos": the turns kept here and the focus go with the stored ones.
+    pub(super) fn destination(&self, conversation: Option<&String>) -> Option<Destination> {
+        self.destination.lock().unwrap().get(&key(conversation)).cloned()
+    }
+    pub(super) fn set_destination(&self, conversation: Option<&String>, destination: Destination) {
+        self.destination.lock().unwrap().insert(key(conversation), destination);
+    }
+    pub(super) fn drop_destination(&self, conversation: Option<&String>) {
+        self.destination.lock().unwrap().remove(&key(conversation));
+    }
+    /// "Olvida lo que hablamos": the turns kept here, the focus and the destination go with the stored ones.
     pub(super) fn clear(&self, conversation: Option<&String>) {
         self.turns.lock().unwrap().remove(&key(conversation));
         self.focus.lock().unwrap().remove(&key(conversation));
+        self.drop_destination(conversation);
     }
 }
 
@@ -81,6 +110,23 @@ impl Focus {
         self.source == other.source && self.actor == other.actor && (a == b || tag(a, b) || tag(b, a))
     }
 
+    /// How the user's words name this session as the actor a question is about, strongest first: 0 a fragment of its id
+    /// (or its sub-agent's), 1 "the selected one" while `selected` (the radar's cursor) is on it, 2 its harness. A harness
+    /// name is never an id fragment. `None`: the words do not name it.
+    pub(super) fn named_as_actor(&self, user: &str, selected: Option<&str>) -> Option<u8> {
+        let text = user.to_lowercase();
+        let words: Vec<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).filter(|w| !w.is_empty()).collect();
+        let harness = |w: &&str| ["claude", "codex", "pi", "agy", "opencode"].iter().any(|s| harness_words(s).contains(w));
+        let id = self.session_id.to_lowercase();
+        let actor = self.actor.as_ref().map(|a| a.to_lowercase());
+        let fragment = |full: &str| words.iter().filter(|w| w.len() >= MIN_FRAGMENT && !harness(w)).any(|w| full.starts_with(w) || full.ends_with(w));
+        if fragment(&id) || actor.as_deref().is_some_and(fragment) { return Some(0); }
+        let on_cursor = selected.map(bare).is_some_and(|s| s == self.session_id || (self.session_id.len() >= MIN_FRAGMENT && s.ends_with(&self.session_id)));
+        if on_cursor && CURSOR_WORDS.iter().any(|said| text.contains(said)) { return Some(1); }
+        let named = |name: &&str| if name.contains(' ') { text.contains(name) } else { words.contains(name) };
+        harness_words(&self.source).iter().any(named).then_some(2)
+    }
+
     /// What the world says of it.
     pub(super) fn text(&self) -> String {
         let mut value = json!({"source": self.source, "sessionId": self.session_id});
@@ -101,12 +147,9 @@ impl Focus {
         let own = current_project.map(base);
         let folder = project.map(base).filter(|f| f.len() >= MIN_FOLDER && own.as_ref() != Some(f));
         if folder.is_some_and(|folder| words.iter().any(|w| *w == folder || (w.len() >= MIN_FOLDER_START && folder.starts_with(w)))) { return true; }
-        let harness: &[&str] = match self.source.as_str() {
-            "claude" => &["claude"], "codex" => &["codex"], "pi" => &["gentle shell", "gentle-shell", "gentleshell"],
-            "agy" => &["antigravity", "agy"], "opencode" => &["opencode"], _ => &[],
-        };
+        let harness = harness_words(&self.source);
         if self.source != current.source && harness.iter().any(|name| text.contains(name)) { return true; }
         let on_cursor = selected.map(bare).is_some_and(|s| s == self.session_id || (self.session_id.len() >= MIN_FRAGMENT && s.ends_with(&self.session_id)));
-        on_cursor && ["seleccionad", "selected", "esta sesión", "esta sesion", "del radar"].iter().any(|said| text.contains(said))
+        on_cursor && CURSOR_WORDS.iter().any(|said| text.contains(said))
     }
 }

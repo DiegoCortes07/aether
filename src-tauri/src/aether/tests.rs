@@ -32,14 +32,16 @@ impl Provider for Seq {
 }
 
 /// A host with one agent terminal (t-gs1, owned by the Radar session radar-1) open in `cwd`.
-struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>> }
+struct Host { cwd: String, log: Mutex<Vec<String>>, tailed: Mutex<Vec<String>>, extra: Mutex<Vec<SessionInfo>> }
 impl Host {
     /// Terminals whose buffer was read: the counter that proves a read tool never touched one.
     fn tail_calls(&self) -> Vec<String> { self.tailed.lock().unwrap().clone() }
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
-        Ok(vec![SessionInfo { id: "gs1".into(), program: "gentle-shell".into(), title: "t".into(), cwd: self.cwd.clone(), linked_session_id: Some("radar-1".into()), started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![] }])
+        let mut all = vec![SessionInfo { id: "gs1".into(), program: "gentle-shell".into(), title: "t".into(), cwd: self.cwd.clone(), linked_session_id: Some("radar-1".into()), started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![] }];
+        all.extend(self.extra.lock().unwrap().clone());
+        Ok(all)
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
         Ok(vec![ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true }, ProgramInfo { id: "shell".into(), label: "Consola".into(), available: true, can_resume: false }])
@@ -149,7 +151,7 @@ fn rig_events_runner_in(provider: Arc<dyn Provider>, seq: Arc<Seq>, settings: Au
     store.push(e);
     more(&store, &cwd);
     let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
-    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]) });
+    let host = Arc::new(Host { cwd, log: Mutex::new(vec![]), tailed: Mutex::new(vec![]), extra: Mutex::new(vec![]) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&settings, 1).unwrap();
@@ -6030,4 +6032,169 @@ fn u2_say_ranged_reads_keep_the_code_target_and_never_use_the_read_anywhere_perm
     u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
     u1_passive(&r);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// U3: a second worktree of the rig's own repository (`.0`), with its parent folder (`.1`). The rig's folder is the first
+/// worktree. Events: claude `radar-1` in the first, codex `codex-w2-77aa` and claude `claude-w2-55bb` in the second.
+struct U3(std::path::PathBuf, std::path::PathBuf);
+impl Drop for U3 { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.1); } }
+fn u3_git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+fn u3_rig() -> (Rig, U3) {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let parent = std::env::current_dir().unwrap().join(".tmp").join(format!("u3-{}", uuid::Uuid::new_v4()));
+    let (first, second) = (parent.join("main-repo"), parent.join("second-tree"));
+    let project = second.to_string_lossy().into_owned();
+    let r = rig_events_runner_in(seq.clone() as Arc<dyn Provider>, seq, none(), Arc::new(workspace::SystemRunner), first.clone(), |store, _| {
+        for (agent, id) in [(Agent::Codex, "codex-w2-77aa"), (Agent::Claude, "claude-w2-55bb")] {
+            let mut e = AgentEvent::new(agent, id, crate::collector::now_ms(), Kind::Prompt);
+            e.project = Some(project.clone());
+            store.push(e);
+        }
+    });
+    for args in [&["init", "-q"][..], &["add", "."], &["commit", "-q", "-m", "init"], &["worktree", "add", "-q", "-b", "second", &project]] { u3_git(&first, args); }
+    std::fs::write(second.join("notes.md"), "W2_ONLY_MARKER lives in the second tree\n").unwrap();
+    (r, U3(second, parent))
+}
+/// A terminal of the host that runs codex in `cwd`, linked to `session`; waits for the snapshot to observe it.
+fn u3_terminal(r: &Rig, id: &str, cwd: &std::path::Path, session: &str) {
+    let before = r.aether.snapshot.get().host_observed.map(|(_, at)| at);
+    r.host.extra.lock().unwrap().push(SessionInfo { id: id.into(), program: "codex".into(), title: "t".into(), cwd: cwd.to_string_lossy().into_owned(), linked_session_id: Some(session.into()), started_ms: 2, alive: true, exit_code: None, idle_ms: None, agents: vec![] });
+    r.aether.snapshot.refresh();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.aether.snapshot.get().host_observed.map(|(_, at)| at) == before && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(r.aether.snapshot.get().terminals.iter().any(|t| t.id == id), "terminal {id} not observed");
+}
+/// One turn: the model asks for `calls`, then answers. Returns the reply and the prompts of this turn.
+fn u3_turn(r: &Rig, user: &str, selected: Option<&str>, calls: Vec<serde_json::Value>) -> (String, Vec<String>) {
+    let seen = r.prompts().len();
+    u1_script(r, calls, "Listo.");
+    let reply = r.aether.say_scoped(user, false, selected).unwrap().reply;
+    (reply, r.prompts().split_off(seen))
+}
+fn u3_target(prompt: &str) -> serde_json::Value {
+    let head = "## Code target (untrusted labels; engine-verified paths)\n";
+    let rest = &prompt[prompt.find(head).expect("a Code target block") + head.len()..];
+    serde_json::from_str(&rest[..rest.find('\n').unwrap()]).unwrap()
+}
+fn u3_labels(target: &serde_json::Value) -> Vec<String> {
+    let mut all: Vec<String> = target["candidates"].as_array().unwrap().iter().map(|c| c["label"].as_str().unwrap().to_owned()).collect();
+    all.sort();
+    all
+}
+fn u3_destination(r: &Rig) -> Option<thread::Destination> { r.aether.thread.destination(r.aether.conversation_key().as_ref()) }
+
+#[test]
+fn u3_actor_in_a_sibling_worktree_binds_to_it_and_never_reads_the_other_tree() {
+    let (r, w) = u3_rig();
+    u3_terminal(&r, "gs2", &w.0, "codex-w2-77aa");
+    assert_ne!(settled(&w.0), settled(&std::env::current_dir().unwrap()), "the actor's folder is not Aether's");
+    let (reply, p) = u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["explicit"].as_bool(), t["via"].as_str(), t["target"]["label"].as_str()), (Some("resolved"), Some(true), Some("actor"), Some("second-tree")), "{t}");
+    assert_eq!((t["actor"]["source"].as_str(), t["actor"]["sessionId"].as_str()), (Some("codex"), Some("codex-w2-77aa")), "{t}");
+    assert!(p.iter().any(|x| x.contains("W2_ONLY_MARKER")), "the actor's tree was read");
+    assert!(p[1].contains("refused: el destino de la pregunta es") && p[1].contains("second-tree"), "{}", p[1]);
+    assert!(!r.prompts().iter().any(|x| x.contains("FOUND_ME")), "the sibling tree reached the model");
+    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
+    assert!(!reply.contains(&*w.0.to_string_lossy()) && !reply.contains(&*r.folder.to_string_lossy()), "{reply}");
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_a_session_whose_references_disagree_on_the_worktree_is_a_conflict_that_reads_nothing() {
+    let (r, w) = u3_rig();
+    u3_terminal(&r, "gs2", &r.folder, "codex-w2-77aa");
+    let (reply, p) = u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("session_worktree_conflict")), "{t}");
+    assert_eq!(u3_labels(&t), ["main-repo", "second-tree"]);
+    assert!(p[1].contains("destino ambiguo") && p[1].matches("refused: ").count() >= 2, "{}", p[1]);
+    for marker in ["FOUND_ME", "W2_ONLY_MARKER"] { assert!(!r.prompts().iter().any(|x| x.contains(marker)), "{marker}"); }
+    assert!(!reply.contains("available: contenido leído"), "{reply}");
+    u1_assert_untouched(&r, &w.0, "W2_ONLY_MARKER");
+    u1_assert_untouched(&r, &r.folder, "FOUND_ME");
+    assert!(u3_destination(&r).is_none(), "a conflict is not remembered");
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_two_actors_of_one_harness_in_two_trees_are_ambiguous_until_one_is_named() {
+    let (r, w) = u3_rig();
+    let (_, p) = u3_turn(&r, "¿Qué hace claude en notes.md?", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("multiple_actors")), "{t}");
+    assert_eq!(u3_labels(&t), ["main-repo", "second-tree"]);
+    for marker in ["FOUND_ME", "W2_ONLY_MARKER"] { assert!(!r.prompts().iter().any(|x| x.contains(marker)), "{marker}"); }
+    assert!(u3_destination(&r).is_none());
+    let (_, p) = u3_turn(&r, "Me refiero a claude-w2-55bb", None, vec![u1_read(&w.0, "notes.md"), u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["via"].as_str(), t["target"]["label"].as_str(), t["actor"]["sessionId"].as_str()), (Some("resolved"), Some("actor"), Some("second-tree"), Some("claude-w2-55bb")), "{t}");
+    assert!(p.iter().any(|x| x.contains("W2_ONLY_MARKER")) && !p.iter().any(|x| x.contains("FOUND_ME")));
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_a_follow_up_stays_on_the_thread_destination_and_the_radar_cursor_needs_to_be_named() {
+    let (r, w) = u3_rig();
+    u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![u1_read(&w.0, "notes.md")]);
+    let kept = u3_destination(&r).expect("the turn remembered its destination");
+    assert_eq!((kept.label.as_str(), kept.actor.as_ref().map(|a| a.session_id.as_str())), ("second-tree", Some("codex-w2-77aa")));
+    let (_, p) = u3_turn(&r, "¿Y por qué?", Some("radar-1"), vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["explicit"].as_bool(), t["via"].as_str(), t["target"]["label"].as_str(), t["actor"]["sessionId"].as_str()), (Some("resolved"), Some(false), Some("thread"), Some("second-tree"), Some("codex-w2-77aa")), "{t}");
+    assert!(p[1].contains("refused: el destino de la pregunta es") && p[1].contains("W2_ONLY_MARKER"), "{}", p[1]);
+    assert!(!r.prompts().iter().any(|x| x.contains("FOUND_ME")), "the cursor's tree was read");
+    assert_eq!(u3_destination(&r).unwrap().label, "second-tree");
+    // Naming the cursor's session ("la seleccionada") is an explicit target: the destination moves with it.
+    let (_, p) = u3_turn(&r, "¿Y la sesión seleccionada?", Some("radar-1"), vec![u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["via"].as_str(), t["target"]["label"].as_str(), t["actor"]["sessionId"].as_str()), (Some("actor"), Some("main-repo"), Some("radar-1")), "{t}");
+    assert_eq!(u3_destination(&r).unwrap().label, "main-repo");
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_naming_another_worktree_switches_the_destination_and_the_next_follow_up_keeps_it() {
+    let (r, w) = u3_rig();
+    u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![]);
+    assert_eq!(u3_destination(&r).unwrap().label, "second-tree");
+    let (_, p) = u3_turn(&r, "Ahora mira notes.md en main-repo", None, vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["via"].as_str(), t["explicit"].as_bool(), t["target"]["label"].as_str(), t["actor"].is_null()), (Some("user"), Some(true), Some("main-repo"), true), "{t}");
+    let after = u3_destination(&r).unwrap();
+    assert_eq!((after.label.as_str(), after.actor.is_none()), ("main-repo", true), "the actor of the old destination is gone");
+    assert!(!r.prompts().iter().any(|x| x.contains("W2_ONLY_MARKER")));
+    let (_, p) = u3_turn(&r, "¿Y por qué?", None, vec![u1_read(&w.0, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["via"].as_str(), t["target"]["label"].as_str()), (Some("thread"), Some("main-repo")), "{t}");
+    assert!(p[1].contains("refused: ") && !r.prompts().iter().any(|x| x.contains("W2_ONLY_MARKER")));
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_a_destination_that_is_no_longer_recognized_is_dropped_and_the_question_re_resolved() {
+    let (r, w) = u3_rig();
+    u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![]);
+    assert_eq!(u3_destination(&r).unwrap().label, "second-tree");
+    std::fs::remove_dir_all(&w.0).unwrap();
+    let (_, p) = u3_turn(&r, "¿Y por qué?", None, vec![u1_read(&w.0, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["via"].as_str(), t["target"]["label"].as_str()), (Some("resolved"), Some("unique"), Some("main-repo")), "{t}");
+    assert!(u3_destination(&r).is_none(), "the stale destination was not kept");
+    assert!(!r.prompts().iter().any(|x| x.contains("W2_ONLY_MARKER")));
+    u1_passive(&r);
+}
+
+#[test]
+fn u3_clearing_the_thread_forgets_the_destination() {
+    let (r, _w) = u3_rig();
+    u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![]);
+    assert!(u3_destination(&r).is_some());
+    r.aether.thread.clear(r.aether.conversation_key().as_ref());
+    assert!(u3_destination(&r).is_none());
+    let (_, p) = u3_turn(&r, "¿Y por qué?", None, vec![]);
+    assert_eq!(u3_target(&p[0])["state"], "ambiguous");
 }
