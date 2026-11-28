@@ -2124,6 +2124,9 @@ impl Aether {
                 }
             }
             seeded = n > 0;
+            // A question about an agent whose session was read with its git state and tree already has every source such an
+            // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
+            if seeded && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
             if !seeds.is_empty() {
                 results.push("[0] Radar ran the calls above for your question before your first step: use them, do not ask for them again.\n".into());
             }

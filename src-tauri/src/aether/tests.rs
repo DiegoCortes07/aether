@@ -6415,6 +6415,24 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert!(!r.prompts()[0].contains("[0.1]"));
 }
 
+/// S6: a question about an agent's state whose session the turn read before its first step is answered on that step:
+/// the seeds are every source such an answer uses. A request to act on the agent keeps its steps.
+#[test]
+fn a_question_about_an_agent_s_state_with_its_session_seeded_answers_on_its_first_step() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([
+        r#"{"say":"Lee su sesión.","calls":[{"tool":"list_workspaces","args":{}}]}"#.to_owned(), r#"{"say":"no debe llegar"}"#.to_owned()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+        store.push(ev(Agent::Claude, "live-1", Kind::Prompt, crate::collector::now_ms(), Some(cwd), Some("Audita el módulo")));
+    });
+    r.aether.set_prefetch(true);
+    let reply = r.aether.say("¿Qué está haciendo ahora mismo el agente activo?").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1, "one model call");
+    assert!(prompts[0].contains("These are all the tool steps you get"), "{}", prompts[0]);
+    assert!(prompts[0].contains("session_read -> ") && prompts[0].contains("agent_tree -> "), "the seeds it answers from");
+    assert!(reply.starts_with("Lee su sesión."), "{reply}");
+}
+
 /// S6: a broken envelope or a line of placeholders is not an answer: the step is asked once more; a second broken
 /// envelope gives its say, never raw JSON; a second line of placeholders is no answer at all.
 #[test]

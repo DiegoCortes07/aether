@@ -76,6 +76,25 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
     out
 }
 
+/// A question about an agent whose seeds read its session (index, latest text, tree) next to the git state: everything
+/// such an answer uses is in front of the model, so it answers on its first step.
+/// Only a question about its state: anything that asks for something to be done keeps every step it needs.
+pub(super) fn answers_from_seeds(user: &str, seeds: &[Call]) -> bool {
+    asks_agent_state(user) && seeds.iter().any(|c| c.tool == "session_read") && seeds.iter().any(|c| c.tool == "agent_tree")
+}
+
+/// «¿Qué está haciendo…?», «¿Por qué está…?», «¿De qué manera lo está ejecutando?», «¿Cuánto le falta…?»: a question
+/// about what an agent is doing, never a request to act on it (stop, send, launch, delete…).
+fn asks_agent_state(user: &str) -> bool {
+    const STATE: [&str; 9] = ["está haciendo", "esta haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace", "por qué está", "en qué archivos"];
+    // Roots of the verbs that act on an agent, matched at the start of a word (any person or tense). Erring towards
+    // «acts» only gives the turn the steps it would have had.
+    const ACTS: [&str; 27] = ["deten", "detén", "pára", "paral", "pausa", "lanz", "envi", "enví", "dile", "decirl", "mata", "cierr", "cerra", "borr", "elimin", "crea", "inici", "arranc", "integr", "public", "mand", "mensaje", "escrib", "stop", "kill", "send", "launch"];
+    let lower = user.to_lowercase();
+    let acts = words(&lower).any(|w| ACTS.iter().any(|root| w.starts_with(root)));
+    lower.contains('?') && STATE.iter().any(|p| lower.contains(p)) && !acts
+}
+
 /// `session_read` of the index of the session whose event in `folder` is the newest, from the store that keeps it.
 pub(super) fn agent_session(events: &[AgentEvent], folder: &Path) -> Option<Call> {
     let key = crate::claude_origin::project_key(&folder.to_string_lossy());
@@ -205,6 +224,21 @@ mod tests {
         assert!(seeds_in("hola, ¿qué tal?", &dir).is_empty());
         assert!(shape(&seeds_in("¿Qué está haciendo ahora mismo el agente activo?", &dir)).iter().all(|s| !s.contains("README")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_question_about_an_agent_s_state_with_its_session_read_answers_on_its_first_step() {
+        let read = |tool: &str| Call { tool: tool.into(), args: json!({}) };
+        let seeded = [read("git"), read("session_read"), read("session_read"), read("agent_tree")];
+        for q in ["¿Qué está haciendo ahora mismo el agente activo y en qué archivos está trabajando?", "¿Por qué está haciendo esos cambios o eligiendo ese enfoque?",
+                  "¿De qué manera lo está ejecutando (herramientas, comandos, subagentes o worktree)?", "¿Cuánto le falta para terminar según sus tareas o progreso observado?"] {
+            assert!(answers_from_seeds(q, &seeded), "{q}");
+        }
+        for q in ["¿Puedes detener el agente que está haciendo eso?", "¿le mandas un mensaje al agente que está trabajando?", "dime qué está haciendo el agente",
+                  "¿Cómo funcionan los frenos?"] {
+            assert!(!answers_from_seeds(q, &seeded), "{q}");
+        }
+        assert!(!answers_from_seeds("¿Qué está haciendo el agente?", &seeded[..1]), "its session was not read: the steps it needs");
     }
 
     #[test]
