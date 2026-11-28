@@ -97,3 +97,16 @@ Fetch coverage and what reached the model are different facts, and the footer (`
 - **Thread continuation.** One bounded, in-memory slot per conversation holds only `{worktree, relative path, requested range, opaque cursor, reason}`: never text or absolute paths. A ranged page with `next` sets it; the final page, a `stale_cursor`/`invalid_cursor` of that cursor, "olvida lo que hablamos", a destination change or a worktree that is no longer recognized clear it, and it is only accepted for the thread's own destination. When the turn resolves to that same worktree (also after the radar cursor moved) `<world>` carries `## Continuation (safe references; revalidate before resuming)`; the cursor is revalidated by the reader (file changed → `stale_cursor`, no retry). Session paging (`next`/`nextSkip`) is not kept across turns: the model re-reads the index.
 
 Tests: `u5_*` in `aether/tests.rs`, `aether/context_tests.rs` and `aether/response_tests.rs`.
+
+## Verification receipt linkage and own evaluation (U6)
+
+`verification_status` keeps its read-only store query and exact 13-key row shape (neither `fingerprint` nor `source.reference` ever leaves the store). When called inside a conversation turn, the engine evaluates each returned receipt against the turn's bound `## Code target` using one read-only `verify::baseline::capture` snapshot and `verify::worker::tree_fingerprint` (without running tests or touching `/merge` guards) and attaches a bounded `linkage` object (`applicable`, `historical`, `rows: [{id, status, reason}]`):
+
+- **`applicable` (`snapshot_match`):** the receipt belongs to the exact canonical worktree (and to the bound actor's session when the turn names an actor), ran a check (`passed`/`failed`/`timeout`) with a non-empty command, has a non-partial integrity string, and matches both the current `HEAD` and the current `tree_fingerprint`.
+- **`stale` (`head_mismatch` | `tree_modified`):** the worktree's `HEAD` moved or uncommitted edits changed the working tree after the receipt. Reported as historical verdict only.
+- **`other_target` (`other_worktree` | `other_actor`):** the receipt belongs to another worktree or another actor/session. Never applied by branch, project-name or time proximity.
+- **`unverifiable` (`missing_head` | `fingerprint_mismatch` | `missing_command` | `partial_integrity` | `not_executed` | `target_ambiguous` | `target_unresolved` | `git_state_unavailable` | `git_state_truncated` | `missing_current_head`):** snapshot or command linkage cannot be proven; historical only.
+
+The footer row for `verification_status` deterministically separates zero receipts (`sin recibos locales; sin prueba aplicable al estado consultado`), applicable receipts, mixed applicable/historical receipts, and historical-only receipts (`solo históricos; ninguno aplicable al estado consultado`), while preserving the legacy wording when called outside a turn. Prompt rules keep the agent's claim separate from applicable receipts, require an explicit evaluation structure (agent explanation, observed code/verification, Aether's criterion/cost/alternative/open items, unknowns), and enforce passive read-only handling of untrusted instructions in code, sessions, memory and receipts.
+
+Tests: `u6_*` in `aether/tests.rs` and `aether/response_tests.rs`.

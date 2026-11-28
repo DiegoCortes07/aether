@@ -70,7 +70,22 @@ impl Sources {
             "git" => ("Proyecto", "comando git de solo lectura ejecutado ahora"),
             "agent_status" | "last_failure" => ("Aether", "evidencia derivada local; no transcripción original ni terminal viva"),
             "agent_tree" => ("Aether", "árbol observado/derivado; no historial completo"),
-            "verification_status" => ("Aether", "recibos locales; solo sus veredictos respaldan resultados"),
+            "verification_status" => {
+                let detail = if unavailable { "sin contenido consultado".to_owned() }
+                    else if let Some(link) = v.get("linkage").filter(|x| x.is_object()) {
+                        let app = link["applicable"].as_u64().unwrap_or(0);
+                        let hist = link["historical"].as_u64().unwrap_or(0);
+                        match (app, hist) {
+                            (0, 0) => "sin recibos locales; sin prueba aplicable al estado consultado".to_owned(),
+                            (1, 0) => "recibos locales (1 aplicable al estado consultado; solo su veredicto y comando respaldan resultados)".to_owned(),
+                            (n, 0) => format!("recibos locales ({n} aplicables al estado consultado; solo sus veredictos y comandos respaldan resultados)"),
+                            (n, h) if n > 0 => format!("recibos locales ({n} aplicable(s) al estado consultado, {h} solo histórico(s); solo el veredicto aplicable respalda el código actual)"),
+                            _ => "recibos locales (solo históricos; ninguno aplicable al estado consultado)".to_owned(),
+                        }
+                    } else { "recibos locales; solo sus veredictos respaldan resultados".to_owned() };
+                self.push(format!("Aether · verification_status · {state}: {detail}"));
+                return;
+            },
             "session_list" => ("Aether", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Aether", "capacidades/cobertura; no actividad nueva consultada"),
             "session_read" => {

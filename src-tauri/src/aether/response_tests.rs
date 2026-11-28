@@ -145,3 +145,21 @@ fn u5_a_partial_stop_names_its_limit_and_keeps_the_real_rows() {
     sources.record(&call("read_file"), r#"{"state":"ok","covered":{"startLine":1,"endLine":9},"coverage":"partial","reason":"page_budget","next":"c-1"}"#);
     assert!(!sources.is_empty());
 }
+
+#[test]
+fn u6_verification_status_rows_distinguish_applicable_historical_and_empty_receipts() {
+    let row = |json: &str| { let mut s = Sources::default(); s.record(&call("verification_status"), json); s.finish("R", false, false) };
+    let empty = row(r#"{"state":"verification_receipts","rows":[],"truncated":false,"linkage":{"applicable":0,"historical":0,"rows":[]}}"#);
+    assert!(empty.contains("verification_status · available: sin recibos locales; sin prueba aplicable al estado consultado"), "{empty}");
+    let one = row(r#"{"state":"verification_receipts","rows":[{"id":1,"verdict":"passed","excerpt":"SECRET_EXCERPT"}],"truncated":false,"linkage":{"applicable":1,"historical":0,"rows":[{"id":1,"status":"applicable","reason":"snapshot_match"}]}}"#);
+    assert!(one.contains("verification_status · available: recibos locales (1 aplicable al estado consultado; solo su veredicto y comando respaldan resultados)"), "{one}");
+    assert!(!one.contains("SECRET_EXCERPT"), "{one}");
+    let mixed = row(r#"{"state":"verification_receipts","rows":[{"id":1},{"id":2}],"truncated":false,"linkage":{"applicable":1,"historical":2,"rows":[{"id":1,"status":"applicable","reason":"snapshot_match"}]}}"#);
+    assert!(mixed.contains("1 aplicable(s) al estado consultado, 2 solo histórico(s)"), "{mixed}");
+    let hist = row(r#"{"state":"verification_receipts","rows":[{"id":1}],"truncated":false,"linkage":{"applicable":0,"historical":2,"rows":[{"id":1,"status":"stale","reason":"head_mismatch"}]}}"#);
+    assert!(hist.contains("verification_status · available: recibos locales (solo históricos; ninguno aplicable al estado consultado)"), "{hist}");
+    let legacy = row(r#"{"state":"verification_receipts","rows":[{"id":1}],"truncated":false}"#);
+    assert!(legacy.contains("verification_status · available: recibos locales; solo sus veredictos respaldan resultados"), "{legacy}");
+    assert!(row(r#"{"state":"unavailable"}"#).contains("verification_status · unavailable: sin contenido consultado"));
+    assert!(row(r#"{"state":"refused","reason":"bad"}"#).contains("verification_status · refused: sin contenido consultado"));
+}
