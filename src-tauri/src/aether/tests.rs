@@ -6661,6 +6661,97 @@ fn u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset() 
     u1_passive(&r);
 }
 
+pub(super) const T9_REQUEST: &str = r#"lanza un agente de claude con la siguiente mision; quiero que al momento de abrir el recomendador de agentes/modelos, existan seleccionados por "familia", por ejemplo, si selecciono el agente claude, que esten divididos todos los modelos de primera mano por fable, opus, haiku, sonnet. si selecciono codex que sean, astra, sol, terra, luna. y asi tambien con gemini 4. Quiero poder seleccionar la familia y luego seleccionar el modelo que yo quiera de esos modelos, En el caso de gentle shell, quiero que sea lo siguiente; poder seleccionar el profile que INVOLUCRE el proveedor que yo quiera, por ejemplo, si yo quiero claude, quiero que aether tambien los separe por proveedor y luego al darle a "claude" o "codex" o "agy", se muestren los profiles que TIENEN algo que ver con ese proveedor! todo esto en aether tui, quiero un diseño bonito"#;
+
+const T9_SEED: &str = "[AETHER] Quedan tareas pendientes de la petición del usuario:";
+
+struct T9Provider { seq: Arc<Seq>, extra: String, nudged: AtomicBool }
+impl Provider for T9Provider {
+    fn name(&self) -> &'static str { self.seq.name() }
+    fn model(&self) -> String { self.seq.model() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        let mut reply = self.seq.run(prompt, stop, limits)?;
+        if prompt.contains(T9_SEED) && !self.nudged.swap(true, Ordering::SeqCst) {
+            reply.response = self.extra.clone();
+        }
+        Ok(reply)
+    }
+}
+
+fn t9_mission(repo: &Path, slug: &str, task: &str) -> serde_json::Value {
+    serde_json::json!({"tool":"dispatch_mission", "args":{"repo":repo, "program":"claude", "task":task, "slug":slug}})
+}
+
+fn t9_rig(repo: &dispatch::worktree_tests::TempRepo, extra: serde_json::Value) -> Rig {
+    let first = serde_json::json!({"calls":[t9_mission(&repo.repo, "familias", "Organiza el recomendador por familias y proveedores")]}).to_string();
+    let extra = serde_json::json!({"calls":[extra]}).to_string();
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([first, r#"{"say":"Inicié la misión del recomendador."}"#.into()])), prompts: Mutex::new(vec![]) });
+    let provider = Arc::new(T9Provider { seq: seq.clone(), extra, nudged: AtomicBool::new(false) });
+    let r = rig_with(provider, seq, AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..none() });
+    save_root(&r, &repo.root);
+    r.aether.mock_mission_spawn.store(true, Ordering::SeqCst);
+    r
+}
+
+fn t9_spawn_count(r: &Rig) -> usize {
+    r.host.log.lock().unwrap().iter().filter(|line| line.starts_with("spawn ")).count()
+}
+
+#[test]
+fn t9_l4_feature_launches_one_mission_without_a_pending_ui_clause() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let r = t9_rig(&repo, t9_mission(&repo.repo, "perfiles", "Muestra los profiles del proveedor"));
+    let reply = r.aether.say(T9_REQUEST).unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(t9_spawn_count(&r), 1, "{reply}; {} provider calls, nudged: {}", prompts.len(), prompts.iter().any(|p| p.contains(T9_SEED)));
+    assert_eq!(reply, "Inicié la misión del recomendador.");
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts.iter().any(|p| p.contains(T9_SEED)));
+    assert!(!repo.root.join("proj-worktrees/perfiles").exists());
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn t9_nudge_cannot_turn_a_non_launch_step_into_another_launch() {
+    for tool in ["dispatch_mission", "start_agent"] {
+        let repo = dispatch::worktree_tests::temp_repo();
+        let extra = if tool == "dispatch_mission" {
+            t9_mission(&repo.repo, "perfiles", "Muestra los profiles del proveedor")
+        } else {
+            serde_json::json!({"tool":tool, "args":{"folder":repo.repo, "program":"claude", "task":"Muestra los profiles del proveedor"}})
+        };
+        let r = t9_rig(&repo, extra);
+        let step = "muestra los perfiles en tu respuesta";
+        let reply = r.aether.say(&format!("Lanza un agente Claude para organizar el recomendador, luego {step}")).unwrap().reply;
+        let prompts = r.prompts();
+        assert_eq!(t9_spawn_count(&r), 1, "{reply}");
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts[2].contains(T9_SEED));
+        let why = "Ya se inició un agente en este turno; la tarea pendiente no pide explícitamente otro lanzamiento.";
+        assert!(prompts[3].contains(&format!("{tool} -> refused: {why}")));
+        assert_eq!(reply, format!("Inicié la misión del recomendador.\n\nNo se ejecutó: {tool} — {why}\n\nQuedó pendiente: {step}."));
+        assert!(!repo.root.join("proj-worktrees/perfiles").exists());
+        assert_eq!(r.memory.audit_list(100).iter().filter(|a| a.action_kind == "aether_dispatch_mission").count(), 1);
+        assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+        assert!(!r.host.log.lock().unwrap().iter().any(|line| !line.starts_with("spawn ")), "no unrelated terminal actions");
+        assert_eq!(dispatch::worktree_tests::git(&repo.repo, &["status", "--porcelain"]), "");
+        assert!(r.aether.pending_tasks().is_empty());
+    }
+}
+
+#[test]
+fn t9_explicit_chain_can_launch_two_agents() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let r = t9_rig(&repo, t9_mission(&repo.repo, "perfiles", "Muestra los profiles del proveedor"));
+    let reply = r.aether.say("Lanza un agente Claude para organizar el recomendador, luego lanza otro agente Claude para mostrar los perfiles").unwrap().reply;
+    assert_eq!(t9_spawn_count(&r), 2, "{reply}");
+    assert!(r.prompts()[2].contains(T9_SEED));
+    assert_eq!(reply, "Inicié la misión del recomendador.");
+    assert!(repo.root.join("proj-worktrees/perfiles").is_dir());
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
 const T8_OBJECTIVE: &str = "Compare the moon inventory against the manifest";
 const T8_SECRET: &str = "sk-syntheticCredential987654321";
 

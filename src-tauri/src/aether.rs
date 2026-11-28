@@ -1989,7 +1989,8 @@ impl Aether {
         // A turn that ends on a refused launch (`refused_launch_nudge`): whether a launch of the turn did run (then nothing
         // is asked again: a second call could start a second agent), whether the model was already asked once more, and
         // the words for the step that asks.
-        let (mut launched, mut retried, mut retry_note) = (false, false, String::new());
+        let (mut launched, mut retried, mut retry_note) = (0, false, String::new());
+        let mut chain_launch_limit = None;
         // A launch refused twice for the same reason (`same_refusal`): every launch refusal of the turn with its step, and
         // the tool the turn stopped calling.
         let (mut launch_refusals, mut stuck): (Vec<(usize, String, String)>, Option<String>) = (Vec::new(), None);
@@ -2088,6 +2089,8 @@ impl Aether {
                     && !self.plan.load(Ordering::SeqCst) && !said.contains('?') && reply.choices().is_empty()
                 {
                     chain_nudged = true;
+                    // The nudge can be driven by the splitter or by model-declared tasks. Neither grants launch authority.
+                    chain_launch_limit = Some(backlog::explicit_chain_launches(user).max(1));
                     last_say = said;
                     self.publish_tasks(remaining_steps.clone());
                     continue;
@@ -2104,7 +2107,7 @@ impl Aether {
                 // Nor is a refused launch the end of the work: one more step, with the refusal in front of the model. Never
                 // after a launch that did run this turn, and never to get around a security block.
                 let refused = unrun.iter().find(|(tool, why)| LAUNCH_TOOLS.contains(&tool.as_str()) && why != OUT_OF_STEPS && !why.starts_with("Bloqueado por seguridad"));
-                if let Some((tool, _)) = refused.filter(|_| !launched && !last && !retried && !said.contains('?') && reply.choices().is_empty() && !self.plan.load(Ordering::SeqCst)) {
+                if let Some((tool, _)) = refused.filter(|_| launched == 0 && !last && !retried && !said.contains('?') && reply.choices().is_empty() && !self.plan.load(Ordering::SeqCst)) {
                     retried = true;
                     retry_note = refused_launch_nudge(tool);
                     last_say = said;
@@ -2152,8 +2155,13 @@ impl Aether {
                     continue;
                 }
                 new_calls = true;
-                launch_called |= LAUNCH_TOOLS.contains(&call.tool.as_str());
-                let outcome = self.dispatch_call(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources));
+                let launch = LAUNCH_TOOLS.contains(&call.tool.as_str());
+                launch_called |= launch;
+                let outcome = if launch && chain_launch_limit.is_some_and(|limit| launched >= limit) {
+                    self.refuse(&call.tool, "Ya se inició un agente en este turno; la tarea pendiente no pide explícitamente otro lanzamiento.")
+                } else {
+                    self.dispatch_call(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources))
+                };
                 match outcome {
                     ToolOutcome::Result(mut text) => {
                         if call.tool == "session_read" { text = self.note_focus(call, user, session_id, text); }
@@ -2185,7 +2193,7 @@ impl Aether {
                                 }
                             }
                         }
-                        launched |= LAUNCH_TOOLS.contains(&call.tool.as_str()) && !text.starts_with("refused: ");
+                        if launch && !text.starts_with("refused: ") { launched += 1; }
                         recommended |= call.tool == "recommend_agent" && !text.starts_with("refused: ");
                         reads.record(call, &text);
                         failed_git.record(call, &text);
