@@ -1,12 +1,12 @@
 # AETHER — Fixtures reales por proveedor
 
-**Estado:** propuesta, no implementada. **Ámbito:** los parsers de transcripciones observadas (Codex, Antigravity, Pi/Gentle Shell, Claude Code, OpenCode) y sus pruebas. **Orden:** U0 → U5, una unidad revisable por vez. Este documento no autoriza cambios de producto ni acciones externas; las rutas de cada unidad son candidatas, no permisos de edición.
+**Estado:** herramienta U0 implementada; capturas y pruebas U1–U5 pendientes. **Ámbito:** los parsers de transcripciones observadas (Codex, Antigravity, Pi/Gentle Shell, Claude Code, OpenCode) y sus pruebas. **Orden:** U0 → U5, una unidad revisable por vez. Este documento no autoriza cambios de producto ni acciones externas; las rutas de cada unidad son candidatas, no permisos de edición.
 
 **Idea en una línea:** hoy cada parser se prueba con JSON que escribimos nosotros; hay que probarlo con **bytes capturados** de una instalación real, guardados en el repo, con su procedencia declarada.
 
 **Línea base de las referencias:** `main` en `16d9929`, 2026-11-28. Las rutas `archivo:línea` se re-verifican al empezar cada unidad; si el código se movió, manda el código.
 
-**Quién hace qué:** un agente puede escribir el script de captura (U0) y los tests (U1–U5). La **captura** la ejecuta siempre una persona, a mano, sobre su propia instalación (§6). Ninguna unidad se da por empezada hasta que su fixture capturado existe.
+**Quién hace qué:** un agente puede escribir el script de captura (U0) y los tests (U1–U5). La **captura** la ejecuta siempre una persona, a mano, sobre su propia instalación (§6). Ninguna de U1–U5 se da por empezada hasta que su fixture capturado existe.
 
 ---
 
@@ -74,7 +74,7 @@ Si un proveedor no emite uno de estos registros, se declara en su `README.md` de
 | F5 — Commiteado | Los fixtures viven en el repo y se leen desde disco en el test. Ningún test los genera, los descarga ni depende de `~` del desarrollador. |
 | F6 — Test semántico | Afirma el resultado que importa: `session_id`, `project`, secuencia de `Kind`, `tool`, `call_id`, `status`. No basta con "no entró en pánico". |
 | F7 — Test de forma | Afirma que el fixture **todavía contiene las claves que el parser lee**, y falla nombrando la clave ausente, la línea del fixture y la función de cada parser afectado (`módulo::función`, más el archivo). El `archivo:línea` del parser es orientativo y se actualiza en la misma unidad que mueva el código. |
-| F8 — Sin red ni CLI | Correr la suite no requiere red, ni las CLIs instaladas, ni leer carpetas del usuario. El canario (§7) queda fuera de la suite y es la única pieza que lee carpetas reales. |
+| F8 — Sin red ni CLI | Correr la suite no requiere red, ni las CLIs instaladas, ni leer carpetas del usuario. La captura manual (§6) y el canario (§7) quedan fuera de la suite; solo ellos leen carpetas reales. |
 | F9 — Sin autoridad | Un fixture es dato no confiable. No autoriza permisos, no se usa para aprobar acciones ni para ejecutar comandos. |
 | F10 — Discrepancia | Si un fixture revela que el parser está mal, se registra la discrepancia y se sigue. Arreglar el parser es otra unidad, con su propia revisión. |
 
@@ -133,8 +133,8 @@ Auditoría estática del 2026-11-28 sobre `16d9929`. **Confirmar cada ruta en el
 ### U0 — Herramienta de captura
 
 - **Entrega:** `scripts/capture-fixtures.mjs` según §6, con las raíces de origen de §4 para Codex, Antigravity, Pi y Claude Code. OpenCode queda como "no soportado todavía" hasta U5.
-- **Tests:** tests de Node para las funciones puras del script (sustitución de rutas, marcadores de texto, recorte en límite de línea, cota de tamaño), con entradas en un directorio temporal, sin leer carpetas reales.
-- **Criterio de aceptación:** el script no tiene modo de escritura fuera de `src-tauri/tests/fixtures/<proveedor>/`; con un proveedor desconocido o una raíz inexistente termina con un mensaje claro y sin crear archivos; los tests del script corren en `node scripts/verify.mjs quick` y en `npm test`. Las dos listas de tests de scripts son explícitas (`steps()` en `scripts/verify.mjs` y `"test"` en `package.json`), así que U0 añade su archivo de test a ambas; es el único cambio de U0 fuera del script y sus tests.
+- **Tests:** pruebas de Node por la interfaz CLI, con transcripciones sintéticas y una copia del script en un directorio temporal; no leen instalaciones reales.
+- **Criterio de aceptación:** el script no tiene modo de escritura fuera de `src-tauri/tests/fixtures/<proveedor>/`; con un proveedor desconocido o una raíz inexistente termina con un mensaje claro y sin crear archivos; los tests del script corren en `node scripts/verify.mjs quick` y en `npm test`. Las dos listas de tests de scripts son explícitas (`steps()` en `scripts/verify.mjs` y `"test"` en `package.json`), así que U0 añade su archivo de test a ambas y actualiza la expectativa exacta del comando Quick en `scripts/verify.test.mjs`. Además del script, sus pruebas y esta documentación, no hay otros cambios.
 - **No incluye:** ningún fixture capturado ni ningún test de Rust.
 
 ### U1 — Codex (dos parsers)
@@ -171,15 +171,22 @@ Auditoría estática del 2026-11-28 sobre `16d9929`. **Confirmar cada ruta en el
 
 Script nuevo (U0): `scripts/capture-fixtures.mjs`, ejecutado **a mano por una persona**, nunca en CI ni desde un agente.
 
-Especificación:
+### Camino corto
 
-1. Recibe un proveedor y, opcionalmente, el archivo de sesión a capturar: `node scripts/capture-fixtures.mjs codex [--file <ruta>]`.
-2. Localiza la raíz de origen con la tabla de §4. Si no existe, termina con un mensaje claro (no crea nada).
-3. Sin `--file`, propone la sesión más reciente **ya cerrada** (no la que se está escribiendo) y pide confirmación. Cota por captura: **3 archivos y 400 líneas por archivo**, y como máximo el presupuesto por proveedor de §9; lo que ocurra primero. El recorte cumple F3.
-4. Sustituye rutas: el home del usuario → `<HOME>`, el directorio temporal → `<SCRATCH>`, la raíz del proyecto capturado → `<PROJECT>`. Reconoce las grafías habituales en Windows (`C:\\Users\\…` escapado en JSON, `C:/Users/…`, `/c/Users/…`) y conserva la forma de las rutas (barras, unidades) para no alterar el parseo. Ver Q6.
-5. Pasa el texto por la misma redacción que usa Aether (`assistant::redact`; si no es invocable desde Node, se replica la lista de patrones en el script **y se anota la duplicación** en el `README.md` del proveedor).
-6. Escribe el `.jsonl`, un `provenance.json` y actualiza el `README.md` del proveedor con: versión de la CLI, fecha, SO y comando.
-7. Imprime un resumen: qué capturó, cuántas líneas, qué sustituyó, cuántos bytes descartó por límite y **qué registros de §2 están presentes y cuáles faltan**.
+1. En un checkout de confianza, consulta `node scripts/capture-fixtures.mjs --help` y ejecuta, por ejemplo, `node scripts/capture-fixtures.mjs codex`. Sin `--file`, se propone la transcripción con la modificación más reciente; **la fecha no indica que la sesión esté cerrada**, ni tampoco un fin de turno. Usa `--file <ruta>` para elegir otra (repetible hasta tres transcripciones).
+2. Comprueba en tu instalación que **todas** las sesiones mostradas están cerradas. Solo entonces escribe `CLOSED`. Si no puedes comprobarlo, cancela. Esto se exige también con `--file`. Introduce después la versión de la CLI y el comando que produjo las transcripciones; el script no ejecuta ninguno.
+3. Revisa el resumen y el diff antes de incorporar los archivos. Si hay texto personal en un prompt o una respuesta, recaptura con `--mask-prompt <línea>` o `--mask-reply <línea>` (numeración desde 1; con varios archivos, `<número-de-archivo>:<línea>`). No marques texto no personal. La revisión manual sigue siendo obligatoria.
+
+### Qué verifica y qué escribe
+
+| Tema | Comportamiento |
+|---|---|
+| Origen | Usa las raíces de §4 y solo abre transcripciones de la forma permitida. AgY: `brain/<conversación>/.system_generated/logs/transcript.jsonl`; Pi: `~/.gentle-shell/agent/{sessions,gentle-agents/sessions}`. OpenCode no está soportado. |
+| Destino | Solo `src-tauri/tests/fixtures/<proveedor>/` del checkout que contiene el script, sin enlaces y vacío o inexistente. No sobrescribe; para recapturar, prepara antes un destino vacío en un checkout de confianza sin trabajo de captura concurrente. |
+| Límites | Hasta tres transcripciones, 400 líneas por archivo y 256 KiB por proveedor, incluidos `provenance.json`, `README.md` y `.gitattributes`. Lee como máximo el primer MiB de cada origen. Solo descarta líneas completas del final; si no queda un registro de cada origen elegido, rechaza la captura. |
+| Rutas | Normaliza home, temporal y proyectos detectados; usa `--project <ruta-absoluta>` para añadir una raíz no detectada. Conserva prefijos absolutos y separadores (`/<PROJECT>`, `C:\<PROJECT>`, `C:/<PROJECT>` o `/c/<PROJECT>`). Si hay varios proyectos, los marcadores se numeran a partir del segundo. |
+| Redacción | El port Node duplica `assistant::redact`; el README generado lo declara. No reformatea JSON ni cambia claves, tipos o finales de línea. Los marcadores de texto se aplican solo a los campos reconocidos de las líneas indicadas. |
+| Procedencia | Registra proveedor, versión, fecha, SO, origen normalizado, comando tras normalización y redacción, sustituciones y recorte. El resumen y la procedencia separan las categorías detectadas de las que faltan. No detectado significa **no capturado**, no **no emitido**; U1–U5 confirman esta última distinción. |
 
 Reglas duras:
 
@@ -251,7 +258,9 @@ Debe pasar sin red, sin CLIs instaladas y sin leer carpetas del usuario.
 
 ---
 
-## 11. Preguntas abiertas (decidir antes de U0)
+## 11. Decisiones de U0
+
+Se aceptaron Q1–Q5 como se indica en la tabla (Q3 no fija versiones). Q6 quedó verificada contra los lectores: `codex_watcher::Parser::parse` y `pi_session` conservan el `cwd` como proyecto; `session_timeline::Parser` lo usa para atribuir rutas. Por eso se normalizan los componentes privados sin perder la forma absoluta.
 
 | # | Pregunta | Recomendación |
 |---|---|---|

@@ -42,7 +42,7 @@ export function steps(level, extra = []) {
   const worktrees = ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'];
   const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
   // `npm test` is what CI runs; quick runs the same script tests directly with node.
-  const scripts = ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs'], '.'];
+  const scripts = ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/capture-fixtures.test.mjs'], '.'];
   // Quick type-checks both crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
