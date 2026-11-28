@@ -1889,6 +1889,7 @@ fn bounded_source_pages_remain_traversable_and_lists_keep_next() {
 fn large_unicode_tool_pages_fit_the_provider_prompt() {
     let call = r#"{"say":"","calls":[{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}},{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}},{"tool":"session_read","args":{"sessionId":"child","pageChars":16384}}]}"#;
     let r = rig(&[call, r#"{"say":"ok"}"#], none());
+    r.on_a_64_kib_engine();
     let data = format!("{}\n{}\n", serde_json::json!({"type":"session","id":"child"}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"😀".repeat(25000)}}));
     std::fs::write(r.folder.join("child.jsonl"), data).unwrap();
     assert_eq!(synthesis(&r.aether.say("lee").unwrap().reply), "ok");
@@ -5930,7 +5931,7 @@ fn u1_code_question_naming_both_repos_is_ambiguous_with_multiple_matches() {
 #[test]
 fn u1_code_question_reports_partial_reads_and_never_shows_failed_reads_as_content() {
     let r = rig(&[], none());
-    std::fs::write(r.folder.join("big.md"), "BIG_LINE_OF_CODE ".repeat(1000)).unwrap();
+    std::fs::write(r.folder.join("big.md"), "BIG_LINE_OF_CODE ".repeat(20_000)).unwrap();
     std::fs::write(r.folder.join(".env"), "TOKEN=ENV_SECRET_MARKER").unwrap();
     u1_script(&r, vec![u1_read(&r.folder, "big.md"), u1_read(&r.folder, "missing.md"), u1_read(&r.folder, ".env")], "Solo vi el inicio de big.md.");
     let reply = r.aether.say("¿Cómo funciona big.md?").unwrap().reply;

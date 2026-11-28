@@ -29,10 +29,14 @@ impl Sources {
     /// Like `local`, but a bounded read, listing or search that succeeded says it is `partial`: `text` is only inspected for the
     /// markers the reader itself appends when it cut the result, never for what the file says.
     pub(super) fn local_outcome(&mut self, tool: &str, ok: bool, text: &str) {
-        let cut = |marker: &str| text.trim_end().ends_with(marker);
+        let last = text.trim_end().lines().last().unwrap_or("");
+        let cut_read = last.starts_with("…[recortado]") || last.starts_with("…[fin de lo que se puede leer]");
+        let cut_list = last.starts_with("…[enumeración acotada]")
+            || last.contains("para ver las siguientes llama otra vez a list_dir")
+            || last.starts_with("…[la carpeta tiene más de ");
         let detail = match tool {
-            "read_file" if ok && cut("…[recortado]") => "contenido leído parcialmente (límite de lectura)",
-            "list_dir" if ok && cut("…[enumeración acotada]") => "entradas enumeradas parcialmente; no contenido de archivos",
+            "read_file" if ok && cut_read => "contenido leído parcialmente (límite de lectura)",
+            "list_dir" if ok && cut_list => "entradas enumeradas parcialmente; no contenido de archivos",
             "search" if ok => "búsqueda acotada; no proyecto completo",
             _ => return self.local(tool, ok),
         };
