@@ -70,6 +70,7 @@ impl Sources {
             "git" => ("Proyecto", "comando git de solo lectura ejecutado ahora"),
             "agent_status" | "last_failure" => ("Aether", "evidencia derivada local; no transcripción original ni terminal viva"),
             "agent_tree" => ("Aether", "árbol observado/derivado; no historial completo"),
+            "mission_handoff" => ("Aether", if state == "partial" { "handoff incompleto (límite de lectura)" } else { "handoff de misión redactado; no prueba de ejecución" }),
             "verification_status" => {
                 let detail = if unavailable { "sin contenido consultado".to_owned() }
                     else if let Some(link) = v.get("linkage").filter(|x| x.is_object()) {

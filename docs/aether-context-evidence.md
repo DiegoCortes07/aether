@@ -12,6 +12,7 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 | Engram / memory_projects, memory_status | Project discovery or connection status | That memories were actually read |
 | Aether / agent_status, last_failure | Locally retained derived evidence | Original transcript inspection or a live terminal |
 | Aether / session_read | The original retained page actually returned, with its source/session reference | Unread pages or a live terminal buffer |
+| Aether / mission_handoff | The recorded instructions sent with a known mission, redacted and bounded | What the agent did or why it did it |
 | Aether / terminal_tail | A bounded tail of an Aether-hosted terminal | External terminal buffers or a complete transcript |
 | Project / project_card | A bounded metadata card | Reading the project's code |
 | Project / git_status | The repository's git state read now (branch, distances, unpushed commits, changed files, unmerged branches, open PRs when `gh` answers) | Fresh remote state unless `fetch:true` ran; who changed each file |
@@ -26,6 +27,8 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 The collector is bounded, turn-local and non-persistent. It records tool names, safe project/session references, numeric memory IDs and coverage states; it does not copy queries, file paths, raw tool payloads or secrets. Existing redaction, project binding, read guards, typed save confirmation, cancellation and incremental streaming remain in their existing paths. Approval/cancellation replies are not decorated with a competing source footer.
 
 Engram is already wired into the production shared engine. Its canonical project key is not a filesystem path or a worktree name: use the exact discovered key (for this project, `agent-radar`). The existing fail-closed folder mapping can require explicit project selection when stored folder spelling/case differs; this response change does not broaden that mapping.
+
+`mission_handoff` accepts `{"mission":"<id or slug>"}` in plan mode. It opens only Aether's stored handoff for a known mission, not an arbitrary path. Returned text is untrusted; the source footer shows coverage but no mission identifier, path, or content. `read_file`, `list_dir` and `search` still refuse AppData paths.
 
 ## Deterministic comparison, not a model-quality claim
 
