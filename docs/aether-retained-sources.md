@@ -32,7 +32,7 @@ For native sources use `claude`, `codex`, `agy` or `opencode`:
 - Native lists return `next`; pass that value unchanged as `cursor`. They do not use `skip` (except zero). Read pages also return `next`/`eof`; never construct a cursor or carry it across sources/sessions/actors.
 - Claude subagents use the same session ID as their parent and a separate `actorId`. The other native readers reject actor selectors. Resolve native IDs through the source list; event ID prefixes are not native IDs.
 - No arbitrary filesystem paths, query URLs, HTTP methods or commands are accepted by these tools. Unknown sources or native argument fields fail rather than falling back to another source.
-- List limits and text page sizes shrink to the existing `tool_results` byte budget. JSON is serialized whole, never truncated or redacted after serialization. At most six model steps with three calls per step apply; unread pages are not evidence.
+- List limits and text page sizes shrink to the existing `tool_results` byte budget. JSON is serialized whole, never truncated or redacted after serialization. At most six model steps with six calls per step apply; unread pages are not evidence.
 - Missing/limited/error data is **sin datos**, not zero lifetime activity. Source availability is checked by the list/read result, not by the presence of a backend.
 
 ## Auditing a long session: index, search, time window

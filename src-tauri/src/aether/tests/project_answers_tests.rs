@@ -226,3 +226,34 @@ fn the_rules_tell_aether_to_read_around_every_hit_and_to_keep_paging_instead_of_
     }
     assert!(MAX_STEPS >= 20, "room to read across the files of a feature before answering");
 }
+
+/// odd/tasks/aether-haiku-latency-live-detection.md S3: World and the rules name a mechanism, the code says how it works.
+#[test]
+fn an_implementation_question_reads_the_code_even_when_world_or_the_rules_already_name_the_mechanism() {
+    for phrase in [
+        "<world>, project cards and these rules say what exists and what is allowed, never how it is built",
+        "how a mechanism works or is implemented",
+        "is never answered from them alone, even when they already name it: read the code",
+        "AETHER and Radar themselves included, when their code is in a working root",
+        "«¿cómo funcionan los frenos, los permisos o la auditoría de AETHER?»",
+        "name where it lives (functions, constants, tables, files, the exact phrases the code checks)",
+        "Search distinctive names first",
+    ] {
+        assert!(RULES.contains(phrase), "missing: {phrase}");
+    }
+    // The shortcut keeps its words, and the implementation exception comes right after it.
+    let shortcut = RULES.find("Answer without tools in this first turn only for").unwrap();
+    let exception = RULES.find("never how it is built").unwrap();
+    assert!(shortcut < exception && exception - shortcut < 400, "the exception sits next to the shortcut it limits");
+}
+
+/// S2: every step is a model call, so a step carries every independent call the model already knows it needs.
+#[test]
+fn the_rules_ask_for_independent_searches_and_reads_in_one_step() {
+    assert!(RULES.contains("(at most 6 per step)"));
+    assert!(RULES.contains("put every search and read you already know you need in the same step"));
+    assert!(RULES.contains("never ask for a page or a session you already have"));
+    assert_eq!(MAX_CALLS_PER_STEP, 6);
+    // More calls in a step do not grow the prompt budget planned around a step's results.
+    assert_eq!(context::TOOL_RESULTS_BYTES, 3 * context::TOOL_RESULT_BYTES);
+}

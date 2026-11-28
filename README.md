@@ -33,7 +33,7 @@ AETHER vive en el panel de chat del cliente de terminal (`aether-tui`):
   - `anthropic-api` (`ANTHROPIC_API_KEY` + `AETHER_ANTHROPIC_MODEL`, SSE)
   - `openai-api` (`OPENAI_API_KEY` + `AETHER_OPENAI_MODEL`, SSE)
   - Además admite respaldo configurable (incluyendo `AGENT_RADAR_ASSISTANT_FALLBACK=opencode`).
-- **Herramientas supervisadas (hasta 10 pasos por turno, máx. 3 llamadas por paso):**
+- **Herramientas supervisadas (hasta 20 pasos por turno, máx. 6 llamadas por paso):**
   - **Workspaces y GitHub:** Crea carpetas dentro de raíces autorizadas (por defecto `Documents/GitHub`), inicializa repositorios (`git init`) y crea repositorios remotos en GitHub mediante `gh` CLI (privados por defecto).
   - **Gestión de agentes:** Recomienda (`recommend_agent`), inicia, detiene, oculta o elimina sesiones de `claude`, `codex`, `opencode`, `agy` y `gentle-shell`, con selección de modelo, nivel de esfuerzo y perfil.
   - **Misiones en worktrees y modo plan:** Despacha tareas en worktrees aislados (`dispatch_mission`, `mission_status`), gestiona integración o descarte (`/merge`, `/discard`), publica ramas (`publish_branches`) y soporta modo plan (`Shift+Tab` / `/plan`).

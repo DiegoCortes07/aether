@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
-pub(super) const TOOL_RESULTS_BYTES: usize = MAX_CALLS_PER_STEP * TOOL_RESULT_BYTES;
+pub(super) const TOOL_RESULTS_BYTES: usize = BUDGETED_CALLS_PER_STEP * TOOL_RESULT_BYTES;
 const TOOL_CLIP: &str = "\n[tool output truncated: middle omitted]\n";
 
 /// Limit the rendered bytes (after delimiter escaping), keeping more room for recent evidence.
