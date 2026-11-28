@@ -1059,7 +1059,7 @@ fn announces_work(said: &str) -> bool {
     const OPENINGS: [&str; 9] = ["reviso", "busco", "leo", "compruebo", "confirmo", "consultando", "verifico", "miro", "voy"];
     let first = head.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("");
     OPENINGS.contains(&first)
-        || ["voy a ", "déjame ", "dejame ", "ahora leo", "ahora reviso", "ahora busco", "a continuación leo", "primero leo", "primero reviso", "quiero confirmar", "puedo contestar con lo que", "puedo responder con lo que", "no hace falta otra lectura"].iter().any(|p| head.contains(p))
+        || ["voy a ", "déjame ", "dejame ", "ahora leo", "ahora reviso", "ahora busco", "a continuación leo", "primero leo", "primero reviso", "quiero confirmar", "puedo contestar con lo que", "puedo responder con lo que", "no hace falta otra lectura", "me falta leer", "me falta revisar", "me falta ver", "falta leer"].iter().any(|p| head.contains(p))
 }
 
 fn over_step_cap() -> String { format!("quedó fuera del paso (solo corren {MAX_CALLS_PER_STEP} llamadas por paso)") }

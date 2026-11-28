@@ -6543,7 +6543,8 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
     // Seen on DeepSeek and the Claude Code CLI (2026-11-28): openings of a step, not answers.
     for step in ["El README ya lo deja bastante cerrado, pero quiero confirmarlo en el código antes de dártelo como definitivo. Reviso el catálogo de motores.",
                  "Puedo contestar con lo que ya quedó observado; no hace falta otra lectura para esto.",
-                 "Reviso el catálogo de motores y el observador.", "**Consultando** la forma de ejecución del agente."] {
+                 "Reviso el catálogo de motores y el observador.", "**Consultando** la forma de ejecución del agente.",
+                 "Ya tengo el README y las referencias cruzadas; me falta leer el porqué escrito en el código de ambos procesos."] {
         assert!(announces_work(step), "{step}");
     }
     assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
