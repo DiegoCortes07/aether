@@ -1,23 +1,40 @@
 //! Follows Claude Code transcript files as they grow and turns new lines into events.
 //!
+//! A transcript is followed when a hook names it (`watch`), or when it appears under the Claude projects directory
+//! after the tailer started and no hook claimed it (`discover_once`): a `claude -p` or a session started without hooks
+//! is seen too (odd/tasks/aether-haiku-latency-live-detection.md S4). Such a hook-less session is read from its first
+//! line, and its prompt and tool calls come from the transcript, since no hook says them.
+//!
 //! Safety: a transcript path arrives inside a hook payload POSTed to the loopback collector, so it
 //! is untrusted. Only `.jsonl` files under the Claude projects directory are ever opened.
 
+use crate::adapters::claude::ClaudeAdapter;
 use crate::collector::{now_ms, Sink};
 use crate::linefeed::Cursor;
-use crate::model::normalize_agent_id;
-use crate::transcript::{parse_line_with, ActorHint};
-use std::collections::HashMap;
+use crate::model::{normalize_agent_id, Agent, AgentEvent, Kind};
+use crate::transcript::{hookless_events, parse_line_with, ActorHint, ToolNames};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_EXPIRY_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// A sub-agent file created up to this long before we started watching still counts as new.
 const FRESH_GRACE_MS: u64 = 500;
+/// The projects directory is scanned for new transcripts every this many polls (one second).
+const DISCOVER_EVERY: u32 = 4;
+/// A new transcript is only taken this long after it was created: a session with hooks has said so by then.
+const ADOPT_AFTER_MS: u64 = 1_500;
+/// A new transcript whose head still names no entrypoint after this long is no session to follow.
+const GIVE_UP_MS: u64 = 60_000;
+/// Transcripts the scan remembers having decided; past it the memory starts again (and re-decides, cheaply).
+const MAX_KNOWN: usize = 50_000;
+const HEAD_BYTES: u64 = 64 * 1024;
+const HEAD_LINES: usize = 50;
 
 struct Watch {
     cursor: Cursor,
@@ -25,7 +42,43 @@ struct Watch {
     started_ms: u64,
     /// Set for sub-agent files, which say who wrote them in their path.
     actor: Option<ActorHint>,
+    /// Found by the scan, never named by a hook: the transcript is the only source of its prompt and tool calls.
+    hookless: bool,
 }
+
+/// What the scan of the projects directory remembers between passes.
+struct Discovery {
+    /// Transcripts created before this moment were there before the tailer: never taken by the scan.
+    since_ms: u64,
+    /// The last modification time of each project folder: an unchanged folder got no new file.
+    folders: HashMap<PathBuf, SystemTime>,
+    /// Decided for good: followed, an SDK host's session, too old, or let go by `unwatch`.
+    known: HashSet<PathBuf>,
+    /// New transcripts not decided yet: too young, or no entrypoint written yet.
+    pending: HashSet<PathBuf>,
+    /// `ADOPT_AFTER_MS`, shorter in tests.
+    adopt_after_ms: u64,
+}
+
+/// The first `entrypoint`, `sessionId` and `cwd` a transcript's bounded head names.
+fn head_of(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let mut head = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) { let _ = file.take(HEAD_BYTES).read_to_end(&mut head); }
+    let (mut entry, mut session, mut cwd) = (None, None, None);
+    for line in head.split(|b| *b == b'\n').take(HEAD_LINES) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+        let field = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_owned);
+        entry = entry.or_else(|| field("entrypoint"));
+        session = session.or_else(|| field("sessionId"));
+        cwd = cwd.or_else(|| field("cwd"));
+        if entry.is_some() && session.is_some() && cwd.is_some() { break; }
+    }
+    (entry, session, cwd)
+}
+
+/// An entrypoint the scan follows: the interactive CLI and `claude -p` (`sdk-cli`). Another SDK host's session (Gentle
+/// Shell's are `sdk-ts`) is shown through that host, never as a Claude Code session of its own.
+fn followed_entrypoint(entry: &str) -> bool { matches!(entry, "cli" | "sdk-cli") }
 
 fn created_ms(path: &Path) -> Option<u64> {
     let t = std::fs::metadata(path).ok()?.created().ok()?;
@@ -37,6 +90,10 @@ pub struct Tailer {
     capture_text: Arc<AtomicBool>,
     allowed_root: PathBuf,
     watched: Mutex<HashMap<PathBuf, Watch>>,
+    discovery: Mutex<Discovery>,
+    /// Shapes a hook-less session's prompt and tool calls exactly like the hooks would have (tool durations included).
+    adapter: ClaudeAdapter,
+    names: Mutex<ToolNames>,
 }
 
 /// `~/.claude/projects`, honouring `CLAUDE_CONFIG_DIR`.
@@ -71,6 +128,9 @@ impl Tailer {
             capture_text,
             allowed_root,
             watched: Mutex::new(HashMap::new()),
+            discovery: Mutex::new(Discovery { since_ms: now_ms(), folders: HashMap::new(), known: HashSet::new(), pending: HashSet::new(), adopt_after_ms: ADOPT_AFTER_MS }),
+            adapter: ClaudeAdapter::new(),
+            names: Mutex::new(ToolNames::default()),
         })
     }
 
@@ -104,17 +164,28 @@ impl Tailer {
         }
         let mut watched = self.watched.lock().unwrap();
         let now = now_ms();
-        watched.entry(path.to_path_buf()).or_insert_with(|| Watch {
+        let watch = watched.entry(path.to_path_buf()).or_insert_with(|| Watch {
             cursor: Cursor::at_end(path),
             last_growth_ms: now,
             started_ms: now,
             actor: None,
+            hookless: false,
         });
+        // A hook named it: from now on the hooks say its prompt and tools, the transcript only its messages.
+        watch.hookless = false;
+        let subagents = path.with_extension("").join("subagents");
+        for (p, w) in watched.iter_mut() {
+            if w.actor.is_some() && p.parent() == Some(subagents.as_path()) { w.hookless = false; }
+        }
+        drop(watched);
+        self.discovery.lock().unwrap().known.insert(path.to_path_buf());
         true
     }
 
     /// Stops following `path` and the sub-agent files tailed with it. Only touches the watched set.
     pub fn unwatch(&self, path: &Path) -> bool {
+        // Let go for good: the scan never takes it back.
+        self.discovery.lock().unwrap().known.insert(path.to_path_buf());
         let mut watched = self.watched.lock().unwrap();
         if watched.remove(path).is_none() {
             return false;
@@ -137,12 +208,12 @@ impl Tailer {
 
         // Sub-agents write to <session>/subagents/agent-<id>.jsonl, next to the session transcript.
         // Pick up the ones that appeared; a file created after we began watching is read from the top.
-        let mains: Vec<(PathBuf, u64)> = watched
+        let mains: Vec<(PathBuf, u64, bool)> = watched
             .iter()
             .filter(|(_, w)| w.actor.is_none())
-            .map(|(p, w)| (p.clone(), w.started_ms))
+            .map(|(p, w)| (p.clone(), w.started_ms, w.hookless))
             .collect();
-        for (main, started) in mains {
+        for (main, started, hookless) in mains {
             let Ok(entries) = std::fs::read_dir(main.with_extension("").join("subagents")) else {
                 continue;
             };
@@ -160,23 +231,79 @@ impl Tailer {
                         last_growth_ms: now,
                         started_ms: now,
                         actor: Some(ActorHint { id: normalize_agent_id(&stem), label: "subagent".to_owned() }),
+                        hookless,
                     },
                 );
             }
         }
 
+        let mut names = self.names.lock().unwrap();
         for (path, w) in watched.iter_mut() {
             let poll = w.cursor.poll(path);
             if poll.grew {
                 w.last_growth_ms = now;
             }
             for text in &poll.lines {
-                // Cheap prefilter: skip the (often huge) tool-result lines without parsing them.
-                if text.contains("\"assistant\"") || text.contains("api-request") {
+                if w.hookless {
+                    // No hook reports this session: the user lines (its prompt, its tool results) count too.
+                    for ev in hookless_events(text, now, capture, w.actor.as_ref(), &self.adapter, &mut names) {
+                        (self.sink)(ev);
+                    }
+                } else if text.contains("\"assistant\"") || text.contains("api-request") {
+                    // Cheap prefilter: skip the (often huge) tool-result lines without parsing them.
                     for ev in parse_line_with(text, now, capture, w.actor.as_ref()) {
                         (self.sink)(ev);
                     }
                 }
+            }
+        }
+    }
+
+    /// Takes the transcripts that appeared under the projects directory since the tailer started and that no hook
+    /// named: an interactive session or a `claude -p` without hooks (S4). A folder whose modification time did not
+    /// change got no new file, so it is not listed again. A transcript is taken `ADOPT_AFTER_MS` after it was created
+    /// (a session with hooks has named it by then), read from its first line, and announced with a `SessionStart`.
+    /// One of another SDK host (`sdk-ts`, Gentle Shell) is never taken.
+    pub fn discover_once(&self) {
+        let now = now_ms();
+        let mut found = Vec::new();
+        let mut discovery = self.discovery.lock().unwrap();
+        if discovery.known.len() > MAX_KNOWN { discovery.known.clear(); }
+        let Ok(folders) = std::fs::read_dir(&self.allowed_root) else { return };
+        for folder in folders.flatten() {
+            if !folder.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            let path = folder.path();
+            let Ok(modified) = folder.metadata().and_then(|m| m.modified()) else { continue };
+            if discovery.folders.get(&path) == Some(&modified) { continue; }
+            discovery.folders.insert(path.clone(), modified);
+            let Ok(files) = std::fs::read_dir(&path) else { continue };
+            for file in files.flatten() {
+                let p = file.path();
+                if file.file_type().is_ok_and(|t| t.is_file()) && !discovery.known.contains(&p) && self.is_allowed(&p) {
+                    found.push(p);
+                }
+            }
+        }
+        let candidates: Vec<PathBuf> = discovery.pending.drain().chain(found).collect();
+        let (since, adopt_after) = (discovery.since_ms, discovery.adopt_after_ms);
+        for path in candidates {
+            if discovery.known.contains(&path) || self.is_watching(&path) { discovery.known.insert(path); continue; }
+            let Some(created) = created_ms(&path) else { continue };
+            if created + FRESH_GRACE_MS < since { discovery.known.insert(path); continue; }
+            if now < created + adopt_after { discovery.pending.insert(path); continue; }
+            match head_of(&path) {
+                (Some(entry), Some(session), cwd) if followed_entrypoint(&entry) => {
+                    discovery.known.insert(path.clone());
+                    let mut watched = self.watched.lock().unwrap();
+                    if watched.contains_key(&path) { continue; }
+                    watched.insert(path.clone(), Watch { cursor: Cursor::at_start(), last_growth_ms: now, started_ms: now, actor: None, hookless: true });
+                    let mut start = AgentEvent::new(Agent::Claude, &session, now, Kind::SessionStart);
+                    start.project = cwd;
+                    (self.sink)(start);
+                }
+                (Some(_), _, _) => { discovery.known.insert(path); }
+                (None, _, _) if now.saturating_sub(created) > GIVE_UP_MS => { discovery.known.insert(path); }
+                (None, _, _) => { discovery.pending.insert(path); }
             }
         }
     }
@@ -189,7 +316,12 @@ impl Tailer {
     /// Own stop/join without changing transcript capture or the polling interval.
     pub fn spawn_owned(self: &Arc<Self>) -> crate::observer::ReaderWorker {
         let me = Arc::clone(self);
-        crate::observer::ReaderWorker::spawn(POLL_INTERVAL, true, move || me.poll_once())
+        let mut tick = 0u32;
+        crate::observer::ReaderWorker::spawn(POLL_INTERVAL, true, move || {
+            if tick % DISCOVER_EVERY == 0 { me.discover_once(); }
+            tick = tick.wrapping_add(1);
+            me.poll_once();
+        })
     }
 }
 
@@ -240,6 +372,168 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    impl Tailer {
+        /// The scan's clock for a test: when the tailer counts as started, and how old a transcript must be to be taken.
+        fn discovery_clock(&self, since_ms: u64, adopt_after_ms: u64) {
+            let mut d = self.discovery.lock().unwrap();
+            d.since_ms = since_ms;
+            d.adopt_after_ms = adopt_after_ms;
+        }
+    }
+
+    /// A `claude -p` transcript as Claude Code 2.x writes it: the prompt, a tool call, its result, then the reply.
+    fn claude_p_lines(entry: &str) -> String {
+        [
+            format!(r#"{{"type":"user","entrypoint":"{entry}","sessionId":"live","cwd":"C:\\Users\\u\\Aether","message":{{"role":"user","content":"Audita src/lib.rs"}}}}"#),
+            r#"{"type":"assistant","sessionId":"live","cwd":"C:\\Users\\u\\Aether","message":{"model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#.to_owned(),
+            r#"{"type":"user","sessionId":"live","cwd":"C:\\Users\\u\\Aether","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main() {}"}]},"toolUseResult":{}}"#.to_owned(),
+            r#"{"type":"assistant","sessionId":"live","cwd":"C:\\Users\\u\\Aether","message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"Listo"}]}}"#.to_owned(),
+        ].map(|l| l + "\n").concat()
+    }
+
+    /// What Claude Code appends when the turn stops (with no hook at all).
+    const STOP: &str = r#"{"type":"system","subtype":"stop_hook_summary","hookCount":0,"sessionId":"live","cwd":"C:\\Users\\u\\Aether","isSidechain":false}"#;
+
+    #[test]
+    fn a_hookless_session_s_turn_ends_when_its_transcript_says_it_stopped() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let file = project(&f).join("live.jsonl");
+        std::fs::write(&file, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+        f.append("C--Users-u-Aether/live.jsonl", &format!("{STOP}\n"));
+        f.tailer.poll_once();
+        assert_eq!(f.kinds().last(), Some(&Kind::TurnEnd));
+        // A hooked session's own Stop hook says it: the line adds nothing there.
+        let hooked = project(&f).join("hooked.jsonl");
+        std::fs::write(&hooked, "").unwrap();
+        f.tailer.watch(&hooked);
+        let before = f.kinds().len();
+        f.append("C--Users-u-Aether/hooked.jsonl", &format!("{}\n", STOP.replace("\"live\"", "\"hooked\"")));
+        f.tailer.poll_once();
+        assert_eq!(f.kinds().len(), before);
+    }
+
+    fn project(f: &Fixture) -> PathBuf {
+        let dir = f.root.join("C--Users-u-Aether");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_claude_p_transcript_no_hook_named_is_followed_from_its_first_line_with_its_prompt_and_tools() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let file = project(&f).join("live.jsonl");
+        std::fs::write(&file, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        assert!(f.tailer.is_watching(&file));
+        f.tailer.poll_once();
+        assert_eq!(f.kinds(), vec![Kind::SessionStart, Kind::Prompt, Kind::ToolStart, Kind::ToolEnd, Kind::Message]);
+        let seen = f.seen.lock().unwrap();
+        assert!(seen.iter().all(|e| e.session_id == "live" && e.project.as_deref() == Some("C:\\Users\\u\\Aether")), "{seen:?}");
+        assert_eq!(seen[1].text.as_deref(), Some("Audita src/lib.rs"));
+        assert_eq!((seen[2].tool.as_deref(), seen[2].detail.as_deref(), seen[2].call_id.as_deref()), (Some("Read"), Some("src/lib.rs"), Some("t1")));
+        assert_eq!((seen[3].tool.as_deref(), seen[3].status), (Some("Read"), Some(crate::model::Status::Ok)), "the result ends the tool it names");
+        assert_eq!(seen[2].model.as_deref(), Some("claude-haiku-5-5"));
+        drop(seen);
+        // Taken once: a second scan neither restarts it nor announces it again.
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+        assert_eq!(f.kinds().len(), 5);
+    }
+
+    #[test]
+    fn an_interactive_transcript_without_hooks_is_followed_too() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let file = project(&f).join("cli.jsonl");
+        std::fs::write(&file, claude_p_lines("cli")).unwrap();
+        f.tailer.discover_once();
+        assert!(f.tailer.is_watching(&file));
+    }
+
+    #[test]
+    fn a_gentle_shell_sdk_transcript_and_one_from_before_the_tailer_are_never_taken() {
+        let f = Fixture::new();
+        let dir = project(&f);
+        let before = dir.join("before.jsonl");
+        std::fs::write(&before, claude_p_lines("sdk-cli")).unwrap();
+        // The tailer started well after that file was created.
+        f.tailer.discovery_clock(now_ms() + 10_000, 0);
+        f.tailer.discover_once();
+        assert!(!f.tailer.is_watching(&before), "an old transcript is history, not a live session");
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let gentle = dir.join("gentle.jsonl");
+        std::fs::write(&gentle, claude_p_lines("sdk-ts")).unwrap();
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+        assert!(!f.tailer.is_watching(&gentle), "Gentle Shell shows its own sessions");
+        assert!(f.kinds().is_empty());
+    }
+
+    #[test]
+    fn a_young_transcript_or_one_without_its_entrypoint_yet_waits_and_is_taken_later() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 60_000);
+        let file = project(&f).join("young.jsonl");
+        std::fs::write(&file, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        assert!(!f.tailer.is_watching(&file), "too young: a hook may still name it");
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        f.tailer.discover_once();
+        assert!(f.tailer.is_watching(&file), "pending files are looked at again even when their folder did not change");
+
+        let empty = project(&f).join("empty.jsonl");
+        std::fs::write(&empty, "{\"type\":\"queue-operation\"}\n").unwrap();
+        f.tailer.discover_once();
+        assert!(!f.tailer.is_watching(&empty));
+        std::fs::write(&empty, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        assert!(f.tailer.is_watching(&empty), "taken once its head says what it is");
+    }
+
+    #[test]
+    fn a_transcript_a_hook_named_keeps_its_tools_to_the_hooks_and_an_unwatched_one_is_never_taken_back() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let dir = project(&f);
+        let hooked = dir.join("hooked.jsonl");
+        std::fs::write(&hooked, "").unwrap();
+        assert!(f.tailer.watch(&hooked));
+        std::fs::write(&hooked, claude_p_lines("cli")).unwrap();
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+        assert_eq!(f.kinds(), vec![Kind::Message], "the hooks report its prompt and tools, never twice");
+
+        let dropped = dir.join("dropped.jsonl");
+        std::fs::write(&dropped, "").unwrap();
+        assert!(f.tailer.watch(&dropped));
+        assert!(f.tailer.unwatch(&dropped));
+        std::fs::write(&dropped, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        assert!(!f.tailer.is_watching(&dropped), "let go for good");
+    }
+
+    #[test]
+    fn a_hookless_session_s_sub_agents_are_hookless_too() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let file = project(&f).join("live.jsonl");
+        std::fs::write(&file, claude_p_lines("sdk-cli")).unwrap();
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+        let subs = project(&f).join("live").join("subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        std::fs::write(subs.join("agent-a1.jsonl"), r#"{"type":"assistant","sessionId":"live","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"t9","name":"Grep","input":{"pattern":"fn"}}]}}"#.to_owned() + "\n").unwrap();
+        f.tailer.poll_once();
+        let seen = f.seen.lock().unwrap();
+        let tool = seen.iter().find(|e| e.kind == Kind::ToolStart && e.tool.as_deref() == Some("Grep")).expect("the sub-agent's tool");
+        assert_eq!(tool.actor.as_deref(), Some("subagent"));
+        assert!(tool.actor_id.is_some());
     }
 
     const TEXT: &str = r#"{"type":"assistant","sessionId":"s","message":{"content":[{"type":"text","text":"hi"}]}}"#;

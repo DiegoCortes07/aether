@@ -122,6 +122,90 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
     }
 }
 
+/// Tool names by `tool_use_id`, so a result line (which only names the id) ends the tool it belongs to. Bounded.
+#[derive(Default)]
+pub struct ToolNames(std::collections::HashMap<String, String>);
+const MAX_TOOL_NAMES: usize = 1000;
+impl ToolNames {
+    fn note(&mut self, id: &str, name: &str) {
+        if self.0.len() >= MAX_TOOL_NAMES { self.0.clear(); }
+        self.0.insert(id.to_owned(), name.to_owned());
+    }
+    fn take(&mut self, id: &str) -> Option<String> { self.0.remove(id) }
+}
+
+/// The events of a session no hook reports (a `claude -p` started without hooks, odd/tasks/aether-haiku-latency-live-detection.md
+/// S4): what `parse_line_with` gives, plus what hooks would have said, read from the transcript itself: the user's
+/// prompt and every tool call and result. Each one is shaped by the hook adapter from the payload the hook would have
+/// carried, so a hook-less session reads exactly like a hooked one. Lines of a session with hooks never come here: its
+/// hooks already say all of this.
+pub fn hookless_events(line: &str, now_ms: u64, capture_text: bool, hint: Option<&ActorHint>, adapter: &crate::adapters::claude::ClaudeAdapter, names: &mut ToolNames) -> Vec<AgentEvent> {
+    let mut out = parse_line_with(line, now_ms, capture_text, hint);
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return out };
+    let Some(session) = v.get("sessionId").and_then(Value::as_str) else { return out };
+    let cwd = v.get("cwd").cloned().unwrap_or(Value::Null);
+    let actor = actor_of(&v, hint);
+    let mut hook = |name: &str, extra: serde_json::Map<String, Value>| {
+        let mut payload = serde_json::json!({"hook_event_name": name, "session_id": session, "cwd": cwd});
+        payload.as_object_mut().unwrap().extend(extra);
+        if let Some(mut ev) = adapter.normalize_with(&payload, now_ms, capture_text) {
+            if let Some((id, label)) = &actor {
+                ev.actor_id = id.clone();
+                ev.actor = Some(label.clone());
+            }
+            out.push(ev);
+        }
+    };
+    let blocks = v.pointer("/message/content");
+    match v.get("type").and_then(Value::as_str) {
+        Some("assistant") => {
+            for block in blocks.and_then(Value::as_array).into_iter().flatten().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")) {
+                let (Some(id), Some(tool)) = (block.get("id").and_then(Value::as_str), block.get("name").and_then(Value::as_str)) else { continue };
+                names.note(id, tool);
+                let mut extra = serde_json::Map::new();
+                extra.insert("tool_name".into(), tool.into());
+                extra.insert("tool_use_id".into(), id.into());
+                extra.insert("tool_input".into(), block.get("input").cloned().unwrap_or(Value::Null));
+                if let Some(model) = v.pointer("/message/model") { extra.insert("model".into(), model.clone()); }
+                hook("PreToolUse", extra);
+            }
+        }
+        Some("user") if v.get("isMeta").and_then(Value::as_bool) != Some(true) => {
+            if let Some(results) = blocks.and_then(Value::as_array).filter(|b| b.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))) {
+                for block in results.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")) {
+                    let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else { continue };
+                    let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let content = block.get("content").cloned().unwrap_or(Value::Null);
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("tool_use_id".into(), id.into());
+                    if let Some(tool) = names.take(id) { extra.insert("tool_name".into(), tool.into()); }
+                    extra.insert(if failed { "error" } else { "tool_response" }.into(), content);
+                    hook(if failed { "PostToolUseFailure" } else { "PostToolUse" }, extra);
+                }
+            } else {
+                // The prompt the user typed (a string, or text blocks); command and reminder plumbing is not a prompt.
+                let text = match blocks {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(items)) => items.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
+                    let mut extra = serde_json::Map::new();
+                    extra.insert("prompt".into(), text.into());
+                    hook("UserPromptSubmit", extra);
+                }
+            }
+        }
+        // Claude Code writes this when its turn stops, hooks or not: the session's `Stop`. A sub-agent's own file has
+        // no turn of the session to end.
+        Some("system") if v.get("subtype").and_then(Value::as_str) == Some("stop_hook_summary") && actor.is_none() => {
+            hook("Stop", serde_json::Map::new());
+        }
+        _ => {}
+    }
+    out
+}
+
 fn truncate(s: &str) -> String {
     if s.chars().count() <= MAX_TEXT_CHARS {
         s.to_owned()

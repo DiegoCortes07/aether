@@ -49,7 +49,7 @@ Five harnesses are observed, all passively (`src-tauri/src/lib.rs` wires them in
 
 | Harness | Observed through |
 |---|---|
-| Claude Code | `type: "http"` hooks POSTed to the collector (`POST /hooks/claude`, `collector.rs:5`, normalized in `adapters/claude.rs`) plus a transcript tailer over its projects folder (`tailer.rs`). `PermissionRequest` exists only here. |
+| Claude Code | `type: "http"` hooks POSTed to the collector (`POST /hooks/claude`, `collector.rs:5`, normalized in `adapters/claude.rs`) plus a transcript tailer over its projects folder (`tailer.rs`). The tailer follows a transcript a hook names, and once a second scans the projects folder for transcripts created after it started that no hook named (an interactive session or a `claude -p` without hooks, entrypoint `cli` or `sdk-cli`): those are read from their first line, and their prompt, tool calls and turn end come from the transcript, shaped by the same adapter. `sdk-ts` transcripts (Gentle Shell's own Agent SDK sessions) are never taken; Gentle Shell shows them. `PermissionRequest` exists only here. |
 | Codex | Polling of rollout files (`codex_watcher.rs`); plan usage from its app-server (`codex_usage.rs`). |
 | OpenCode | Polling of its local `GET /api/session` (`opencode_watcher.rs`); SSE is announced by its schema but not connected. |
 | Antigravity (`agy`) | Polling of transcripts under `~/.gemini/antigravity-cli/brain` (`agy_watcher.rs`). |

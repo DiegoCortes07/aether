@@ -4,7 +4,8 @@
 //! Gentle Shell already shows those through its own Pi path (`source = gentle-shell`), so their
 //! hook events and transcript would only be a duplicate agent in Aether. A session is classified by
 //! the first `entrypoint` of its transcript: `cli` is interactive, `sdk-*` was spawned by an SDK
-//! host. An SDK session whose cwd matches a live Gentle Shell session belongs to Gentle Shell and is
+//! host. `sdk-cli` is `claude -p`, a native session the user (or a script) started: Gentle Shell spawns `sdk-ts`
+//! (odd/tasks/aether-haiku-latency-live-detection.md S4). An SDK session whose cwd matches a live Gentle Shell session belongs to Gentle Shell and is
 //! dropped (or, if it already emitted, closed once with a synthetic `SessionEnd`). Until the transcript
 //! says which one it is, its events are held in a small bounded buffer
 //! and released, still undecided, when the wait runs out, so an interactive session never loses events.
@@ -61,7 +62,7 @@ pub fn classify_transcript(path: &Path) -> Class {
     for line in lines.into_iter().take(HEAD_LINES) {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
         if let Some(entry) = value.get("entrypoint").and_then(|v| v.as_str()) {
-            return if entry.starts_with("sdk-") { Class::Sdk } else { Class::Interactive };
+            return if entry.starts_with("sdk-") && entry != "sdk-cli" { Class::Sdk } else { Class::Interactive };
         }
     }
     Class::Unknown
@@ -330,12 +331,24 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_p_session_is_native_even_in_a_folder_with_a_live_gentle_shell() {
+        let file = temp("p.jsonl", &format!("{QUEUE}{{\"type\":\"user\",\"entrypoint\":\"sdk-cli\"}}\n"));
+        assert_eq!(classify_transcript(&file), Class::Interactive);
+        let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
+        let ev = || Some(AgentEvent::new(crate::model::Agent::Claude, "p", 1, crate::model::Kind::SessionStart));
+        let out = o.route("p", Some("/gs"), Some(file.clone()), ev(), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].events.len(), 1, "its event is emitted");
+        assert_eq!(out[0].watch.as_deref(), Some(file.as_path()), "and its transcript followed");
+    }
+
+    #[test]
     fn an_sdk_session_stays_dropped_and_is_never_watched_across_hooks() {
         let mut o = ClaudeOrigin::new(Arc::new(|_| true), DEFAULT_HOLD_MS);
         let file = temp("h.jsonl", QUEUE);
         let ev = || Some(AgentEvent::new(crate::model::Agent::Claude, "s", 1, crate::model::Kind::SessionStart));
         assert!(o.route("s", Some("/gs"), Some(file.clone()), ev(), 1).is_empty(), "unknown: held");
-        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-cli\"}}\n")).unwrap();
+        std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
         let dropped = o.route("s", Some("/gs"), Some(file.clone()), ev(), 2);
         assert!(dropped.iter().all(|r| r.events.is_empty() && r.watch.is_none()));
         for now in 3..6 {
