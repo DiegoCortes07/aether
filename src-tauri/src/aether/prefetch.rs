@@ -66,8 +66,11 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
             tail.args["view"] = json!("text");
             tail.args["tail"] = json!(true);
             tail.args["pageChars"] = json!(6000);
+            // And its tree (orchestrator, sub-agents, goal, state): how it runs is the next thing every such answer asks.
+            let tree = Call { tool: "agent_tree".into(), args: json!({"sessionId": index.args["sessionId"], "limit": 6}) };
             out.push(index);
             out.push(tail);
+            out.push(tree);
         }
     }
     out
@@ -246,5 +249,16 @@ mod tests {
         let claude = agent_session(&events[..1], folder).unwrap();
         assert_eq!(claude.args["source"], "claude");
         assert!(agent_session(&events[2..], folder).is_none(), "nothing observed in the folder");
+        // Through `seeds`: the index, the end of the text and the tree of that session, after the git state.
+        let dir = repo();
+        let mut here = events[0].clone();
+        here.project = Some(dir.to_string_lossy().into_owned());
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
+        let calls = seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &[here]);
+        let tools: Vec<&str> = calls.iter().map(|c| c.tool.as_str()).collect();
+        assert_eq!(tools, ["git", "git", "git", "session_read", "session_read", "agent_tree"]);
+        assert_eq!((calls[4].args["view"].as_str(), calls[4].args["tail"].as_bool()), (Some("text"), Some(true)));
+        assert_eq!(calls[5].args, json!({"sessionId": "old", "limit": 6}));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
