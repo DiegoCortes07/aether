@@ -101,6 +101,34 @@ const EXPECTED_ARGV: [&str; 17] = [
     "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--model", "test-model",
 ];
 
+/// odd/tasks/aether-haiku-latency-live-detection.md S6: AETHER's rules go as the session's system prompt (cached by the
+/// API between steps), the rest of the prompt through stdin; any other prompt keeps the argv and stdin it had.
+#[test]
+fn aether_s_rules_go_as_a_system_prompt_file_and_only_the_rest_through_stdin() {
+    let (p, dir) = fake("const at=argv.indexOf('--system-prompt-file');ok(JSON.stringify({argv,input,system:at<0?null:require('fs').readFileSync(argv[at+1],'utf8'),entries:require('fs').readdirSync('.')}));");
+    let _cleanup = Tmp(dir);
+    let rules = crate::aether::stable_prompt_prefix();
+    let rest = "<world>\nsin datos\n</world>\nUser: hola";
+    let big = Limits { input_bytes: 1 << 20, ..limits() };
+    let reply = p.run(&format!("{rules}{rest}"), &AtomicBool::new(false), &big).unwrap();
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    assert_eq!(seen["input"], rest, "only what changes goes through stdin");
+    assert_eq!(seen["system"].as_str(), Some(rules), "the file holds the rules byte for byte");
+    let argv: Vec<&str> = seen["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(&argv[..17], &EXPECTED_ARGV[..], "every guard flag stays");
+    assert_eq!(argv[17], "--system-prompt-file");
+    assert_eq!(argv.len(), 19);
+    assert_eq!(seen["entries"].as_array().unwrap().len(), 1, "one rules file in Radar's own folder, no temp left: {}", seen["entries"]);
+    // Again: the same file, not another one.
+    let again: Value = serde_json::from_str(&p.run(&format!("{rules}otra"), &AtomicBool::new(false), &big).unwrap().response).unwrap();
+    assert_eq!(again["argv"][18], seen["argv"][18]);
+    assert_eq!(again["entries"].as_array().unwrap().len(), 1);
+    // A prompt that is not AETHER's keeps everything on stdin and no system prompt.
+    let other: Value = serde_json::from_str(&p.run("hola", &AtomicBool::new(false), &big).unwrap().response).unwrap();
+    assert_eq!((other["input"].as_str(), other["system"].is_null()), (Some("hola"), true));
+    assert_eq!(other["argv"].as_array().unwrap().len(), 17);
+}
+
 // Shared only by the four inference subprocess fixtures. Re-exec just the calling
 // test so all injected environment variables belong to an isolated test parent.
 const DIRECT_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];

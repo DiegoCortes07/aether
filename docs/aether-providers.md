@@ -65,6 +65,8 @@ cwd = the empty workspace; the prompt is on stdin. `<m>` is `claude-sonnet-5-5` 
 | `--permission-mode dontAsk` | choices of `--permission-mode` | anything that would need approval is not approved |
 | `--permission-prompts none` | «nobody: anything that would prompt is denied automatically» | no prompt can be answered by anyone |
 | `--model <m>` | «an alias … ('fable', 'opus', or 'sonnet') or a model's full name» | the model chosen with `/model` (one `--model`) |
+| `--effort <e>` | «Effort level for the current session (low, medium, high, xhigh, max)» | the saved `/effort`; with none saved, `low` for Haiku 5.5 (AETHER only: its answers kept their coverage at half the time; the launch advice keeps the model table default) and nothing for the other models |
+| `--system-prompt-file <f>` | «System prompt to use for the session» | AETHER's rules (`aether::stable_prompt_prefix`), the same bytes on every step: as the system prompt the API caches them between calls (inside the message, which changes every step, they were never cached), and the CLI's own agentic system prompt, which made Haiku print native tool markup, is gone. The file lives in the workspace, named by its content; only the rest of the prompt goes through stdin. Any other prompt keeps everything on stdin |
 
 **Not used: `--bare`.** Its help says «Anthropic auth is strictly ANTHROPIC_API_KEY or apiKeyHelper (OAuth and keychain are never
 read)». That would stop the user's own login (the session T2 checks) from working, or silently require an API key. `--safe-mode` +

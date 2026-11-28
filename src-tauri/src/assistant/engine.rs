@@ -22,6 +22,14 @@ pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
 const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 
+/// The effort AETHER's own turns use on `engine` when the user saved none (odd/tasks/aether-haiku-latency-live-detection.md
+/// S6). Haiku is the fast model: at low effort its answers kept their coverage and took half the time (a final answer of
+/// 2,300 output tokens at the CLI's own default came down to about 720). `None` leaves the provider's own default, as
+/// before; the launch advice keeps the model table's default (`models::default_effort`), this is only for AETHER.
+fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
+    (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some("low")
+}
+
 /// Who answered one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineUse {
@@ -178,7 +186,8 @@ impl Assistant {
     /// The effort `engine` uses on its next turn: the saved one, else its model's default (for AGY, the suffix of the model id).
     pub fn engine_effort(&self, engine: &str) -> Option<String> {
         if let Some(saved) = self.memory.lock().unwrap().as_ref().and_then(|m| m.engine_efforts().remove(engine)) { return Some(saved); }
-        models::default_effort(engine, &self.engine_model(engine)).map(str::to_owned)
+        let model = self.engine_model(engine);
+        turn_effort(engine, &model).or_else(|| models::default_effort(engine, &model)).map(str::to_owned)
     }
 
     /// The model `engine` answers with on its next turn: the saved one, else the one its provider has (AGY's own default,
@@ -241,8 +250,8 @@ impl Assistant {
                 Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
                 _ => provider,
             };
-            match efforts.get(engine) {
-                Some(level) if Some(level) != provider.effort().as_ref() => provider.with_effort(level).unwrap_or(provider),
+            match efforts.get(engine).map(String::as_str).or_else(|| turn_effort(engine, &provider.model())) {
+                Some(level) if Some(level) != provider.effort().as_deref() => provider.with_effort(level).unwrap_or(provider),
                 _ => provider,
             }
         };
@@ -1202,6 +1211,24 @@ mod tests {
         assert_eq!(a.engine_effort("auto"), None);
         a.set_effort("claude", "low", 3).unwrap();
         assert_eq!(a.engine_effort("claude"), Some("low".to_owned()));
+    }
+
+    /// odd/tasks/aether-haiku-latency-live-detection.md S6: AETHER's turns on Haiku think at low effort unless the user
+    /// saved another; the other models keep sending what they sent before (nothing: the CLI's own default).
+    #[test]
+    fn haiku_turns_use_low_effort_unless_one_was_saved_and_other_models_are_unchanged() {
+        let (a, _, claude_used) = level_rig("claude");
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-5-5".to_owned(), None)], "opus: no effort passed, as before");
+        a.set_model("claude", "claude-haiku-5-5", 3).unwrap();
+        assert_eq!(a.engine_effort("claude"), Some("low".to_owned()), "what the panel shows is what is sent");
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("low".to_owned()))));
+        a.set_effort("claude", "high", 4).unwrap();
+        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("high".to_owned()))), "a saved effort wins");
+        // The launch advice keeps the model table's default.
+        assert_eq!(models::default_effort("claude", "claude-haiku-5-5"), Some("medium"));
     }
 
     #[test]

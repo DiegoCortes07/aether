@@ -56,6 +56,29 @@ impl ClaudeProvider {
     }
 }
 
+/// AETHER's stable prompt prefix (`aether::stable_prompt_prefix`: marker and rules), kept as a file in Radar's own
+/// workspace for `--system-prompt-file`, and the rest of `prompt`. `None` (the whole prompt goes through stdin, as
+/// before) for any other prompt, or when the file cannot be written. The file is named by its content, so a new build
+/// with other rules writes another one instead of racing on the same name.
+fn system_rules<'p>(prompt: &'p str, workspace: &std::path::Path) -> Option<(PathBuf, &'p str)> {
+    let rules = crate::aether::stable_prompt_prefix();
+    let rest = prompt.strip_prefix(rules)?;
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    rules.hash(&mut hash);
+    let file = workspace.join(format!("aether-rules-{:016x}.txt", hash.finish()));
+    if std::fs::read(&file).ok().as_deref() != Some(rules.as_bytes()) {
+        let tmp = workspace.join(format!(".aether-rules-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, rules).ok()?;
+        if std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            // Another process wrote it first: fine when its bytes are the rules.
+            if std::fs::read(&file).ok().as_deref() != Some(rules.as_bytes()) { return None; }
+        }
+    }
+    Some((file, rest))
+}
+
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
 fn provider_error(raw: &str) -> AssistantError {
     let r = raw.to_ascii_lowercase();
@@ -148,9 +171,15 @@ impl Provider for ClaudeProvider {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.prefix).args(ARGS).args(["--model", &self.model]);
         if let Some(effort) = &self.effort { cmd.args(["--effort", effort]); }
+        // AETHER's rules are the same bytes on every step of every turn: as the session's system prompt they are cached
+        // by the API between calls, where inside the (always different) message they were read again on each step.
+        let input = match system_rules(prompt, &self.workspace) {
+            Some((file, rest)) => { cmd.arg("--system-prompt-file").arg(file); rest }
+            None => prompt,
+        };
         cmd.current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
-        match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
+        match opencode_process::run_with_input(cmd, input.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             Ok(out) => parse_output(&out.bytes, &self.model).map_err(|e| {
                 // A failing exit with no usable output still needs a plain explanation.
                 if !out.success && e.code == "unsupported" { AssistantError::new("provider", "Claude Code terminó con un error") } else { e }
