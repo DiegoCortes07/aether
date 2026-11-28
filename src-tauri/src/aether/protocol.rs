@@ -115,6 +115,10 @@ pub fn unusable_reply(response: &str) -> bool {
     lines.len() >= 2 && lines.iter().all(|l| *l == lines[0] && !l.contains(char::is_whitespace) && l.chars().count() <= 60)
 }
 
+/// A broken envelope whose say still reads cleanly: on the step that takes no calls it is the answer as it stands
+/// (asking again would only cost a whole model call for the same words).
+pub fn readable_broken_say(response: &str) -> bool { broken_envelope(response) && lenient_say(response).is_some() }
+
 /// An object that opens with a key of the envelope (`say`, `calls`, `options`, `tasks`) and does not parse.
 fn broken_envelope(response: &str) -> bool {
     first_key(response).is_some_and(|key| ["say", "calls", "options", "tasks"].contains(&key))

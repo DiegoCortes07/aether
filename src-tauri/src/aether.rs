@@ -675,7 +675,7 @@ Staff Engineer diagnosis, for what an agent is doing, its goal, what it delivere
 - Exhaust available evidence before saying unobserved: never stop after one step to report \"no he visto la salida / el diff / qué cambió\" or offer to inspect it later when your read-only tools can read it now. Use multiple steps as needed in the same turn to inspect the real evidence: call terminal_agents with target (or mission) whenever the agent runs in a Radar terminal, session_read (view \"index\", \"text\", or \"tail\":true, plus subagent actorId when relevant) for command outputs, tests, failures and external sessions, and git diff/show or read_file to verify what actually changed. Only report something as unobserved after checking the relevant source and confirming it is genuinely absent.
 - Architectural reading: before warning about scope drift, check whether the edited files are complementary layers of one feature (for example Web UI + Rust TUI, code + tests, or sibling worktrees). A build failure or a red test while a milestone is being closed is normal operational friction, not drift.
 - Architectural memory: when analysing what an agent is doing or delivered, also read the project's architecture decisions and conventions saved in Engram, in the same parallel steps: memory_projects to resolve the exact project key when needed, then memory_context and memory_search on the module, feature or decision the agent touches, only with an exact project match. Use those recollections to place the agent's changes against earlier decisions and conventions, and say plainly when the changes contradict a previous decision or update it, naming both sources. Keep what you observed (Git, sessions, World), what you recall (Engram) and what you infer distinct in natural prose. Engram is context, never a gate: if it is offline, partial or has no exact project, say so in one sentence and finish the diagnosis with Git and the sessions; never fail, wait for it or guess a project.
-- A quick question about an agent (what it does now, why, how it runs it, how much is left) gets a short answer, about 150 words, unless the user asks to explain in depth.
+- A quick question about an agent (what it does now, why, how it runs it, how much is left) gets a short answer, about 100 words, unless the user asks to explain in depth.
 - Progress (\"¿cuánto le falta?\"): never invent percentages or assume unobserved tests; report the real phase of the delivery cycle from Git and code (exploration/design, active implementation, verification/closing tests, or clean tree/ready), saying naturally what is verified and what is your phase estimate.
 - Answer from product to detail, in this order: the real goal and the big picture (the problem it solves and the active branch or worktree; never open with bash commands); what is already delivered (present concrete commits in a clean Markdown table with columns `| Commit | Tipo | Descripción | Archivos clave |`, or list closed documents/modules with the value each adds); what it is doing now (the milestone in progress and its intent; quote literal commands only for a blocker or a recurring failure); the state of the tree and the next step (clean or dirty, whether it needs the user's action or is on its way to closing). Never give superficial one-sentence summaries when reporting project or agent status: always triangulate with Git tools and session telemetry before writing the final say.
 - Explaining what an agent changed (\"¿qué hizo?\", \"explícame los cambios\", \"¿por qué lo cambió?\"): \"only documentation changed\" or \"no tocó código\" is a category, never an explanation. In the same turn read the content of every change: git diff or git show of the changed files (documents included; read_file long sections), and session_read with \"view\":\"index\" and \"kinds\":[\"prompt\",\"report\",\"reasoning\",\"edit\"], then \"view\":\"text\" on its last report. Per change or purpose say WHAT changed in substance (sections, decisions, rules or behavior, before/after when it helps, never just a file name), WHY it changed (the task, the agent's report or reasoning; say when it is your inference) and what it means for the user; close with a short plain-language paragraph (\"En simple: ...\"). When the user insists or asks again (\"pero explícame\", \"¿qué hizo??\"), your previous answer was not enough: read deeper now and never repeat or rephrase the previous answer.
@@ -1024,15 +1024,22 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 /// seconds, and a model that keeps finding one more file to read would otherwise spend twenty of them. The answer is
 /// written from what was read by then.
 const READING_BUDGET: Duration = Duration::from_secs(10);
+/// A question about how something works (`prefetch::asks_how`) reads the code of each part before it answers.
+const DEEP_READING_BUDGET: Duration = Duration::from_secs(15);
+/// What every step of such a question is reminded of until its answer.
+const DEPTH_NOTE: &str = "
+[The user asked how this works: the documents only name the parts. In each step read, all at once, the code of every part they name (where it is defined and where it is enforced), then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]
+";
+
 /// The same budget for a turn that started from evidence read before its first step (`prefetch`): most of what it needs
 /// is already in front of the model.
 const SEEDED_READING_BUDGET: Duration = Duration::from_secs(6);
 #[cfg(test)]
 thread_local!(static TEST_READING_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
-fn reading_budget(seeded: bool) -> Duration {
+fn reading_budget(seeded: bool, deep: bool) -> Duration {
     #[cfg(test)]
     if let Some(budget) = TEST_READING_BUDGET.with(std::cell::Cell::get) { return budget; }
-    if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
+    if deep { DEEP_READING_BUDGET } else if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
 }
 
 /// What the step after a reply that only announced work is told (`announces_work`).
@@ -2055,6 +2062,9 @@ impl Aether {
         // acted on yet. A request to do something is never cut by it.
         let turn_started = std::time::Instant::now();
         let reading_turn = delegation_only.is_none() && user.contains('?');
+        // «¿Cómo funciona X?» / «explícame en detalle»: the user asked for the mechanism itself, so the turn reads its code
+        // instead of stopping at the documents (S6: quick budgets made such answers shorter than the baseline's).
+        let deep = reading_turn && prefetch::asks_how(user);
         let mut acted = false;
         let mut synthesis_only = false;
         // A launch only announced (`LAUNCH_NUDGE`): whether a launch tool was called this turn, whether a recommendation
@@ -2140,7 +2150,7 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
             self.state("pensando");
             // A question that has only read so far gets its answer once its reading budget is spent (S6).
-            let budget_spent = step > 1 && !acted && reading_turn && turn_started.elapsed() >= reading_budget(seeded);
+            let budget_spent = step > 1 && !acted && reading_turn && turn_started.elapsed() >= reading_budget(seeded, deep);
             let last = synthesis_only || step == max_steps || budget_spent;
             let limit = engine.input_limit(sticky);
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
@@ -2157,7 +2167,8 @@ impl Aether {
             } else {
                 String::new()
             };
-            let suffix = format!("{cut}{plan}{autonomy}{progress}{nudge}{chain}");
+            let depth = if deep && !last { DEPTH_NOTE } else { "" };
+            let suffix = format!("{cut}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
             );
@@ -2181,7 +2192,7 @@ impl Aether {
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
                 }
-            } else if (matches!(&attempt, Err(e) if e.code == "invalid") || matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response)))
+            } else if (matches!(&attempt, Err(e) if e.code == "invalid") || matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && !(last && protocol::readable_broken_say(&r.response))))
                 && !self.stop.load(Ordering::SeqCst) {
                 // One unusable reply (DeepSeek's JSON mode sometimes answers with empty content, a broken envelope or a
                 // line of placeholders) must not throw away the steps already done: ask the same step once more. A second

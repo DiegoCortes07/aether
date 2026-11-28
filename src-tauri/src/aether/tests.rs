@@ -6457,6 +6457,14 @@ fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
     let r = rig(&[placeholders, placeholders], none());
     let reply = r.aether.say("¿por qué rlib?").unwrap().reply;
     assert!(!reply.contains("_call_placeholder") && reply.starts_with("No pude pensar ahora"), "{reply}");
+    // On the step that takes no calls, a broken envelope whose say reads cleanly is the answer: no call is spent again.
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    let r = rig(&[read, broken, r#"{"say":"no debe llegar"}"#], none());
+    let reply = r.aether.say("¿cómo funcionan los frenos?").unwrap().reply;
+    TEST_READING_BUDGET.with(|b| b.set(None));
+    assert!(reply.starts_with("Casi todo está atado"), "{reply}");
+    assert_eq!(r.prompts().len(), 2);
 }
 
 /// S6: a question that has only read gets its answer once its reading budget is spent; a request to do something, or a
@@ -6481,6 +6489,22 @@ fn a_question_answers_once_its_reading_budget_is_spent_and_a_request_is_never_cu
     assert_eq!(r.prompts().len(), 3);
 }
 
+/// S6: «¿cómo funciona X?» reads the code of each part: every step is reminded of it and the turn reads for longer
+/// before it must answer. A quick question gets neither.
+#[test]
+fn a_how_does_it_work_question_is_told_to_read_the_code_of_each_part() {
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let r = rig(&[read, r#"{"say":"Cuatro capas, con sus archivos."}"#], none());
+    r.aether.say("¿Cómo funcionan los frenos de seguridad, permisos y auditoría de acciones del asistente AETHER?").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts[0].contains("The user asked how this works") && prompts[0].contains("The README alone is not enough here"), "{}", prompts[0]);
+    let r = rig(&[r#"{"say":"aether-tui y aether-observer."}"#], none());
+    r.aether.say("¿Cuáles son los binarios definidos en src-tauri/Cargo.toml?").unwrap();
+    assert!(!r.prompts()[0].contains("The user asked how this works"));
+    for how in ["¿cómo funciona el observador?", "explícame el tailer en detalle", "¿Cómo está implementado el freno?"] { assert!(prefetch::asks_how(how), "{how}"); }
+    assert!(!prefetch::asks_how("¿qué binarios hay?"));
+}
+
 /// S6: a final reply that only announces work is a progress note: the model is asked once more; a second one stands.
 #[test]
 fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands() {
@@ -6503,7 +6527,7 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
         assert!(announces_work(step), "{step}");
     }
     assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
-    assert!(RULES.contains("gets a short answer, about 150 words, unless the user asks to explain in depth"));
+    assert!(RULES.contains("gets a short answer, about 100 words, unless the user asks to explain in depth"));
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 

@@ -39,6 +39,12 @@ fn name_word(word: &str) -> Option<&str> {
     (distinctive && (6..=60).contains(&name.chars().count()) && file_word(word).is_none()).then_some(word)
 }
 
+/// A question about how something works or is built, or an explicit request for depth.
+pub(super) fn asks_how(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    ["cómo funciona", "como funciona", "cómo está implementad", "como esta implementad", "cómo se implementa", "cómo se hace", "explícame", "explicame", "en detalle", "a fondo"].iter().any(|p| lower.contains(p))
+}
+
 /// Too short to be a question about the project (a greeting, a thanks, a yes).
 fn greeting(user: &str) -> bool { words(user).count() < 4 }
 

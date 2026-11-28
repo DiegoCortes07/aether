@@ -287,6 +287,20 @@ impl NativeTranscriptStore {
         if NativeSource::parse(source).ok() != Some(NativeSource::Claude) || !safe_id(session_id) {
             return Vec::new();
         }
+        // A full id found by name: its `<id>/subagents/` folder is listed alone, not every transcript (S6, as `open`).
+        if let Some(main) = self.claude_main_file(NativeSource::Claude, session_id, None) {
+            let base = self.roots.iter().filter(|(s, _)| *s == NativeSource::Claude).find_map(|(_, r)| r.canonicalize().ok().filter(|b| main.canonicalize().is_ok_and(|m| m.starts_with(b))));
+            let dir = main.with_extension("").join("subagents");
+            let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
+                (Some(base), Ok(read)) if regular(&dir) => read.flatten().map(|e| e.path())
+                    .filter(|p| p.is_file() && regular(p) && p.canonicalize().is_ok_and(|c| c.starts_with(&base)))
+                    .filter_map(|p| { let actor = stem(&p)?.strip_prefix("agent-")?.to_owned(); entry(session_id, Some(&actor), p) })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
+            return children.into_iter().take(20).filter_map(|e| e.actor.map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))).collect();
+        }
         let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
         let parent_id = resolve_session(
             entries.iter().filter(|e| e.actor.is_none()).map(|e| (e.id.clone(), e.id.clone())),
@@ -429,6 +443,18 @@ mod fast_open_tests {
         assert!(store.claude_main_file(NativeSource::Claude, id, None).is_none(), "two of them: the walk decides");
         assert_eq!(store.timeline("claude", id, None).err().as_deref(), Some("duplicate session id"));
         assert_eq!(store.timeline("claude", "no-such-session-0000", None).err().as_deref(), Some("session not found"));
+        // Sub-agents of a full id come from its own folder, newest first, as the walk lists them.
+        fs::remove_file(root.join("C--b").join(format!("{id}.jsonl"))).unwrap();
+        let subs = root.join("C--a").join(id).join("subagents");
+        fs::create_dir_all(&subs).unwrap();
+        fs::write(subs.join("agent-a1.jsonl"), line).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(subs.join("agent-b2.jsonl"), line).unwrap();
+        fs::write(subs.join("notes.txt"), "x").unwrap();
+        let fast: Vec<Value> = store.subagents("claude", id);
+        assert_eq!(fast.iter().map(|v| v["actorId"].as_str().unwrap()).collect::<Vec<_>>(), ["b2", "a1"]);
+        let walked = store.subagents("claude", &id[id.len() - 12..]);
+        assert_eq!(walked, fast, "the walk (short id) lists the same");
         let _ = fs::remove_dir_all(root);
     }
 }
