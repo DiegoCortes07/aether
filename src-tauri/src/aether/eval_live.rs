@@ -8,7 +8,9 @@
 //!
 //! - `AETHER_EVAL_BATTERY`: a JSON array of `{question, model?, expected?}` (required).
 //! - `AETHER_EVAL_OUT`: where the records go (required); a `<out>.trace.jsonl` next to it keeps AETHER's events per question.
-//! - `AETHER_EVAL_MODEL`: the Claude Code model (default `claude-haiku-5-5`); `AETHER_EVAL_EFFORT` its effort (optional).
+//! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api` or `deepseek`, keys from the user's
+//!   credential store as in the app; `AETHER_EVAL_MODEL` its model (default `claude-haiku-5-5`, DeepSeek's first one for
+//!   `deepseek`); `AETHER_EVAL_EFFORT` its effort (optional).
 //! - `AETHER_EVAL_ONLY`: 1-based question numbers to ask, as `1-6` or `7,9` (default: all).
 //! - `AETHER_EVAL_CWD`: the working root AETHER may read (default: this repository).
 //! - `AETHER_EVAL_AGENT`: a prompt. When set, a real `claude -p <prompt> --permission-mode dontAsk` starts in the working
@@ -31,6 +33,46 @@ use crate::observer::capture::Roots;
 use crate::observer::data_root::DataRoot;
 use crate::observer::headless::{Config, Headless};
 use crate::persistence::{AutonomySettings, Memory};
+
+/// The question a dumped prompt belongs to (`q<n>`).
+static DUMP_TAG: Mutex<String> = Mutex::new(String::new());
+
+/// One provider call of a turn, as the trace keeps it: how long it took, what went in and what came out.
+type CallLog = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// The real provider, timed: every model call of a turn lands in the trace (`<out>.trace.jsonl`, `calls`).
+struct Recorded { inner: Arc<dyn Provider>, log: CallLog }
+impl Provider for Recorded {
+    fn name(&self) -> &'static str { self.inner.name() }
+    fn model(&self) -> String { self.inner.model() }
+    fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        self.inner.with_model(model).map(|inner| Arc::new(Recorded { inner, log: self.log.clone() }) as Arc<dyn Provider>)
+    }
+    fn effort(&self) -> Option<String> { self.inner.effort() }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        self.inner.with_effort(effort).map(|inner| Arc::new(Recorded { inner, log: self.log.clone() }) as Arc<dyn Provider>)
+    }
+    fn run(&self, prompt: &str, stop: &std::sync::atomic::AtomicBool, limits: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        // `AETHER_EVAL_DUMP`: a folder that keeps every prompt as sent, to replay one step on its own.
+        if let Some(dir) = env("AETHER_EVAL_DUMP") {
+            let n = self.log.lock().unwrap().len();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(PathBuf::from(dir).join(format!("{}-{n:02}.txt", DUMP_TAG.lock().unwrap())), prompt);
+        }
+        let started = Instant::now();
+        let reply = self.inner.run(prompt, stop, limits);
+        let usage = reply.as_ref().ok().and_then(|r| r.usage.as_ref());
+        self.log.lock().unwrap().push(serde_json::json!({
+            "ms": started.elapsed().as_millis() as u64, "promptBytes": prompt.len(),
+            "outputTokens": usage.and_then(|u| u.output), "cacheRead": usage.and_then(|u| u.cache_read),
+            "replyChars": reply.as_ref().map(|r| r.response.chars().count()).unwrap_or(0),
+            "reply": reply.as_ref().map(|r| r.response.chars().take(600).collect::<String>()).unwrap_or_default(),
+            "error": reply.as_ref().err().map(|e| e.code),
+        }));
+        reply
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct Question {
@@ -70,7 +112,11 @@ fn claude_sessions_in(headless: &Headless, cwd: &str) -> Vec<String> {
 fn eval_live_answers_a_battery_with_one_claude_model() {
     let battery = env("AETHER_EVAL_BATTERY").expect("AETHER_EVAL_BATTERY: the questions, as a JSON array");
     let out_path = PathBuf::from(env("AETHER_EVAL_OUT").expect("AETHER_EVAL_OUT: where the answers go"));
-    let model = env("AETHER_EVAL_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into());
+    let engine = env("AETHER_EVAL_ENGINE").unwrap_or_else(|| "claude".into());
+    let model = env("AETHER_EVAL_MODEL").unwrap_or_else(|| match engine.as_str() {
+        "deepseek" => crate::assistant::models::default_model("deepseek").unwrap_or_default().to_owned(),
+        _ => "claude-haiku-5-5".into(),
+    });
     let cwd = env("AETHER_EVAL_CWD").map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
     let cwd = std::path::absolute(&cwd).unwrap();
@@ -94,12 +140,29 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
     memory.aether_add_root(&cwd_text, 1).unwrap();
-    let claude: Arc<dyn Provider> = Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host));
+    let calls: CallLog = Arc::default();
+    let recorded = |inner: Arc<dyn Provider>| Arc::new(Recorded { inner, log: calls.clone() }) as Arc<dyn Provider>;
+    let claude = recorded(Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host)));
     let assistant = Arc::new(Assistant::new(headless.events_arc(), claude.clone(), None, Limits::from_env()));
     assistant.set_memory(memory.clone());
     assistant.set_claude(claude);
-    assistant.set_engine_and_model("claude", &model, 1).expect("a Claude Code model of the table");
-    if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort("claude", &effort, 1).expect("an effort of the model"); }
+    // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store.
+    match engine.as_str() {
+        "claude" => {}
+        "anthropic-api" => {
+            let api = crate::assistant::api::Engine::Anthropic;
+            assistant.set_api(api, recorded(api.configure_system().expect("the Anthropic API provider")));
+        }
+        "deepseek" => {
+            let service = Arc::new(crate::deepseek_balance::Service::system());
+            let key: crate::assistant_deepseek::KeySource = Arc::new(move || service.stored_key());
+            assistant.set_deepseek(recorded(Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new())))));
+        }
+        other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api or deepseek, not {other}"),
+    }
+    assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table");
+    if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
+    eprintln!("engine {engine}, model {model}, effort {:?}", assistant.engine_effort(&engine));
 
     let trace: Arc<Mutex<Vec<(u128, serde_json::Value)>>> = Arc::default();
     let born = Instant::now();
@@ -108,13 +171,15 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         if matches!(e, AetherEvent::SayDelta { .. }) { return; }
         sink.lock().unwrap().push((born.elapsed().as_millis(), serde_json::to_value(e).unwrap_or_default()));
     }), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
+    // As in the app: the reads the question names run before the first model step.
+    aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
 
     // The live agent: a real CLI, no hooks, no terminal host.
     let before = claude_sessions_in(&headless, &cwd_text);
     let mut agent = env("AETHER_EVAL_AGENT").map(|prompt| {
         let program = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
         let child = std::process::Command::new(program)
-            .args(["-p", &prompt, "--model", &model, "--permission-mode", "dontAsk"])
+            .args(["-p", &prompt, "--model", &env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into()), "--permission-mode", "dontAsk"])
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .spawn().expect("the live agent starts");
@@ -134,6 +199,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     for n in only {
         let q = &questions[n - 1];
         trace.lock().unwrap().clear();
+        calls.lock().unwrap().clear();
+        *DUMP_TAG.lock().unwrap() = format!("q{n}");
         let started = Instant::now();
         let answer = match aether.say(&q.question) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
         let ms = started.elapsed().as_millis() as u64;
@@ -143,11 +210,11 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         eprintln!("[aether {n}] {ms}ms ({} chars, {} tool starts)", answer.chars().count(), tools.len());
         let mut record = serde_json::json!({
             "question": q.question, "model": model, "condition": "aether", "answer": answer,
-            "durationMs": ms, "source": format!("aether-eval-q{n}"),
+            "durationMs": ms, "source": format!("aether-eval-{engine}-q{n}"),
         });
         if !q.expected.is_empty() { record["expected"] = serde_json::json!(q.expected); }
         records.push(record);
-        traces.push(serde_json::json!({ "q": n, "events": trace.lock().unwrap().iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>() }));
+        traces.push(serde_json::json!({ "q": n, "calls": calls.lock().unwrap().clone(), "events":trace.lock().unwrap().iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>() }));
         // The agent's own session must still be visible for the next live question.
         if agent.is_some() { eprintln!("  claude sessions in cwd seen by the observer: {}", claude_sessions_in(&headless, &cwd_text).len()); }
     }
