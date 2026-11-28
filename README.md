@@ -165,6 +165,7 @@ Si Aether está cerrado, los hooks usan `onFailure: "continue"` para no bloquear
 - [docs/aether-tui.md](docs/aether-tui.md) y [docs/aether-tui-commands.md](docs/aether-tui-commands.md): Cliente TUI y referencia de comandos `/`.
 - [docs/aether-dispatch.md](docs/aether-dispatch.md): Despacho de misiones en worktrees aislados y flujo de integración.
 - [docs/aether-providers.md](docs/aether-providers.md), [docs/aether-anthropic-api.md](docs/aether-anthropic-api.md) y [docs/aether-openai-api.md](docs/aether-openai-api.md): Motores y APIs directas soportadas.
+- [docs/aether-provider-fixtures-plan.md](docs/aether-provider-fixtures-plan.md): Fixtures reales por proveedor para detectar cambios de formato en los transcripts (propuesta, no implementada).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Arquitectura del colector y almacén de eventos.
 - [docs/terminal-host.md](docs/terminal-host.md): Protocolo ConPTY, aislamiento y seguridad del terminal host.
 - [docs/thread-hierarchy.md](docs/thread-hierarchy.md): Reglas de linaje y jerarquía de subagentes.
