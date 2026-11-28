@@ -55,18 +55,38 @@ pub struct Advice {
     /// The same reason in a few words, without the name it is about: what marks the recommended choice in a list.
     /// Empty when nothing is recommended.
     pub why: String,
+    /// What the recommendation is for, in two or three words («para interfaz», «para revisión de un diff»), and the
+    /// providers whose quota changed the pick: what the launch choice writes beside the recommended row. It says the
+    /// kind of work the task is and names no model, so it is true of whatever was picked. Empty when nothing is
+    /// recommended.
+    pub brief: String,
 }
 
 impl Advice {
     /// Nothing to recommend, and why.
     fn none(reason: String) -> Self {
-        Advice { model: None, profile: None, reason, why: String::new() }
+        Advice { model: None, profile: None, reason, why: String::new(), brief: String::new() }
     }
 }
 
 fn model(engine: &str, name: &str, why: &str) -> Advice {
     let shown = models::display_name(engine, name).unwrap_or(name);
-    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}"), why: why.to_owned() }
+    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}"), why: why.to_owned(), brief: String::new() }
+}
+
+/// The kind of work a role is, in two or three words: what a recommendation is said to be for.
+fn work(role: Role) -> &'static str {
+    match role {
+        Role::Design => "diseño y arquitectura",
+        Role::Explore => "exploración",
+        Role::Docs => "documentación",
+        Role::Review => "revisión de un diff",
+        Role::HighRisk => "alto riesgo",
+        Role::LongSession => "sesión larga",
+        Role::Code(Kind::Frontend) => "interfaz",
+        Role::Code(Kind::Backend) => "backend",
+        Role::Code(_) => "código",
+    }
 }
 
 /// Every model the launch accepts by name for `program`, in the catalog's order, each with the efforts that may be
@@ -243,6 +263,19 @@ pub fn advise(program: &str, role: Role, profiles: &[ProfileInfo]) -> Advice {
 
 /// Like [`advise`], deriving across saved Gentle Shell profiles when a provider's remaining quota is low/exhausted.
 pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], quota: &QuotaRemaining) -> Advice {
+    let mut advice = pick(program, role, profiles, quota);
+    if advice.model.is_some() || advice.profile.is_some() {
+        // `pick` leaves in `brief` only the providers the quota ruled out, when it ruled any out.
+        advice.brief = match advice.brief.as_str() {
+            "" => format!("para {}", work(role)),
+            skipped => format!("para {} · cuota baja en {skipped}", work(role)),
+        };
+    }
+    advice
+}
+
+/// The pick of [`advise_with_quota`], with `brief` holding only the providers whose quota changed it.
+fn pick(program: &str, role: Role, profiles: &[ProfileInfo], quota: &QuotaRemaining) -> Advice {
     match program {
         "claude" => match role {
             Role::Explore => model("claude", "claude-haiku-5-5", "exploración y búsquedas rápidas baratas"),
@@ -305,14 +338,14 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
                         None => why.to_owned(),
                     };
                     // The short reason names who ran out, without the percentages the long one gives.
-                    let short = if skipped_providers.is_empty() { why.to_owned() } else {
-                        format!("{why}; evita {} por cuota baja", skipped_providers.iter().map(|a| provider_label(*a)).collect::<Vec<_>>().join(", "))
-                    };
+                    let skipped = skipped_providers.iter().map(|a| provider_label(*a)).collect::<Vec<_>>().join(", ");
+                    let short = if skipped.is_empty() { why.to_owned() } else { format!("{why}; evita {skipped} por cuota baja") };
                     Advice {
                         model: None,
                         profile: Some(profile.name.clone()),
                         reason: format!("perfil {}: {detail}", profile.name),
                         why: short,
+                        brief: skipped,
                     }
                 }
                 None => Advice::none(format!(

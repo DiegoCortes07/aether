@@ -216,6 +216,40 @@ fn every_suggestion_carries_a_short_reason_of_its_own() {
 }
 
 #[test]
+fn every_suggestion_says_in_a_few_words_what_it_is_for_and_names_no_model() {
+    use super::models::advise_with_quota;
+    use crate::aether::quota::QuotaRemaining;
+    let saved = [profile("deepseek-only"), profile("opus-sonnet-deepseek")];
+    for program in ["claude", "codex", "agy", "gentle-shell"] {
+        for role in roles() {
+            let advice = advise(program, role, &saved);
+            if advice.model.is_none() && advice.profile.is_none() {
+                assert!(advice.brief.is_empty(), "{program} {role:?}: nothing recommended, nothing said: {}", advice.brief);
+                continue;
+            }
+            assert!(advice.brief.starts_with("para ") && advice.brief.chars().count() <= 30, "{program} {role:?}: {}", advice.brief);
+            // The kind of work, never a model: it stays true whichever model or profile the pick derives to.
+            for named in ["opus", "sonnet", "haiku", "fable", "gemini", "neon", "gpt", "astra", "terra", "luna", "deepseek"] {
+                assert!(!advice.brief.to_lowercase().contains(named), "{program} {role:?}: {}", advice.brief);
+            }
+        }
+    }
+    assert_eq!(advise("claude", Role::Code(Kind::Frontend), &[]).brief, "para interfaz");
+    assert_eq!(advise("claude", Role::Design, &[]).brief, "para diseño y arquitectura");
+    assert_eq!(advise("codex", Role::Review, &[]).brief, "para revisión de un diff");
+    assert_eq!(advise("agy", Role::Explore, &[]).brief, "para exploración");
+    assert_eq!(advise("gentle-shell", Role::LongSession, &saved).brief, "para sesión larga");
+    assert_eq!(advise("gentle-shell", Role::Code(Kind::General), &saved).brief, "para código");
+    // A pick the quota changed says whose quota, without the percentages the long reason gives.
+    let no_claude = QuotaRemaining { claude: Some(5.0), codex: Some(75.0), agy: Some(90.0), deepseek: Some(90.0) };
+    assert_eq!(advise_with_quota("gentle-shell", Role::Code(Kind::Backend), &saved, &no_claude).brief, "para backend · cuota baja en Claude");
+    assert_eq!(advise_with_quota("claude", Role::Code(Kind::Backend), &saved, &no_claude).brief, "para backend", "a model is not derived by quota");
+    // Nothing recommended, nothing to say.
+    assert!(advise("gentle-shell", Role::Design, &[]).brief.is_empty());
+    assert!(advise("opencode", Role::Design, &[]).brief.is_empty());
+}
+
+#[test]
 fn every_offered_model_and_effort_is_one_the_launch_accepts() {
     use super::models::choices;
     use crate::assistant::actions::launch::validate;
