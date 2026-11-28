@@ -119,7 +119,7 @@ pub fn validate(program: &str, model: &str, effort: &str, profile: &str) -> Resu
         Some(e) => Some(check_effort(program, engine, model.as_deref(), &e)?),
         None => None,
     };
-    Ok(LaunchOptions { model, effort, profile })
+    Ok(LaunchOptions { model, effort, profile, ..LaunchOptions::default() })
 }
 
 fn check_effort(program: &str, engine: Option<&str>, model: Option<&str>, effort: &str) -> Result<String, String> {
@@ -255,8 +255,14 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
 
 /// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
 pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
-    let started = if launch.is_empty() { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, launch) };
-    started.map_err(|e| spawn_error(program, &e))
+    let started = if launch.is_empty() && !launch.shared_cargo_target { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, launch) };
+    started.map_err(|e| {
+        if launch.shared_cargo_target && matches!(e.code.as_str(), "host_stale" | "host_outdated") {
+            "El host de terminales es de una versión anterior y no admite el directorio de Cargo compartido. Cierra sus terminales y vuelve a pedir el inicio.".into()
+        } else {
+            spawn_error(program, &e)
+        }
+    })
 }
 
 /// `start`, continuing the agent session `resume` when one is given (`/restart`). A host that cannot continue it refuses;

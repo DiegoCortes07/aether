@@ -3097,7 +3097,7 @@ impl Aether {
         let raw = RawProposal {
             title: "Iniciar un agente".into(), target_session: call.text("folder"), action: "term_spawn".into(),
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
-            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile) },
+            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true },
         };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.
         if authorization == LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {

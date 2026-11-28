@@ -570,6 +570,10 @@ pub struct LaunchOptions {
     /// A saved Gentle Shell profile; the host resolves it from its own `profiles.json`, so the caller never supplies its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Internal launch intent; never accepted through a serialized assistant proposal.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub shared_cargo_target: bool,
 }
 
 impl LaunchOptions {
@@ -581,7 +585,7 @@ impl LaunchOptions {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(TermError::bad_request),
         };
-        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")? })
+        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, ..Self::default() })
     }
 }
 
@@ -1159,7 +1163,7 @@ mod tests {
     }
 
     fn opts(model: Option<&str>, effort: Option<&str>) -> LaunchOptions {
-        LaunchOptions { model: model.map(str::to_string), effort: effort.map(str::to_string), profile: None }
+        LaunchOptions { model: model.map(str::to_string), effort: effort.map(str::to_string), profile: None, ..LaunchOptions::default() }
     }
 
     #[test]

@@ -434,7 +434,8 @@ fn check_spawn(raw: &RawProposal, term: &dyn Terminals, projects: &[String], roo
     let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
     let program = programs.iter().find(|p| p.id == raw.payload.trim() && spawnable(p))
         .ok_or_else(|| invalid(&launch::refuse_program(raw.payload.trim(), &programs)))?;
-    let chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+    let mut chosen = launch::validate(&program.id, raw.launch.model.as_deref().unwrap_or(""), raw.launch.effort.as_deref().unwrap_or(""), raw.launch.profile.as_deref().unwrap_or("")).map_err(|why| invalid(&why))?;
+    chosen.shared_cargo_target = raw.launch.shared_cargo_target;
     let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
     let (cwd, elsewhere) = start_folder(&raw.target_session, &list, projects, roots, approved)?;
     if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(unavailable(&cwd)); }
@@ -762,7 +763,10 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
             let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles".to_owned())?;
             if !programs.iter().any(|p| p.id == *program && spawnable(p)) { return Err("El programa ya no está disponible".into()); }
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible".into()); }
-            let id = launch::start(term, program, cwd, "Asistente", launch)?;
+            let mut launch = launch.clone();
+            launch.shared_cargo_target = launch.shared_cargo_target
+                && crate::terminal::worktree_target::for_checkout(std::path::Path::new(cwd)).is_some();
+            let id = launch::start(term, program, cwd, "Asistente", &launch)?;
             Ok(Done { message: "Agente iniciado.".into(), spawned: Some(id) })
         }
         Plan::Key { hosted_id, owner, bytes, expect } => {

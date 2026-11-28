@@ -635,7 +635,7 @@ fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
 // ---------- the launch choice of Gentle Shell: provider, profile, model and effort ----------
 
 fn asked(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
-    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned) }
+    crate::terminal::protocol::LaunchOptions { model: model.map(str::to_owned), effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), ..Default::default() }
 }
 
 /// A Gentle Shell request with two saved profiles and three models, `opus-sonnet-deepseek` being what is recommended.

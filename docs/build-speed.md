@@ -48,7 +48,20 @@ Otros hallazgos:
 | Un solo comando de verificación y compilación con su entorno | `scripts/verify.mjs quick\|full\|build`, `.aether/project.json` | Fija `TEMP` junto al checkout, así la suite no falla por la ubicación del temporal, y comparte `rust-lld`, `sccache` y el semáforo en `build`. |
 | Semáforo de compilación entre procesos | `scripts/verify.mjs` y `crates/aether-worktrees/src/semaphore.rs` | Limita a 1 compilación/verificación concurrente por defecto con espera visible en `stderr`, sin perder `sccache`. |
 
-### Por qué `sccache` y no un `target` compartido
+### Misiones de Aether: `target` compartido automático
+
+Al abrir un agente con `dispatch_mission`, `resolve_worktree_conflicts` o `start_agent` en un worktree enlazado,
+Aether usa por defecto `<repositorio>.aether-target`, junto al checkout principal. Los worktrees del mismo
+repositorio reutilizan la carpeta. El host solo cambia el entorno del agente nuevo: conserva un
+`CARGO_TARGET_DIR` ya definido y no modifica `~/.cargo/config.toml`. Los arranques normales de Radar no cambian.
+La detección requiere un checkout principal con su directorio `.git` local. Si queda un host de terminales de una
+compilación anterior con sesiones abiertas, ciérralas antes de pedir un nuevo arranque con el `target` compartido.
+
+El encargo recuerda qué comprobaciones usar en este repositorio: `node scripts/verify.mjs quick` durante el trabajo
+y `node scripts/verify.mjs full` antes de integrar. Cargo puede hacer esperar a otro worktree mientras usa el
+`target` compartido; las ejecuciones manuales sin `CARGO_TARGET_DIR` conservan el flujo de `sccache` descrito abajo.
+
+### Comparación: `sccache` y un `target` compartido
 
 Un `CARGO_TARGET_DIR` (o `build.build-dir`) común a todos los worktrees también comparte las dependencias, pero Cargo
 bloquea ese directorio durante toda la compilación: dos worktrees compilando a la vez se esperan uno al otro
