@@ -44,6 +44,10 @@ pub(crate) struct View {
 pub(crate) struct GentleChoice {
     /// The saved profiles, as the launch validates them.
     pub profiles: Vec<crate::terminal::gentle_profiles::ProfileInfo>,
+    /// The providers each of `profiles` observably uses, in the same order: `claude`, `codex`, `agy`, `deepseek` or
+    /// another provider's own prefix, read from the models of its roles and never from its name. None where no model
+    /// says: the profile is then offered as one without an identified provider.
+    pub providers: Vec<Vec<String>>,
     /// The levels each of `View::models` accepts, in the same order; none where the catalog confirms none.
     pub efforts: Vec<Vec<String>>,
     /// What the request itself asked for (« (solicitado)»): the preselection where it asked for something.
@@ -256,6 +260,7 @@ impl Aether {
                     profile: profile.map(|p| p.name.clone()),
                 },
                 recommended: recommended.unwrap_or_default(),
+                providers: self.observed_providers(&profiles),
                 profiles,
             })
         } else { None };

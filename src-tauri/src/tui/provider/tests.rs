@@ -647,6 +647,7 @@ fn gentle_view(asked: crate::terminal::protocol::LaunchOptions, note: Option<&st
         preferred: asked.model.clone(), catalog_available: true, note: note.map(str::to_owned),
         gentle: Some(crate::aether::GentleLaunchChoice {
             profiles: vec![profile("deepseek-only", "deepseek/deepseek-v4-pro", "high"), profile("opus-sonnet-deepseek", "claude-bridge/claude-opus-5-5", "medium")],
+            providers: vec![levels(&["deepseek"]), levels(&["claude", "deepseek"])],
             efforts: vec![levels(&["low", "medium", "high"]), levels(&["low", "medium", "high"]), levels(&["high", "max"])],
             asked,
             recommended: crate::assistant::actions::launch::Recommended {

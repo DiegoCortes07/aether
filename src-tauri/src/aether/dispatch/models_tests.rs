@@ -238,3 +238,23 @@ fn every_offered_model_and_effort_is_one_the_launch_accepts() {
     assert!(choices("agy").iter().all(|(_, efforts)| efforts.is_empty()));
     assert!(choices("opencode").is_empty() && choices("shell").is_empty());
 }
+
+#[test]
+fn the_providers_of_a_profile_are_read_from_the_models_of_its_roles_and_never_from_its_name() {
+    use super::models::observed_providers;
+    let models = |list: &[&str]| list.iter().map(|m| (*m).to_owned()).collect::<Vec<_>>();
+    let saved = |name: &str, orchestrator: Option<&str>, worker: Option<&str>| ProfileInfo {
+        name: name.into(), orchestrator_model: orchestrator.map(str::to_owned), orchestrator_thinking: None, worker_model: worker.map(str::to_owned), active: false,
+    };
+    // The orchestrator first, then the worker, then every other role; each provider once.
+    let mixed = saved("opus-sonnet-deepseek", Some("claude-bridge/claude-opus-5-5"), Some("claude-bridge/claude-sonnet-5-5"));
+    let roles = models(&["claude-bridge/claude-opus-5-5", "deepseek/deepseek-flash", "openai-codex/gpt-6.1-terra", "antigravity-bridge/gemini-4-neon"]);
+    assert_eq!(observed_providers(&mixed, &roles), ["claude", "deepseek", "codex", "agy"]);
+    assert_eq!(observed_providers(&mixed, &[]), ["claude"], "without its file only the orchestrator and the worker say");
+    // A name that looks like a provider says nothing: only the models do.
+    assert!(observed_providers(&saved("claude-codex-mix", None, None), &[]).is_empty());
+    assert_eq!(observed_providers(&saved("claude-only", Some("deepseek/deepseek-v4-pro"), None), &[]), ["deepseek"]);
+    // A provider AETHER has no agent for keeps its own prefix; a bare model id is read as what it is; anything else says none.
+    assert_eq!(observed_providers(&saved("cheap", Some("OpenRouter/beam-free"), Some("opencode/beam-free")), &[]), ["openrouter", "opencode"]);
+    assert_eq!(observed_providers(&saved("bare", Some("gpt-6.2-sol"), Some("claude-opus-5-5")), &models(&["gemini-4-neon", "mystery", "/x", " "])), ["codex", "claude", "agy"]);
+}

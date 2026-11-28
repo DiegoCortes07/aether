@@ -168,6 +168,42 @@ pub fn profile_providers(profile: &ProfileInfo) -> Vec<Agent> {
     out
 }
 
+/// What stands for the provider that serves `model` in the launch choice's provider step: the agent family of a known
+/// provider (`claude`, `codex`, `agy`, `deepseek`), else the id's own `provider/` prefix, in lower case. `None` for an id
+/// that names no provider.
+fn provider_key(model: &str) -> Option<String> {
+    let key = |agent: Agent| match agent {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+        Agent::Agy => "agy",
+        Agent::Deepseek => "deepseek",
+        Agent::Opencode => "opencode",
+    };
+    match model.trim().split_once('/') {
+        Some((prefix, _)) => {
+            let prefix = prefix.trim();
+            if prefix.is_empty() { return None; }
+            Some(crate::pi_session::agent_for_provider(prefix).map_or_else(|| prefix.to_ascii_lowercase(), |agent| key(agent).to_owned()))
+        }
+        None => crate::pi_session::agent_for_model(model).map(|agent| key(agent).to_owned()),
+    }
+}
+
+/// The providers a profile OBSERVABLY uses, each once and the orchestrator's first: read from the models it gives its
+/// roles (`roles`: `gentle_profiles::role_models`, empty when its file could not be read) and from its orchestrator and
+/// worker. Never from its name, unlike [`profile_providers`], which the quota routing keeps: a profile whose models say
+/// nothing has no provider here, whatever it is called.
+pub fn observed_providers(profile: &ProfileInfo, roles: &[String]) -> Vec<String> {
+    let own = [profile.orchestrator_model.as_deref(), profile.worker_model.as_deref()].into_iter().flatten();
+    let mut out: Vec<String> = Vec::new();
+    for key in own.chain(roles.iter().map(String::as_str)).filter_map(provider_key) {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 fn provider_label(agent: Agent) -> &'static str {
     match agent {
         Agent::Claude => "Claude",

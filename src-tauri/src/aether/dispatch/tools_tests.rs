@@ -2219,6 +2219,9 @@ fn a_gentle_shell_launch_carries_the_recommendation_recommend_agent_gives_for_it
     // What the request itself asked for, the saved profiles and the levels of each model are there to choose among.
     assert_eq!(gentle.asked, options(Some("antigravity/gemini-4-neon"), None, None));
     assert_eq!(gentle.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["deepseek-only", "opus-sonnet-deepseek"]);
+    // Each profile with the providers its own models say (here only its orchestrator's: no profile file is read in tests),
+    // never the ones its name suggests.
+    assert_eq!(gentle.providers, [vec!["deepseek".to_owned()], vec!["claude".to_owned()]]);
     assert_eq!(gentle.efforts.len(), view.models.len());
     assert!(gentle.efforts.iter().all(|levels| levels.iter().any(|l| l == "medium")), "{:?}", gentle.efforts);
     assert!(r.host.launches.lock().unwrap().is_empty() && !r.t.root.join("proj-worktrees").exists(), "choosing starts nothing");
