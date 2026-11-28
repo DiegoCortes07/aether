@@ -9,6 +9,11 @@ impl Sources {
     pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() }
     /// A single tool result was cut in its middle (`context::tool_text`) before it reached the model.
     pub(super) fn clipped(&mut self) { self.clipped = true; }
+    /// The rows of calls run apart (the turn's reads before its first step, `prefetch`), in their order, as if run here.
+    pub(super) fn absorb(&mut self, other: Sources) {
+        for row in other.rows { self.push(row); }
+        self.clipped |= other.clipped;
+    }
     fn push(&mut self, row: String) {
         if self.rows.len() < super::MAX_STEPS * 3 && !self.rows.contains(&row) { self.rows.push(row); }
     }

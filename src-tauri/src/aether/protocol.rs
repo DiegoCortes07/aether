@@ -96,8 +96,44 @@ pub fn parse_reply(response: &str) -> Reply {
     let payload = crate::assistant::json_payload(response);
     match serde_json::from_str::<Reply>(payload) {
         Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty() => r,
-        _ => Reply { say: response.trim().to_owned(), ..Reply::default() },
+        // A broken envelope whose say reads cleanly gives that say, never the JSON around it; any other reply is still
+        // what the model wanted to say, whole.
+        _ => Reply { say: broken_envelope(response).then(|| lenient_say(response)).flatten().unwrap_or_else(|| response.trim().to_owned()), ..Reply::default() },
     }
+}
+
+/// A reply that cannot be the answer as it stands (odd/tasks/aether-haiku-latency-live-detection.md S6): the envelope
+/// started but is not valid JSON (DeepSeek, 2026-11-28: a call object missing its `}`), or the same bare token on every
+/// line (Haiku through `anthropic-api`: six lines of `_call_placeholder`). The step is asked once more.
+pub fn unusable_reply(response: &str) -> bool {
+    if broken_envelope(response) { return true; }
+    // An envelope with nothing in it (DeepSeek, 2026-11-28: `{"say":""}`).
+    if let Ok(r) = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)) {
+        if first_key(response).is_some() && r.say.trim().is_empty() && r.calls.is_empty() && r.tasks.is_empty() { return true; }
+    }
+    let lines: Vec<&str> = response.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.len() >= 2 && lines.iter().all(|l| *l == lines[0] && !l.contains(char::is_whitespace) && l.chars().count() <= 60)
+}
+
+/// An object that opens with a key of the envelope (`say`, `calls`, `options`, `tasks`) and does not parse.
+fn broken_envelope(response: &str) -> bool {
+    first_key(response).is_some_and(|key| ["say", "calls", "options", "tasks"].contains(&key))
+        && serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).is_err()
+}
+
+/// The text of the `"say"` string of a broken envelope, read as a JSON string up to its closing quote.
+fn lenient_say(response: &str) -> Option<String> {
+    let at = response.find("\"say\"")? + "\"say\"".len();
+    let rest = response[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut escaped = false;
+    let end = rest.char_indices().find(|(_, c)| {
+        let close = *c == '"' && !escaped;
+        escaped = *c == '\\' && !escaped;
+        close
+    })?.0;
+    // A raw line break or tab inside the string is what made the envelope invalid (DeepSeek, 2026-11-28): read it as one.
+    let body = rest[..end].replace('\r', "").replace('\n', "\\n").replace('\t', "\\t");
+    serde_json::from_str::<String>(&format!("\"{body}\"")).ok().filter(|s| !s.trim().is_empty())
 }
 
 /// DeepSeek's native tool-call markup (odd/tasks/aether-staff-dsml-tui-selection.md S6). It is never something to show,
@@ -439,9 +475,11 @@ mod tests {
     fn a_single_envelope_and_a_reply_that_is_not_one_are_read_as_before() {
         assert_eq!(parse_reply("antes {\"say\":\"Hola\",\"calls\":[]} después").say, "Hola");
         // Not the JSON we asked for: still what the model wanted to say, whole.
-        for raw in ["{\"say\":\"cortado", "usa {x} y {y} tal cual", "{\"say\":\"Línea.\n\nOtra.\"}"] {
+        for raw in ["{\"say\":\"cortado", "usa {x} y {y} tal cual"] {
             assert_eq!(parse_reply(raw).say, raw, "{raw}");
         }
+        // A say with raw line breaks (invalid JSON only because of them) is its text, never the JSON around it (S6).
+        assert_eq!(parse_reply("{\"say\":\"Línea.\n\nOtra.\"}").say, "Línea.\n\nOtra.");
     }
 
     #[test]

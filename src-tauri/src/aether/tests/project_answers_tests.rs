@@ -238,6 +238,7 @@ fn an_implementation_question_reads_the_code_even_when_world_or_the_rules_alread
         "«¿cómo funcionan los frenos, los permisos o la auditoría de AETHER?»",
         "name where it lives (functions, constants, tables, files, the exact phrases the code checks)",
         "Search distinctive names first",
+        "A document read this turn (README, docs) that explains the mechanism and names where it lives is enough",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
     }

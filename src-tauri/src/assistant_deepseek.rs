@@ -181,6 +181,13 @@ pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Val
     body
 }
 
+/// JSON mode content opens as an object (after an optional code fence); anything else is not what JSON mode promised.
+fn starts_as_object(content: &str) -> bool {
+    let t = content.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
+    t.trim_start().starts_with('{')
+}
+
 /// Internal error distinguishing DeepSeek JSON-mode empty content (retryable once per DeepSeek docs) from fatal errors.
 enum EmptyContent { Empty, Err(AssistantError) }
 
@@ -334,6 +341,8 @@ impl DeepseekProvider {
             body["stream"] = true.into();
             body["stream_options"] = json!({"include_usage":true});
         }
+        // JSON mode promises an object: content that does not even start as one is no answer (S6: a fragment from mid-sentence).
+        let json_mode = body.get("response_format").is_some();
         let body = body.to_string();
         let request_body_bytes = body.len();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
@@ -390,6 +399,7 @@ impl DeepseekProvider {
         let ts = crate::deepseek_balance::now_ms();
         self.spend.record(&self.model, ts, usage, Some(diagnostics));
         self.spend.usage.record(self.name(), &self.model, ts, diagnostics.usage);
+        if json_mode && !starts_as_object(&response) { return Err(invalid()); }
         Ok(ProviderReply { response, model: self.model.clone(), usage: Some(diagnostics.usage) })
     }
 }
@@ -538,7 +548,7 @@ mod tests {
 
     #[test]
     fn rejected_or_malformed_responses_never_replace_diagnostics_or_change_spend() {
-        let server = serve(200, vec![], answer("ok"), 0);
+        let server = serve(200, vec![], answer(r#"{"say":"ok"}"#), 0);
         let (p, spend) = provider(&server);
         run(&p, PROMPT).unwrap();
         let before = serde_json::to_value(spend.snapshot(0)).unwrap();
@@ -918,6 +928,31 @@ mod tests {
         let reply = run(&p, PROMPT).unwrap();
         assert_eq!(reply.response, r#"{"say":"ok"}"#);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "must retry once after empty JSON-mode content");
+    }
+
+    /// odd/tasks/aether-haiku-latency-live-detection.md S6: JSON mode content that does not open as an object (a fragment
+    /// from mid-sentence) is not an answer: the turn asks again. Outside JSON mode prose stays an answer.
+    #[test]
+    fn json_mode_content_that_is_not_an_object_is_invalid_and_prose_outside_it_is_kept() {
+        let serve = |content: &'static str| {
+            let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", http.server_addr().to_ip().unwrap());
+            std::thread::spawn(move || {
+                for mut rq in http.incoming_requests() {
+                    let mut text = String::new();
+                    let _ = std::io::Read::read_to_string(rq.as_reader(), &mut text);
+                    let body = serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":content}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}).to_string();
+                    let mut resp = tiny_http::Response::from_string(body).with_status_code(200);
+                    resp.add_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+                    let _ = rq.respond(resp);
+                }
+            });
+            DeepseekProvider::with_base(&base, key(), Arc::new(SpendLog::new()))
+        };
+        let fragment = "[[bin]]` deben estar en la parte de `src-tauri` que no entra en el fragmento leído.";
+        assert_eq!(run(&serve(fragment), PROMPT).unwrap_err().code, "invalid");
+        assert_eq!(run(&serve("```json\n{\"say\":\"ok\"}\n```"), PROMPT).unwrap().response, "```json\n{\"say\":\"ok\"}\n```", "a fenced object is one");
+        assert_eq!(run(&serve(fragment), "¿cómo vamos?").unwrap().response, fragment, "no JSON mode: prose is an answer");
     }
 
     #[test]

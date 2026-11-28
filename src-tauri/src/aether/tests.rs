@@ -2180,6 +2180,8 @@ fn an_answer_that_announces_no_launch_or_asks_the_user_ends_the_turn_as_before()
         "El agente de Claude Code ya terminó el encargo que le diste.",
         "¿Qué tarea quieres que haga el agente?",
         "Puedo encargar el arreglo a Claude Code: ¿lo lanzo en una misión aislada?",
+        // What the agent did (a preterite), not what AETHER will do (S6: once asked for a launch that nobody wanted).
+        "La sesión arrancó hace unos segundos con el encargo de leer el proveedor de Claude Code y lanzó un Read.",
     ] {
         let r = rig(&[&serde_json::json!({"say": say}).to_string()], none());
         assert_eq!(r.aether.say("¿cómo va todo?").unwrap().reply, say);
@@ -6385,6 +6387,98 @@ fn only_one_fresh_try_per_turn_and_none_once_a_tool_returned() {
     let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
     assert_eq!(p.prompts.lock().unwrap().len(), 3, "no second fresh try after the read");
     assert!(reply.starts_with("Me quedé sin tiempo antes de concluir.") && reply.contains("read_file"), "{reply}");
+}
+
+/// odd/tasks/aether-haiku-latency-live-detection.md S6: what the question names is read before the first model step,
+/// through the same guarded dispatch (sources, audit), so a question about a named file can be answered in one call.
+#[test]
+fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_them_as_sources() {
+    let r = rig(&[r#"{"say":"Declara aether-tui."}"#], none());
+    std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+    std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), "[package]\nname = \"radar\"\n# BINARIO-UNICO aether-tui\n").unwrap();
+    let readme: String = (1..=400).map(|n| format!("línea {n:03} del README con texto de relleno suficiente\n")).collect();
+    std::fs::write(r.folder.join("README.md"), &readme).unwrap();
+    r.aether.set_prefetch(true);
+    let reply = r.aether.say("¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?").unwrap().reply;
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1, "answered on the first step");
+    let first = &prompts[0];
+    assert!(first.contains("[0.1] read_file -> ") && first.contains("BINARIO-UNICO aether-tui"), "the named file: {first}");
+    assert!(first.contains("línea 001 del README") && first.contains("[0.2] read_file -> "), "then the README");
+    assert!(first.contains("línea 260 del README"), "its later pages too, up to three");
+    assert!(first.contains("Radar ran the calls above for your question before your first step"));
+    assert!(reply.contains("read_file"), "the reads are sources of the answer: {reply}");
+    // Off (the default of these tests): the first step starts with no results, as before.
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    std::fs::write(r.folder.join("README.md"), "# App\n").unwrap();
+    r.aether.say("¿Cómo funcionan los frenos de seguridad del asistente?").unwrap();
+    assert!(!r.prompts()[0].contains("[0.1]"));
+}
+
+/// S6: a broken envelope or a line of placeholders is not an answer: the step is asked once more; a second broken
+/// envelope gives its say, never raw JSON; a second line of placeholders is no answer at all.
+#[test]
+fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
+    let broken = r#"{"say":"Casi todo está atado: falta \"una\" guarda.","calls":[{"tool":"search","args":{"pattern":"x"},{"tool":"read_file"}]}"#;
+    assert!(protocol::unusable_reply(broken));
+    assert_eq!(protocol::parse_reply(broken).say, "Casi todo está atado: falta \"una\" guarda.");
+    assert!(protocol::unusable_reply("_call_placeholder\n\n_call_placeholder\n_call_placeholder"));
+    for fine in [r#"{"say":"ok"}"#, "Una respuesta en prosa.", "sí\n", "{\"command\":1", r#"{"say":"","calls":[{"tool":"git_status","args":{}}]}"#] { assert!(!protocol::unusable_reply(fine), "{fine}"); }
+    assert!(protocol::unusable_reply(r#"{"say":""}"#), "an envelope with nothing in it");
+    let raw_lines = "{\"say\":\"El agente no hace cambios.\n\n- Su encargo: leer.\tFin\"}";
+    assert!(protocol::unusable_reply(raw_lines));
+    assert_eq!(protocol::parse_reply(raw_lines).say, "El agente no hace cambios.\n\n- Su encargo: leer.\tFin", "a raw line break inside the say is read as one");
+
+    let placeholders = "_call_placeholder\n\n_call_placeholder";
+    let r = rig(&[placeholders, r#"{"say":"La librería es rlib."}"#], none());
+    assert_eq!(r.aether.say("¿por qué rlib?").unwrap().reply, "La librería es rlib.");
+    assert_eq!(r.prompts().len(), 2);
+    let r = rig(&[broken, broken], none());
+    let reply = r.aether.say("¿cómo funcionan los frenos?").unwrap().reply;
+    assert!(reply.starts_with("Casi todo está atado") && !reply.contains("\"calls\""), "{reply}");
+    let r = rig(&[placeholders, placeholders], none());
+    let reply = r.aether.say("¿por qué rlib?").unwrap().reply;
+    assert!(!reply.contains("_call_placeholder") && reply.starts_with("No pude pensar ahora"), "{reply}");
+}
+
+/// S6: a question that has only read gets its answer once its reading budget is spent; a request to do something, or a
+/// turn that acted, is never cut by it.
+#[test]
+fn a_question_answers_once_its_reading_budget_is_spent_and_a_request_is_never_cut() {
+    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let r = rig(&[read, r#"{"say":"Respuesta con lo leído.","calls":[{"tool":"list_workspaces","args":{}}]}"#, r#"{"say":"no debe llegar"}"#], none());
+    assert!(r.aether.say("¿cómo funcionan los frenos?").unwrap().reply.starts_with("Respuesta con lo leído."));
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "one reading step, then the answer: its calls no longer run");
+    assert!(prompts[1].contains("These are all the tool steps you get"), "{}", prompts[1]);
+    // Not a question: the steps it needs.
+    let r = rig(&[read, read, r#"{"say":"Hecho."}"#], none());
+    r.aether.say("revisa los espacios de trabajo").unwrap();
+    assert_eq!(r.prompts().len(), 3);
+    TEST_READING_BUDGET.with(|b| b.set(None));
+    // With the real budget a quick turn is untouched.
+    let r = rig(&[read, read, r#"{"say":"Hecho."}"#], none());
+    r.aether.say("¿qué espacios hay?").unwrap();
+    assert_eq!(r.prompts().len(), 3);
+}
+
+/// S6: a final reply that only announces work is a progress note: the model is asked once more; a second one stands.
+#[test]
+fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands() {
+    let r = rig(&[r#"{"say":"Voy a leer lo que ya tengo y cerrar la respuesta."}"#, r#"{"say":"Corren separados para sobrevivir al cierre de la TUI."}"#], none());
+    let reply = r.aether.say("¿por qué corren separados?").unwrap().reply;
+    assert_eq!(reply, "Corren separados para sobrevivir al cierre de la TUI.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Your last reply only announced what you would do and called nothing"), "{}", prompts[1]);
+    let r = rig(&[r#"{"say":"Voy a revisar el código."}"#, r#"{"say":"Voy a revisar el código ahora."}"#, r#"{"say":"no debe llegar"}"#], none());
+    assert_eq!(r.aether.say("¿cómo funciona?").unwrap().reply, "Voy a revisar el código ahora.", "asked once, not in a loop");
+    // An answer is not an announcement, nor a question to the user.
+    let r = rig(&[r#"{"say":"El host sobrevive al cierre: voy a explicarte por qué en detalle si quieres. Corre aparte y guarda las ConPTY, así una compilación sigue. Es el diseño desde la T6 y no depende de la TUI para nada de su ciclo de vida, que es independiente por completo y se documenta en docs/terminal-host.md con detalle, incluyendo cómo se reemplaza sin caídas y cómo se reconecta el cliente cuando vuelve, además de cómo se autentica la tubería local con el SID del usuario y por qué eso evita que otro usuario de la máquina se conecte a tus terminales, y finalmente cómo se limita el tamaño de los mensajes."}"#], none());
+    assert!(r.aether.say("¿por qué?").unwrap().reply.starts_with("El host sobrevive"));
+    assert!(announces_work("Voy a leer lo que ya tengo y cerrar la respuesta."));
+    assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
 #[test]

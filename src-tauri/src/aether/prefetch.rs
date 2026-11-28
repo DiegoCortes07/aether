@@ -1,0 +1,250 @@
+//! The read-only calls a turn runs before its first model step (odd/tasks/aether-haiku-latency-live-detection.md S6).
+//!
+//! Every model step is a whole model call; a step spent only asking for the file the user named, or for the git state
+//! every agent question needs, costs the user seconds for what Radar can tell from the question itself. These seeds go
+//! through the same dispatch as the model's own calls (guards, masking, audit, sources), only inside a resolved code
+//! target, and their results reach the first step as if the model had asked for them. They are a head start, never the
+//! limit: the model still asks for whatever else it needs.
+use super::{Call, CodeTarget, TurnTarget};
+use crate::model::{Agent, AgentEvent};
+use serde_json::json;
+use std::path::Path;
+
+/// Files read for a question that names them; searches for one that names distinctive things but no file.
+const MAX_FILES: usize = 3;
+const MAX_SEARCHES: usize = 2;
+/// File kinds a question names when it means a file of the project.
+const EXTENSIONS: [&str; 18] = ["rs", "toml", "md", "json", "ts", "tsx", "js", "mjs", "cjs", "py", "go", "yml", "yaml", "lock", "txt", "css", "html", "sh"];
+
+/// The words of `user` with the punctuation around a name taken off (`src-tauri/Cargo.toml?` → `src-tauri/Cargo.toml`).
+fn words(user: &str) -> impl Iterator<Item = &str> {
+    user.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '«' | '»' | '(' | ')' | ',' | ';' | '¿' | '?' | '¡' | '!'))
+        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | ':' | '[' | ']' | '{' | '}')))
+        .filter(|w| !w.is_empty())
+}
+
+/// A relative file path the question names, as written (`/` or `\`, a known extension, no way out of the folder).
+fn file_word(word: &str) -> Option<String> {
+    let path = word.replace('\\', "/");
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
+    let relative = !path.starts_with('/') && !path.contains(':') && !path.split('/').any(|part| part == "..");
+    (EXTENSIONS.contains(&ext.as_str()) && relative && path.len() <= 200).then_some(path)
+}
+
+/// A name worth searching for: an identifier, a binary or a flag (`aether-observer`, `--terminal-host`, `crate-type`),
+/// never a plain word.
+fn name_word(word: &str) -> Option<&str> {
+    let name = word.trim_start_matches('-');
+    let distinctive = name.contains(['-', '_']) && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    (distinctive && (6..=60).contains(&name.chars().count()) && file_word(word).is_none()).then_some(word)
+}
+
+/// Too short to be a question about the project (a greeting, a thanks, a yes).
+fn greeting(user: &str) -> bool { words(user).count() < 4 }
+
+fn asks_why(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    lower.contains("por qué") || lower.contains("por que") || lower.contains("porqué") || lower.contains(" why")
+}
+
+/// About an agent's work: what it does, why, how, how much is left.
+fn asks_about_an_agent(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"))
+        || ["está haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace"].iter().any(|p| lower.contains(p))
+}
+
+/// The seeds of a turn: nothing unless the code target is resolved to one folder that exists. For a question about an
+/// agent's work, the index of the session observed last in that folder too: every such answer reads it first.
+pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> Vec<Call> {
+    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return Vec::new() };
+    let mut out = seeds_in(user, folder);
+    if asks_about_an_agent(user) && folder.is_dir() {
+        if let Some(index) = agent_session(events, folder) {
+            // Its index (prompts, tools, reports) and the end of its text: what the agent is doing now.
+            let mut tail = index.clone();
+            tail.args["view"] = json!("text");
+            tail.args["tail"] = json!(true);
+            tail.args["pageChars"] = json!(6000);
+            out.push(index);
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// `session_read` of the index of the session whose event in `folder` is the newest, from the store that keeps it.
+pub(super) fn agent_session(events: &[AgentEvent], folder: &Path) -> Option<Call> {
+    let key = crate::claude_origin::project_key(&folder.to_string_lossy());
+    let last = events.iter().filter(|e| e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str())).max_by_key(|e| e.ts)?;
+    let source = match (last.source.as_deref(), last.agent) {
+        (Some("gentle-shell" | "pi"), _) => "pi",
+        (Some(other), _) if matches!(other, "claude" | "codex" | "agy" | "opencode") => other,
+        (_, Agent::Claude) => "claude",
+        (_, Agent::Codex) => "codex",
+        (_, Agent::Agy) => "agy",
+        (_, Agent::Opencode) => "opencode",
+        _ => return None,
+    };
+    Some(Call { tool: "session_read".into(), args: json!({"source": source, "sessionId": last.session_id, "view": "index"}) })
+}
+
+/// Pages of one seeded read: the README of a project fits in a few.
+pub(super) const MAX_PAGES: usize = 3;
+const READMES: [&str; 3] = ["README.md", "Readme.md", "readme.md"];
+
+/// The next page of a seeded `read_file` whose result was cut (`…[recortado] … "offset": N`), as the model would ask.
+pub(super) fn next_page(call: &Call, text: &str) -> Option<Call> {
+    if call.tool != "read_file" { return None; }
+    let rest = &text[text.rfind("[recortado]")?..];
+    let after = &rest[rest.find("offset")? + "offset".len()..];
+    let digits: String = after.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    let offset: u64 = digits.parse().ok().filter(|n| *n > 0)?;
+    let mut args = call.args.clone();
+    args["offset"] = json!(offset);
+    Some(Call { tool: call.tool.clone(), args })
+}
+
+pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
+    if !folder.is_dir() { return Vec::new(); }
+    let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
+    let root = folder.to_string_lossy().into_owned();
+    let mut files: Vec<String> = Vec::new();
+    for path in words(user).filter_map(file_word) {
+        if files.len() < MAX_FILES && !files.contains(&path) && folder.join(&path).is_file() { files.push(path); }
+    }
+    let mut out: Vec<Call> = files.iter().map(|path| call("read_file", json!({"folder": root, "path": path}))).collect();
+    // A question about the project (not about an agent's work) starts from the project's own overview, as anyone new to it would.
+    if !asks_about_an_agent(user) && !greeting(user) {
+        if let Some(readme) = READMES.iter().find(|name| folder.join(name).is_file() && !files.iter().any(|f| f.eq_ignore_ascii_case(name))) {
+            out.push(call("read_file", json!({"folder": root, "path": readme})));
+        }
+    }
+    if asks_why(user) && !files.is_empty() {
+        // With each message's body: the reason a change was made is usually written there.
+        let mut args = vec!["log".to_owned(), "-n".into(), "8".into(), "--format=%h %ad %s%n%b".into(), "--date=short".into(), "--".into()];
+        args.extend(files.iter().cloned());
+        out.push(call("git", json!({"folder": root, "args": args})));
+    }
+    if files.is_empty() {
+        let mut names: Vec<&str> = Vec::new();
+        for name in words(user).filter_map(name_word) {
+            if names.len() < MAX_SEARCHES && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) { names.push(name); }
+        }
+        out.extend(names.into_iter().map(|name| call("search", json!({"folder": root, "pattern": name}))));
+    }
+    if asks_about_an_agent(user) {
+        // `status --short --branch`, not the git_status tool: the same branch and dirty files in a tenth of the time (the
+        // tool also resolves upstreams and worktrees, about two seconds on Windows).
+        out.push(call("git", json!({"folder": root, "args": ["status", "--short", "--branch"]})));
+        out.push(call("git", json!({"folder": root, "args": ["log", "-n", "5", "--stat"]})));
+        out.push(call("git", json!({"folder": root, "args": ["diff", "--stat"]})));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("aether-prefetch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src-tauri")).unwrap();
+        std::fs::write(dir.join("src-tauri").join("Cargo.toml"), "[package]\n").unwrap();
+        dir
+    }
+    fn shape(calls: &[Call]) -> Vec<String> {
+        calls.iter().map(|c| format!("{} {}", c.tool, c.args.get("path").or(c.args.get("pattern")).or(c.args.get("args")).map(|v| v.to_string()).unwrap_or_default())).collect()
+    }
+
+    #[test]
+    fn a_file_the_question_names_is_read_and_a_why_question_gets_its_history() {
+        let dir = repo();
+        let calls = seeds_in("¿Por qué [profile.dev] en src-tauri/Cargo.toml usa debug = \"line-tables-only\"?", &dir);
+        assert_eq!(shape(&calls), [
+            r#"read_file "src-tauri/Cargo.toml""#.to_owned(),
+            r#"git ["log","-n","8","--format=%h %ad %s%n%b","--date=short","--","src-tauri/Cargo.toml"]"#.to_owned(),
+        ]);
+        assert!(calls.iter().all(|c| c.args["folder"] == dir.to_string_lossy().as_ref()));
+        let what = seeds_in("¿Cuáles son los binarios definidos en src-tauri/Cargo.toml?", &dir);
+        assert_eq!(shape(&what), [r#"read_file "src-tauri/Cargo.toml""#]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_or_points_outside_is_never_read() {
+        let dir = repo();
+        for user in ["lee docs/nada.md", "lee ../secreto.toml", "lee C:/Users/x/.ssh/config.toml", "lee /etc/conf.toml"] {
+            assert!(seeds_in(user, &dir).iter().all(|c| c.tool != "read_file"), "{user}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn distinctive_names_are_searched_when_no_file_is_named_and_plain_words_never() {
+        let dir = repo();
+        let calls = seeds_in("¿Por qué el observador (aether-observer) y el host de terminales (--terminal-host) corren separados del cliente aether-tui?", &dir);
+        assert_eq!(shape(&calls), [r#"search "aether-observer""#, r#"search "--terminal-host""#], "at most two");
+        assert!(seeds_in("¿Cómo funcionan los frenos de seguridad, permisos y auditoría de acciones del asistente AETHER?", &dir).is_empty());
+        assert!(seeds_in("hola", &dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_project_question_starts_from_the_readme_and_an_agent_question_or_a_greeting_does_not() {
+        let dir = repo();
+        std::fs::write(dir.join("README.md"), "# App\n").unwrap();
+        let calls = seeds_in("¿Cómo funcionan los frenos de seguridad, permisos y auditoría de acciones del asistente AETHER?", &dir);
+        assert_eq!(shape(&calls), [r#"read_file "README.md""#]);
+        let both = seeds_in("¿Cuáles son los binarios definidos en src-tauri/Cargo.toml?", &dir);
+        assert_eq!(shape(&both), [r#"read_file "src-tauri/Cargo.toml""#, r#"read_file "README.md""#], "the named file first");
+        assert!(seeds_in("lee README.md por favor ahora", &dir).iter().filter(|c| c.args["path"] == "README.md").count() == 1, "never twice");
+        assert!(seeds_in("hola, ¿qué tal?", &dir).is_empty());
+        assert!(shape(&seeds_in("¿Qué está haciendo ahora mismo el agente activo?", &dir)).iter().all(|s| !s.contains("README")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cut_read_goes_on_to_the_offset_it_names_and_a_whole_one_stops() {
+        let read = Call { tool: "read_file".into(), args: json!({"folder": "C:/p", "path": "README.md"}) };
+        let cut = "[líneas 1–40 de 181 · caracteres 0–4075 de 12000]\ntexto\n…[recortado] Quedan 7925 caracteres: llama otra vez a read_file con \"offset\": 4075 para seguir leyendo.";
+        let next = next_page(&read, cut).unwrap();
+        assert_eq!(next.args, json!({"folder": "C:/p", "path": "README.md", "offset": 4075}));
+        // Inside a JSON envelope the quotes are escaped; the offset is still found.
+        assert_eq!(next_page(&read, &serde_json::to_string(cut).unwrap()).unwrap().args["offset"], 4075);
+        assert!(next_page(&read, "# App\n").is_none());
+        assert!(next_page(&Call { tool: "search".into(), args: json!({}) }, cut).is_none());
+    }
+
+    #[test]
+    fn an_agent_question_gets_the_git_state_every_agent_answer_triangulates_with() {
+        let dir = repo();
+        let calls = seeds_in("¿Qué está haciendo ahora mismo el agente activo y en qué archivos está trabajando?", &dir);
+        assert_eq!(shape(&calls), [
+            r#"git ["status","--short","--branch"]"#.to_owned(), r#"git ["log","-n","5","--stat"]"#.to_owned(), r#"git ["diff","--stat"]"#.to_owned(),
+        ]);
+        assert!(seeds_in("¿qué hace el agente?", &dir.join("missing")).is_empty(), "no folder, no seeds");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_session_read_first_is_the_newest_observed_in_the_folder_from_its_own_store() {
+        let event = |agent: Agent, source: Option<&str>, id: &str, project: &str, ts: u64| {
+            let mut e = AgentEvent::new(agent, id, ts, crate::model::Kind::Message);
+            e.project = Some(project.into());
+            e.source = source.map(str::to_owned);
+            e
+        };
+        let folder = Path::new("C:\\Users\\u\\Aether");
+        let events = vec![
+            event(Agent::Claude, None, "old", "C:/Users/u/Aether", 1),
+            event(Agent::Claude, Some("gentle-shell"), "gentle", "c:\\users\\u\\aether\\", 5),
+            event(Agent::Codex, None, "elsewhere", "C:/other", 9),
+        ];
+        let read = agent_session(&events, folder).unwrap();
+        assert_eq!(read.args, json!({"source": "pi", "sessionId": "gentle", "view": "index"}), "the same folder, written another way");
+        let claude = agent_session(&events[..1], folder).unwrap();
+        assert_eq!(claude.args["source"], "claude");
+        assert!(agent_session(&events[2..], folder).is_none(), "nothing observed in the folder");
+    }
+}
