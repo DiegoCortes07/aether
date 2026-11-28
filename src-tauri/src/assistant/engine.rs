@@ -14,7 +14,9 @@
 use super::*;
 use crate::assistant::models;
 
-/// Large prompt budget for large-context engines (DeepSeek, AGY, Claude CLI, Codex CLI and direct APIs).
+/// Large prompt budget of every engine a turn can run on: DeepSeek, AGY, the direct APIs and the Claude Code and Codex
+/// CLIs all serve large-context models. The CLIs kept 64 KiB until 2026-11-27: beside the rules that left room for about
+/// one page of a file, so a question about how a project works could not be read across its files.
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
 /// What a turn says when the chosen CLI engine was not wired into this client (the terminal wires both).
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
@@ -301,8 +303,9 @@ impl EngineSnapshot {
 
     fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
-        // DeepSeek, AGY, Claude CLI, Codex CLI and the direct APIs all serve large-context models (and CLI providers pass
-        // prompts over stdin): with 64 KiB the ~52 KB rules plus world/history can overflow on turn 1.
+        // Every engine serves a large-context model: with 64 KiB the rules and the world leave room for only one or two
+        // tool results, forcing many extra round-trips during a session audit or the reading of a project. A name that is
+        // no engine reaches no provider and keeps the configured default.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
         if matches!(engine, "deepseek" | "agy" | "claude" | "openai") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         #[cfg(test)]
@@ -676,7 +679,7 @@ mod tests {
             assert_eq!(go(&a, None).1.engine, "deepseek");
             assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
             a.set_engine(name, true, 10).unwrap();
-            assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
+            assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES, "a CLI engine reads as much as the others");
         }
     }
 

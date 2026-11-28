@@ -1,5 +1,6 @@
 use super::*;
 mod latency_tests;
+mod project_answers_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -72,6 +73,14 @@ impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
     }
+    /// The scripted provider answers as the Claude Code CLI. It was the engine of the default 64 KiB budget
+    /// (`USER_CHARS`) until 2026-11-27; it reads as much as every other engine now (`USER_CHARS_LARGE`).
+    fn on_the_claude_code_engine(&self) {
+        self.aether.assistant.set_claude(self.seq.clone() as Arc<dyn Provider>);
+        self.aether.assistant.set_engine("claude", false, 1).unwrap();
+        assert_eq!(self.aether.message_chars(), USER_CHARS_LARGE);
+    }
+
     /// Caps the rig's engine budget to 64 KiB (`USER_CHARS`) so tests of the small-budget trimming path remain deterministic
     /// now that all large-context engines (including Claude/Codex CLIs) use the 256 KiB budget.
     fn on_a_64_kib_engine(&self) {
@@ -3458,9 +3467,9 @@ fn later_steps_carry_the_step_number_and_the_notes_already_given() {
     assert_eq!(p.len(), 3);
     assert!(!p[0].contains("<progress>"), "the first step's prompt is unchanged");
     let tail = |s: &str| s[s.len().saturating_sub(700)..].to_owned();
-    assert!(p[1].contains("<progress>\nStep 2 of 10."), "{}", tail(&p[1]));
+    assert!(p[1].contains(&format!("<progress>\nStep 2 of {MAX_STEPS}.")), "{}", tail(&p[1]));
     assert!(p[1].contains("- Voy a mirar el parser de Antigravity.\n"), "{}", tail(&p[1]));
-    assert!(p[2].contains("Step 3 of 10.") && p[2].contains("- Voy a mirar el parser de Antigravity.\n- Ahora reviso el watcher.\n"), "{}", tail(&p[2]));
+    assert!(p[2].contains(&format!("Step 3 of {MAX_STEPS}.")) && p[2].contains("- Voy a mirar el parser de Antigravity.\n- Ahora reviso el watcher.\n"), "{}", tail(&p[2]));
     assert!(out.reply.starts_with("Listo: el padre"), "{}", out.reply);
 }
 
@@ -5260,7 +5269,7 @@ impl Provider for LongRecorder {
 }
 
 #[test]
-fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_first_2000_characters() {
+fn a_long_multi_line_message_reaches_every_engine_whole_the_cli_ones_included() {
     // fix-paste-and-terminal-keys: a 150-line paste reached the model as its first 2,000 characters on one line, unsaid.
     let text = (1..=150).map(|i| format!("Linea {i:03}: el veloz murcielago hindu comia feliz cardillo y kiwi, fin.")).collect::<Vec<_>>().join("\n");
     assert!(text.chars().count() > USER_CHARS && text.chars().count() <= USER_CHARS_LARGE);
@@ -5275,26 +5284,26 @@ fn a_long_multi_line_message_reaches_a_large_engine_whole_and_a_64_kib_one_its_f
     // The next turn still carries it whole in its history (7ea0405: an accepted request survives a follow-up turn).
     r.aether.say("¿y la última línea?").unwrap();
     assert!(deepseek.prompts.lock().unwrap()[1].contains("Linea 150: el veloz"), "the follow-up turn's history keeps the end");
-    // An engine of the default 64 KiB budget gets the first 2,000 characters, its lines kept.
+    // The Claude Code CLI engine got its first 2,000 characters while it kept the 64 KiB budget: it reads it whole too.
     let r = rig(&[r#"{"say":"recibido"}"#], none());
-    r.on_a_64_kib_engine();
+    r.on_the_claude_code_engine();
     r.aether.say(&text).unwrap();
-    let head: String = text.chars().take(USER_CHARS).collect();
-    let cut = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {} characters", text.chars().count());
-    assert!(r.prompts()[0].contains(&format!("User:\n<message>\n{}\n</message>\n{cut}", head.trim_end())), "{}", r.prompts()[0].len());
+    assert!(r.prompts()[0].ends_with(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept: {}", r.prompts()[0].len());
+    assert!(!r.prompts()[0].contains("AETHER cut the user's message"), "and nothing says it was cut");
 }
 
 #[test]
 fn a_message_cut_at_the_engine_limit_tells_the_model_that_aether_cut_it() {
     // 2026-11-23: a 2,119-character brief reached a 64 KiB engine as its first 2,000 characters, unsaid, and the reply told
     // the user «tu mensaje se corta a mitad del punto 2», as if the user had sent it incomplete.
-    let text = "Supón que en dos turnos envías las mismas instrucciones y el mismo documento. ".repeat(30);
+    // The limit is every engine's 12,000 characters since 2026-11-27: a message past it is still cut, and still said.
+    let text = "Supón que en dos turnos envías las mismas instrucciones y el mismo documento. ".repeat(180);
     let total = text.trim().chars().count();
-    assert!(total > USER_CHARS);
+    assert!(total > USER_CHARS_LARGE);
     let r = rig(&[r#"{"say":"recibido"}"#, r#"{"say":"vale"}"#], none());
-    r.on_a_64_kib_engine();
+    r.on_the_claude_code_engine();
     r.aether.say(&text).unwrap();
-    let note = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS} of {total} characters, so the rest never reached you.");
+    let note = format!("[AETHER cut the user's message above: this engine reads its first {USER_CHARS_LARGE} of {total} characters, so the rest never reached you.");
     assert!(r.prompts()[0].contains(&note), "{}", r.prompts()[0]);
     assert!(r.prompts()[0].contains("never say their message was incomplete"), "{}", r.prompts()[0]);
     // A message that fits is carried as it is, with no note.
@@ -5690,9 +5699,12 @@ fn another_session_read_without_the_user_naming_it_is_marked_and_the_focus_only_
 // ---- deep-session-audit S5: evidence a turn fetched is not dropped whole when the context fills ----------------
 
 /// A Claude Code session of six long prompts, each with a mark of its own.
-fn session_of_long_entries(r: &Rig, id: &str) {
-    let text: String = (0..6).map(|k| format!("{}\n", serde_json::json!({
-        "type": "user", "timestamp": format!("2026-11-24T02:0{k}:00.000Z"), "cwd": "C:\\w\\App",
+fn session_of_long_entries(r: &Rig, id: &str) { session_of_entries(r, id, 6) }
+
+/// A session of `count` entries of about 9 kB each, each one starting with its own `MARK-k`.
+fn session_of_entries(r: &Rig, id: &str, count: usize) {
+    let text: String = (0..count).map(|k| format!("{}\n", serde_json::json!({
+        "type": "user", "timestamp": format!("2026-11-24T02:{k:02}:00.000Z"), "cwd": "C:\\w\\App",
         "message": {"role": "user", "content": format!("MARK-{k} {}", "palabra ".repeat(1100))},
     }))).collect();
     let dir = r.folder.join("native-claude").join("project");
@@ -5702,19 +5714,23 @@ fn session_of_long_entries(r: &Rig, id: &str) {
 
 #[test]
 fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_says_so() {
+    // Every engine keeps `results_budget` of the large input budget since 2026-11-27 (the CLI ones had a quarter of it):
+    // it takes eighteen reads of about 9 kB, one per step, to go past it.
+    const READS: usize = 18;
     let r = rig(&[r#"{"say":"ok"}"#], none());
-    r.on_a_64_kib_engine();
-    session_of_long_entries(&r, CLAUDE_AUDITED);
+    r.on_the_claude_code_engine();
+    session_of_entries(&r, CLAUDE_AUDITED, READS);
     let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
-    let mut replies: VecDeque<String> = (0..6).map(read).collect();
+    let mut replies: VecDeque<String> = (0..READS).map(read).collect();
     replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
     *r.seq.replies.lock().unwrap() = replies;
-    let reply = r.aether.say("lee las seis entradas de esa sesión").unwrap().reply;
+    let reply = r.aether.say("lee todas las entradas de esa sesión").unwrap().reply;
     let last = r.prompts().last().unwrap().clone();
     let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
-    assert!(results.contains("[1.1] session_read") && results.contains("MARK-0"), "the first read is still there, shortened: {}", &results[..results.len().min(400)]);
+    assert!(results.len() > context::TOOL_RESULTS_BYTES * 3, "far more than the old budget of a CLI engine is kept: {}", results.len());
+    assert!(results.contains("[1.1] session_read") && results.contains("MARK-0 "), "the first read is still there, shortened: {}", &results[..results.len().min(400)]);
     assert!(results.contains("older result shortened to fit the context"), "and says it was shortened");
-    assert!(results.contains("MARK-5"), "the newest read is whole");
+    assert!(results.contains(&format!("MARK-{} ", READS - 1)), "the newest read is whole");
     assert!(!results.contains("[tool results omitted due to context limit]"), "nothing was dropped whole");
     assert!(reply.contains("se acortaron para caber en el contexto") && !reply.contains("quedó fuera del contexto"), "{reply}");
 }
@@ -5734,9 +5750,8 @@ fn shortening_keeps_the_start_of_the_oldest_whole_result_and_stops_when_all_are_
 #[test]
 fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
-    r.aether.assistant.set_claude(r.seq.clone() as Arc<dyn Provider>);
-    r.aether.assistant.set_engine("claude", false, 1).unwrap();
-    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "Claude CLI also uses the large budget");
+    r.on_the_claude_code_engine();
+    assert_eq!(r.aether.message_chars(), USER_CHARS_LARGE, "a CLI engine reads as much as a direct API");
     r.on_a_64_kib_engine();
     assert_eq!(r.aether.message_chars(), USER_CHARS, "a 64 KiB budget keeps USER_CHARS");
     r.aether.assistant.set_test_input_cap(0);

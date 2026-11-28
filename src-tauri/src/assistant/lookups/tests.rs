@@ -288,6 +288,59 @@ fn the_strict_deny_list_matches_whole_components_not_ordinary_project_names() {
     }
 }
 
+/// A document whose line 40 is one long paragraph that names someone far from its start, after more text than one
+/// read returns.
+fn long_document(p: &Project) {
+    let mut text = String::new();
+    for i in 1..=39 { text.push_str(&format!("Renglón {i}: {}\n", "texto de relleno del documento ".repeat(6))); }
+    text.push_str(&format!("INICIO {} la encargada es Nicole Fuentes porque firma los estados de pago. FIN\n", "antecedentes del proceso; ".repeat(12)));
+    for i in 41..=60 { text.push_str(&format!("Renglón {i}: cierre.\n")); }
+    std::fs::write(p.root.join("doc.md"), text).unwrap();
+}
+
+#[test]
+fn a_search_fragment_holds_the_match_wherever_it_sits_in_the_line() {
+    let p = Project::new();
+    long_document(&p);
+    let e = env(&p, None, None);
+    let mut l = lookup("search", &p.name(), "");
+    l.pattern = "NICOLE".into();
+    let (text, log) = one(&e, l);
+    assert!(log.ok && text.contains("doc.md:40: …"), "{text}");
+    assert!(text.contains("la encargada es Nicole Fuentes porque firma los estados de pago. FIN"), "{text}");
+    assert!(!text.contains("INICIO"), "a long line is cut around the match, not from its start: {text}");
+    // A short line is shown whole, as before; a credential beside the match stays masked.
+    assert_eq!(fragment("  see NEEDLE_TOKEN here ", "needle_token"), "see NEEDLE_TOKEN here");
+    let masked = fragment(&format!("{} api_key=sk-abcdefghijklmnopqrstuvwx junto a nicole {}", "a ".repeat(200), "b ".repeat(200)), "nicole");
+    assert!(masked.contains("junto a nicole") && !masked.contains("sk-abcdefghijklmnop") && masked.chars().count() <= FRAGMENT_CHARS + 2, "{masked}");
+}
+
+#[test]
+fn read_file_takes_a_line_or_an_offset_and_a_cut_page_names_how_to_continue() {
+    let p = Project::new();
+    long_document(&p);
+    let e = env(&p, None, None);
+    let ask = |extra: &str| extract_lookups(&format!(r#"{{"lookups":[{{"kind":"read_file","project":{},"path":"doc.md"{extra}}}]}}"#, serde_json::json!(p.name()))).remove(0);
+    let (first, log) = one(&e, ask(""));
+    assert!(log.ok && log.chars <= RESULT_CHARS && first.contains("Renglón 1:") && !first.contains("Nicole"), "{first}");
+    assert!(first.contains("[recortado]") && first.contains("\"offset\": "), "{first}");
+    for line in [r#","line":40"#, r#","line":"40""#] {
+        let (text, log) = one(&e, ask(line));
+        assert!(log.ok && text.contains("INICIO") && text.contains("Nicole Fuentes") && text.contains("FIN"), "{text}");
+        assert!(text.contains("Renglón 39:") && text.contains("de 60") && !text.contains("Renglón 1:"), "{text}");
+    }
+    let offset: usize = first.split_once("\"offset\": ").unwrap().1.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+    let (next, _) = one(&e, ask(&format!(r#","offset":{offset}"#)));
+    let last_of_first = first.lines().rev().find(|l| l.starts_with("Renglón")).unwrap();
+    let first_of_next = next.lines().find(|l| l.starts_with("Renglón")).unwrap();
+    let number = |l: &str| l["Renglón ".len()..].split(':').next().unwrap().parse::<usize>().unwrap();
+    assert_eq!(number(first_of_next), number(last_of_first) + 1, "the next page starts where the first one stopped");
+    let (past, log) = one(&e, ask(r#","line":61"#));
+    assert!(!log.ok && past.contains("60 líneas"), "{past}");
+    // A wrong type for the new fields does not lose the lookup: it reads from the start.
+    assert!(one(&e, ask(r#","line":null,"offset":"x""#)).0.contains("Renglón 1:"));
+}
+
 // ---- U2: exact, paginated `read_file` (ranges and cursors) --------------------------------------------------------
 use serde_json::{json, Value};
 
@@ -330,7 +383,7 @@ fn u2_legacy_read_file_without_range_keys_is_unchanged() {
     }
     for key in ["startLine", "endLine", "cursor"] { assert!(local::is_ranged(&json!({ key: null })), "{key}"); }
     let memory = Memory::open_in_memory().unwrap();
-    let out = local::run(&lookup("read_file", &p.name(), "README.md"), &[p.name()], Some(&memory));
+    let out = local::run(&lookup("read_file", &p.name(), "README.md"), &[p.name()], Some(&memory), RESULT_CHARS);
     assert!(out.ok, "{}", out.text);
     assert!(out.text.starts_with("### lookup 1 (read_file ") && out.text.ends_with(")\n# Demo\nsee NEEDLE_TOKEN here\n\n\n"), "{:?}", out.text);
 }

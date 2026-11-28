@@ -18,13 +18,21 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MAX_LOOKUPS_PER_ROUND: usize = 3;
 pub const MAX_ROUNDS: usize = 2;
-const READ_BYTES: u64 = 32 * 1024;
+/// As much as a search inspects of a file, so every line a hit names can be read.
+const READ_BYTES: u64 = SEARCH_FILE_BYTES;
 const RESULT_CHARS: usize = 6_000;
+/// What the header and the notice of a page of a file take of the bytes a result may be.
+const PAGE_NOTICE_BYTES: usize = 400;
+/// Lines shown before the line a read asks for.
+const CONTEXT_LINES: usize = 3;
+const FRAGMENT_CHARS: usize = 240;
+const NOT_TEXT: &str = "no es un archivo de texto";
 const ROUND_CHARS: usize = 14_000;
 const LIST_ENTRIES: usize = 100;
 const SEARCH_HITS: usize = 20;
 const SEARCH_FILES: usize = 2_000;
-const SEARCH_FILE_BYTES: u64 = 256 * 1024;
+/// The largest text file a search inspects and a read pages through: far more than any source file or document.
+const SEARCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TAIL_LINES: usize = 100;
 const AUDIT_ROWS: usize = 20;
 
@@ -37,6 +45,27 @@ pub struct RawLookup {
     pub path: String,
     pub pattern: String,
     pub target: String,
+    /// `read_file` only: the 1-based line to read around (0 = none), as a search hit names it.
+    #[serde(deserialize_with = "lenient_number")]
+    pub line: u64,
+    /// `read_file` only: where a page that was cut continues, in characters of the masked text (0 = the start).
+    #[serde(deserialize_with = "lenient_number")]
+    pub offset: u64,
+    /// `list_dir` only: entries of the folder already shown (0 = the start).
+    #[serde(deserialize_with = "lenient_number")]
+    pub skip: u64,
+    /// `search` only: where a search that did not finish continues, as its result named it ("" = the start).
+    pub after: String,
+}
+
+/// A line or an offset as the model wrote it: a number, or digits in a string. Anything else (null, a negative, a
+/// word) is 0, "from the start", so one mistyped field never loses the lookup.
+pub(crate) fn number(value: Option<&serde_json::Value>) -> u64 {
+    value.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(0)
+}
+
+fn lenient_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(number(Some(&serde_json::Value::deserialize(d)?)))
 }
 
 #[derive(Deserialize)]
@@ -73,8 +102,8 @@ pub struct LookupEnv<'a> {
 /// The rules the model is given when investigation is on.
 pub const PROMPT_RULES: &str = "You may ALSO investigate before answering, read-only. Instead of the final answer you may reply with {\"lookups\":[...]} (at most 3 per round, at most 2 rounds); Radar runs them and sends the results back. Each lookup is one of:
 {\"kind\":\"list_dir\",\"project\":\"<folder>\",\"path\":\"<relative folder or empty>\"}
-{\"kind\":\"read_file\",\"project\":\"<folder>\",\"path\":\"<relative file>\"}
-{\"kind\":\"search\",\"project\":\"<folder>\",\"pattern\":\"<text, at least 3 characters>\"}
+{\"kind\":\"read_file\",\"project\":\"<folder>\",\"path\":\"<relative file>\"}   (optional \"line\": N reads around that line, the one a search hit names; optional \"offset\": N continues a result that ended with [recortado])
+{\"kind\":\"search\",\"project\":\"<folder>\",\"pattern\":\"<text, at least 3 characters>\"}   (each hit is file:line: a fragment around the match; read the paragraph with read_file and that line)
 {\"kind\":\"terminal_tail\",\"target\":\"t-...\"}
 {\"kind\":\"memory\",\"project\":\"<folder>\"}
 {\"kind\":\"audit\"}
@@ -191,13 +220,74 @@ fn sanitize(text: &str, cap: usize) -> String {
     if kept.chars().count() <= cap { kept } else { format!("{}\n…[recortado]", kept.chars().take(cap).collect::<String>()) }
 }
 
+/// What a search shows of a matching line: masked, on one line, and cut to a window around the match (`pattern` in
+/// lower case). A paragraph of a document is one long line; cut from its start, the fragment lost the match itself.
+pub(crate) fn fragment(line: &str, pattern: &str) -> String {
+    let flat = clean(line.trim(), usize::MAX);
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= FRAGMENT_CHARS { return flat; }
+    let needle: Vec<char> = pattern.chars().collect();
+    // Masking or flattening may have changed the match: then the start of the line is all there is to show.
+    let at = (0..chars.len()).find(|i| chars[*i..].iter().flat_map(|c| c.to_lowercase()).take(needle.len()).eq(needle.iter().copied())).unwrap_or(0);
+    let start = at.saturating_sub(FRAGMENT_CHARS.saturating_sub(needle.len()) / 2).min(chars.len() - FRAGMENT_CHARS);
+    let end = start + FRAGMENT_CHARS;
+    format!("{}{}{}", if start > 0 { "…" } else { "" }, chars[start..end].iter().collect::<String>(), if end < chars.len() { "…" } else { "" })
+}
+
+/// What `read_file` hands back, in at most `max_bytes`: the masked text whole when it fits, otherwise one page of it
+/// that says which lines and characters it holds and how to ask for the rest. `line` (1-based, 0 = none) starts a few
+/// lines before that line, so a search hit is read with its paragraph; `offset` (characters of the masked text, wins
+/// over `line`) continues a page that was cut. `bytes` is the size of the file on disk: past `READ_BYTES` the text is
+/// only its start, and the page says so instead of passing for the whole file.
+pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64, max_bytes: usize) -> Result<String, String> {
+    let chars: Vec<char> = redact(text).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let total = chars.len();
+    let size = |part: &[char]| part.iter().map(|c| c.len_utf8()).sum::<usize>();
+    let room = max_bytes.saturating_sub(PAGE_NOTICE_BYTES).max(1);
+    let lines = chars.split(|c| *c == '\n').count() - usize::from(chars.last().is_none_or(|c| *c == '\n'));
+    let beyond = bytes > READ_BYTES;
+    let start = if offset > 0 {
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        if at >= total { return Err(format!("ese offset queda después del final: el texto tiene {total} caracteres")); }
+        at
+    } else if line > 0 {
+        let wanted = usize::try_from(line).unwrap_or(usize::MAX);
+        if wanted > lines { return Err(format!("esa línea no existe: el archivo tiene {lines} líneas{}", if beyond { " en la parte que se puede leer" } else { "" })); }
+        let start_of = |n: usize| if n <= 1 { 0 } else { chars.iter().enumerate().filter(|(_, c)| **c == '\n').nth(n - 2).map_or(total, |(i, _)| i + 1) };
+        let (hit, before) = (start_of(wanted), start_of(wanted.saturating_sub(CONTEXT_LINES)));
+        // The lines before it are context: never at the cost of the line that was asked for.
+        if size(&chars[before..hit]) <= room / 2 { before } else { hit }
+    } else { 0 };
+    if start == 0 && !beyond && size(&chars) <= max_bytes { return Ok(chars.into_iter().collect()); }
+    let (mut end, mut used) = (start, 0);
+    while end < total && used + chars[end].len_utf8() <= room { used += chars[end].len_utf8(); end += 1; }
+    end = end.max(start + 1).min(total);
+    if end < total {
+        // Stop at the end of a line when one is near, so the next page starts on a whole line.
+        if let Some(newline) = chars[start..end].iter().rposition(|c| *c == '\n').filter(|at| *at >= (end - start) / 2) { end = start + newline + 1; }
+    }
+    let shown = &chars[start..end];
+    let first = 1 + chars[..start].iter().filter(|c| **c == '\n').count();
+    let last = first + (shown.iter().filter(|c| **c == '\n').count()).saturating_sub(usize::from(shown.last() == Some(&'\n')));
+    let (read_kib, file_kib) = (READ_BYTES / 1024, bytes.div_ceil(1024));
+    let scope = if beyond { format!(" de los primeros {read_kib} KiB de un archivo de {file_kib} KiB") } else { String::new() };
+    let mut out = format!("[líneas {first}–{last} de {lines} · caracteres {start}–{end} de {total}{scope}]\n{}", shown.iter().collect::<String>());
+    if !out.ends_with('\n') { out.push('\n'); }
+    if end < total {
+        out.push_str(&format!("…[recortado] Quedan {} caracteres: llama otra vez a read_file con \"offset\": {end} para seguir leyendo.", total - end));
+    } else if beyond {
+        out.push_str(&format!("…[fin de lo que se puede leer] El archivo pesa {file_kib} KiB y solo se leen los primeros {read_kib} KiB: el resto no se leyó."));
+    }
+    Ok(out)
+}
+
 fn looks_binary(bytes: &[u8]) -> bool { bytes.iter().take(1024).any(|b| *b == 0) }
 
 fn read_text(path: &Path, limit: u64) -> Result<String, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes)).map_err(|_| "no se pudo leer".to_owned())?;
-    if looks_binary(&bytes) { return Err("no es un archivo de texto".into()); }
+    if looks_binary(&bytes) { return Err(NOT_TEXT.into()); }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -223,7 +313,8 @@ fn list_dir(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
 fn read_file(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
     let (_, file) = resolve(env, &l.project, &l.path)?;
     if !file.is_file() { return Err("no es un archivo".into()); }
-    read_text(&file, READ_BYTES)
+    let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    page(&read_text(&file, READ_BYTES)?, l.line, l.offset, bytes, RESULT_CHARS)
 }
 
 fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
@@ -252,7 +343,7 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
             for (i, line) in text.lines().enumerate() {
                 if line.to_lowercase().contains(&pattern) {
                     let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                    hits.push(format!("{rel}:{}: {}", i + 1, clean(line.trim(), 160)));
+                    hits.push(format!("{rel}:{}: {}", i + 1, fragment(line, &pattern)));
                     if hits.len() >= SEARCH_HITS { break 'walk; }
                 }
             }
@@ -311,7 +402,8 @@ pub fn run_round(lookups: &[RawLookup], env: &LookupEnv) -> (String, Vec<LookupL
         let kind = if l.kind.is_empty() { "?".to_owned() } else { clean(&l.kind, 20) };
         match result {
             Ok(body) => {
-                let body = sanitize(&body, RESULT_CHARS);
+                // A file is already masked and cut to its page, with the notice that continues it at the end.
+                let body = if l.kind == "read_file" { body } else { sanitize(&body, RESULT_CHARS) };
                 let chars = body.chars().count();
                 if text.chars().count() + chars > ROUND_CHARS {
                     logs.push(LookupLog { kind, what, ok: false, chars: 0, note: "se omitió: la ronda ya es demasiado larga".into() });
