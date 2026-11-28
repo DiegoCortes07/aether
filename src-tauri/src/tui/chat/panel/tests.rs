@@ -664,12 +664,12 @@ fn engine_pending_tasks_stay_above_the_conversation_to_the_left_of_nikolsita() {
     };
 
     let shown = head_text(&update(&mut panel, &["mergea esto", "crea un agente en x"]));
-    let header = shown.find("Pendientes (2)").expect(&shown);
+    let header = shown.find("Pendientes · 2").expect(&shown);
     let first = shown.find("mergea esto").expect(&shown);
     let second = shown.find("crea un agente en x").expect(&shown);
     assert!(header < first && first < second, "the header shows execution order:\n{shown}");
     let shown = head_text(&update(&mut panel, &["crea un agente en x"]));
-    assert!(shown.contains("Pendientes (1)") && shown.contains("crea un agente en x") && !shown.contains("mergea esto"), "{shown}");
+    assert!(shown.contains("Pendientes · 1") && shown.contains("crea un agente en x") && !shown.contains("mergea esto"), "{shown}");
     assert_eq!(update(&mut panel, &[]), empty, "an empty list restores the entire frame");
 }
 
@@ -683,13 +683,13 @@ fn the_pending_header_keeps_follow_ups_when_engine_tasks_clear_and_disappears_wh
     let head = |rows: &[Row]| rows[..head_rows].iter().map(|row| text_of(&row[..usize::from(parts.head.width)])).collect::<Vec<_>>().join("\n");
     assert_eq!(panel.submit("mensaje siguiente"), Submit::Queued);
     let queued = head(&screen(120, 60, &panel).0);
-    assert!(queued.contains("Pendientes (1)") && queued.contains("mensaje siguiente") && !queued.contains("en cola"), "{queued}");
+    assert!(queued.contains("Pendientes · 1") && queued.contains("mensaje siguiente") && !queued.contains("en cola"), "{queued}");
 
     tx.send(AetherEvent::Tasks { tasks: vec!["mergea esto".into()] }).unwrap();
     assert!(panel.poll());
     let (rows, _) = screen(120, 60, &panel);
     let both = head(&rows);
-    assert!(both.contains("Pendientes (2)") && both.contains("mergea esto") && both.contains("mensaje siguiente"), "{both}");
+    assert!(both.contains("Pendientes · 2") && both.contains("mergea esto") && both.contains("mensaje siguiente"), "{both}");
     assert!(rows[head_rows..].iter().any(|row| text_of(row).contains("en cola (1) · ↑ edita el último")), "the existing S14 queue remains in the body");
 
     tx.send(AetherEvent::Tasks { tasks: vec![] }).unwrap();
@@ -697,6 +697,45 @@ fn the_pending_header_keeps_follow_ups_when_engine_tasks_clear_and_disappears_wh
     assert_eq!(head(&screen(120, 60, &panel).0), queued);
     assert_eq!(panel.unqueue_last().as_deref(), Some("mensaje siguiente"));
     assert_eq!(screen(120, 60, &panel).0, baseline, "editing the last follow-up removes the pending list");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn the_pending_tasks_are_a_constellation_whose_first_star_twinkles_only_while_a_turn_runs() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let head = |panel: &Panel| {
+        let (rows, inner) = screen(120, 60, panel);
+        let parts = universe::layout(inner);
+        rows[..usize::from(parts.head.height)].iter().map(|row| text_of(&row[..usize::from(parts.head.width)])).collect::<Vec<_>>().join("\n")
+    };
+    let tasks = || AetherEvent::Tasks { tasks: vec!["mergea esto".into(), "crea un agente en x".into()] };
+    // At rest: the stars joined by their line, the first one bright, and no frame moves anything.
+    tx.send(tasks()).unwrap();
+    assert!(panel.poll());
+    let rest = head(&panel);
+    assert!(rest.contains("✦ Pendientes · 2") && rest.contains("✦─ mergea esto") && rest.contains("·─ crea un agente en x"), "{rest}");
+    let (first, line, second) = (rest.find("✦─ mergea esto").unwrap(), rest.find('│').expect(&rest), rest.find("·─ crea un agente en x").unwrap());
+    assert!(first < line && line < second, "a line joins one star to the next:\n{rest}");
+    panel.set_frame(10);
+    assert_eq!(head(&panel), rest, "nothing twinkles at rest");
+    // While a turn runs the star of the task in course goes through its glyphs on the turn's own frames; the heading,
+    // the other stars and every text stay as they are.
+    assert_eq!(panel.submit("turno actual"), Submit::Sent);
+    tx.send(tasks()).unwrap();
+    panel.poll();
+    panel.set_frame(0);
+    let bright = head(&panel);
+    assert!(bright.contains("✦─ mergea esto"), "{bright}");
+    panel.set_frame(10);
+    let small = head(&panel);
+    assert!(small.contains("⋆─ mergea esto") && small.contains("✦ Pendientes · 2") && small.contains("·─ crea un agente en x"), "{small}");
+    assert_eq!(small.replacen("⋆─", "✦─", 1), bright, "one cell is all a frame changes");
+    // A message queued behind the turn is a hollow star at the end of a dotted line.
+    assert_eq!(panel.submit("mensaje siguiente"), Submit::Queued);
+    let queued = head(&panel);
+    assert!(queued.contains("✦ Pendientes · 3") && queued.contains('┊') && queued.contains("◌  mensaje siguiente"), "{queued}");
+    assert_eq!(panel.unqueue_last().as_deref(), Some("mensaje siguiente"));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
 }

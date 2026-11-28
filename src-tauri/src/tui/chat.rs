@@ -87,6 +87,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 mod panel;
+mod constellation;
 mod memory_confirmation;
 mod selector;
 pub(super) mod usage_card;
@@ -1691,9 +1692,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let note = Style::new().fg(theme::AMBER).bg(NIGHT);
     let head_width = usize::from(parts.head.width).saturating_sub(2 * MARGIN).max(1);
     let head_height = usize::from(parts.head.height);
+    // What is pending is drawn as a constellation (`constellation`): the star of the task in course twinkles on the
+    // running turn's own clock, so it is still at rest and never wakes the loop by itself.
     let pending = panel.pending_tasks();
     let pill = state_pill(panel);
-    let heading = format!("Pendientes ({})", pending.len());
+    let sky = constellation::Pending { tasks: &pending, queued: panel.queue_len(), frame: panel.activity().map(|activity| activity.frame) };
     let mut head = Vec::new();
     if parts.figure.is_some() {
         if let Some(pill) = pill {
@@ -1705,18 +1708,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             let room = head_height.saturating_sub(head.len() + reserve);
             head.extend(last::wrap(text, head_width).into_iter().take(room).map(|l| Line::from(vec![margin(), Span::styled(l, note)])));
         }
-        if !pending.is_empty() {
-            let row = |text: &str| Line::from(vec![margin(), Span::styled(super::commands::clip(text, head_width), quiet)]);
-            head.push(row(&heading));
-            let room = head_height.saturating_sub(head.len());
-            let shown = if pending.len() > room { room.saturating_sub(1) } else { pending.len() };
-            for (i, task) in pending.iter().take(shown).enumerate() {
-                head.push(row(&format!("{}. {}", i + 1, last::sanitize(task).split_whitespace().collect::<Vec<_>>().join(" "))));
-            }
-            if shown < pending.len() && room > 0 {
-                head.push(row(&format!("… y {} más", pending.len() - shown)));
-            }
-        }
+        let room = head_height.saturating_sub(head.len());
+        head.extend(constellation::lines(sky, head_width, room).into_iter().map(|mut line| {
+            line.spans.insert(0, margin());
+            line
+        }));
     } else {
         let mut spans = Vec::new();
         if let Some(pill) = pill {
@@ -1726,7 +1722,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             if !spans.is_empty() {
                 spans.push(Span::styled(" · ", quiet));
             }
-            spans.push(Span::styled(heading, quiet));
+            spans.extend(constellation::heading(pending.len()));
         }
         if let Some(text) = panel.note() {
             if !spans.is_empty() {

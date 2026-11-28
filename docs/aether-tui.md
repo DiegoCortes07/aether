@@ -3715,6 +3715,15 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
   (`working`) gira con los mismos glifos, en su color esmeralda. Una sesión ejecutando una herramienta (`⚙`), esperando
   permiso, con error o en reposo no se mueve, ni las filas de subagentes, ni el cielo del panel de AETHER
   (`universe.rs`), ni nada más.
+- **La constelación de pendientes (2026-11-28).** Lo pendiente del chat (las tareas del motor y, tras ellas, los mensajes
+  en cola) se dibuja arriba a la izquierda, junto a la figura, como una constelación (`src-tauri/src/tui/chat/constellation.rs`):
+  el encabezado `✦ Pendientes · N` y una estrella por tarea en el orden en que se harán, unidas por una línea tenue
+  (`│`). La primera es la tarea en curso: estrella brillante (`✦─`) y texto en la tinta clara; las siguientes son
+  estrellas pequeñas (`·─`) en gris; un mensaje en cola es una estrella hueca (`◌`) a la que llega una línea punteada
+  (`┊`). Con poco alto se pliega en una rama (`├·`, `╰·`) y lo que no cabe se cuenta en su última fila (`╰┄ y 3 más`).
+  Mientras corre un turno la estrella de la tarea en curso titila (`✦ ✧ ⋆ ✧`, un glifo cada 5 fotogramas, medio
+  segundo) con el reloj de ese mismo turno: no tiene reloj propio, así que en reposo queda quieta y nunca despierta el
+  bucle por sí sola; entre dos fotogramas cambia esa única celda. Un mensaje en cola nunca titila.
 - **Cuándo.** Solo mientras algo de eso está en pantalla. Sin nada que se mueva, el bucle despierta exactamente como
   antes (`TICK` de 250 ms, o `PANE_TICK` de 30 ms con una terminal acoplada): ni una espera ni un dibujo de más.
 - **Tope de fps.** Un fotograma dura `motion::FRAME` = 100 ms: **10 fps como máximo**, nunca por encima del máximo de
