@@ -6198,3 +6198,64 @@ fn u3_clearing_the_thread_forgets_the_destination() {
     let (_, p) = u3_turn(&r, "¿Y por qué?", None, vec![]);
     assert_eq!(u3_target(&p[0])["state"], "ambiguous");
 }
+
+/// A Claude session of the rig's retained store: the user's prompt and, when given, the agent's public explanation.
+fn u4_claude(r: &Rig, id: &str, said: Option<&str>) {
+    let mut text = format!("{}\n", serde_json::json!({"type":"user","timestamp":"2026-11-24T02:03:47.000Z","message":{"role":"user","content":"Elige el almacén"}}));
+    if let Some(said) = said {
+        text.push_str(&format!("{}\n", serde_json::json!({"type":"assistant","timestamp":"2026-11-24T02:07:07.000Z","message":{"role":"assistant","content":[{"type":"text","text":said}]}})));
+    }
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
+}
+fn u4_search(source: &str, id: &str) -> serde_json::Value { serde_json::json!({"tool":"session_read","args":{"source":source,"sessionId":id,"query":"porque"}}) }
+const U4_ASK: &str = "Me refiero a claude-w2-55bb: ¿por qué eligió SQLite?";
+
+#[test]
+fn u4_an_actor_with_an_explicit_explanation_is_read_with_its_attribution_rules_and_source_row() {
+    let (r, _w) = u3_rig();
+    u4_claude(&r, "claude-w2-55bb", Some("Elegí SQLite porque el despliegue es de un solo binario"));
+    let (reply, p) = u3_turn(&r, U4_ASK, None, vec![u4_search("claude", "claude-w2-55bb")]);
+    assert_eq!(u3_target(&p[0])["actor"]["sessionId"], "claude-w2-55bb");
+    assert!(p[1].contains("Elegí SQLite porque") && !p[1].contains(r#""actorMismatch":"#) && !p[1].contains(r#""notThreadFocus":"#), "{}", p[1]);
+    for rule in ["«El agente dijo…» solo con un mensaje o informe público realmente leído", "nunca reconstruyas ni pidas su cadena de pensamiento privada", "capacidad no soportada", "páginas sin leer", "explicación no encontrada"] {
+        assert!(p[0].contains(rule), "the contract lacks: {rule}");
+    }
+    assert!(reply.contains("session_read · claude · sesión `claude-w2-55bb` · available"), "{reply}");
+    u1_passive(&r);
+}
+
+#[test]
+fn u4_another_actors_explanation_is_marked_and_never_attributed_to_the_asked_actor() {
+    let (r, _w) = u3_rig();
+    u4_claude(&r, "claude-w2-55bb", None);
+    u4_claude(&r, "other-sess-9z", Some("Elegí Postgres porque hay concurrencia"));
+    let (reply, p) = u3_turn(&r, U4_ASK, None, vec![u4_search("claude", "claude-w2-55bb"), u4_search("claude", "other-sess-9z")]);
+    assert_eq!(p[1].matches(r#""actorMismatch":"#).count(), 1, "only the other actor's page is marked: {}", p[1]);
+    let (own, other) = p[1].split_once("[1.2]").expect("two results");
+    assert!(!own.contains(r#""actorMismatch":"#) && other.contains(r#""actorMismatch":"#) && other.contains("Elegí Postgres"), "{}", p[1]);
+    assert!(reply.contains("sesión `claude-w2-55bb` · available: búsqueda en la sesión; sin coincidencias en lo consultado"), "{reply}");
+    assert!(reply.contains("sesión `other-sess-9z` · available"), "{reply}");
+    assert!(r.aether.thread.focus(r.aether.conversation_key().as_ref()).is_some_and(|f| f.session_id == "claude-w2-55bb"), "the other actor never takes the focus");
+    u1_passive(&r);
+}
+
+#[test]
+fn u4_a_source_without_timeline_is_refused_as_unsupported_not_as_missing() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "agy", false, "agy text");
+    let calls = vec![u4_search("agy", "native-root"), serde_json::json!({"tool":"session_read","args":{"source":"opencode","sessionId":"ses_one","view":"index"}}), u4_search("claude", "no-such-session")];
+    u1_script(&r, calls, "Listo.");
+    let reply = r.aether.say("¿por qué lo hizo agy?").unwrap().reply;
+    let results = r.prompts()[1].clone();
+    assert_eq!(results.matches(r#""reason":"unsupported_capability""#).count(), 2, "{results}");
+    assert_eq!(results.matches(r#""state":"refused""#).count(), 2, "{results}");
+    assert!(reply.contains("session_read · agy · sesión `native-root` · refused: capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
+    assert!(reply.contains("session_read · opencode · sesión `ses_one` · refused: capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
+    assert!(reply.contains("session_read · claude · sesión `no-such-session` · unavailable: sin página consultada"), "unavailable stays its own state: {reply}");
+    // The legacy error text of the session reader is unchanged (a direct caller still gets the error).
+    let err = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source":"agy","sessionId":"native-root","view":"index"}) }).unwrap_err();
+    assert!(err.starts_with("unsupported source argument"), "{err}");
+    u1_passive(&r);
+}

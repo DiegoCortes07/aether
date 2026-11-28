@@ -97,3 +97,27 @@ fn u2_ranged_read_rows_follow_the_json_state_without_paths_text_or_arguments() {
     legacy.record(&call("read_file"), "### lookup 1 (read_file x)\nabc");
     assert_eq!(legacy.finish("R", false, false).matches("read_file").count(), 1, "legacy text keeps its single row");
 }
+
+#[test]
+fn u4_session_read_rows_tell_capability_actor_empty_search_and_unread_pages_apart() {
+    let mut sources = Sources::default();
+    let mut read = call("session_read"); read.args["actorId"] = serde_json::json!("child1"); read.args["sessionId"] = serde_json::json!("native-root");
+    sources.record(&read, r#"{"source":"claude","view":"search","rows":[],"matches":0,"next":null,"eof":true}"#);
+    let mut paged = call("session_read"); paged.args["sessionId"] = serde_json::json!("s2");
+    sources.record(&paged, r#"{"source":"claude","view":"search","rows":["entry 1"],"next":7,"eof":false}"#);
+    let mut cut = call("session_read"); cut.args["sessionId"] = serde_json::json!("s3");
+    sources.record(&cut, r#"{"source":"agy","state":"refused","reason":"unsupported_capability"}"#);
+    let mut gone = call("session_read"); gone.args["sessionId"] = serde_json::json!("s4");
+    sources.record(&gone, r#"{"error":"session not found"}"#);
+    let mut unsafe_actor = call("session_read"); unsafe_actor.args["actorId"] = serde_json::json!("C:/private/token");
+    sources.record(&unsafe_actor, r#"{"source":"claude","content":"x","eof":true}"#);
+    let text = sources.finish("R", false, false);
+    for expected in [
+        "claude · sesión `native-root` · actor `child1` · available: búsqueda en la sesión; sin coincidencias en lo consultado, no prueba que no exista",
+        "sesión `s2` · partial: búsqueda en la sesión; solo las entradas que coinciden; quedan páginas sin leer",
+        "agy · sesión `s3` · refused: capacidad no soportada en esta fuente (sin timeline)",
+        "sesión `s4` · unavailable: sin página consultada",
+        "actor `referencia omitida`",
+    ] { assert!(text.contains(expected), "{expected}: {text}"); }
+    assert!(!text.contains("private") && !text.contains("token"));
+}

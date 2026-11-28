@@ -73,13 +73,23 @@ impl Sources {
                 let source = v["foundIn"].as_str().or(v["source"].as_str()).unwrap_or("pi");
                 let source = if matches!(source,"pi"|"claude"|"codex"|"agy"|"opencode") { source } else { "sin identificar" };
                 let session = reference(&call.text("sessionId"));
-                self.push(format!("Aether · session_read · {source} · sesión `{session}` · {state}: {}",
-                    if unavailable { "sin página consultada" } else { match v["view"].as_str() {
-                        Some("index") => "índice de hitos de la sesión; no su contenido completo",
-                        Some("search") => "búsqueda en la sesión; solo las entradas que coinciden",
-                        Some("text") => "entradas de la sesión, acotadas; no sesión completa",
-                        _ => "página original acotada; no sesión completa",
-                    } }));
+                let actor = call.args.get("actorId").and_then(Value::as_str).map(|a| format!(" · actor `{}`", reference(a))).unwrap_or_default();
+                let detail = if v["reason"] == "unsupported_capability" { "capacidad no soportada en esta fuente (sin timeline)".to_owned() }
+                    else if unavailable { "sin página consultada".to_owned() }
+                    else {
+                        let base = match v["view"].as_str() {
+                            Some("index") => "índice de hitos de la sesión; no su contenido completo",
+                            Some("search") => "búsqueda en la sesión; solo las entradas que coinciden",
+                            Some("text") => "entradas de la sesión, acotadas; no sesión completa",
+                            _ => "página original acotada; no sesión completa",
+                        };
+                        // An empty page says only that this page held no match; unread pages are named, never assumed empty.
+                        if v["view"] == "search" && v["rows"].as_array().is_some_and(Vec::is_empty) {
+                            if state == "partial" { "búsqueda en la sesión; sin coincidencias en lo consultado, quedan páginas sin leer".to_owned() }
+                            else { "búsqueda en la sesión; sin coincidencias en lo consultado, no prueba que no exista".to_owned() }
+                        } else if state == "partial" && v["view"].is_string() { format!("{base}; quedan páginas sin leer") } else { base.to_owned() }
+                    };
+                self.push(format!("Aether · session_read · {source} · sesión `{session}`{actor} · {state}: {detail}"));
                 return;
             },
             _ => return,

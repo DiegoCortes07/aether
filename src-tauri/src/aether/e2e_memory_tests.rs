@@ -164,3 +164,22 @@ fn a_successful_file_read_differs_from_a_card_and_a_refused_read() {
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text == "Voy a leer las notas.")));
     assert!(r.host.tail_calls().is_empty());
 }
+
+#[test]
+fn u4_a_dated_stale_memory_and_the_current_code_reach_the_model_together_under_the_dating_rule() {
+    let fake = FakeMemory::new(Ok(page(vec![row(4, "Almacén", "el almacén es JSON plano")])), Ok(ctx("c")));
+    let r = rig_for("actual-y", fake);
+    let read = format!(r#"{{"tool":"read_file","args":{{"folder":{},"path":"notes.md"}}}}"#, serde_json::to_string(&r.folder.to_string_lossy()).unwrap());
+    *r.seq.replies.lock().unwrap() = [format!(r#"{{"say":"","calls":[{SEARCH},{read}]}}"#), r#"{"say":"Hay una contradicción fechada."}"#.to_owned()].into_iter().collect();
+    let reply = r.aether.say("¿el almacén sigue siendo JSON plano?").unwrap().reply;
+    let results = results_of(&r);
+    assert!(results.contains("el almacén es JSON plano") && results.contains(r#""created_at":"2026-11-01T10:00:00Z""#), "the memory keeps its date: {results}");
+    assert!(results.contains("FOUND_ME in the notes"), "the current code reached the model: {results}");
+    let second = &r.prompts()[1];
+    for phrase in ["cita el created_at de cada recuerdo", "un recuerdo anterior nunca anula el código actual", "no elijas un ganador por antigüedad"] {
+        assert!(second.contains(phrase), "missing in the prompt: {phrase}");
+    }
+    assert!(reply.contains("Engram · memory_search · proyecto `proj-a` · IDs 4 · available: recuerdos, no hechos actuales"), "{reply}");
+    assert!(reply.contains("Aether · read_file · available: contenido leído (acotado)"), "{reply}");
+    assert!(r.host.log.lock().unwrap().is_empty() && r.host.tail_calls().is_empty());
+}
