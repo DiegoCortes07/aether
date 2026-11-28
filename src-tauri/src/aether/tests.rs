@@ -6367,6 +6367,26 @@ fn u5_a_provider_timeout_without_evidence_keeps_the_legacy_fallback() {
     assert_eq!(p.prompts.lock().unwrap().len(), 2, "exactly one fresh try");
 }
 
+/// S6: a model that reaches for native functions twice while evidence is already in front of it is asked once more for
+/// the answer from that evidence; with nothing gathered yet the turn fails as before.
+#[test]
+fn twice_native_tools_with_evidence_gets_one_last_ask_for_the_answer() {
+    let (r, p) = u5_provider_rig();
+    u5_big(&r);
+    *p.steps.lock().unwrap() = [Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 20.into())])), Err("tool_use"), Err("tool_use"), Ok(r#"{"say":"big.rs define funciones numeradas."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("¿qué hay en big.rs?").unwrap().reply;
+    assert!(reply.starts_with("big.rs define funciones numeradas."), "{reply}");
+    let prompts = p.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[3].contains("from what Radar already read above") && prompts[3].contains("REMINDER (no native tools)"), "{}", prompts[3]);
+    drop(prompts);
+    let (r, p) = u5_provider_rig();
+    *p.steps.lock().unwrap() = [Err("tool_use"), Err("tool_use"), Ok(r#"{"say":"no debe llegar"}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert!(reply.starts_with("No pude pensar ahora"), "{reply}");
+    assert_eq!(p.prompts.lock().unwrap().len(), 2, "nothing gathered: no third ask");
+}
+
 #[test]
 fn a_call_that_runs_out_of_time_before_any_evidence_is_asked_once_more_and_the_turn_answers() {
     let (r, p) = u5_provider_rig();

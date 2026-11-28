@@ -39,6 +39,41 @@ fn name_word(word: &str) -> Option<&str> {
     (distinctive && (6..=60).contains(&name.chars().count()) && file_word(word).is_none()).then_some(word)
 }
 
+/// Searches a how-it-works question gets from the README's own names for it.
+const MAX_ANCHORS: usize = 4;
+/// Words of such a question that name no topic of the project.
+const NOT_TOPICS: [&str; 16] = ["funciona", "funcionan", "implementado", "implementada", "implementa", "explícame", "explicame", "detalle",
+    "asistente", "acciones", "proyecto", "aether", "están", "cómo", "como", "sistema"];
+
+/// The names the README gives, in backticks, in the blocks about what `user` asks (a line that names one of its topics and
+/// the bullet lines under it): `AUTORIZO PELIGRO`, `action_audit_log`, `.git-credentials` for «frenos, permisos y
+/// auditoría». Topics match by their first five letters, so «auditoría» finds «auditoría» and «audit».
+pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
+    let lower = user.to_lowercase();
+    let stems: Vec<String> = words(&lower).filter(|w| w.chars().count() >= 5 && !NOT_TOPICS.contains(w)).map(|w| w.chars().take(5).collect()).collect();
+    if stems.is_empty() { return Vec::new(); }
+    let lines: Vec<&str> = readme.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].to_lowercase();
+        if !stems.iter().any(|s| line.contains(s.as_str())) { i += 1; continue; }
+        // The line and the bullets nested under it.
+        let indent = lines[i].len() - lines[i].trim_start().len();
+        let mut end = i + 1;
+        while end < lines.len() && !lines[end].trim().is_empty() && lines[end].len() - lines[end].trim_start().len() > indent { end += 1; }
+        for block in &lines[i..end] {
+            for (k, piece) in block.split('`').enumerate() {
+                let name = piece.trim();
+                let usable = k % 2 == 1 && (4..=60).contains(&name.chars().count()) && !name.contains('%') && !name.contains(['\\', '/']) || (k % 2 == 1 && name.starts_with('.') && name.len() >= 4);
+                if usable && !out.iter().any(|o| o == name) { out.push(name.to_owned()); }
+            }
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
 /// A question about how something works or is built, or an explicit request for depth.
 pub(super) fn asks_how(user: &str) -> bool {
     let lower = user.to_lowercase();
@@ -175,6 +210,15 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
         }
         out.extend(names.into_iter().map(|name| call("search", json!({"folder": root, "pattern": name}))));
     }
+    if asks_how(user) {
+        // How it works: the code where each thing the README names for this question lives, found on the first step.
+        let readme = READMES.iter().map(|name| folder.join(name)).find(|p| p.is_file());
+        let text = readme.and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned());
+        let searched: Vec<String> = out.iter().filter(|c| c.tool == "search").map(|c| c.args["pattern"].as_str().unwrap_or_default().to_owned()).collect();
+        for anchor in text.map(|t| anchors(user, &t)).unwrap_or_default().into_iter().filter(|a| !searched.contains(a)).take(MAX_ANCHORS) {
+            out.push(call("search", json!({"folder": root, "pattern": anchor})));
+        }
+    }
     if asks_about_an_agent(user) {
         // `status --short --branch`, not the git_status tool: the same branch and dirty files in a tenth of the time (the
         // tool also resolves upstreams and worktrees, about two seconds on Windows).
@@ -259,6 +303,20 @@ mod tests {
             assert!(!answers_from_seeds(q, &seeded), "{q}");
         }
         assert!(!answers_from_seeds("¿Qué está haciendo el agente?", &seeded[..1]), "its session was not read: the steps it needs");
+    }
+
+    #[test]
+    fn a_how_question_searches_the_names_the_readme_gives_for_its_topics() {
+        let readme = "# App\n- **Frenos de seguridad en Rust:**\n  - Interruptor maestro.\n  - Exigen escribir `AUTORIZO PELIGRO` (el botón `1`).\n  - Bloqueo sobre rutas de credenciales (`.env`, `.git-credentials`).\n  - Registro de auditoría en SQLite (`action_audit_log`).\n- **Datos:** todo en `%APPDATA%\\radar_memory.db`.\n- **Motores:** `deepseek`.\n";
+        let names = anchors("¿Cómo funcionan los frenos de seguridad, permisos y auditoría de acciones del asistente AETHER?", readme);
+        assert_eq!(names, ["AUTORIZO PELIGRO", ".env", ".git-credentials", "action_audit_log"], "the block of the topic, no path with a variable, no one-character name");
+        assert!(anchors("¿Cómo funciona?", readme).is_empty(), "no topic, no anchor");
+        let dir = repo();
+        std::fs::write(dir.join("README.md"), readme).unwrap();
+        let calls = seeds_in("¿Cómo funcionan los frenos de seguridad, permisos y auditoría de acciones del asistente AETHER?", &dir);
+        assert_eq!(shape(&calls), [r#"read_file "README.md""#, r#"search "AUTORIZO PELIGRO""#, r#"search ".env""#, r#"search ".git-credentials""#, r#"search "action_audit_log""#]);
+        assert_eq!(shape(&seeds_in("¿Cuáles son los frenos de seguridad?", &dir)), [r#"read_file "README.md""#], "not a how question: no anchors");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

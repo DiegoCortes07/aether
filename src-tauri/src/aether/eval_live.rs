@@ -186,7 +186,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let mut agent = env("AETHER_EVAL_AGENT").map(|prompt| {
         let program = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
         let child = std::process::Command::new(program)
-            .args(["-p", &prompt, "--model", &env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into()), "--permission-mode", "dontAsk"])
+            // `AETHER_EVAL_AGENT_PERMISSION=acceptEdits` lets the agent write files in its folder (a real piece of work).
+            .args(["-p", &prompt, "--model", &env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into()), "--permission-mode", &env("AETHER_EVAL_AGENT_PERMISSION").unwrap_or_else(|| "dontAsk".into())])
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
             .spawn().expect("the live agent starts");
@@ -198,6 +199,10 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
             std::thread::sleep(Duration::from_millis(250));
         }
         eprintln!("Live session detected by Tailer: {detected} (after {}ms)", started.elapsed().as_millis());
+        // `AETHER_EVAL_AGENT_WARMUP_SECS`: the agent works this long before the first question (it is mid-task then).
+        if let Some(warmup) = env("AETHER_EVAL_AGENT_WARMUP_SECS").and_then(|s| s.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_secs(warmup.saturating_sub(started.elapsed().as_secs())));
+        }
         child
     });
 

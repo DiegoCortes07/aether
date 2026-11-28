@@ -1026,9 +1026,14 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 const READING_BUDGET: Duration = Duration::from_secs(10);
 /// A question about how something works (`prefetch::asks_how`) reads the code of each part before it answers.
 const DEEP_READING_BUDGET: Duration = Duration::from_secs(15);
-/// What every step of such a question is reminded of until its answer.
+/// What every step of such a question is reminded of until its answer. The reads go in `calls`: a note that only said
+/// «read» made Gemini through AGY reach for native functions.
 const DEPTH_NOTE: &str = "
-[The user asked how this works: the documents only name the parts. In each step read, all at once, the code of every part they name (where it is defined and where it is enforced), then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]
+[The user asked how this works: the documents only name the parts. Put in \"calls\" of this one reply (you have no functions of your own) the read_file and search of every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]
+";
+/// The last ask after two replies that reached for native functions (`think`): the answer from what is already there.
+const ANSWER_NOW: &str = "
+These are all the tool steps you get. Reply now with \"say\" and no calls, from what Radar already read above.
 ";
 
 /// The same budget for a turn that started from evidence read before its first step (`prefetch`): most of what it needs
@@ -2191,6 +2196,17 @@ impl Aether {
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
+                }
+                // Twice a native call while evidence is already in front of it (S6: Gemini through AGY on a how-it-works
+                // question): one last ask for the answer from that evidence, with no calls at all, beats no answer.
+                if native(&attempt) && !sources.is_empty() && !self.stop.load(Ordering::SeqCst) {
+                    let answer_now = format!("{again}{ANSWER_NOW}");
+                    if answer_now.len() <= limit {
+                        (attempt, used) = self.measured_call(engine, &answer_now, Some(used.engine), step, true);
+                        if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
+                            attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
+                        }
+                    }
                 }
             } else if (matches!(&attempt, Err(e) if e.code == "invalid") || matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && !(last && protocol::readable_broken_say(&r.response))))
                 && !self.stop.load(Ordering::SeqCst) {

@@ -33,6 +33,8 @@ const ADOPT_AFTER_MS: u64 = 1_500;
 const GIVE_UP_MS: u64 = 60_000;
 /// Transcripts the scan remembers having decided; past it the memory starts again (and re-decides, cheaply).
 const MAX_KNOWN: usize = 50_000;
+/// How long after a folder changed it is listed on every scan (`discover_once`).
+const RECENT_FOLDER: Duration = Duration::from_secs(10);
 const HEAD_BYTES: u64 = 64 * 1024;
 const HEAD_LINES: usize = 50;
 
@@ -291,7 +293,10 @@ impl Tailer {
             if !folder.file_type().is_ok_and(|t| t.is_dir()) { continue; }
             let path = folder.path();
             let Ok(modified) = folder.metadata().and_then(|m| m.modified()) else { continue };
-            if discovery.folders.get(&path) == Some(&modified) { continue; }
+            // Windows updates a folder's time in a listing lazily (a few seconds after a file is created): a folder that
+            // changed lately is listed again even when the time it shows is the one already seen.
+            let recent = modified.elapsed().map_or(true, |age| age < RECENT_FOLDER);
+            if discovery.folders.get(&path) == Some(&modified) && !recent { continue; }
             discovery.folders.insert(path.clone(), modified);
             let Ok(files) = std::fs::read_dir(&path) else { continue };
             for file in files.flatten() {
