@@ -14,7 +14,7 @@
 use super::*;
 use crate::assistant::models;
 
-/// Large prompt budget for DeepSeek, direct APIs and AGY (all serve large-context models; Claude/Codex CLIs keep 64 KiB).
+/// Large prompt budget for large-context engines (DeepSeek, AGY, Claude CLI, Codex CLI and direct APIs).
 pub(crate) const DEEPSEEK_INPUT_BYTES: usize = 256 * 1024;
 /// What a turn says when the chosen CLI engine was not wired into this client (the terminal wires both).
 pub(crate) const NOT_WIRED: &str = "Proveedor no disponible en este cliente.";
@@ -250,7 +250,7 @@ impl Assistant {
         let openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone() }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
@@ -282,6 +282,8 @@ pub(crate) struct EngineSnapshot {
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
     api_fallback: Option<&'static str>,
     limits: Limits,
+    #[cfg(test)]
+    test_input_cap: usize,
 }
 
 impl EngineSnapshot {
@@ -299,10 +301,12 @@ impl EngineSnapshot {
 
     fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
-        // DeepSeek, AGY and the direct APIs all serve large-context models: with 64 KiB the rules and the world leave room
-        // for only two or three tool results, forcing many extra round-trips during a session audit.
+        // DeepSeek, AGY, Claude CLI, Codex CLI and the direct APIs all serve large-context models (and CLI providers pass
+        // prompts over stdin): with 64 KiB the ~52 KB rules plus world/history can overflow on turn 1.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
-        if matches!(engine, "deepseek" | "agy") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        if matches!(engine, "deepseek" | "agy" | "claude" | "openai") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        #[cfg(test)]
+        if self.test_input_cap > 0 { limits.input_bytes = limits.input_bytes.min(self.test_input_cap); }
         limits
     }
 
@@ -459,7 +463,7 @@ mod tests {
 
         let disabled = rig(&agy, Some(&old), "claude", true).engine_snapshot();
         let before = (agy.runs(), old.runs());
-        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(Limits::default().input_bytes + 1), false, "oversize")] {
+        for (prompt, stop, code) in [("x".to_owned(), true, "cancelled"), ("x".repeat(disabled.input_limit(None) + 1), false, "oversize")] {
             let (reply, used) = disabled.complete(&prompt, &AtomicBool::new(stop), None);
             assert_eq!(reply.unwrap_err().code, code);
             assert_eq!(used, EngineUse { engine: "claude", fell_back_from: None, reason: None });
@@ -672,7 +676,7 @@ mod tests {
             assert_eq!(go(&a, None).1.engine, "deepseek");
             assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
             a.set_engine(name, true, 10).unwrap();
-            assert_eq!(a.engine_input_limit(None), Limits::default().input_bytes);
+            assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
         }
     }
 

@@ -62,7 +62,9 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
     let mut i = 0;
     while i < words.len() {
         let first = token(i);
-        let conjunction = matches!(first.as_str(), "y" | "and");
+        // A conjunction belongs to the marker only when adjacent: «haz Y, luego…» keeps Y in its clause.
+        let spanish_conjunction = first == "y" && words[i].1.eq_ignore_ascii_case("y");
+        let conjunction = spanish_conjunction || (first == "and" && words[i].1.eq_ignore_ascii_case("and"));
         let marker = if conjunction { i + 1 } else { i };
         let head = if conjunction { token(marker) } else { first };
         let next = token(marker + 1);
@@ -74,7 +76,20 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
         };
         if width != 0 && marker + width < words.len() {
             let (end, word, _) = words[marker + width - 1];
-            let before = clause(&request[from..words[i].0]);
+            let prefix = request[from..words[i].0].trim_end();
+            let after = token(marker + width);
+            // An adverb in a feature description is not a new instruction. In particular, «al darle»,
+            // «se muestren» and «que estén» introduce dependent clauses, and «poder seleccionar X y luego
+            // seleccionar Y» coordinates two infinitives. Leave punctuated infinitive requests alone.
+            let descriptive = matches!(head.as_str(), "luego" | "después" | "finalmente" | "a" | "por")
+                && (matches!(after.as_str(), "al" | "se" | "que")
+                    || (spanish_conjunction && !prefix.ends_with([',', ';', ':', '.', '!', '?'])
+                        && ["ar", "er", "ir"].iter().any(|ending| after.ends_with(ending))));
+            let before = clause(prefix);
+            if descriptive {
+                i = marker + width;
+                continue;
+            }
             if !before.is_empty() {
                 parts.push(before.to_owned());
                 from = end + word.len();
@@ -87,6 +102,19 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
     let tail = clause(&request[from..]);
     if !tail.is_empty() { parts.push(tail.to_owned()); }
     parts
+}
+
+/// Only the user's own explicit launch clauses can justify extra launches after a chain nudge.
+pub(super) fn explicit_chain_launches(request: &str) -> usize {
+    split_chained_request(request).iter().filter(|step| {
+        let lower = step.to_lowercase();
+        let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '-').filter(|word| !word.is_empty());
+        if !matches!(words.next(), Some("lanza" | "inicia" | "crea" | "abre" | "arranca" | "start" | "launch" | "create" | "spawn" | "dispatch")) {
+            return false;
+        }
+        let object = words.find(|word| !matches!(*word, "un" | "una" | "el" | "la" | "otro" | "otra" | "a" | "an" | "the" | "another"));
+        matches!(object, Some("agente" | "misión" | "mision" | "agent" | "mission" | "claude" | "codex" | "agy" | "opencode" | "gentle-shell"))
+    }).count()
 }
 
 pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String> {

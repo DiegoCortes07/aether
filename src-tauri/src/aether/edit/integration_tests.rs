@@ -539,8 +539,8 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     let tabs: Vec<&str> = view.tabs.iter().map(|t| t.program.as_str()).collect();
     assert_eq!(tabs, ["claude", "opencode"]);
     // Ranked by the review, not by «Lee primero el handoff: …» (which reads as general work).
-    assert_eq!(view.tabs[0].about[1], "Por qué: el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)");
-    assert_eq!(view.tabs[1].about[1], "Por qué: no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo");
+    assert!(view.tabs[0].reason.ends_with(": el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)"), "{}", view.tabs[0].reason);
+    assert!(view.tabs[1].reason.ends_with(": no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo"), "{}", view.tabs[1].reason);
     assert!(view.star && view.program == "claude");
     let _ = std::fs::remove_dir_all(&root);
 }

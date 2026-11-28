@@ -132,3 +132,13 @@ with the card's **Detener** action, or by asking AETHER). A disclosure **Ocultos
 hidden agent has **Mostrar**, a deleted one is marked "borrado" and cannot be restored.
 
 "Quitar" on a card is a separate, older, per-window choice stored in the browser; it does not set the backend flag.
+
+## Which worktree an agent works in (U3)
+
+When AETHER is asked about an agent it binds the question to that agent's worktree before reading code: the agent's
+events (`project`), the terminals and console runs linked to its session (`cwd`) and a mission's worktree are crossed with
+the recognized folders (see `docs/aether-context-evidence.md`, "Agent destination and thread continuity"). Two worktrees
+of one repository are different destinations. If those references disagree, several agents match, or the agent has no
+recognized folder, AETHER lists the verified options and asks; it reads nothing meanwhile. A follow-up keeps the same
+agent and worktree even if the radar selection changes, unless the user names another one. Nothing here hides, shows or
+touches an agent.

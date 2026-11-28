@@ -191,6 +191,38 @@ pub fn list_with_presets(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProfileInf
     out
 }
 
+/// Every model the profile entry `entry` gives a role (orchestrator, worker, explorer, verifier, reviewers, judges), the
+/// orchestrator's first and each once. A role without a model adds nothing.
+fn entry_models(entry: &Value) -> Vec<String> {
+    let Some(roles) = entry.as_object() else { return Vec::new() };
+    let model = |role: &Value| role.get("model").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+    let orchestrator = roles.get("orchestrator").and_then(model);
+    let others = roles.iter().filter(|(role, _)| role.as_str() != "orchestrator").filter_map(|(_, role)| model(role));
+    let mut out: Vec<String> = Vec::new();
+    for m in orchestrator.into_iter().chain(others) {
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// The models each saved or built-in profile gives its roles, by profile name and sorted by it: what says which providers
+/// a profile really uses, beyond the orchestrator and the worker `ProfileInfo` carries. `profiles.json` wins on the same
+/// name, as in `list_with_presets`; a missing or malformed file leaves the built-in profiles alone.
+pub fn role_models(env: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Vec<String>)> {
+    let doc = read_document(env);
+    let saved = doc.as_ref().and_then(|d| d.get("profiles")).and_then(Value::as_object);
+    let mut out: Vec<(String, Vec<String>)> = saved.into_iter().flatten().map(|(name, entry)| (name.clone(), entry_models(entry))).collect();
+    for (name, .., entry) in preset_profile_table() {
+        if !out.iter().any(|(saved, _)| saved == name) {
+            out.push((name.to_owned(), entry_models(&entry)));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn profiles_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let local = env("LOCALAPPDATA").filter(|s| !s.is_empty())?;
     Some(PathBuf::from(local).join("gentle-shell").join("config").join("gentle-ai").join("profiles.json"))
@@ -347,6 +379,32 @@ mod tests {
         "work":{"orchestrator":{"model":"claude-bridge/claude-opus-5-5","thinking":"medium"},"gentle-ai-worker":{"model":"openai/gpt-6-astra","thinking":"low"}},
         "cheap":{"orchestrator":{"model":"opencode/beam-free"}},
         "empty":{"gentle-ai-worker":{"model":"x/y"}}}}"#;
+
+    #[test]
+    fn every_role_of_a_profile_says_its_model_the_orchestrator_first_and_the_saved_file_wins_over_a_built_in_one() {
+        let (dir, env) = with_profiles(Some(r#"{"profiles":{
+            "mixed":{"gentle-ai-explore":{"model":"deepseek/deepseek-flash","thinking":"low"},"review-risk":{"model":"deepseek/deepseek-flash"},
+                "orchestrator":{"model":"claude-bridge/claude-opus-5-5"},"gentle-ai-worker":{"model":" openai-codex/gpt-6.1-terra "},"notes":"text","jd-judge-a":{"thinking":"high"}},
+            "bare":{},
+            "gemini-only":{"orchestrator":{"model":"deepseek/deepseek-v4-pro"}}}}"#));
+        let got = role_models(&env);
+        let of = |name: &str| got.iter().find(|(n, _)| n == name).map(|(_, models)| models.clone()).unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(of("mixed"), ["claude-bridge/claude-opus-5-5", "deepseek/deepseek-flash", "openai-codex/gpt-6.1-terra"], "each model once, the orchestrator's first");
+        assert!(of("bare").is_empty(), "a profile whose roles name no model says none");
+        assert_eq!(of("gemini-only"), ["deepseek/deepseek-v4-pro"], "the saved profile, not the built-in one of the same name");
+        // A built-in profile that is not saved says the models of every one of its roles.
+        assert!(of("gemini-deepseek-mix").contains(&"deepseek/deepseek-flash".to_owned()) && of("gemini-deepseek-mix")[0] == "antigravity/gemini-4-neon");
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["bare", "gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix", "mixed"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Without a file (or with a broken one) only the built-in profiles are known.
+        for contents in [None, Some("not json")] {
+            let (dir, env) = with_profiles(contents);
+            let names: Vec<String> = role_models(&env).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names, ["gemini-anthropic-mix", "gemini-deepseek-mix", "gemini-only", "gemini-openai-mix"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 
     #[test]
     fn profiles_are_listed_sorted_with_their_models_and_the_active_one() {
