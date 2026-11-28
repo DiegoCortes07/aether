@@ -3214,6 +3214,32 @@ fn concise_by_default_and_expands_clearly_when_user_asks_for_explanation() {
     assert!(rules.contains("structure it clearly so it is genuinely easy to understand rather than dumping raw detail"));
 }
 
+/// «Claude acaba de terminar, ¿me explicas qué hizo?» is answered with what changed and why, read from the content,
+/// never with the category of the files («solo tocó el documento»); an insistent follow-up goes deeper instead of
+/// repeating the previous answer.
+#[test]
+fn explaining_what_an_agent_changed_reads_the_content_and_says_what_and_why() {
+    let rules = delivered_status_guidance();
+    for phrase in [
+        "Explaining what an agent changed (\"¿qué hizo?\", \"explícame los cambios\", \"¿por qué lo cambió?\")",
+        "\"only documentation changed\" or \"no tocó código\" is a category, never an explanation",
+        "read the content of every change: git diff or git show of the changed files (documents included;",
+        "session_read with \"view\":\"index\" and \"kinds\":[\"prompt\",\"report\",\"reasoning\",\"edit\"]",
+        "WHAT changed in substance (sections, decisions, rules or behavior, before/after when it helps, never just a file name)",
+        "WHY it changed (the task, the agent's report or reasoning; say when it is your inference)",
+        "what it means for the user",
+        "close with a short plain-language paragraph (\"En simple: ...\")",
+        "When the user insists or asks again (\"pero explícame\", \"¿qué hizo??\"), your previous answer was not enough",
+        "never repeat or rephrase the previous answer",
+    ] {
+        assert!(rules.contains(phrase), "missing explanation rule: {phrase}");
+    }
+    // Asking to explain is itself the request to expand, so the concise default never caps it.
+    assert!(rules.contains("\"me explicas\", \"explícame\" or \"¿qué hizo?\" about an agent's work is such a request"));
+    // Carrying facts forward never licenses repeating them instead of reading more.
+    assert!(rules.contains("carrying a fact forward never means repeating it instead of reading more evidence"));
+}
+
 #[test]
 fn audit_rules_require_text_inspection_subagent_checks_and_thread_consistency() {
     let rules = delivered_status_guidance();
