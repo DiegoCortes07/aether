@@ -3,8 +3,12 @@ use super::Call;
 use serde_json::Value;
 
 #[derive(Default)]
-pub(super) struct Sources { rows: Vec<String> }
+pub(super) struct Sources { rows: Vec<String>, clipped: bool }
 impl Sources {
+    /// Whether no tool result of this turn left a row: nothing was consulted yet.
+    pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() }
+    /// A single tool result was cut in its middle (`context::tool_text`) before it reached the model.
+    pub(super) fn clipped(&mut self) { self.clipped = true; }
     fn push(&mut self, row: String) {
         if self.rows.len() < super::MAX_STEPS * 3 && !self.rows.contains(&row) { self.rows.push(row); }
     }
@@ -102,7 +106,8 @@ impl Sources {
         let mut text = format!("{answer}\n\n### Fuentes consultadas (este turno)\n- Aether · World: observaciones acotadas; no historial completo.");
         for row in &self.rows { text.push_str("\n- "); text.push_str(row); }
         if omitted { text.push_str("\n- Límite: parte de los resultados quedó fuera del contexto del modelo."); }
-        else if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
+        if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
+        if self.clipped { text.push_str("\n- Límite: un resultado de herramienta se recortó en su parte central para caber en el contexto del modelo."); }
         text
     }
 }

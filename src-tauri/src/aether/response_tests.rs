@@ -121,3 +121,27 @@ fn u4_session_read_rows_tell_capability_actor_empty_search_and_unread_pages_apar
     ] { assert!(text.contains(expected), "{expected}: {text}"); }
     assert!(!text.contains("private") && !text.contains("token"));
 }
+
+#[test]
+fn u5_the_footer_names_each_context_limit_apart_from_a_partial_tool_read() {
+    let mut sources = Sources::default();
+    sources.record(&call("read_file"), r#"{"state":"ok","covered":{"startLine":1,"endLine":60},"coverage":"partial","reason":"page_budget","eof":false,"next":"c-00000000000000000000000000000000"}"#);
+    let plain = sources.finish("R", false, false);
+    assert!(plain.contains("read_file · partial: líneas 1-60; falta parte del rango (límite de página)") && !plain.contains("Límite:"), "{plain}");
+    sources.clipped();
+    let clipped = sources.finish("R", false, false);
+    assert!(clipped.contains("Límite: un resultado de herramienta se recortó en su parte central para caber en el contexto del modelo"), "{clipped}");
+    assert!(!clipped.contains("fuera del contexto") && !clipped.contains("se acortaron"), "{clipped}");
+    let all = sources.finish("R", true, true);
+    for limit in ["quedó fuera del contexto del modelo", "se acortaron para caber en el contexto del modelo", "se recortó en su parte central"] { assert!(all.contains(limit), "{limit}: {all}"); }
+    assert!(all.contains("read_file · partial"), "the tool-level row stays");
+}
+
+#[test]
+fn u5_a_partial_stop_names_its_limit_and_keeps_the_real_rows() {
+    let mut sources = Sources::default();
+    assert!(sources.is_empty());
+    assert_eq!(sources.finish("x", false, false), "x");
+    sources.record(&call("read_file"), r#"{"state":"ok","covered":{"startLine":1,"endLine":9},"coverage":"partial","reason":"page_budget","next":"c-1"}"#);
+    assert!(!sources.is_empty());
+}

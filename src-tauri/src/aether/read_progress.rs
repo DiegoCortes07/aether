@@ -27,7 +27,7 @@ struct Page {
 }
 
 #[derive(Default)]
-pub(super) struct ReadProgress(Vec<Page>);
+pub(super) struct ReadProgress(Vec<Page>, Vec<String>);
 
 impl Page {
     fn from_call(call: &Call) -> Option<Self> {
@@ -54,13 +54,25 @@ impl Page {
     }
 }
 
+/// A ranged/cursor `read_file` call, by its exact arguments: asking again gets the same answer, so it is no progress.
+fn ranged_key(call: &Call) -> Option<String> {
+    (call.tool == "read_file" && crate::assistant::lookups::local::is_ranged(&call.args)).then(|| call.args.to_string())
+}
+
 impl ReadProgress {
     pub(super) fn already_read(&self, call: &Call) -> bool {
-        Page::from_call(call).is_some_and(|page| self.0.contains(&page))
+        ranged_key(call).is_some_and(|key| self.1.contains(&key)) || Page::from_call(call).is_some_and(|page| self.0.contains(&page))
     }
 
     /// Only a returned page establishes progress. Validation errors and unavailable stores are retryable.
     pub(super) fn record(&mut self, call: &Call, encoded: &str) {
+        if let Some(key) = ranged_key(call) {
+            // A page, or a refusal that retrying cannot change (a stale or invalid cursor); other refusals are retryable.
+            let result = serde_json::from_str::<Value>(encoded).unwrap_or(Value::Null);
+            let settled = result["state"] == "ok" || matches!(result["reason"].as_str(), Some("stale_cursor" | "invalid_cursor"));
+            if settled && !self.1.contains(&key) { self.1.push(key); }
+            return;
+        }
         let Some(page) = Page::from_call(call) else { return };
         let Ok(result) = serde_json::from_str::<Value>(encoded) else { return };
         if (result["content"].is_string() || result["rows"].is_array()) && result["state"] != "unavailable" {

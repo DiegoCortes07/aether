@@ -6259,3 +6259,193 @@ fn u4_a_source_without_timeline_is_refused_as_unsupported_not_as_missing() {
     assert!(err.starts_with("unsupported source argument"), "{err}");
     u1_passive(&r);
 }
+
+/// U5: a provider that answers a fixed list of steps (a reply, or the code of the error it fails with) and remembers every prompt.
+struct U5Provider { steps: Mutex<VecDeque<Result<String, &'static str>>>, prompts: Mutex<Vec<String>> }
+impl Provider for U5Provider {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "u5".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        match self.steps.lock().unwrap().pop_front() {
+            Some(Ok(response)) => Ok(ProviderReply { response, model: "u5".into(), usage: None }),
+            Some(Err(code)) => Err(AssistantError::new(code, "tiempo agotado")),
+            None => Err(AssistantError::new("provider", "sin más respuestas")),
+        }
+    }
+}
+fn u5_provider_rig() -> (Rig, Arc<U5Provider>) {
+    let p = Arc::new(U5Provider { steps: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    (rig_with(p.clone() as Arc<dyn Provider>, seq, none()), p)
+}
+fn u5_calls(calls: Vec<serde_json::Value>) -> String { serde_json::json!({"say":"Reviso.","calls":calls}).to_string() }
+fn u5_big(r: &Rig) {
+    let body: String = (1..=300).map(|n| format!("línea {n:03}: fn función_{n}() {{ /* 😀 */ }} {}\n", "·".repeat(40))).collect();
+    std::fs::write(r.folder.join("big.rs"), body).unwrap();
+}
+fn u5_continuation(r: &Rig) -> Option<thread::Continuation> { r.aether.thread.continuation(r.aether.conversation_key().as_ref()) }
+fn u5_cursor(r: &Rig) -> String {
+    match u5_continuation(r) { Some(thread::Continuation::File { cursor, .. }) => cursor, other => panic!("no continuation: {other:?}") }
+}
+fn u5_cursor_call(folder: &std::path::Path, cursor: &str) -> serde_json::Value { serde_json::json!({"tool":"read_file","args":{"folder":folder,"path":"big.rs","cursor":cursor}}) }
+const U5_HEAD: &str = "## Continuation (safe references; revalidate before resuming)\n";
+fn u5_block(prompt: &str) -> Option<serde_json::Value> {
+    let rest = &prompt[prompt.find(U5_HEAD)? + U5_HEAD.len()..];
+    serde_json::from_str(&rest[..rest.find('\n')?]).ok()
+}
+
+#[test]
+fn u5_a_provider_timeout_after_a_partial_read_returns_the_evidence_and_a_concrete_continuation() {
+    let (r, p) = u5_provider_rig();
+    u5_big(&r);
+    *p.steps.lock().unwrap() = [Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())])), Err("timeout")].into_iter().collect();
+    let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
+    assert_eq!(p.prompts.lock().unwrap().len(), 2, "one provider call after the read: no retry loop");
+    let cursor = u5_cursor(&r);
+    assert!(reply.contains("tiempo agotado"), "{reply}");
+    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("read_file · partial"), "{reply}");
+    assert!(reply.contains("big.rs") && reply.contains(&cursor), "the reply names the safe reference to resume: {reply}");
+    assert!(!reply.contains("línea 001") && !reply.contains(&*r.folder.to_string_lossy()), "no content or absolute path: {reply}");
+    assert_eq!(r.says().last(), Some(&reply));
+    u1_passive(&r);
+}
+
+#[test]
+fn u5_a_provider_timeout_without_evidence_keeps_the_legacy_fallback() {
+    let (r, p) = u5_provider_rig();
+    *p.steps.lock().unwrap() = [Err("timeout")].into_iter().collect();
+    let reply = r.aether.say("hola").unwrap().reply;
+    assert!(reply.starts_with("No pude pensar ahora") && !reply.contains("Fuentes consultadas") && !reply.contains("Límite:"), "{reply}");
+}
+
+#[test]
+fn u5_cancellation_keeps_me_detuve_and_only_adds_the_evidence_when_a_tool_returned() {
+    let (r, p) = u5_provider_rig();
+    *p.steps.lock().unwrap() = [Err("cancelled")].into_iter().collect();
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Me detuve.");
+    let (r, p) = u5_provider_rig();
+    u5_big(&r);
+    *p.steps.lock().unwrap() = [Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())])), Err("cancelled")].into_iter().collect();
+    let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
+    assert!(reply.starts_with("Me detuve.") && reply.contains("cancelado"), "{reply}");
+    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("read_file · partial"), "{reply}");
+    u1_passive(&r);
+}
+
+#[test]
+fn u5_a_ranged_read_with_next_keeps_only_a_safe_reference_and_a_complete_one_clears_it() {
+    let r = rig(&[], none());
+    u5_big(&r);
+    u1_script(&r, vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())], "Vi el inicio.");
+    r.aether.say("¿Cómo funciona big.rs?").unwrap();
+    let Some(thread::Continuation::File { worktree, rel_path, requested_start, requested_end, cursor, reason }) = u5_continuation(&r) else { panic!("no continuation") };
+    assert_eq!((rel_path.as_str(), requested_start, requested_end, reason.as_str()), ("big.rs", 1, 200, "page_budget"));
+    assert!(cursor.starts_with("c-") && Some(worktree) == u3_destination(&r).map(|d| d.worktree));
+    let mut seen = 0;
+    while let Some(thread::Continuation::File { cursor, .. }) = u5_continuation(&r) {
+        u1_script(&r, vec![u5_cursor_call(&r.folder, &cursor)], "Sigo.");
+        r.aether.say("sigue con big.rs").unwrap();
+        seen += 1;
+        assert!(seen < 30, "never completes");
+    }
+    assert!(seen >= 1 && u5_continuation(&r).is_none(), "the last page cleared it");
+}
+
+#[test]
+fn u5_resume_after_the_ui_selection_changed_continues_on_the_anchored_destination() {
+    let r = rig(&[], none());
+    u5_big(&r);
+    u1_script(&r, vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())], "Vi el inicio.");
+    r.aether.say_scoped("¿Cómo funciona big.rs?", false, Some("radar-1")).unwrap();
+    let (cursor, destination) = (u5_cursor(&r), u3_destination(&r));
+    let seen = r.prompts().len();
+    u1_script(&r, vec![u5_cursor_call(&r.folder, &cursor)], "Sigo.");
+    let reply = r.aether.say_scoped("sigue", false, Some("otra-sesion-del-radar")).unwrap().reply;
+    let prompts = r.prompts().split_off(seen);
+    let block = u5_block(&prompts[0]).expect("the continuation block is in the world");
+    assert_eq!((block["path"].as_str(), block["cursor"].as_str()), (Some("big.rs"), Some(cursor.as_str())), "{block}");
+    assert!(!block.to_string().contains(&*r.folder.to_string_lossy()), "{block}");
+    assert_eq!(u2_tool_json(&prompts[1])["state"], "ok");
+    assert!(reply.contains("read_file · "), "{reply}");
+    assert_eq!(u3_destination(&r), destination, "the destination stayed anchored");
+    u1_passive(&r);
+}
+
+#[test]
+fn u5_resume_after_the_file_changed_is_stale_clears_the_reference_and_does_not_loop() {
+    let r = rig(&[], none());
+    u5_big(&r);
+    u1_script(&r, vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())], "Vi el inicio.");
+    r.aether.say("¿Cómo funciona big.rs?").unwrap();
+    let cursor = u5_cursor(&r);
+    let mut body = std::fs::read_to_string(r.folder.join("big.rs")).unwrap();
+    body.push_str("línea 301: cambió en disco\n");
+    std::fs::write(r.folder.join("big.rs"), body).unwrap();
+    let (seen, again) = (r.prompts().len(), u5_cursor_call(&r.folder, &cursor));
+    *r.seq.replies.lock().unwrap() = [u5_calls(vec![again.clone()]), u5_calls(vec![again]), r#"{"say":"No pude continuar."}"#.to_owned()].into_iter().collect();
+    let reply = r.aether.say("sigue con big.rs").unwrap().reply;
+    let prompts = r.prompts().split_off(seen);
+    assert_eq!(prompts.len(), 3, "the repeated call is not run again");
+    let last = prompts.last().unwrap();
+    assert_eq!(last.matches(r#""reason":"stale_cursor""#).count(), 1, "{last}");
+    assert!(last.contains("skipped"), "{last}");
+    assert!(reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    assert!(u5_continuation(&r).is_none(), "the stale reference is gone");
+    *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
+    r.aether.say("hola otra vez").unwrap();
+    assert!(u5_block(r.prompts().last().unwrap()).is_none(), "nothing stale is offered again");
+    u1_passive(&r);
+}
+
+#[test]
+fn u5_an_identical_ranged_call_in_one_turn_is_not_run_twice() {
+    let r = rig(&[], none());
+    u5_big(&r);
+    let audits = r.memory.audit_list(100).len();
+    let call = u2_range(&r.folder, "big.rs", 1.into(), 200.into());
+    u1_script(&r, vec![call.clone(), call], "Listo.");
+    r.aether.say("¿Cómo funciona big.rs?").unwrap();
+    assert_eq!(r.prompts()[1].matches("read_file -> ").count(), 1);
+    assert_eq!(r.memory.audit_list(100).len(), audits + 1, "one lookup audit row");
+    u1_passive(&r);
+}
+
+#[test]
+fn u5_the_thread_forgets_a_continuation_when_it_is_cleared_or_its_destination_changes() {
+    let state = thread::State::default();
+    let key = Some("k".to_owned());
+    let file = |tree: &str| thread::Continuation::File { worktree: tree.into(), rel_path: "a.rs".into(), requested_start: 1, requested_end: 200, cursor: format!("c-{}", "0".repeat(32)), reason: "page_budget".into() };
+    let destination = |tree: &str| thread::Destination { worktree: tree.into(), label: "x".into(), actor: None };
+    state.set_continuation(key.as_ref(), file("/a"));
+    assert!(state.continuation(key.as_ref()).is_none(), "no destination, no continuation");
+    state.set_destination(key.as_ref(), destination("/a"));
+    state.set_continuation(key.as_ref(), file("/b"));
+    assert!(state.continuation(key.as_ref()).is_none(), "another worktree's reference is refused");
+    state.set_continuation(key.as_ref(), file("/a"));
+    state.set_destination(key.as_ref(), destination("/a"));
+    assert!(state.continuation(key.as_ref()).is_some(), "the same destination keeps it");
+    state.set_destination(key.as_ref(), destination("/b"));
+    assert!(state.continuation(key.as_ref()).is_none(), "a destination change drops it");
+    state.set_destination(key.as_ref(), destination("/a"));
+    state.set_continuation(key.as_ref(), file("/a"));
+    state.drop_destination(key.as_ref());
+    assert!(state.continuation(key.as_ref()).is_none(), "a destination that is no longer valid drops it");
+    state.set_destination(key.as_ref(), destination("/a"));
+    state.set_continuation(key.as_ref(), file("/a"));
+    state.clear(key.as_ref());
+    assert!(state.continuation(key.as_ref()).is_none() && state.destination(key.as_ref()).is_none());
+}
+
+#[test]
+fn u5_naming_another_worktree_never_offers_the_old_continuation() {
+    let (r, w) = u3_rig();
+    u5_big(&r);
+    u3_turn(&r, "¿Cómo funciona big.rs en main-repo?", None, vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())]);
+    assert!(u5_continuation(&r).is_some());
+    let (_, p) = u3_turn(&r, "¿Y notes.md en second-tree?", None, vec![u1_read(&w.0, "notes.md")]);
+    assert!(u5_block(&p[0]).is_none() && !p[0].contains(U5_HEAD.trim_end()), "{}", p[0]);
+    assert!(u5_continuation(&r).is_none());
+    u1_passive(&r);
+}

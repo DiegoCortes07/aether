@@ -10,16 +10,19 @@ const TOOL_CLIP: &str = "\n[tool output truncated: middle omitted]\n";
 
 /// Limit the rendered bytes (after delimiter escaping), keeping more room for recent evidence.
 /// Both callers leave room for the marker. LF and tabs preserve multiline/indented output.
-pub(super) fn tool_text(text: &str, max: usize) -> String {
+pub(super) fn tool_text(text: &str, max: usize) -> String { tool_text_flagged(text, max).0 }
+
+/// `tool_text`, also saying whether the middle was cut: one result clipped before the model saw it.
+pub(super) fn tool_text_flagged(text: &str, max: usize) -> (String, bool) {
     let mut text = text.to_owned();
     text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
     // Removing controls can join a closing tag; escape only after normalization.
     let text = block(&text, "tool_results");
-    if text.len() <= max { return text; }
+    if text.len() <= max { return (text, false); }
     let available = max - TOOL_CLIP.len();
     let head = text.floor_char_boundary(available / 4);
     let tail = text.ceil_char_boundary(text.len() - (available - head));
-    format!("{}{TOOL_CLIP}{}", &text[..head], &text[tail..])
+    (format!("{}{TOOL_CLIP}{}", &text[..head], &text[tail..]), true)
 }
 
 fn event_source(event: &AgentEvent) -> Option<Source> {

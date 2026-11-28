@@ -85,3 +85,15 @@ Passive and read-only: nothing here messages an agent, runs a command or edits a
 - **Dated memory vs current code.** `memory_*` rows keep their `created_at`; the prompt asks to cite it beside conflicting current code (`read_file`) and states that an older memory never overrides current code. The footer keeps Engram (`recuerdos, no hechos actuales`) and the code read (`read_file`) as separate rows.
 
 Tests: `u4_*` in `aether/tests.rs`, `aether/response_tests.rs` and `aether/e2e_memory_tests.rs`.
+
+## Coverage, context limits and bounded continuation (U5)
+
+Fetch coverage and what reached the model are different facts, and the footer (`### Fuentes consultadas`) keeps them apart:
+
+- **Tool-level partial** (a row says `partial`): a truncated or bounded read, a search, a `read_file` page with `next`, a `session_read` page with `next`/`nextSkip`.
+- **Context-level limits** (a `Límite:` line, independent of each other): `omitted` (a result was dropped whole: `quedó fuera del contexto del modelo`), `shortened` (older results kept only their start: `se acortaron para caber en el contexto del modelo`) and `clipped` (one oversized result was cut in its middle by `context::tool_text`: `se recortó en su parte central…`). A 64 KiB engine trims first; a 256 KiB one keeps a longer audit whole. Nothing is claimed about pages that did not reach the model.
+- **Stopping on a limit.** After at least one tool returned evidence, a provider `timeout`, a cancellation or the step limit answers `<opening> Límite: tiempo agotado | cancelado | límite de pasos. Esto es solo lo que alcancé a consultar; no verifiqué el resto.`, the real footer rows and, when a ranged read left one, `Para seguir: pídeme continuar <ruta relativa> (líneas a-b, cursor c-…; se revalida antes de leer)`. With no evidence the replies are unchanged (`Me detuve.` on cancellation, the existing fallback on timeout).
+- **No loop without progress.** An identical ranged/cursor `read_file` call (same arguments) already answered in the turn (a page, `stale_cursor` or `invalid_cursor`) is not run again; the model is told it was skipped.
+- **Thread continuation.** One bounded, in-memory slot per conversation holds only `{worktree, relative path, requested range, opaque cursor, reason}`: never text or absolute paths. A ranged page with `next` sets it; the final page, a `stale_cursor`/`invalid_cursor` of that cursor, "olvida lo que hablamos", a destination change or a worktree that is no longer recognized clear it, and it is only accepted for the thread's own destination. When the turn resolves to that same worktree (also after the radar cursor moved) `<world>` carries `## Continuation (safe references; revalidate before resuming)`; the cursor is revalidated by the reader (file changed → `stale_cursor`, no retry). Session paging (`next`/`nextSkip`) is not kept across turns: the model re-reads the index.
+
+Tests: `u5_*` in `aether/tests.rs`, `aether/context_tests.rs` and `aether/response_tests.rs`.

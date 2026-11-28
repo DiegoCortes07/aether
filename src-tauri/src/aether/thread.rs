@@ -36,12 +36,25 @@ pub(super) struct Focus { pub(super) source: String, pub(super) session_id: Stri
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Destination { pub(super) worktree: PathBuf, pub(super) label: String, pub(super) actor: Option<Focus> }
 
+/// What a bounded read left to resume, by safe reference only (never file or session content): the worktree it belongs
+/// to, the path relative to it, the range asked for, the opaque cursor of the next page and why the page stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Continuation {
+    File { worktree: PathBuf, rel_path: String, requested_start: u32, requested_end: u32, cursor: String, reason: String },
+}
+
+impl Continuation {
+    fn worktree(&self) -> &PathBuf { match self { Self::File { worktree, .. } => worktree } }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Conversation key -> (time, role, text), oldest first.
     turns: Mutex<HashMap<String, Vec<(u64, String, String)>>>,
     focus: Mutex<HashMap<String, Focus>>,
     destination: Mutex<HashMap<String, Destination>>,
+    /// At most one per conversation, only while the destination it belongs to is the thread's. Never persisted.
+    continuation: Mutex<HashMap<String, Continuation>>,
 }
 
 /// The unbound legacy conversation (`aether_turns`) has no key.
@@ -78,10 +91,24 @@ impl State {
         self.destination.lock().unwrap().get(&key(conversation)).cloned()
     }
     pub(super) fn set_destination(&self, conversation: Option<&String>, destination: Destination) {
+        let mut held = self.continuation.lock().unwrap();
+        if held.get(&key(conversation)).is_some_and(|c| *c.worktree() != destination.worktree) { held.remove(&key(conversation)); }
         self.destination.lock().unwrap().insert(key(conversation), destination);
     }
     pub(super) fn drop_destination(&self, conversation: Option<&String>) {
+        self.continuation.lock().unwrap().remove(&key(conversation));
         self.destination.lock().unwrap().remove(&key(conversation));
+    }
+    pub(super) fn continuation(&self, conversation: Option<&String>) -> Option<Continuation> {
+        self.continuation.lock().unwrap().get(&key(conversation)).cloned()
+    }
+    /// Kept only for the thread's own destination: a reference to another worktree is refused.
+    pub(super) fn set_continuation(&self, conversation: Option<&String>, continuation: Continuation) {
+        let own = self.destination.lock().unwrap().get(&key(conversation)).is_some_and(|d| d.worktree == *continuation.worktree());
+        if own { self.continuation.lock().unwrap().insert(key(conversation), continuation); }
+    }
+    pub(super) fn clear_continuation(&self, conversation: Option<&String>) {
+        self.continuation.lock().unwrap().remove(&key(conversation));
     }
     /// "Olvida lo que hablamos": the turns kept here, the focus and the destination go with the stored ones.
     pub(super) fn clear(&self, conversation: Option<&String>) {

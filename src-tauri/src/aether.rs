@@ -1995,11 +1995,12 @@ impl Aether {
         let focus = self.thread.focus(self.conversation_key().as_ref()).map(|focus| focus.text()).unwrap_or_default();
         let missions = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
         let turn_target = self.bind_code_target(user, session_id);
-        let world = format!("{}{}{focus}{}{}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
+        let continuation = self.continuation_block(&turn_target);
+        let world = format!("{}{}{focus}{}{}{continuation}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
         let digest = self.prior_tool_digest();
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         for step in 1..=max_steps {
-            if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
+            if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
             self.state("pensando");
             let last = synthesis_only || step == max_steps;
             let limit = engine.input_limit(sticky);
@@ -2021,6 +2022,8 @@ impl Aether {
             let (prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
             );
+            // A lone result still over the turn's budget is cut by the prompt builder itself.
+            if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / MAX_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
@@ -2048,7 +2051,10 @@ impl Aether {
             if attempt.is_ok() { sticky = Some(used.engine); }
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
-                Err(e) if e.code == "cancelled" => return Ok(finish("Me detuve.")),
+                Err(e) if e.code == "cancelled" => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
+                Err(e) if e.code == "timeout" && !sources.is_empty() => {
+                    return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me quedé sin tiempo antes de concluir.", "tiempo agotado")));
+                }
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
                     let why = match e.code {
@@ -2132,7 +2138,7 @@ impl Aether {
             let mut git_skipped = false;
             let mut read_consumed = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
-                if self.stop.load(Ordering::SeqCst) { return Ok(finish("Me detuve.")); }
+                if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
                 if reads.already_read(call) { continue; }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
@@ -2179,7 +2185,9 @@ impl Aether {
                         reads.record(call, &text);
                         failed_git.record(call, &text);
                         let envelope = format!("[{step}.{}] {} -> {}\n", i + 1, clean(&call.tool, 30), text);
-                        results.push(context::tool_text(&envelope, context::TOOL_RESULT_BYTES));
+                        let (envelope, clipped) = context::tool_text_flagged(&envelope, context::TOOL_RESULT_BYTES);
+                        if clipped { sources.clipped(); }
+                        results.push(envelope);
                     },
                     ToolOutcome::Ask(question) => {
                         // The turn ends on the question. What the reply still asked for after this call, and what the
@@ -2208,11 +2216,56 @@ impl Aether {
                 new_calls = true;
             }
             if !new_calls {
-                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else { "[Repeated session_read pages were skipped; no new transcript evidence was retrieved.]\n" }.into());
+                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else { "[Repeated session_read pages or ranged read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
                 synthesis_only = true;
             }
         }
-        Ok(finish("No llegué a una conclusión."))
+        Ok(finish(&self.stopped(&sources, omitted, shortened, "No llegué a una conclusión.", "límite de pasos")))
+    }
+
+    /// What a turn that stopped on a limit (`cancelado`, `tiempo agotado`, `límite de pasos`) answers: just `opening` while no
+    /// tool returned anything; after that, the limit, the rows of what really arrived and the safe reference to resume it.
+    fn stopped(&self, sources: &response::Sources, omitted: bool, shortened: bool, opening: &str, limit: &str) -> String {
+        if sources.is_empty() { return opening.to_owned(); }
+        let hint = match self.thread.continuation(self.conversation_key().as_ref()) {
+            Some(thread::Continuation::File { rel_path, requested_start, requested_end, cursor, .. }) => format!(
+                " Para seguir: pídeme continuar `{rel_path}` (líneas {requested_start}-{requested_end}, cursor `{cursor}`; se revalida antes de leer)."),
+            None => " Pídeme retomarlo para consultar de nuevo lo que falta.".to_owned(),
+        };
+        sources.finish(&format!("{opening} Límite: {limit}. Esto es solo lo que alcancé a consultar; no verifiqué el resto.{hint}"), omitted, shortened)
+    }
+
+    /// The thread's own continuation, only while this turn is bound to the worktree it belongs to: safe references
+    /// (relative path, range, opaque cursor), never content. A stale or foreign one was already dropped with its destination.
+    fn continuation_block(&self, turn: &TurnTarget) -> String {
+        let CodeTarget::Resolved { target, .. } = &turn.target else { return String::new() };
+        let Some(thread::Continuation::File { worktree, rel_path, requested_start, requested_end, cursor, reason }) = self.thread.continuation(self.conversation_key().as_ref()) else { return String::new() };
+        if worktree != *target { return String::new(); }
+        let value = serde_json::json!({"tool": "read_file", "worktree": label(&worktree), "path": rel_path, "requested": {"startLine": requested_start, "endLine": requested_end}, "cursor": cursor, "reason": reason});
+        format!("\n## Continuation (safe references; revalidate before resuming)\n{value}\nResume only if the user asks to continue: read_file with the Code target folder, this path and cursor. A stale_cursor or invalid_cursor refusal is final: read a new range instead of retrying.\n")
+    }
+
+    /// Keeps (or clears) the thread's continuation from a ranged `read_file` of a turn: `next` is the page still to read.
+    fn track_continuation(&self, call: &Call, json: &str) {
+        let key = self.conversation_key();
+        let Ok(result) = serde_json::from_str::<serde_json::Value>(json) else { return };
+        let asked = call.args.get("cursor").and_then(serde_json::Value::as_str);
+        let resumes = matches!(self.thread.continuation(key.as_ref()), Some(thread::Continuation::File { cursor, .. }) if Some(cursor.as_str()) == asked);
+        let refused = matches!(result["reason"].as_str(), Some("stale_cursor" | "invalid_cursor"));
+        match (result["state"].as_str(), result["next"].as_str()) {
+            (Some("ok"), Some(next)) => {
+                let Some(destination) = self.thread.destination(key.as_ref()) else { return };
+                let folder = settled(Path::new(&call.text("folder")));
+                let Ok(inside) = folder.strip_prefix(&destination.worktree) else { return };
+                let rel_path = inside.join(call.text("path")).to_string_lossy().replace('\\', "/");
+                let line = |name: &str| result["requested"][name].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+                let reason = result["reason"].as_str().filter(|r| matches!(*r, "page_budget" | "scan_budget" | "timeout" | "redacted")).unwrap_or("page_budget").to_owned();
+                self.thread.set_continuation(key.as_ref(), thread::Continuation::File { worktree: destination.worktree.clone(), rel_path, requested_start: line("startLine"), requested_end: line("endLine"), cursor: next.to_owned(), reason });
+            }
+            (Some("ok"), None) if resumes => self.thread.clear_continuation(key.as_ref()),
+            _ if refused && resumes => self.thread.clear_continuation(key.as_ref()),
+            _ => {}
+        }
     }
 
     /// One call of the model, through every gate a turn puts before a tool: plan mode, the failed check's
@@ -2661,6 +2714,7 @@ impl Aether {
 
     fn local_lookup(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
         self.state("investigando");
+        let in_turn = sources.is_some();
         // Only a turn's own calls carry a `sources` row, and only they are held to the question's destination: a direct
         // `run_tool` or a queued call keeps the unrestricted read-anywhere behavior.
         if sources.is_some() {
@@ -2684,6 +2738,7 @@ impl Aether {
             } else {
                 self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: false, summary: "rango o cursor no válido".into() });
             }
+            if in_turn { self.track_continuation(call, &ranged.json); }
             // The source row comes from the JSON itself (`Sources::record`), never from a guess about what was read.
             return ToolOutcome::Result(ranged.json);
         }
