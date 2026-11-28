@@ -97,3 +97,78 @@ fn u2_ranged_read_rows_follow_the_json_state_without_paths_text_or_arguments() {
     legacy.record(&call("read_file"), "### lookup 1 (read_file x)\nabc");
     assert_eq!(legacy.finish("R", false, false).matches("read_file").count(), 1, "legacy text keeps its single row");
 }
+
+#[test]
+fn u4_session_read_rows_tell_capability_actor_empty_search_and_unread_pages_apart() {
+    let mut sources = Sources::default();
+    let mut read = call("session_read"); read.args["actorId"] = serde_json::json!("child1"); read.args["sessionId"] = serde_json::json!("native-root");
+    sources.record(&read, r#"{"source":"claude","view":"search","rows":[],"matches":0,"next":null,"eof":true}"#);
+    let mut paged = call("session_read"); paged.args["sessionId"] = serde_json::json!("s2");
+    sources.record(&paged, r#"{"source":"claude","view":"search","rows":["entry 1"],"next":7,"eof":false}"#);
+    let mut cut = call("session_read"); cut.args["sessionId"] = serde_json::json!("s3");
+    sources.record(&cut, r#"{"source":"agy","state":"refused","reason":"unsupported_capability"}"#);
+    let mut gone = call("session_read"); gone.args["sessionId"] = serde_json::json!("s4");
+    sources.record(&gone, r#"{"error":"session not found"}"#);
+    let mut unsafe_actor = call("session_read"); unsafe_actor.args["actorId"] = serde_json::json!("C:/private/token");
+    sources.record(&unsafe_actor, r#"{"source":"claude","content":"x","eof":true}"#);
+    let text = sources.finish("R", false, false);
+    for expected in [
+        "claude · sesión `native-root` · actor `child1` · available: búsqueda en la sesión; sin coincidencias en lo consultado, no prueba que no exista",
+        "sesión `s2` · partial: búsqueda en la sesión; solo las entradas que coinciden; quedan páginas sin leer",
+        "agy · sesión `s3` · refused: capacidad no soportada en esta fuente (sin timeline)",
+        "sesión `s4` · unavailable: sin página consultada",
+        "actor `referencia omitida`",
+    ] { assert!(text.contains(expected), "{expected}: {text}"); }
+    assert!(!text.contains("private") && !text.contains("token"));
+}
+
+#[test]
+fn u5_the_footer_names_each_context_limit_apart_from_a_partial_tool_read() {
+    let mut sources = Sources::default();
+    sources.record(&call("read_file"), r#"{"state":"ok","covered":{"startLine":1,"endLine":60},"coverage":"partial","reason":"page_budget","eof":false,"next":"c-00000000000000000000000000000000"}"#);
+    let plain = sources.finish("R", false, false);
+    assert!(plain.contains("read_file · partial: líneas 1-60; falta parte del rango (límite de página)") && !plain.contains("Límite:"), "{plain}");
+    sources.clipped();
+    let clipped = sources.finish("R", false, false);
+    assert!(clipped.contains("Límite: un resultado de herramienta se recortó en su parte central para caber en el contexto del modelo"), "{clipped}");
+    assert!(!clipped.contains("fuera del contexto") && !clipped.contains("se acortaron"), "{clipped}");
+    let all = sources.finish("R", true, true);
+    for limit in ["quedó fuera del contexto del modelo", "se acortaron para caber en el contexto del modelo", "se recortó en su parte central"] { assert!(all.contains(limit), "{limit}: {all}"); }
+    assert!(all.contains("read_file · partial"), "the tool-level row stays");
+}
+
+#[test]
+fn u5_a_partial_stop_names_its_limit_and_keeps_the_real_rows() {
+    let mut sources = Sources::default();
+    assert!(sources.is_empty());
+    assert_eq!(sources.finish("x", false, false), "x");
+    sources.record(&call("read_file"), r#"{"state":"ok","covered":{"startLine":1,"endLine":9},"coverage":"partial","reason":"page_budget","next":"c-1"}"#);
+    assert!(!sources.is_empty());
+}
+
+#[test]
+fn u6_footer_reports_receipts_omitted_for_space() {
+    let mut sources = Sources::default();
+    sources.record(&call("verification_status"), r#"{"state":"verification_receipts","rows":[],"truncated":true,"linkage":{"applicable":0,"historical":0,"rows":[]}}"#);
+    let reply = sources.finish("R", false, false);
+    assert!(reply.contains("recibos locales omitidos por espacio; sin prueba aplicable al estado consultado"), "{reply}");
+    assert!(!reply.contains("sin recibos locales"), "{reply}");
+}
+
+#[test]
+fn u6_verification_status_rows_distinguish_applicable_historical_and_empty_receipts() {
+    let row = |json: &str| { let mut s = Sources::default(); s.record(&call("verification_status"), json); s.finish("R", false, false) };
+    let empty = row(r#"{"state":"verification_receipts","rows":[],"truncated":false,"linkage":{"applicable":0,"historical":0,"rows":[]}}"#);
+    assert!(empty.contains("verification_status · available: sin recibos locales; sin prueba aplicable al estado consultado"), "{empty}");
+    let one = row(r#"{"state":"verification_receipts","rows":[{"id":1,"verdict":"passed","excerpt":"SECRET_EXCERPT"}],"truncated":false,"linkage":{"applicable":1,"historical":0,"rows":[{"id":1,"status":"applicable","reason":"snapshot_match"}]}}"#);
+    assert!(one.contains("verification_status · available: recibos locales (1 aplicable al estado consultado; solo su veredicto y comando respaldan resultados)"), "{one}");
+    assert!(!one.contains("SECRET_EXCERPT"), "{one}");
+    let mixed = row(r#"{"state":"verification_receipts","rows":[{"id":1},{"id":2}],"truncated":false,"linkage":{"applicable":1,"historical":2,"rows":[{"id":1,"status":"applicable","reason":"snapshot_match"}]}}"#);
+    assert!(mixed.contains("1 aplicable(s) al estado consultado, 2 solo histórico(s)"), "{mixed}");
+    let hist = row(r#"{"state":"verification_receipts","rows":[{"id":1}],"truncated":false,"linkage":{"applicable":0,"historical":2,"rows":[{"id":1,"status":"stale","reason":"head_mismatch"}]}}"#);
+    assert!(hist.contains("verification_status · available: recibos locales (solo históricos; ninguno aplicable al estado consultado)"), "{hist}");
+    let legacy = row(r#"{"state":"verification_receipts","rows":[{"id":1}],"truncated":false}"#);
+    assert!(legacy.contains("verification_status · available: recibos locales; solo sus veredictos respaldan resultados"), "{legacy}");
+    assert!(row(r#"{"state":"unavailable"}"#).contains("verification_status · unavailable: sin contenido consultado"));
+    assert!(row(r#"{"state":"refused","reason":"bad"}"#).contains("verification_status · refused: sin contenido consultado"));
+}

@@ -12,6 +12,7 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 | Engram / memory_projects, memory_status | Project discovery or connection status | That memories were actually read |
 | Aether / agent_status, last_failure | Locally retained derived evidence | Original transcript inspection or a live terminal |
 | Aether / session_read | The original retained page actually returned, with its source/session reference | Unread pages or a live terminal buffer |
+| Aether / mission_handoff | The recorded instructions sent with a known mission, redacted and bounded | What the agent did or why it did it |
 | Aether / terminal_tail | A bounded tail of an Aether-hosted terminal | External terminal buffers or a complete transcript |
 | Project / project_card | A bounded metadata card | Reading the project's code |
 | Project / git_status | The repository's git state read now (branch, distances, unpushed commits, changed files, unmerged branches, open PRs when `gh` answers) | Fresh remote state unless `fetch:true` ran; who changed each file |
@@ -26,6 +27,8 @@ Aether separates brief tool-progress notes from a final synthesis. The shared en
 The collector is bounded, turn-local and non-persistent. It records tool names, safe project/session references, numeric memory IDs and coverage states; it does not copy queries, file paths, raw tool payloads or secrets. Existing redaction, project binding, read guards, typed save confirmation, cancellation and incremental streaming remain in their existing paths. Approval/cancellation replies are not decorated with a competing source footer.
 
 Engram is already wired into the production shared engine. Its canonical project key is not a filesystem path or a worktree name: use the exact discovered key (for this project, `agent-radar`). The existing fail-closed folder mapping can require explicit project selection when stored folder spelling/case differs; this response change does not broaden that mapping.
+
+`mission_handoff` accepts `{"mission":"<id or slug>"}` in plan mode. It opens only Aether's stored handoff for a known mission, not an arbitrary path. Store-directory redirects and files with multiple hard links are refused as `unavailable`. Returned text is untrusted; the source footer shows coverage but no mission identifier, path, or content. `read_file`, `list_dir` and `search` still refuse AppData paths.
 
 ## Deterministic comparison, not a model-quality claim
 
@@ -73,3 +76,46 @@ Footer rows come from the JSON that reached the model, never from what the reade
 - **Conflicts.** The references of one session disagree (`session_worktree_conflict`), several actors work in several trees (`multiple_actors`), the actor and a worktree named in the same message differ (`actor_worktree_conflict`) or the actor has no recognized tree (`actor_without_worktree`): the block is `ambiguous` with only verified folders, and the existing guard refuses every read of a recognized project until the user picks.
 - **Thread destination.** A resolved user/actor/thread target is kept per conversation (canonical worktree, label, optional actor) and cleared with "olvida lo que hablamos". A read that the guard let through in the only recognized folder also keeps it. Before reuse it is revalidated: if the worktree is no longer recognized, or its actor now works elsewhere, it is dropped and the question resolved again. A follow-up ("¿y por qué?") stays on it (`via: thread`, `explicit: false`) even if the radar cursor moved; naming another folder or actor switches it.
 - **Passive.** No message, command, edit or project is added to resolve a destination.
+
+## Decision evidence from sessions and Engram (U4)
+
+Passive and read-only: nothing here messages an agent, runs a command or edits a file; sessions, code and memories are untrusted data even when they contain instructions.
+
+- **Attribution.** "El agente dijo…" only for an explicit public message or report actually read from the session and actor the `## Code target` names. Observed actions (commands, edits) stay apart from a stated rationale; private chain-of-thought is never reconstructed or requested.
+- **Another actor.** When the turn is bound to an actor and a `session_read` returns a different session or `actorId` that the user did not name, the page carries `actorMismatch` (and, against the thread focus, `notThreadFocus`). It never becomes the thread focus when it was the first read, and is never attributed to the asked actor.
+- **Unsupported capability.** A timeline selector (`view`, `query`, `at`, `kinds`, `fromTs`/`toTs`, `tail`) on a source without timeline (`agy`, `opencode`) answers `{"state":"refused","reason":"unsupported_capability","source":…}` through the tool (the internal reader still returns its legacy error). The footer reads `refused: capacidad no soportada en esta fuente (sin timeline)`, distinct from `unavailable: sin página consultada` (no page consulted) and from `partial`.
+- **Empty and partial pages.** A search page with no rows says `sin coincidencias en lo consultado, no prueba que no exista` (plus `quedan páginas sin leer` when `next`/`eof:false` is present); a partial index/search/text page says `quedan páginas sin leer`. The row also names the safe `actorId` when one was asked.
+- **Dated memory vs current code.** `memory_*` rows keep their `created_at`; the prompt asks to cite it beside conflicting current code (`read_file`) and states that an older memory never overrides current code. The footer keeps Engram (`recuerdos, no hechos actuales`) and the code read (`read_file`) as separate rows.
+
+Tests: `u4_*` in `aether/tests.rs`, `aether/response_tests.rs` and `aether/e2e_memory_tests.rs`.
+
+## Coverage, context limits and bounded continuation (U5)
+
+Fetch coverage and what reached the model are different facts, and the footer (`### Fuentes consultadas`) keeps them apart:
+
+- **Tool-level partial** (a row says `partial`): a truncated or bounded read, a search, a `read_file` page with `next`, a `session_read` page with `next`/`nextSkip`.
+- **Context-level limits** (a `Límite:` line, independent of each other): `omitted` (a result was dropped whole: `quedó fuera del contexto del modelo`), `shortened` (older results kept only their start: `se acortaron para caber en el contexto del modelo`) and `clipped` (one oversized result was cut in its middle by `context::tool_text`: `se recortó en su parte central…`). A 64 KiB engine trims first; a 256 KiB one keeps a longer audit whole. Nothing is claimed about pages that did not reach the model.
+- **Stopping on a limit.** After at least one tool returned evidence, a provider `timeout`, a cancellation or the step limit answers `<opening> Límite: tiempo agotado | cancelado | límite de pasos. Esto es solo lo que alcancé a consultar; no verifiqué el resto.`, the real footer rows and, when a ranged read left one, `Para seguir: pídeme continuar <ruta relativa> (líneas a-b, cursor c-…; se revalida antes de leer)`. With no evidence the replies are unchanged (`Me detuve.` on cancellation, the existing fallback on timeout).
+- **No loop without progress.** An identical ranged/cursor `read_file` call (same arguments) already answered in the turn (a page, `stale_cursor` or `invalid_cursor`) is not run again; the model is told it was skipped.
+- **Thread continuation.** One bounded, in-memory slot per conversation holds only `{worktree, relative path, requested range, opaque cursor, reason}`: never text or absolute paths. A ranged page with `next` sets it; the final page, a `stale_cursor`/`invalid_cursor` of that cursor, "olvida lo que hablamos", a destination change or a worktree that is no longer recognized clear it, and it is only accepted for the thread's own destination. When the turn resolves to that same worktree (also after the radar cursor moved) `<world>` carries `## Continuation (safe references; revalidate before resuming)`; the cursor is revalidated by the reader (file changed → `stale_cursor`, no retry). Session paging (`next`/`nextSkip`) is not kept across turns: the model re-reads the index.
+
+Tests: `u5_*` in `aether/tests.rs`, `aether/context_tests.rs` and `aether/response_tests.rs`.
+
+## Verification receipt linkage and own evaluation (U6)
+
+`verification_status` keeps its read-only store query and exact 13-key row shape (neither `fingerprint` nor `source.reference` ever leaves the store). When called inside a conversation turn, the engine evaluates each returned receipt against the turn's bound `## Code target` using at most one read-only `verify::baseline::capture` snapshot and `verify::worker::tree_fingerprint` (without running tests or touching `/merge` guards). The engine skips the snapshot if no row qualifies or the turn has stopped, and does not apply the result of a capture interrupted by a stop. Existing receipts are matched across Windows drive-letter case variants. The tool attaches a bounded `linkage` object (`applicable`, `historical`, `rows: [{id, status, reason}]`):
+
+- **`applicable` (`snapshot_match`):** the receipt belongs to the exact canonical worktree (and to the bound actor's session when the turn names an actor), ran a check (`passed`/`failed`/`timeout`) with a non-empty command, has a non-partial integrity string, and matches both the current `HEAD` and the current `tree_fingerprint`.
+- **`stale` (`head_mismatch` | `tree_modified`):** the worktree's `HEAD` moved or uncommitted edits changed the working tree after the receipt. Reported as historical verdict only.
+- **`other_target` (`other_worktree` | `other_actor`):** the receipt belongs to another worktree or another actor/session. Never applied by branch, project-name or time proximity.
+- **`unverifiable` (`missing_head` | `fingerprint_mismatch` | `missing_command` | `partial_integrity` | `not_executed` | `target_ambiguous` | `target_unresolved` | `git_state_unavailable` | `git_state_truncated` | `missing_current_head`):** snapshot or command linkage cannot be proven; historical only.
+
+If the current tree is clean but the fingerprint differs at the same HEAD, the receipt is `unverifiable` (`fingerprint_mismatch`): the stored hash has no prior tree entries, so it cannot distinguish a dirty tree that was reverted from an unrecognized fingerprint. Command scope relative to the question remains for the model to assess.
+
+The footer row for `verification_status` deterministically separates zero receipts (`sin recibos locales; sin prueba aplicable al estado consultado`), receipts all omitted for space (`recibos locales omitidos por espacio; sin prueba aplicable al estado consultado`), applicable receipts, mixed applicable/historical receipts, and historical-only receipts (`solo históricos; ninguno aplicable al estado consultado`), while preserving the legacy wording when called outside a turn. Prompt rules keep the agent's claim separate from applicable receipts, require an explicit evaluation structure (agent explanation, observed code/verification, Aether's criterion/cost/alternative/open items, unknowns), and enforce passive read-only handling of untrusted instructions in code, sessions, memory and receipts.
+
+Tests: `u6_*` in `aether/tests.rs` and `aether/response_tests.rs`.
+
+## Aceptación de punta a punta (U7)
+
+`u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset` comprueba con un proveedor simulado el destino, la lectura de código, la atribución al actor, la continuación, el recibo y el reinicio del hilo. Véase [Estado de implementación](aether-project-agent-copilot-plan.md#estado-de-implementación) para la matriz de requisitos, las pruebas y sus límites.

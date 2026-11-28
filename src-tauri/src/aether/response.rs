@@ -3,8 +3,12 @@ use super::Call;
 use serde_json::Value;
 
 #[derive(Default)]
-pub(super) struct Sources { rows: Vec<String> }
+pub(super) struct Sources { rows: Vec<String>, clipped: bool }
 impl Sources {
+    /// Whether no tool result of this turn left a row: nothing was consulted yet.
+    pub(super) fn is_empty(&self) -> bool { self.rows.is_empty() }
+    /// A single tool result was cut in its middle (`context::tool_text`) before it reached the model.
+    pub(super) fn clipped(&mut self) { self.clipped = true; }
     fn push(&mut self, row: String) {
         if self.rows.len() < super::MAX_STEPS * 3 && !self.rows.contains(&row) { self.rows.push(row); }
     }
@@ -66,20 +70,49 @@ impl Sources {
             "git" => ("Proyecto", "comando git de solo lectura ejecutado ahora"),
             "agent_status" | "last_failure" => ("Aether", "evidencia derivada local; no transcripción original ni terminal viva"),
             "agent_tree" => ("Aether", "árbol observado/derivado; no historial completo"),
-            "verification_status" => ("Aether", "recibos locales; solo sus veredictos respaldan resultados"),
+            "mission_handoff" => ("Aether", if state == "partial" { "handoff incompleto (límite de lectura)" } else { "handoff de misión redactado; no prueba de ejecución" }),
+            "verification_status" => {
+                let detail = if unavailable { "sin contenido consultado".to_owned() }
+                    else if v["truncated"] == true && v["rows"].as_array().is_some_and(Vec::is_empty) {
+                        // An empty truncated page had rows before the result budget was applied.
+                        "recibos locales omitidos por espacio; sin prueba aplicable al estado consultado".to_owned()
+                    } else if let Some(link) = v.get("linkage").filter(|x| x.is_object()) {
+                        let app = link["applicable"].as_u64().unwrap_or(0);
+                        let hist = link["historical"].as_u64().unwrap_or(0);
+                        match (app, hist) {
+                            (0, 0) => "sin recibos locales; sin prueba aplicable al estado consultado".to_owned(),
+                            (1, 0) => "recibos locales (1 aplicable al estado consultado; solo su veredicto y comando respaldan resultados)".to_owned(),
+                            (n, 0) => format!("recibos locales ({n} aplicables al estado consultado; solo sus veredictos y comandos respaldan resultados)"),
+                            (n, h) if n > 0 => format!("recibos locales ({n} aplicable(s) al estado consultado, {h} solo histórico(s); solo el veredicto aplicable respalda el código actual)"),
+                            _ => "recibos locales (solo históricos; ninguno aplicable al estado consultado)".to_owned(),
+                        }
+                    } else { "recibos locales; solo sus veredictos respaldan resultados".to_owned() };
+                self.push(format!("Aether · verification_status · {state}: {detail}"));
+                return;
+            },
             "session_list" => ("Aether", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Aether", "capacidades/cobertura; no actividad nueva consultada"),
             "session_read" => {
                 let source = v["foundIn"].as_str().or(v["source"].as_str()).unwrap_or("pi");
                 let source = if matches!(source,"pi"|"claude"|"codex"|"agy"|"opencode") { source } else { "sin identificar" };
                 let session = reference(&call.text("sessionId"));
-                self.push(format!("Aether · session_read · {source} · sesión `{session}` · {state}: {}",
-                    if unavailable { "sin página consultada" } else { match v["view"].as_str() {
-                        Some("index") => "índice de hitos de la sesión; no su contenido completo",
-                        Some("search") => "búsqueda en la sesión; solo las entradas que coinciden",
-                        Some("text") => "entradas de la sesión, acotadas; no sesión completa",
-                        _ => "página original acotada; no sesión completa",
-                    } }));
+                let actor = call.args.get("actorId").and_then(Value::as_str).map(|a| format!(" · actor `{}`", reference(a))).unwrap_or_default();
+                let detail = if v["reason"] == "unsupported_capability" { "capacidad no soportada en esta fuente (sin timeline)".to_owned() }
+                    else if unavailable { "sin página consultada".to_owned() }
+                    else {
+                        let base = match v["view"].as_str() {
+                            Some("index") => "índice de hitos de la sesión; no su contenido completo",
+                            Some("search") => "búsqueda en la sesión; solo las entradas que coinciden",
+                            Some("text") => "entradas de la sesión, acotadas; no sesión completa",
+                            _ => "página original acotada; no sesión completa",
+                        };
+                        // An empty page says only that this page held no match; unread pages are named, never assumed empty.
+                        if v["view"] == "search" && v["rows"].as_array().is_some_and(Vec::is_empty) {
+                            if state == "partial" { "búsqueda en la sesión; sin coincidencias en lo consultado, quedan páginas sin leer".to_owned() }
+                            else { "búsqueda en la sesión; sin coincidencias en lo consultado, no prueba que no exista".to_owned() }
+                        } else if state == "partial" && v["view"].is_string() { format!("{base}; quedan páginas sin leer") } else { base.to_owned() }
+                    };
+                self.push(format!("Aether · session_read · {source} · sesión `{session}`{actor} · {state}: {detail}"));
                 return;
             },
             _ => return,
@@ -92,7 +125,8 @@ impl Sources {
         let mut text = format!("{answer}\n\n### Fuentes consultadas (este turno)\n- Aether · World: observaciones acotadas; no historial completo.");
         for row in &self.rows { text.push_str("\n- "); text.push_str(row); }
         if omitted { text.push_str("\n- Límite: parte de los resultados quedó fuera del contexto del modelo."); }
-        else if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
+        if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
+        if self.clipped { text.push_str("\n- Límite: un resultado de herramienta se recortó en su parte central para caber en el contexto del modelo."); }
         text
     }
 }

@@ -29,6 +29,15 @@ fn splits_only_explicitly_sequenced_requests_in_order() {
 }
 
 #[test]
+fn t9_feature_description_is_one_step_but_independent_commands_still_split() {
+    use super::backlog::split_chained_request;
+    let request = super::tests::T9_REQUEST;
+    assert_eq!(split_chained_request(request), [request]);
+    assert_eq!(split_chained_request("elimina X, luego haz Y, luego mergea Z, luego crea un agente"),
+        ["elimina X", "haz Y", "mergea Z", "crea un agente"]);
+}
+
+#[test]
 fn model_tasks_are_optional_and_do_not_invalidate_the_reply() {
     use super::protocol::{leaked_native_tools, parse_reply};
     for invalid in [json!(null), json!(42), json!({"unexpected": true})] {

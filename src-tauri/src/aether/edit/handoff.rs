@@ -2,11 +2,12 @@
 use crate::persistence::{autonomy_tools::metadata_path, Memory};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_DIFF: usize = 4 * 1024;
 const MAX_EVIDENCE: usize = 8 * 1024;
+const MAX_READ: usize = 128 * 1024;
 const CLIPPED: &str = "\n[truncado]";
 /// How every mission must leave its work, in AETHER's own fixed words (the model writes none of it): committed, verified
 /// and said in one line, so its branch can be integrated with `aether-worktrees integrate` without guessing.
@@ -164,11 +165,69 @@ impl HandoffStore {
         crate::verify::runtime::default_base().map(Self::new)
     }
 
+    pub(in crate::aether) fn valid_id(id: &str) -> bool {
+        id.len() == 6 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
     pub(crate) fn path_for(&self, mission_id: &str) -> Result<PathBuf, String> {
-        if mission_id.len() != 6 || !mission_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if !Self::valid_id(mission_id) {
             return Err("identificador de misión inválido para handoff".into());
         }
         Ok(self.0.join("aether/handoffs").join(format!("{mission_id}.md")))
+    }
+
+    /// Call only with a mission id resolved against Aether's own records.
+    pub(in crate::aether) fn read(&self, mission_id: &str, budget: usize) -> String {
+        let Ok(path) = self.path_for(mission_id) else { return read_state("refused", budget) };
+        let Ok(bytes) = self.read_bytes(&path) else { return read_state("unavailable", budget) };
+        if bytes.len() > MAX_READ {
+            // Never redact a raw prefix: the scan boundary could split a credential.
+            return read_result("", true, budget);
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else { return read_state("unavailable", budget) };
+        let cleaned: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
+        read_result(&crate::assistant::redact(&cleaned), false, budget)
+    }
+
+    fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let parent = self.0.parent().filter(|p| p.is_absolute()).ok_or_else(denied)?;
+        let relative = path.strip_prefix(parent).map_err(|_| denied())?;
+        let mut dir = fs::canonicalize(parent)?;
+        // Match the writer's boundary: none of the store-managed components may redirect the read.
+        #[cfg(windows)]
+        let mut guards = Vec::new();
+        for part in relative.parent().ok_or_else(denied)?.components() {
+            dir.push(part);
+            #[cfg(windows)]
+            let meta = {
+                use std::os::windows::fs::OpenOptionsExt;
+                // BACKUP_SEMANTICS | OPEN_REPARSE_POINT; pin the directory without FILE_SHARE_DELETE.
+                let handle = OpenOptions::new().read(true).share_mode(3).custom_flags(0x0220_0000).open(&dir)?;
+                let meta = handle.metadata()?;
+                guards.push(handle);
+                meta
+            };
+            #[cfg(not(windows))]
+            let meta = fs::symlink_metadata(&dir)?;
+            if !meta.is_dir() || redirected(&meta) { return Err(denied()); }
+        }
+        let file_path = dir.join(relative.file_name().ok_or_else(denied)?);
+        let meta = fs::symlink_metadata(&file_path)?;
+        if !meta.is_file() || redirected(&meta) { return Err(denied()); }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000).share_mode(3); // OPEN_REPARSE_POINT
+        }
+        let file = options.open(file_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || redirected(&meta) || !has_single_link(&file, &meta)? { return Err(denied()); }
+        let mut bytes = Vec::new();
+        file.take(MAX_READ as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     /// Call only after approval. Invalid ids and destinations never create a file;
@@ -198,6 +257,81 @@ impl HandoffStore {
     }
 }
 
+#[cfg(windows)]
+fn has_single_link(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
+    use std::{ffi::c_void, mem::MaybeUninit, os::windows::io::AsRawHandle};
+
+    // BY_HANDLE_FILE_INFORMATION (FILETIME is two DWORDs).
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut FileInformation) -> i32;
+    }
+
+    let mut info = MaybeUninit::uninit();
+    // This is the same live handle that will be read; Win32 initializes info on success.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() }.number_of_links == 1)
+}
+
+#[cfg(not(windows))]
+fn has_single_link(_: &fs::File, meta: &fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.nlink() == 1)
+}
+
+pub(in crate::aether) fn read_state(state: &str, budget: usize) -> String {
+    let result = serde_json::json!({"state": state}).to_string();
+    if result.len() <= budget { result } else { String::new() }
+}
+
+fn read_result(text: &str, scan_cut: bool, budget: usize) -> String {
+    let encode = |state: &str, text: &str| serde_json::json!({"state": state, "untrusted": true, "text": text}).to_string();
+    if !scan_cut && text.len() <= budget {
+        let full = encode("available", text);
+        if full.len() <= budget { return full; }
+    }
+    let mut result = encode("partial", "");
+    if result.len() > budget { return read_state("partial", budget); }
+    // Fit serialized bytes, not just text bytes (JSON escapes may expand them).
+    let (mut low, mut high) = (1, text.len().min(budget - result.len()));
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let candidate = encode("partial", &text[..text.floor_char_boundary(mid)]);
+        if candidate.len() <= budget {
+            result = candidate;
+            low = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+    result
+}
+
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    { meta.file_type().is_symlink() }
+}
+
 fn ensure_real_directory(dir: &Path) -> io::Result<()> {
     match fs::create_dir(dir) {
         Ok(()) => (),
@@ -205,13 +339,6 @@ fn ensure_real_directory(dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let meta = fs::symlink_metadata(dir)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    if !meta.is_dir() { return Err(io::ErrorKind::PermissionDenied.into()); }
+    if !meta.is_dir() || redirected(&meta) { return Err(io::ErrorKind::PermissionDenied.into()); }
     Ok(())
 }
