@@ -2111,13 +2111,18 @@ impl Aether {
                 handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
             let mut n = 0;
+            // Said as data already read, never in the shape of a call result: a model that sees its own call shapes before
+            // making any reaches for native functions (S6: Gemini through AGY, twice in a row on four of six questions).
+            if outcomes.iter().any(|(got, _)| !got.is_empty()) {
+                results.push("[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: you have no functions to call.\n".into());
+            }
             for (got, found) in outcomes {
                 sources.absorb(found);
                 for (call, text) in got {
                     reads.record(&call, &text);
                     failed_git.record(&call, &text);
                     n += 1;
-                    let envelope = format!("[0.{n}] {} -> {}\n", clean(&call.tool, 30), text);
+                    let envelope = format!("[0.{n}] already read ({}): {}\n", prefetch::describe(&call), text);
                     let (envelope, clipped) = context::tool_text_flagged(&envelope, context::TOOL_RESULT_BYTES);
                     if clipped { sources.clipped(); }
                     results.push(envelope);
@@ -2128,7 +2133,7 @@ impl Aether {
             // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
             if seeded && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
             if !seeds.is_empty() {
-                results.push("[0] Radar ran the calls above for your question before your first step: use them, do not ask for them again.\n".into());
+                results.push("[0] That is what Radar read before your first step: answer from it, and ask in calls only for what it does not hold.\n".into());
             }
         }
         for step in 1..=max_steps {

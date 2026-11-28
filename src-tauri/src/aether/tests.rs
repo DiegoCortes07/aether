@@ -6403,10 +6403,10 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1, "answered on the first step");
     let first = &prompts[0];
-    assert!(first.contains("[0.1] read_file -> ") && first.contains("BINARIO-UNICO aether-tui"), "the named file: {first}");
-    assert!(first.contains("línea 001 del README") && first.contains("[0.2] read_file -> "), "then the README");
+    assert!(first.contains("[0.1] already read (src-tauri/Cargo.toml): ") && first.contains("BINARIO-UNICO aether-tui"), "the named file: {first}");
+    assert!(first.contains("línea 001 del README") && first.contains("[0.2] already read (README.md): ") && first.contains("already read (README.md from character "), "then the README");
     assert!(first.contains("línea 260 del README"), "its later pages too, up to three");
-    assert!(first.contains("Radar ran the calls above for your question before your first step"));
+    assert!(first.contains("Before your first step Radar already read what your question names") && first.contains("you have no functions to call") && !first.contains("read_file -> "), "data already read, never the shape of a call result");
     assert!(reply.contains("read_file"), "the reads are sources of the answer: {reply}");
     // Off (the default of these tests): the first step starts with no results, as before.
     let r = rig(&[r#"{"say":"ok"}"#], none());
@@ -6429,7 +6429,7 @@ fn a_question_about_an_agent_s_state_with_its_session_seeded_answers_on_its_firs
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1, "one model call");
     assert!(prompts[0].contains("These are all the tool steps you get"), "{}", prompts[0]);
-    assert!(prompts[0].contains("session_read -> ") && prompts[0].contains("agent_tree -> "), "the seeds it answers from");
+    assert!(prompts[0].contains("already read (the index of the agent's session)") && prompts[0].contains("already read (the latest text of the agent's session)") && prompts[0].contains("already read (the agent tree)"), "the seeds it answers from");
     assert!(reply.starts_with("Lee su sesión."), "{reply}");
 }
 

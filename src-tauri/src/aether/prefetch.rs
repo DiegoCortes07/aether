@@ -115,6 +115,20 @@ pub(super) fn agent_session(events: &[AgentEvent], folder: &Path) -> Option<Call
 pub(super) const MAX_PAGES: usize = 3;
 const READMES: [&str; 3] = ["README.md", "Readme.md", "readme.md"];
 
+/// What a seed read, for the line that introduces its result (never its content): `README.md`, `git log -n 5 --stat`.
+pub(super) fn describe(call: &Call) -> String {
+    let text = |key: &str| call.args[key].as_str().unwrap_or_default().to_owned();
+    let what = match call.tool.as_str() {
+        "read_file" => match call.args["offset"].as_u64() { Some(at) => format!("{} from character {at}", text("path")), None => text("path") },
+        "git" => format!("git {}", call.args["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" ")),
+        "search" => format!("search for «{}»", text("pattern")),
+        "session_read" => format!("the {} of the agent's session", if call.args["tail"] == true { "latest text" } else { "index" }),
+        "agent_tree" => "the agent tree".to_owned(),
+        other => other.to_owned(),
+    };
+    crate::assistant::clean(&what, 120)
+}
+
 /// The next page of a seeded `read_file` whose result was cut (`…[recortado] … "offset": N`), as the model would ask.
 pub(super) fn next_page(call: &Call, text: &str) -> Option<Call> {
     if call.tool != "read_file" { return None; }

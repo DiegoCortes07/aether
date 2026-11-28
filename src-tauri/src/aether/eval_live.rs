@@ -8,7 +8,7 @@
 //!
 //! - `AETHER_EVAL_BATTERY`: a JSON array of `{question, model?, expected?}` (required).
 //! - `AETHER_EVAL_OUT`: where the records go (required); a `<out>.trace.jsonl` next to it keeps AETHER's events per question.
-//! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api` or `deepseek`, keys from the user's
+//! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api`, `openai-api`, `deepseek` or `agy` (Antigravity), keys from the user's
 //!   credential store as in the app; `AETHER_EVAL_MODEL` its model (default `claude-haiku-5-5`, DeepSeek's first one for
 //!   `deepseek`); `AETHER_EVAL_EFFORT` its effort (optional).
 //! - `AETHER_EVAL_ONLY`: 1-based question numbers to ask, as `1-6` or `7,9` (default: all).
@@ -114,7 +114,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let out_path = PathBuf::from(env("AETHER_EVAL_OUT").expect("AETHER_EVAL_OUT: where the answers go"));
     let engine = env("AETHER_EVAL_ENGINE").unwrap_or_else(|| "claude".into());
     let model = env("AETHER_EVAL_MODEL").unwrap_or_else(|| match engine.as_str() {
-        "deepseek" => crate::assistant::models::default_model("deepseek").unwrap_or_default().to_owned(),
+        "deepseek" | "openai-api" => crate::assistant::models::default_model(&engine).unwrap_or_default().to_owned(),
+        "agy" => crate::assistant_agy::DEFAULT_MODEL.to_owned(),
         _ => "claude-haiku-5-5".into(),
     });
     let cwd = env("AETHER_EVAL_CWD").map(PathBuf::from)
@@ -143,12 +144,18 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let calls: CallLog = Arc::default();
     let recorded = |inner: Arc<dyn Provider>| Arc::new(Recorded { inner, log: calls.clone() }) as Arc<dyn Provider>;
     let claude = recorded(Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host)));
-    let assistant = Arc::new(Assistant::new(headless.events_arc(), claude.clone(), None, Limits::from_env()));
+    // Antigravity is the assistant's primary provider, as in the app; the other engines hop over it.
+    let primary = if engine == "agy" { recorded(Arc::new(crate::assistant_agy::AgyProvider::detect())) } else { claude.clone() };
+    let assistant = Arc::new(Assistant::new(headless.events_arc(), primary, None, Limits::from_env()));
     assistant.set_memory(memory.clone());
     assistant.set_claude(claude);
     // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store.
     match engine.as_str() {
-        "claude" => {}
+        "claude" | "agy" => {}
+        "openai-api" => {
+            let api = crate::assistant::api::Engine::OpenAi;
+            assistant.set_api(api, recorded(api.configure_system().expect("the OpenAI API provider")));
+        }
         "anthropic-api" => {
             let api = crate::assistant::api::Engine::Anthropic;
             assistant.set_api(api, recorded(api.configure_system().expect("the Anthropic API provider")));
@@ -158,7 +165,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
             let key: crate::assistant_deepseek::KeySource = Arc::new(move || service.stored_key());
             assistant.set_deepseek(recorded(Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new())))));
         }
-        other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api or deepseek, not {other}"),
+        other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api, openai-api, deepseek or agy, not {other}"),
     }
     assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table");
     if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
