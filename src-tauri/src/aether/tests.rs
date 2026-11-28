@@ -5935,3 +5935,99 @@ fn u1_code_question_followed_by_a_greeting_keeps_the_legacy_reply() {
     assert_eq!(r.says().last(), Some(&reply));
     u1_passive(&r);
 }
+
+/// The JSON object the model received for the last `read_file` of a prompt (one line after the call's label).
+fn u2_tool_json(prompt: &str) -> serde_json::Value {
+    let at = prompt.rfind("read_file -> ").expect("a read_file result in the prompt") + "read_file -> ".len();
+    let rest = &prompt[at..];
+    serde_json::from_str(&rest[..rest.find('\n').unwrap()]).expect("the whole JSON reached the model")
+}
+fn u2_range(folder: &std::path::Path, path: &str, start: serde_json::Value, end: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"tool":"read_file","args":{"folder":folder,"path":path,"startLine":start,"endLine":end}})
+}
+
+#[test]
+fn u2_say_returns_a_ranged_page_that_fits_the_real_context_and_the_footer_says_only_what_arrived() {
+    let r = rig(&[], none());
+    let body: String = (1..=300).map(|n| format!("línea {n:03}: fn función_{n}() {{ /* 😀 */ }} {}\n", "·".repeat(40))).collect();
+    std::fs::write(r.folder.join("big.rs"), &body).unwrap();
+    u1_script(&r, vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())], "Vi el inicio del archivo.");
+    let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
+    let prompts = r.prompts();
+    let page = u2_tool_json(&prompts[1]);
+    let raw = page.to_string();
+    assert!(raw.len() <= 8192, "{}", raw.len());
+    assert_eq!((page["state"].as_str(), page["coverage"].as_str(), page["reason"].as_str(), page["eof"].as_bool()), (Some("ok"), Some("partial"), Some("page_budget"), Some(false)), "{raw}");
+    let first_end = page["covered"]["endLine"].as_u64().unwrap();
+    assert!(first_end < 200 && page["next"].as_str().is_some_and(|c| c.starts_with("c-")), "{raw}");
+    assert!(page["text"].as_str().unwrap().starts_with("línea 001: fn función_1()"));
+    assert!(reply.contains(&format!("read_file · partial: líneas 1-{first_end}; falta parte del rango (límite de página)")), "{reply}");
+    assert!(!reply.contains("read_file · available") && !reply.contains("big.rs") && !reply.contains(&*r.folder.to_string_lossy()), "{reply}");
+    assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
+    // The model continues with the opaque cursor: the next page picks up where this one ended and reaches the end.
+    let mut cursor = page["next"].as_str().unwrap().to_owned();
+    let mut end = (first_end, page["covered"]["endsMidLine"].as_bool().unwrap());
+    for _ in 0..30 {
+        let call = serde_json::json!({"tool":"read_file","args":{"folder":r.folder,"path":"big.rs","cursor":cursor}});
+        u1_script(&r, vec![call], "Sigo.");
+        let reply = r.aether.say("sigue con big.rs").unwrap().reply;
+        let next = u2_tool_json(r.prompts().last().unwrap());
+        assert_eq!(next["state"], "ok", "{next}");
+        assert_eq!(next["requested"], serde_json::json!({"startLine":1,"endLine":200}));
+        let covered = &next["covered"];
+        assert_eq!(covered["startLine"].as_u64().unwrap(), if end.1 { end.0 } else { end.0 + 1 }, "contiguous pages");
+        assert_eq!(covered["startsMidLine"].as_bool().unwrap(), end.1);
+        end = (covered["endLine"].as_u64().unwrap(), covered["endsMidLine"].as_bool().unwrap());
+        assert!(next.to_string().len() <= 8192);
+        match next["next"].as_str() {
+            Some(c) => cursor = c.to_owned(),
+            None => {
+                assert_eq!((next["coverage"].as_str(), next["reason"].as_str()), (Some("complete"), None));
+                assert!(reply.contains("read_file · available: líneas") && reply.contains("del rango; no el archivo completo"), "{reply}");
+                assert_eq!(end.0, 200);
+                return;
+            }
+        }
+    }
+    panic!("the range never completed");
+}
+
+#[test]
+fn u2_say_refuses_an_invalid_range_without_a_source_audit_cursor_or_event_trace() {
+    let r = rig(&[], none());
+    let audits = r.memory.audit_list(100).len();
+    u1_script(&r, vec![u2_range(&r.folder, "notes.md", 0.into(), 3.into()), u2_range(&r.folder, "notes.md", "FORGED_VALUE".into(), 3.into())], "No pude leer ese rango.");
+    let reply = r.aether.say("¿Qué dice notes.md?").unwrap().reply;
+    let prompt = &r.prompts()[1];
+    assert_eq!(u2_tool_json(prompt), serde_json::json!({"state":"refused","reason":"invalid_range"}));
+    assert_eq!(prompt.matches(r#"{"state":"refused","reason":"invalid_range"}"#).count(), 2);
+    assert!(!prompt.contains("FORGED_VALUE") || prompt.matches("FORGED_VALUE").count() <= 1, "rejected values are not echoed back in a result");
+    assert!(!prompt.contains("FOUND_ME"), "no content reached the model");
+    assert_eq!(reply.matches("read_file · refused: sin contenido consultado").count(), 1, "{reply}");
+    assert!(!reply.contains("available") && !reply.contains("partial") && !reply.contains("FORGED_VALUE"), "{reply}");
+    assert_eq!(r.memory.audit_list(100).len(), audits, "no audit row");
+    assert_eq!(r.aether.read_cursors.len(), 0);
+    assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
+    u1_passive(&r);
+}
+
+#[test]
+fn u2_say_ranged_reads_keep_the_code_target_and_never_use_the_read_anywhere_permission() {
+    let (r, beta) = u1_two_repos();
+    let alpha = u1_name(&r.folder);
+    let outside = std::env::current_dir().unwrap().join(".tmp").join(format!("u2-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("far.txt"), "OUTSIDE_RANGED_MARKER\n").unwrap();
+    u1_script(&r, vec![u2_range(&r.folder, "notes.md", 1.into(), 1.into()), u2_range(&beta.0, "b-notes.md", 1.into(), 1.into()), u2_range(&outside, "far.txt", 1.into(), 1.into())], "Listo.");
+    let reply = r.aether.say(&format!("¿Cómo funciona notes.md en {alpha}?")).unwrap().reply;
+    let prompt = &r.prompts()[1];
+    assert!(prompt.contains("FOUND_ME"), "the named project is read");
+    assert!(prompt.contains("refused: el destino de la pregunta es") && prompt.contains(&alpha), "{prompt}");
+    assert!(prompt.contains(r#"{"state":"refused","reason":"access_denied"}"#), "an unrecognized folder is denied: {prompt}");
+    for marker in ["BETA_ONLY_MARKER", "OUTSIDE_RANGED_MARKER"] { assert!(!r.prompts().iter().any(|p| p.contains(marker)), "{marker}"); }
+    assert!(reply.contains("read_file · available") && reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
+    u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
+    u1_passive(&r);
+    let _ = std::fs::remove_dir_all(&outside);
+}

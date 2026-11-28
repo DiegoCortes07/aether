@@ -71,3 +71,29 @@ fn u1_legacy_local_rows_and_zero_tool_answers_are_unchanged() {
     assert!(text.contains("read_file · available: contenido leído (acotado)") && text.contains("terminal_tail · unavailable: sin contenido consultado"), "{text}");
     assert_eq!(Sources::default().finish("Hola.", false, false), "Hola.");
 }
+
+#[test]
+fn u2_ranged_read_rows_follow_the_json_state_without_paths_text_or_arguments() {
+    let row = |json: &str| { let mut s = Sources::default(); s.record(&call("read_file"), json); s.finish("R", false, false) };
+    let page = |extra: &str| format!(r#"{{"state":"ok","requested":{{"startLine":1,"endLine":9}},"covered":{{"startLine":3,"endLine":5,"startsMidLine":false,"endsMidLine":false}},"text":"SECRET_BODY C:/private","eof":false,{extra}}}"#);
+    let complete = row(&page(r#""next":null,"coverage":"complete","reason":null"#));
+    assert!(complete.contains("Aether · read_file · available: líneas 3-5 del rango; no el archivo completo"), "{complete}");
+    let paged = row(&page(r#""next":"c-0","coverage":"partial","reason":"page_budget""#));
+    assert!(paged.contains("read_file · partial: líneas 3-5; falta parte del rango (límite de página)"), "{paged}");
+    let scan = row(r#"{"state":"ok","requested":{"startLine":900,"endLine":901},"covered":null,"text":"","eof":false,"next":"c-0","coverage":"partial","reason":"scan_budget"}"#);
+    assert!(scan.contains("read_file · partial: sin texto en esta página; el inicio del rango aún no se alcanzó"), "{scan}");
+    assert!(row(&page(r#""next":null,"coverage":"partial","reason":"redacted""#)).contains("partial: líneas 3-5; texto enmascarado u omitido"));
+    let past = row(r#"{"state":"ok","requested":{"startLine":9,"endLine":9},"covered":null,"text":"","eof":true,"next":null,"coverage":"complete","reason":null}"#);
+    assert!(past.contains("read_file · available: sin texto en esta página del rango"), "{past}");
+    for refused in [r#"{"state":"refused","reason":"invalid_range"}"#, r#"{"state":"refused","reason":"stale_cursor"}"#, r#"{"state":"refused","reason":"access_denied"}"#, r#"{"state":"refused","reason":"not_text"}"#] {
+        let text = row(refused);
+        assert!(text.contains("Aether · read_file · refused: sin contenido consultado") && !text.contains("available"), "{text}");
+    }
+    let io = row(r#"{"state":"unavailable","reason":"io_error"}"#);
+    assert!(io.contains("Aether · read_file · unavailable: sin contenido consultado"), "{io}");
+    for text in [&complete, &paged, &scan] { assert!(!text.contains("SECRET_BODY") && !text.contains("C:/private") && !text.contains("c-0"), "{text}"); }
+    let mut legacy = Sources::default();
+    legacy.local_outcome("read_file", true, "### lookup 1 (read_file x)\nabc");
+    legacy.record(&call("read_file"), "### lookup 1 (read_file x)\nabc");
+    assert_eq!(legacy.finish("R", false, false).matches("read_file").count(), 1, "legacy text keeps its single row");
+}

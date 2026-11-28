@@ -43,6 +43,11 @@ impl Sources {
         let state = state(&v);
         let unavailable = matches!(state, "unavailable" | "refused");
         let tool = call.tool.as_str();
+        if tool == "read_file" {
+            // Only the ranged/cursor JSON reaches here; the legacy text is described by `local_outcome`. No path, text or argument is repeated.
+            let (state, detail) = ranged(&v);
+            return self.push(format!("Aether · read_file · {state}: {detail}"));
+        }
         let (label, detail) = match tool {
             "memory_search" | "memory_context" | "memory_observation" => {
                 let project = reference(&call.text("project"));
@@ -102,6 +107,28 @@ fn state(v: &Value) -> &'static str {
             || v["skippedChars"].as_u64().unwrap_or(0) > 0
             || ["next", "nextSkip"].iter().any(|key|v.get(key).is_some_and(|x| !x.is_null())) => "partial",
         _ => "available",
+    }
+}
+/// What a ranged `read_file` result says about itself: its state and, for text, the lines of THIS page only.
+fn ranged(v: &Value) -> (&'static str, String) {
+    let none = || ("unavailable", "sin contenido consultado".to_owned());
+    match v["state"].as_str() {
+        Some("refused") => ("refused", "sin contenido consultado".into()),
+        Some("ok") if v.is_object() => {
+            let span = match (v["covered"]["startLine"].as_u64(), v["covered"]["endLine"].as_u64()) {
+                (Some(a), Some(b)) => format!("líneas {a}-{b}"),
+                _ => "sin texto en esta página".into(),
+            };
+            match (v["coverage"].as_str(), v["reason"].as_str()) {
+                (Some("complete"), None) => ("available", format!("{span} del rango; no el archivo completo")),
+                (_, Some("page_budget")) => ("partial", format!("{span}; falta parte del rango (límite de página)")),
+                (_, Some("scan_budget")) => ("partial", format!("{span}; el inicio del rango aún no se alcanzó (límite de búsqueda)")),
+                (_, Some("redacted")) => ("partial", format!("{span}; texto enmascarado u omitido")),
+                (_, Some("timeout")) => ("partial", format!("{span}; lectura interrumpida por tiempo")),
+                _ => ("partial", format!("{span}; cobertura incompleta")),
+            }
+        }
+        _ => none(),
     }
 }
 /// Never echo raw paths, payloads, Markdown, credentials or arbitrary IDs in provenance.

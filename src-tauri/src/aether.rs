@@ -369,6 +369,8 @@ pub struct Aether {
     user_cut: AtomicUsize,
     /// The code destination bound to the turn in progress (`CodeTarget`); only a turn's own read calls are held to it.
     code_target: Mutex<Option<TurnTarget>>,
+    /// Continuations of ranged `read_file` calls (bounded and ephemeral; the model only holds an opaque id).
+    read_cursors: crate::assistant::lookups::local::Cursors,
     /// Checkpoint store for per-turn in-place edit backups and `/undo`.
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
     handoff_store: Mutex<Option<edit::handoff::HandoffStore>>,
@@ -657,7 +659,7 @@ Tools:
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}
-{\"tool\":\"read_file\",\"args\":{\"folder\":\"...\",\"path\":\"relative file\"}}
+{\"tool\":\"read_file\",\"args\":{\"folder\":\"...\",\"path\":\"relative file\"}}   (exact lines: add \"startLine\" and \"endLine\" (both integers, at most 200 lines apart), or continue with only folder, path and the \"cursor\" from a previous \"next\". The JSON result is partial until coverage is \"complete\"; a refused or unavailable result has no content)
 {\"tool\":\"search\",\"args\":{\"folder\":\"...\",\"pattern\":\"text, 3+ characters\"}}
 {\"tool\":\"terminal_tail\",\"args\":{\"target\":\"t-...\"}}
 {\"tool\":\"memory\",\"args\":{\"folder\":\"...\"}}
@@ -1151,7 +1153,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -2513,7 +2515,7 @@ impl Aether {
         turn
     }
 
-    fn local_lookup(&self, call: &Call, sources: Option<&mut response::Sources>) -> ToolOutcome {
+    fn local_lookup(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
         self.state("investigando");
         // Only a turn's own calls carry a `sources` row, and only they are held to the question's destination: a direct
         // `run_tool` or a queued call keeps the unrestricted read-anywhere behavior.
@@ -2527,6 +2529,19 @@ impl Aether {
         let lookup=RawLookup{kind:call.tool.clone(),project:call.text("folder"),path:call.text("path"),
             pattern:call.text("pattern"),..Default::default()};
         let memory=self.assistant.memory();
+        if call.tool == "read_file" && crate::assistant::lookups::local::is_ranged(&call.args) {
+            // Ranged/cursor mode: its own validation, confinement and budget; it never uses the wider read-anywhere path.
+            let ranged = crate::assistant::lookups::local::run_ranged(&call.args, &self.known_projects(), budget, &self.read_cursors, memory.as_deref());
+            if ranged.validated {
+                let ok = ranged.json.starts_with(r#"{"state":"ok""#);
+                let argument = self.record_local_tool(&lookup, ok, 0);
+                self.emit_console(AetherEvent::Tool { tool: call.tool.clone(), ok, summary: "lectura por rango".into() }, argument, None);
+            } else {
+                self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: false, summary: "rango o cursor no válido".into() });
+            }
+            // The source row comes from the JSON itself (`Sources::record`), never from a guess about what was read.
+            return ToolOutcome::Result(ranged.json);
+        }
         let result=crate::assistant::lookups::local::run(&lookup,&self.known_projects(),memory.as_deref());
         if let Some(sources) = sources { sources.local_outcome(&call.tool, result.ok, &result.text); }
         let argument = self.record_local_tool(&lookup, result.ok, result.outside_reads);
@@ -2565,7 +2580,7 @@ impl Aether {
                 self.emit(AetherEvent::Tool { tool: call.tool.clone(), ok: result.is_ok(), summary: if result.is_ok() { "sesiones consultadas".into() } else { "consulta de sesiones fallida".into() } });
                 ToolOutcome::Result(result.unwrap_or_else(|e| serde_json::json!({"error": clean(&e, 160)}).to_string()))
             }
-            "list_dir" | "read_file" | "search" => self.local_lookup(call, sources.as_deref_mut()),
+            "list_dir" | "read_file" | "search" => self.local_lookup(call, budget, sources.as_deref_mut()),
             "terminal_tail" | "memory" | "audit" => {
                 self.state("investigando");
                 let lookup = RawLookup {
