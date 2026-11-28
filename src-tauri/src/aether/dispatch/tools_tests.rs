@@ -1092,7 +1092,8 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
     assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("tu árbol y tus terminales no se tocan"), "{done}");
     assert!(worktree.join("README.md").is_file());
     assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/menu-css-"));
-    assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 3), "{:?}", r.host.log.lock().unwrap());
+    // Wait for every expected entry, the Enter included: it is typed after the task, on its own.
+    assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 4), "{:?}", r.host.log.lock().unwrap());
     assert_eq!(*r.host.log.lock().unwrap(), vec![format!("spawn claude {}", worktree.to_string_lossy()), format!("shared Cargo target {}", worktree.to_string_lossy()), format!("n1:arregla el CSS del menú {}", crate::aether::edit::handoff::FINISH_LINE), "n1:\r".to_string()]);
     let audit = r.memory.audit_list(20);
     assert!(audit.iter().any(|e| e.action_kind == "aether_dispatch_mission" && e.approved_by_user && e.execution_status == "ok"));
