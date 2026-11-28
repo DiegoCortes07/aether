@@ -89,6 +89,28 @@ impl NativeTranscriptStore {
         Self::new(roots)
     }
 
+    /// The one `projects/<project>/<id>.jsonl` of a Claude session asked for by its full id, found by looking for that
+    /// name in each project folder instead of walking every transcript (`scan`: about 0.8 s over a busy profile, paid on
+    /// every read; odd/tasks/aether-haiku-latency-live-detection.md S6). The same confinement as the walk: a plain local
+    /// file inside the root. `None` (the walk decides, as before) for a sub-agent, a short id, no match or two.
+    fn claude_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<PathBuf> {
+        if source != NativeSource::Claude || actor_id.is_some() || !safe_id(session_id) { return None; }
+        let name = format!("{session_id}.jsonl");
+        let mut found = Vec::new();
+        for (_, root) in self.roots.iter().filter(|(s, _)| *s == source) {
+            if network(root) || !root.is_dir() || !regular(root) { continue; }
+            let Ok(base) = root.canonicalize() else { continue };
+            if network(&base) { continue; }
+            let Ok(projects) = fs::read_dir(root) else { continue };
+            for project in projects.flatten() {
+                let candidate = project.path().join(&name);
+                if candidate.is_file() && regular(&candidate) && candidate.canonicalize().is_ok_and(|c| c.starts_with(&base)) { found.push(candidate); }
+                if found.len() > 1 { return None; }
+            }
+        }
+        found.pop()
+    }
+
     /// `None` when no configured root of this source exists: that is "sin datos", not zero sessions.
     fn scan(&self, source: NativeSource) -> Option<(Vec<Entry>, bool)> {
         let mut found = None::<(Vec<Entry>, bool)>;
@@ -205,6 +227,12 @@ impl NativeTranscriptStore {
 
     /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
     fn open(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Opened, String> {
+        if let Some(path) = self.claude_main_file(source, session_id, actor_id) {
+            let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
+            let len = file.metadata().map_err(|_| "source unreadable")?.len();
+            if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
+            return Ok(Opened::File(file, Version { modified_ms: modified(&path), path, len }));
+        }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
         let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
@@ -375,4 +403,32 @@ fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod fast_open_tests {
+    use super::*;
+
+    /// odd/tasks/aether-haiku-latency-live-detection.md S6: a full Claude id is opened from its project folder without the
+    /// walk; a short id, a sub-agent and a duplicate still go the walk's way, with its answers.
+    #[test]
+    fn a_full_claude_id_opens_its_file_and_short_or_duplicate_ids_keep_the_walk_s_answers() {
+        let root = std::env::temp_dir().join(format!("aether-native-open-{}", uuid::Uuid::new_v4()));
+        let line = "{\"type\":\"user\",\"sessionId\":\"x\",\"message\":{\"role\":\"user\",\"content\":\"hola\"}}\n";
+        for project in ["C--a", "C--b"] { fs::create_dir_all(root.join(project)).unwrap(); }
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        fs::write(root.join("C--a").join(format!("{id}.jsonl")), line).unwrap();
+        let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]);
+        let fast = store.claude_main_file(NativeSource::Claude, id, None).expect("found by name");
+        assert!(fast.ends_with(format!("C--a/{id}.jsonl").replace('/', std::path::MAIN_SEPARATOR_STR)));
+        assert!(store.timeline("claude", id, None).unwrap().is_ok(), "read through the fast path");
+        assert!(store.claude_main_file(NativeSource::Claude, &id[id.len() - 12..], None).is_none(), "a short id is the walk's");
+        assert!(store.timeline("claude", &id[id.len() - 12..], None).unwrap().is_ok(), "and the walk still resolves it");
+        assert!(store.claude_main_file(NativeSource::Claude, id, Some("a1")).is_none(), "a sub-agent is the walk's");
+        fs::write(root.join("C--b").join(format!("{id}.jsonl")), line).unwrap();
+        assert!(store.claude_main_file(NativeSource::Claude, id, None).is_none(), "two of them: the walk decides");
+        assert_eq!(store.timeline("claude", id, None).err().as_deref(), Some("duplicate session id"));
+        assert_eq!(store.timeline("claude", "no-such-session-0000", None).err().as_deref(), Some("session not found"));
+        let _ = fs::remove_dir_all(root);
+    }
 }

@@ -6478,6 +6478,14 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
     let r = rig(&[r#"{"say":"El host sobrevive al cierre: voy a explicarte por qué en detalle si quieres. Corre aparte y guarda las ConPTY, así una compilación sigue. Es el diseño desde la T6 y no depende de la TUI para nada de su ciclo de vida, que es independiente por completo y se documenta en docs/terminal-host.md con detalle, incluyendo cómo se reemplaza sin caídas y cómo se reconecta el cliente cuando vuelve, además de cómo se autentica la tubería local con el SID del usuario y por qué eso evita que otro usuario de la máquina se conecte a tus terminales, y finalmente cómo se limita el tamaño de los mensajes."}"#], none());
     assert!(r.aether.say("¿por qué?").unwrap().reply.starts_with("El host sobrevive"));
     assert!(announces_work("Voy a leer lo que ya tengo y cerrar la respuesta."));
+    // Seen on DeepSeek and the Claude Code CLI (2026-11-28): openings of a step, not answers.
+    for step in ["El README ya lo deja bastante cerrado, pero quiero confirmarlo en el código antes de dártelo como definitivo. Reviso el catálogo de motores.",
+                 "Puedo contestar con lo que ya quedó observado; no hace falta otra lectura para esto.",
+                 "Reviso el catálogo de motores y el observador.", "**Consultando** la forma de ejecución del agente."] {
+        assert!(announces_work(step), "{step}");
+    }
+    assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
+    assert!(RULES.contains("gets a short answer, about 150 words, unless the user asks to explain in depth"));
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
