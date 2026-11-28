@@ -182,6 +182,23 @@ impl Tailer {
         true
     }
 
+    /// A hook named `path`: whatever its session's origin decides (followed, held until its transcript says what it
+    /// is, or dropped as Gentle Shell's), the scan never takes it as a hook-less session. Only touches the scan's memory.
+    pub fn claim(&self, path: &Path) {
+        if !self.is_allowed(path) { return; }
+        let mut discovery = self.discovery.lock().unwrap();
+        discovery.pending.remove(path);
+        discovery.known.insert(path.to_path_buf());
+    }
+
+    /// The scan's clock for a test: when the tailer counts as started, and how old a transcript must be to be taken.
+    #[cfg(test)]
+    pub(crate) fn discovery_clock(&self, since_ms: u64, adopt_after_ms: u64) {
+        let mut d = self.discovery.lock().unwrap();
+        d.since_ms = since_ms;
+        d.adopt_after_ms = adopt_after_ms;
+    }
+
     /// Stops following `path` and the sub-agent files tailed with it. Only touches the watched set.
     pub fn unwatch(&self, path: &Path) -> bool {
         // Let go for good: the scan never takes it back.
@@ -374,15 +391,6 @@ mod tests {
         }
     }
 
-    impl Tailer {
-        /// The scan's clock for a test: when the tailer counts as started, and how old a transcript must be to be taken.
-        fn discovery_clock(&self, since_ms: u64, adopt_after_ms: u64) {
-            let mut d = self.discovery.lock().unwrap();
-            d.since_ms = since_ms;
-            d.adopt_after_ms = adopt_after_ms;
-        }
-    }
-
     /// A `claude -p` transcript as Claude Code 2.x writes it: the prompt, a tool call, its result, then the reply.
     fn claude_p_lines(entry: &str) -> String {
         [
@@ -528,9 +536,13 @@ mod tests {
         f.tailer.poll_once();
         let subs = project(&f).join("live").join("subagents");
         std::fs::create_dir_all(&subs).unwrap();
-        std::fs::write(subs.join("agent-a1.jsonl"), r#"{"type":"assistant","sessionId":"live","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"t9","name":"Grep","input":{"pattern":"fn"}}]}}"#.to_owned() + "\n").unwrap();
+        std::fs::write(subs.join("agent-a1.jsonl"), [
+            r#"{"type":"user","sessionId":"live","isSidechain":true,"message":{"role":"user","content":"Busca las funciones"}}"#,
+            r#"{"type":"assistant","sessionId":"live","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"t9","name":"Grep","input":{"pattern":"fn"}}]}}"#,
+        ].map(|l| l.to_owned() + "\n").concat()).unwrap();
         f.tailer.poll_once();
         let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|e| e.kind == Kind::Prompt).count(), 1, "only the session's own prompt, not the sub-agent's task");
         let tool = seen.iter().find(|e| e.kind == Kind::ToolStart && e.tool.as_deref() == Some("Grep")).expect("the sub-agent's tool");
         assert_eq!(tool.actor.as_deref(), Some("subagent"));
         assert!(tool.actor_id.is_some());

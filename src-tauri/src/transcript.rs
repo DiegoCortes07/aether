@@ -183,7 +183,9 @@ pub fn hookless_events(line: &str, now_ms: u64, capture_text: bool, hint: Option
                     hook(if failed { "PostToolUseFailure" } else { "PostToolUse" }, extra);
                 }
             } else {
-                // The prompt the user typed (a string, or text blocks); command and reminder plumbing is not a prompt.
+                // The prompt the user typed (a string, or text blocks); command and reminder plumbing is not a prompt, nor
+                // the task a sub-agent's own file starts with (no hook reports that one either).
+                if actor.is_some() { return out; }
                 let text = match blocks {
                     Some(Value::String(s)) => s.clone(),
                     Some(Value::Array(items)) => items.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),

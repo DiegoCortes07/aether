@@ -221,6 +221,8 @@ fn handle(
                         .map(Path::new).filter(|p| tailer.is_allowed(p)).map(Path::to_path_buf);
                     let session = payload.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
                     let cwd = payload.get("cwd").and_then(|v| v.as_str());
+                    // Named by a hook, so never a hook-less session for the tailer's scan, even while `origin` holds it.
+                    if let Some(p) = &transcript { tailer.claim(p); }
                     apply(origin.route(session, cwd, transcript, event, now), sink, tailer);
                     Response::from_string("")
                 }
@@ -583,6 +585,31 @@ mod tests {
         assert!(!tailer.is_watching(&file));
         let _ = std::fs::remove_dir_all(root);
         let _ = Kind::Prompt;
+    }
+
+    /// odd/tasks/aether-haiku-latency-live-detection.md S4 (verifier blocker): a hooked session held in a folder with a
+    /// live Gentle Shell is never also taken by the tailer's scan for hook-less sessions, so nothing is emitted twice.
+    #[test]
+    fn a_held_hooked_session_is_never_taken_by_the_scan_and_its_events_are_not_duplicated() {
+        use crate::model::Kind;
+        let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
+        tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let dir = root.join("C--gs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("held.jsonl");
+        hook(addr, "held", "/gs", "SessionStart", &file);
+        // A whole transcript head, as the scan would take it: entrypoint, session and folder.
+        std::fs::write(&file, "{\"type\":\"user\",\"entrypoint\":\"cli\",\"sessionId\":\"held\",\"cwd\":\"/gs\",\"message\":{\"content\":\"haz x\"}}\n").unwrap();
+        tailer.discover_once();
+        tailer.poll_once();
+        assert!(!tailer.is_watching(&file), "held by the origin, claimed by its hook");
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", kinds(&seen));
+        hook(addr, "held", "/gs", "PreToolUse", &file);
+        tailer.discover_once();
+        tailer.poll_once();
+        assert_eq!(kinds(&seen), vec![Kind::SessionStart, Kind::ToolStart]);
+        assert!(tailer.is_watching(&file));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
