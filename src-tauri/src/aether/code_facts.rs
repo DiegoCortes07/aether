@@ -19,6 +19,7 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     let Some(code) = joined(files, |p| p.eq_ignore_ascii_case(named)) else { return Vec::new() };
     let pages = joined(files, |p| matches!(ext(p).as_str(), "html" | "htm")).unwrap_or_default();
     let styles = joined(files, |p| ext(p) == "css").unwrap_or_default();
+    let data = joined(files, |p| ext(p) == "json").unwrap_or_default();
     let mut out = Vec::new();
     unused_functions(&code, &pages, &mut out);
     if !pages.is_empty() { missing_ids(&code, &pages, &mut out); }
@@ -27,6 +28,8 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     unguarded_key_repeat(&code, &mut out);
     reduce_without_start(&code, &mut out);
     try_around_drawing(&code, &mut out);
+    catch_around_drawing(&code, &mut out);
+    fixed_currency(&code, &data, &mut out);
     unescaped_html(&code, &mut out);
     json_without_ok(&code, &mut out);
     max_of_spread(&code, &mut out);
@@ -192,12 +195,46 @@ fn reduce_without_start(code: &str, out: &mut Vec<String>) {
 fn try_around_drawing(code: &str, out: &mut Vec<String>) {
     for (i, _) in code.match_indices("try {") {
         let Some((body, _)) = call_args(code, i + 4) else { continue };
-        let draws = ["render", "draw", "pintar", "dibujar", "renderizar"].iter().any(|w| body.match_indices(w).any(|(j, _)| body[j..].chars().take_while(|c| ident(*c)).count() > 0 && body[j..].contains('(')));
+        let draws = DRAW_WORDS.iter().any(|w| body.match_indices(w).any(|(j, _)| body[j..].chars().take_while(|c| ident(*c)).count() > 0 && body[j..].contains('(')));
         let after = &code[i + 4 + body.len()..];
         let Some(catch) = after.find("catch").filter(|c| *c < 40) else { continue };
         let handler: String = after[catch..].chars().take(300).collect::<String>().to_lowercase();
-        if draws && ["carg", "load", "fetch", "data.json"].iter().any(|w| handler.contains(w)) {
+        if draws && LOAD_WORDS.iter().any(|w| handler.contains(w)) {
             out.push(format!("El `try` de la línea {} también envuelve el dibujo: un fallo al pintar se muestra como un error de carga.", line_of(code, i)));
+        }
+    }
+}
+
+/// Words a failed load is reported with, and calls that draw.
+const LOAD_WORDS: [&str; 4] = ["carg", "load", "fetch", "data.json"];
+const DRAW_WORDS: [&str; 5] = ["render", "draw", "pintar", "dibujar", "renderizar"];
+
+/// `name().catch(…)` whose handler speaks of loading while `name` also draws: a drawing bug is reported as a failed load
+/// (S8, f18: the promise form the `try` check did not see).
+fn catch_around_drawing(code: &str, out: &mut Vec<String>) {
+    for (i, _) in code.match_indices(").catch(") {
+        let name: String = code[..i].chars().rev().skip_while(|c| *c == '(').take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        if name.is_empty() { continue; }
+        let handler: String = code[i..].chars().take(300).collect::<String>().to_lowercase();
+        if !LOAD_WORDS.iter().any(|w| handler.contains(w)) { continue; }
+        let Some(def) = code.find(&format!("function {name}(")).and_then(|d| code[d..].find('{').map(|b| d + b)) else { continue };
+        let Some((body, _)) = call_args(code, def) else { continue };
+        if DRAW_WORDS.iter().any(|w| body.contains(&format!("{w}")) && body.contains('(')) {
+            out.push(format!("`{name}().catch(…)` (línea {}) atrapa también el dibujo que hace `{name}`: un fallo al pintar se muestra como un error de carga.", line_of(code, i)));
+        }
+    }
+}
+
+/// A currency written in the code (`currency: 'USD'`) while the data read names its own (`"moneda"`, `"currency"`).
+fn fixed_currency(code: &str, data: &str, out: &mut Vec<String>) {
+    if !["\"moneda\"", "\"currency\""].iter().any(|k| data.contains(k)) { return; }
+    for key in ["currency: '", "currency: \"", "currency:'", "currency:\""] {
+        if let Some(i) = code.find(key) {
+            let value: String = code[i + key.len()..].chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            if value.len() == 3 {
+                out.push(format!("`currency: '{value}'` (línea {}) fija la moneda aunque los datos leídos traen la suya.", line_of(code, i)));
+                return;
+            }
         }
     }
 }
@@ -283,6 +320,18 @@ mod tests {
         assert!(has("-Infinity", 11), "{found:?}");
         let guarded = "async function init() {\n  const res = await fetch('data.json');\n  if (!res.ok) throw new Error(res.status);\n  const data = await res.json();\n  try { parse(data); } catch (e) { status.textContent = 'No se pudieron cargar'; }\n  render(data);\n}\nfunction total(rows) { return rows.reduce((a, r) => a + r.ventas, 0); }\nfunction top(rows) { return Math.max(...rows.map(r => r.ventas), 1); }\nfunction render(d) { tabla.textContent = d.region; }\ninit();\nrender;\nparse;\ntotal;\ntop;\n";
         assert!(facts("app.js", &[("app.js".into(), guarded.into())]).is_empty(), "{:?}", facts("app.js", &[("app.js".into(), guarded.into())]));
+    }
+
+    #[test]
+    fn a_promise_catch_around_drawing_and_a_fixed_currency_are_found_and_their_guarded_forms_are_not() {
+        let js = "async function iniciar() {\n  const d = await cargar();\n  renderTabla(d);\n}\niniciar().catch(() => { estado.textContent = 'No se pudo cargar data.json'; });\nconst fmt = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'USD' });\nfmt;\ncargar;\nrenderTabla;\n";
+        let files = vec![("app.js".to_owned(), js.to_owned()), ("data.json".to_owned(), "{\"moneda\": \"CLP\", \"registros\": []}".to_owned())];
+        let found = facts("app.js", &files);
+        assert!(found.iter().any(|f| f.starts_with("`iniciar().catch(…)` (línea 5)")), "{found:?}");
+        assert!(found.iter().any(|f| f.starts_with("`currency: 'USD'` (línea 6)")), "{found:?}");
+        // The currency is the data's own (or the data names none), and the catch guards only the load.
+        let guarded = "async function iniciar() {\n  const d = await cargar();\n  return d;\n}\niniciar().catch(() => { estado.textContent = 'No se pudo cargar'; });\nconst fmt = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'USD' });\nfmt;\ncargar;\n";
+        assert!(facts("app.js", &[("app.js".into(), guarded.into()), ("data.json".into(), "{\"registros\": []}".into())]).is_empty());
     }
 
     #[test]
