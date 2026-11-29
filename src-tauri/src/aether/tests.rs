@@ -6563,13 +6563,14 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "the count of tasks with their code written out of the total (a count from that table, never a made-up percentage)",
         "a plan states intent, the file states fact",
         "Markup alone (an element, id or style no code uses yet) does not make a task partial: the task is missing until code does it.",
-        "A claim about the data (a formula, a total, a ratio between fields) only when the rows read bear it out in every row.",
-        "Then review it as a careful reviewer would, naming each defect with its function or line, in five passes: (1) each plan item about this file",
+        "A claim about the data (a formula, a ratio) only when every row read bears it out.",
+        "Then review it as a careful reviewer would, naming each defect with its function or line, in five passes over the code that exists, defects first: (1) a function, flag or export written and never called, set or listed where it is needed",
+        "Then, briefly, plan items not there yet or done differently. Quote the line a defect is in; one you cannot quote is not one.",
         "(2) each handler and state flag: does every action respect pause, game over or loading, can a key fire it twice",
         "Work each one through with the code's own values and give the exact result (NaN, not Infinity",
-        "List only real defects and never invent one; say none was found when that is so.",
+        "List only real defects; say none was found when that is so.",
         "A named file not written yet: say so, then give what the plan specifies for it in detail",
-        "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
+        "When reads disagree, the file read whole wins.",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
     }
