@@ -222,7 +222,9 @@ fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
     if only_sep { return tok.into(); }
     if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" { *mask_next = true; return tok.into(); }
     let sep = tok.find('=').or_else(|| tok.match_indices(':').map(|(i, _)| i).find(|i| !tok[*i..].starts_with("://")));
-    if let Some(i) = sep.filter(|i| *i > 0) {
+    // `e.key=='Escape'`, `e.key!==x`: a comparison, not a key being set (a secret-shaped value is still masked below).
+    let comparison = |i: usize| tok[i..].starts_with("==") || tok[..i].ends_with('!');
+    if let Some(i) = sep.filter(|i| *i > 0 && !comparison(*i)) {
         let (key, value) = (&tok[..i], &tok[i + 1..]);
         if sensitive_key(key) {
             if value.is_empty() { *mask_next = true; return tok.into(); }
@@ -251,7 +253,9 @@ pub fn redact(input: &str) -> String {
         let tok: String = chars[start..i].iter().collect();
         let mut j = i;
         while j < n && (chars[j].is_whitespace() || chars[j] == '"' || chars[j] == '\'') { j += 1; }
-        out.push_str(&redact_token(&tok, j < n && matches!(chars[j], ':' | '='), &mut mask_next));
+        // `e.key === 'ArrowDown'` compares, it does not set a key: its value is code (S7), never masked for its name.
+        let sets = j < n && matches!(chars[j], ':' | '=') && !(chars[j] == '=' && chars.get(j + 1) == Some(&'='));
+        out.push_str(&redact_token(&tok, sets, &mut mask_next));
     }
     out
 }

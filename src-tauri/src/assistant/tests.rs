@@ -106,6 +106,22 @@ fn credentials_are_masked_and_ordinary_text_survives() {
     }
 }
 
+/// S7: a comparison in code (`e.key === 'ArrowDown'`) is not a key being set: its value is code the user asks about, and
+/// masking it made a file review report a syntax error that is not there. An assignment of the same names still masks,
+/// and a value shaped like a secret is masked whatever compares it.
+#[test]
+fn a_comparison_in_code_keeps_its_value_and_an_assignment_or_a_secret_shape_is_still_masked() {
+    for code in ["if (e.key === 'ArrowDown') softHeld = false;", "if (event.key == \"Enter\") submit();", "if (e.key !== 'p') return;",
+                 "if (e.key=='Escape') close();", "if (e.key!=='x') go();", "const same = api_key === other_key;"] {
+        assert_eq!(redact(code), code, "{code}");
+    }
+    for (input, secret) in [("api_key = 'hunter2'", "hunter2"), ("api_key: topsecretvalue", "topsecretvalue"), ("e.key = 'abc123def'", "abc123def"),
+                            ("if (api_key === 'sk-proj-abcdefghijklmnop1234') x();", "abcdefghijklmnop1234")] {
+        let out = redact(input);
+        assert!(!out.contains(secret) && out.contains("[redacted"), "{secret} leaked from: {input} -> {out}");
+    }
+}
+
 #[test]
 fn realistic_credential_shapes_found_by_the_verifier_are_masked_too() {
     let cases: [(&str, &str); 16] = [
