@@ -51,7 +51,6 @@ pub(crate) mod direct;
 pub(crate) mod dispatch;
 pub(crate) mod edit;
 mod read_progress;
-mod review;
 mod failed_git;
 mod missing_sessions;
 mod prefetch;
@@ -2101,7 +2100,6 @@ impl Aether {
         // What the question itself says to read, read before the first model step (S6): the same guarded dispatch as the
         // model's own calls, so the first step starts from the evidence instead of spending a whole call to ask for it.
         let mut seeded = false;
-        let mut reviewer: Option<review::Review> = None;
         if !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst) && self.prefetch.load(Ordering::SeqCst) {
             let seeds = prefetch::seeds(user, &turn_target, &events);
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
@@ -2134,11 +2132,9 @@ impl Aether {
             if outcomes.iter().any(|(got, _)| !got.is_empty()) {
                 results.push("[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: you have no functions to call.\n".into());
             }
-            let mut all_read: Vec<(Call, String)> = Vec::new();
             for (got, found) in outcomes {
                 sources.absorb(found);
                 for (call, text) in got {
-                    all_read.push((call.clone(), text.clone()));
                     reads.record(&call, &text);
                     failed_git.record(&call, &text);
                     n += 1;
@@ -2152,14 +2148,6 @@ impl Aether {
             // A question about an agent whose session was read with its git state and tree already has every source such an
             // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
             if seeded && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
-            // A review of a named file that was read: a second call goes over that file for its defects alone, at the same
-            // time as this one (S7: one fast call named fewer real defects than the baseline), and its list is added under
-            // the answer. The answer itself then describes the file and where its task list stands.
-            let material = if seeded && prefetch::reviews_a_file(user) { prefetch::review_material(user, &all_read) } else { Vec::new() };
-            if !material.is_empty() {
-                reviewer = Some(review::start(engine, review::prompt(user, &material)));
-                results.push(review::SPLIT.into());
-            }
             if !seeds.is_empty() {
                 results.push("[0] That is what Radar read before your first step: answer from it, and ask in calls only for what it does not hold.\n".into());
             }
@@ -2312,7 +2300,6 @@ impl Aether {
                 } else { said };
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
-                let said = match reviewer.take() { Some(review) => review.add_to(said), None => said };
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let mut text = protocol::final_answer(&sources.finish(&said, omitted, shortened));

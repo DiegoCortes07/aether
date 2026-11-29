@@ -6435,43 +6435,6 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert!(!r.prompts()[0].contains("[0.1]"));
 }
 
-/// Answers a review prompt (`review::HEAD`) with a defect list and anything else with the answer: the two calls of a
-/// reviewed turn run at once, so which one comes first is not fixed.
-struct Reviewing { prompts: Mutex<Vec<String>> }
-impl Provider for Reviewing {
-    fn name(&self) -> &'static str { "agy" }
-    fn model(&self) -> String { "reviewing".into() }
-    fn readiness(&self) -> Result<(), String> { Ok(()) }
-    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
-        self.prompts.lock().unwrap().push(prompt.to_owned());
-        let response = if prompt.starts_with(super::review::HEAD) { "- **tick (línea 2)**: sigue cayendo en pausa." } else { r#"{"say":"game.js dibuja el tablero."}"# };
-        Ok(ProviderReply { response: response.into(), model: "reviewing".into(), usage: None })
-    }
-}
-
-/// S7: a review of a named file that was read runs a second call over that file for its defects, beside the answer, and
-/// its list goes under the answer; a question that names no file read runs one call, as before.
-#[test]
-fn a_named_file_that_was_read_gets_a_parallel_review_under_the_answer() {
-    let provider = Arc::new(Reviewing { prompts: Mutex::new(vec![]) });
-    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
-    let r = rig_events(provider.clone(), seq, none(), |_, _| {});
-    std::fs::write(r.folder.join("game.js"), "let paused = false;\nfunction tick() { y += 1; }\n").unwrap();
-    r.aether.set_prefetch(true);
-    let reply = r.aether.say("¿Qué hace game.js ahora mismo y qué le falta?").unwrap().reply;
-    let prompts = provider.prompts.lock().unwrap().clone();
-    assert_eq!(prompts.len(), 2, "the answer and its review");
-    let review = prompts.iter().find(|p| p.starts_with(super::review::HEAD)).expect("a review prompt");
-    assert!(review.contains("<file path=\"game.js\">") && review.contains("function tick() { y += 1; }"), "{review}");
-    let answer = prompts.iter().find(|p| !p.starts_with(super::review::HEAD)).unwrap();
-    assert!(answer.contains(super::review::SPLIT.trim()), "the answer is told the defects are the review's");
-    assert!(reply.starts_with("game.js dibuja el tablero.") && reply.contains(&format!("{}\n\n- **tick (línea 2)**: sigue cayendo en pausa.", super::review::TITLE)), "{reply}");
-    // A file named but not there: no review, one call.
-    provider.prompts.lock().unwrap().clear();
-    r.aether.say("¿Qué hace nada.js ahora mismo?").unwrap();
-    assert_eq!(provider.prompts.lock().unwrap().len(), 1);
-}
-
 /// S6: a question about an agent's state whose session the turn read before its first step is answered on that step:
 /// the seeds are every source such an answer uses. A request to act on the agent keeps its steps.
 #[test]
