@@ -112,11 +112,16 @@ fn credentials_are_masked_and_ordinary_text_survives() {
 #[test]
 fn a_comparison_in_code_keeps_its_value_and_an_assignment_or_a_secret_shape_is_still_masked() {
     for code in ["if (e.key === 'ArrowDown') softHeld = false;", "if (event.key == \"Enter\") submit();", "if (e.key !== 'p') return;",
-                 "if (e.key=='Escape') close();", "if (e.key!=='x') go();", "const same = api_key === other_key;"] {
+                 "if (e.key=='Escape') close();", "if (e.key!=='x') go();", "switch (key === 'Enter') {}"] {
         assert_eq!(redact(code), code, "{code}");
     }
+    // Only a name that is just `key` compares freely: a credential compared in code, or HTTPie's `name==value` query
+    // parameter, still masks (the verifier of S7 found both).
     for (input, secret) in [("api_key = 'hunter2'", "hunter2"), ("api_key: topsecretvalue", "topsecretvalue"), ("e.key = 'abc123def'", "abc123def"),
-                            ("if (api_key === 'sk-proj-abcdefghijklmnop1234') x();", "abcdefghijklmnop1234")] {
+                            ("if (api_key === 'sk-proj-abcdefghijklmnop1234') x();", "abcdefghijklmnop1234"),
+                            ("if password == \"hunter2\":", "hunter2"), ("if (req.query.token === 'letmein') ok();", "letmein"),
+                            ("http x.io api_key==abc123", "abc123"), ("http :8080/cb access_token==s3cr3tvalue", "s3cr3tvalue"),
+                            ("if token != 'dev-key-123': deny()", "dev-key-123")] {
         let out = redact(input);
         assert!(!out.contains(secret) && out.contains("[redacted"), "{secret} leaked from: {input} -> {out}");
     }

@@ -213,7 +213,8 @@ fn mask_userinfo(text: &str) -> String {
 
 fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
     let lower = tok.to_ascii_lowercase();
-    let only_sep = tok.chars().all(|c| c == ':' || c == '=');
+    // `=`, `:`, `==`, `!=`: the operator between a name and its value, never masked itself.
+    let only_sep = tok.chars().all(|c| matches!(c, ':' | '=' | '!')) && tok.chars().any(|c| c != '!');
     if *mask_next {
         if only_sep || SCHEMES.contains(&lower.as_str()) { return tok.into(); }
         *mask_next = false;
@@ -222,8 +223,10 @@ fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
     if only_sep { return tok.into(); }
     if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" { *mask_next = true; return tok.into(); }
     let sep = tok.find('=').or_else(|| tok.match_indices(':').map(|(i, _)| i).find(|i| !tok[*i..].starts_with("://")));
-    // `e.key=='Escape'`, `e.key!==x`: a comparison, not a key being set (a secret-shaped value is still masked below).
-    let comparison = |i: usize| tok[i..].starts_with("==") || tok[..i].ends_with('!');
+    // `e.key=='Escape'`, `e.key!=='x'`: a key pressed being compared, not a key being set. Only a name that is just `key`,
+    // and only when nothing follows the operator in the token (`key==abc123` is HTTPie setting a query parameter).
+    let comparison = |i: usize| (tok[i..].starts_with("==") || tok[..i].ends_with('!'))
+        && tok[i..].trim_start_matches('=').is_empty() && compares_a_key(tok[..i].trim_end_matches('!'));
     if let Some(i) = sep.filter(|i| *i > 0 && !comparison(*i)) {
         let (key, value) = (&tok[..i], &tok[i + 1..]);
         if sensitive_key(key) {
@@ -236,6 +239,9 @@ fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
     if sensitive_key(tok) && (sep_follows || tok.starts_with('-')) { *mask_next = true; return tok.into(); }
     if looks_secret(tok) { REDACTED.into() } else { tok.into() }
 }
+
+/// `key`, `e.key`, `event.key`: the key a keyboard handler compares, never a credential's name (`api_key`, `token`).
+fn compares_a_key(name: &str) -> bool { name.rsplit('.').next().is_some_and(|last| last.eq_ignore_ascii_case("key")) }
 
 /// Masks credentials in free text. Conservative on purpose: long hash-like tokens (including 40-digit
 /// commit ids) are masked too, because a hash cannot be told apart from a key by shape alone.
@@ -253,8 +259,10 @@ pub fn redact(input: &str) -> String {
         let tok: String = chars[start..i].iter().collect();
         let mut j = i;
         while j < n && (chars[j].is_whitespace() || chars[j] == '"' || chars[j] == '\'') { j += 1; }
-        // `e.key === 'ArrowDown'` compares, it does not set a key: its value is code (S7), never masked for its name.
-        let sets = j < n && matches!(chars[j], ':' | '=') && !(chars[j] == '=' && chars.get(j + 1) == Some(&'='));
+        // `e.key === 'ArrowDown'` compares the key pressed, it does not set one: its value is code (S7). A credential
+        // compared in code (`password == "hunter2"`) still masks.
+        let compares = chars[j..].starts_with(&['=', '=']) || chars[j..].starts_with(&['!', '=']);
+        let sets = j < n && (matches!(chars[j], ':' | '=') || compares) && !(compares && compares_a_key(&tok));
         out.push_str(&redact_token(&tok, sets, &mut mask_next));
     }
     out
