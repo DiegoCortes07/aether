@@ -75,6 +75,13 @@ pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
     out
 }
 
+/// A question that names a file and asks what it does, what it lacks or what is wrong in it (S7): a review.
+pub(super) fn reviews_a_file(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    words(user).any(|w| file_word(w).is_some())
+        && ["qué hace", "que hace", "le falta", "revisa", "errores", "bugs", "defectos", "está mal", "esta mal", "review"].iter().any(|p| lower.contains(p))
+}
+
 /// A question about how something works or is built, or an explicit request for depth.
 pub(super) fn asks_how(user: &str) -> bool {
     let lower = user.to_lowercase();
@@ -570,6 +577,16 @@ mod tests {
         // With its folder it is that one or nothing.
         assert!(seeds_in("lee docs/prefetch.rs", &dir).iter().all(|c| c.tool != "read_file"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_question_naming_a_file_and_what_it_does_or_lacks_is_a_review_and_others_are_not() {
+        for q in ["¿Qué hace game.js ahora mismo y qué le falta?", "revisa src/app.ts", "¿hay bugs en index.html?", "¿Qué está mal en styles.css?"] {
+            assert!(reviews_a_file(q), "{q}");
+        }
+        for q in ["¿Qué hace el agente ahora mismo?", "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml?", "¿Cuánto le falta para terminar?"] {
+            assert!(!reviews_a_file(q), "{q}");
+        }
     }
 
     #[test]

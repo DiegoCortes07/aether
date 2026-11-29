@@ -1731,7 +1731,8 @@ impl Aether {
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
-        let engine = self.assistant.engine_snapshot();
+        // A question that reviews a named file thinks more on a fast model (S7): it has the time, and found fewer defects.
+        let engine = if prefetch::reviews_a_file(user) { self.assistant.review_engine_snapshot() } else { self.assistant.engine_snapshot() };
         // What the turn's engine reads of it (`user_chars`): the TUI says so when a message is longer. Fixed for the whole
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
         let limit = user_chars(engine.input_limit(None));
