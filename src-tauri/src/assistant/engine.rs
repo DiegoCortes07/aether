@@ -283,6 +283,7 @@ impl Assistant {
 
 /// Owned by one turn; sticky success changes the first attempt, never the frozen fallback policy.
 /// No AGY readiness probe is needed to construct or use this routing plan.
+#[derive(Clone)]
 pub(crate) struct EngineSnapshot {
     settings: crate::persistence::EngineSettings,
     primary: Arc<dyn Provider>,

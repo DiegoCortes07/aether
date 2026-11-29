@@ -75,6 +75,23 @@ pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
     out
 }
 
+/// A question that names a file and asks what it does, what it lacks or what is wrong in it (S7): a review.
+pub(super) fn reviews_a_file(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    words(user).any(|w| file_word(w).is_some())
+        && ["qué hace", "que hace", "le falta", "revisa", "errores", "bugs", "defectos", "está mal", "esta mal", "review"].iter().any(|p| lower.contains(p))
+}
+
+/// The seeded reads a review of the named file goes over: that file and the others read with it (task list, the files
+/// around it). Empty when the file the question names was not read, as when it is not written yet.
+pub(super) fn review_material(user: &str, read: &[(Call, String)]) -> Vec<(String, String)> {
+    let lower = user.to_lowercase();
+    let files: Vec<(String, String)> = read.iter().filter(|(c, _)| c.tool == "read_file")
+        .filter_map(|(c, text)| c.args["path"].as_str().map(|p| (p.to_owned(), text.clone()))).collect();
+    let named = files.iter().any(|(p, _)| lower.contains(&crate::assistant::base_name(p).to_lowercase()));
+    if named { files } else { Vec::new() }
+}
+
 /// A question about how something works or is built, or an explicit request for depth.
 pub(super) fn asks_how(user: &str) -> bool {
     let lower = user.to_lowercase();
@@ -570,6 +587,21 @@ mod tests {
         // With its folder it is that one or nothing.
         assert!(seeds_in("lee docs/prefetch.rs", &dir).iter().all(|c| c.tool != "read_file"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_question_naming_a_file_and_what_it_does_or_lacks_is_a_review_and_others_are_not() {
+        for q in ["¿Qué hace game.js ahora mismo y qué le falta?", "revisa src/app.ts", "¿hay bugs en index.html?", "¿Qué está mal en styles.css?"] {
+            assert!(reviews_a_file(q), "{q}");
+        }
+        for q in ["¿Qué hace el agente ahora mismo?", "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml?", "¿Cuánto le falta para terminar?"] {
+            assert!(!reviews_a_file(q), "{q}");
+        }
+        let read = |path: &str| (Call { tool: "read_file".into(), args: json!({"folder": "C:/p", "path": path}) }, format!("text of {path}"));
+        let seeded = [read("PLAN.md"), read("game.js"), (Call { tool: "git".into(), args: json!({}) }, "status".to_owned())];
+        let material = review_material("¿Qué hace game.js ahora mismo y qué le falta?", &seeded);
+        assert_eq!(material.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["PLAN.md", "game.js"], "the files read, never git");
+        assert!(review_material("¿Qué hace game.js ahora mismo?", &seeded[..1]).is_empty(), "the named file was not read: no review");
     }
 
     #[test]
