@@ -101,15 +101,109 @@ fn selected(spec: &str, total: usize) -> Vec<usize> {
 fn env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.trim().is_empty()) }
 
 /// The Claude sessions the observer has seen in `cwd`, by id.
-fn claude_sessions_in(headless: &Headless, cwd: &str) -> Vec<String> {
+/// The sessions of `program`'s agent the observer has seen in `cwd`: Claude Code by its agent, Gentle Shell by its source
+/// (its events take the agent of their provider), Antigravity by its `agy:` sessions.
+fn agent_sessions_in(headless: &Headless, cwd: &str, program: &str) -> Vec<String> {
     let key = crate::claude_origin::project_key(cwd);
+    let theirs = |e: &crate::model::AgentEvent| match program {
+        "gentle-shell" => e.source.as_deref() == Some("gentle-shell"),
+        "agy" => e.agent == Agent::Agy && e.session_id.starts_with("agy:"),
+        _ => e.agent == Agent::Claude,
+    };
     let mut ids: Vec<String> = headless.events().snapshot().into_iter()
-        .filter(|e| e.agent == Agent::Claude && e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str()))
+        .filter(|e| theirs(e) && e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str()))
         .map(|e| e.session_id)
         .collect();
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// The end of a hosted screen, as one lowercase string without spaces (the host sometimes drops them).
+fn screen_of(terminals: &HostedTerminals, id: &str, lines: usize) -> (Vec<String>, String) {
+    let screen = crate::assistant::actions::Terminals::tail(terminals, id, lines).unwrap_or_default();
+    let flat = screen.join("\n").to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    (screen, flat)
+}
+
+fn print_screen(terminals: &HostedTerminals, id: &str, when: &str) {
+    let (screen, _) = screen_of(terminals, id, 25);
+    eprintln!("--- hosted screen {when}:\n{}", screen.iter().filter(|l| !l.trim().is_empty()).map(|l| format!("  | {l}")).collect::<Vec<_>>().join("\n"));
+}
+
+/// Waits up to `secs` for `ready` to hold on the screen's end.
+fn wait_screen(terminals: &HostedTerminals, id: &str, lines: usize, secs: u64, ready: impl Fn(&str) -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(secs) {
+        if ready(&screen_of(terminals, id, lines).1) { return true; }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    false
+}
+
+/// Starts `program` in the host in `cwd` and gives it `prompt` as the user would, each agent its own way:
+/// - Claude Code: the folder's own settings let it edit and run read-only commands; its folder-trust question
+///   («No, exit» selected, «Yes, I trust this folder» below) is answered Down then Enter; the task goes in once its
+///   input line shows.
+/// - Gentle Shell: the task goes in once it says it is waiting for input, with Enter again while it says startup is
+///   still in progress.
+/// - Antigravity: its folder-trust question («Yes, I trust this folder» selected) is confirmed with Enter; the task
+///   goes in once its input shows and the screen stops changing.
+/// The task is typed in the terminal, not through AETHER's delivery: the question here is what AETHER sees of a hosted
+/// agent, and its delivery waits for a readiness signal the app's hooks give and this run has none of.
+fn start_hosted(terminals: &HostedTerminals, program: &str, cwd: &std::path::Path, model: &str, prompt: &str) -> String {
+    use crate::assistant::actions::Terminals;
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    if program == "claude" {
+        let settings = cwd.join(".claude");
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(settings.join("settings.local.json"), r#"{"permissions":{"defaultMode":"acceptEdits","allow":["Bash(ls:*)","Bash(pwd)","Bash(git status:*)","Bash(git log:*)","Bash(git diff:*)","Bash(cat:*)","Bash(node:*)","Bash(which:*)"]}}"#).unwrap();
+    }
+    let options = crate::terminal::protocol::LaunchOptions { model: (!model.is_empty()).then(|| model.to_owned()), ..Default::default() };
+    let id = terminals.spawn_launch(program, &cwd_text, "agente", &options).unwrap_or_else(|e| panic!("the host starts {program}: {}", e.message));
+    let send = |bytes: &[u8]| { let _ = terminals.client.write_bytes(&id, bytes); };
+    match program {
+        "claude" => {
+            if wait_screen(terminals, &id, 40, 30, |s| s.contains("trust")) {
+                std::thread::sleep(Duration::from_millis(1500));
+                send(b"\x1b[B");
+                std::thread::sleep(Duration::from_millis(400));
+                send(b"\r");
+            }
+            wait_screen(terminals, &id, 40, 30, |s| s.contains("acceptedits") || s.contains("forshortcuts") || s.contains("try\""));
+        }
+        "gentle-shell" => { wait_screen(terminals, &id, crate::terminal::protocol::MAX_TAIL_LINES, 60, |s| s.contains("waitingforinput")); }
+        _ => {
+            // Its folder-trust question has «Yes, I trust this folder» selected: Enter confirms it, then its input shows.
+            if wait_screen(terminals, &id, 40, 30, |s| s.contains("doyoutrustthecontents") || s.contains("forshortcuts")) && screen_of(terminals, &id, 40).1.contains("doyoutrustthecontents") {
+                std::thread::sleep(Duration::from_millis(1000));
+                send(b"\r");
+                wait_screen(terminals, &id, 40, 30, |s| s.contains("forshortcuts"));
+            }
+            // Then quiet for three seconds in a row, or forty in all.
+            let (mut last, mut since, started) = (String::new(), Instant::now(), Instant::now());
+            while started.elapsed() < Duration::from_secs(40) {
+                let now = screen_of(terminals, &id, 40).1;
+                if now != last { last = now; since = Instant::now(); } else if !last.is_empty() && since.elapsed() >= Duration::from_secs(3) { break; }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+    print_screen(terminals, &id, "before the task");
+    send(prompt.as_bytes());
+    std::thread::sleep(Duration::from_millis(600));
+    send(b"\r");
+    if program == "gentle-shell" {
+        // Enter during its startup is refused and the text stays in the editor: press it again, as the user would.
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(1500));
+            if !screen_of(terminals, &id, crate::terminal::protocol::MAX_TAIL_LINES).1.contains("startupisstillinprogress") { break; }
+            send(b"\r");
+        }
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    print_screen(terminals, &id, "after the task");
+    id
 }
 
 /// The live agent of a run: a process of its own, or a session of AETHER's terminal host.
@@ -156,6 +250,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let cwd_text = cwd.to_string_lossy().into_owned();
     let questions: Vec<Question> = serde_json::from_str(&std::fs::read_to_string(&battery).unwrap()).expect("a JSON array of questions");
     let only = selected(&env("AETHER_EVAL_ONLY").unwrap_or_default(), questions.len());
+    // `AETHER_EVAL_AGENT_PROGRAM`: the live agent, `claude` (default), `gentle-shell` or `agy` (the last two only hosted).
+    let program = env("AETHER_EVAL_AGENT_PROGRAM").unwrap_or_else(|| "claude".into());
 
     // The real machine, on this thread: the CLI, the user's profile and its Claude projects folder.
     let host = Host::from_lookup(&|k| std::env::var_os(k));
@@ -165,7 +261,9 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let dir = |name: &str| { let p = scratch.join(name); std::fs::create_dir_all(&p).unwrap(); p };
     let headless = Headless::start(&DataRoot::new(dir("data")).unwrap(), Config {
         addr: "127.0.0.1:0".into(),
-        roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
+        // The real stores of the agents a run can watch (Gentle Shell keeps pi sessions; the agy watcher reads its bridge maps
+        // from the pi roots, so both are real); Codex stays empty.
+        roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: crate::agy_watcher::default_roots(), codex: vec![dir("codex")], pi: crate::pi_watcher::default_roots() },
         capture_text: true,
         usage_pollers: false,
     }).expect("the in-process observer starts");
@@ -223,45 +321,16 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
 
     // The live agent: a real CLI with no hooks and no terminal host, or (`AETHER_EVAL_HOSTED=1`) interactive Claude Code in
     // AETHER's own terminal host, its task typed by AETHER's delivery as when the user asks AETHER to start one.
-    let before = claude_sessions_in(&headless, &cwd_text);
+    let before = agent_sessions_in(&headless, &cwd_text, &program);
     let mut agent = env("AETHER_EVAL_AGENT").map(|prompt| {
-        let agent_model = env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into());
+        let agent_model = env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| match program.as_str() {
+            "agy" => crate::assistant_agy::DEFAULT_MODEL.to_owned(),
+            "gentle-shell" => String::new(),
+            _ => "claude-haiku-5-5".into(),
+        });
         let child = match &hosted {
-            Some(terminals) => {
-                // The folder's own Claude settings let it write its files (as a user who trusts the folder would set).
-                let settings = cwd.join(".claude");
-                std::fs::create_dir_all(&settings).unwrap();
-                // Its edits, and the read-only commands it starts with; anything else asks, as for the user.
-                std::fs::write(settings.join("settings.local.json"), r#"{"permissions":{"defaultMode":"acceptEdits","allow":["Bash(ls:*)","Bash(pwd)","Bash(git status:*)","Bash(git log:*)","Bash(git diff:*)","Bash(cat:*)","Bash(node:*)","Bash(which:*)"]}}"#).unwrap();
-                let options = crate::terminal::protocol::LaunchOptions { model: Some(agent_model.clone()), ..Default::default() };
-                let id = crate::assistant::actions::Terminals::spawn_launch(terminals.as_ref(), "claude", &cwd_text, "agente", &options).expect("the host starts Claude Code");
-                // A new folder first asks whether it is trusted, «No, exit» selected and «Yes, I trust this folder»
-                // below it: the user moves down to yes and confirms with Enter before giving the task.
-                let asked = Instant::now();
-                while asked.elapsed() < Duration::from_secs(30) {
-                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 40).unwrap_or_default().join("\n").to_lowercase();
-                    if screen.contains("trust") { std::thread::sleep(Duration::from_millis(1500)); let _ = terminals.client.write_bytes(&id, b"\x1b[B"); std::thread::sleep(Duration::from_millis(400)); let _ = terminals.client.write_bytes(&id, b"\r"); std::thread::sleep(Duration::from_millis(1500)); break; }
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                let show = |when: &str| {
-                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 25).unwrap_or_default();
-                    eprintln!("--- hosted screen {when}:\n{}", screen.iter().filter(|l| !l.trim().is_empty()).map(|l| format!("  | {l}")).collect::<Vec<_>>().join("\n"));
-                };
-                show("after the trust prompt");
-                // The task goes in once Claude Code shows its input line, not while it is still loading.
-                let loading = Instant::now();
-                while loading.elapsed() < Duration::from_secs(30) {
-                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 40).unwrap_or_default().join("\n").to_lowercase();
-                    if screen.contains("accept edits") || screen.contains("for shortcuts") || screen.contains("try \"") { break; }
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                // Typed as the user types it in the terminal: the question here is what AETHER sees of a hosted agent,
-                // not its delivery (which waits for a readiness signal the app's hooks give and this run has none of).
-                let _ = terminals.client.write_bytes(&id, prompt.as_bytes());
-                std::thread::sleep(Duration::from_millis(600));
-                let _ = terminals.client.write_bytes(&id, b"\r");
-                LiveAgent::Hosted(id)
-            }
+            Some(terminals) => LiveAgent::Hosted(start_hosted(terminals, &program, &cwd, &agent_model, &prompt)),
+            None if program != "claude" => panic!("AETHER_EVAL_AGENT_PROGRAM={program} runs only in AETHER's terminal host: set AETHER_EVAL_HOSTED=1"),
             None => LiveAgent::Process(std::process::Command::new(crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude")))
                 // `AETHER_EVAL_AGENT_PERMISSION=acceptEdits` lets the agent write files in its folder (a real piece of work).
                 .args(["-p", &prompt, "--model", &agent_model, "--permission-mode", &env("AETHER_EVAL_AGENT_PERMISSION").unwrap_or_else(|| "dontAsk".into())])
@@ -273,7 +342,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         let started = Instant::now();
         let mut detected = false;
         while started.elapsed() < Duration::from_secs(wait) {
-            if claude_sessions_in(&headless, &cwd_text).iter().any(|id| !before.contains(id)) { detected = true; break; }
+            if agent_sessions_in(&headless, &cwd_text, &program).iter().any(|id| !before.contains(id)) { detected = true; break; }
             std::thread::sleep(Duration::from_millis(250));
         }
         eprintln!("Live session detected by Tailer: {detected} (after {}ms)", started.elapsed().as_millis());
@@ -333,7 +402,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         records.push(record);
         traces.push(serde_json::json!({ "q": n, "calls": calls.lock().unwrap().clone(), "events":trace.lock().unwrap().iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>() }));
         // The agent's own session must still be visible for the next live question.
-        if agent.is_some() { eprintln!("  claude sessions in cwd seen by the observer: {}", claude_sessions_in(&headless, &cwd_text).len()); }
+        if agent.is_some() { eprintln!("  claude sessions in cwd seen by the observer: {}", agent_sessions_in(&headless, &cwd_text, &program).len()); }
     }
 
     match agent.as_mut() {
