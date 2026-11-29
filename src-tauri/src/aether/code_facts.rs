@@ -29,12 +29,46 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     out
 }
 
+/// A page `read_file` returned, with each line of the file numbered (`374| …`) from the first line its header names
+/// (S8: a review counted lines by eye and cited about fifteen wrong ones in one answer). The header and the notes after
+/// the text are left as they are.
+pub(super) fn numbered(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut lines = text.split_inclusive('\n').peekable();
+    // The lookup's own line (`### lookup 1 (read_file …)`) and the page header (`[líneas 41–80 de …]`) are not the file's.
+    if lines.peek().is_some_and(|l| l.starts_with("### lookup ")) { out.push_str(lines.next().unwrap_or_default()); }
+    let mut n = 1;
+    if let Some(rest) = lines.peek().and_then(|l| l.strip_prefix("[líneas ")) {
+        n = rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(1);
+        out.push_str(lines.next().unwrap_or_default());
+    }
+    let body: Vec<&str> = lines.collect();
+    let end = body.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    for (i, line) in body.iter().enumerate() {
+        if i >= end || is_note(line) { out.push_str(line); continue; }
+        out.push_str(&format!("{n}| {line}"));
+        n += 1;
+    }
+    out
+}
+
+/// A line read_file adds around a file's text, never one of the file's own.
+fn is_note(line: &str) -> bool {
+    line.starts_with("### lookup ") || line.starts_with("[líneas ") || line.starts_with("…[recortado]") || line.starts_with("…[fin de lo")
+}
+
 /// Every read of the files `want` picks, pages in order, with the page headers read_file adds left out.
 fn joined(files: &[(String, String)], want: impl Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = files.iter().filter(|(p, _)| want(p)).map(|(_, t)| t.as_str()).collect();
     if parts.is_empty() { return None; }
-    let keep = |l: &&str| !(l.starts_with("[líneas ") || l.starts_with("…[recortado]") || l.starts_with("…[fin de lo"));
-    Some(parts.iter().flat_map(|t| t.lines().filter(keep)).collect::<Vec<_>>().join("\n"))
+    // Each page without its notes and the blank lines read_file ends it with, so a line number counts the file's lines.
+    let mut all: Vec<&str> = Vec::new();
+    for t in &parts {
+        let lines: Vec<&str> = t.lines().filter(|l| !is_note(l)).collect();
+        let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+        all.extend_from_slice(&lines[..end]);
+    }
+    Some(all.join("\n"))
 }
 
 fn line_of(code: &str, at: usize) -> usize { code[..at].matches('\n').count() + 1 }
@@ -158,6 +192,17 @@ mod tests {
         assert!(found.iter().any(|f| f.contains("`keydown` (línea 3)")), "{found:?}");
         let guarded = "document.addEventListener('keydown', (e) => { if (e.repeat) return; });\n";
         assert!(facts("game.js", &files(guarded, "", "")).is_empty());
+    }
+
+    #[test]
+    fn a_read_page_is_numbered_from_the_line_its_header_names_and_its_notes_are_not() {
+        assert_eq!(numbered("let a = 1;\nlet b = 2;\n"), "1| let a = 1;\n2| let b = 2;\n");
+        let page = "[líneas 41–42 de 90 · caracteres 900–940 de 2000]\nfunction tick() {\n}\n…[recortado] Quedan 1060 caracteres: llama otra vez a read_file con \"offset\": 940 para seguir leyendo.";
+        assert_eq!(numbered(page), "[líneas 41–42 de 90 · caracteres 900–940 de 2000]\n41| function tick() {\n42| }\n…[recortado] Quedan 1060 caracteres: llama otra vez a read_file con \"offset\": 940 para seguir leyendo.");
+        // As the dispatch gives it: the lookup's own line first and blank lines after the text, neither numbered.
+        assert_eq!(numbered("### lookup 1 (read_file C:/p › game.js)\nlet a;\nlet b;\n\n\n"), "### lookup 1 (read_file C:/p › game.js)\n1| let a;\n2| let b;\n\n\n");
+        let found = facts("game.js", &[("game.js".into(), "### lookup 1 (read_file C:/p › game.js)\nlet a;\nfunction lonely() {}\n\n".into())]);
+        assert_eq!(found, ["`lonely` (línea 2) se define y nada en el archivo lo llama ni lo exporta."], "a fact's line counts the file's lines");
     }
 
     #[test]

@@ -6444,6 +6444,8 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert_eq!(prompts.len(), 1, "answered on the first step");
     let first = &prompts[0];
     assert!(first.contains("[0.1] already read (src-tauri/Cargo.toml): ") && first.contains("BINARIO-UNICO aether-tui"), "the named file: {first}");
+    assert!(first.contains("1| [package]\n") && first.contains("3| # BINARIO-UNICO aether-tui"), "S8: the named file with its lines numbered: {first}");
+    assert!(first.contains("línea 001 del README") && !first.contains("1| línea 001 del README"), "a file the question does not name is not numbered");
     assert!(first.contains("línea 001 del README") && first.contains("[0.2] already read (README.md): ") && first.contains("already read (README.md from character "), "then the README");
     assert!(first.contains("línea 260 del README"), "its later pages too, up to three");
     assert!(first.contains("Before your first step Radar already read what your question names") && first.contains("you have no functions to call") && !first.contains("read_file -> "), "data already read, never the shape of a call result");

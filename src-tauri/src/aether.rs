@@ -2141,8 +2141,13 @@ impl Aether {
                     reads.record(&call, &text);
                     failed_git.record(&call, &text);
                     n += 1;
-                    let envelope = format!("[0.{n}] already read ({}): {}\n", prefetch::describe(&call), text);
-                    let (envelope, clipped) = context::tool_text_flagged(&envelope, context::TOOL_RESULT_BYTES);
+                    // The file the question names, with its lines numbered: a review cites the line it means (S8).
+                    let named = call.tool == "read_file" && call.args["path"].as_str().is_some_and(|p| user.to_lowercase().contains(&crate::assistant::base_name(p).to_lowercase()));
+                    let shown = if named { code_facts::numbered(&text) } else { text.clone() };
+                    let envelope = format!("[0.{n}] already read ({}): {}\n", prefetch::describe(&call), shown);
+                    // The numbers add a few bytes a line: a numbered page keeps room for them instead of losing its middle.
+                    let room = if named { context::TOOL_RESULT_BYTES + 4096 } else { context::TOOL_RESULT_BYTES };
+                    let (envelope, clipped) = context::tool_text_flagged(&envelope, room);
                     if clipped { sources.clipped(); }
                     results.push(envelope);
                 }
