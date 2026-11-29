@@ -78,12 +78,33 @@ pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
 /// For a question about an agent, the screen of the live agent AETHER's terminal host runs in the question's folder
 /// (S9): what it shows now, and whether it waits on the user (a permission prompt that no event reports).
 pub(super) fn terminal_seed(user: &str, target: &TurnTarget, sessions: &[crate::terminal::protocol::SessionInfo]) -> Option<Call> {
-    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return None };
-    if !asks_about_an_agent(user) { return None; }
+    terminal_seeds(user, target, sessions, true).into_iter().next()
+}
+
+/// `terminal_seed`, and when the turn found no session of that agent to read (`have_session` false: an Antigravity
+/// conversation names its folder only once agy writes its history, S10), the files of the folder changed since the
+/// terminal started, ranked as an agent's own (task list, code, the rest): what it wrote, known from the host instead.
+pub(super) fn terminal_seeds(user: &str, target: &TurnTarget, sessions: &[crate::terminal::protocol::SessionInfo], have_session: bool) -> Vec<Call> {
+    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return Vec::new() };
+    if !asks_about_an_agent(user) { return Vec::new(); }
     let key = crate::claude_origin::project_key(&folder.to_string_lossy());
-    let hosted = sessions.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL && crate::claude_origin::project_key(&s.cwd) == key)
-        .max_by_key(|s| s.started_ms)?;
-    Some(Call { tool: "terminal_agents".into(), args: json!({"target": format!("t-{}", hosted.id), "lines": 30}) })
+    let Some(hosted) = sessions.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL && crate::claude_origin::project_key(&s.cwd) == key)
+        .max_by_key(|s| s.started_ms) else { return Vec::new() };
+    let mut out = vec![Call { tool: "terminal_agents".into(), args: json!({"target": format!("t-{}", hosted.id), "lines": 30}) }];
+    if !have_session {
+        let root = folder.to_string_lossy().into_owned();
+        let named: Vec<String> = words(user).filter_map(file_word).collect();
+        out.extend(ranked(folder, changed_since(folder, hosted.started_ms)).into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED)
+            .map(|path| Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) }));
+    }
+    out
+}
+
+/// Paths still there, a task list first, then code, then the rest, the newest first within each.
+fn ranked(folder: &Path, mut seen: Vec<(String, u64)>) -> Vec<String> {
+    seen.retain(|(p, _)| folder.join(p).is_file());
+    seen.sort_by_key(|(p, ts)| (!is_task_list(p), !is_code(p), std::cmp::Reverse(*ts)));
+    seen.into_iter().map(|(p, _)| p).collect()
 }
 
 /// A question about how something works or is built, or an explicit request for depth.
@@ -166,9 +187,7 @@ pub(super) fn touched_files(events: &[AgentEvent], folder: &Path) -> Vec<String>
     // What the events cannot say (text capture off keeps no path; a file written by a command): the files of the
     // folder changed since its agents were first seen there.
     for (rel, ts) in changed_since(folder, since) { note(rel, ts); }
-    seen.retain(|(p, _)| folder.join(p).is_file());
-    seen.sort_by_key(|(p, ts)| (!is_task_list(p), !is_code(p), std::cmp::Reverse(*ts)));
-    seen.into_iter().map(|(p, _)| p).collect()
+    ranked(folder, seen)
 }
 
 /// How far back a file changed in the folder still counts as one its agents changed: six hours.
@@ -259,7 +278,9 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
 /// such an answer uses is in front of the model, so it answers on its first step.
 /// Only a question about its state: anything that asks for something to be done keeps every step it needs.
 pub(super) fn answers_from_seeds(user: &str, seeds: &[Call]) -> bool {
-    asks_agent_state(user) && seeds.iter().any(|c| c.tool == "session_read") && seeds.iter().any(|c| c.tool == "agent_tree")
+    let has = |tool: &str| seeds.iter().any(|c| c.tool == tool);
+    // Its session and tree, or (a hosted agent whose session names no folder yet, S10) its live screen.
+    asks_agent_state(user) && ((has("session_read") && has("agent_tree")) || has("terminal_agents"))
 }
 
 /// «¿Qué está haciendo…?», «¿Por qué está…?», «¿De qué manera lo está ejecutando?», «¿Cuánto le falta…?»: a question
@@ -613,6 +634,14 @@ mod tests {
         assert!(describe(&seed).contains("whether it waits on the user"));
         assert!(terminal_seed("¿Cuáles son los binarios del proyecto?", &turn, &sessions).is_none(), "not a question about an agent");
         assert!(terminal_seed("¿Qué está haciendo el agente?", &turn, &sessions[2..]).is_none(), "an ended one, a console and another folder's: none to read");
+        // S10: with no session of it to read (an agy conversation names no folder yet), the files changed since its
+        // terminal started are read too, a task list first; the screen alone answers the state question.
+        for (name, text) in [("PLAN.md", "- [ ] tablero"), ("game.js", "let a;"), ("index.html", "<canvas>")] { std::fs::write(dir.join(name), text).unwrap(); }
+        let blind = terminal_seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions, false);
+        let read: Vec<&str> = blind.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str()).collect();
+        assert_eq!(read[..2], ["PLAN.md", "game.js"], "{read:?}");
+        assert_eq!(terminal_seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions, true).len(), 1, "with its session, the screen only");
+        assert!(answers_from_seeds("¿Qué está haciendo ahora mismo el agente activo?", &blind), "the screen and the files answer it on the first step");
         let _ = std::fs::remove_dir_all(dir);
     }
 
