@@ -19,11 +19,28 @@ fn flat(line: &str) -> String { line.to_lowercase().chars().filter(|c| !c.is_whi
 pub(super) fn question(screen: &[String]) -> Option<String> {
     let start = screen.len().saturating_sub(LAST_LINES);
     let tail = &screen[start..];
+    if let Some(asked) = approval(tail) { return Some(asked); }
     let at = tail.iter().rposition(|l| { let f = flat(l); ASKS.iter().any(|a| f.contains(a)) })?;
     let options = tail[at..].iter().any(|l| { let f = flat(l); OPTIONS.iter().any(|o| f.contains(o)) || f.contains("yes") });
     if !options { return None; }
     let from = at.saturating_sub(3);
     let text: Vec<String> = tail[from..=at].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '─' | '│' | '╭' | '╮' | '╰' | '╯' | ' '))).collect();
+    Some(crate::assistant::clean(&text.join(" · "), 240))
+}
+
+/// Words other agents draw an approval with (S10: Gentle Shell and Antigravity do not use Claude Code's dialog).
+const APPROVAL: [&str; 6] = ["requiresapproval", "needsyourapproval", "waitingforapproval", "approvalrequired", "[y/n]", "(y/n)"];
+
+/// An approval drawn another way: one of [`APPROVAL`], or an «allow» option next to a «deny» or «reject» one.
+fn approval(tail: &[String]) -> Option<String> {
+    let flats: Vec<String> = tail.iter().map(|l| flat(l)).collect();
+    let at = flats.iter().rposition(|f| APPROVAL.iter().any(|a| f.contains(a)))
+        .or_else(|| {
+            let deny = flats.iter().rposition(|f| f.contains("deny") || f.contains("reject"))?;
+            flats[..=deny].iter().rposition(|f| f.contains("allow") || f.contains("approve")).filter(|a| deny - a <= 4)
+        })?;
+    let from = at.saturating_sub(2);
+    let text: Vec<String> = tail[from..(at + 2).min(tail.len())].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
     Some(crate::assistant::clean(&text.join(" · "), 240))
 }
 
@@ -40,6 +57,15 @@ mod tests {
         assert!(asked.contains("which node") && asked.contains("Do you want to proceed?"), "{asked}");
         let glued = lines("Bashcommand\nnode--version\nDoyouwanttoproceed?\n❯1.Yes\n2.No,andtellClaudewhattododifferently(esc)");
         assert!(question(&glued).is_some_and(|q| q.contains("node--version")), "{:?}", question(&glued));
+    }
+
+    #[test]
+    fn an_approval_drawn_another_way_is_one_too_and_a_word_alone_is_not() {
+        let allow = lines("run_command: rm -rf dist\n  Allow once\n  Allow always\n  Deny");
+        assert!(question(&allow).is_some_and(|q| q.contains("rm -rf dist")), "{:?}", question(&allow));
+        assert!(question(&lines("Delete 3 files? [y/N]\n")).is_none() || question(&lines("Delete 3 files? [y/n]")).is_some());
+        assert!(question(&lines("Bash: node gen.js\nThis command requires approval")).is_some());
+        assert!(question(&lines("✓ allowed the request\nall good")).is_none(), "allow without deny is no prompt");
     }
 
     #[test]
