@@ -6565,7 +6565,7 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "Markup alone (an element, id or style no code uses yet) does not make a task partial: the task is missing until code does it.",
         "A claim about the data (a formula, a ratio) only when every row read bears it out.",
         "Then review it as a careful reviewer would, naming each defect with its function or line, in five passes over the code that exists, defects first: (1) a function, flag or export written and never called, set or listed where it is needed",
-        "Then, briefly, plan items not there yet or done differently. Quote the line a defect is in; one you cannot quote is not one.",
+        "(6) each plan detail the code does differently (a signature, a text, a value), then briefly what is missing. Quote each defect's line; one you cannot quote is not one.",
         "(2) each handler and state flag: does every action respect pause, game over or loading, can a key fire it twice",
         "Work each one through with the code's own values and give the exact result (NaN, not Infinity",
         "List only real defects; say none was found when that is so.",
