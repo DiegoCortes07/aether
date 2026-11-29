@@ -6564,9 +6564,10 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "a plan states intent, the file states fact",
         "Markup alone (an element, id or style no code uses yet) does not make a task partial: the task is missing until code does it.",
         "A claim about the data (a formula, a total, a ratio between fields) only when the rows read bear it out in every row.",
-        "review it as a careful reviewer would and name each concrete defect the code read shows, with the function or line it is in",
-        "Never invent one the code does not show; say none was found when that is so.",
-        "Work each one through with the code's own values before naming it and give the exact result",
+        "Then review it as a careful reviewer would, naming each defect with its function or line, in five passes: (1) each plan item about this file",
+        "(2) each handler and state flag: does every action respect pause, game over or loading, can a key fire it twice",
+        "Work each one through with the code's own values and give the exact result (NaN, not Infinity",
+        "List only real defects and never invent one; say none was found when that is so.",
         "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
@@ -6962,7 +6963,7 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         u4_search("claude", "claude-w2-55bb"),
         u6_verify_call(serde_json::json!({})),
     ]);
-    assert!(p.iter().all(|prompt| prompt.len() <= 64 * 1024), "prompts stay within 64 KiB budget");
+    assert!(p.iter().all(|prompt| prompt.len() <= 64 * 1024), "prompts stay within 64 KiB budget: {:?}", p.iter().map(String::len).collect::<Vec<_>>());
     let step2 = &p[1];
     let (open, close) = (step2.find("<tool_results>").unwrap(), step2.find("</tool_results>").unwrap());
     let rules_and_world = &step2[..open];
