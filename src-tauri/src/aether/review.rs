@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// How long a turn waits for the review, counted from when it started.
 pub(super) const WAIT: Duration = Duration::from_secs(25);
+/// How long an answer already written waits for a review still on its way (S7, f14: a review that never came held the
+/// answer for the whole of [`WAIT`] and lost it its lead on the baseline).
+pub(super) const AFTER_ANSWER: Duration = Duration::from_secs(5);
 /// The heading the review goes under, in the answer.
 pub(super) const TITLE: &str = "## Defectos en el código";
 /// What the answering call is told when the review runs beside it.
@@ -22,7 +25,7 @@ pub(super) const HEAD: &str = "You review one source file a coding agent is writ
 /// The longest review kept, in characters.
 const MAX_CHARS: usize = 6000;
 
-const BRIEF: &str = "Below are the files read just now: the file the question names, the agent's task list and the files around it. List, in Spanish, the real defects in the code of the named file, most serious first, each as `- **function (line N)**: what goes wrong, with which input or action`, quoting the line. Go over: functions, flags or exports written and never used, called and never written, or missing where another file or a test needs them; every handler and state flag (pause, game over, loading; a key held down that repeats an action); every input at its edge (empty, zero, out of range, a missing field, a failed load), worked through with the code's own values (NaN is not Infinity); every try or catch that reports one failure as another; names shared with the other files (ids, classes, CSS variables) defined or not; plan details the code does differently (a signature, a text, a value). Only defects the code shows: never a plan item simply not written yet, never a point that is fine, never one you cannot quote. With none, write `Sin defectos a la vista en el código leído.` Plain Markdown list, no preamble, no JSON, no tools.";
+const BRIEF: &str = "Below are the files read just now: the file the question names, the agent's task list and the files around it. List, in Spanish, the real defects in the code of the named file, most serious first, each as `- **function (line N)**: what goes wrong, with which input or action`, quoting the line. Go over: functions, flags or exports written and never used, called and never written, or missing where another file or a test needs them; every handler and state flag (pause, game over, loading; a key held down that repeats an action); every input at its edge (empty, zero, out of range, a missing field, a failed load), worked through with the code's own values (NaN is not Infinity); every try or catch that reports one failure as another; names shared with the other files (ids, classes, CSS variables) defined or not; plan details the code does differently (a signature, a text, a value). Only defects the code shows: never a plan item simply not written yet, never a point that is fine, never one you cannot quote. At most eight, the most serious. With none, write `Sin defectos a la vista en el código leído.` A plain Markdown list only: no preamble, no envelope, no tools.";
 
 /// The review prompt: the brief, the files read (each in its own block) and the user's question.
 pub(super) fn prompt(user: &str, material: &[(String, String)]) -> String {
@@ -54,10 +57,10 @@ pub(super) fn start(engine: &EngineSnapshot, prompt: String) -> Review {
 }
 
 impl Review {
-    /// `said` with the review's list under it, once it comes (at most [`WAIT`] after it started); `said` alone when it
-    /// failed, came empty or did not come in time.
+    /// `said` with the review's list under it, once it comes (at most [`AFTER_ANSWER`] from now and [`WAIT`] after it
+    /// started); `said` alone when it failed, came empty or did not come in time.
     pub(super) fn add_to(self, said: String) -> String {
-        let left = WAIT.saturating_sub(self.started.elapsed());
+        let left = WAIT.saturating_sub(self.started.elapsed()).min(AFTER_ANSWER);
         let Ok(Ok(text)) = self.rx.recv_timeout(left) else { return said };
         let list = list_of(&text);
         if list.is_empty() { return said; }
@@ -84,6 +87,23 @@ mod tests {
         assert!(p.contains("<file path=\"PLAN.md\">\n- [ ] piezas\n</file>") && p.contains("<file path=\"game.js\">\nfunction tick() {}\n</file>"));
         assert!(p.ends_with("Question: ¿Qué hace game.js?\n"));
         assert!(p.contains("never one you cannot quote") && p.contains("Sin defectos a la vista en el código leído."));
+        // DeepSeek turns JSON mode on for a prompt that says "json", and then refuses the list it asks for (f14).
+        assert!(!prompt("¿Qué hace a.js?", &[]).to_ascii_lowercase().contains("json"));
+    }
+
+    #[test]
+    fn a_written_answer_waits_a_little_for_a_late_review_and_goes_alone_without_it() {
+        let (tx, rx) = mpsc::channel();
+        let review = Review { rx, stop: Arc::new(AtomicBool::new(false)), started: Instant::now() };
+        let started = Instant::now();
+        let said = review.add_to("La respuesta.".into());
+        assert_eq!(said, "La respuesta.");
+        assert!(started.elapsed() >= AFTER_ANSWER && started.elapsed() < AFTER_ANSWER + Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(tx);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok("- **a (línea 1)**: b".into())).unwrap();
+        let review = Review { rx, stop: Arc::new(AtomicBool::new(false)), started: Instant::now() };
+        assert_eq!(review.add_to("La respuesta.".into()), format!("La respuesta.\n\n{TITLE}\n\n- **a (línea 1)**: b"));
     }
 
     #[test]
