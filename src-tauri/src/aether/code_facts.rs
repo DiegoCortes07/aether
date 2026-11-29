@@ -26,6 +26,7 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     undefined_css_vars(&code, &format!("{styles}\n{pages}"), &mut out);
     missing_exports(&code, &mut out);
     unguarded_key_repeat(&code, &mut out);
+    keys_ignore_pause(&code, &mut out);
     reduce_without_start(&code, &mut out);
     try_around_drawing(&code, &mut out);
     catch_around_drawing(&code, &mut out);
@@ -271,6 +272,30 @@ fn max_of_spread(code: &str, out: &mut Vec<String>) {
     }
 }
 
+/// A file with a pause flag whose `keydown` handler never reads it, nor do the moves it calls: moving, rotating or
+/// dropping still works while paused (S10: the defect the baseline found most often in the live reviews).
+fn keys_ignore_pause(code: &str, out: &mut Vec<String>) {
+    let Some(flag) = ["paused", "isPaused", "pausado"].into_iter().find(|f| uses(code, f) > 0) else { return };
+    let Some(at) = code.find("'keydown'").or_else(|| code.find("\"keydown\"")) else { return };
+    let start = code[..at].rfind("addEventListener").map_or(at, |s| s);
+    let Some((handler, _)) = call_args(code, start + code[start..].find('(').unwrap_or(0)) else { return };
+    // Read in a condition (`if (paused) return`, `&& !paused`), not only set (`paused = !paused`).
+    let checks = |body: &str| { let b: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        [format!("if({flag}"), format!("if(!{flag}"), format!("{flag}&&"), format!("{flag}||"), format!("&&!{flag}"), format!("||{flag}"), format!("{flag})return"), format!("{flag}?")].iter().any(|p| b.contains(p.as_str())) };
+    if checks(handler) { return; }
+    // The moves it calls may check the flag themselves.
+    let called: Vec<String> = handler.match_indices('(').filter_map(|(i, _)| {
+        let name: String = handler[..i].chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        (!name.is_empty()).then_some(name)
+    }).collect();
+    let guarded = called.iter().any(|name| {
+        code.find(&format!("function {name}(")).and_then(|d| code[d..].find('{').map(|b| d + b)).and_then(|b| call_args(code, b)).is_some_and(|(body, _)| checks(body))
+    });
+    if !guarded {
+        out.push(format!("El manejador de `keydown` (línea {}) nunca mira `{flag}`, ni las funciones que llama: mover, girar o bajar la pieza funciona en pausa.", line_of(code, at)));
+    }
+}
+
 /// A `keydown` handler in a file that never reads `.repeat`: holding a key fires its action again and again.
 fn unguarded_key_repeat(code: &str, out: &mut Vec<String>) {
     let Some(at) = code.find("'keydown'").or_else(|| code.find("\"keydown\"")) else { return };
@@ -332,6 +357,18 @@ mod tests {
         // The currency is the data's own (or the data names none), and the catch guards only the load.
         let guarded = "async function iniciar() {\n  const d = await cargar();\n  return d;\n}\niniciar().catch(() => { estado.textContent = 'No se pudo cargar'; });\nconst fmt = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'USD' });\nfmt;\ncargar;\n";
         assert!(facts("app.js", &[("app.js".into(), guarded.into()), ("data.json".into(), "{\"registros\": []}".into())]).is_empty());
+    }
+
+    #[test]
+    fn a_key_handler_that_ignores_the_pause_flag_is_found_and_one_whose_moves_check_it_is_not() {
+        let open = "let paused = false;\nfunction move(dx) { x += dx; }\ndocument.addEventListener('keydown', (e) => { if (e.repeat) return; if (e.key === 'ArrowLeft') move(-1); if (e.key === 'p') paused = !paused; });\n";
+        // A handler that only toggles the flag, while its moves never check it, is the defect too.
+        assert!(facts("game.js", &[("game.js".into(), open.into())]).iter().any(|f| f.contains("nunca mira `paused`")));
+        let ignores = "let paused = false;\nfunction move(dx) { x += dx; }\nfunction toggle() { paused = !paused; }\ndocument.addEventListener('keydown', (e) => { if (e.repeat) return; if (e.key === 'ArrowLeft') move(-1); if (e.key === 'p') toggle(); });\n";
+        let found = facts("game.js", &[("game.js".into(), ignores.into())]);
+        assert!(found.iter().any(|f| f.contains("nunca mira `paused`") && f.contains("línea 4")), "{found:?}");
+        let guarded = "let paused = false;\nfunction move(dx) { if (paused) return; x += dx; }\nfunction toggle() { paused = !paused; }\ndocument.addEventListener('keydown', (e) => { if (e.repeat) return; if (e.key === 'ArrowLeft') move(-1); if (e.key === 'p') toggle(); });\n";
+        assert!(facts("game.js", &[("game.js".into(), guarded.into())]).iter().all(|f| !f.contains("nunca mira")), "a move that checks the flag guards it");
     }
 
     #[test]
