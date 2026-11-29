@@ -2094,7 +2094,17 @@ impl Aether {
         let events = self.assistant.events();
         let focus = self.thread.focus(self.conversation_key().as_ref()).map(|focus| focus.text()).unwrap_or_default();
         let missions = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
-        let turn_target = self.bind_code_target(user, session_id);
+        let mut turn_target = self.bind_code_target(user, session_id);
+        // «El agente activo» among several recognized folders (S10): the one where AETHER's terminal host runs a live
+        // agent, when exactly one does, instead of asking the user which (with the real agy store watched, an agy
+        // conversation in another repository made every such question ambiguous and nothing was read).
+        if let CodeTarget::Ambiguous { candidates, reason: "missing_target" } = &turn_target.target {
+            let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
+            if let Some(folder) = prefetch::hosted_choice(user, candidates, &sessions) {
+                turn_target.target = CodeTarget::Resolved { target: folder, via: Via::Unique, actor: None };
+                *self.code_target.lock().unwrap() = Some(turn_target.clone());
+            }
+        }
         let continuation = self.continuation_block(&turn_target);
         let world = format!("{}{}{focus}{}{}{continuation}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
         let digest = self.prior_tool_digest();

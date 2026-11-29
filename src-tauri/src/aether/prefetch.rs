@@ -75,6 +75,16 @@ pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
     out
 }
 
+/// Among `candidates`, the one folder where AETHER's terminal host runs a live agent, for a question about an agent;
+/// none when no candidate or more than one has one (S10).
+pub(super) fn hosted_choice(user: &str, candidates: &[std::path::PathBuf], sessions: &[crate::terminal::protocol::SessionInfo]) -> Option<std::path::PathBuf> {
+    if !asks_about_an_agent(user) { return None; }
+    let live: Vec<String> = sessions.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL).map(|s| crate::claude_origin::project_key(&s.cwd)).collect();
+    let mut hosting = candidates.iter().filter(|c| live.contains(&crate::claude_origin::project_key(&c.to_string_lossy())));
+    let one = hosting.next()?;
+    hosting.next().is_none().then(|| one.clone())
+}
+
 /// For a question about an agent, the screen of the live agent AETHER's terminal host runs in the question's folder
 /// (S9): what it shows now, and whether it waits on the user (a permission prompt that no event reports).
 pub(super) fn terminal_seed(user: &str, target: &TurnTarget, sessions: &[crate::terminal::protocol::SessionInfo]) -> Option<Call> {
@@ -648,6 +658,12 @@ mod tests {
         assert_eq!(read[..2], ["PLAN.md", "game.js"], "{read:?}");
         assert_eq!(terminal_seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions, true).len(), 1, "with its session, the screen only");
         assert!(answers_from_seeds("¿Qué está haciendo ahora mismo el agente activo?", &blind), "the screen and the files answer it on the first step");
+        // Among several folders, the one the host runs a live agent in; none when two or none do.
+        let other = std::path::PathBuf::from("C:/elsewhere");
+        assert_eq!(hosted_choice("¿Qué hace el agente activo?", &[other.clone(), dir.clone()], &sessions), Some(dir.clone()));
+        assert_eq!(hosted_choice("¿Cuáles son los binarios?", &[other.clone(), dir.clone()], &sessions), None, "not about an agent");
+        assert_eq!(hosted_choice("¿Qué hace el agente activo?", &[other.clone(), dir.clone()], &sessions[2..4]), None, "an ended one and a console host no agent");
+        assert_eq!(hosted_choice("¿Qué hace el agente activo?", &[std::path::PathBuf::from("C:/other"), dir.clone()], &sessions), None, "two candidates each with a live agent: still the user's choice");
         // An Antigravity session: its plain paged read and its tree, never an index, tail or file view it refuses.
         let mut agy = AgentEvent::new(Agent::Agy, "agy:c1", crate::collector::now_ms(), crate::model::Kind::Message);
         agy.project = Some(dir.to_string_lossy().into_owned());
