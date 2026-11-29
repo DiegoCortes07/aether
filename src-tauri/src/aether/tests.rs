@@ -6566,6 +6566,7 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "A claim about the data (a formula, a total, a ratio between fields) only when the rows read bear it out in every row.",
         "review it as a careful reviewer would and name each concrete defect the code read shows, with the function or line it is in",
         "Never invent one the code does not show; say none was found when that is so.",
+        "Work each one through with the code's own values before naming it and give the exact result",
         "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");

@@ -121,7 +121,7 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
         })
         .collect();
     // Sized so the rules, this world and the newest turn just fit the 64 KiB cap: the rules grow, the order is what counts.
-    let world = format!("HEAD-WORLD {}", "w".repeat(5_500));
+    let world = format!("HEAD-WORLD {}", "w".repeat(4_000));
     let user = "quiero 3 agentes mas en aether";
     let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
     let (prompt, _) = fit_prompt(&world, &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "");
