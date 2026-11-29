@@ -25,6 +25,11 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     undefined_css_vars(&code, &format!("{styles}\n{pages}"), &mut out);
     missing_exports(&code, &mut out);
     unguarded_key_repeat(&code, &mut out);
+    reduce_without_start(&code, &mut out);
+    try_around_drawing(&code, &mut out);
+    unescaped_html(&code, &mut out);
+    json_without_ok(&code, &mut out);
+    max_of_spread(&code, &mut out);
     out.truncate(MAX_FACTS);
     out
 }
@@ -157,6 +162,78 @@ fn missing_exports(code: &str, out: &mut Vec<String>) {
     }
 }
 
+/// The arguments of the call whose `(` is at `open`: the text up to its matching `)`, and how many arguments it has at
+/// its own depth (commas inside nested calls, arrows and literals do not count).
+fn call_args(code: &str, open: usize) -> Option<(&str, usize)> {
+    let (mut depth, mut args, mut quote) = (0i32, 1usize, None::<char>);
+    for (i, c) in code[open..].char_indices() {
+        if let Some(q) = quote { if c == q { quote = None; } continue; }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => { depth -= 1; if depth == 0 { return Some((&code[open + 1..open + i], args)); } }
+            ',' if depth == 1 => args += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `.reduce(fn)` with no start value: on an empty list it throws a TypeError.
+fn reduce_without_start(code: &str, out: &mut Vec<String>) {
+    for (i, _) in code.match_indices(".reduce(") {
+        let Some((_, args)) = call_args(code, i + 7) else { continue };
+        if args == 1 { out.push(format!("`.reduce(…)` (línea {}) no tiene valor inicial: con una lista vacía lanza TypeError.", line_of(code, i))); }
+    }
+}
+
+/// A `try` whose body draws (a `render…`/`draw…`/`pintar…`/`dibujar…` call) and whose `catch` speaks of loading: a
+/// drawing bug is reported to the user as a failed load.
+fn try_around_drawing(code: &str, out: &mut Vec<String>) {
+    for (i, _) in code.match_indices("try {") {
+        let Some((body, _)) = call_args(code, i + 4) else { continue };
+        let draws = ["render", "draw", "pintar", "dibujar", "renderizar"].iter().any(|w| body.match_indices(w).any(|(j, _)| body[j..].chars().take_while(|c| ident(*c)).count() > 0 && body[j..].contains('(')));
+        let after = &code[i + 4 + body.len()..];
+        let Some(catch) = after.find("catch").filter(|c| *c < 40) else { continue };
+        let handler: String = after[catch..].chars().take(300).collect::<String>().to_lowercase();
+        if draws && ["carg", "load", "fetch", "data.json"].iter().any(|w| handler.contains(w)) {
+            out.push(format!("El `try` de la línea {} también envuelve el dibujo: un fallo al pintar se muestra como un error de carga.", line_of(code, i)));
+        }
+    }
+}
+
+/// `innerHTML` built from interpolated values: the data goes in as markup, unescaped.
+fn unescaped_html(code: &str, out: &mut Vec<String>) {
+    for (i, _) in code.match_indices("innerHTML") {
+        let rest = code[i + 9..].trim_start();
+        let Some(value) = rest.strip_prefix("+=").or_else(|| rest.strip_prefix('=').filter(|r| !r.starts_with('='))) else { continue };
+        let value: String = value.chars().take_while(|c| *c != ';' && *c != '\n').collect();
+        if value.contains("${") || value.contains("\" +") || value.contains("' +") {
+            out.push(format!("`innerHTML` (línea {}) recibe valores interpolados sin escapar: un texto con `<` se vuelve marcado.", line_of(code, i)));
+            return;
+        }
+    }
+}
+
+/// `fetch(…)` read with `.json()` and no `response.ok` check: a 404 page is parsed as JSON and fails with a confusing message.
+fn json_without_ok(code: &str, out: &mut Vec<String>) {
+    let Some(at) = code.find("fetch(") else { return };
+    if !code.contains(".json()") || code.contains(".ok") || code.contains(".status") { return; }
+    out.push(format!("`fetch` (línea {}) lee `.json()` sin mirar `response.ok`: un 404 se intenta leer como JSON y el error no dice qué faltó.", line_of(code, at)));
+}
+
+/// `Math.max(...list)` / `Math.min(...list)` with the list alone: an empty one gives `-Infinity` / `Infinity`. A second
+/// argument (`Math.max(...list, 1)`) is the guard, and is fine.
+fn max_of_spread(code: &str, out: &mut Vec<String>) {
+    for call in ["Math.max(...", "Math.min(..."] {
+        let alone = code.match_indices(call).find(|(i, _)| call_args(code, i + 8).is_some_and(|(_, args)| args == 1));
+        if let Some((i, _)) = alone {
+            let empty = if call.contains("max") { "-Infinity" } else { "Infinity" };
+            out.push(format!("`{}…)` (línea {}) con una lista vacía da {empty}.", &call[..call.len() - 3], line_of(code, i)));
+        }
+    }
+}
+
 /// A `keydown` handler in a file that never reads `.repeat`: holding a key fires its action again and again.
 fn unguarded_key_repeat(code: &str, out: &mut Vec<String>) {
     let Some(at) = code.find("'keydown'").or_else(|| code.find("\"keydown\"")) else { return };
@@ -195,6 +272,20 @@ mod tests {
     }
 
     #[test]
+    fn the_edge_inputs_and_hidden_errors_a_dashboard_review_names_are_found_and_guarded_code_is_not() {
+        let js = "async function init() {\n  try {\n    const res = await fetch('data.json');\n    const data = await res.json();\n    render(data);\n  } catch (e) {\n    status.textContent = 'No se pudieron cargar los datos';\n  }\n}\nfunction total(rows) { return rows.reduce((a, r) => a + r.ventas); }\nfunction top(rows) { return Math.max(...rows.map(r => r.ventas)); }\nfunction render(d) { tabla.innerHTML = `<td>${d.region}</td>`; }\ninit();\n";
+        let found = facts("app.js", &[("app.js".into(), js.into())]);
+        let has = |needle: &str, line: usize| found.iter().any(|f| f.contains(needle) && f.contains(&format!("línea {line}")));
+        assert!(has("valor inicial", 10), "{found:?}");
+        assert!(has("también envuelve el dibujo", 2), "{found:?}");
+        assert!(has("`innerHTML`", 12), "{found:?}");
+        assert!(has("`fetch`", 3), "{found:?}");
+        assert!(has("-Infinity", 11), "{found:?}");
+        let guarded = "async function init() {\n  const res = await fetch('data.json');\n  if (!res.ok) throw new Error(res.status);\n  const data = await res.json();\n  try { parse(data); } catch (e) { status.textContent = 'No se pudieron cargar'; }\n  render(data);\n}\nfunction total(rows) { return rows.reduce((a, r) => a + r.ventas, 0); }\nfunction top(rows) { return Math.max(...rows.map(r => r.ventas), 1); }\nfunction render(d) { tabla.textContent = d.region; }\ninit();\nrender;\nparse;\ntotal;\ntop;\n";
+        assert!(facts("app.js", &[("app.js".into(), guarded.into())]).is_empty(), "{:?}", facts("app.js", &[("app.js".into(), guarded.into())]));
+    }
+
+    #[test]
     fn a_read_page_is_numbered_from_the_line_its_header_names_and_its_notes_are_not() {
         assert_eq!(numbered("let a = 1;\nlet b = 2;\n"), "1| let a = 1;\n2| let b = 2;\n");
         let page = "[líneas 41–42 de 90 · caracteres 900–940 de 2000]\nfunction tick() {\n}\n…[recortado] Quedan 1060 caracteres: llama otra vez a read_file con \"offset\": 940 para seguir leyendo.";
@@ -212,4 +303,5 @@ mod tests {
         assert_eq!(facts("game.js", &[("game.js".into(), paged.into())]), ["`lonely` (línea 1) se define y nada en el archivo lo llama ni lo exporta."]);
     }
 }
+
 
