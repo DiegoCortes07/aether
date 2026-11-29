@@ -99,13 +99,20 @@ fn asks_about_an_agent(user: &str) -> bool {
 /// What a question says when it asks which files an agent changes: «¿qué archivo está tocando?», «¿qué modificó?».
 const TOUCHES: [&str; 6] = ["está tocando", "esta tocando", "modificó", "modifico el", "editó", "cambió el agente"];
 
-/// Files an answer about an agent's work reads of those its agents wrote: the task list and the two written last.
-const MAX_TOUCHED: usize = 3;
+/// Files an answer about an agent's work reads of those its agents wrote: the task list and three more, code first.
+const MAX_TOUCHED: usize = 4;
 
 /// A task list an agent keeps (`PLAN.md`, `TODO.md`, `tasks.md`): what is done and what is left, read before the code.
 fn is_task_list(path: &str) -> bool {
     let name = crate::assistant::base_name(path).to_ascii_lowercase();
     name.ends_with(".md") && ["plan", "todo", "task", "tarea", "progress", "progreso"].iter().any(|k| name.contains(k))
+}
+
+/// Code that runs (`game.js`, `src/main.rs`), as against markup, styles, data and notes: where most of a task is done or
+/// not, so it is read before them (S7: the logic of a Tetris went unread behind its HTML and CSS, written last).
+fn is_code(path: &str) -> bool {
+    const CODE: [&str; 20] = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "cs", "rb", "php", "swift", "vue", "svelte"];
+    path.rsplit_once('.').is_some_and(|(_, ext)| CODE.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// `detail` (the path a file tool was given, absolute or relative) as a path relative to `folder`, never one out of it.
@@ -124,8 +131,8 @@ fn inside(folder: &Path, detail: &str) -> Option<String> {
 }
 
 /// The files the agents observed in `folder` wrote or edited (each agent's own files), relative to it and still there:
-/// a task list first, then the newest written. What an answer about their work reads to say what changed, why and how
-/// much is left, as anyone would open the files before answering.
+/// a task list first, then code, then the rest, the newest written first within each. What an answer about their work
+/// reads to say what changed, why and how much is left, as anyone would open the files before answering.
 pub(super) fn touched_files(events: &[AgentEvent], folder: &Path) -> Vec<String> {
     let key = crate::claude_origin::project_key(&folder.to_string_lossy());
     let here: Vec<&AgentEvent> = events.iter().filter(|e| e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str())).collect();
@@ -146,7 +153,7 @@ pub(super) fn touched_files(events: &[AgentEvent], folder: &Path) -> Vec<String>
     // folder changed since its agents were first seen there.
     for (rel, ts) in changed_since(folder, since) { note(rel, ts); }
     seen.retain(|(p, _)| folder.join(p).is_file());
-    seen.sort_by_key(|(p, ts)| (!is_task_list(p), std::cmp::Reverse(*ts)));
+    seen.sort_by_key(|(p, ts)| (!is_task_list(p), !is_code(p), std::cmp::Reverse(*ts)));
     seen.into_iter().map(|(p, _)| p).collect()
 }
 
@@ -501,7 +508,7 @@ mod tests {
     #[test]
     fn an_agent_question_reads_the_files_its_agents_wrote_the_task_list_first_then_the_newest() {
         let dir = repo();
-        for (name, text) in [("PLAN.md", "- [x] tablero\n- [ ] piezas\n"), ("game.js", "const W = 10;\n"), ("index.html", "<canvas>"), ("styles.css", "body{}"), ("notes.txt", "x")] {
+        for (name, text) in [("PLAN.md", "- [x] tablero\n- [ ] piezas\n"), ("game.js", "const W = 10;\n"), ("index.html", "<canvas>"), ("styles.css", "body{}"), ("data.json", "{}"), ("notes.txt", "x")] {
             std::fs::write(dir.join(name), text).unwrap();
         }
         let abs = |name: &str| dir.join(name).to_string_lossy().into_owned();
@@ -509,6 +516,7 @@ mod tests {
         // Every file above was written before the agents were first seen: only their events name them.
         let t0 = crate::collector::now_ms() + 60_000;
         let events = vec![
+            tool_event("live", &dir, t0, "Write", &abs("data.json")),
             tool_event("live", &dir, t0 + 1, "Write", &abs("PLAN.md")),
             tool_event("live", &dir, t0 + 2, "Write", &abs("index.html")),
             tool_event("live", &dir, t0 + 3, "Write", &format!("{} (+1)", abs("styles.css"))),
@@ -521,11 +529,11 @@ mod tests {
             tool_event("live", &dir, t0 + 9, "Write", "../outside.js"),
             tool_event("elsewhere", &other, t0 + 10, "Write", "game.js"),
         ];
-        assert_eq!(touched_files(&events, &dir), ["PLAN.md", "index.html", "game.js", "styles.css"], "a task list, then the newest written; never a read, a command, a missing file or one outside");
+        assert_eq!(touched_files(&events, &dir), ["PLAN.md", "game.js", "index.html", "styles.css", "data.json"], "a task list, then code, then the newest written; never a read, a command, a missing file or one outside");
         let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
         let calls = seeds("¿Cuánto le falta para terminar según sus tareas o progreso observado?", &turn, &events);
         let read: Vec<&str> = calls.iter().filter(|c| c.tool == "read_file").map(|c| c.args["path"].as_str().unwrap()).collect();
-        assert_eq!(read, ["PLAN.md", "index.html", "game.js"], "at most three, after the session reads: {:?}", shape(&calls));
+        assert_eq!(read, ["PLAN.md", "game.js", "index.html", "styles.css"], "at most four, after the session reads: {:?}", shape(&calls));
         assert_eq!(calls.last().unwrap().tool, "read_file");
         assert!(calls.iter().any(|c| c.tool == "session_read") && answers_from_seeds("¿Cuánto le falta para terminar según sus tareas o progreso observado?", &calls));
         // A file the question names is read once, not again as one the agent wrote.

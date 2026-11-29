@@ -175,11 +175,17 @@ pub fn request_body_with(model: &str, effort: Option<&str>, prompt: &str) -> Val
         body["reasoning_effort"] = json!(level);
         body.as_object_mut().expect("the body is an object").remove("max_tokens");
     }
-    if prompt.to_ascii_lowercase().contains("json") {
+    if prompt.len() <= JSON_MODE_MAX_PROMPT && prompt.to_ascii_lowercase().contains("json") {
         body["response_format"] = json!({ "type": "json_object" });
     }
     body
 }
+
+/// The largest prompt sent in JSON mode. On AETHER's turns (80-110 KB) DeepSeek's JSON mode answered blank space and then
+/// the tail of a sentence in 8 of 8 tries, while the same prompt without it got the whole answer each time
+/// (odd/tasks/aether-haiku-latency-live-detection.md L19): each such miss cost a call of 3-7 s. Without JSON mode the
+/// rules still ask for the envelope and AETHER reads either.
+const JSON_MODE_MAX_PROMPT: usize = 32 * 1024;
 
 /// JSON mode content opens as an object (after an optional code fence); anything else is not what JSON mode promised.
 fn starts_as_object(content: &str) -> bool {
@@ -492,6 +498,21 @@ mod tests {
         assert!(request_body("Return a json object").get("response_format").is_some());
         assert!(request_body("¿cómo vamos?").get("response_format").is_none(), "the API rejects JSON mode without the word");
         assert!(request_body("¿cómo vamos?").get("tools").is_none());
+    }
+
+    /// S7 (L19): an AETHER turn's prompt (80-110 KB) goes without JSON mode, which answered it with blank space and the tail
+    /// of a sentence; a short prompt keeps it.
+    #[test]
+    fn a_prompt_past_32_kib_goes_without_json_mode_and_a_short_one_keeps_it() {
+        let long = format!("Reply with ONE JSON object.\n{}", "x".repeat(32 * 1024));
+        assert!(request_body(&long).get("response_format").is_none());
+        let edge = format!("json{}", "x".repeat(32 * 1024 - 4));
+        assert!(request_body(&edge).get("response_format").is_some(), "32 KiB exactly still gets it");
+        let s = serve(200, vec![], answer("Está en la fase de plan: escribió PLAN.md y todavía no game.js."), 0);
+        let (p, _) = provider(&s);
+        assert_eq!(run(&p, &long).unwrap().response, "Está en la fase de plan: escribió PLAN.md y todavía no game.js.", "prose is the answer");
+        let sent: Value = serde_json::from_str(&s.seen.lock().unwrap()[0].3).unwrap();
+        assert!(sent.get("response_format").is_none(), "one request, without JSON mode: {sent}");
     }
 
 
