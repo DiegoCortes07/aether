@@ -26,12 +26,8 @@ const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 /// S6). Haiku is the fast model: at low effort its answers kept their coverage and took half the time (a final answer of
 /// 2,300 output tokens at the CLI's own default came down to about 720). `None` leaves the provider's own default, as
 /// before; the launch advice keeps the model table's default (`models::default_effort`), this is only for AETHER.
-fn turn_effort(engine: &str, model: &str) -> Option<&'static str> { haiku_effort(engine, model, false) }
-
-/// `turn_effort`, and for a turn that reviews a named file `medium` (S7: at low, Haiku's reviews named fewer real defects
-/// than the baseline's; a review has the time, its answers came in a third of the baseline's).
-fn haiku_effort(engine: &str, model: &str, review: bool) -> Option<&'static str> {
-    (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some(if review { "medium" } else { "low" })
+fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
+    (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some("low")
 }
 
 /// Who answered one call.
@@ -245,12 +241,7 @@ impl Assistant {
     /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
     /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
-    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_for(false) }
-
-    /// `engine_snapshot` for a turn that reviews a named file: Haiku without a saved effort thinks at medium.
-    pub(crate) fn review_engine_snapshot(&self) -> EngineSnapshot { self.snapshot_for(true) }
-
-    fn snapshot_for(&self, review: bool) -> EngineSnapshot {
+    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
         let settings = self.engine_settings();
         let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
         let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
@@ -259,7 +250,7 @@ impl Assistant {
                 Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
                 _ => provider,
             };
-            match efforts.get(engine).map(String::as_str).or_else(|| haiku_effort(engine, &provider.model(), review)) {
+            match efforts.get(engine).map(String::as_str).or_else(|| turn_effort(engine, &provider.model())) {
                 Some(level) if Some(level) != provider.effort().as_deref() => provider.with_effort(level).unwrap_or(provider),
                 _ => provider,
             }
@@ -1238,25 +1229,6 @@ mod tests {
         assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("high".to_owned()))), "a saved effort wins");
         // The launch advice keeps the model table's default.
         assert_eq!(models::default_effort("claude", "claude-haiku-5-5"), Some("medium"));
-    }
-
-    /// S7: reviewing a named file (finding its defects) thinks at medium on Haiku; a saved effort still wins, and every
-    /// other turn keeps low.
-    #[test]
-    fn a_file_review_on_haiku_thinks_at_medium_unless_an_effort_was_saved() {
-        let (a, _, claude_used) = level_rig("claude");
-        a.set_model("claude", "claude-haiku-5-5", 3).unwrap();
-        a.review_engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("medium".to_owned()))));
-        a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("low".to_owned()))), "any other turn");
-        a.set_effort("claude", "low", 4).unwrap();
-        a.review_engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-haiku-5-5".to_owned(), Some("low".to_owned()))), "a saved effort wins");
-        a.set_model("claude", "claude-opus-5-5", 5).unwrap();
-        a.clear_effort("claude", 6).unwrap();
-        a.review_engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        assert_eq!(claude_used.lock().unwrap().last().cloned(), Some(("claude-opus-5-5".to_owned(), None)), "other models unchanged");
     }
 
     #[test]
