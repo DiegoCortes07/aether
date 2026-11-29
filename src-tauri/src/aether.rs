@@ -52,6 +52,7 @@ pub(crate) mod dispatch;
 pub(crate) mod edit;
 mod read_progress;
 mod code_facts;
+mod screen_prompt;
 mod failed_git;
 mod missing_sessions;
 mod prefetch;
@@ -2102,7 +2103,10 @@ impl Aether {
         // model's own calls, so the first step starts from the evidence instead of spending a whole call to ask for it.
         let mut seeded = false;
         if !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst) && self.prefetch.load(Ordering::SeqCst) {
-            let seeds = prefetch::seeds(user, &turn_target, &events);
+            let mut seeds = prefetch::seeds(user, &turn_target, &events);
+            // And the screen of the agent AETHER's terminal host runs there (S9), when one does.
+            let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
+            seeds.extend(prefetch::terminal_seed(user, &turn_target, &sessions));
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
             // git command or a session index takes up to a second. Their results come back in the seeds' order.
             #[cfg(test)]

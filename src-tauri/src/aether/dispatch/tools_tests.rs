@@ -1696,6 +1696,13 @@ fn terminal_agents_reports_every_agent_and_the_tail_of_the_one_asked_for() {
         assert_eq!(lines[0], "compilando");
         assert!(!lines[1].contains("sk-abcdefghijklmnopqrstuvwx"), "output is masked: {lines:?}");
     }
+    assert_eq!((row["waitingForAnswer"].as_bool(), row["waitingOn"].is_null()), (Some(false), true), "plain output asks nothing");
+    // S9: a live agent stopped on a permission prompt waits on the user, and the row says what it asks.
+    *r.host.tail.lock().unwrap() = vec!["Bash command".into(), "  which node".into(), "Do you want to proceed?".into(), "❯ 1. Yes".into(), "  2. No, and tell Claude what to do differently (esc)".into()];
+    let asking: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    assert_eq!(asking["rows"][0]["waitingForAnswer"], true, "{asking}");
+    assert!(asking["rows"][0]["waitingOn"].as_str().is_some_and(|q| q.contains("which node") && q.contains("Do you want to proceed?")), "{asking}");
+    assert!(asking.get("tail").is_none(), "the list still prints no screen");
     r.host.alive.store(false, Ordering::SeqCst);
     let ended: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
     assert_eq!((ended["rows"][0]["alive"].as_bool(), ended["rows"][0]["exitCode"].as_i64()), (Some(false), Some(0)));

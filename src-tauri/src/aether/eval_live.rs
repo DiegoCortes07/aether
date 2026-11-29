@@ -112,6 +112,33 @@ fn claude_sessions_in(headless: &Headless, cwd: &str) -> Vec<String> {
     ids
 }
 
+/// The live agent of a run: a process of its own, or a session of AETHER's terminal host.
+enum LiveAgent { Process(std::process::Child), Hosted(String) }
+
+/// The real terminal host as AETHER's terminals (as `first_task_live` wires it).
+struct HostedTerminals { client: crate::terminal::client::TerminalClient }
+impl crate::assistant::actions::Terminals for HostedTerminals {
+    fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> { self.client.list() }
+    fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> { self.client.programs() }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> {
+        self.client.write_guarded(id, &crate::terminal::base64::encode(bytes), owner)
+    }
+    fn kill(&self, id: &str) -> Result<(), crate::terminal::protocol::TermError> { self.client.kill(id) }
+    fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { self.client.tail(id, lines) }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, crate::terminal::protocol::TermError> { self.client.spawn(program, cwd, Some(title), 120, 30).map(|s| s.id) }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &crate::terminal::protocol::LaunchOptions) -> Result<String, crate::terminal::protocol::TermError> {
+        self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
+    }
+}
+
+/// A build of Radar that understands `--terminal-host`: `AETHER_EVAL_HOST_EXE`, else `target/debug` or `target/release`.
+fn host_exe() -> PathBuf {
+    if let Some(exe) = env("AETHER_EVAL_HOST_EXE") { return PathBuf::from(exe); }
+    let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    ["debug", "release"].iter().map(|profile| target.join(profile).join("aether-tui.exe")).find(|exe| exe.is_file())
+        .expect("build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE")
+}
+
 #[test]
 #[ignore = "asks real questions to AETHER over the user's own Claude Code session"]
 fn eval_live_answers_a_battery_with_one_claude_model() {
@@ -174,6 +201,12 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         }
         other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api, openai, openai-api, deepseek or agy, not {other}"),
     }
+    // `AETHER_EVAL_HOSTED=1`: a terminal host of its own, wired as AETHER's terminals, where the live agent then runs.
+    let hosted = (env("AETHER_EVAL_HOSTED").as_deref() == Some("1")).then(|| {
+        let client = crate::terminal::client::TerminalClient::new(crate::terminal::client::ClientConfig { exe: host_exe(), base_dir: dir("host"), host_env: vec![] }, Arc::new(|_| {}));
+        Arc::new(HostedTerminals { client })
+    });
+    if let Some(terminals) = &hosted { assistant.set_terminals(terminals.clone()); }
     assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table");
     if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
     eprintln!("engine {engine}, model {model}, effort {:?}", assistant.engine_effort(&engine));
@@ -188,16 +221,54 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     // As in the app: the reads the question names run before the first model step.
     aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
 
-    // The live agent: a real CLI, no hooks, no terminal host.
+    // The live agent: a real CLI with no hooks and no terminal host, or (`AETHER_EVAL_HOSTED=1`) interactive Claude Code in
+    // AETHER's own terminal host, its task typed by AETHER's delivery as when the user asks AETHER to start one.
     let before = claude_sessions_in(&headless, &cwd_text);
     let mut agent = env("AETHER_EVAL_AGENT").map(|prompt| {
-        let program = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
-        let child = std::process::Command::new(program)
-            // `AETHER_EVAL_AGENT_PERMISSION=acceptEdits` lets the agent write files in its folder (a real piece of work).
-            .args(["-p", &prompt, "--model", &env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into()), "--permission-mode", &env("AETHER_EVAL_AGENT_PERMISSION").unwrap_or_else(|| "dontAsk".into())])
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .spawn().expect("the live agent starts");
+        let agent_model = env("AETHER_EVAL_AGENT_MODEL").unwrap_or_else(|| "claude-haiku-5-5".into());
+        let child = match &hosted {
+            Some(terminals) => {
+                // The folder's own Claude settings let it write its files (as a user who trusts the folder would set).
+                let settings = cwd.join(".claude");
+                std::fs::create_dir_all(&settings).unwrap();
+                // Its edits, and the read-only commands it starts with; anything else asks, as for the user.
+                std::fs::write(settings.join("settings.local.json"), r#"{"permissions":{"defaultMode":"acceptEdits","allow":["Bash(ls:*)","Bash(pwd)","Bash(git status:*)","Bash(git log:*)","Bash(git diff:*)","Bash(cat:*)","Bash(node:*)","Bash(which:*)"]}}"#).unwrap();
+                let options = crate::terminal::protocol::LaunchOptions { model: Some(agent_model.clone()), ..Default::default() };
+                let id = crate::assistant::actions::Terminals::spawn_launch(terminals.as_ref(), "claude", &cwd_text, "agente", &options).expect("the host starts Claude Code");
+                // A new folder first asks whether it is trusted, «No, exit» selected and «Yes, I trust this folder»
+                // below it: the user moves down to yes and confirms with Enter before giving the task.
+                let asked = Instant::now();
+                while asked.elapsed() < Duration::from_secs(30) {
+                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 40).unwrap_or_default().join("\n").to_lowercase();
+                    if screen.contains("trust") { std::thread::sleep(Duration::from_millis(1500)); let _ = terminals.client.write_bytes(&id, b"\x1b[B"); std::thread::sleep(Duration::from_millis(400)); let _ = terminals.client.write_bytes(&id, b"\r"); std::thread::sleep(Duration::from_millis(1500)); break; }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                let show = |when: &str| {
+                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 25).unwrap_or_default();
+                    eprintln!("--- hosted screen {when}:\n{}", screen.iter().filter(|l| !l.trim().is_empty()).map(|l| format!("  | {l}")).collect::<Vec<_>>().join("\n"));
+                };
+                show("after the trust prompt");
+                // The task goes in once Claude Code shows its input line, not while it is still loading.
+                let loading = Instant::now();
+                while loading.elapsed() < Duration::from_secs(30) {
+                    let screen = crate::assistant::actions::Terminals::tail(terminals.as_ref(), &id, 40).unwrap_or_default().join("\n").to_lowercase();
+                    if screen.contains("accept edits") || screen.contains("for shortcuts") || screen.contains("try \"") { break; }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                // Typed as the user types it in the terminal: the question here is what AETHER sees of a hosted agent,
+                // not its delivery (which waits for a readiness signal the app's hooks give and this run has none of).
+                let _ = terminals.client.write_bytes(&id, prompt.as_bytes());
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = terminals.client.write_bytes(&id, b"\r");
+                LiveAgent::Hosted(id)
+            }
+            None => LiveAgent::Process(std::process::Command::new(crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude")))
+                // `AETHER_EVAL_AGENT_PERMISSION=acceptEdits` lets the agent write files in its folder (a real piece of work).
+                .args(["-p", &prompt, "--model", &agent_model, "--permission-mode", &env("AETHER_EVAL_AGENT_PERMISSION").unwrap_or_else(|| "dontAsk".into())])
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn().expect("the live agent starts")),
+        };
         let wait = env("AETHER_EVAL_AGENT_WAIT_SECS").and_then(|s| s.parse().ok()).unwrap_or(60u64);
         let started = Instant::now();
         let mut detected = false;
@@ -221,6 +292,10 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let claude = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
     let mut baseline_rows = Vec::new();
 
+    // What AETHER said while it handed the task over (its delivery reports whether it typed it).
+    for (at, event) in trace.lock().unwrap().iter() {
+        eprintln!("[delivery {at} ms] {}", crate::assistant::clean(&event.to_string(), 300));
+    }
     let mut records = Vec::new();
     let mut traces = Vec::new();
     for n in only {
@@ -261,7 +336,15 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         if agent.is_some() { eprintln!("  claude sessions in cwd seen by the observer: {}", claude_sessions_in(&headless, &cwd_text).len()); }
     }
 
-    if let Some(child) = agent.as_mut() { let _ = child.kill(); let _ = child.wait(); }
+    match agent.as_mut() {
+        Some(LiveAgent::Process(child)) => { let _ = child.kill(); let _ = child.wait(); }
+        Some(LiveAgent::Hosted(id)) => if let Some(terminals) = &hosted {
+            let _ = crate::assistant::actions::Terminals::kill(terminals.as_ref(), id);
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = terminals.client.shutdown_host();
+        },
+        None => {}
+    }
     let write = |path: &std::path::Path, rows: &[serde_json::Value]| {
         let mut f = std::fs::File::create(path).unwrap();
         for r in rows { writeln!(f, "{r}").unwrap(); }

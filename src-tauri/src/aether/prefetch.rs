@@ -75,6 +75,17 @@ pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
     out
 }
 
+/// For a question about an agent, the screen of the live agent AETHER's terminal host runs in the question's folder
+/// (S9): what it shows now, and whether it waits on the user (a permission prompt that no event reports).
+pub(super) fn terminal_seed(user: &str, target: &TurnTarget, sessions: &[crate::terminal::protocol::SessionInfo]) -> Option<Call> {
+    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return None };
+    if !asks_about_an_agent(user) { return None; }
+    let key = crate::claude_origin::project_key(&folder.to_string_lossy());
+    let hosted = sessions.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL && crate::claude_origin::project_key(&s.cwd) == key)
+        .max_by_key(|s| s.started_ms)?;
+    Some(Call { tool: "terminal_agents".into(), args: json!({"target": format!("t-{}", hosted.id), "lines": 30}) })
+}
+
 /// A question about how something works or is built, or an explicit request for depth.
 pub(super) fn asks_how(user: &str) -> bool {
     let lower = user.to_lowercase();
@@ -294,6 +305,7 @@ pub(super) fn describe(call: &Call) -> String {
         "session_read" if call.args["file"].is_string() => format!("the agent's edits of {}, each with the words it wrote before it", text("file")),
         "session_read" => format!("the {} of the agent's session", if call.args["tail"] == true { "latest text" } else { "index" }),
         "agent_tree" => "the agent tree".to_owned(),
+        "terminal_agents" => format!("the screen of the agent's terminal {}, and whether it waits on the user", text("target")),
         other => other.to_owned(),
     };
     crate::assistant::clean(&what, 120)
@@ -584,6 +596,23 @@ mod tests {
         assert_eq!(shape(&seeds_in("explícame Cargo.toml", &dir))[0], r#"read_file "old/Cargo.toml""#);
         // With its folder it is that one or nothing.
         assert!(seeds_in("lee docs/prefetch.rs", &dir).iter().all(|c| c.tool != "read_file"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_agent_question_reads_the_screen_of_the_live_hosted_agent_in_its_folder_and_no_other() {
+        let dir = repo();
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
+        let session = |id: &str, program: &str, cwd: &str, started: u64, alive: bool| crate::terminal::protocol::SessionInfo {
+            id: id.into(), program: program.into(), title: "t".into(), cwd: cwd.into(), linked_session_id: None, started_ms: started, alive, exit_code: None, idle_ms: None, agents: vec![] };
+        let here = dir.to_string_lossy().replace('\\', "/");
+        let sessions = [session("old", "claude", &here, 1, true), session("new", "claude", &here, 5, true), session("ended", "claude", &here, 9, false),
+                        session("console", "shell", &here, 9, true), session("away", "claude", "C:/other", 9, true)];
+        let seed = terminal_seed("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions).expect("a screen to read");
+        assert_eq!(seed.args, json!({"target": "t-new", "lines": 30}), "the newest live agent here, never a console, an ended one or another folder's");
+        assert!(describe(&seed).contains("whether it waits on the user"));
+        assert!(terminal_seed("¿Cuáles son los binarios del proyecto?", &turn, &sessions).is_none(), "not a question about an agent");
+        assert!(terminal_seed("¿Qué está haciendo el agente?", &turn, &sessions[2..]).is_none(), "an ended one, a console and another folder's: none to read");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,0 +1,57 @@
+//! What a hosted agent's screen asks the user right now (S9): a permission prompt, a folder-trust question.
+//!
+//! A hook-less agent in AETHER's terminal host that stops to ask for approval leaves no event saying so: its
+//! transcript shows a last command with no result, and nothing else. Its screen does show the question. These checks
+//! read the last lines of that screen (whose spaces the host sometimes drops, `Doyouwanttoproceed?`) and say what it
+//! asks, so an answer about the agent says it is waiting for the user instead of calling it at work.
+
+/// Lines of the screen's end looked at: a prompt is drawn at the bottom.
+const LAST_LINES: usize = 20;
+/// Words a question to the user is drawn with (lowercase, without spaces).
+const ASKS: [&str; 7] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust"];
+/// The options a permission prompt offers, any of which marks it as one.
+const OPTIONS: [&str; 4] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm"];
+
+fn flat(line: &str) -> String { line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect() }
+
+/// What the screen asks the user, when its last lines draw a question waiting for an answer: the question with the
+/// lines just above it (the command or the file it is about), cleaned and bounded.
+pub(super) fn question(screen: &[String]) -> Option<String> {
+    let start = screen.len().saturating_sub(LAST_LINES);
+    let tail = &screen[start..];
+    let at = tail.iter().rposition(|l| { let f = flat(l); ASKS.iter().any(|a| f.contains(a)) })?;
+    let options = tail[at..].iter().any(|l| { let f = flat(l); OPTIONS.iter().any(|o| f.contains(o)) || f.contains("yes") });
+    if !options { return None; }
+    let from = at.saturating_sub(3);
+    let text: Vec<String> = tail[from..=at].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty() && !l.chars().all(|c| matches!(c, '─' | '│' | '╭' | '╮' | '╰' | '╯' | ' '))).collect();
+    Some(crate::assistant::clean(&text.join(" · "), 240))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> { text.lines().map(str::to_owned).collect() }
+
+    #[test]
+    fn a_permission_prompt_is_read_with_the_command_it_asks_about_glued_or_spaced() {
+        let screen = lines("● Bash(which node)\n  ⎿  Running…\n╭──────────────────╮\n│ Bash command     │\n│   which node     │\n│   Check node     │\n│ Do you want to proceed? │\n│ ❯ 1. Yes │\n│   2. Yes, and don't ask again for which commands │\n│   3. No, and tell Claude what to do differently (esc) │");
+        let asked = question(&screen).expect("a permission prompt");
+        assert!(asked.contains("which node") && asked.contains("Do you want to proceed?"), "{asked}");
+        let glued = lines("Bashcommand\nnode--version\nDoyouwanttoproceed?\n❯1.Yes\n2.No,andtellClaudewhattododifferently(esc)");
+        assert!(question(&glued).is_some_and(|q| q.contains("node--version")), "{:?}", question(&glued));
+    }
+
+    #[test]
+    fn the_folder_trust_question_is_one_and_ordinary_output_or_a_task_that_mentions_trust_is_not() {
+        let trust = lines("Accessing workspace:\nQuick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel");
+        assert!(question(&trust).is_some());
+        for plain in ["● Write(game.js)\n  ⎿  Wrote 120 lines", "> haz que el login sea de confianza (trust) y pregúntame si quieres proceed\n✻ Working…", ""] {
+            assert!(question(&lines(plain)).is_none(), "{plain}");
+        }
+        // A question already answered scrolls up: only the screen's end counts.
+        let mut old = lines("Do you want to proceed?\n❯ 1. Yes");
+        old.extend((0..30).map(|n| format!("● Write(f{n}.js)")));
+        assert!(question(&old).is_none());
+    }
+}

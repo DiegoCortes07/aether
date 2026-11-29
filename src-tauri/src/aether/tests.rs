@@ -5236,7 +5236,8 @@ fn in_plan_mode_the_read_tools_still_run_and_switched_off_the_model_acts_as_befo
     let r = rig(&[read.as_str(), r#"{"say":"Plan: primero lo reviso."}"#], every_switch());
     r.aether.set_plan_mode(true);
     r.aether.say("¿cómo va?").unwrap();
-    assert_eq!(r.host.tail_calls(), ["gs1"], "the read tool ran");
+    // The read tool ran: the screen of gs1 is read for the lines asked, and (S9) for a question waiting on the user.
+    assert_eq!(r.host.tail_calls(), ["gs1", "gs1"], "the read tool ran");
     assert!(event_at(&r, |e| matches!(e, AetherEvent::Tool { tool, ok: true, .. } if tool == "terminal_agents")).is_some());
     assert!(!r.prompts()[1].contains(PLAN_REFUSAL), "nothing was refused");
     // Off again: the very write it refused runs as the switches say, and the prompt no longer mentions plan mode.
