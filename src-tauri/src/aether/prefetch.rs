@@ -14,7 +14,8 @@ use std::path::Path;
 const MAX_FILES: usize = 3;
 const MAX_SEARCHES: usize = 2;
 /// File kinds a question names when it means a file of the project.
-const EXTENSIONS: [&str; 18] = ["rs", "toml", "md", "json", "ts", "tsx", "js", "mjs", "cjs", "py", "go", "yml", "yaml", "lock", "txt", "css", "html", "sh"];
+const EXTENSIONS: [&str; 33] = ["rs", "toml", "md", "json", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "yml", "yaml", "lock", "txt", "css",
+    "scss", "html", "sh", "ps1", "vue", "svelte", "java", "kt", "c", "h", "cpp", "cs", "rb", "php", "swift", "sql"];
 
 /// The words of `user` with the punctuation around a name taken off (`src-tauri/Cargo.toml?` → `src-tauri/Cargo.toml`).
 fn words(user: &str) -> impl Iterator<Item = &str> {
@@ -92,7 +93,110 @@ fn asks_why(user: &str) -> bool {
 fn asks_about_an_agent(user: &str) -> bool {
     let lower = user.to_lowercase();
     words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"))
-        || ["está haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace"].iter().any(|p| lower.contains(p))
+        || ["está haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace"].iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
+}
+
+/// What a question says when it asks which files an agent changes: «¿qué archivo está tocando?», «¿qué modificó?».
+const TOUCHES: [&str; 6] = ["está tocando", "esta tocando", "modificó", "modifico el", "editó", "cambió el agente"];
+
+/// Files an answer about an agent's work reads of those its agents wrote: the task list and the two written last.
+const MAX_TOUCHED: usize = 3;
+
+/// A task list an agent keeps (`PLAN.md`, `TODO.md`, `tasks.md`): what is done and what is left, read before the code.
+fn is_task_list(path: &str) -> bool {
+    let name = crate::assistant::base_name(path).to_ascii_lowercase();
+    name.ends_with(".md") && ["plan", "todo", "task", "tarea", "progress", "progreso"].iter().any(|k| name.contains(k))
+}
+
+/// `detail` (the path a file tool was given, absolute or relative) as a path relative to `folder`, never one out of it.
+fn inside(folder: &Path, detail: &str) -> Option<String> {
+    // The adapter adds what the edit changed: `C:/p/game.js (+52 -3)`.
+    let detail = detail.trim();
+    let detail = match detail.rfind(" (") { Some(at) if detail.ends_with(')') => &detail[..at], _ => detail };
+    let path = detail.replace('\\', "/");
+    let root = folder.to_string_lossy().replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let rel = match path.get(..root.len()) {
+        Some(head) if head.eq_ignore_ascii_case(root) && path[root.len()..].starts_with('/') => path[root.len() + 1..].to_owned(),
+        _ => path,
+    };
+    file_word(&rel)
+}
+
+/// The files the agents observed in `folder` wrote or edited (each agent's own files), relative to it and still there:
+/// a task list first, then the newest written. What an answer about their work reads to say what changed, why and how
+/// much is left, as anyone would open the files before answering.
+pub(super) fn touched_files(events: &[AgentEvent], folder: &Path) -> Vec<String> {
+    let key = crate::claude_origin::project_key(&folder.to_string_lossy());
+    let here: Vec<&AgentEvent> = events.iter().filter(|e| e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str())).collect();
+    let Some(newest) = here.iter().max_by_key(|e| e.ts) else { return Vec::new() };
+    // Since the newest session there was first seen, and never more than a working session back.
+    let first = here.iter().filter(|e| e.session_id == newest.session_id).map(|e| e.ts).min().unwrap_or(newest.ts);
+    let since = first.max(newest.ts.saturating_sub(CHANGED_WINDOW_MS));
+    let mut seen: Vec<(String, u64)> = Vec::new();
+    let mut note = |rel: String, ts: u64| match seen.iter_mut().find(|(p, _)| p.eq_ignore_ascii_case(&rel)) {
+        Some(known) => known.1 = known.1.max(ts),
+        None => seen.push((rel, ts)),
+    };
+    for e in &here {
+        if e.tool.as_deref().and_then(crate::assistant::classify_file_tool) != Some("modified") { continue; }
+        if let Some(rel) = e.detail.as_deref().and_then(|d| inside(folder, d)) { note(rel, e.ts); }
+    }
+    // What the events cannot say (text capture off keeps no path; a file written by a command): the files of the
+    // folder changed since its agents were first seen there.
+    for (rel, ts) in changed_since(folder, since) { note(rel, ts); }
+    seen.retain(|(p, _)| folder.join(p).is_file());
+    seen.sort_by_key(|(p, ts)| (!is_task_list(p), std::cmp::Reverse(*ts)));
+    seen.into_iter().map(|(p, _)| p).collect()
+}
+
+/// How far back a file changed in the folder still counts as one its agents changed: six hours.
+const CHANGED_WINDOW_MS: u64 = 6 * 3_600_000;
+
+/// Folders a search for a file by its name never enters: dependencies, build output, version control.
+const NOT_SOURCE: [&str; 9] = ["node_modules", "target", "dist", "build", "out", "vendor", "__pycache__", "coverage", "bin"];
+/// Entries a search for a file by its name looks at, at most: a large tree is cut rather than walked whole.
+const MAX_WALK: usize = 20_000;
+
+/// Each source file of the project (hidden folders and those of [`NOT_SOURCE`] skipped, at most [`MAX_WALK`] entries)
+/// with its path relative to `folder` and when it last changed, in epoch milliseconds.
+fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
+    let mut stack = vec![folder.to_path_buf()];
+    let mut walked = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            walked += 1;
+            if walked > MAX_WALK { return; }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if !file_name.starts_with('.') && !NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str()) { stack.push(entry.path()); }
+            } else if kind.is_file() {
+                let modified = entry.metadata().and_then(|m| m.modified()).ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                let Ok(rel) = entry.path().strip_prefix(folder).map(|r| r.to_string_lossy().replace('\\', "/")) else { continue };
+                each(&file_name, rel, modified);
+            }
+        }
+    }
+}
+
+/// A file the question names without its folder (`prefetch.rs`, `game.js`), found in the project: the one changed last
+/// when several share the name.
+fn find_by_name(folder: &Path, name: &str) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    source_files(folder, |file_name, rel, modified| {
+        if file_name.eq_ignore_ascii_case(name) && best.as_ref().is_none_or(|(at, _)| modified > *at) { best = Some((modified, rel)); }
+    });
+    best.map(|(_, p)| p)
+}
+
+/// The files of the project, by a name a question could give, changed at or after `since` (epoch milliseconds).
+fn changed_since(folder: &Path, since: u64) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    source_files(folder, |_, rel, modified| if modified >= since && file_word(&rel).is_some() { out.push((rel, modified)); });
+    out
 }
 
 /// The seeds of a turn: nothing unless the code target is resolved to one folder that exists. For a question about an
@@ -113,6 +217,13 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
             out.push(tail);
             out.push(tree);
         }
+        // The files its agents wrote, last: what an answer about their work says changed, and how much of the task
+        // list is done, read from the files themselves as the user would (kept whole when older results are shortened).
+        let root = folder.to_string_lossy().into_owned();
+        let named: Vec<String> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str().map(str::to_owned)).collect();
+        for path in touched_files(events, folder).into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED) {
+            out.push(Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) });
+        }
     }
     out
 }
@@ -127,7 +238,8 @@ pub(super) fn answers_from_seeds(user: &str, seeds: &[Call]) -> bool {
 /// «¿Qué está haciendo…?», «¿Por qué está…?», «¿De qué manera lo está ejecutando?», «¿Cuánto le falta…?»: a question
 /// about what an agent is doing, never a request to act on it (stop, send, launch, delete…).
 fn asks_agent_state(user: &str) -> bool {
-    const STATE: [&str; 9] = ["está haciendo", "esta haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace", "por qué está", "en qué archivos"];
+    const STATE: [&str; 15] = ["está haciendo", "esta haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace", "por qué está", "en qué archivos",
+        "está tocando", "esta tocando", "modificó", "modifico el", "editó", "qué archivo"];
     // Roots of the verbs that act on an agent, matched at the start of a word (any person or tense). Erring towards
     // «acts» only gives the turn the steps it would have had.
     const ACTS: [&str; 27] = ["deten", "detén", "pára", "paral", "pausa", "lanz", "envi", "enví", "dile", "decirl", "mata", "cierr", "cerra", "borr", "elimin", "crea", "inici", "arranc", "integr", "public", "mand", "mensaje", "escrib", "stop", "kill", "send", "launch"];
@@ -187,8 +299,10 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
     let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
     let root = folder.to_string_lossy().into_owned();
     let mut files: Vec<String> = Vec::new();
-    for path in words(user).filter_map(file_word) {
-        if files.len() < MAX_FILES && !files.contains(&path) && folder.join(&path).is_file() { files.push(path); }
+    for word in words(user).filter_map(file_word) {
+        // As written, or by its name alone anywhere in the project («¿qué hace prefetch.rs?»).
+        let path = if folder.join(&word).is_file() { Some(word.clone()) } else if word.contains('/') { None } else { find_by_name(folder, &word) };
+        if let Some(path) = path.filter(|p| files.len() < MAX_FILES && !files.contains(p)) { files.push(path); }
     }
     let mut out: Vec<Call> = files.iter().map(|path| call("read_file", json!({"folder": root, "path": path}))).collect();
     // A question about the project (not about an agent's work) starts from the project's own overview, as anyone new to it would.
@@ -350,11 +464,13 @@ mod tests {
             e.source = source.map(str::to_owned);
             e
         };
+        // Seen after every file of the project was written: none of them is one its agents changed.
+        const T0: u64 = 4_000_000_000_000;
         let folder = Path::new("C:\\Users\\u\\Aether");
         let events = vec![
-            event(Agent::Claude, None, "old", "C:/Users/u/Aether", 1),
-            event(Agent::Claude, Some("gentle-shell"), "gentle", "c:\\users\\u\\aether\\", 5),
-            event(Agent::Codex, None, "elsewhere", "C:/other", 9),
+            event(Agent::Claude, None, "old", "C:/Users/u/Aether", T0 + 1),
+            event(Agent::Claude, Some("gentle-shell"), "gentle", "c:\\users\\u\\aether\\", T0 + 5),
+            event(Agent::Codex, None, "elsewhere", "C:/other", T0 + 9),
         ];
         let read = agent_session(&events, folder).unwrap();
         assert_eq!(read.args, json!({"source": "pi", "sessionId": "gentle", "view": "index"}), "the same folder, written another way");
@@ -372,5 +488,89 @@ mod tests {
         assert_eq!((calls[4].args["view"].as_str(), calls[4].args["tail"].as_bool()), (Some("text"), Some(true)));
         assert_eq!(calls[5].args, json!({"sessionId": "old", "limit": 6}));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tool_event(session: &str, project: &Path, ts: u64, tool: &str, detail: &str) -> AgentEvent {
+        let mut e = AgentEvent::new(Agent::Claude, session, ts, crate::model::Kind::ToolStart);
+        e.project = Some(project.to_string_lossy().into_owned());
+        e.tool = Some(tool.into());
+        e.detail = Some(detail.into());
+        e
+    }
+
+    #[test]
+    fn an_agent_question_reads_the_files_its_agents_wrote_the_task_list_first_then_the_newest() {
+        let dir = repo();
+        for (name, text) in [("PLAN.md", "- [x] tablero\n- [ ] piezas\n"), ("game.js", "const W = 10;\n"), ("index.html", "<canvas>"), ("styles.css", "body{}"), ("notes.txt", "x")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let abs = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let other = std::env::temp_dir().join("aether-prefetch-elsewhere");
+        // Every file above was written before the agents were first seen: only their events name them.
+        let t0 = crate::collector::now_ms() + 60_000;
+        let events = vec![
+            tool_event("live", &dir, t0 + 1, "Write", &abs("PLAN.md")),
+            tool_event("live", &dir, t0 + 2, "Write", &abs("index.html")),
+            tool_event("live", &dir, t0 + 3, "Write", &format!("{} (+1)", abs("styles.css"))),
+            // Another agent in the same folder, with a path relative to it and forward slashes.
+            tool_event("second", &dir, t0 + 4, "Edit", "game.js"),
+            tool_event("live", &dir, t0 + 5, "Edit", &abs("index.html")),
+            tool_event("live", &dir, t0 + 6, "Bash", "node --test"),
+            tool_event("live", &dir, t0 + 7, "Read", &abs("notes.txt")),
+            tool_event("live", &dir, t0 + 8, "Write", &abs("deleted.js")),
+            tool_event("live", &dir, t0 + 9, "Write", "../outside.js"),
+            tool_event("elsewhere", &other, t0 + 10, "Write", "game.js"),
+        ];
+        assert_eq!(touched_files(&events, &dir), ["PLAN.md", "index.html", "game.js", "styles.css"], "a task list, then the newest written; never a read, a command, a missing file or one outside");
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
+        let calls = seeds("¿Cuánto le falta para terminar según sus tareas o progreso observado?", &turn, &events);
+        let read: Vec<&str> = calls.iter().filter(|c| c.tool == "read_file").map(|c| c.args["path"].as_str().unwrap()).collect();
+        assert_eq!(read, ["PLAN.md", "index.html", "game.js"], "at most three, after the session reads: {:?}", shape(&calls));
+        assert_eq!(calls.last().unwrap().tool, "read_file");
+        assert!(calls.iter().any(|c| c.tool == "session_read") && answers_from_seeds("¿Cuánto le falta para terminar según sus tareas o progreso observado?", &calls));
+        // A file the question names is read once, not again as one the agent wrote.
+        let named = seeds("¿Qué cambió el agente en game.js?", &turn, &events);
+        assert_eq!(named.iter().filter(|c| c.args["path"] == "game.js").count(), 1, "{:?}", shape(&named));
+        // A question that is not about an agent's work reads none of them.
+        assert!(seeds("¿Cuáles son los binarios del proyecto?", &turn, &events).iter().all(|c| c.args["path"] != "PLAN.md"));
+        // With text capture off the events keep no path: the files changed since the agents were first seen stand in.
+        let blind: Vec<AgentEvent> = events.iter().cloned().map(|mut e| { e.detail = None; e }).collect();
+        assert!(touched_files(&blind, &dir).is_empty(), "nothing changed since: {:?}", touched_files(&blind, &dir));
+        std::fs::write(dir.join("board.js"), "// written by a command").unwrap();
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_millis(t0 + 20);
+        std::fs::File::options().write(true).open(dir.join("board.js")).unwrap().set_modified(later).unwrap();
+        assert_eq!(touched_files(&blind, &dir), ["board.js"]);
+        assert_eq!(touched_files(&events, &dir)[..2], ["PLAN.md", "board.js"], "next to the ones the events name, by when each changed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_named_without_its_folder_is_found_in_the_project_the_newest_when_several_share_the_name() {
+        let dir = repo();
+        std::fs::create_dir_all(dir.join("src").join("aether")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules").join("x")).unwrap();
+        std::fs::write(dir.join("src").join("aether").join("prefetch.rs"), "fn seeds() {}").unwrap();
+        std::fs::write(dir.join("node_modules").join("x").join("prefetch.rs"), "vendored").unwrap();
+        let calls = seeds_in("¿Qué hace prefetch.rs?", &dir);
+        assert_eq!(shape(&calls)[0], r#"read_file "src/aether/prefetch.rs""#, "never from node_modules");
+        // Two of the same name: the one changed last.
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::write(dir.join("old").join("Cargo.toml"), "[package]\n").unwrap();
+        let newest = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(dir.join("old").join("Cargo.toml")).unwrap().set_modified(newest).unwrap();
+        assert_eq!(shape(&seeds_in("explícame Cargo.toml", &dir))[0], r#"read_file "old/Cargo.toml""#);
+        // With its folder it is that one or nothing.
+        assert!(seeds_in("lee docs/prefetch.rs", &dir).iter().all(|c| c.tool != "read_file"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn asking_what_an_agent_touches_or_modified_is_a_question_about_its_state() {
+        let read = |tool: &str| Call { tool: tool.into(), args: json!({}) };
+        let seeded = [read("session_read"), read("agent_tree")];
+        for q in ["¿Qué archivo está tocando ahora?", "¿Qué modificó el agente en el último cambio?", "¿Qué archivos editó?"] {
+            assert!(asks_about_an_agent(q), "{q}");
+            assert!(answers_from_seeds(q, &seeded), "{q}");
+        }
     }
 }

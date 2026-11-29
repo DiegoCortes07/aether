@@ -16,6 +16,9 @@
 //! - `AETHER_EVAL_AGENT`: a prompt. When set, a real `claude -p <prompt> --permission-mode dontAsk` starts in the working
 //!   root before the first question, with no hooks and outside any terminal host, and the run waits (up to
 //!   `AETHER_EVAL_AGENT_WAIT_SECS`, default 60) for the observer to see it. It is stopped when the run ends.
+//! - `AETHER_EVAL_BASELINE_OUT`: also ask the same questions, from the moment the first one goes to AETHER, to a plain
+//!   `claude -p` (Haiku 5.5) in the working root, one after the other, and write its answers there: both then answer
+//!   about the same agent at the same time.
 //!
 //! The observer runs in this process over the real Claude projects folder (`~/.claude/projects`), with an ephemeral
 //! collector port and empty roots for the other tools; AETHER's memory is in memory, with the working root as its only root.
@@ -208,6 +211,28 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         child
     });
 
+    // `AETHER_EVAL_BASELINE_OUT`: the same questions asked at the same moment to a plain `claude -p` in the working root
+    // (it may read every file the agent writes), on a thread of its own, so both answer about the same agent at once.
+    // `--no-session-persistence`: its sessions write no transcript, so the observer never takes them for the agent.
+    let baseline = env("AETHER_EVAL_BASELINE_OUT").map(|out| {
+        let program = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
+        let asked: Vec<(usize, String)> = only.iter().map(|&n| (n, questions[n - 1].question.clone())).collect();
+        let cwd = cwd.clone();
+        // One question after the other, as a user asks them (five at once slow each other down).
+        let handle = std::thread::spawn(move || asked.into_iter().map(|(n, q)| {
+            let started = Instant::now();
+            let output = std::process::Command::new(&program)
+                .args(["-p", &q, "--model", "claude-haiku-5-5", "--output-format", "json", "--no-session-persistence", "--permission-mode", "dontAsk"])
+                .current_dir(&cwd).stdin(std::process::Stdio::null()).output();
+            let ms = started.elapsed().as_millis() as u64;
+            let answer = output.ok().and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .and_then(|v| v["result"].as_str().map(|s| s.trim().to_owned())).unwrap_or_else(|| "ERROR: no answer".into());
+            eprintln!("[baseline {n}] {ms}ms ({} chars)", answer.chars().count());
+            serde_json::json!({"question": q, "model": "claude-haiku-5-5", "condition": "baseline", "answer": answer, "durationMs": ms, "source": format!("baseline-live-q{n}")})
+        }).collect::<Vec<_>>());
+        (PathBuf::from(out), handle)
+    });
+
     let mut records = Vec::new();
     let mut traces = Vec::new();
     for n in only {
@@ -240,6 +265,9 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     };
     write(&out_path, &records);
     write(&PathBuf::from(format!("{}.trace.jsonl", out_path.display())), &traces);
+    if let Some((path, handle)) = baseline {
+        write(&path, &handle.join().unwrap_or_default());
+    }
     headless.stop();
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!("Wrote {} records to {}", records.len(), out_path.display());

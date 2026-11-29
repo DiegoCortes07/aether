@@ -6552,6 +6552,22 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
+/// S7: how much is left of a task list that was read goes task by task against the code, and a file read is described
+/// from its own names, never from the plan.
+#[test]
+fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_the_plan() {
+    for phrase in [
+        "How much is left of a task list that was read, and what a named file does, are not quick",
+        "judge each task against the code read, not against its [x] marks",
+        "| Tarea | Estado | En el código |",
+        "the count of tasks with their code written out of the total (a count from that table, never a made-up percentage)",
+        "a plan states intent, the file states fact",
+        "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
+    ] {
+        assert!(RULES.contains(phrase), "missing: {phrase}");
+    }
+}
+
 #[test]
 fn a_session_no_store_has_is_not_read_again_in_the_turn_and_the_turn_ends_instead_of_spending_its_steps() {
     // A model that insists on the same missing session, with another source or view, every step.
