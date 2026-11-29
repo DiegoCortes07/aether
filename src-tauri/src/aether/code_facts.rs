@@ -21,6 +21,9 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     let styles = joined(files, |p| ext(p) == "css").unwrap_or_default();
     let data = joined(files, |p| ext(p) == "json").unwrap_or_default();
     let mut out = Vec::new();
+    let everything: String = files.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("
+");
+    undefined_calls(&code, &everything, &mut out);
     unused_functions(&code, &pages, &mut out);
     if !pages.is_empty() { missing_ids(&code, &pages, &mut out); }
     undefined_css_vars(&code, &format!("{styles}\n{pages}"), &mut out);
@@ -111,6 +114,74 @@ fn functions(code: &str) -> Vec<(String, usize)> {
             let value = value.trim_start();
             let arrow = value.starts_with("function") || value.starts_with("async ") || (value.starts_with('(') && value.split_once('\n').map_or(value, |(l, _)| l).contains("=>"));
             if !name.is_empty() && arrow { out.push((name, i)); }
+        }
+    }
+    out
+}
+
+/// Names a script calls bare that no file read defines, nor names any other way (a parameter, an import, a
+/// destructured binding): calling one throws a ReferenceError (S10: a game calling `spawnPiece` it never wrote).
+const GLOBALS: &[&str] = &["getComputedStyle", "matchMedia", "encodeURI", "decodeURI", "atob", "btoa", "addEventListener", "removeEventListener", "dispatchEvent", "requestIdleCallback", "scrollTo", "postMessage", "setImmediate", "getSelection", "open", "close", "print", "escape", "unescape", "eval", "RegExp", "Function", "Proxy", "Image", "Audio", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame", "parseInt", "parseFloat", "isNaN", "isFinite", "Number", "String", "Boolean", "Array", "Object", "Date", "fetch", "alert", "confirm", "prompt", "structuredClone", "queueMicrotask", "encodeURIComponent", "decodeURIComponent", "Symbol", "Promise", "Error", "BigInt", "require", "import", "if", "for", "while", "switch", "catch", "return", "typeof", "super", "with", "function"];
+
+fn undefined_calls(code: &str, everything: &str, out: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::new();
+    // Calls are looked for in the code alone; a definition or other mention anywhere in the text counts.
+    let code = &code_only(code);
+    for (i, _) in code.match_indices('(') {
+        let name: String = code[..i].chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        if name.len() < 3 || name.chars().next().is_some_and(|c| c.is_ascii_digit()) || GLOBALS.contains(&name.as_str()) || seen.contains(&name) { continue; }
+        let start = i - name.len();
+        let before = code[..start].trim_end();
+        if before.ends_with('.') || before.ends_with("?.") || before.ends_with("new") || before.ends_with("function") || before.ends_with("async") { continue; }
+        // A method or function definition: `name(args) {`.
+        if call_args(code, i).is_some_and(|(inside, _)| code[i + inside.len() + 2..].trim_start().starts_with('{')) { continue; }
+        seen.push(name.clone());
+        // Named anywhere other than as a bare call: defined, a parameter, imported, a property.
+        let other = everything.match_indices(name.as_str()).any(|(j, _)| {
+            let b = everything[..j].chars().next_back().is_none_or(|c| !ident(c));
+            let after = &everything[j + name.len()..];
+            let a = after.chars().next().is_none_or(|c| !ident(c));
+            b && a && !after.starts_with('(')
+        });
+        if other || functions(everything).iter().any(|(n, _)| *n == name) { continue; }
+        out.push(format!("`{name}` se llama (línea {}) y ningún archivo leído lo define: al llegar ahí lanza ReferenceError.", line_of(code, start)));
+        if out.len() >= 3 { break; }
+    }
+}
+
+/// `code` with the text of its strings and comments blanked (same length, lines kept): a call written inside a CSS
+/// string (`"rgba(0,0,0,.5)"`) or a comment is no call.
+fn code_only(code: &str) -> String {
+    let (mut out, mut quote, mut line_comment, mut block_comment) = (String::with_capacity(code.len()), None::<char>, false, false);
+    let mut chars = code.chars().peekable();
+    let pad = |out: &mut String, c: char| if c == '\n' { out.push('\n') } else { out.push_str(&" ".repeat(c.len_utf8())) };
+    while let Some(c) = chars.next() {
+        if line_comment { if c == '\n' { line_comment = false; } pad(&mut out, c); continue; }
+        if block_comment {
+            if c == '*' && chars.peek() == Some(&'/') { chars.next(); block_comment = false; out.push_str("  "); } else { pad(&mut out, c); }
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' { out.push(' '); if let Some(n) = chars.next() { pad(&mut out, n); } continue; }
+            if c == q { quote = None; out.push(c); } else { pad(&mut out, c); }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => { quote = Some(c); out.push(c); }
+            '/' if chars.peek() == Some(&'/') => { chars.next(); line_comment = true; out.push_str("  "); }
+            '/' if chars.peek() == Some(&'*') => { chars.next(); block_comment = true; out.push_str("  "); }
+            // A regular expression (`/[&<>"']/g`): after an operator or an opening, never after a value.
+            '/' if out.trim_end().chars().next_back().is_none_or(|p| "(,=:[!&|?{};+-*%<>~^".contains(p)) || out.trim_end().ends_with("return") => {
+                out.push(c);
+                let mut class = false;
+                while let Some(r) = chars.next() {
+                    if r == '\\' { out.push(' '); if let Some(n) = chars.next() { pad(&mut out, n); } continue; }
+                    if r == '\n' { out.push(r); break; }
+                    if r == '[' { class = true; } else if r == ']' { class = false; } else if r == '/' && !class { out.push(r); break; }
+                    pad(&mut out, r);
+                }
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -278,22 +349,71 @@ fn keys_ignore_pause(code: &str, out: &mut Vec<String>) {
     let Some(flag) = ["paused", "isPaused", "pausado"].into_iter().find(|f| uses(code, f) > 0) else { return };
     let Some(at) = code.find("'keydown'").or_else(|| code.find("\"keydown\"")) else { return };
     let start = code[..at].rfind("addEventListener").map_or(at, |s| s);
-    let Some((handler, _)) = call_args(code, start + code[start..].find('(').unwrap_or(0)) else { return };
+    let Some((args, _)) = call_args(code, start + code[start..].find('(').unwrap_or(0)) else { return };
     // Read in a condition (`if (paused) return`, `&& !paused`), not only set (`paused = !paused`).
     let checks = |body: &str| { let b: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         [format!("if({flag}"), format!("if(!{flag}"), format!("{flag}&&"), format!("{flag}||"), format!("&&!{flag}"), format!("||{flag}"), format!("{flag})return"), format!("{flag}?")].iter().any(|p| b.contains(p.as_str())) };
-    if checks(handler) { return; }
-    // The moves it calls may check the flag themselves.
-    let called: Vec<String> = handler.match_indices('(').filter_map(|(i, _)| {
-        let name: String = handler[..i].chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
-        (!name.is_empty()).then_some(name)
-    }).collect();
-    let guarded = called.iter().any(|name| {
-        code.find(&format!("function {name}(")).and_then(|d| code[d..].find('{').map(|b| d + b)).and_then(|b| call_args(code, b)).is_some_and(|(body, _)| checks(body))
-    });
-    if !guarded {
+    // The handler written inline, or the one it names (`addEventListener('keydown', onKey)`).
+    let named = args.split_once(',').map(|(_, h)| h.trim()).filter(|h| !h.is_empty() && h.chars().all(|c| ident(c) || c == '.'));
+    let mut bodies: Vec<String> = match named {
+        Some(name) => definitions(code, name.rsplit('.').next().unwrap_or(name)),
+        None => vec![args.to_owned()],
+    };
+    // What it calls, two calls deep: a move may check the flag itself. Any call whose definition is not found leaves it
+    // unknown, and an unknown is never reported.
+    let mut seen: Vec<String> = Vec::new();
+    if bodies.is_empty() { return; }
+    for _ in 0..3 {
+        if bodies.is_empty() { break; }
+        if bodies.iter().any(|b| checks(b)) { return; }
+        let mut next = Vec::new();
+        for body in &bodies {
+            for (i, _) in body.match_indices('(') {
+                let name: String = body[..i].chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+                if name.len() < 3 || GLOBALS.contains(&name.as_str()) || seen.contains(&name) { continue; }
+                let method = body[..i - name.len()].trim_end().ends_with('.');
+                seen.push(name.clone());
+                let found = definitions(code, &name);
+                if found.is_empty() && method && !KNOWN_METHODS.contains(&name.as_str()) { return; }
+                next.extend(found);
+            }
+        }
+        bodies = next;
+    }
+    if bodies.is_empty() {
         out.push(format!("El manejador de `keydown` (línea {}) nunca mira `{flag}`, ni las funciones que llama: mover, girar o bajar la pieza funciona en pausa.", line_of(code, at)));
     }
+}
+
+/// Methods of the platform a handler calls (`e.preventDefault()`, `keys.includes(…)`): never the game's own.
+const KNOWN_METHODS: &[&str] = &["preventDefault", "stopPropagation", "includes", "indexOf", "toLowerCase", "toUpperCase", "push", "pop", "has", "get", "set", "add", "delete", "forEach", "map", "filter", "some", "every", "find", "log", "warn", "error", "contains", "toggle", "remove", "querySelector", "getElementById", "focus", "blur", "startsWith", "endsWith", "trim"];
+
+/// The bodies of every definition of `name`: `function name(…) {`, a method `name(…) {`, `name = (…) => {`,
+/// `name = function (…) {` and `name: function (…) {`.
+fn definitions(code: &str, name: &str) -> Vec<String> {
+    let plain = code_only(code);
+    let mut out = Vec::new();
+    for (i, _) in plain.match_indices(name) {
+        if plain[..i].chars().next_back().is_some_and(ident) { continue; }
+        let after = &plain[i + name.len()..];
+        if after.chars().next().is_some_and(ident) { continue; }
+        let rest = after.trim_start();
+        let open = if rest.starts_with('(') {
+            // `name(…) {`: a definition, not a call.
+            let paren = i + name.len() + (after.len() - rest.len());
+            let Some((inside, _)) = call_args(code, paren) else { continue };
+            let end = paren + inside.len() + 2;
+            if !plain[end.min(plain.len())..].trim_start().starts_with('{') || plain[..i].trim_end().ends_with('.') { continue; }
+            end + plain[end..].find('{').unwrap_or(0)
+        } else if rest.starts_with('=') && !rest.starts_with("==") || rest.starts_with(':') {
+            let head: String = rest.chars().take(120).collect();
+            if !(head.contains("=>") || head.contains("function")) { continue; }
+            let Some(brace) = head.find('{') else { continue };
+            i + name.len() + (after.len() - rest.len()) + brace
+        } else { continue };
+        if let Some((body, _)) = call_args(code, open) { out.push(body.to_owned()); }
+    }
+    out
 }
 
 /// A `keydown` handler in a file that never reads `.repeat`: holding a key fires its action again and again.
@@ -360,6 +480,28 @@ mod tests {
     }
 
     #[test]
+    fn a_call_to_a_function_no_file_defines_is_found_and_parameters_methods_and_globals_are_not() {
+        let code = "const board = [];
+function init() { spawnPiece(); setTimeout(tick, 10); draw(board); }
+function draw(b) { b.forEach((r) => paint(r)); }
+function apply(cb) { cb(1); }
+const game = { start() { this.reset(); }, reset() {} };
+function paint(r) {}
+init();
+";
+        let found = facts("game.js", &[("game.js".into(), code.into())]);
+        assert!(found.iter().any(|f| f.contains("`spawnPiece` se llama (línea 2)")), "{found:?}");
+        assert!(found.iter().all(|f| !f.contains("`tick` se llama") && !f.contains("`cb` se llama") && !f.contains("`start` se llama") && !f.contains("`setTimeout`")), "{found:?}");
+        // Defined in another script the page loads: no fact.
+        let other = facts("game.js", &[("game.js".into(), code.into()), ("pieces.js".into(), "function spawnPiece() {}".into())]);
+        assert!(other.iter().all(|f| !f.contains("spawnPiece")), "{other:?}");
+        // A call inside a string or after a regular expression with a quote in it is no call, and a later definition counts.
+        let tricky = "const esc = (s) => s.replace(/[&<>\"']/g, (c) => c);\nel.style.background = 'rgba(0,0,0,.5)';\nwindow.addEventListener('resize', debounce(draw, 200));\nfunction draw() {}\nfunction debounce(f, ms) { return f; }\n";
+        let quiet = facts("app.js", &[("app.js".into(), tricky.into())]);
+        assert!(quiet.iter().all(|f| !f.contains("ReferenceError")), "{quiet:?}");
+    }
+
+    #[test]
     fn a_key_handler_that_ignores_the_pause_flag_is_found_and_one_whose_moves_check_it_is_not() {
         let open = "let paused = false;\nfunction move(dx) { x += dx; }\ndocument.addEventListener('keydown', (e) => { if (e.repeat) return; if (e.key === 'ArrowLeft') move(-1); if (e.key === 'p') paused = !paused; });\n";
         // A handler that only toggles the flag, while its moves never check it, is the defect too.
@@ -368,7 +510,13 @@ mod tests {
         let found = facts("game.js", &[("game.js".into(), ignores.into())]);
         assert!(found.iter().any(|f| f.contains("nunca mira `paused`") && f.contains("línea 4")), "{found:?}");
         let guarded = "let paused = false;\nfunction move(dx) { if (paused) return; x += dx; }\nfunction toggle() { paused = !paused; }\ndocument.addEventListener('keydown', (e) => { if (e.repeat) return; if (e.key === 'ArrowLeft') move(-1); if (e.key === 'p') toggle(); });\n";
-        assert!(facts("game.js", &[("game.js".into(), guarded.into())]).iter().all(|f| !f.contains("nunca mira")), "a move that checks the flag guards it");
+        assert!(facts("game.js", &[("game.js".into(), guarded.into())]).iter().all(|f| !f.contains("funciona en pausa")), "a move that checks the flag guards it");
+        // A class whose methods check it, called from a named handler: guarded (the false claim of q5-agy).
+        let class = "class Game {\n  constructor() { this.isPaused = false; }\n  move(dx) { if (this.gameOver || this.isPaused) return; this.x += dx; }\n  togglePause() { this.isPaused = !this.isPaused; }\n}\nconst game = new Game();\nfunction onKey(e) { if (e.key === 'ArrowLeft') game.move(-1); if (e.key === 'p') game.togglePause(); }\ndocument.addEventListener('keydown', onKey);\n";
+        assert!(facts("game.js", &[("game.js".into(), class.into())]).iter().all(|f| !f.contains("funciona en pausa")), "{:?}", facts("game.js", &[("game.js".into(), class.into())]));
+        // A method it calls that no file defines: unknown, never reported.
+        let unknown = "let paused = false;\ndocument.addEventListener('keydown', (e) => { engine.step(); });\n";
+        assert!(facts("game.js", &[("game.js".into(), unknown.into())]).iter().all(|f| !f.contains("funciona en pausa")));
     }
 
     #[test]
@@ -389,5 +537,3 @@ mod tests {
         assert_eq!(facts("game.js", &[("game.js".into(), paged.into())]), ["`lonely` (línea 1) se define y nada en el archivo lo llama ni lo exporta."]);
     }
 }
-
-

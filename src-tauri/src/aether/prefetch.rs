@@ -283,7 +283,13 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
         // list is done, read from the files themselves as the user would (kept whole when older results are shortened).
         let root = folder.to_string_lossy().into_owned();
         let named: Vec<String> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str().map(str::to_owned)).collect();
-        for path in touched_files(events, folder).into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED) {
+        let mut touched = touched_files(events, folder);
+        // An Antigravity session names its folder late or never (S10: its events carry no project until its history
+        // catches up): the folder's files changed within a working session, so its review reads more than the one file named.
+        if touched.is_empty() && agent_session(events, folder).is_some_and(|i| i.args["source"] == "agy") {
+            touched = ranked(folder, changed_since(folder, crate::collector::now_ms().saturating_sub(CHANGED_WINDOW_MS)));
+        }
+        for path in touched.into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED) {
             out.push(Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) });
         }
     }

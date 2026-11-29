@@ -157,7 +157,7 @@ fn start_hosted(terminals: &HostedTerminals, program: &str, cwd: &std::path::Pat
     if program == "claude" {
         let settings = cwd.join(".claude");
         std::fs::create_dir_all(&settings).unwrap();
-        std::fs::write(settings.join("settings.local.json"), r#"{"permissions":{"defaultMode":"acceptEdits","allow":["Bash(ls:*)","Bash(pwd)","Bash(git status:*)","Bash(git log:*)","Bash(git diff:*)","Bash(cat:*)","Bash(node:*)","Bash(which:*)"]}}"#).unwrap();
+        std::fs::write(settings.join("settings.local.json"), r#"{"permissions":{"defaultMode":"acceptEdits","allow":["Bash(ls:*)","Bash(pwd)","Bash(git status:*)","Bash(git log:*)","Bash(git diff:*)","Bash(cat:*)","Bash(node:*)","Bash(which:*)","Bash(cd:*)","Bash(mkdir:*)","Bash(head:*)","Bash(tail:*)","Bash(wc:*)","Bash(find:*)","Bash(grep:*)","Bash(echo:*)"]}}"#).unwrap();
     }
     let options = crate::terminal::protocol::LaunchOptions { model: (!model.is_empty()).then(|| model.to_owned()), ..Default::default() };
     let id = terminals.spawn_launch(program, &cwd_text, "agente", &options).unwrap_or_else(|e| panic!("the host starts {program}: {}", e.message));
