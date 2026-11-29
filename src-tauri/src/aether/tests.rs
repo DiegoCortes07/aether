@@ -6562,6 +6562,8 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "| Tarea | Estado | En el código |",
         "the count of tasks with their code written out of the total (a count from that table, never a made-up percentage)",
         "a plan states intent, the file states fact",
+        "Markup alone (an element, id or style no code uses yet) does not make a task partial: the task is missing until code does it.",
+        "A claim about the data (a formula, a total, a ratio between fields) only when the rows read bear it out in every row.",
         "review it as a careful reviewer would and name each concrete defect the code read shows, with the function or line it is in",
         "Never invent one the code does not show; say none was found when that is so.",
         "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
