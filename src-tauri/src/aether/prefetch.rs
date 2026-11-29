@@ -245,7 +245,13 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
     let CodeTarget::Resolved { target: folder, .. } = &target.target else { return Vec::new() };
     let mut out = seeds_in(user, folder);
     if asks_about_an_agent(user) && folder.is_dir() {
-        if let Some(index) = agent_session(events, folder) {
+        if let Some(index) = agent_session(events, folder).filter(|i| i.args["source"] == "agy") {
+            // An Antigravity session has no timeline (no index, tail or file view, S10): its one paged read, and its
+            // tree. A seed it would refuse only sent the model looking for the same again.
+            let tree = Call { tool: "agent_tree".into(), args: json!({"sessionId": index.args["sessionId"], "limit": 6}) };
+            out.push(Call { tool: "session_read".into(), args: json!({"source": "agy", "sessionId": index.args["sessionId"]}) });
+            out.push(tree);
+        } else if let Some(index) = agent_session(events, folder) {
             // Its index (prompts, tools, reports) and the end of its text: what the agent is doing now.
             let mut tail = index.clone();
             tail.args["view"] = json!("text");
@@ -642,6 +648,14 @@ mod tests {
         assert_eq!(read[..2], ["PLAN.md", "game.js"], "{read:?}");
         assert_eq!(terminal_seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions, true).len(), 1, "with its session, the screen only");
         assert!(answers_from_seeds("¿Qué está haciendo ahora mismo el agente activo?", &blind), "the screen and the files answer it on the first step");
+        // An Antigravity session: its plain paged read and its tree, never an index, tail or file view it refuses.
+        let mut agy = AgentEvent::new(Agent::Agy, "agy:c1", crate::collector::now_ms(), crate::model::Kind::Message);
+        agy.project = Some(dir.to_string_lossy().into_owned());
+        let calls = seeds("¿Qué hace game.js ahora mismo y qué le falta?", &turn, &[agy]);
+        let reads: Vec<&Call> = calls.iter().filter(|c| c.tool == "session_read").collect();
+        assert_eq!(reads.len(), 1, "{:?}", shape(&calls));
+        assert_eq!(reads[0].args, json!({"source": "agy", "sessionId": "agy:c1"}));
+        assert!(calls.iter().any(|c| c.tool == "agent_tree") && answers_from_seeds("¿Qué hace el agente ahora mismo?", &calls));
         let _ = std::fs::remove_dir_all(dir);
     }
 
