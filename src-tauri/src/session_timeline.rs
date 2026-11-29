@@ -55,10 +55,16 @@ pub struct Request {
     pub page_chars: usize,
     /// The kinds of milestone an index keeps (`KINDS`); empty keeps them all but the `ASKED_ONLY` ones.
     pub kinds: Vec<String>,
+    /// A file whose history is read instead (`file_history`): its name, or its path under the session's folder.
+    pub file: Option<String>,
 }
 impl Default for Request {
-    fn default() -> Self { Self { view: View::Index, from: None, to: None, query: None, at: None, at_char: None, tail: false, page_chars: 4000, kinds: Vec::new() } }
+    fn default() -> Self { Self { view: View::Index, from: None, to: None, query: None, at: None, at_char: None, tail: false, page_chars: 4000, kinds: Vec::new(), file: None } }
 }
+
+/// The longest change one edit of a file history shows, and the words before it.
+const FILE_EDIT_CHARS: usize = 2400;
+const FILE_WHY_CHARS: usize = 400;
 /// What the index calls its rows.
 pub const KINDS: [&str; 13] = ["prompt", "report", "edit", "commit", "worktree", "git", "test", "build", "result", "fail", "agent", "notice", "reasoning"];
 /// Kinds an index shows only when `kinds` names them: an agent thinks far more often than it reaches a milestone.
@@ -696,7 +702,9 @@ impl Timeline {
         let inside = self.inside(req);
         let from = req.at.unwrap_or(0);
         let query = req.query.as_deref().map(str::trim).filter(|q| !q.is_empty());
+        let file = req.file.as_deref().map(str::trim).filter(|f| !f.is_empty());
         let mut out = match (query, req.view) {
+            _ if file.is_some() => self.file_history(file.unwrap_or_default(), &inside, page_chars),
             (Some(query), _) => self.search(query, &inside, from, page_chars),
             (None, View::Index) => self.index(&inside, from, page_chars, &req.kinds),
             (None, View::Text) => self.text(&inside, req, page_chars),
@@ -811,6 +819,43 @@ impl Timeline {
         }
         out.push('\n');
         (out, more)
+    }
+
+    /// The history of one file (S8): its edits oldest first, each with what it changed (the content written, or the text
+    /// before and after) and the words the agent wrote just before it, which say why. What no other reader of the folder
+    /// has: the file as it is shows the result, this shows how it got there. Over the page, the newest edits keep their
+    /// change and the oldest keep only their line.
+    fn file_history(&self, file: &str, inside: &[usize], page_chars: usize) -> Value {
+        let want = file.replace('\\', "/").to_lowercase();
+        let want = want.trim_start_matches("./");
+        let names = |head: &str| {
+            let path = head.split(" @").next().unwrap_or(head).replace('\\', "/").to_lowercase();
+            path == want || path.ends_with(&format!("/{want}"))
+        };
+        let mut edits: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut said: Option<usize> = None;
+        for &n in inside {
+            match self.entries[n].kind {
+                Kind::Say => said = Some(n),
+                Kind::Edit if names(&self.entries[n].head) => edits.push((n, said.take())),
+                _ => {}
+            }
+        }
+        let clip = |text: &str, max: usize| if text.chars().count() <= max { text.to_owned() } else { format!("{}…", text.chars().take(max - 1).collect::<String>()) };
+        let mut parts: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for &(n, why) in edits.iter().rev() {
+            let line = format!("{}\n", self.row(n, "edit"));
+            let why = why.map(|s| { let e = &self.entries[s]; format!("  before it, the agent said: {}\n", clip(if e.body.is_empty() { &e.head } else { &e.body }, FILE_WHY_CHARS)) }).unwrap_or_default();
+            let body = &self.entries[n].body;
+            let whole = format!("{line}{why}{}\n", clip(body, FILE_EDIT_CHARS));
+            let part = if used + whole.chars().count() <= page_chars { whole } else { line };
+            if !parts.is_empty() && used + part.chars().count() > page_chars { break; }
+            used += part.chars().count();
+            parts.push(part);
+        }
+        parts.reverse();
+        json!({"view": "file", "file": file, "edits": edits.len(), "shown": parts.len(), "content": parts.concat()})
     }
 
     /// The entries themselves, forward from `at` or back from the end (`tail`). The entry `at` names is shown whole:

@@ -51,6 +51,7 @@ pub(crate) mod direct;
 pub(crate) mod dispatch;
 pub(crate) mod edit;
 mod read_progress;
+mod code_facts;
 mod failed_git;
 mod missing_sessions;
 mod prefetch;
@@ -2132,9 +2133,11 @@ impl Aether {
             if outcomes.iter().any(|(got, _)| !got.is_empty()) {
                 results.push("[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: you have no functions to call.\n".into());
             }
+            let mut read_files: Vec<(String, String)> = Vec::new();
             for (got, found) in outcomes {
                 sources.absorb(found);
                 for (call, text) in got {
+                    if call.tool == "read_file" { if let Some(path) = call.args["path"].as_str() { read_files.push((path.to_owned(), text.clone())); } }
                     reads.record(&call, &text);
                     failed_git.record(&call, &text);
                     n += 1;
@@ -2148,6 +2151,14 @@ impl Aether {
             // A question about an agent whose session was read with its git state and tree already has every source such an
             // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
             if seeded && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
+            // What the code read shows without the model (S8): a function nothing calls, an id no page has, a held key that
+            // repeats its action. Facts with their lines, so a review names them and never has to guess them.
+            let lower = user.to_lowercase();
+            let named = read_files.iter().map(|(p, _)| p.clone()).find(|p| lower.contains(&crate::assistant::base_name(p).to_lowercase()));
+            let facts = named.map(|named| code_facts::facts(&named, &read_files)).unwrap_or_default();
+            if !facts.is_empty() {
+                results.push(format!("[0] Radar checked the code read, without the model; each of these holds, so a review names it as a defect with its line:\n{}\n", facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")));
+            }
             if !seeds.is_empty() {
                 results.push("[0] That is what Radar read before your first step: answer from it, and ask in calls only for what it does not hold.\n".into());
             }
@@ -2720,13 +2731,13 @@ impl Aether {
     fn timeline_request(call: &Call, source: &str) -> Result<Option<crate::session_timeline::Request>, String> {
         use crate::session_timeline::{parse_ts, Request, View};
         use serde_json::Value;
-        const TAKES: [&str; 13] = ["source", "sessionId", "actorId", "view", "kinds", "fromTs", "toTs", "query", "at", "atChar", "tail", "pageChars", "cursor"];
+        const TAKES: [&str; 14] = ["source", "sessionId", "actorId", "view", "kinds", "fromTs", "toTs", "query", "at", "atChar", "tail", "pageChars", "file", "cursor"];
         let given = |key: &str| call.args.get(key).filter(|v| !v.is_null());
         let tail = match given("tail") { None => false, Some(Value::Bool(tail)) => *tail, _ => return Err("invalid tail".into()) };
-        if !(["view", "fromTs", "toTs", "query", "at", "atChar", "kinds"].iter().any(|key| given(key).is_some()) || (tail && source != "pi")) { return Ok(None); }
+        if !(["view", "fromTs", "toTs", "query", "at", "atChar", "kinds", "file"].iter().any(|key| given(key).is_some()) || (tail && source != "pi")) { return Ok(None); }
         // An argument that would be ignored is refused: a call that "worked" without doing what it said misleads.
         if let Some(unknown) = call.args.as_object().and_then(|args| args.keys().find(|key| !TAKES.contains(&key.as_str()))) {
-            return Err(format!("unknown argument «{}»: an index, a search or a text of a session takes {} (no filesystem paths)", clean(unknown, 40), TAKES[..12].join(", ")));
+            return Err(format!("unknown argument «{}»: an index, a search or a text of a session takes {} (no filesystem paths)", clean(unknown, 40), TAKES[..13].join(", ")));
         }
         if given("cursor").is_some() { return Err("index, search and time windows page with at (the entry number in next), not cursor".into()); }
         let at = match given("at") { None => None, Some(v) => Some(v.as_u64().ok_or("invalid at: use the entry number a row starts with")? as usize) };
@@ -2758,7 +2769,12 @@ impl Aether {
             Some(v) => v.as_array().and_then(|list| list.iter().map(|k| k.as_str().filter(|k| crate::session_timeline::KINDS.contains(k)).map(str::to_owned)).collect::<Option<Vec<String>>>())
                 .ok_or_else(|| format!("invalid kinds: a list of {}", crate::session_timeline::KINDS.join(", ")))?,
         };
-        Ok(Some(Request { view, from, to, query, at, at_char, tail, page_chars, kinds }))
+        // The history of one file (S8): its edits with the words before each; it reads alone, never with a view or a search.
+        let file = match given("file") { None => None, Some(v) => Some(v.as_str().map(str::trim).filter(|f| !f.is_empty() && f.len() <= 300).ok_or("invalid file: the name or path of one file the session edited")?.to_owned()) };
+        if file.is_some() && ["view", "query", "kinds", "at", "atChar"].iter().any(|key| given(key).is_some()) || file.is_some() && tail {
+            return Err("file reads the history of one file alone: give it without view, query, kinds, at, atChar or tail".into());
+        }
+        Ok(Some(Request { view, from, to, query, at, at_char, tail, page_chars, kinds, file }))
     }
 
     /// One navigable page of a Claude Code, Codex or Pi session, shrunk until it fits the budget.

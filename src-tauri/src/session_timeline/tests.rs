@@ -411,3 +411,32 @@ fn a_long_reasoning_block_is_a_bounded_summary() {
     // The page is the row plus the bounded body.
     assert!(read.chars().count() <= REASONING_CHARS + HEAD_CHARS + 60 && read.contains('…'), "{}", read.chars().count());
 }
+
+/// S8: the history of one file is its edits in order, each with what it changed and the words the agent wrote just
+/// before it (why it made it), and nothing about other files.
+#[test]
+fn a_file_history_lists_its_edits_in_order_with_the_change_and_the_words_before_each() {
+    let t = Timeline::parse(Format::Claude, &jsonl(&[
+        user("2026-11-24T02:00:00.000Z", "Haz un Tetris."),
+        say("2026-11-24T02:01:00.000Z", "Primero el tablero y las piezas."),
+        call("2026-11-24T02:01:10.000Z", "w1", "Write", json!({"file_path":"C:/Users/d/App/game.js","content":"const ROWS = 20;\nfunction collides() {}\n"})),
+        call("2026-11-24T02:02:00.000Z", "w2", "Write", json!({"file_path":"C:/Users/d/App/index.html","content":"<canvas>"})),
+        say("2026-11-24T02:03:00.000Z", "Las rotaciones atravesaban la pared: collides recibe ahora la matriz rotada."),
+        call("2026-11-24T02:03:10.000Z", "e1", "Edit", json!({"file_path":"C:/Users/d/App/game.js","old_string":"function collides() {}","new_string":"function collides(matrix, x, y) { return false; }"})),
+    ]), None);
+    let page = t.page(&Request { file: Some("game.js".into()), ..Request::default() });
+    assert_eq!(page["view"], "file");
+    assert_eq!(page["edits"], 2);
+    let content = page["content"].as_str().unwrap();
+    let (first, second) = (content.find("const ROWS = 20;").expect("the write"), content.find("--- before\nfunction collides() {}\n+++ after\nfunction collides(matrix, x, y)").expect("the edit"));
+    assert!(first < second, "in order: {content}");
+    assert!(content.contains("Primero el tablero y las piezas.") && content.contains("Las rotaciones atravesaban la pared"), "the words before each: {content}");
+    assert!(!content.contains("<canvas>"), "never another file: {content}");
+    // A file it never edited: none, said so.
+    let none = t.page(&Request { file: Some("styles.css".into()), ..Request::default() });
+    assert_eq!((none["edits"].as_u64(), none["content"].as_str()), (Some(0), Some("")));
+    // Over the page, the newest edits keep their change and the oldest keep their line.
+    let small = t.page(&Request { file: Some("game.js".into()), page_chars: 260, ..Request::default() });
+    let small = small["content"].as_str().unwrap();
+    assert!(small.contains("function collides(matrix, x, y)") && !small.contains("const ROWS = 20;") && small.contains("game.js"), "{small}");
+}

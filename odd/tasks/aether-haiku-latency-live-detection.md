@@ -11,6 +11,12 @@ Objective: close the four gaps measured with `claude-haiku-5-5` (Q4 timeout, rep
 - **S5** Acceptance checks: "`node scripts/verify.mjs quick` y los tests unitarios relevantes de `aether`, `assistant_claude` y `tailer` en verde." Re-evaluate Q1-Q6 and Q7-Q10 (with a real `claude -p` agent running in parallel) with `claude-haiku-5-5` and compare against `baseline.jsonl` / `scope3-baseline-live.jsonl` with `node scripts/aether-compare.mjs`.
 - **S6** (2026-11-28, goal): "lograr que aether tenga un tiempo menor en todas las pruebas vs baseline, ademas de lograr que la cobertura de aether mantenga la calidad o la supere. integra todas las buenas practicas que consideres adecuadas para lograrlo." Also: "me gustaria que lo probaras no solo con claude, dentro de aether tambien tengo deepseek, y tambien la api key de claude!" Acceptance: for every question Q1-Q10, Aether time < baseline time and coverage >= baseline coverage; measured with the `claude`, `anthropic-api` and `deepseek` engines.
 - **S7** (2026-11-29, goal): "lograr que aether pueda entender que esta tocando cada agente, o que archivo me refiero en los proyecto. Si baseline gana por que puede leer el archivo que modifico el agente, que aether tambien lo pueda hacer, lo haga MEJOR y mas rapido". Also: "usa todos los proveedores para hacer pruebas (codex,claude,claude api, deepseek, agy)". Acceptance: on the live Tetris and dashboard scenarios (a real agent writing files), every engine answers the agent questions and a question naming a file the agent wrote faster than the baseline asked at the same moment, with at least its detail on what each file holds and how much of the task list is done.
+- **S8** (2026-11-29, user): "intentemos darle vueltas, de que manera podriamos cerrar esa brecha, como podriamos hacer que mi sistema sea igual o mas de rico al saber que cambios hizo el agente con respecto a los archivos, para que aether siempre sea mas rico en detalle?" The proposal the work follows has four parts:
+  1. The history of a named file from the agent's session: every edit, with what it changed and the words before it.
+  2. Facts checked without the model in the code read.
+  3. Verification of each defect's quoted line.
+  4. A focused prompt.
+  Acceptance: the named-file question (Q5) at least ties the baseline on the judge and stays faster.
 - Assumption: the capture harness used for the original Aether answers is not in the repository; a new ignored live test reproduces the run (T1).
 
 ## Tasks
@@ -25,6 +31,7 @@ Objective: close the four gaps measured with `claude-haiku-5-5` (Q4 timeout, rep
 | T6 | S5 | inline | done | comparison in L7 |
 | T7 | S6 | inline | done (anthropic-api); deepseek and claude CLI one or two misses per run | cb6f037 c2ae546 383b672 6ee0302 e014b71 b7681e9 191e3c9; runs r9-r14 in L12 |
 | T8 | S7 | inline | in progress (Q1-Q4 and speed met; Q5 review quality below the baseline) | ffdb57a 495d416 0ba3c74 f468eca fa63629 b90a88d 0cd1251 1f77b32 d7286fd dbec50a; runs f1-f13 in L18-L21 |
+| T9 | S8 | inline | in progress | parts 1 (file history in session_read and its seed) and 2 (code facts) written; 3 and 4 pending; live run pending memory |
 
 - T1: ignored live evaluation test that asks a battery to Aether with a chosen Claude model over an in-process observer, optionally with a real `claude -p` agent in parallel, and writes JSONL for `aether-compare`.
 - T2: hook-free discovery of new Claude transcripts in `Tailer`; `sdk-cli` (`claude -p`) counted as native, not Gentle Shell (`sdk-ts`); tool use visible for a hook-free session.

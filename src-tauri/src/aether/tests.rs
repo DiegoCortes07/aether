@@ -5731,6 +5731,26 @@ fn another_session_read_without_the_user_naming_it_is_marked_and_the_focus_only_
 fn session_of_long_entries(r: &Rig, id: &str) { session_of_entries(r, id, 6) }
 
 /// A session of `count` entries of about 9 kB each, each one starting with its own `MARK-k`.
+/// S8: `session_read` with `file` gives the edits of that file in a Claude session, each with the words before it; with a
+/// view or a search it is refused rather than half done.
+#[test]
+fn session_read_with_a_file_gives_its_edits_and_the_words_before_each() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let record = |v: serde_json::Value| format!("{v}\n");
+    let text = [
+        record(serde_json::json!({"type":"assistant","timestamp":"2026-11-24T02:01:00.000Z","cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"text","text":"Collides recibe la matriz rotada."}]}})),
+        record(serde_json::json!({"type":"assistant","timestamp":"2026-11-24T02:01:10.000Z","cwd":"C:\\w\\App","message":{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"C:\\w\\App\\game.js","old_string":"function collides() {}","new_string":"function collides(matrix) {}"}}]}})),
+    ].concat();
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{CLAUDE_AUDITED}.jsonl")), text).unwrap();
+    let out = evidence(&r, "session_read", serde_json::json!({"source": "claude", "sessionId": CLAUDE_AUDITED, "file": "game.js"}));
+    let shown = out.to_string();
+    assert!(shown.contains("\"view\":\"file\"") && shown.contains("Collides recibe la matriz rotada.") && shown.contains("function collides(matrix) {}"), "{shown}");
+    let refused = evidence(&r, "session_read", serde_json::json!({"source": "claude", "sessionId": CLAUDE_AUDITED, "file": "game.js", "view": "index"}));
+    assert!(refused.to_string().contains("file reads the history of one file alone"), "{refused}");
+}
+
 fn session_of_entries(r: &Rig, id: &str, count: usize) {
     let text: String = (0..count).map(|k| format!("{}\n", serde_json::json!({
         "type": "user", "timestamp": format!("2026-11-24T02:{k:02}:00.000Z"), "cwd": "C:\\w\\App",

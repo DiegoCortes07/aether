@@ -99,6 +99,9 @@ fn asks_about_an_agent(user: &str) -> bool {
 /// What a question says when it asks which files an agent changes: «¿qué archivo está tocando?», «¿qué modificó?».
 const TOUCHES: [&str; 6] = ["está tocando", "esta tocando", "modificó", "modifico el", "editó", "cambió el agente"];
 
+/// Histories of named files an agent question reads (S8).
+const MAX_HISTORIES: usize = 2;
+
 /// Files an answer about an agent's work reads of those its agents wrote: the task list and three more, code first.
 const MAX_TOUCHED: usize = 4;
 
@@ -220,9 +223,15 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
             tail.args["pageChars"] = json!(6000);
             // And its tree (orchestrator, sub-agents, goal, state): how it runs is the next thing every such answer asks.
             let tree = Call { tool: "agent_tree".into(), args: json!({"sessionId": index.args["sessionId"], "limit": 6}) };
+            // The history of each file the question names, from the same session (S8): every edit with what it changed and
+            // the words before it, which no reading of the folder has; the file says the result, this says how and why.
+            let histories: Vec<Call> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str()).take(MAX_HISTORIES)
+                .map(|path| Call { tool: "session_read".into(), args: json!({"source": index.args["source"], "sessionId": index.args["sessionId"], "file": path, "pageChars": 8000}) })
+                .collect();
             out.push(index);
             out.push(tail);
             out.push(tree);
+            out.extend(histories);
         }
         // The files its agents wrote, last: what an answer about their work says changed, and how much of the task
         // list is done, read from the files themselves as the user would (kept whole when older results are shortened).
@@ -282,6 +291,7 @@ pub(super) fn describe(call: &Call) -> String {
         "read_file" => match call.args["offset"].as_u64() { Some(at) => format!("{} from character {at}", text("path")), None => text("path") },
         "git" => format!("git {}", call.args["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" ")),
         "search" => format!("search for «{}»", text("pattern")),
+        "session_read" if call.args["file"].is_string() => format!("the agent's edits of {}, each with the words it wrote before it", text("file")),
         "session_read" => format!("the {} of the agent's session", if call.args["tail"] == true { "latest text" } else { "index" }),
         "agent_tree" => "the agent tree".to_owned(),
         other => other.to_owned(),
@@ -539,6 +549,11 @@ mod tests {
         // A file the question names is read once, not again as one the agent wrote.
         let named = seeds("¿Qué cambió el agente en game.js?", &turn, &events);
         assert_eq!(named.iter().filter(|c| c.args["path"] == "game.js").count(), 1, "{:?}", shape(&named));
+        // S8: and its history in the agent's session, every edit with the words before it.
+        let history = named.iter().find(|c| c.tool == "session_read" && c.args["file"] == "game.js").expect("the history of the named file");
+        assert_eq!(history.args, json!({"source": "claude", "sessionId": "live", "file": "game.js", "pageChars": 8000}));
+        assert_eq!(describe(history), "the agent's edits of game.js, each with the words it wrote before it");
+        assert!(calls.iter().all(|c| c.args.get("file").is_none()), "a question that names no file reads no history");
         // A question that is not about an agent's work reads none of them.
         assert!(seeds("¿Cuáles son los binarios del proyecto?", &turn, &events).iter().all(|c| c.args["path"] != "PLAN.md"));
         // With text capture off the events keep no path: the files changed since the agents were first seen stand in.
