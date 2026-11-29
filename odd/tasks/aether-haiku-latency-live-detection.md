@@ -31,7 +31,7 @@ Objective: close the four gaps measured with `claude-haiku-5-5` (Q4 timeout, rep
 | T6 | S5 | inline | done | comparison in L7 |
 | T7 | S6 | inline | done (anthropic-api); deepseek and claude CLI one or two misses per run | cb6f037 c2ae546 383b672 6ee0302 e014b71 b7681e9 191e3c9; runs r9-r14 in L12 |
 | T8 | S7 | inline | in progress (Q1-Q4 and speed met; Q5 review quality below the baseline) | ffdb57a 495d416 0ba3c74 f468eca fa63629 b90a88d 0cd1251 1f77b32 d7286fd dbec50a; runs f1-f13 in L18-L21 |
-| T9 | S8 | inline | in progress | parts 1 (file history in session_read and its seed) and 2 (code facts) written; 3 and 4 pending; live run pending memory |
+| T9 | S8 | inline | in progress (parts 1-2 done, line numbers done; Q5 2/6/2 to 5/5/0) | 8f7db39 2bf685e; runs f16-f17 in L23 |
 
 - T1: ignored live evaluation test that asks a battery to Aether with a chosen Claude model over an in-process observer, optionally with a real `claude -p` agent in parallel, and writes JSONL for `aether-compare`.
 - T2: hook-free discovery of new Claude transcripts in `Tailer`; `sdk-cli` (`claude -p`) counted as native, not Gentle Shell (`sdk-ts`); tool use visible for a hook-free session.
@@ -72,3 +72,4 @@ Routes: inline (no writer reason: units depend on one shared harness and run seq
   - f14: faster 7/10, the list arrived in 6/10. DeepSeek refused the list in JSON mode because the brief said "json". The Claude CLI and Codex reviews came late or never and held the answer up to 25 s.
   - f15: the answer waited at most 5 s after it was ready. The system stopped the run for low memory after 9 of 10 runs. Faster 8/9; the list arrived in 4/9. Judge: AETHER 1, baseline 4, ties 4. The DeepSeek and AGY reviews invented most of their defects, and some answers promised a list that never came.
   - Reverted on the user's choice (65766d8, b5bd065); the tree equals 9dd3f63. Live runs wait for the user's go-ahead while memory is short.
+- L23 (S8) Parts 1 and 2 (8f7db39): session_read file history seeded for a named file; code facts checked without the model. f16 Q5 at 90 s: faster 10/10, judge AETHER 5, baseline 5, ties 0. Wins came from real defects the baseline never named: a held key repeating pause or hard drop in 3 of 5 Tetris runs, rotation failing on the floor, a negative bar width. The edit history was right in all 10. Losses came from invented defects and wrong line numbers. Numbered lines for the named file (2bf685e): f17 faster 9/10 (dash claude 22.0 vs 20.2 s), judge 2/6/2. The baseline found more code gaps there, and twice called a file clean that crashes. Across f10-f17 the Q5 verdict ranges from 2/6 to 5/5: one fast call per review stays below Claude Code reading the file with its tools. Full suite on 2bf685e: 4632 passed, 0 failed.
