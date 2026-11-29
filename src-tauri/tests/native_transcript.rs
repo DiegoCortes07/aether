@@ -312,6 +312,7 @@ fn claude_session_over_16_mib_of_images_streams_and_builds_timeline() {
         at_char: None,
         tail: false,
         page_chars: 8000,
+        file: None,
     });
     let idx_text = serde_json::to_string(&idx).unwrap();
     assert!(idx_text.contains("edita el ppt local"), "{idx_text}");
