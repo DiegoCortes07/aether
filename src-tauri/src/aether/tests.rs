@@ -6568,6 +6568,7 @@ fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_t
         "(2) each handler and state flag: does every action respect pause, game over or loading, can a key fire it twice",
         "Work each one through with the code's own values and give the exact result (NaN, not Infinity",
         "List only real defects and never invent one; say none was found when that is so.",
+        "A named file not written yet: say so, then give what the plan specifies for it in detail",
         "When reads of the same turn disagree (a file the session index calls missing that was read whole), the file read wins.",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
