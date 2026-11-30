@@ -7,7 +7,7 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "node --test scripts/aether-profile-extension.test.cjs scripts/verify.test.mjs scripts/aether-compare.test.mjs"
+    "test": "node --test scripts/aether-profile-extension.test.cjs scripts/verify.test.mjs scripts/aether-compare.test.mjs scripts/capture-fixtures.test.mjs"
   },
   "repository": {
     "type": "git",
