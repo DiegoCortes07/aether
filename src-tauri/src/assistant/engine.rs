@@ -30,14 +30,15 @@ fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
     (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some("low")
 }
 
-/// One level above `current`: a quick level goes to medium, and medium or the engine's own default to high; high and
-/// above stay. An engine without that level keeps its own (`Provider::with_effort` declines it).
-fn deeper_level(current: Option<&str>) -> Option<&'static str> {
-    match current.map(str::to_ascii_lowercase).as_deref() {
-        Some("none" | "minimal" | "low") => Some("medium"),
-        None | Some("medium" | "default") => Some("high"),
-        _ => None,
-    }
+/// The level after `current` (or after the model's own default) in the levels the model offers, up to medium: DeepSeek's
+/// `none` goes to `low`, Haiku's quick `low` to `medium`; a level already at medium or above stays (S7, L37: high made a
+/// review slower than the baseline, 28-38 s with Codex, for the same answers).
+fn deeper_level(engine: &str, model: &str, current: Option<&str>) -> Option<&'static str> {
+    let levels = models::efforts_for(engine, model);
+    let current = current.map(str::to_ascii_lowercase).or_else(|| models::default_effort(engine, model).map(str::to_owned))?;
+    if matches!(current.as_str(), "medium" | "high" | "xhigh" | "max" | "ultra") { return None; }
+    let at = levels.iter().position(|l| l.eq_ignore_ascii_case(&current))?;
+    levels.get(at + 1).copied().filter(|next| !matches!(*next, "high" | "xhigh" | "max" | "ultra") || current == "none")
 }
 
 /// Who answered one call.
@@ -269,7 +270,7 @@ impl Assistant {
             let chosen = efforts.get(engine).map(String::as_str);
             let mut level = chosen.or_else(|| turn_effort(engine, &provider.model())).map(str::to_owned);
             if deeper && chosen.is_none() {
-                if let Some(up) = deeper_level(level.clone().or_else(|| provider.effort()).as_deref()) { level = Some(up.to_owned()); }
+                if let Some(up) = deeper_level(engine, &provider.model(), level.clone().or_else(|| provider.effort()).as_deref()) { level = Some(up.to_owned()); }
             }
             match level {
                 Some(level) if Some(level.as_str()) != provider.effort().as_deref() => provider.with_effort(&level).unwrap_or(provider),
@@ -1152,7 +1153,7 @@ mod tests {
     fn a_deeper_snapshot_raises_the_turn_effort_one_level_and_never_the_users_own_choice() {
         let (a, _, claude_used) = level_rig("claude");
         let run = |s: EngineSnapshot| s.complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        // Haiku's quick turn level goes to medium; a model with no turn level, from its default to high.
+        // Haiku's quick turn level goes to medium; a model already at medium by default keeps it.
         a.set_model("claude", "claude-haiku-5-5", 2).unwrap();
         run(a.engine_snapshot());
         run(a.engine_snapshot_deeper());
@@ -1161,8 +1162,14 @@ mod tests {
         // A level the user chose stays as chosen.
         a.set_effort("claude", "low", 4).unwrap();
         run(a.engine_snapshot_deeper());
-        assert_eq!(claude_used.lock().unwrap().iter().map(|(_, e)| e.clone().unwrap_or_default()).collect::<Vec<_>>(), ["low", "medium", "high", "low"]);
-        assert_eq!(deeper_level(Some("xhigh")), None, "high and above never go down");
+        let used: Vec<String> = claude_used.lock().unwrap().iter().map(|(_, e)| e.clone().unwrap_or_default()).collect();
+        assert_eq!(used[..2], ["low", "medium"]);
+        assert_eq!(used[3], "low");
+        assert_ne!(used[2], "high", "never up to high");
+        // DeepSeek's thinking-off default goes one step, to low; high and above never go down.
+        assert_eq!(deeper_level("deepseek", "deepseek-flash", None), Some("low"));
+        assert_eq!(deeper_level("claude", "claude-haiku-5-5", Some("xhigh")), None);
+        assert_eq!(deeper_level("openai", "gpt-5.6-terra", None), None, "Codex's medium default stays");
     }
 
     #[test]
