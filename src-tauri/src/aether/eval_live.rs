@@ -67,6 +67,8 @@ impl Provider for Recorded {
         let reply = self.inner.run(prompt, stop, limits);
         let usage = reply.as_ref().ok().and_then(|r| r.usage.as_ref());
         self.log.lock().unwrap().push(serde_json::json!({
+            // Which engine and model answered: a file review is routed apart from the chosen engine.
+            "engine": self.inner.name(), "model": self.inner.model(), "effort": self.inner.effort(),
             "ms": started.elapsed().as_millis() as u64, "promptBytes": prompt.len(),
             "outputTokens": usage.and_then(|u| u.output), "cacheRead": usage.and_then(|u| u.cache_read),
             "replyChars": reply.as_ref().map(|r| r.response.chars().count()).unwrap_or(0),
