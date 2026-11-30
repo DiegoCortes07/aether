@@ -348,7 +348,22 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         eprintln!("Live session detected by Tailer: {detected} (after {}ms)", started.elapsed().as_millis());
         // `AETHER_EVAL_AGENT_WARMUP_SECS`: the agent works this long before the first question (it is mid-task then).
         if let Some(warmup) = env("AETHER_EVAL_AGENT_WARMUP_SECS").and_then(|s| s.parse::<u64>().ok()) {
-            std::thread::sleep(Duration::from_secs(warmup.saturating_sub(started.elapsed().as_secs())));
+            // `AETHER_EVAL_AUTO_APPROVE=1`: a hosted agent's permission prompts are answered Yes while it warms up, so a
+            // review question finds code written (a hosted Claude Code asks for every `cd` + `git` it composes).
+            let until = Duration::from_secs(warmup);
+            let approve = env("AETHER_EVAL_AUTO_APPROVE").is_some();
+            while started.elapsed() < until {
+                if let (true, Some(terminals), LiveAgent::Hosted(id)) = (approve, &hosted, &child) {
+                    let (screen, _) = screen_of(terminals, id, 30);
+                    if super::screen_prompt::question(&screen).is_some() {
+                        let _ = terminals.client.write_bytes(id, b"\r");
+                        eprintln!("auto-approved a prompt at {}s", started.elapsed().as_secs());
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1).min(until.saturating_sub(started.elapsed())));
+            }
         }
         child
     });
