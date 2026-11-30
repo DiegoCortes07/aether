@@ -41,6 +41,11 @@ fn deeper_level(engine: &str, model: &str, current: Option<&str>) -> Option<&'st
     levels.get(at + 1).copied().filter(|next| !matches!(*next, "high" | "xhigh" | "max" | "ultra") || current == "none")
 }
 
+/// The model a file review asks Codex for, and its effort (S7, L43-L44): measured on Claude Code, Gentle Shell and
+/// Antigravity hosted agents against the Claude Code Haiku baseline, 5/1 on quality and 15-25 s against 20-31 s.
+pub(crate) const REVIEW_MODEL: &str = "gpt-6.2-astra";
+pub(crate) const REVIEW_EFFORT: &str = "medium";
+
 /// Who answered one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineUse {
@@ -254,8 +259,10 @@ impl Assistant {
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false) }
 
-    /// The same snapshot one effort level deeper on every engine whose effort the user did not choose (`deeper_level`):
-    /// for a turn that reviews a file, where a quick read missed defects and said false ones (S7, user decision L36).
+    /// The snapshot for a turn that reviews a file (S7): Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when
+    /// Codex is there, whatever engine is chosen (user decision L44: on three hosted agents it beat the baseline 5/1 and was
+    /// faster 5/6, L43), and the chosen engine answers if it fails. Every other engine goes one effort level deeper where the
+    /// user did not choose one (`deeper_level`): a quick read missed defects and said false ones (user decision L36).
     pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true) }
 
     fn snapshot_with(&self, deeper: bool) -> EngineSnapshot {
@@ -280,10 +287,14 @@ impl Assistant {
         let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
         let claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
-        let openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
+        let codex = self.openai.lock().unwrap().clone();
+        let reviewer = codex.as_ref().filter(|_| deeper).filter(|p| p.readiness().is_ok()).and_then(|p| p.with_model(REVIEW_MODEL))
+            .map(|p| p.with_effort(REVIEW_EFFORT).unwrap_or(p));
+        let review_first = reviewer.is_some().then_some("openai");
+        let openai = reviewer.or_else(|| codex.map(|p| configured("openai", p)));
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, primary: configured("agy", self.primary.clone()), limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, review_first, primary: configured("agy", self.primary.clone()), limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
@@ -314,6 +325,8 @@ pub(crate) struct EngineSnapshot {
     openai: Option<Arc<dyn Provider>>,
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
     api_fallback: Option<&'static str>,
+    /// The engine a file review tries first, ahead of the chosen one (`engine_snapshot_deeper`).
+    review_first: Option<&'static str>,
     limits: Limits,
     #[cfg(test)]
     test_input_cap: usize,
@@ -344,7 +357,19 @@ impl EngineSnapshot {
         limits
     }
 
+    /// A file review starts with its reviewer and hops once, to the engine chosen (or to that one's own fallback when the
+    /// chosen one is the reviewer's engine). Once another engine answered, the turn keeps the ordinary order from it.
     fn order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
+        match self.review_first {
+            Some(review) if sticky.is_none_or(|s| s == review) => {
+                let chosen = self.chosen_order(None);
+                std::iter::once(review).chain(chosen.into_iter().find(|e| *e != review)).collect()
+            }
+            _ => self.chosen_order(sticky),
+        }
+    }
+
+    fn chosen_order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
         let settings = &self.settings;
         let deepseek = self.deepseek_ready;
         let first: &'static str = match sticky {
@@ -1170,6 +1195,35 @@ mod tests {
         assert_eq!(deeper_level("deepseek", "deepseek-flash", None), Some("low"));
         assert_eq!(deeper_level("claude", "claude-haiku-5-5", Some("xhigh")), None);
         assert_eq!(deeper_level("openai", "gpt-5.6-terra", None), None, "Codex's medium default stays");
+    }
+
+    #[test]
+    fn a_file_review_asks_codex_for_astra_first_and_hops_to_the_chosen_engine() {
+        let (a, _, claude_used) = level_rig("claude");
+        // Without Codex a review stays on the chosen engine.
+        assert_eq!(a.engine_snapshot_deeper().order(None), ["claude"]);
+        let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
+        a.set_openai(codex as Arc<dyn Provider>);
+        let review = a.engine_snapshot_deeper();
+        assert_eq!(review.order(None), ["openai", "claude"], "Astra first, the chosen engine if it fails");
+        assert_eq!(review.order(Some("openai")), ["openai", "claude"]);
+        assert_eq!(review.order(Some("claude")), ["claude"], "once the chosen engine answered, its own order");
+        let (_, used) = review.complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!(used.engine, "openai");
+        assert_eq!(*codex_used.lock().unwrap(), [(REVIEW_MODEL.to_owned(), Some(REVIEW_EFFORT.to_owned()))]);
+        // An ordinary turn keeps the chosen engine and Codex's own model.
+        let turn = a.engine_snapshot();
+        assert_eq!(turn.order(None), ["claude"]);
+        turn.complete("prompt", &AtomicBool::new(false), Some("openai")).0.unwrap();
+        assert_eq!(codex_used.lock().unwrap()[1].0, "gpt-5.6-terra");
+        assert!(claude_used.lock().unwrap().is_empty());
+        // With Codex chosen, a review still asks for Astra and hops to Codex's own fallback.
+        let (a, _, _) = level_rig("openai");
+        let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
+        a.set_openai(codex as Arc<dyn Provider>);
+        assert_eq!(a.engine_snapshot_deeper().order(None), ["openai"], "the rig has the fallback off");
+        a.engine_snapshot_deeper().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(codex_used.lock().unwrap()[0].0, REVIEW_MODEL);
     }
 
     #[test]
