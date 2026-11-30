@@ -268,10 +268,11 @@ impl Assistant {
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false) }
 
-    /// The snapshot for a turn that reviews a file (S7): Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when
-    /// Codex is there, whatever engine is chosen (user decisions L44 and L48; see [`REVIEW_MODEL`] for what was measured),
-    /// and the chosen engine answers if it fails. Every other engine goes one effort level deeper where the
-    /// user did not choose one (`deeper_level`): a quick read missed defects and said false ones (user decision L36).
+    /// The snapshot for a turn that reviews a file (S7). With an engine chosen, that engine and its model answer, one effort
+    /// level deeper where the user did not choose an effort (`deeper_level`): a quick read missed defects and said false ones
+    /// (user decision L36). With `auto`, Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when Codex is there
+    /// (see [`REVIEW_MODEL`] for what was measured), and what `auto` resolves to answers if it fails; a chosen model is never
+    /// replaced (user decision L50).
     pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true) }
 
     fn snapshot_with(&self, deeper: bool) -> EngineSnapshot {
@@ -298,11 +299,12 @@ impl Assistant {
         let mut claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
         let mut openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
         let mut primary = configured("agy", self.primary.clone());
-        // A file review asks its reviewer first: the engine's own provider, on the reviewer's model and effort. AGY is never
-        // probed (its readiness prepares files); the CLI engines are only stat-ed.
+        // A file review asks its reviewer first only when no engine is chosen (`auto`): a chosen engine and its model always
+        // answer (user decision L50). The reviewer is that engine's own provider, on the reviewer's model and effort. AGY is
+        // never probed (its readiness prepares files); the CLI engines are only stat-ed.
         let review = self.review.lock().unwrap().clone();
         let base = match review.engine { "openai" => self.openai.lock().unwrap().clone(), "claude" => self.claude.lock().unwrap().clone(), "agy" => Some(self.primary.clone()), _ => None };
-        let reviewer = base.filter(|_| deeper).filter(|p| review.engine == "agy" || p.readiness().is_ok()).and_then(|p| p.with_model(&review.model))
+        let reviewer = base.filter(|_| deeper && settings.engine == "auto").filter(|p| review.engine == "agy" || p.readiness().is_ok()).and_then(|p| p.with_model(&review.model))
             .map(|p| review.effort.as_deref().and_then(|e| p.with_effort(e)).unwrap_or(p));
         let review_first = reviewer.as_ref().map(|_| review.engine);
         match (review.engine, reviewer) {
@@ -1221,46 +1223,45 @@ mod tests {
     }
 
     #[test]
-    fn a_file_review_asks_codex_for_its_reviewer_first_and_hops_to_the_chosen_engine() {
+    fn a_file_review_keeps_the_chosen_engine_and_its_model() {
         let (a, _, claude_used) = level_rig("claude");
-        // Without Codex a review stays on the chosen engine.
-        assert_eq!(a.engine_snapshot_deeper().order(None), ["claude"]);
         let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
         a.set_openai(codex as Arc<dyn Provider>);
         let review = a.engine_snapshot_deeper();
-        assert_eq!(review.order(None), ["openai", "claude"], "the reviewer first, the chosen engine if it fails");
-        assert_eq!(review.order(Some("openai")), ["openai", "claude"]);
-        assert_eq!(review.order(Some("claude")), ["claude"], "once the chosen engine answered, its own order");
-        let (_, used) = review.complete("prompt", &AtomicBool::new(false), None);
-        assert_eq!(used.engine, "openai");
-        assert_eq!(*codex_used.lock().unwrap(), [(REVIEW_MODEL.to_owned(), Some(REVIEW_EFFORT.to_owned()))]);
-        // An ordinary turn keeps the chosen engine and Codex's own model.
-        let turn = a.engine_snapshot();
-        assert_eq!(turn.order(None), ["claude"]);
-        turn.complete("prompt", &AtomicBool::new(false), Some("openai")).0.unwrap();
-        assert_eq!(codex_used.lock().unwrap()[1].0, "gpt-5.6-terra");
-        assert!(claude_used.lock().unwrap().is_empty());
-        // With Codex chosen, a review still asks for the reviewer model and hops to Codex's own fallback.
+        assert_eq!(review.order(None), ["claude"], "a chosen engine is never replaced by the reviewer");
+        let (reply, used) = review.complete("prompt", &AtomicBool::new(false), None);
+        reply.unwrap();
+        assert_eq!(used.engine, "claude");
+        assert_eq!(claude_used.lock().unwrap()[0].0, "claude-opus-5-5");
+        assert!(codex_used.lock().unwrap().is_empty());
+        // Codex chosen: its own model answers the review, not the reviewer's.
         let (a, _, _) = level_rig("openai");
         let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
         a.set_openai(codex as Arc<dyn Provider>);
-        assert_eq!(a.engine_snapshot_deeper().order(None), ["openai"], "the rig has the fallback off");
         a.engine_snapshot_deeper().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
-        assert_eq!(codex_used.lock().unwrap()[0].0, REVIEW_MODEL);
+        assert_eq!(codex_used.lock().unwrap()[0].0, "gpt-5.6-terra");
     }
 
     #[test]
-    fn another_reviewer_engine_answers_a_file_review_first_on_its_own_model() {
-        let (a, _, claude_used) = level_rig("openai");
+    fn with_auto_a_file_review_asks_the_reviewer_first_and_hops_to_what_auto_resolves_to() {
+        let (a, agy_used, claude_used) = level_rig("auto");
+        // Without Codex the review stays on what auto resolves to.
+        assert_eq!(a.engine_snapshot_deeper().order(None), ["agy"]);
         let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
         a.set_openai(codex as Arc<dyn Provider>);
+        let review = a.engine_snapshot_deeper();
+        assert_eq!(review.order(None), ["openai", "agy"], "the reviewer first, auto's engine if it fails");
+        assert_eq!(review.order(Some("agy")), ["agy"], "once auto's engine answered, its own order");
+        review.complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*codex_used.lock().unwrap(), [(REVIEW_MODEL.to_owned(), Some(REVIEW_EFFORT.to_owned()))]);
+        assert_eq!(a.engine_snapshot().order(None), ["agy"], "an ordinary turn is unchanged");
+        // Another reviewer engine, on its own model.
         a.set_reviewer(Reviewer { engine: "claude", model: "claude-sonnet-5-5".into(), effort: Some("low".into()) });
         let review = a.engine_snapshot_deeper();
-        assert_eq!(review.order(None), ["claude", "openai"]);
+        assert_eq!(review.order(None), ["claude", "agy"]);
         review.complete("prompt", &AtomicBool::new(false), None).0.unwrap();
         assert_eq!(*claude_used.lock().unwrap(), [("claude-sonnet-5-5".to_owned(), Some("low".to_owned()))]);
-        assert!(codex_used.lock().unwrap().is_empty());
-        assert_eq!(a.engine_snapshot().order(None), ["openai"], "an ordinary turn is unchanged");
+        assert!(agy_used.lock().unwrap().is_empty());
     }
 
     #[test]

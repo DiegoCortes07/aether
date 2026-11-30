@@ -281,8 +281,8 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let assistant = Arc::new(Assistant::new(headless.events_arc(), primary, None, Limits::from_env()));
     assistant.set_memory(memory.clone());
     assistant.set_claude(claude);
-    // The Codex CLI with the user's own ChatGPT login (no API key), always wired as the app wires it: a file review asks it
-    // first whatever engine is chosen (`engine_snapshot_deeper`).
+    // The Codex CLI with the user's own ChatGPT login (no API key), always wired as the app wires it: with `auto` a file
+    // review asks it first (`engine_snapshot_deeper`); a chosen engine always answers with its own model.
     assistant.set_openai(recorded(Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host))));
     // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store.
     match engine.as_str() {
