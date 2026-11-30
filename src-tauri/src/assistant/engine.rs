@@ -46,6 +46,14 @@ fn deeper_level(engine: &str, model: &str, current: Option<&str>) -> Option<&'st
 pub(crate) const REVIEW_MODEL: &str = "gpt-6.2-astra";
 pub(crate) const REVIEW_EFFORT: &str = "medium";
 
+/// Who answers a file review first: a CLI engine (`openai`, `claude` or `agy`), its model and, optionally, its effort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reviewer { pub engine: &'static str, pub model: String, pub effort: Option<String> }
+
+impl Default for Reviewer {
+    fn default() -> Self { Self { engine: "openai", model: REVIEW_MODEL.to_owned(), effort: Some(REVIEW_EFFORT.to_owned()) } }
+}
+
 /// Who answered one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineUse {
@@ -286,16 +294,30 @@ impl Assistant {
         };
         let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
-        let claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
-        let codex = self.openai.lock().unwrap().clone();
-        let reviewer = codex.as_ref().filter(|_| deeper).filter(|p| p.readiness().is_ok()).and_then(|p| p.with_model(REVIEW_MODEL))
-            .map(|p| p.with_effort(REVIEW_EFFORT).unwrap_or(p));
-        let review_first = reviewer.is_some().then_some("openai");
-        let openai = reviewer.or_else(|| codex.map(|p| configured("openai", p)));
+        let mut claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
+        let mut openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
+        let mut primary = configured("agy", self.primary.clone());
+        // A file review asks its reviewer first: the engine's own provider, on the reviewer's model and effort. AGY is never
+        // probed (its readiness prepares files); the CLI engines are only stat-ed.
+        let review = self.review.lock().unwrap().clone();
+        let base = match review.engine { "openai" => self.openai.lock().unwrap().clone(), "claude" => self.claude.lock().unwrap().clone(), "agy" => Some(self.primary.clone()), _ => None };
+        let reviewer = base.filter(|_| deeper).filter(|p| review.engine == "agy" || p.readiness().is_ok()).and_then(|p| p.with_model(&review.model))
+            .map(|p| review.effort.as_deref().and_then(|e| p.with_effort(e)).unwrap_or(p));
+        let review_first = reviewer.as_ref().map(|_| review.engine);
+        match (review.engine, reviewer) {
+            ("openai", Some(p)) => openai = Some(p),
+            ("claude", Some(p)) => claude = Some(p),
+            ("agy", Some(p)) => primary = p,
+            _ => {}
+        }
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, review_first, primary: configured("agy", self.primary.clone()), limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
+
+    /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
+    /// to measure other reviewers. Takes effect from the next turn's snapshot.
+    pub(crate) fn set_reviewer(&self, reviewer: Reviewer) { *self.review.lock().unwrap() = reviewer; }
 
     /// The engines to try for the next call, in order: the first choice (or the one the turn already settled on)
     /// and, when the fallback is on and the other one is usable, that one. Never more than two.
@@ -1224,6 +1246,20 @@ mod tests {
         assert_eq!(a.engine_snapshot_deeper().order(None), ["openai"], "the rig has the fallback off");
         a.engine_snapshot_deeper().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
         assert_eq!(codex_used.lock().unwrap()[0].0, REVIEW_MODEL);
+    }
+
+    #[test]
+    fn another_reviewer_engine_answers_a_file_review_first_on_its_own_model() {
+        let (a, _, claude_used) = level_rig("openai");
+        let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
+        a.set_openai(codex as Arc<dyn Provider>);
+        a.set_reviewer(Reviewer { engine: "claude", model: "claude-sonnet-5-5".into(), effort: Some("low".into()) });
+        let review = a.engine_snapshot_deeper();
+        assert_eq!(review.order(None), ["claude", "openai"]);
+        review.complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        assert_eq!(*claude_used.lock().unwrap(), [("claude-sonnet-5-5".to_owned(), Some("low".to_owned()))]);
+        assert!(codex_used.lock().unwrap().is_empty());
+        assert_eq!(a.engine_snapshot().order(None), ["openai"], "an ordinary turn is unchanged");
     }
 
     #[test]

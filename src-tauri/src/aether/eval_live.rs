@@ -310,6 +310,13 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     if let Some(terminals) = &hosted { assistant.set_terminals(terminals.clone()); }
     assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table");
     if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
+    // `AETHER_EVAL_REVIEWER=engine:model[:effort]`: who answers a file review first, to measure another reviewer.
+    if let Some(spec) = env("AETHER_EVAL_REVIEWER") {
+        let mut parts = spec.split(':');
+        let engine: &'static str = match parts.next() { Some("openai") => "openai", Some("claude") => "claude", Some("agy") => "agy", other => panic!("AETHER_EVAL_REVIEWER engine: openai, claude or agy, not {other:?}") };
+        let model = parts.next().expect("AETHER_EVAL_REVIEWER=engine:model[:effort]").to_owned();
+        assistant.set_reviewer(crate::assistant::engine::Reviewer { engine, model, effort: parts.next().map(str::to_owned) });
+    }
     eprintln!("engine {engine}, model {model}, effort {:?}", assistant.engine_effort(&engine));
 
     let trace: Arc<Mutex<Vec<(u128, serde_json::Value)>>> = Arc::default();
