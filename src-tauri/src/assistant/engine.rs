@@ -41,10 +41,11 @@ fn deeper_level(engine: &str, model: &str, current: Option<&str>) -> Option<&'st
     levels.get(at + 1).copied().filter(|next| !matches!(*next, "high" | "xhigh" | "max" | "ultra") || current == "none")
 }
 
-/// The model a file review asks Codex for, and its effort (S7, L43-L44): measured on Claude Code, Gentle Shell and
-/// Antigravity hosted agents against the Claude Code Haiku baseline, 5/1 on quality and 15-25 s against 20-31 s.
-pub(crate) const REVIEW_MODEL: &str = "gpt-6.2-astra";
-pub(crate) const REVIEW_EFFORT: &str = "medium";
+/// The model a file review asks Codex for, and its effort (S7, L47-L48): measured on Claude Code, Gentle Shell and
+/// Antigravity hosted agents against the Claude Code Haiku baseline, 5/1 on quality and faster 5/6 with one tie
+/// (median about 19.5 s against 27.5 s). GPT-6.2-Astra at medium won 8/4 but was faster only 9/13 (L43-L45).
+pub(crate) const REVIEW_MODEL: &str = "gpt-6.2-sol";
+pub(crate) const REVIEW_EFFORT: &str = "low";
 
 /// Who answers a file review first: a CLI engine (`openai`, `claude` or `agy`), its model and, optionally, its effort.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,8 +269,8 @@ impl Assistant {
     pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false) }
 
     /// The snapshot for a turn that reviews a file (S7): Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when
-    /// Codex is there, whatever engine is chosen (user decision L44: on three hosted agents it beat the baseline 5/1 and was
-    /// faster 5/6, L43), and the chosen engine answers if it fails. Every other engine goes one effort level deeper where the
+    /// Codex is there, whatever engine is chosen (user decisions L44 and L48; see [`REVIEW_MODEL`] for what was measured),
+    /// and the chosen engine answers if it fails. Every other engine goes one effort level deeper where the
     /// user did not choose one (`deeper_level`): a quick read missed defects and said false ones (user decision L36).
     pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true) }
 
@@ -1220,14 +1221,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_review_asks_codex_for_astra_first_and_hops_to_the_chosen_engine() {
+    fn a_file_review_asks_codex_for_its_reviewer_first_and_hops_to_the_chosen_engine() {
         let (a, _, claude_used) = level_rig("claude");
         // Without Codex a review stays on the chosen engine.
         assert_eq!(a.engine_snapshot_deeper().order(None), ["claude"]);
         let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
         a.set_openai(codex as Arc<dyn Provider>);
         let review = a.engine_snapshot_deeper();
-        assert_eq!(review.order(None), ["openai", "claude"], "Astra first, the chosen engine if it fails");
+        assert_eq!(review.order(None), ["openai", "claude"], "the reviewer first, the chosen engine if it fails");
         assert_eq!(review.order(Some("openai")), ["openai", "claude"]);
         assert_eq!(review.order(Some("claude")), ["claude"], "once the chosen engine answered, its own order");
         let (_, used) = review.complete("prompt", &AtomicBool::new(false), None);
@@ -1239,7 +1240,7 @@ mod tests {
         turn.complete("prompt", &AtomicBool::new(false), Some("openai")).0.unwrap();
         assert_eq!(codex_used.lock().unwrap()[1].0, "gpt-5.6-terra");
         assert!(claude_used.lock().unwrap().is_empty());
-        // With Codex chosen, a review still asks for Astra and hops to Codex's own fallback.
+        // With Codex chosen, a review still asks for the reviewer model and hops to Codex's own fallback.
         let (a, _, _) = level_rig("openai");
         let (codex, codex_used) = Leveled::new("openai", "gpt-5.6-terra");
         a.set_openai(codex as Arc<dyn Provider>);
