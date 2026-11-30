@@ -30,6 +30,7 @@ pub(super) fn facts(named: &str, files: &[(String, String)]) -> Vec<String> {
     missing_exports(&code, &mut out);
     unguarded_key_repeat(&code, &mut out);
     keys_ignore_pause(&code, &mut out);
+    leftover_markers(&code, &mut out);
     reduce_without_start(&code, &mut out);
     try_around_drawing(&code, &mut out);
     catch_around_drawing(&code, &mut out);
@@ -385,6 +386,20 @@ fn keys_ignore_pause(code: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Markers a draft leaves in its comments (`// @@PIECES@@`, `TODO`, `FIXME`): parts still to fill or to clean up
+/// (S10: the baseline found them in two live reviews AETHER missed).
+fn leftover_markers(code: &str, out: &mut Vec<String>) {
+    let mut lines = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        let Some(comment) = line.find("//").map(|c| &line[c..]).or_else(|| line.trim_start().starts_with('*').then_some(line)) else { continue };
+        let at = comment.find("@@").filter(|i| comment[i + 2..].contains("@@"));
+        if at.is_some() || ["TODO", "FIXME", "XXX"].iter().any(|w| comment.contains(w)) { lines.push(n + 1); }
+    }
+    if lines.is_empty() { return; }
+    let shown: Vec<String> = lines.iter().take(4).map(|n| n.to_string()).collect();
+    out.push(format!("Quedan marcadores de borrador en comentarios (línea{} {}): partes por completar o por limpiar.", if lines.len() > 1 { "s" } else { "" }, shown.join(", ")));
+}
+
 /// Methods of the platform a handler calls (`e.preventDefault()`, `keys.includes(…)`): never the game's own.
 const KNOWN_METHODS: &[&str] = &["preventDefault", "stopPropagation", "includes", "indexOf", "toLowerCase", "toUpperCase", "push", "pop", "has", "get", "set", "add", "delete", "forEach", "map", "filter", "some", "every", "find", "log", "warn", "error", "contains", "toggle", "remove", "querySelector", "getElementById", "focus", "blur", "startsWith", "endsWith", "trim"];
 
@@ -497,6 +512,8 @@ init();
         assert!(other.iter().all(|f| !f.contains("spawnPiece")), "{other:?}");
         // A call inside a string or after a regular expression with a quote in it is no call, and a later definition counts.
         let tricky = "const esc = (s) => s.replace(/[&<>\"']/g, (c) => c);\nel.style.background = 'rgba(0,0,0,.5)';\nwindow.addEventListener('resize', debounce(draw, 200));\nfunction draw() {}\nfunction debounce(f, ms) { return f; }\n";
+        let marked = facts("game.js", &[("game.js".into(), "const a = 1;\n// @@PIECES@@\nconst b = 2; // TODO: score\nconst url = 'http://x'; \n".into())]);
+        assert!(marked.iter().any(|f| f.contains("marcadores de borrador") && f.contains("líneas 2, 3")), "{marked:?}");
         let quiet = facts("app.js", &[("app.js".into(), tricky.into())]);
         assert!(quiet.iter().all(|f| !f.contains("ReferenceError")), "{quiet:?}");
     }
