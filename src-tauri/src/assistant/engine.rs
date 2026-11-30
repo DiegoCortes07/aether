@@ -30,6 +30,16 @@ fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
     (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some("low")
 }
 
+/// One level above `current`: a quick level goes to medium, and medium or the engine's own default to high; high and
+/// above stay. An engine without that level keeps its own (`Provider::with_effort` declines it).
+fn deeper_level(current: Option<&str>) -> Option<&'static str> {
+    match current.map(str::to_ascii_lowercase).as_deref() {
+        Some("none" | "minimal" | "low") => Some("medium"),
+        None | Some("medium" | "default") => Some("high"),
+        _ => None,
+    }
+}
+
 /// Who answered one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineUse {
@@ -241,7 +251,13 @@ impl Assistant {
     /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
     /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
-    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot {
+    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false) }
+
+    /// The same snapshot one effort level deeper on every engine whose effort the user did not choose (`deeper_level`):
+    /// for a turn that reviews a file, where a quick read missed defects and said false ones (S7, user decision L36).
+    pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true) }
+
+    fn snapshot_with(&self, deeper: bool) -> EngineSnapshot {
         let settings = self.engine_settings();
         let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
         let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
@@ -250,8 +266,13 @@ impl Assistant {
                 Some(model) if *model != provider.model() => provider.with_model(model).unwrap_or(provider),
                 _ => provider,
             };
-            match efforts.get(engine).map(String::as_str).or_else(|| turn_effort(engine, &provider.model())) {
-                Some(level) if Some(level) != provider.effort().as_deref() => provider.with_effort(level).unwrap_or(provider),
+            let chosen = efforts.get(engine).map(String::as_str);
+            let mut level = chosen.or_else(|| turn_effort(engine, &provider.model())).map(str::to_owned);
+            if deeper && chosen.is_none() {
+                if let Some(up) = deeper_level(level.clone().or_else(|| provider.effort()).as_deref()) { level = Some(up.to_owned()); }
+            }
+            match level {
+                Some(level) if Some(level.as_str()) != provider.effort().as_deref() => provider.with_effort(&level).unwrap_or(provider),
                 _ => provider,
             }
         };
@@ -1125,6 +1146,23 @@ mod tests {
         }
         a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
         assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), None), ("claude-opus-5-5".to_owned(), Some("xhigh".to_owned()))]);
+    }
+
+    #[test]
+    fn a_deeper_snapshot_raises_the_turn_effort_one_level_and_never_the_users_own_choice() {
+        let (a, _, claude_used) = level_rig("claude");
+        let run = |s: EngineSnapshot| s.complete("prompt", &AtomicBool::new(false), None).0.unwrap();
+        // Haiku's quick turn level goes to medium; a model with no turn level, from its default to high.
+        a.set_model("claude", "claude-haiku-5-5", 2).unwrap();
+        run(a.engine_snapshot());
+        run(a.engine_snapshot_deeper());
+        a.set_model("claude", "claude-opus-5-5", 3).unwrap();
+        run(a.engine_snapshot_deeper());
+        // A level the user chose stays as chosen.
+        a.set_effort("claude", "low", 4).unwrap();
+        run(a.engine_snapshot_deeper());
+        assert_eq!(claude_used.lock().unwrap().iter().map(|(_, e)| e.clone().unwrap_or_default()).collect::<Vec<_>>(), ["low", "medium", "high", "low"]);
+        assert_eq!(deeper_level(Some("xhigh")), None, "high and above never go down");
     }
 
     #[test]

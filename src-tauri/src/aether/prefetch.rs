@@ -366,6 +366,14 @@ pub(super) fn next_page(call: &Call, text: &str) -> Option<Call> {
     Some(Call { tool: call.tool.clone(), args })
 }
 
+/// A question that reviews a code file it names: «¿Qué hace game.js ahora mismo y qué le falta?», «¿qué bugs tiene
+/// app.js?». Such a turn thinks one effort level deeper (S7, user decision L36); a question naming no code file never.
+pub(crate) fn reviews_a_file(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    lower.contains('?') && words(user).filter_map(file_word).any(|w| is_code(&w))
+        && ["qué hace", "que hace", "falta", "defect", "bug", "error", "revis", "problema", "fallo", "mal "].iter().any(|p| lower.contains(p))
+}
+
 pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
     if !folder.is_dir() { return Vec::new(); }
     let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
@@ -664,6 +672,9 @@ mod tests {
         assert_eq!(read[..2], ["PLAN.md", "game.js"], "{read:?}");
         assert_eq!(terminal_seeds("¿Qué está haciendo ahora mismo el agente activo?", &turn, &sessions, true).len(), 1, "with its session, the screen only");
         assert!(answers_from_seeds("¿Qué está haciendo ahora mismo el agente activo?", &blind), "the screen and the files answer it on the first step");
+        // A question reviewing a code file it names thinks deeper; one about the agent or a document does not.
+        assert!(reviews_a_file("¿Qué hace game.js ahora mismo y qué le falta?") && reviews_a_file("¿qué bugs tiene src/app.js?"));
+        assert!(!reviews_a_file("¿Qué está haciendo el agente?") && !reviews_a_file("¿Qué falta en PLAN.md?") && !reviews_a_file("Revisa game.js"));
         // Among several folders, the one the host runs a live agent in; none when two or none do.
         let other = std::path::PathBuf::from("C:/elsewhere");
         assert_eq!(hosted_choice("¿Qué hace el agente activo?", &[other.clone(), dir.clone()], &sessions), Some(dir.clone()));
