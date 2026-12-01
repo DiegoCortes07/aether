@@ -149,7 +149,12 @@ fn nested(reply: Reply) -> Reply {
         let inner = envelope_at(&say[at..])?;
         // Only an envelope that is the whole say: one quoted among prose is text (a quoted example never runs), with
         // words before it or after it.
-        let closes = say.trim_end().trim_end_matches("```").trim_end().ends_with('}');
+        let blank = |rest: &str| rest.trim().trim_start_matches("```").trim().is_empty();
+        let closes = match crate::assistant::first_json_value(&say[at..]) {
+            Some(value) => blank(&say[at + value.len()..]),
+            // Repaired: its end in the say is not known, so the say must at least end where an object does.
+            None => say.trim_end().trim_end_matches("```").trim_end().ends_with('}'),
+        };
         (opens(&say[..at]) && closes).then(|| (say[..at].trim().to_owned(), inner))
     });
     match inner {
@@ -671,6 +676,24 @@ mod tests {
         assert!(parse_reply(quoted).calls.is_empty());
         let then_prose = r#"{"say":"{\"say\":\"Detengo.\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]} es el formato que uso."}"#;
         assert!(parse_reply(then_prose).calls.is_empty(), "words after it make it a quote too");
+    }
+
+    // odd/tasks/fix-fallback-progress-final.md S5-S6: Python literals and an envelope fenced inside a say still run.
+    #[test]
+    fn python_literals_and_a_fenced_envelope_in_a_say_run_their_calls() {
+        let python = "{'say': 'Lanzo.', 'calls': [{'tool': 'dispatch_mission', 'args': {'yolo': True, 'model': None}}]}";
+        let reply = parse_reply(python);
+        assert_eq!(tools(&reply), ["dispatch_mission"]);
+        assert!(reply.calls[0].flag("yolo") && !unusable_reply(python));
+        let fenced = "{\"say\":\"```json\\n{\\\"say\\\":\\\"Lanzo.\\\",\\\"calls\\\":[{\\\"tool\\\":\\\"dispatch_mission\\\",\\\"args\\\":{}}]}\\n```\"}";
+        assert_eq!(tools(&parse_reply(fenced)), ["dispatch_mission"]);
+    }
+
+    // A1 (S5): words after a nested envelope make it a quote even when they end in a brace.
+    #[test]
+    fn words_after_a_nested_envelope_that_end_in_a_brace_are_still_a_quote() {
+        let tail = r#"{"say":"{\"say\":\"x\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]} y luego uso {id}"}"#;
+        assert!(parse_reply(tail).calls.is_empty());
     }
 
     #[test]
