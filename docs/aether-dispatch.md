@@ -444,9 +444,16 @@ approved copy of the task.
 4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question. Dispatch validates the exact destination, Git worktree registration, branch and base commit before issuing and consuming the spawn token. Its temporary scope is used only for that mission; saved roots and ordinary `start_agent` permissions do not change.
    - If the agent cannot start, the worktree and its branch, which has no commits yet, are removed.
 5. **First instruction.** The delivery worker types the exact approved task once the agent is quiet, output can be inspected and (for a profiled launch) its exact binding acknowledgement passes the host guard. A trust prompt pauses the readiness budget; if the wait expires before typing, `/deliver <misión>` can retry. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
-   Enter still requires an echo of the typed task. When Antigravity CLI's `> ` input is split by cursor moves in the host
-   transcript, contiguous fragments starting at a new prompt count if together they show the exact one-line task
-   (ignoring whitespace). The question check still runs before Enter, even when the input echoed the task.
+   Enter still requires an echo of the typed task. The echo and the question check read the screen the host draws for
+   the session (`screen`: the rows of its vt100 mirror, wrapped as shown, with what the program cleared gone). A task
+   wrapped over several rows of an input's frame counts when those rows, read without the frame, spaces and a leading
+   prompt mark, carry its start; those rows are left out of the question check, and any other row is still judged. A
+   dialog the user already answered is no longer on that screen, so it no longer holds Enter back (2026-12-01: Claude
+   Code reported as «asking», agy's task «not in its input», with both tasks sitting in their inputs). A host older than
+   the `screen` request refuses it and the transcript is judged as before: when Antigravity CLI's `> ` input is split by
+   cursor moves in the host transcript, contiguous fragments starting at a new prompt count if together they show the
+   exact one-line task (ignoring whitespace). The question check still runs before Enter, even when the input echoed the
+   task.
 6. **Watch.** From the moment the agent starts, its terminal is polled until the mission settles:
    - the terminal exited or disappeared,
    - or, once the task was typed, it went quiet for 2 minutes after new terminal output was observed (not proof of work),

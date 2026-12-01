@@ -81,6 +81,9 @@ pub trait Terminals: Send + Sync {
     fn kill(&self, id: &str) -> Result<(), TermError>;
     /// The last lines of the terminal output, plain text (read only).
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
+    /// The rows the terminal's screen shows now (read only): wrapped as drawn, with what the program cleared gone. A
+    /// host that cannot draw it refuses, and `tail` is all there is.
+    fn screen(&self, _id: &str) -> Result<Vec<String>, TermError> { Err(TermError::bad_request()) }
     /// Starts an allowlisted program in `cwd` and returns the new terminal's id.
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError>;
     /// `spawn` with the model and effort chosen for the agent. A host that cannot carry the choice refuses it instead of

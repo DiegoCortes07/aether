@@ -3514,7 +3514,8 @@ impl Aether {
                 let target = targets(&list).into_iter().find(|t| t.hosted_id == hosted);
                 let asks = |lines: &[String]| first_task::asks_now(&current.program, lines);
                 let Ok(tail) = term.tail(&hosted, first_task::SCREEN_LINES) else { continue };
-                question = asks(&tail) || target.as_ref().and_then(|t| t.owner.as_ref())
+                // The drawn screen when the host has one: a dialog the user answered is gone from it, not from the transcript.
+                question = term.screen(&hosted).map_or_else(|_| asks(&tail), |rows| asks(&rows)) || target.as_ref().and_then(|t| t.owner.as_ref())
                     .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
                 held_back |= question;
                 if question { continue; }

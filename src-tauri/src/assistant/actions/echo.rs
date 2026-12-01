@@ -99,6 +99,60 @@ pub(crate) fn split_prompt_echo(before: &[String], now: &[String], task: &str) -
     })
 }
 
+/// A cell an input draws around its text: the box-drawing block (`│`, `╭`, `─`…).
+fn framing(c: char) -> bool { ('\u{2500}'..='\u{257F}').contains(&c) }
+
+/// What a row of a rendered screen says once the input's frame and every space are gone, lowercase.
+fn bare(text: &str) -> String { text.chars().filter(|c| !c.is_whitespace() && !framing(*c)).flat_map(char::to_lowercase).collect() }
+
+/// The marks an input puts before what is typed in it (Claude Code, Antigravity, Codex).
+const PROMPT_MARKS: [char; 3] = ['>', '❯', '›'];
+
+/// A row of a rendered screen as `task_rows` compares it: bare, and without the prompt mark it may start with.
+fn core(row: &str) -> String { bare(row).trim_start_matches(PROMPT_MARKS).to_owned() }
+
+/// Which rows of a rendered screen (`Terminals::screen`) show `task` back. An input wraps a long task over several rows
+/// inside its frame, so a row is the task's when a run of consecutive rows (blank ones inside it included), read without
+/// the frame, the spaces and a leading prompt mark, is one stretch of the task that holds its start, or one long enough
+/// (24 characters) that nothing else would. A short row on its own («│ trust │») is the task's only inside such a run.
+pub(crate) fn task_rows(rows: &[String], task: &str) -> Vec<bool> {
+    let whole = bare(task);
+    let start: String = whole.chars().take(24).collect();
+    let cores: Vec<String> = rows.iter().map(|row| core(row)).collect();
+    let mut marked = vec![false; rows.len()];
+    if whole.is_empty() { return marked; }
+    let mut i = 0;
+    while i < rows.len() {
+        if cores[i].is_empty() || !whole.contains(cores[i].as_str()) { i += 1; continue; }
+        let (mut joined, mut end) = (String::new(), i);
+        for (j, piece) in cores.iter().enumerate().skip(i) {
+            if piece.is_empty() { continue; }
+            let longer = format!("{joined}{piece}");
+            if !whole.contains(longer.as_str()) { break; }
+            joined = longer;
+            end = j + 1;
+        }
+        if joined.contains(start.as_str()) || joined.chars().count() >= 24 {
+            marked[i..end].iter_mut().for_each(|m| *m = true);
+        }
+        i = end.max(i + 1);
+    }
+    marked
+}
+
+/// The rendered screen shows `task` in an input: its start, wrapped or not, or the marker an input folds a long paste
+/// into.
+pub(crate) fn screen_shows(rows: &[String], task: &str) -> bool {
+    let start: String = bare(task).chars().take(24).collect();
+    let joined: String = rows.iter().zip(task_rows(rows, task)).filter(|(_, mine)| *mine).map(|(row, _)| core(row)).collect();
+    (!start.is_empty() && joined.contains(start.as_str())) || rows.iter().any(|row| { let b = bare(row); b.contains("[pasted") || b.contains("[paste#") })
+}
+
+/// The rendered screen without the rows that show `task` back: what is left is what the program itself shows.
+pub(crate) fn beyond_task(rows: &[String], task: &str) -> Vec<String> {
+    rows.iter().zip(task_rows(rows, task)).filter(|(_, mine)| !mine).map(|(row, _)| row.clone()).collect()
+}
+
 /// What the terminal `hosted` shows now, to tell later what the typing added to it. Nothing when it cannot be read:
 /// every line then counts as new.
 pub(crate) fn screen(term: &dyn Terminals, hosted: &str) -> Vec<String> { term.tail(hosted, SCREEN_LINES).unwrap_or_default() }

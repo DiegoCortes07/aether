@@ -8,7 +8,7 @@
 //! events in the feed, or a terminal that keeps working. Enter is pressed again only when the program itself said it
 //! refused the last one (Pi and Gentle Shell keep the text in their editor and print `STARTUP_REFUSAL` while they are
 //! still starting).
-use crate::assistant::actions::echo::{carries, echoed, needle, split_prompt_echo, squeeze};
+use crate::assistant::actions::echo::{beyond_task, carries, echoed, needle, screen_shows, split_prompt_echo, squeeze};
 use crate::assistant::actions::{targets, Terminals};
 use crate::assistant::Assistant;
 use crate::model::Kind;
@@ -204,6 +204,15 @@ pub(super) fn submit(
 ) -> Delivery {
     let read = || term.tail(hosted, SCREEN_LINES).ok();
     let idle = || term.list().ok().and_then(|list| list.into_iter().find(|s| s.id == hosted)).and_then(|s| s.idle_ms);
+    // The screen as the host draws it, when it can: the task wrapped inside the input's frame reads whole there, and a
+    // dialog the user already answered is gone from it. The transcript keeps both in pieces (2026-12-01: Claude Code
+    // held back as «asking» by its old trust dialog, agy's typed task «not in its input»). An older host draws none,
+    // and the transcript is judged as before.
+    let drawn = || term.screen(hosted).ok();
+    let asking = |transcript: &[String]| match drawn() {
+        Some(rows) => asks(&beyond_task(&rows, task)),
+        None => asks(&beyond_echo(transcript, task)),
+    };
 
     // Enter only follows the text showing in an input. A screen that changed some other way is what a dialog taking
     // the terminal looks like, and Enter there answers it.
@@ -214,9 +223,10 @@ pub(super) fn submit(
         if stop() { return Delivery::Stopped; }
         std::thread::sleep(pace.poll);
         let Some(now) = read() else { continue };
-        shown = echoed(before, &now, task)
+        shown = drawn().is_some_and(|rows| screen_shows(&rows, task))
+            || echoed(before, &now, task)
             || (launch.program == PROGRAM_AGY && split_prompt_echo(before, &now, task));
-        if !shown && asks(&beyond_echo(&now, task)) { return Delivery::Question; }
+        if !shown && asking(&now) { return Delivery::Question; }
         screen = now;
     }
     if !shown { return Delivery::Unechoed; }
@@ -230,7 +240,7 @@ pub(super) fn submit(
         if let Some(now) = read() { screen = now; }
         // Enter answers a question: never press it into one, the first time or again. The task's own echo is not one.
         let waiting = crate::assistant::waiting_sessions(&assistant.events()).contains(&owner.session_id);
-        if waiting || asks(&beyond_echo(&screen, task)) { return if presses == 0 { Delivery::Question } else { Delivery::Refused }; }
+        if waiting || asking(&screen) { return if presses == 0 { Delivery::Question } else { Delivery::Refused }; }
         let seen = refusals(&screen);
         if !press(term, hosted, launch, &mut owner) { return if refused { Delivery::Refused } else { Delivery::Unsent }; }
         presses += 1;
@@ -314,6 +324,63 @@ mod tests {
         // A one-word task hides only its own line, and a short question that repeats a word of the task stays.
         assert_eq!(beyond_echo(&lines(&["› login", "Select login method:"]), "login"), lines(&["Select login method:"]));
         assert_eq!(beyond_echo(&lines(&["Continue?"]), "continue with the plan we agreed").len(), 1);
+    }
+
+    /// The rendered screen of Claude Code with a task typed in its input, wrapped by the frame and ending in a short row
+    /// that reads like a question word.
+    const CLAUDE_TASK: &str = "Corregir dos fallos de Aether al crear varios agentes desde el chat. Confirma que el usuario no tenga que pulsar Intro y nunca contestes un aviso de trust";
+    const CLAUDE_TYPED: [&str; 17] = [
+        "╭────────────────────────────────────────────╮",
+        "│ ✻ Welcome to Claude Code!                  │",
+        "│                                            │",
+        "│   /help for help, /status for your setup   │",
+        "│                                            │",
+        "│   cwd: C:\\Users\\diego\\Aether-worktrees\\x   │",
+        "╰────────────────────────────────────────────╯",
+        "",
+        "╭────────────────────────────────────────────╮",
+        "│ > Corregir dos fallos de Aether al crear   │",
+        "│   varios agentes desde el chat. Confirma   │",
+        "│   que el usuario no tenga que pulsar Intro │",
+        "│   y nunca contestes un aviso de            │",
+        "│   trust                                    │",
+        "╰────────────────────────────────────────────╯",
+        "  ? for shortcuts",
+        "",
+    ];
+
+    #[test]
+    fn a_rendered_screen_shows_a_wrapped_task_and_its_last_short_row_is_not_a_question() {
+        let typed = lines(&CLAUDE_TYPED);
+        assert!(screen_shows(&typed, CLAUDE_TASK));
+        let rest = beyond_task(&typed, CLAUDE_TASK);
+        assert!(!rest.iter().any(|row| row.contains("trust") || row.contains("Corregir")), "{rest:?}");
+        assert!(!asks_now("claude", &rest));
+        // The same task before it is typed: nothing shows it, and the welcome is no question either.
+        let empty: Vec<String> = typed.iter().map(|row| if row.contains("Corregir") || row.contains("varios") || row.contains("que el") || row.contains("y nunca") || row.contains("trust") { "│                                            │".into() } else { row.clone() }).collect();
+        assert!(!screen_shows(&empty, CLAUDE_TASK));
+        assert!(!asks_now("claude", &empty));
+        // Claude Code's trust dialog on screen: the task is nowhere and the screen asks.
+        let dialog = lines(&["Do you trust the files in this folder?", "", "❯ 1. Yes, proceed", "  2. No, exit", "", "Enter to confirm · Esc to exit"]);
+        assert!(!screen_shows(&dialog, CLAUDE_TASK));
+        assert!(asks_now("claude", &beyond_task(&dialog, CLAUDE_TASK)));
+        // A dialog drawn under the typed task still counts, even when the task names the same words.
+        let mut both = typed.clone();
+        both.extend(lines(&["Do you want to allow this edit?", "❯ 1. Yes", "  2. No"]));
+        assert!(asks_now("claude", &beyond_task(&both, CLAUDE_TASK)));
+    }
+
+    #[test]
+    fn agys_input_shows_its_task_on_the_rendered_screen_over_its_placeholder() {
+        let task = "Quiero arreglar como se visualiza la interfaz del proyecto x y que la vista del chat se sienta mejor";
+        let before = lines(&["Antigravity CLI 1.5.20", "", "> Auto mode: edits & safe commands run automatically", "", "  ctrl+c to exit"]);
+        assert!(!screen_shows(&before, task));
+        let typed = lines(&["Antigravity CLI 1.5.20", "", "> Quiero arreglar como se visualiza la interfaz del proyecto x y que", "  la vista del chat se sienta mejor", "", "  ctrl+c to exit"]);
+        assert!(screen_shows(&typed, task));
+        assert!(!asks_now("agy", &beyond_task(&typed, task)));
+        // A row elsewhere that only shares a few words with the task is not its echo.
+        assert!(!screen_shows(&lines(&["la vista del chat"]), task));
+        assert!(screen_shows(&lines(&["> [Pasted text #1 +3 lines]"]), task));
     }
 
     #[test]

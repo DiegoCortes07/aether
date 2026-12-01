@@ -487,6 +487,11 @@ impl Host {
                 let data = session.state.lock().unwrap().ring.contents();
                 Ok(json!({ "lines": protocol::tail_lines(&data, lines) }))
             }
+            "screen" => {
+                let session = self.find(request)?;
+                let rows = session.state.lock().unwrap().mirror.rows();
+                Ok(json!({ "lines": rows }))
+            }
             "forget" => {
                 let session = self.find(request)?;
                 if session.state.lock().unwrap().alive {

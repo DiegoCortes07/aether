@@ -74,6 +74,14 @@ impl Mirror {
         }
     }
 
+    /// The rows the session shows now (the alternate screen while a program uses one), trailing blanks gone: what a
+    /// person looking at the terminal reads, wrapped where the terminal wraps and with nothing it has cleared.
+    pub fn rows(&self) -> Vec<String> {
+        let screen = self.screen.screen();
+        let (_, cols) = screen.size();
+        screen.rows(0, cols.get()).map(|row| row.trim_end().to_owned()).collect()
+    }
+
     fn alternate(&self) -> bool {
         self.screen.screen().alternate_screen()
     }
