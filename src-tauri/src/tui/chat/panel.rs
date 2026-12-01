@@ -2032,6 +2032,16 @@ impl Panel {
             Some(Err(message)) => self.log.push(Entry::Error(message)),
             None => self.log.push(Entry::Error(DIED.into())),
         }
+        // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
+        // being generated must neither answer the new card nor reach the model alone once the card is closed.
+        use crate::aether::protocol::{parse_answer, Answer};
+        let log = &mut self.log;
+        self.queue.retain(|queued| {
+            if !matches!(parse_answer(&queued.text), Answer::Yes | Answer::No) { return true; }
+            let answer = crate::assistant::clean(&queued.text, 60);
+            log.push(Entry::Notice(format!("Descarté tu «{answer}» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.")));
+            false
+        });
         true
     }
 

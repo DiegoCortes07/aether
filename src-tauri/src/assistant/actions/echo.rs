@@ -76,6 +76,29 @@ pub(crate) fn echoed(before: &[String], now: &[String], task: &str) -> bool {
     })
 }
 
+/// The host loses row coordinates at cursor moves: parts of agy's one `> ` input can arrive as separate transcript
+/// lines, none carrying even the first 24 characters. Only use a new prompt and the exact one-line task across
+/// consecutive fragments, not a fuzzy match that could join unrelated output or parts of a dialog.
+pub(crate) fn split_prompt_echo(before: &[String], now: &[String], task: &str) -> bool {
+    if task.contains(['\r', '\n']) { return false; }
+    let task = squeeze(task);
+    now.iter().enumerate().any(|(i, row)| {
+        let Some(head) = row.trim_start().strip_prefix('>') else { return false };
+        if before.contains(row) { return false; }
+        let head = squeeze(head);
+        if head.is_empty() { return false; }
+        let Some(mut remaining) = task.strip_prefix(&head).filter(|rest| !rest.is_empty()) else { return false };
+        for part in &now[i + 1..] {
+            let part = squeeze(part);
+            if part.is_empty() { break; }
+            let Some(rest) = remaining.strip_prefix(&part) else { break };
+            if rest.is_empty() { return true; }
+            remaining = rest;
+        }
+        false
+    })
+}
+
 /// What the terminal `hosted` shows now, to tell later what the typing added to it. Nothing when it cannot be read:
 /// every line then counts as new.
 pub(crate) fn screen(term: &dyn Terminals, hosted: &str) -> Vec<String> { term.tail(hosted, SCREEN_LINES).unwrap_or_default() }

@@ -2,17 +2,17 @@
 //! took it.
 //!
 //! A terminal's text says little about readiness, and the same screen means different things in different programs, so
-//! nothing here waits for a particular prompt glyph. The typed text is watched for in the agent's input and Enter
-//! follows only once it shows there: an Enter into a screen that does not show the text answers whatever took that
+//! readiness does not depend on a particular prompt glyph. The typed text is watched for in the agent's input and
+//! Enter follows only once it shows there: an Enter into a screen that does not show the text answers whatever took that
 //! screen (a live run confirmed Codex's «Update now» that way). What the Enter did is then observed: the agent's own
 //! events in the feed, or a terminal that keeps working. Enter is pressed again only when the program itself said it
 //! refused the last one (Pi and Gentle Shell keep the text in their editor and print `STARTUP_REFUSAL` while they are
 //! still starting).
-use crate::assistant::actions::echo::{carries, echoed, needle, squeeze};
+use crate::assistant::actions::echo::{carries, echoed, needle, split_prompt_echo, squeeze};
 use crate::assistant::actions::{targets, Terminals};
 use crate::assistant::Assistant;
 use crate::model::Kind;
-use crate::terminal::protocol::{native_launch_owner, ExpectedOwner, SessionInfo};
+use crate::terminal::protocol::{native_launch_owner, ExpectedOwner, SessionInfo, PROGRAM_AGY};
 use std::time::{Duration, Instant};
 
 /// How much of the terminal's end is read: all the host gives. It is a transcript in the order the bytes arrived, not a
@@ -192,7 +192,8 @@ pub(super) fn submit(
         if stop() { return Delivery::Stopped; }
         std::thread::sleep(pace.poll);
         let Some(now) = read() else { continue };
-        shown = echoed(before, &now, task);
+        shown = echoed(before, &now, task)
+            || (launch.program == PROGRAM_AGY && split_prompt_echo(before, &now, task));
         if !shown && asks(&beyond_echo(&now, task)) { return Delivery::Question; }
         screen = now;
     }

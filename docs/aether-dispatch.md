@@ -292,6 +292,12 @@ kept behind the question (`src-tauri/src/aether/backlog.rs`), not dropped:
 What the user reads after an answer: the reply to the answered task exactly as before, then a line per queued call
 that ran, then the next question. A turn with nothing queued and nothing refused replies as it always did.
 
+The TUI's queue of messages typed while a turn runs is separate from this queue of calls. At the end of the running
+turn it discards queued yes/no replies (including forms like «dale» and «mejor no») with the local notice «Descarté
+tu «sí» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.» It never sends those
+lines to the model or uses them to answer a later card. Ordinary queued messages stay in order and wait until no
+question is open.
+
 ## Refusals
 
 Every refusal names its cause and what to do. The causes the user can hit:
@@ -418,6 +424,9 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question. Dispatch validates the exact destination, Git worktree registration, branch and base commit before issuing and consuming the spawn token. Its temporary scope is used only for that mission; saved roots and ordinary `start_agent` permissions do not change.
    - If the agent cannot start, the worktree and its branch, which has no commits yet, are removed.
 5. **First instruction.** `deliver_later` types the task once the agent is quiet, output can be inspected and (for a profiled launch) its exact binding acknowledgement passes the host guard. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
+   Enter still requires an echo of the typed task. When Antigravity CLI's `> ` input is split by cursor moves in the host
+   transcript, contiguous fragments starting at a new prompt count if together they show the exact one-line task
+   (ignoring whitespace). The question check still runs before Enter, even when the input echoed the task.
 6. **Watch.** From the moment the agent starts, its terminal is polled until the mission settles:
    - the terminal exited or disappeared,
    - or, once the task was typed, it went quiet for 2 minutes after new terminal output was observed (not proof of work),

@@ -2985,7 +2985,7 @@ cut and with no line breaks. Now:
 
 **Message queue.** Enter while AETHER runs a turn no longer refuses the line: the message waits in the chat panel's
 queue (`Panel::submit_scoped` answers `Submit::Queued`; the input clears and the line goes to the input's history like
-any accepted message). Chips are expanded when the line is queued, so the queue holds exactly what will be sent, with
+any accepted message). Chips are expanded when the line is queued, so each message that goes out keeps that text and
 the radar row selected when it was typed. Under the conversation, below the live row of the running turn, the queue
 reads «en cola (N) · ↑ edita el último» and one row per message with its first line («› …», at most three rows and «… y
 N más»). Each time a turn ends, `poll` sends the oldest queued message through the same path as Enter (`send_now`), so
@@ -2999,7 +2999,9 @@ text in the input Up keeps moving between lines and through the history. Quittin
 **A question pauses the queue.** While a question of AETHER's waits for its answer, nothing queued is sent («en cola (N)
 · espera a que respondas la pregunta»): a queued line never answers a question. What the user types and sends then goes
 at once, as before (it answers the question, or is a new message that moves past it); the queue goes on once the
-question was answered, cancelled or expired.
+question was answered, cancelled or expired. At the end of the running turn, a queued yes/no reply (anything the
+confirmation parser recognizes as yes or no) is discarded with «Descarté tu «sí» en cola: las respuestas a una
+pregunta se envían cuando la pregunta está en pantalla.» It goes neither to a question nor to the model.
 
 **Cards with keys.** The newest confirmation card says how it is answered now (`chat::Card`), decided once no turn runs
 from the ENGINE's question (`Engine::question_expires`), never from what the panel remembers (the engine announces a
