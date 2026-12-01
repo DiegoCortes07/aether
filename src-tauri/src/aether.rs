@@ -3520,7 +3520,9 @@ impl Aether {
                 let asks = |lines: &[String]| first_task::asks_now(&current.program, lines);
                 let Ok(tail) = term.tail(&hosted, first_task::SCREEN_LINES) else { continue };
                 // The drawn screen when the host has one: a dialog the user answered is gone from it, not from the transcript.
-                question = term.screen(&hosted).map_or_else(|_| asks(&tail), |rows| asks(&rows)) || target.as_ref().and_then(|t| t.owner.as_ref())
+                // It is also what the typing is compared with afterwards (`first_task::submit`).
+                let drawn = term.screen(&hosted).ok();
+                question = drawn.as_ref().map_or_else(|| asks(&tail), |rows| asks(crate::assistant::actions::echo::drawn_end(rows))) || target.as_ref().and_then(|t| t.owner.as_ref())
                     .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
                 held_back |= question;
                 if question { continue; }
@@ -3578,7 +3580,7 @@ impl Aether {
                 // even when we never see an echo or Enter. The mission's watch counts idle only after Enter.
                 set_phase(Phase::PossiblyWritten);
                 let outcome = match first {
-                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, typed_at, pace, &asks, &cancelled, &mut || {
+                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, drawn.as_deref(), typed_at, pace, &asks, &cancelled, &mut || {
                         set_phase(Phase::Sent);
                         if let Some(after) = after.take() { after(); }
                     }),

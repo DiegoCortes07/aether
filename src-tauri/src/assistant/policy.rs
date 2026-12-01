@@ -284,18 +284,33 @@ fn sends_somewhere(folded: &str, ws: &[String]) -> bool {
 /// in this sense is the one credential word such a brief writes. Every other «clave» («tu clave», «la clave de GitHub»,
 /// «manda la clave», «clave privada») is still one.
 const KEY_POINT_NOUNS: &[&str] = &[
-    "punto", "paso", "archivo", "fichero", "momento", "pieza", "idea", "dato", "factor", "palabra", "concepto", "elemento",
+    "punto", "paso", "archivo", "fichero", "momento", "pieza", "idea", "dato", "factor", "concepto", "elemento",
     "parte", "aspecto", "tema", "cambio", "funcion", "modulo", "pregunta", "detalle", "decision", "requisito", "prueba",
     "componente", "herramienta", "papel", "rol", "pista", "fase", "seccion", "linea", "metrica", "caso", "pantalla", "test",
 ];
 /// Forms of «ser» before it («es clave»), and «lo», which before «clave» is never a pronoun («lo clave es…»).
 const KEY_POINT_VERBS: &[&str] = &["lo", "es", "son", "sea", "sean", "fue", "era", "eran", "resulta", "resultan", "sera", "seran", "parece"];
 
-/// Every «clave» of the text qualifies the word before it (`KEY_POINT_NOUNS`, `KEY_POINT_VERBS`).
+/// What a «clave» belongs to when it is a secret: «clave de acceso», «clave del banco», «clave wifi». Independent
+/// verifier, 2026-12-01: «palabra clave» is what a Chilean bank calls a password, and «el dato clave de acceso» is one too.
+const KEY_OWNERS: &[&str] = &[
+    "banco", "wifi", "red", "servidor", "admin", "administrador", "root", "correo", "email", "tarjeta", "sistema", "cajero",
+    "internet", "router", "vpn", "base", "bd", "db",
+];
+
+/// Every «clave» of the text qualifies the word before it (`KEY_POINT_NOUNS`, `KEY_POINT_VERBS`) and nothing after it
+/// makes it the key of an account, a service or a place (`TOKEN_SERVICES`, `KEY_OWNERS`, with or without «de»).
 fn claves_are_key_points(ws: &[String]) -> bool {
+    let owned = |w: Option<&String>| w.is_some_and(|w| listed(Some(w.as_str()), TOKEN_SERVICES) || listed(Some(w.as_str()), KEY_OWNERS));
     ws.iter().enumerate().filter(|(_, w)| matches!(w.as_str(), "clave" | "claves")).all(|(i, _)| {
         let before = i.checked_sub(1).map(|j| ws[j].as_str());
-        listed(before, KEY_POINT_NOUNS) || before.is_some_and(|w| KEY_POINT_VERBS.contains(&w))
+        let next = ws.get(i + 1);
+        let linked = next.filter(|w| TOKEN_LINKS.contains(&w.as_str())).and_then(|_| {
+            let after = ws.get(i + 2);
+            if after.is_some_and(|w| TOKEN_ARTICLES.contains(&w.as_str())) { ws.get(i + 3) } else { after }
+        });
+        let qualifies = listed(before, KEY_POINT_NOUNS) || before.is_some_and(|w| KEY_POINT_VERBS.contains(&w));
+        qualifies && !owned(next) && !owned(linked)
     })
 }
 

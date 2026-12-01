@@ -287,12 +287,13 @@ impl Aether {
                 continue;
             }
             let at = now_ms();
+            let drawn = term.screen(hosted).ok();
             term.write_guarded(hosted, req.mission.task.as_bytes(), &owner).map_err(|e| e.message)?;
             wrote = true;
             let owner_id = owner.session_id.clone();
             let asks = |screen: &[String]| looks_like_question(screen)
                 || crate::assistant::waiting_sessions(&self.assistant.integrator_events(&folder, s.linked_session_id.as_deref())).contains(&owner_id);
-            let delivery = first_task::submit(term, &self.assistant, hosted, s, owner, &req.mission.task, &tail, at, pace, &asks, &|| active.stopped(), &mut || submitted = Some(Instant::now()));
+            let delivery = first_task::submit(term, &self.assistant, hosted, s, owner, &req.mission.task, &tail, drawn.as_deref(), at, pace, &asks, &|| active.stopped(), &mut || submitted = Some(Instant::now()));
             if delivery == first_task::Delivery::Question {
                 waiting_since = Some(Instant::now());
                 self.update_integrator(active, WAITING, None, ticket);

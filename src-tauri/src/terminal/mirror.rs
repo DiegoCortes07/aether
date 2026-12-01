@@ -74,12 +74,16 @@ impl Mirror {
         }
     }
 
-    /// The rows the session shows now (the alternate screen while a program uses one), trailing blanks gone: what a
-    /// person looking at the terminal reads, wrapped where the terminal wraps and with nothing it has cleared.
+    /// The rows the session shows now (the alternate screen while a program uses one), down to the last one with
+    /// something written and each without its trailing blanks: what a person looking at the terminal reads, wrapped
+    /// where the terminal wraps and with nothing it has cleared. The blank rows under a dialog drawn at the top of a
+    /// fresh screen are not part of it: a check that reads the end of the rows must reach the dialog.
     pub fn rows(&self) -> Vec<String> {
         let screen = self.screen.screen();
         let (_, cols) = screen.size();
-        screen.rows(0, cols.get()).map(|row| row.trim_end().to_owned()).collect()
+        let mut rows: Vec<String> = screen.rows(0, cols.get()).map(|row| row.trim_end().to_owned()).collect();
+        while rows.last().is_some_and(|row| row.is_empty()) { rows.pop(); }
+        rows
     }
 
     fn alternate(&self) -> bool {

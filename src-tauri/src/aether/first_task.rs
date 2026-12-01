@@ -194,23 +194,25 @@ fn fed(assistant: &Assistant, owner: &ExpectedOwner, typed_at: u64) -> bool {
         && !matches!(e.kind, Kind::SessionStart | Kind::SessionEnd | Kind::Error))
 }
 
-/// The task's text is in the terminal `hosted` (typed at `typed_at`, over the screen `before`, into the launch
-/// `launch` as `owner`): presses Enter and reports what came of it. `asks` says whether a screen is a question to the
+/// The task's text is in the terminal `hosted` (typed at `typed_at`, over the transcript `before` and the drawn screen
+/// `drawn_before`, into the launch `launch` as `owner`): presses Enter and reports what came of it. `asks` says whether a screen is a question to the
 /// user; `stop` ends the wait; `entered` runs once, when the first Enter is in (a mission's watch starts there).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     term: &dyn Terminals, assistant: &Assistant, hosted: &str, launch: &SessionInfo, mut owner: ExpectedOwner, task: &str, before: &[String],
-    typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
+    drawn_before: Option<&[String]>, typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
 ) -> Delivery {
     let read = || term.tail(hosted, SCREEN_LINES).ok();
     let idle = || term.list().ok().and_then(|list| list.into_iter().find(|s| s.id == hosted)).and_then(|s| s.idle_ms);
     // The screen as the host draws it, when it can: the task wrapped inside the input's frame reads whole there, and a
     // dialog the user already answered is gone from it. The transcript keeps both in pieces (2026-12-01: Claude Code
     // held back as «asking» by its old trust dialog, agy's typed task «not in its input»). An older host draws none,
-    // and the transcript is judged as before.
-    let drawn = || term.screen(hosted).ok();
+    // and the transcript is judged as before; so is a delivery whose screen before the typing could not be read, since
+    // only what the typing added to the screen can be its echo.
+    let drawn = || drawn_before.and_then(|_| term.screen(hosted).ok());
+    let old = drawn_before.unwrap_or_default();
     let asking = |transcript: &[String]| match drawn() {
-        Some(rows) => asks(&beyond_task(&rows, task)),
+        Some(rows) => asks(&beyond_task(old, &rows, task)),
         None => asks(&beyond_echo(transcript, task)),
     };
 
@@ -223,7 +225,7 @@ pub(super) fn submit(
         if stop() { return Delivery::Stopped; }
         std::thread::sleep(pace.poll);
         let Some(now) = read() else { continue };
-        shown = drawn().is_some_and(|rows| screen_shows(&rows, task))
+        shown = drawn().is_some_and(|rows| screen_shows(old, &rows, task))
             || echoed(before, &now, task)
             || (launch.program == PROGRAM_AGY && split_prompt_echo(before, &now, task));
         if !shown && asking(&now) { return Delivery::Question; }
@@ -352,35 +354,64 @@ mod tests {
     #[test]
     fn a_rendered_screen_shows_a_wrapped_task_and_its_last_short_row_is_not_a_question() {
         let typed = lines(&CLAUDE_TYPED);
-        assert!(screen_shows(&typed, CLAUDE_TASK));
-        let rest = beyond_task(&typed, CLAUDE_TASK);
+        let empty_input: Vec<String> = typed.iter().map(|row| if row.contains("Corregir") || row.contains("varios") || row.contains("que el") || row.contains("y nunca") || row.contains("trust") { "│                                            │".into() } else { row.clone() }).collect();
+        assert!(screen_shows(&empty_input, &typed, CLAUDE_TASK));
+        let rest = beyond_task(&empty_input, &typed, CLAUDE_TASK);
         assert!(!rest.iter().any(|row| row.contains("trust") || row.contains("Corregir")), "{rest:?}");
         assert!(!asks_now("claude", &rest));
         // The same task before it is typed: nothing shows it, and the welcome is no question either.
-        let empty: Vec<String> = typed.iter().map(|row| if row.contains("Corregir") || row.contains("varios") || row.contains("que el") || row.contains("y nunca") || row.contains("trust") { "│                                            │".into() } else { row.clone() }).collect();
-        assert!(!screen_shows(&empty, CLAUDE_TASK));
-        assert!(!asks_now("claude", &empty));
+        assert!(!screen_shows(&[], &empty_input, CLAUDE_TASK));
+        assert!(!asks_now("claude", &empty_input));
         // Claude Code's trust dialog on screen: the task is nowhere and the screen asks.
         let dialog = lines(&["Do you trust the files in this folder?", "", "❯ 1. Yes, proceed", "  2. No, exit", "", "Enter to confirm · Esc to exit"]);
-        assert!(!screen_shows(&dialog, CLAUDE_TASK));
-        assert!(asks_now("claude", &beyond_task(&dialog, CLAUDE_TASK)));
+        assert!(!screen_shows(&[], &dialog, CLAUDE_TASK));
+        assert!(asks_now("claude", &beyond_task(&[], &dialog, CLAUDE_TASK)));
         // A dialog drawn under the typed task still counts, even when the task names the same words.
         let mut both = typed.clone();
         both.extend(lines(&["Do you want to allow this edit?", "❯ 1. Yes", "  2. No"]));
-        assert!(asks_now("claude", &beyond_task(&both, CLAUDE_TASK)));
+        assert!(asks_now("claude", &beyond_task(&empty_input, &both, CLAUDE_TASK)));
+    }
+
+    /// Independent verifier, 2026-12-01: what the host draws is a whole 30-row screen, and a dialog sits at its top.
+    #[test]
+    fn a_dialog_at_the_top_of_a_mostly_blank_screen_is_still_a_question() {
+        let pad = |rows: &[&str]| { let mut all = lines(rows); all.resize(30, String::new()); all };
+        let trust = pad(&["Do you trust the files in this folder?", "", "C:\\Users\\diego\\x", "", "Claude Code may read files in this folder.", "",
+            "❯ 1. Yes, proceed", "  2. No, exit", "", "Enter to confirm · Esc to exit"]);
+        let codex = pad(&["✨ Update available! 0.169.1 -> 0.170.0", "", "› 1. Update now (runs `npm install -g @openai/codex`)", "  2. Skip", "  3. Skip until next version", "", "Press enter to continue"]);
+        for (program, screen) in [("claude", &trust), ("codex", &codex)] {
+            assert!(asks_now(program, crate::assistant::actions::echo::drawn_end(screen)), "{program}");
+            assert!(asks_now(program, &beyond_task(&[], screen, "arregla el login")), "{program}");
+        }
+    }
+
+    /// Independent verifier, 2026-12-01: a task that starts with the words of a dialog already on screen. The dialog's
+    /// rows were there before the typing, so they are never its echo, and the screen still asks.
+    #[test]
+    fn a_dialog_that_was_on_screen_before_the_typing_is_never_the_tasks_echo() {
+        let before = lines(&["Do you trust the files in this folder?", "", "❯ 1. Yes, proceed", "  2. No, exit", "", "Enter to confirm · Esc to exit"]);
+        let task = "Do you trust the files in this folder? explica ese aviso al usuario";
+        assert!(!screen_shows(&before, &before, task));
+        assert!(asks_now("claude", &beyond_task(&before, &before, task)));
+        let permission = lines(&["Do you want to proceed with this command now?", "❯ 1. Yes", "  2. No, and tell Claude what to do differently (esc)"]);
+        let task = "Do you want to proceed with this command now? dime qué hace";
+        assert!(!screen_shows(&permission, &permission, task));
+        assert!(asks_now("claude", &beyond_task(&permission, &permission, task)));
+        // A paste marker that was already there is not this task's either.
+        assert!(!screen_shows(&lines(&["> [Pasted text #1 +3 lines]"]), &lines(&["> [Pasted text #1 +3 lines]"]), task));
     }
 
     #[test]
     fn agys_input_shows_its_task_on_the_rendered_screen_over_its_placeholder() {
         let task = "Quiero arreglar como se visualiza la interfaz del proyecto x y que la vista del chat se sienta mejor";
         let before = lines(&["Antigravity CLI 1.5.20", "", "> Auto mode: edits & safe commands run automatically", "", "  ctrl+c to exit"]);
-        assert!(!screen_shows(&before, task));
+        assert!(!screen_shows(&[], &before, task));
         let typed = lines(&["Antigravity CLI 1.5.20", "", "> Quiero arreglar como se visualiza la interfaz del proyecto x y que", "  la vista del chat se sienta mejor", "", "  ctrl+c to exit"]);
-        assert!(screen_shows(&typed, task));
-        assert!(!asks_now("agy", &beyond_task(&typed, task)));
+        assert!(screen_shows(&before, &typed, task));
+        assert!(!asks_now("agy", &beyond_task(&before, &typed, task)));
         // A row elsewhere that only shares a few words with the task is not its echo.
-        assert!(!screen_shows(&lines(&["la vista del chat"]), task));
-        assert!(screen_shows(&lines(&["> [Pasted text #1 +3 lines]"]), task));
+        assert!(!screen_shows(&before, &lines(&["la vista del chat"]), task));
+        assert!(screen_shows(&before, &lines(&["> [Pasted text #1 +3 lines]"]), task));
     }
 
     #[test]

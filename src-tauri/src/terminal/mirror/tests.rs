@@ -306,7 +306,6 @@ fn rows_are_what_the_screen_shows_now_wrapped_and_without_what_was_cleared() {
     mirror.feed(b"Do you trust this?\r\n> 1. Yes\r\n");
     mirror.feed(b"\x1b[2J\x1b[H> revisa el flujo de login completo");
     let rows = mirror.rows();
-    assert_eq!(rows.len(), 6);
-    assert_eq!(&rows[..3], ["> revisa el flujo de", " login completo", ""]);
+    assert_eq!(rows, ["> revisa el flujo de", " login completo"], "down to the last written row");
     assert!(!rows.iter().any(|row| row.contains("trust")), "{rows:?}");
 }

@@ -100,7 +100,7 @@ fn agy_first_task_echo_survives_a_split_prompt_repaint_but_enter_never_answers_a
         let owner = native_launch_owner(&launch).unwrap();
         let mut entered = 0;
         host.write_guarded(&launch.id, task.as_bytes(), &owner).unwrap();
-        let result = first_task::submit(&host, &assistant, &launch.id, &launch, owner, task, &before, 1,
+        let result = first_task::submit(&host, &assistant, &launch.id, &launch, owner, task, &before, None, 1,
             Pace::of(Duration::from_millis(120)), &super::looks_like_question, &|| false, &mut || entered += 1);
         (result, entered, host.writes.into_inner().unwrap())
     };

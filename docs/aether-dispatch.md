@@ -447,7 +447,9 @@ approved copy of the task.
    Enter still requires an echo of the typed task. The echo and the question check read the screen the host draws for
    the session (`screen`: the rows of its vt100 mirror, wrapped as shown, with what the program cleared gone). A task
    wrapped over several rows of an input's frame counts when those rows, read without the frame, spaces and a leading
-   prompt mark, carry its start; those rows are left out of the question check, and any other row is still judged. A
+   prompt mark, carry its start; those rows are left out of the question check, and any other row is still judged. A row
+   already on the screen before the typing is never the task's echo, and the screen is read down to its last written row,
+   so a dialog drawn at the top of a fresh screen is still the end of what is judged. A
    dialog the user already answered is no longer on that screen, so it no longer holds Enter back (2026-12-01: Claude
    Code reported as «asking», agy's task «not in its input», with both tasks sitting in their inputs). A host older than
    the `screen` request refuses it and the transcript is judged as before: when Antigravity CLI's `> ` input is split by
