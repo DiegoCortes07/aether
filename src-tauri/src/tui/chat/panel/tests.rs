@@ -286,9 +286,7 @@ fn the_newest_queued_message_is_taken_back_and_never_sent() {
 fn a_question_pauses_the_queue_so_a_queued_line_never_answers_it_and_the_users_own_answer_goes_first() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("crea el repo");
-    // Typed before the question existed: it must never answer it.
-    assert_eq!(panel.submit("sí"), Submit::Queued);
-    panel.submit("y luego el README");
+    assert_eq!(panel.submit("y luego el README"), Submit::Queued);
     ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -296,19 +294,59 @@ fn a_question_pauses_the_queue_so_a_queued_line_never_answers_it_and_the_users_o
     panel.poll();
     assert_eq!(said(&fake), ["crea el repo"], "the queue waits for the answer");
     assert!(panel.queue_paused() && panel.asking() && !panel.busy());
-    assert!(all_text(120, 40, &panel).contains("en cola (2) · espera a que respondas la pregunta"), "{}", all_text(120, 40, &panel));
-    // The user's own answer goes at once; the queue goes on after it, its «sí» as a plain message.
+    assert!(all_text(120, 40, &panel).contains("en cola (1) · espera a que respondas la pregunta"), "{}", all_text(120, 40, &panel));
+    // The user's own answer goes at once; the ordinary queued message still follows it.
     assert_eq!(panel.submit("no"), Submit::Sent);
     *fake.question.lock().unwrap() = None; // the engine took the answer
     fake.release.send(Ok(())).unwrap();
     wait_until(&mut panel, || said(&fake).len() == 3);
-    assert_eq!(said(&fake), ["crea el repo", "no", "sí"]);
     assert!(!panel.asking());
     fake.release.send(Ok(())).unwrap();
-    wait_until(&mut panel, || said(&fake).len() == 4);
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), ["crea el repo", "no", "y luego el README"]);
+}
+
+#[test]
+fn queued_confirmation_words_are_discarded_not_sent_to_the_engine_as_orphan_replies() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let request = "dile al agente que revise el README";
+    assert_eq!(panel.submit_input(request, Some("t-1")), Submit::Sent);
+    // The first «sí» was typed while the message_agent card was still being generated. Confirmations are
+    // recognized by the engine's parser, not just the exact strings «sí» and «no».
+    for answer in ["sí", "¡Dale!", "Mejor no."] {
+        assert_eq!(panel.submit_input(answer, Some("t-1")), Submit::Queued);
+    }
+    assert_eq!(panel.queued(), ["sí", "¡Dale!", "Mejor no."]);
+    tx.send(AetherEvent::Confirm {
+        title: "message_agent".into(), what: "enviar la instrucción al agente".into(),
+        danger: vec![], parts: vec![], question: String::new(), expires_at: crate::collector::now_ms() + 60_000,
+    }).unwrap();
+    *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(said(&fake), ["crea el repo", "no", "sí", "y luego el README"]);
+    assert_eq!(panel.question_keys(), Question::Plain);
+    let queue_while_asking = panel.queue_len();
+    assert_eq!(said(&fake), [request], "nothing queued answers the card");
+
+    assert_eq!(panel.submit_input("sí", Some("t-1")), Submit::Sent, "a fresh answer belongs to this card");
+    *fake.question.lock().unwrap() = None;
+    // Let all possible turns finish so a regression shows exactly what got through, not a timeout.
+    for _ in 0..4 { fake.release.send(Ok(())).unwrap(); }
+    wait_idle(&mut panel);
+    assert_eq!(said(&fake), [request, "sí"], "confirmation words in the queue must not reach the engine");
+    assert_eq!(*fake.scopes.lock().unwrap(), [Some("t-1".to_owned()), Some("t-1".to_owned())]);
+    assert_eq!(queue_while_asking, 0, "orphan replies are already gone when the card opens");
+    assert_eq!(panel.queue_len(), 0);
+    assert_eq!(panel.question_keys(), Question::None);
+    assert_eq!(answered(&panel), Some(0));
+    let notices: Vec<_> = panel.log().entries().filter_map(|entry| match entry { Entry::Notice(text) => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(notices, [
+        "Descarté tu «sí» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.",
+        "Descarté tu «¡Dale!» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.",
+        "Descarté tu «Mejor no.» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.",
+    ]);
+    let all = all_text(120, 40, &panel);
+    assert!(all.contains("Descarté tu «sí» en cola") && !all.contains("en cola ("), "{all}");
 }
 
 // ---------- terminal-manager S14: readable cards with their keys ----------

@@ -22,6 +22,8 @@ use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions,
 mod work;
 /// `/merge` and `/discard` of S13 over this same rig, with real git.
 mod mission;
+/// First task delivery over a real dispatch and a synthetic terminal screen.
+mod deliver;
 /// Approved launch folders over this same rig (what a yes saves and what never does).
 mod folders;
 
@@ -39,8 +41,13 @@ impl Provider for Counting {
     }
 }
 
+type OnSubmit = Box<dyn Fn(&str, &std::path::Path) + Send>;
+
 /// A host whose terminals are what the test says; writes, kills and starts are logged, never run.
-struct Host { sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>> }
+struct Host {
+    sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
+    kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize, on_submit: Mutex<Option<OnSubmit>>,
+}
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
@@ -53,11 +60,30 @@ impl Terminals for Host {
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
         // An agent's input shows what is typed into it.
-        if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
+        if bytes != b"\r" {
+            self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        } else if let Some(hook) = self.on_submit.lock().unwrap().as_ref() {
+            let session = self.sessions.lock().unwrap().iter().find(|s| s.id == id).unwrap().clone();
+            hook(id, std::path::Path::new(&session.cwd));
+            let mut sessions = self.sessions.lock().unwrap();
+            let s = sessions.iter_mut().find(|s| s.id == id).unwrap();
+            s.alive = false;
+            s.exit_code = Some(0);
+        }
         Ok(())
     }
-    fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
-    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
+    fn kill(&self, id: &str) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("kill {id}"));
+        if let Some(result) = self.kill_result.lock().unwrap().take() {
+            self.exit(id, result?);
+        }
+        Ok(())
+    }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> {
+        let lines = self.tail.lock().unwrap().clone();
+        self.tail_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(lines)
+    }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.spawn_launch(program, cwd, title, &LaunchOptions::default()) }
     fn spawn_launch(&self, program: &str, cwd: &str, _: &str, _: &LaunchOptions) -> Result<String, TermError> {
         let id = format!("n{}", self.sessions.lock().unwrap().len() + 1);
@@ -76,6 +102,15 @@ impl Terminals for Host {
         self.log.lock().unwrap().push(format!("forget {id}"));
         self.sessions.lock().unwrap().retain(|s| s.id != id);
         Ok(())
+    }
+}
+
+impl Host {
+    fn exit(&self, id: &str, code: i64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.alive = false;
+        session.exit_code = Some(code);
     }
 }
 
@@ -112,7 +147,9 @@ impl Rig {
 fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
 
 /// The rig with the git runner a test chooses (one that does something of its own around a git command).
-fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
+fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig { rig_with_wait(runner, Duration::from_millis(1_500)) }
+
+fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig {
     let t = temp_repo();
     let repo = t.repo.to_string_lossy().into_owned();
     let model = Arc::new(Counting(AtomicUsize::new(0), Mutex::new(vec![]), Mutex::default()));
@@ -122,6 +159,9 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
         sessions: Mutex::new(vec![agent("a1", "codex", "build", &repo, true), agent("a2", "claude", "review", &repo, true), agent("a3", "claude", "docs", &repo, true), agent("a4", "claude", "old", &repo, false)]),
         log: Mutex::new(vec![]),
         tail: Mutex::new(vec!["ready".into()]),
+        kill_result: Mutex::new(None),
+        tail_reads: AtomicUsize::new(0),
+        on_submit: Mutex::new(None),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -130,7 +170,8 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     assistant.set_memory(memory.clone());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_millis(1_500));
+    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, task_wait);
+    aether.attach();
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
 }
@@ -321,7 +362,7 @@ fn claude_code_waiting_with_its_permission_mode_in_the_footer_receives_the_task(
 
 #[test]
 fn a_trust_question_never_receives_the_task() {
-    let r = rig();
+    let r = rig_with_wait(Arc::new(workspace::SystemRunner), Duration::from_millis(200));
     let mut screen = claude_ready_screen();
     screen.extend(["Do you trust the files in this folder?".to_string(), "❯ 1. Yes, proceed".into(), "  2. No, exit".into()]);
     *r.host.tail.lock().unwrap() = screen;

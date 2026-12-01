@@ -43,6 +43,8 @@ struct Host {
     launches: Mutex<Vec<String>>,
     launch_error: Mutex<Option<TermError>>,
     sessions: Mutex<Option<Vec<SessionInfo>>>,
+    // Tests that require a particular launched program can make the default listing report it.
+    listed_program: Mutex<Option<&'static str>>,
     input_error: Mutex<Option<TermError>>,
     write_attempts: AtomicU64,
     fail_enter: AtomicBool,
@@ -55,8 +57,9 @@ type Reaction = Box<dyn FnMut(&Host, &[u8]) + Send>;
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> {
         if let Some(sessions) = self.sessions.lock().unwrap().clone() { return Ok(sessions); }
+        let program = self.listed_program.lock().unwrap().unwrap_or("claude");
         Ok(self.spawned.lock().unwrap().iter().map(|(id, cwd)| SessionInfo {
-            id: id.clone(), program: "claude".into(), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
+            id: id.clone(), program: program.into(), title: "t".into(), cwd: cwd.clone(), linked_session_id: Some(format!("radar-{id}")),
             started_ms: 2, alive: self.alive.load(Ordering::SeqCst), exit_code: (!self.alive.load(Ordering::SeqCst)).then_some(0),
             idle_ms: Some(self.idle.load(Ordering::SeqCst)), agents: vec![],
         }).collect())
@@ -131,7 +134,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -254,7 +257,10 @@ fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "no_task": true})), DONE.into()]);
     crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release);
-    assert_eq!(r.says().last().map(String::as_str), Some("Listo."), "queued sí reached the model, not the approval");
+    // The «sí» was queued before any question was on screen: it is discarded (S5), so it neither approves the launch
+    // nor reaches the model as a loose message, whose scripted next reply is still unread.
+    assert_eq!(r.says().last().map(String::as_str), Some("Elige el modelo del agente antes de confirmar su inicio."));
+    assert_eq!(r.script.replies.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(), [DONE], "the queued sí never reached the model");
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(!r.t.root.join("proj-worktrees").exists());
     assert!(r.memory.audit_list(20).iter().all(|a| !matches!(a.action_kind.as_str(), "term_spawn" | "aether_dispatch_mission")));
@@ -2048,6 +2054,8 @@ fn a_mission_whose_session_runs_another_model_than_the_approved_one_is_warned_on
 #[test]
 fn a_mission_whose_session_runs_the_approved_model_says_so_from_the_sessions_own_events() {
     let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
+    *r.host.tail.lock().unwrap() = vec!["waiting for input".into()];
     r.aether.set_launch_ack(Arc::new(|_: &SessionInfo| None));
     dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());

@@ -69,6 +69,292 @@ fn text(path: &Path) -> String { std::fs::read_to_string(path).unwrap().replace(
 
 fn merge(r: &Rig, mission: &str) -> Direct { r.direct("merge_mission", serde_json::json!({ "mission": mission })) }
 fn discard(r: &Rig, mission: &str) -> Direct { r.direct("discard_mission", serde_json::json!({ "mission": mission })) }
+fn resolve(r: &Rig, mission: &str) -> Direct { r.direct("resolve_mission", serde_json::json!({ "mission": mission })) }
+
+#[test]
+fn resolve_refuses_missing_and_nonconflicting_missions_without_a_card() {
+    let r = rig();
+    let (tree, _, host) = dispatched(&r, "clean");
+    stopped(&r, "clean", &host);
+    commit_file(&tree, "README.md", "# clean\n");
+    assert_eq!(refused(&r, || resolve(&r, "missing")), "no hay ninguna misión «missing» en esta sesión; /missions las lista");
+    assert!(refused(&r, || resolve(&r, "clean")).contains("no hay conflictos"));
+    assert!(r.audit("aether_resolve_mission").is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ResolutionCase { Both, SilentDrop, DeclaredDrop, NoDropReason, Duplicate, Markers, MovedMarkers, Setext, WrongParents }
+
+fn resolve_case(case: ResolutionCase) {
+    use ResolutionCase::*;
+    let accepted = matches!(case, Both | DeclaredDrop | Setext);
+    const COMMON: &str = "\nUnchanged section\n-----------------\n# alpha\n";
+    const SETEXT: &str = "# alpha\n# beta\n\nHeading\n=======\n";
+    let r = rig();
+    std::fs::create_dir(r.t.repo.join(".aether")).unwrap();
+    commit_file(&r.t.repo, ".aether/project.json", r#"{"verify":{"full":[{"run":"git diff --cached --check"}]}}"#);
+    if case == Markers { commit_file(&r.t.repo, ".gitattributes", "README.md conflict-marker-size=4\n"); }
+    if case == Duplicate { commit_file(&r.t.repo, "README.md", &format!("# original\n{COMMON}")); }
+    let (alpha, _, a) = dispatched(&r, "alpha");
+    let (beta, _, b) = dispatched(&r, "beta");
+    stopped(&r, "alpha", &a);
+    stopped(&r, "beta", &b);
+    let suffix = if case == Duplicate { COMMON } else { "" };
+    commit_file(&alpha, "README.md", &format!("# alpha\n{suffix}"));
+    commit_file(&beta, "README.md", &format!("# beta\n{suffix}"));
+    assert!(matches!(merge(&r, "alpha"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
+    let before = snapshot(&r.t.repo);
+    let original = git(&beta, &["rev-parse", "HEAD"]);
+    assert!(matches!(merge(&r, "beta"), Direct::Asked(_)));
+    let reply = r.aether.say("sí").unwrap().reply;
+    let offer = reply.contains("/resolve beta");
+    assert_eq!(snapshot(&r.t.repo), before);
+    *r.host.on_submit.lock().unwrap() = Some(Box::new(move |_, tree| {
+        assert!(text(&tree.join("README.md")).contains("<<<<"));
+        if case == WrongParents { git(tree, &["merge", "--abort"]); }
+        let resolved = match case {
+            Both | WrongParents | MovedMarkers => "# alpha\n# beta\n",
+            SilentDrop | DeclaredDrop | NoDropReason | Duplicate => "# beta\n",
+            Markers => "<<<< HEAD\n# beta\n====\n# alpha\n>>>> base\n",
+            Setext => SETEXT,
+        };
+        std::fs::write(tree.join("README.md"), format!("{resolved}{suffix}")).unwrap();
+        git(tree, &["add", "README.md"]);
+        if !matches!(case, Markers | MovedMarkers | Setext) { assert_eq!(git(tree, &["diff", "--cached", "--check"]), ""); }
+        if case == MovedMarkers {
+            std::fs::write(tree.join("notes.md"), "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> base\n").unwrap();
+            git(tree, &["add", "notes.md"]);
+        }
+        match case {
+            DeclaredDrop => { git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md\nAether-Drop-Reason: base README.md | La decisión alfa queda en la sección de beta."]); }
+            NoDropReason => { git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md"]); }
+            _ => { git(tree, &["commit", "-q", "-m", "resuelve"]); }
+        }
+    }));
+    let result = resolve(&r, "beta");
+    assert!(matches!(&result, Direct::Asked(_)), "{result:?}");
+    assert!(offer, "{reply}");
+    let what = card(&r);
+    for expected in ["README.md", "# alpha", "# beta", "conserva la intención de ambos lados", ".aether/project.json"] {
+        assert!(what.contains(expected), "missing {expected}: {what}");
+    }
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert!(r.audit("aether_resolve_mission").is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("segundo plano"), "{reply}");
+    let result = || r.events.lock().unwrap().iter().find_map(|e| match e {
+        AetherEvent::IntegratorResult { text } if text.starts_with("Integrador «beta»:") => Some(text.clone()),
+        _ => None,
+    });
+    assert!(wait_for_integrator_test(|| result().is_some()), "no final integrator report");
+    let result = result().unwrap();
+    assert!(result.contains("README.md"), "{result}");
+    assert_eq!(git(&r.t.repo, &["rev-parse", "HEAD"]), before[0]);
+    assert_eq!(git(&beta, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git(&beta, &["status", "--porcelain"]), "");
+    assert_eq!(git(&r.t.repo, &["status", "--porcelain"]), before[1]);
+    assert_eq!(r.audit("aether_merge_mission"), [(true, "failed".into()), (true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_mission"), [(true, if accepted { "ok" } else { "failed" }.into())], "{result}");
+    if accepted {
+        assert!(result.contains("/merge resolve-beta"), "{result}");
+        assert_eq!(row(&r, "beta")["resolution"], "resolve-beta");
+        assert_eq!(row(&r, "resolve-beta")["resolves"], "beta");
+        assert!(matches!(merge(&r, "resolve-beta"), Direct::Asked(_)));
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
+        let expected = match case { DeclaredDrop => "# beta\n", Setext => SETEXT, _ => "# alpha\n# beta\n" };
+        assert_eq!(text(&r.t.repo.join("README.md")), expected);
+    } else {
+        let reason = match case {
+            Markers => "marcadores de conflicto en README.md", MovedMarkers => "marcadores de conflicto en notes.md",
+            WrongParents => "sus padres no son exactamente", NoDropReason => "falta una explicación", _ => "faltan líneas",
+        };
+        assert!(result.contains(reason) && !result.contains("/merge"), "{result}");
+        assert!(matches!(merge(&r, "resolve-beta"), Direct::Refused(_)));
+    }
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn resolve_conflicting_missions_and_merge_verified_resolution() { resolve_case(ResolutionCase::Both); }
+
+#[test]
+fn resolve_rejects_a_silent_loss_of_one_side() { resolve_case(ResolutionCase::SilentDrop); }
+
+#[test]
+fn resolve_accepts_an_explicitly_declared_side() { resolve_case(ResolutionCase::DeclaredDrop); }
+
+#[test]
+fn resolve_rejects_even_custom_width_conflict_markers() { resolve_case(ResolutionCase::Markers); }
+
+#[test]
+fn resolve_rejects_the_wrong_commit_parents_even_when_all_lines_are_present() { resolve_case(ResolutionCase::WrongParents); }
+
+#[test]
+fn resolve_correction_rejects_an_unchanged_duplicate_in_place_of_a_lost_addition() { resolve_case(ResolutionCase::Duplicate); }
+
+#[test]
+fn resolve_correction_rejects_a_drop_with_no_explanation() { resolve_case(ResolutionCase::NoDropReason); }
+
+#[test]
+fn resolve_correction_rejects_markers_moved_to_another_file() { resolve_case(ResolutionCase::MovedMarkers); }
+
+#[test]
+fn resolve_correction_allows_a_markdown_setext_underline() { resolve_case(ResolutionCase::Setext); }
+
+// The Windows full suite can have dozens of concurrent Git processes; this wait is for the verified outcome, not a UI deadline.
+fn wait_for_integrator_test(f: impl Fn() -> bool) -> bool {
+    (0..1_600).any(|_| {
+        if f() { return true; }
+        std::thread::sleep(Duration::from_millis(25));
+        false
+    })
+}
+
+fn active_integrator(screen: Option<Vec<String>>) -> (Rig, std::path::PathBuf, crate::terminal::protocol::SessionInfo) {
+    let r = rig();
+    r.memory.attach_hidden(&r.store.hidden());
+    *r.aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 120_000, max_ms: 180_000 };
+    let (tree, _, host) = dispatched(&r, "beta");
+    stopped(&r, "beta", &host);
+    commit_file(&tree, "README.md", "# beta\n");
+    commit_file(&r.t.repo, "README.md", "# alpha\n");
+    let (other, _, _) = dispatched(&r, "other");
+    assert!(other.exists());
+    if let Some(screen) = screen { *r.host.tail.lock().unwrap() = screen; }
+    assert!(matches!(resolve(&r, "beta"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.contains("segundo plano"));
+    let terminal = || r.host.sessions.lock().unwrap().iter().find(|s| std::path::Path::new(&s.cwd).ends_with("resolve-beta")).cloned();
+    assert!(wait_for_integrator_test(|| terminal().is_some()));
+    let session = terminal().unwrap();
+    let mut event = AgentEvent::new(Agent::Claude, "internal-beta", crate::collector::now_ms(), Kind::Prompt);
+    event.project = Some(session.cwd.clone());
+    r.store.push(event);
+    (r, tree, session)
+}
+
+#[test]
+fn resolve_internal_agent_is_not_counted_or_targetable() {
+    let (r, _, s) = active_integrator(None);
+    let Direct::Answer(answer) = r.direct("terminal_agents", serde_json::json!({})) else { panic!("/agents") };
+    assert!(!answer.contains(&s.cwd) && !answer.contains(&format!("t-{}", s.id)), "{answer}");
+    assert!(crate::assistant::session_rows(&r.store.snapshot()).iter().all(|row| row.id != "internal-beta"));
+    assert!(r.aether.resolve_terminal(&s.id).is_err());
+    assert!(matches!(r.direct("message_agent", serde_json::json!({"target":s.id,"text":"hola"})), Direct::Refused(_)));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    r.aether.stop_all();
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into())]);
+}
+
+#[test]
+fn resolve_waits_at_trust_without_writing_and_respects_capacity() {
+    let (r, _, s) = active_integrator(Some(vec!["sk-proj-abcdefghijklmnop1234".into(), "Do you trust the files in this folder?".into(), "1. Yes, proceed".into()]));
+    let status = || match r.direct("integrator_status", serde_json::json!({})) { Direct::Answer(text) => text, other => panic!("{other:?}") };
+    assert!(wait_for(|| status().contains("necesita tu respuesta")));
+    let status = status();
+    assert!(status.contains("/integrator-prompt") && status.contains("Do you trust") && !status.contains("abcdefghijklmnop1234"), "{status}");
+    assert!(matches!(r.direct("integrator_prompt", serde_json::json!({"mission":"beta"})), Direct::Answer(a) if a.contains(&s.id)));
+    assert!(!r.writes().iter().any(|w| w.starts_with(&format!("{}:", s.id))));
+    assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "at-limit" })), Direct::Answer(_)));
+    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "over-limit" }))).contains("3 misiones en marcha"));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+}
+
+#[test]
+fn resolve_correction_hides_a_linked_session_even_without_a_project() {
+    let (r, _, s) = active_integrator(Some(vec!["Do you trust the files in this folder?".into()]));
+    let id = "linked-integrator-without-project";
+    r.host.sessions.lock().unwrap().iter_mut().find(|t| t.id == s.id).unwrap().linked_session_id = Some(id.into());
+    // Let the worker observe the host link before sending the first event for this session. No prior event can
+    // teach EventStore a project for it, so folder-only filtering cannot hide it.
+    let polls = r.host.tail_reads.load(Ordering::SeqCst);
+    assert!(wait_for(|| r.host.tail_reads.load(Ordering::SeqCst) >= polls + 2));
+    r.store.push(AgentEvent::new(Agent::Claude, id, crate::collector::now_ms(), Kind::PermissionRequest));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    r.aether.stop_all();
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+    assert!(crate::assistant::session_rows(&r.store.snapshot()).iter().all(|row| row.id != id));
+    assert!(matches!(r.direct("work_alerts", serde_json::json!({})), Direct::Answer(a) if !a.contains(id)));
+    assert!(r.memory.hidden_agents().is_empty(), "not a user visibility flag");
+}
+
+#[test]
+fn resolve_correction_failed_stop_keeps_the_live_terminal_and_repo_reserved_for_retry() {
+    let (r, tree, s) = active_integrator(Some(vec!["Do you trust the files in this folder?".into()]));
+    let state = |dir: &Path| (git(dir, &["rev-parse", "HEAD"]), git(dir, &["status", "--porcelain"]));
+    let before = (state(&r.t.repo), state(&tree));
+    let status = || match r.direct("integrator_status", serde_json::json!({})) { Direct::Answer(text) => text, other => panic!("{other:?}") };
+    *r.host.kill_result.lock().unwrap() = Some(Err(TermError::io()));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.events.lock().unwrap().iter().any(|event| match event {
+        AetherEvent::Integrator { body, .. } | AetherEvent::IntegratorResult { text: body } => body.contains("no pude detener"),
+        _ => false,
+    })), "the failure is reported");
+    let still = status();
+    assert!(still.contains("no pude detener") && still.contains("/stop-integrator") && still.contains("Do you trust"), "{still}");
+    assert!(r.host.sessions.lock().unwrap().iter().any(|t| t.id == s.id && t.alive));
+    assert!(r.audit("aether_resolve_end").is_empty(), "no end without observed exit");
+    assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
+    // stop_all ends mission watches; start two more missions to prove the retained integrator still consumes a slot.
+    assert!(wait_for(|| row(&r, "other")["state"].as_str().is_some_and(|s| s.contains("parar todo"))));
+    for slug in ["first-after-stop", "second-after-stop"] {
+        assert!(matches!(r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":slug})), Direct::Answer(_)));
+    }
+    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":"no-slot"}))).contains("3 misiones en marcha"));
+    let stop = || r.direct("stop_integrator", serde_json::json!({"mission":"beta"}));
+    assert!(matches!(stop(), Direct::Asked(_)));
+    assert_eq!(r.writes().iter().filter(|w| **w == format!("kill {}", s.id)).count(), 1);
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    assert!(r.aether.say("sí").unwrap().reply.contains("detener"));
+    assert!(wait_for(|| status().contains("No hay integradores activos")));
+    assert!(r.host.sessions.lock().unwrap().iter().any(|t| t.id == s.id && t.exit_code == Some(1)));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into()), (true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_end"), [(false, "stopped".into())]);
+    assert_eq!((state(&r.t.repo), state(&tree)), before);
+}
+
+#[test]
+fn resolve_running_status_keeps_chat_free_has_one_card_and_stops_without_touching_either_branch() {
+    let (r, tree, s) = active_integrator(None);
+    let state = |dir: &Path| (git(dir, &["rev-parse", "HEAD"]), git(dir, &["status", "--porcelain"]));
+    let (main, original) = (state(&r.t.repo), state(&tree));
+    assert!(matches!(r.direct("mission_status", serde_json::json!({})), Direct::Answer(a) if a.contains("\"slug\":\"other\"")));
+    r.model.2.lock().unwrap().push_back(r#"{"say":"El integrador está resolviendo; la misión other sigue en marcha."}"#.into());
+    assert!(r.aether.say("¿qué tal todo?").unwrap().reply.contains("other sigue"));
+    assert!(r.model.1.lock().unwrap().last().is_some_and(|p| p.contains("resolviendo") && p.contains("other")));
+    let Direct::Answer(status) = r.direct("integrator_status", serde_json::json!({})) else { panic!("/integrador") };
+    assert!(status.contains("resolviendo") && status.contains("README.md"));
+    let owner = crate::terminal::protocol::native_launch_owner(&s).unwrap();
+    assert!(wait_for(|| r.writes().iter().any(|w| w == &format!("{}:\r", s.id))), "task submitted");
+    let mut verifying = AgentEvent::new(Agent::Claude, owner.session_id, crate::collector::now_ms(), Kind::ToolStart);
+    verifying.tool = Some("Bash".into());
+    verifying.detail = Some("aether-worktrees verify".into());
+    verifying.project = Some(s.cwd.clone());
+    verifying.model = Some("fixture-model".into());
+    r.store.push(verifying);
+    assert!(wait_for(|| matches!(r.direct("integrator_status", serde_json::json!({})), Direct::Answer(a) if a.contains("verificando") && a.contains("fixture-model"))));
+    assert!(matches!(r.direct("stop_integrator", serde_json::json!({"mission":"beta"})), Direct::Asked(_)));
+    assert!(!r.writes().contains(&format!("kill {}", s.id)), "no stop before the yes");
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    assert!(r.aether.say("sí").unwrap().reply.contains("detener"));
+    assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
+    let cards = || r.events.lock().unwrap().iter().map(|e| serde_json::to_value(e).unwrap()).filter(|e| e["type"] == "integrator").collect::<Vec<_>>();
+    assert!(wait_for(|| cards().last().is_some_and(|c| c["phase"] == "detenido")));
+    let updates = cards();
+    assert!(updates.len() >= 3 && updates.iter().all(|c| c["id"] == updates[0]["id"]));
+    assert_eq!(updates[0]["phase"], "preparando worktree");
+    assert!(updates.iter().any(|c| c["phase"] == "resolviendo"));
+    assert!(wait_for(|| r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::IntegratorResult { text } if text.starts_with("Integrador «beta»:"))).count() == 1));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say{text,..} if text.starts_with("Integrador «beta»:"))));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_end"), [(false, "stopped".into())]);
+    assert_eq!((state(&r.t.repo), state(&tree)), (main, original));
+}
 
 /// A refusal that asked nothing and changed nothing: its sentence.
 fn refused(r: &Rig, run: impl Fn() -> Direct) -> String {
@@ -87,6 +373,138 @@ fn card(r: &Rig) -> String {
 fn row(r: &Rig, mission: &str) -> serde_json::Value {
     let Direct::Answer(text) = r.direct("mission_status", serde_json::json!({ "mission": mission })) else { panic!("an answer") };
     serde_json::from_str::<serde_json::Value>(&text).unwrap()["rows"][0].clone()
+}
+
+fn model_call(r: &Rig, tool: &str, args: serde_json::Value, answer: &str) {
+    r.model.2.lock().unwrap().extend([
+        serde_json::json!({"calls": [{"tool": tool, "args": args}]}).to_string(),
+        serde_json::json!({"say": answer}).to_string(),
+    ]);
+}
+
+#[test]
+fn lab_small_dispatch_rejects_nonliteral_repo_paths_before_confirmation() {
+    let r = rig();
+    let parent = r.t.repo.join("..").join("proj").to_string_lossy().into_owned();
+    let why = "Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí";
+    let audit = r.memory.audit_list(50);
+    for repo in [parent.clone(), "proj".into(), format!("{}\t", r.repo()), format!("{}\u{200b}", r.repo())] {
+        assert_eq!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo": repo, "task": "agrega un test"}))), why);
+        assert_eq!(r.memory.audit_list(50), audit);
+    }
+    assert_eq!(r.model_calls(), 0);
+    let before = snapshot(&r.t.repo);
+    let answer = "¿Cuál es la ruta completa del repositorio?";
+    model_call(&r, "dispatch_mission", serde_json::json!({"repo": parent, "task": "agrega un test"}), answer);
+    assert_eq!(r.aether.say("Agrega un test en ese repositorio").unwrap().reply,
+        format!("{answer}\n\nNo se ejecutó: dispatch_mission — {why}."));
+    assert!(r.model.1.lock().unwrap()[1].contains(&format!("refused: {why}")));
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert_eq!(r.confirms(), 0);
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert!(r.writes().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+}
+
+#[test]
+fn lab_small_dispatch_keeps_the_start_folder_refusal() {
+    let r = rig();
+    let outside = temp_repo();
+    let folder = outside.repo.join("..").join("proj");
+    assert_eq!(refused(&r, || r.direct("start_agent", serde_json::json!({"folder": folder, "program": "codex"}))),
+        "Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí");
+    assert!(r.audit("term_spawn").is_empty());
+    assert!(r.writes().is_empty());
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn lab_small_dispatch_leaves_an_explicit_slug_collision_to_the_user() {
+    let r = rig();
+    let container = r.t.root.join("proj-worktrees");
+    std::fs::create_dir_all(container.join("lab-h-dup")).unwrap();
+    let sentinel = container.join("lab-h-dup").join("keep.txt");
+    std::fs::write(&sentinel, "mío\n").unwrap();
+    let args = serde_json::json!({"repo": r.repo(), "task": "agrega un test", "slug": "lab-h-dup"});
+    let why = "ya existe la carpeta de la misión «lab-h-dup»; no la toco; el usuario pidió ese nombre: pregúntale qué hacer y no elijas otro slug por tu cuenta";
+    let audit = r.memory.audit_list(50);
+    assert_eq!(refused(&r, || r.direct("dispatch_mission", args.clone())), why);
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert_eq!(r.model_calls(), 0);
+    let before = snapshot(&r.t.repo);
+    let answer = "El nombre lab-h-dup ya está ocupado. ¿Qué quieres hacer?";
+    model_call(&r, "dispatch_mission", args, answer);
+    assert_eq!(r.aether.say("Usa el nombre exacto lab-h-dup para agregar un test").unwrap().reply,
+        format!("{answer}\n\nNo se ejecutó: dispatch_mission — {why}."));
+    let prompts = r.model.1.lock().unwrap();
+    assert!(prompts[1].contains(&format!("refused: {why}")));
+    assert!(prompts[0].contains(r#""slug":"optional, a-z 0-9 and dashes; if taken, ask the user""#), "the model is told to ask, not to pick another slug");
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert_eq!(text(&sentinel), "mío\n");
+    assert_eq!(std::fs::read_dir(&container).unwrap().count(), 1);
+    assert_eq!(r.confirms(), 0);
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert!(r.writes().is_empty());
+    // A slug derived from the task was not requested by the user; retain the existing recovery advice.
+    std::fs::create_dir(container.join("agrega-un-test")).unwrap();
+    assert_eq!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "agrega un test"}))),
+        "ya existe la carpeta de la misión «agrega-un-test»; no la toco; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo");
+    assert_eq!(r.memory.audit_list(50), audit);
+}
+
+fn settlement(r: &Rig, slug: &str) -> String {
+    let prefix = format!("Misión «{slug}» con ");
+    let report = || r.events.lock().unwrap().iter().find_map(|e| match e {
+        AetherEvent::Say { text, is_final: true } if text.starts_with(&prefix) && text.contains("nada se integró") => Some(text.clone()),
+        _ => None,
+    });
+    assert!(wait_for(|| report().is_some()), "the watch reported {slug}");
+    report().unwrap()
+}
+
+#[test]
+fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_failed_kill() {
+    use serde_json::json;
+    for (slug, chat, kill) in [("typed-stop", false, Ok(1)), ("chat-stop", true, Ok(1)), ("failed-stop", false, Err(TermError::io()))] {
+        let r = rig();
+        r.aether.settle.lock().unwrap().max_ms = 60_000;
+        let (tree, branch, hosted) = dispatched(&r, slug);
+        let base = git(&tree, &["rev-parse", "--short=7", "HEAD"]);
+        let before = (snapshot(&r.t.repo), snapshot(&tree));
+        let writes = r.writes();
+        let audit_status = if kill.is_ok() { "ok" } else { "failed" };
+        *r.host.kill_result.lock().unwrap() = Some(kill);
+        let args = json!({"target": slug});
+        let Direct::Asked(question) = (if chat {
+            model_call(&r, "stop_agent", args, "");
+            Direct::Asked(r.aether.say("Detén esa misión").unwrap().reply)
+        } else { r.direct("stop_agent", args) }) else { panic!("stop must ask") };
+        assert!(question.starts_with("Para esto necesito tu OK: voy a detener "), "{question}");
+        assert_eq!(r.confirms(), 1);
+        assert_eq!(r.writes(), writes);
+        assert!(r.audit("term_kill").is_empty());
+        let reply = r.aether.say("sí").unwrap().reply;
+        let why = if audit_status == "ok" {
+            assert_eq!(reply, "Hecho. Terminal detenida.");
+            "la detuviste tú (la terminal terminó con código 1)"
+        } else {
+            assert_eq!(reply, "No pude hacerlo: No se pudo detener la terminal");
+            assert_eq!(row(&r, slug)["state"], "terminal iniciada; este estado no confirma entrega ni ejecución");
+            r.host.exit(&hosted, 1);
+            "el agente terminó (código 1)"
+        };
+        let report = settlement(&r, slug);
+        let state = row(&r, slug);
+        let agent = state["agent"].as_str().unwrap();
+        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}. Rama {branch} en {}; nada se integró en tu árbol.", tree.display()));
+        assert_eq!(state["state"], why);
+        assert_eq!(r.audit("term_kill"), [(true, audit_status.to_owned())]);
+        assert_eq!(r.writes(), [writes, vec![format!("kill {hosted}")]].concat());
+        assert_eq!((snapshot(&r.t.repo), snapshot(&tree)), before);
+        assert_eq!(r.model_calls(), usize::from(chat));
+    }
 }
 
 fn set_plan(r: &Rig, slug: &str, change: impl Fn(&mut crate::aether::dispatch::worktree::Plan)) {
@@ -152,11 +570,59 @@ fn merge_refuses_an_unknown_mission_a_branch_with_nothing_new_and_uncommitted_wo
     // Committed work next to uncommitted work: only committed work is merged, so it waits for the commit.
     commit_file(&tree, "done.txt", "hecho\n");
     std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
-    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 cambio sin commitear (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
+    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
     std::fs::write(tree.join("README.md"), "# cambiado en la misión\n").unwrap();
-    assert!(refused(&r, || merge(&r, "m2")).starts_with("el worktree de la misión tiene 2 cambios sin commitear (README.md, draft.txt)"));
+    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 archivo modificado sin commitear (README.md) y 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
     assert!(r.audit("aether_merge_mission").is_empty());
     assert_eq!(r.model_calls(), 0);
+}
+
+/// The source repository's `.aether/project.json` lists `.atl` as regenerable, committed before the dispatch.
+fn regenerable_atl(r: &Rig) {
+    std::fs::create_dir_all(r.t.repo.join(".aether")).unwrap();
+    commit_file(&r.t.repo, ".aether/project.json", r#"{ "integrate": { "regenerable": [".atl"] } }"#);
+}
+
+#[test]
+fn merge_and_mission_status_ignore_untracked_files_under_a_regenerable_folder_of_the_project() {
+    let r = rig();
+    regenerable_atl(&r);
+    let (tree, branch, hosted) = dispatched(&r, "m10");
+    stopped(&r, "m10", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    // What a tool hook leaves in every worktree: untracked, never the agent's work.
+    std::fs::create_dir_all(tree.join(".atl")).unwrap();
+    std::fs::write(tree.join(".atl").join("skill-registry.md"), "# registro\n").unwrap();
+    let diff = row(&r, "m10")["diff"].as_str().unwrap().to_owned();
+    assert!(diff.contains("feature.txt") && !diff.contains(".atl"), "a regenerable untracked file is no change of the mission: {diff}");
+    assert!(matches!(merge(&r, "m10"), Direct::Asked(_)), "the tool folder does not block /merge");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with(&format!("Hecho. Integré la rama {branch} (1 commit)")), "{reply}");
+    assert_eq!(text(&r.t.repo.join("feature.txt")), "nuevo\n");
+    assert!(!r.t.repo.join(".atl").exists(), "tool files never reach the source branch");
+    assert!(tree.join(".atl").join("skill-registry.md").is_file(), "and they stay where the tool left them");
+    assert_eq!(r.audit("aether_merge_mission"), [(true, "ok".to_owned())]);
+    // A regenerable name never hides a tracked change: modified work still waits for its commit.
+    std::fs::write(tree.join("feature.txt"), "cambiado\n").unwrap();
+    commit_file(&tree, "more.txt", "más\n");
+    assert!(refused(&r, || merge(&r, "m10")).starts_with("el worktree de la misión tiene 1 archivo modificado sin commitear (feature.txt);"));
+}
+
+#[test]
+fn merge_does_not_ask_to_commit_an_untracked_file_that_looks_like_a_tools_own() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "m11");
+    stopped(&r, "m11", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    std::fs::create_dir_all(tree.join(".atl")).unwrap();
+    std::fs::write(tree.join(".atl").join("cache.json"), "{}\n").unwrap();
+    let why = refused(&r, || merge(&r, "m11"));
+    assert_eq!(why, "el worktree de la misión tiene 1 archivo sin seguimiento (.atl/cache.json) que parece de una herramienta: no lo commitees en la misión; añade su carpeta a integrate.regenerable de .aether/project.json (o a .git/info/exclude) y vuelve a intentarlo");
+    assert!(!why.contains("haga commit"), "{why}");
+    // Next to the agent's own untracked work, the commit advice is for that work only.
+    std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
+    assert_eq!(refused(&r, || merge(&r, "m11")), "el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo. Además tiene 1 archivo sin seguimiento (.atl/cache.json) que parece de una herramienta: no lo commitees en la misión; añade su carpeta a integrate.regenerable de .aether/project.json (o a .git/info/exclude)");
+    assert!(r.audit("aether_merge_mission").is_empty());
 }
 
 #[test]
@@ -215,7 +681,7 @@ fn a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_sa
     std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
     let before = snapshot(&r.t.repo);
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("No pude hacerlo: el worktree de la misión tiene 1 cambio sin commitear (draft.txt)") && reply.ends_with("; no integré nada"), "{reply}");
+    assert!(reply.starts_with("No pude hacerlo: el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt)") && reply.ends_with("; no integré nada"), "{reply}");
     assert_eq!(snapshot(&r.t.repo), before);
     // The check comes before the audit row: a yes that the check stops ran nothing and left no row, like any refusal,
     // and the chat's tool line says it failed.
@@ -299,7 +765,7 @@ fn a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was() 
     assert!(matches!(merge(&r, "m5"), Direct::Asked(_)));
     let before = snapshot(&r.t.repo);
     let reply = r.aether.say("sí").unwrap().reply;
-    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge");
+    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge; o usa /resolve m5 para lanzar un integrador de Aether");
     assert_eq!(snapshot(&r.t.repo), before, "the same commit, status, branches and worktrees");
     assert!(!r.t.repo.join(".git").join("MERGE_HEAD").exists(), "no merge is left half done");
     assert_eq!(text(&r.t.repo.join("README.md")), "# del usuario\n");

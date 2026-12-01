@@ -2,17 +2,17 @@
 //! took it.
 //!
 //! A terminal's text says little about readiness, and the same screen means different things in different programs, so
-//! nothing here waits for a particular prompt glyph. The typed text is watched for in the agent's input and Enter
-//! follows only once it shows there: an Enter into a screen that does not show the text answers whatever took that
+//! readiness does not depend on a particular prompt glyph. The typed text is watched for in the agent's input and
+//! Enter follows only once it shows there: an Enter into a screen that does not show the text answers whatever took that
 //! screen (a live run confirmed Codex's «Update now» that way). What the Enter did is then observed: the agent's own
 //! events in the feed, or a terminal that keeps working. Enter is pressed again only when the program itself said it
 //! refused the last one (Pi and Gentle Shell keep the text in their editor and print `STARTUP_REFUSAL` while they are
 //! still starting).
-use crate::assistant::actions::echo::{carries, echoed, needle, squeeze};
+use crate::assistant::actions::echo::{carries, echoed, needle, split_prompt_echo, squeeze};
 use crate::assistant::actions::{targets, Terminals};
 use crate::assistant::Assistant;
 use crate::model::Kind;
-use crate::terminal::protocol::{native_launch_owner, ExpectedOwner, SessionInfo};
+use crate::terminal::protocol::{native_launch_owner, ExpectedOwner, SessionInfo, PROGRAM_AGY};
 use std::time::{Duration, Instant};
 
 /// How much of the terminal's end is read: all the host gives. It is a transcript in the order the bytes arrived, not a
@@ -31,6 +31,28 @@ const BUSY_IDLE_MS: u64 = 700;
 
 /// At most this many Enters for one instruction, all but the first after a refusal the program stated.
 const MAX_PRESSES: usize = 8;
+
+/// The host gives us a transcript, not a rendered screen. A fresh, recognizable composer below a dialog makes
+/// the older dialog historical. A highlighted option (e.g. `❯ 1. Yes`) is not a composer, and any question that
+/// appears *below* the composer still blocks input.
+fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
+    use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
+    let at = screen.iter().enumerate().rev().find_map(|(i, line)| {
+        let line = line.trim().trim_matches('│').trim();
+        let footer = || screen[i + 1..].iter().take(4).any(|line| line.trim().starts_with("? for shortcuts"));
+        match program {
+            PROGRAM_CLAUDE if line == "❯" => Some(i),
+            PROGRAM_CODEX if line == "›" || (line.starts_with("› ") && footer()) => Some(i),
+            PROGRAM_AGY if line == ">" => Some(i),
+            _ => None,
+        }
+    });
+    at.map_or(screen, |i| &screen[i..])
+}
+
+pub(super) fn asks_now(program: &str, screen: &[String]) -> bool {
+    super::looks_like_question(current_input(program, screen))
+}
 
 /// The waits of one delivery, all in proportion to the time a new agent gets to be ready (60 s outside the tests).
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +214,8 @@ pub(super) fn submit(
         if stop() { return Delivery::Stopped; }
         std::thread::sleep(pace.poll);
         let Some(now) = read() else { continue };
-        shown = echoed(before, &now, task);
+        shown = echoed(before, &now, task)
+            || (launch.program == PROGRAM_AGY && split_prompt_echo(before, &now, task));
         if !shown && asks(&beyond_echo(&now, task)) { return Delivery::Question; }
         screen = now;
     }

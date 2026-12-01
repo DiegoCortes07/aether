@@ -183,6 +183,35 @@ pub struct Target {
 
 fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
 
+impl super::Assistant {
+    pub(crate) fn hide_integrator_folder(&self, path: &str) { self.store.hidden().suppress_integrator(path); }
+
+    pub(crate) fn internal_folder(&self, path: &str) -> bool { self.store.hidden().internal_folder(path) }
+
+    pub(crate) fn internal_terminal(&self, session: &SessionInfo) -> bool {
+        self.store.hidden().internal_terminal(session) || self.memory().is_some_and(|m| m.internal_terminal(session))
+    }
+
+    pub(crate) fn hide_integrator_session(&self, id: &str) { self.store.hidden().suppress_integrator_session(id); }
+
+    /// Worker access to its own observed events even though ordinary views exclude these sessions.
+    pub(crate) fn integrator_events(&self, path: &str, linked: Option<&str>) -> Vec<crate::model::AgentEvent> {
+        if !self.internal_folder(path) { return vec![]; }
+        let folder = super::norm(path.trim_start_matches(r"\\?\"));
+        let mut events = vec![];
+        let mut cursor = None;
+        for _ in 0..32 {
+            let Ok(page) = self.store.read_page(cursor.as_ref(), crate::store::MAX_EVENT_PAGE_SIZE) else { break };
+            events.extend(page.events.into_iter().map(|row| row.event).filter(|e| {
+                linked == Some(e.session_id.as_str()) || e.project.as_deref().is_some_and(|cwd| super::norm(cwd.trim_start_matches(r"\\?\")) == folder)
+            }));
+            if page.next == page.highwater { break; }
+            cursor = Some(page.next);
+        }
+        events
+    }
+}
+
 /// The live terminals an action may point at, in a stable order.
 pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
     let mut sorted: Vec<&SessionInfo> = list.iter().filter(|s| s.alive && safe_id(&s.id)).collect();
@@ -248,14 +277,19 @@ fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roo
         return Err(invalid(&format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{}», para iniciar el agente ahí", clean(&visible(local), 200))));
     }
     if is_network_path(path) { return Err(unavailable(path)); }
-    let folder = std::path::Path::new(path);
-    // What the card shows is what is used: no `..` to resolve and no character that renders differently.
-    let hidden = path.chars().any(|c| c.is_control() || is_invisible(c));
-    if hidden || !folder.is_absolute() || folder.components().any(|c| c == std::path::Component::ParentDir) {
+    if !is_literal_absolute_path(path) {
         return Err(invalid("Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí"));
     }
-    if !folder.is_dir() { return Err(unavailable(path)); }
+    if !std::path::Path::new(path).is_dir() { return Err(unavailable(path)); }
     Ok((path.to_owned(), true))
+}
+
+/// What the card shows is what is used: no `..` to resolve and no character that renders differently.
+/// Check the original argument for hidden characters even when the caller accepts surrounding spaces.
+pub(crate) fn is_literal_absolute_path(path: &str) -> bool {
+    let folder = std::path::Path::new(path.trim());
+    folder.is_absolute() && !folder.components().any(|c| c == std::path::Component::ParentDir)
+        && !path.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 /// The rest of `path` when it names a local drive with the `\\?\` prefix (`\\?\C:\...`): a local folder, but not in

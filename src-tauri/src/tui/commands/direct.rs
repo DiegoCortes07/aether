@@ -41,7 +41,13 @@ pub(crate) enum Direct {
     Diff { mission: String },
     /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
     Merge { mission: String },
+    Resolve { mission: String },
+    Integrator,
+    StopIntegrator { mission: String },
+    IntegratorPrompt { mission: String },
     Discard { mission: String },
+    /// Retry the exact, unwritten first task of an existing mission.
+    Deliver { mission: String },
     Recommend { task: String },
     /// S13 `/approve`, `/deny`, `/interrupt`: one allowlisted key to that agent (`key` is the intent the registry knows).
     Key { key: Key, agent: String },
@@ -168,7 +174,12 @@ impl Direct {
             "open" => only_word(arg).map(|agent| Direct::Open { agent }),
             "diff" => only_word(arg).map(|mission| Direct::Diff { mission }),
             "merge" => only_word(arg).map(|mission| Direct::Merge { mission }),
+            "resolve" => only_word(arg).map(|mission| Direct::Resolve { mission }),
+            "integrador" => arg.trim().is_empty().then_some(Direct::Integrator),
+            "stop-integrator" => only_word(arg).map(|mission| Direct::StopIntegrator { mission }),
+            "integrator-prompt" => only_word(arg).map(|mission| Direct::IntegratorPrompt { mission }),
             "discard" => only_word(arg).map(|mission| Direct::Discard { mission }),
+            "deliver" => only_word(arg).map(|mission| Direct::Deliver { mission }),
             "recommend" => rest(arg).map(|task| Direct::Recommend { task }),
             "new" => word(arg).and_then(|(program, after)| match word(after) {
                 Some((at, task)) if at.starts_with('@') => {
@@ -248,8 +259,8 @@ impl Direct {
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
-            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
-                | Direct::Forget { .. }
+            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Resolve { .. } | Direct::StopIntegrator { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
+                | Direct::Forget { .. } | Direct::Deliver { .. }
         )
     }
 
@@ -276,7 +287,12 @@ impl Direct {
             Direct::Missions => "missions",
             Direct::Diff { .. } => "diff",
             Direct::Merge { .. } => "merge",
+            Direct::Resolve { .. } => "resolve",
+            Direct::Integrator => "integrador",
+            Direct::StopIntegrator { .. } => "stop-integrator",
+            Direct::IntegratorPrompt { .. } => "integrator-prompt",
             Direct::Discard { .. } => "discard",
+            Direct::Deliver { .. } => "deliver",
             Direct::Recommend { .. } => "recommend",
             Direct::Key { key: Key::Approve, .. } => "approve",
             Direct::Key { key: Key::Deny, .. } => "deny",
@@ -336,7 +352,12 @@ impl Direct {
             Direct::Missions => ("mission_status", json!({})),
             Direct::Diff { mission } => ("mission_status", json!({ "mission": mission })),
             Direct::Merge { mission } => ("merge_mission", json!({ "mission": mission })),
+            Direct::Resolve { mission } => ("resolve_mission", json!({ "mission": mission })),
+            Direct::Integrator => ("integrator_status", json!({})),
+            Direct::StopIntegrator { mission } => ("stop_integrator", json!({ "mission": mission })),
+            Direct::IntegratorPrompt { mission } => ("integrator_prompt", json!({ "mission": mission })),
             Direct::Discard { mission } => ("discard_mission", json!({ "mission": mission })),
+            Direct::Deliver { mission } => ("deliver_mission", json!({ "mission": mission })),
             Direct::Recommend { task } => ("recommend_agent", json!({ "task": task })),
         };
         Some(Call { tool: tool.into(), args })
@@ -641,8 +662,10 @@ fn merged(row: &Value) -> Option<(String, String)> {
 
 fn mission_line(row: &Value) -> String {
     let integrated = merged(row).map(|(commit, into)| format!(" · integrada en {into} (merge {commit})")).unwrap_or_default();
+    let links = row["resolves"].as_str().map(|slug| format!(" · resolución de {}", text(slug, 60)))
+        .or_else(|| row["resolution"].as_str().map(|slug| format!(" · resolución: {}", text(slug, 60)))).unwrap_or_default();
     format!(
-        "{} ({}) · {} · {} · rama {}{integrated}\n  {}\n  {}",
+        "{} ({}) · {} · {} · rama {}{integrated}{links}\n  {}\n  {}",
         field(row, "slug"), field(row, "mission"), field(row, "agent"), field(row, "terminal"), field(row, "branch"), field(row, "state"), field(row, "diff"),
     )
 }

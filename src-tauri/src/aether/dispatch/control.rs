@@ -4,7 +4,7 @@
 //! asking the user to authorize the same instruction twice; model proposals and permission answers still ask.
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, AetherEvent, ToolOutcome};
-use crate::assistant::actions::{targets, RawProposal};
+use crate::assistant::actions::{targets, ActionOutcome, Proposal, RawProposal, ACTION_KILL};
 use crate::assistant::clean;
 use crate::terminal::gentle_profiles::ProfileInfo;
 use crate::terminal::protocol::SessionInfo;
@@ -148,9 +148,29 @@ impl Aether {
     pub(in crate::aether) fn stop_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("stop_agent", call) { Ok(t) => t, Err(refused) => return refused };
         self.act_with(RawProposal {
-            title: "Detener una terminal".into(), target_session: target, action: "term_kill".into(),
+            title: "Detener una terminal".into(), target_session: target, action: ACTION_KILL.into(),
             payload: String::new(), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
         }, None, vec![], always_ask)
+    }
+
+    /// The confirmation path shared by typed `/stop` and a chat `stop_agent` proposal. Record the user's stop
+    /// before executing: the host can already list the terminal as ended by the time the kill returns. The watch
+    /// takes the same lock before settling, so it sees either a successful stop or the rolled-back state.
+    pub(in crate::aether) fn execute_pending_action(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>) -> Result<ActionOutcome, crate::assistant::AssistantError> {
+        let execute = || self.assistant.execute_user_approved(token, proposal, confirmation);
+        let Some(hosted) = proposal.target_session.strip_prefix("t-").filter(|_| proposal.action == ACTION_KILL) else { return execute() };
+        if !self.missions.lock().unwrap().iter().any(|m| m.hosted == hosted) { return execute(); }
+        let mut stops = self.mission_stops.lock().unwrap();
+        let inserted = stops.insert(hosted.to_owned());
+        let result = execute();
+        if result.is_err() {
+            if inserted { stops.remove(hosted); }
+        } else if let Some(m) = self.missions.lock().unwrap().iter_mut().find(|m| m.hosted == hosted && m.settled.is_some()) {
+            // If the watch already reported (for example after silence), still attribute the later stop in status.
+            m.settled = Some(super::watch::STOPPED_BY_USER.to_owned());
+            stops.remove(hosted);
+        }
+        result
     }
 
     /// The `t-` ref a call's `target` (or `mission`) argument names.
@@ -164,6 +184,9 @@ impl Aether {
     pub(in crate::aether) fn resolve_agent(&self, raw: &str, list: &[SessionInfo]) -> Result<String, String> {
         let raw = raw.trim();
         if raw.is_empty() { return Err("falta decir a qué agente (su ref t-..., el id de su terminal, o el id o nombre corto de su misión); consúltalos con terminal_agents".into()); }
+        if list.iter().any(|s| s.id == raw.strip_prefix("t-").unwrap_or(raw) && self.assistant.internal_terminal(s)) {
+            return Err("esa terminal pertenece a un integrador de Aether; consulta /integrador".into());
+        }
         if raw.starts_with("t-") { return Ok(raw.to_owned()); }
         let mission = self.missions.lock().unwrap().iter().rev().find(|m| m.request.id == raw || m.request.plan.slug == raw).cloned();
         if let Some(m) = mission {
@@ -182,7 +205,8 @@ impl Aether {
         const TOOL: &str = "terminal_agents";
         self.state("investigando");
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar: el host de terminales no está activo; ábrelo desde Radar y vuelve a preguntar") };
-        let list = match term.list() { Ok(l) => l, Err(e) => return self.refuse(TOOL, &format!("no pude consultar las terminales: {}; reinicia Radar e inténtalo de nuevo", clean(&e.message, 120))) };
+        let mut list = match term.list() { Ok(l) => l, Err(e) => return self.refuse(TOOL, &format!("no pude consultar las terminales: {}; reinicia Radar e inténtalo de nuevo", clean(&e.message, 120))) };
+        list.retain(|s| !self.assistant.internal_terminal(s));
         let wanted = [call.text("target"), call.text("mission")].into_iter().find(|t| !t.trim().is_empty());
         let lines = call.args.get("lines").and_then(|v| v.as_u64()).map_or(DEFAULT_LINES, |n| (n as usize).clamp(1, MAX_LINES));
         let selected = match wanted.as_deref().map(|w| self.resolve_selected(w, &list)).transpose() { Ok(s) => s, Err(why) => return self.refuse(TOOL, &why) };

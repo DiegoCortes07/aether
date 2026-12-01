@@ -16,12 +16,27 @@ fn the_table_is_well_formed() {
     assert_eq!(
         seen,
         [
-            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
-            "approve", "deny", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "theme", "keys", "clear",
+            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
+            "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "integrador", "stop-integrator", "integrator-prompt", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
+}
+
+#[test]
+fn deliver_help_keeps_the_existing_deny_completion() {
+    let help = find("deliver").unwrap();
+    assert_eq!((help.usage, help.takes_args), ("/deliver <misión>", true));
+    assert!(help.about.contains("pide confirmación"));
+    let parsed = direct::Direct::parse("deliver", "prueba").unwrap().unwrap();
+    assert!(parsed.is_write());
+    let call = parsed.call(None).unwrap();
+    assert_eq!((call.tool.as_str(), call.text("mission").as_str()), ("deliver_mission", "prueba"));
+    for arg in ["", "prueba otra"] {
+        assert!(direct::Direct::parse("deliver", arg).unwrap().unwrap_err().contains("/deliver <misión>"));
+    }
+    assert_eq!(matching("de").iter().map(|c| c.name).collect::<Vec<_>>(), ["deny", "deliver"]);
 }
 
 #[test]
@@ -233,8 +248,8 @@ fn forget_follows_restart_alias_follows_alerts_and_clear_stays_last() {
 }
 
 /// The names of the table before terminal-manager T5b, in their order.
-const BEFORE_T5B: [&str; 46] = [
-    "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+const BEFORE_T5B: [&str; 47] = [
+    "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
     "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
     "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "cost", "usage", "theme", "keys", "clear",
 ];

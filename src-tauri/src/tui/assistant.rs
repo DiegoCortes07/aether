@@ -333,7 +333,7 @@ impl HostObservation {
             let at = std::time::Instant::now();
             let snapshot = terminals.list().map(|mut list| {
                 let ids = hidden.ids();
-                list.retain(|s| !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
+                list.retain(|s| !hidden.internal_terminal(s) && !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
                     && !s.linked_session_id.as_ref().is_some_and(|id| ids.contains(id))
                     && !s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last())
                         .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));

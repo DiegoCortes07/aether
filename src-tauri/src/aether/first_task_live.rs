@@ -49,6 +49,74 @@ impl Terminals for Live {
     }
 }
 
+/// A deterministic delivery rig: the old screen is the lab's startup pane; following tails are the same
+/// visible input sent either as one row or in two cursor-addressed writes. ConPTY's host tail is a transcript,
+/// not the rendered pane in the report. The second form models the loss of row coordinates in `tail_lines`.
+struct AgyRepaint {
+    launch: SessionInfo,
+    tails: Mutex<std::collections::VecDeque<Vec<String>>>,
+    writes: Mutex<Vec<Vec<u8>>>,
+}
+impl Terminals for AgyRepaint {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![self.launch.clone()]) }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { panic!("no discovery during delivery") }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        assert_eq!(id, self.launch.id);
+        assert_eq!(Some(owner), crate::terminal::protocol::native_launch_owner(&self.launch).as_ref());
+        self.writes.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+    fn kill(&self, _: &str) -> Result<(), TermError> { panic!("leave the agent running") }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> {
+        let mut tails = self.tails.lock().unwrap();
+        Ok(if tails.len() > 1 { tails.pop_front().unwrap() } else { tails[0].clone() })
+    }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { panic!("the agent is already running") }
+}
+
+#[test]
+fn agy_first_task_echo_survives_a_split_prompt_repaint_but_enter_never_answers_a_dialog() {
+    use crate::terminal::protocol::{native_launch_owner, native_launch_run, tail_lines, PROGRAM_AGY};
+    use super::first_task::{self, Delivery, Pace};
+
+    // The E1 pane from Antigravity CLI 1.5.20, without the account line. Use a fixture-only path in the handoff.
+    let task = r"Lee primero el handoff: C:\Users\lab\AppData\Local\agent-radar\aether/handoffs\35f11a.md";
+    let banner = "      ▄▀▀▄        Antigravity CLI 1.5.20\n    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (Medium)\n   ▄▀▀    ▀▀▄     ~/Aether-dispatch-lab/repos/calc-worktrees/lab-e-nochange\n\n ┃ Introducing Gemini 4 Neon\n ┃ Our best balance of intelligence, cost, and latency. Get building today with Neon.\n ┃ esc to dismiss\n──────────────────────────────────────────────────────────────────────────────";
+    let footer = "──────────────────────────────────────────────────────────────────────────────\n? for shortcuts                                    auto · Gemini 4 Hydrogen · medium";
+    let tail = |input: &str| tail_lines(format!("{banner}\n{input}\n{footer}").as_bytes(), first_task::SCREEN_LINES);
+    let before = tail("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)");
+    let split = tail(&format!("> {}\x1b[9;15H{}", &task[..12], &task[12..]));
+    let mut dialog = split.clone();
+    dialog.extend(["Do you trust the files in this folder?".into(), "Press Enter to continue".into()]);
+    let launch = SessionInfo {
+        id: "lab-agy".into(), program: PROGRAM_AGY.into(), title: "E1".into(), cwd: "C:/lab".into(),
+        linked_session_id: None, started_ms: 1, alive: true, exit_code: None, idle_ms: Some(5_000),
+        agents: native_launch_run("lab-agy", PROGRAM_AGY, "C:/lab", 1).into_iter().collect(),
+    };
+    let assistant = Assistant::new(Arc::new(EventStore::new(10)), Arc::new(NoModel), None, Limits::default());
+    let run = |tails| {
+        let host = AgyRepaint { launch: launch.clone(), tails: Mutex::new(tails), writes: Mutex::default() };
+        let owner = native_launch_owner(&launch).unwrap();
+        let mut entered = 0;
+        host.write_guarded(&launch.id, task.as_bytes(), &owner).unwrap();
+        let result = first_task::submit(&host, &assistant, &launch.id, &launch, owner, task, &before, 1,
+            Pace::of(Duration::from_millis(120)), &super::looks_like_question, &|| false, &mut || entered += 1);
+        (result, entered, host.writes.into_inner().unwrap())
+    };
+    for (screen, after_settling, expected, report) in [
+        (tail(&format!("> {task}")), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+        (split.clone(), None, Delivery::Sent, "Ya le pasé la tarea al agente nuevo (agy). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado."),
+        (split, Some(dialog), Delivery::Question, "Escribí la tarea en la terminal del agente nuevo (agy), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
+    ] {
+        let (result, entered, writes) = run(std::iter::once(screen.clone()).chain(after_settling).chain(std::iter::once(screen)).collect());
+        assert_eq!(result, expected, "{}", result.report("agy"));
+        assert_eq!(result.report("agy"), report);
+        let sent = usize::from(expected == Delivery::Sent);
+        assert_eq!(entered, sent);
+        assert_eq!(writes, std::iter::once(task.as_bytes().to_vec()).chain((sent == 1).then(|| b"\r".to_vec())).collect::<Vec<_>>());
+    }
+}
+
 fn host_exe() -> PathBuf {
     if let Ok(exe) = std::env::var("AETHER_LIVE_HOST_EXE") { return PathBuf::from(exe); }
     let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");

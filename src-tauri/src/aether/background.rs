@@ -34,18 +34,15 @@ impl Jobs {
     /// spelled: `same_folder`).
     pub(super) fn start(&self, kind: &'static str, target: &str, summary: &str, now: u64) -> Result<Ticket, String> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(busy) = inner.1.iter().find(|job| same_folder(&job.target, target)) {
-            return Err(format!(
-                "ya hay una operación en segundo plano sobre {} («{}», desde hace {}); espera a que termine",
-                clean(target, 160),
-                clean(&busy.summary, 160),
-                elapsed(now.saturating_sub(busy.started_ms))
-            ));
-        }
+        available(&inner.1, target, now)?;
         inner.0 += 1;
         let id = inner.0;
         inner.1.push(Job { id, kind, target: target.to_owned(), summary: summary.to_owned(), started_ms: now, step: String::new() });
         Ok(Ticket { jobs: self.clone(), id })
+    }
+
+    pub(super) fn available(&self, target: &str, now: u64) -> Result<(), String> {
+        available(&self.inner.lock().unwrap().1, target, now)
     }
 
     pub(super) fn running(&self) -> Vec<Job> {
@@ -69,7 +66,7 @@ impl Jobs {
             return String::new();
         }
         let mut text = String::from(
-            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. They cannot be stopped half-way (git and the verification are left to finish), and the same target cannot get a second one until this one ends.\n",
+            "\n## Background operations (running now)\nThe user confirmed these and they run on their own thread: the chat stays free. Their outcome is said in the chat when each ends; until then, say it is still running and where it is. Git integration and publication cannot be interrupted part-way; a mission integrator can be stopped by the user with /stop-integrator. The same target cannot get a second job until this one ends.\n",
         );
         for job in jobs {
             let step = if job.step.is_empty() { String::new() } else { format!(" · now: {}", job.step) };
@@ -96,6 +93,14 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         self.jobs.end(self.id);
     }
+}
+
+fn available(jobs: &[Job], target: &str, now: u64) -> Result<(), String> {
+    let Some(busy) = jobs.iter().find(|job| same_folder(&job.target, target)) else { return Ok(()) };
+    Err(format!(
+        "ya hay una operación en segundo plano sobre {} («{}», desde hace {}); espera a que termine",
+        clean(target, 160), clean(&busy.summary, 160), elapsed(now.saturating_sub(busy.started_ms)),
+    ))
 }
 
 /// Whether two spellings name one folder: the same path once resolved (`C:/r`, `C:\r\`, `c:\r` and `\\?\C:\r` alike), or

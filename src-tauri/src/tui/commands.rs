@@ -7,7 +7,7 @@
 //! their modals) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
 //! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
-//! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
+//! `/merge`, `/discard`, `/deliver`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
 //! `/memory`, `/profile`, and `/forget` of terminal-manager S8). `/prompt` (S14) is answered by the panel too
 //! (`prompts` holds its files); the user's own commands, files of the data root's `commands` folder, follow every
 //! built-in of this table in the preview («comando propio») and never take a built-in's name or place
@@ -56,7 +56,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 54] = [
+pub(crate) const COMMANDS: [Command; 59] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -74,10 +74,13 @@ pub(crate) const COMMANDS: [Command; 54] = [
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
     Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
     Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
+    Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
     Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    // After `deny` so `/de` keeps its existing completion.
+    Command { name: "deliver", usage: "/deliver <misión>", about: "reintenta la tarea aprobada si no llegó a escribirse (pide confirmación)", takes_args: true },
     Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
     Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },
@@ -112,6 +115,9 @@ pub(crate) const COMMANDS: [Command; 54] = [
     Command { name: "tools", usage: "/tools", about: "muestra las herramientas registradas en el turno actual (con /edits on)", takes_args: false },
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
+    Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
+    Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
+    Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
@@ -352,13 +358,14 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
         Preview::List { items, own, cursor } => {
             // The built-ins, then the user's own commands (terminal-manager S14), in one column.
             let rows: Vec<(&str, &str)> = items.iter().map(|c| (c.name, c.about)).chain(own.iter().map(|name| (name.as_str(), OWN_ABOUT))).collect();
-            let label = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0) + 1;
+            // Long names still render whole, but must not force every other row to truncate its description.
+            let pad = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).min(9);
             let start = window_start(*cursor, usize::from(inside.height));
             rows.iter()
                 .enumerate()
                 .skip(start)
                 .take(usize::from(inside.height))
-                .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = label - 1), &format!("  {about}"), i == *cursor, width))
+                .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = pad), &format!("  {about}"), i == *cursor, width))
                 .collect()
         }
         Preview::Arguments { items, cursor, .. } => items.iter().enumerate()

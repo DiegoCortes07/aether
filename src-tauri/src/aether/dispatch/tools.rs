@@ -156,8 +156,11 @@ pub(super) fn with_finish(task: String) -> String {
     }
 }
 
-fn plan_refusal(why: &str) -> String {
+fn plan_refusal(why: &str, named_slug: bool) -> String {
     if why.contains("ningún commit") { return format!("{why}: haz un commit inicial (git commit) y vuelve a pedirlo"); }
+    if named_slug && why.starts_with("ya existe la carpeta de la misión «") {
+        return format!("{why}; el usuario pidió ese nombre: pregúntale qué hacer y no elijas otro slug por tu cuenta");
+    }
     format!("{why}; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo")
 }
 
@@ -226,10 +229,14 @@ impl Aether {
     }
 }
 
-/// The mission's changes now, read inside its worktree.
+/// The mission's changes now, read inside its worktree. Untracked files under a folder the project lists in
+/// `integrate.regenerable` are a tool's or a build's, never the mission's work, so they are left out (as `/merge` does).
 fn read_changes(plan: &worktree::Plan) -> Result<diff::MissionDiff, String> {
     let stop = AtomicBool::new(false);
-    diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)
+    let mut read = diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)?;
+    let extra = super::integrate::project_regenerable(&plan.repo);
+    read.uncommitted.retain(|(path, status)| !(status == "?" && super::integrate::listed_regenerable(path, &extra)));
+    Ok(read)
 }
 
 /// The mission's changes now as one sentence, and whether it has none at all (no commit and no diff since its base).
@@ -273,9 +280,9 @@ fn readiness(plan: &worktree::Plan) -> String {
 
 /// What the mission's final report opens with. A mission with no commit and no diff is never announced as finished
 /// work, however its terminal ended: it says «sin cambios» first, and what was observed after.
-fn settle_headline(verdict: &watch::Settled, changes: &str, unchanged: bool) -> String {
-    if !unchanged { return format!("{}. {changes}", verdict.describe()); }
-    format!("sin cambios. Lo observado: {}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}", verdict.describe())
+fn settle_headline(why: &str, changes: &str, unchanged: bool) -> String {
+    if !unchanged { return format!("{why}. {changes}"); }
+    format!("sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. {changes}")
 }
 
 /// What suits a task once the program is chosen: the one advice `recommend_agent` answers with and a Gentle Shell
@@ -411,8 +418,13 @@ impl Aether {
                 Err(refused) => return refused,
             }
         };
-        let repo = std::path::PathBuf::from(call.text("repo"));
-        if let Err(why) = self.mission_repo_allowed(&repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
+        let repo_arg = call.args.get("repo").and_then(|v| v.as_str()).unwrap_or_default();
+        // Refuse before canonicalizing: it can otherwise turn `repo/../repo` into a valid root.
+        if !crate::assistant::actions::is_literal_absolute_path(repo_arg) {
+            return self.refuse(TOOL, "Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí");
+        }
+        let repo = Path::new(repo_arg.trim());
+        if let Err(why) = self.mission_repo_allowed(repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo")); }
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
@@ -439,15 +451,17 @@ impl Aether {
             Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
             Err(why) => return self.refuse(TOOL, &why),
         };
-        let slug = match call.text("slug") { s if s.trim().is_empty() => worktree::slugify(&task), s => s.trim().to_owned() };
+        let requested_slug = call.text("slug");
+        let named_slug = !requested_slug.is_empty();
+        let slug = if named_slug { requested_slug } else { worktree::slugify(&task) };
         // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
         // back, or whose watch ended early, must not hold a slot forever.
         let live = term.list().ok();
         let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none())
             .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive))).count();
-        if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
+        if active + self.active_integrators() >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
-        let plan = match worktree::plan(&*self.runner, &repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why)) };
+        let plan = match worktree::plan(&*self.runner, repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why, named_slug)) };
         let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
@@ -481,7 +495,7 @@ impl Aether {
 
     /// Launches the approved mission's agent inside an already-created registered worktree.
     /// When `cleanup_on_error` is true, removes the untouched worktree if launching fails.
-    pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+    pub(in crate::aether) fn spawn_mission_terminal(&self, m: &MissionRequest) -> Result<String, String> {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
@@ -500,7 +514,11 @@ impl Aether {
             self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
                 .map_err(|e| e.message)
         } else { spawn() };
-        let hosted = match spawned {
+        spawned
+    }
+
+    pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+        let hosted = match self.spawn_mission_terminal(m) {
             Ok(hosted) => hosted,
             Err(why) => {
                 if !cleanup_on_error {
@@ -512,12 +530,16 @@ impl Aether {
         };
         self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
         let started_ms = now_ms();
+        let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false };
+        let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));
         {
             let mut missions = self.missions.lock().unwrap();
-            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false });
+            let mut deliveries = self.mission_deliveries.lock().unwrap();
+            if let Some(track) = &delivery { deliveries.insert(m.id.clone(), track.clone()); }
+            missions.push(mission);
             while missions.len() > MAX_KEPT {
                 let Some(i) = missions.iter().position(|x| x.settled.is_some()) else { break };
-                missions.remove(i);
+                deliveries.remove(&missions.remove(i).request.id);
             }
         }
         // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
@@ -525,16 +547,15 @@ impl Aether {
         if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        let delivered = Arc::new(AtomicBool::new(false));
-        self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
+        self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone());
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
-        if m.task.is_empty() {
+        let Some(delivery) = delivery else {
             return Ok(format!(
                 "Creé el worktree {} (rama {}) y lancé {}{} allí {}. No le escribí nada: la tarea se la envías tú; tu árbol y tus terminales no se tocan.",
                 m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch), crate::aether::NO_TASK,
             ));
-        }
-        self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
+        };
+        self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         Ok(format!(
             "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
@@ -545,13 +566,14 @@ impl Aether {
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
-    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivered: Arc<AtomicBool>) {
+    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>) {
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
         let conversation = self.conversation_key();
         let missions = self.missions.clone();
+        let user_stops = self.mission_stops.clone();
         let settle = *self.settle.lock().unwrap();
         let ack = self.launch_ack.lock().unwrap().clone();
         let approved = effective::Approved::of(&m.launch, &self.profiles());
@@ -569,13 +591,18 @@ impl Aether {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
                 sink(&AetherEvent::Say { text, is_final: true });
             };
-            let settle_as = |why: &str, failed: Option<String>| {
-                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
-                    x.settled = Some(why.to_owned());
-                    if failed.is_some() {
-                        x.failed = failed;
-                    }
+            let settle_as = |why: String, failed: bool, verdict: Option<&watch::Settled>| {
+                // Keep the stop lock through the status update so a concurrent approved kill either owns
+                // this report or sees the already-settled mission. Always take it before the missions lock.
+                let mut stops = user_stops.lock().unwrap();
+                let stopped = stops.remove(&hosted);
+                let mut missions = missions.lock().unwrap();
+                let why = if stopped { watch::describe_user_stop(verdict) } else { why };
+                if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id) {
+                    x.settled = Some(why.clone());
+                    if failed { x.failed = Some(why.clone()); }
                 }
+                why
             };
             let tick = || {
                 if let Some(aether) = engine.upgrade() {
@@ -589,14 +616,14 @@ impl Aether {
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = "vigilancia detenida por «parar todo»";
-                    settle_as(why, Some(why.to_owned()));
+                    settle_as(why.into(), true, None);
                     tick();
                     return;
                 }
                 std::thread::sleep(poll);
                 let Some(term) = assistant.terminals() else {
                     let why = "vigilancia interrumpida: sin conexión con las terminales";
-                    settle_as(why, Some(why.to_owned()));
+                    settle_as(why.into(), true, None);
                     tick();
                     return;
                 };
@@ -615,24 +642,24 @@ impl Aether {
                 }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
                 // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
-                if !delivered.load(Ordering::SeqCst) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
+                if !delivery.as_ref().is_some_and(|d| d.sent()) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
                 let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
                 if v != watch::Settled::Idle { break v; }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
                 let owner = crate::assistant::actions::targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
                 let waiting = owner.is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id))
-                    || crate::aether::looks_like_question(&term.tail(&hosted, 30).unwrap_or_default());
+                    || crate::aether::first_task::asks_now(&m.program, &term.tail(&hosted, 30).unwrap_or_default());
                 if !waiting { break v; }
                 watch.rearm();
                 if !std::mem::replace(&mut told_waiting, true) {
                     say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal; sigo vigilando.", m.plan.slug, clean(&m.label, 40)));
                 }
             };
-            settle_as(&verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict));
+            let why = settle_as(verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict).is_some(), Some(&verdict));
             // What the user's typed /merge or /discard already did to it, so the announcement stays true.
             let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
             if discarded {
-                say(format!("Misión «{}» con {}: {}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40), verdict.describe()));
+                say(format!("Misión «{}» con {}: {why}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40)));
                 tick();
                 return;
             }
@@ -647,7 +674,7 @@ impl Aether {
             let ready = if unchanged || merged_already { String::new() } else { format!(" {}", readiness(&m.plan)) };
             say(format!(
                 "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
-                m.plan.slug, clean(&m.label, 40), settle_headline(&verdict, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
+                m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
             tick();
         });
@@ -676,8 +703,11 @@ impl Aether {
             } else {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
+            let (resolves, resolution) = self.integrators.links(&m.request.id);
             serde_json::json!({
-                "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
+                "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label,
+                "terminal": (!m.hosted.is_empty()).then(|| format!("t-{}", m.hosted)),
+                "resolves": resolves, "resolution": resolution,
                 "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
                 "session": session.as_ref().map(|(id, _, _)| id), "now": session.as_ref().map_or(NO_SESSION, |(_, _, doing)| doing.as_str()),

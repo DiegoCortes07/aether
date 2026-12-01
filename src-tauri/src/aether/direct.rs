@@ -18,27 +18,29 @@
 //! (`answer_pending`); `run_pending` reports the outcome with fixed words. So a command and its «sí» never reach the model.
 //!
 //! The work-control commands of S13 (`work`: approve, deny, interrupt, restart, alerts, worktrees, memory, profiles;
-//! `mission`: merge and discard) run here too, and only here.
+//! `mission`: merge and discard; `deliver`: retry a first task; `resolve`: manage the integrator) run here too, and only here.
 use crate::aether::protocol::Call;
 use crate::aether::{Aether, ToolOutcome};
 use crate::assistant::clean;
 use crate::terminal::protocol::SessionInfo;
 
 pub(in crate::aether) mod mission;
+pub(in crate::aether) mod deliver;
 #[cfg(test)]
 mod tests;
 mod work;
 
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
-/// operations of S13 (`work`, and `mission` for `/merge` and `/discard`). Those last ones exist only here: the model's
+/// operations in `work`, `mission`, `deliver`, and `resolve`. Those operations exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 22] = [
+const TOOLS: [&str; 27] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
     "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
     // tui-remodel S4 (`/hide`, `/unhide`, `/hidden`): the model's own tools, with their own audit; a view flag, never asked.
     "hide_agent", "unhide_agent", "hidden_agents",
     // `/folders` and `/folders forget`: the approved launch folders (`assistant::actions::folders`), typed-only.
     work::FOLDERS, work::FORGET_FOLDER,
+    deliver::DELIVER, super::resolve::TOOL, super::resolve::STATUS, super::resolve::STOP, super::resolve::PROMPT,
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
 const BUDGET: usize = 16_000;
@@ -98,6 +100,11 @@ impl Aether {
             work::FORGET_FOLDER => self.forget_launch_folder(&call),
             mission::MERGE => self.merge_mission(&call),
             mission::DISCARD => self.discard_mission(&call),
+            deliver::DELIVER => self.deliver_mission(&call),
+            super::resolve::TOOL => self.resolve_mission(&call),
+            super::resolve::STATUS => self.integrator_status(),
+            super::resolve::STOP => self.ask_integrator_stop(&call.text("mission")),
+            super::resolve::PROMPT => self.integrator_prompt(&call.text("mission")),
             // Read tools never write; launch authorization is carried explicitly above.
             _ => self.run_tool_recorded(&call, BUDGET, None),
         };
@@ -129,7 +136,11 @@ impl Aether {
             return Err(NO_AGENT.into());
         }
         let Some(term) = self.assistant.terminals() else { return Err(NO_HOST.into()) };
-        let list = term.list().map_err(|e| format!("no pude consultar las terminales: {}", clean(&e.message, 120)))?;
+        let mut list = term.list().map_err(|e| format!("no pude consultar las terminales: {}", clean(&e.message, 120)))?;
+        if list.iter().any(|s| (s.id == raw.strip_prefix("t-").unwrap_or(raw)) && self.assistant.internal_terminal(s)) {
+            return Err("esa terminal pertenece a un integrador de Aether; consulta /integrador".into());
+        }
+        list.retain(|s| !self.assistant.internal_terminal(s));
         if let Some(id) = exact_terminal(&list, raw) {
             return Ok(id);
         }

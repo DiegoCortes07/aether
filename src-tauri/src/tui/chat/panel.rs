@@ -352,10 +352,11 @@ impl Engine for aether::Aether {
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::tui) enum Request {
     /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
     OpenTerminal(String),
+    OpenIntegratorPrompt(Box<crate::terminal::protocol::SessionInfo>),
     /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
     /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
     Bell,
@@ -2032,6 +2033,16 @@ impl Panel {
             Some(Err(message)) => self.log.push(Entry::Error(message)),
             None => self.log.push(Entry::Error(DIED.into())),
         }
+        // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
+        // being generated must neither answer the new card nor reach the model alone once the card is closed.
+        use crate::aether::protocol::{parse_answer, Answer};
+        let log = &mut self.log;
+        self.queue.retain(|queued| {
+            if !matches!(parse_answer(&queued.text), Answer::Yes | Answer::No) { return true; }
+            let answer = crate::assistant::clean(&queued.text, 60);
+            log.push(Entry::Notice(format!("Descarté tu «{answer}» en cola: las respuestas a una pregunta se envían cuando la pregunta está en pantalla.")));
+            false
+        });
         true
     }
 

@@ -216,6 +216,7 @@ pub(super) enum Entry {
     /// What a command printed (S11/S12: `/agents`, `/help`, …): a title and readable lines, line breaks kept. Shown,
     /// never stored with the conversation and never sent to the model.
     Output { title: String, body: String },
+    Integrator { id: String, title: String, body: String },
     /// Structured cosmic usage & spend breakdown printed by `/usage` and `/cost`.
     Usage(UsageCard),
     /// What the user chose in the launch picker (agent, model and effort, profile, task), drawn as the «Elección de inicio»
@@ -299,6 +300,7 @@ impl Laid {
             Entry::User(text) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
             Entry::Tool { tool, summary, duration_ms, .. } => (tool, summary, duration_ms).hash(&mut hasher),
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
+            Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
             Entry::Options { labels, .. } => labels.hash(&mut hasher),
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
@@ -499,6 +501,7 @@ impl Log {
             Entry::Paused { who, project, what } => Entry::Paused { who: clean(who).replace('\n', " "), project: clean(project).replace('\n', " "), what: clean(what).replace('\n', " ") },
             Entry::Error(t) => Entry::Error(clean(t)),
             Entry::Output { title, body } => Entry::Output { title: clean(title).replace('\n', " "), body: last::sanitize_bounded(&body, max_chars.max(OUTPUT_CHARS)) },
+            Entry::Integrator { id, title, body } => Entry::Integrator { id, title: clean(title), body: clean(body) },
             Entry::Usage(card) => Entry::Usage(card.sanitize(max_chars)),
             Entry::Choice(c) => {
                 let line = |s: String| clean(s).replace('\n', " ");
@@ -524,6 +527,16 @@ impl Log {
         if same {
             self.entries.remove(before);
         }
+    }
+
+    fn push_background(&mut self, entry: Entry) {
+        // These live rows must not become the last entry over a streaming draft or a confirmation awaiting its Say.
+        if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) ||
+            (self.asked.is_some() && matches!(self.entries.back(), Some(Entry::Confirm { .. }))) {
+            self.entries.insert(self.entries.len() - 1, entry);
+            self.pushed += 1;
+            self.trim();
+        } else { self.push_clean(entry); }
     }
 
     fn push_clean(&mut self, entry: Entry) {
@@ -620,6 +633,13 @@ impl Log {
                 } else { self.push(entry); }
             },
             // A recommendation's reason is not repeated here: the launch choice explains it on the agent's own tab.
+            AetherEvent::Integrator { id, title, body, .. } => {
+                let next = Entry::Integrator { id: id.clone(), title: last::sanitize_head(title, 160), body: last::sanitize_head(body, 1200) };
+                if let Some(slot) = self.entries.iter_mut().find(|e| matches!(e, Entry::Integrator { id: found, .. } if found == id)) {
+                    *slot = next;
+                } else { self.push_background(next); }
+            }
+            AetherEvent::IntegratorResult { text } => self.push_background(Entry::Aether { text: last::sanitize_reply(&say_text(text)), is_final: true }),
             AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
             AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
@@ -1403,7 +1423,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
         Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
-        Entry::Output { title, body } => {
+        Entry::Output { title, body } | Entry::Integrator { title, body, .. } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.
             let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
                 .map(|l| Line::from(vec![margin(), Span::styled(l, aether.add_modifier(Modifier::BOLD))])).collect();
