@@ -7,7 +7,7 @@
 //! their modals) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
 //! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
-//! `/merge`, `/discard`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
+//! `/merge`, `/discard`, `/deliver`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
 //! `/memory`, `/profile`, and `/forget` of terminal-manager S8). `/prompt` (S14) is answered by the panel too
 //! (`prompts` holds its files); the user's own commands, files of the data root's `commands` folder, follow every
 //! built-in of this table in the preview («comando propio») and never take a built-in's name or place
@@ -56,7 +56,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 54] = [
+pub(crate) const COMMANDS: [Command; 55] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -78,6 +78,8 @@ pub(crate) const COMMANDS: [Command; 54] = [
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
+    // After `deny` so `/de` keeps its existing completion.
+    Command { name: "deliver", usage: "/deliver <misión>", about: "reintenta la tarea aprobada si no llegó a escribirse (pide confirmación)", takes_args: true },
     Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
     Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },

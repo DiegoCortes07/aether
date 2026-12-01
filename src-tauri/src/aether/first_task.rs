@@ -32,6 +32,28 @@ const BUSY_IDLE_MS: u64 = 700;
 /// At most this many Enters for one instruction, all but the first after a refusal the program stated.
 const MAX_PRESSES: usize = 8;
 
+/// The host gives us a transcript, not a rendered screen. A fresh, recognizable composer below a dialog makes
+/// the older dialog historical. A highlighted option (e.g. `❯ 1. Yes`) is not a composer, and any question that
+/// appears *below* the composer still blocks input.
+fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
+    use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
+    let at = screen.iter().enumerate().rev().find_map(|(i, line)| {
+        let line = line.trim().trim_matches('│').trim();
+        let footer = || screen[i + 1..].iter().take(4).any(|line| line.trim().starts_with("? for shortcuts"));
+        match program {
+            PROGRAM_CLAUDE if line == "❯" => Some(i),
+            PROGRAM_CODEX if line == "›" || (line.starts_with("› ") && footer()) => Some(i),
+            PROGRAM_AGY if line == ">" => Some(i),
+            _ => None,
+        }
+    });
+    at.map_or(screen, |i| &screen[i..])
+}
+
+pub(super) fn asks_now(program: &str, screen: &[String]) -> bool {
+    super::looks_like_question(current_input(program, screen))
+}
+
 /// The waits of one delivery, all in proportion to the time a new agent gets to be ready (60 s outside the tests).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Pace {

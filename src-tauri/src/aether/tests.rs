@@ -2775,7 +2775,8 @@ fn a_dangerous_or_credential_task_is_refused_or_needs_the_phrase_before_anything
 
 #[test]
 fn if_the_new_agent_is_asking_the_user_something_the_task_is_held_back_and_the_user_is_told() {
-    let b = build(vec![], none());
+    let mut b = build(vec![], none());
+    Arc::get_mut(&mut b.aether).unwrap().task_wait = Duration::from_millis(200);
     *b.host.tail.lock().unwrap() = vec!["Do you trust the files in this folder?".into(), "1. Yes, proceed".into()];
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([call("start_agent", &format!(r#"{{"program":"claude","folder":"{}","task":"empieza"}}"#, esc(&folder)))]);

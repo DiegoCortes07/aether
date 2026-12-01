@@ -87,6 +87,8 @@ pub(crate) fn user_chars(input_bytes: usize) -> usize {
 const QUESTION_MS: u64 = 60_000;
 /// The binding deadline extends the 60 s production task wait to match the 5 min launch window.
 const BINDING_WAIT_FACTOR: u32 = 5;
+/// The 60-second readiness budget pauses on a question, but a delivery never waits forever (10 min in production).
+const DELIVERY_CAP_FACTOR: u32 = 10;
 /// What the card of a typed start with no task adds after what it does.
 const NO_TASK: &str = "sin tarea (se abre en reposo y le escribes tú)";
 /// What the row of a tool call says when it stopped at a confirmation card, at a choice, or at a plain question.
@@ -248,6 +250,7 @@ enum Op {
     MergeMission(Box<direct::mission::MergeOp>),
     /// The user's typed `/discard`: a mission's own worktree and branch deleted. Never the model's.
     DiscardMission(Box<direct::mission::DiscardOp>),
+    DeliverMission(Box<direct::deliver::DeliverOp>),
     /// Bounded in-place micro edit (`edit_file`).
     Edit(Box<EditOp>),
     /// Bounded verification command (`run_command`).
@@ -270,6 +273,7 @@ impl Op {
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
             Op::DiscardMission(_) => "aether_discard_mission",
+            Op::DeliverMission(_) => "aether_deliver_mission",
             Op::Edit(_) => "aether_edit",
             Op::Run(_) => "aether_run",
         }
@@ -289,12 +293,13 @@ impl Op {
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
             Op::MergeMission(m) => m.target(),
             Op::DiscardMission(d) => d.target(),
+            Op::DeliverMission(d) => d.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
             Op::Run(r) => clean(&r.command, 200),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_)) }
@@ -439,6 +444,8 @@ pub struct Aether {
     missions: Arc<Mutex<Vec<dispatch::tools::Mission>>>,
     /// Terminal ids the user stopped, until their watches observe the outcome.
     mission_stops: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Live first-task attempts keyed by mission id, pruned with `missions`; never persisted as approved text.
+    mission_deliveries: Mutex<HashMap<String, Arc<direct::deliver::Track>>>,
     /// Deferred worktree integrations waiting on missions (odd/tasks/deferred-worktree-integration.md).
     scheduled: deferred_integrate::Schedules,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
@@ -1225,6 +1232,7 @@ fn op_summary(op: &Op) -> String {
         Op::DeleteAgent(a) => visibility::summary(a),
         Op::MergeMission(m) => m.summary(),
         Op::DiscardMission(d) => d.summary(),
+        Op::DeliverMission(d) => d.summary(),
         Op::Edit(e) => format!(
             "editar {} ({} líneas cambiadas)",
             clean(&e.rel_path.to_string_lossy(), 200),
@@ -1258,6 +1266,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::Dispatch(m) => m.parts(),
         Op::Delegate(m) => m.mission.parts(),
         Op::MergeMission(m) => m.parts(),
+        Op::DeliverMission(d) => d.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
         Op::ResolveConflicts(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
@@ -1341,7 +1350,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1832,6 +1841,7 @@ impl Aether {
                 let dangerous = !pending.danger().is_empty();
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
                 let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_), .. });
+                let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -1842,6 +1852,8 @@ impl Aether {
                     "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if autonomy_op {
                     "Por seguridad, editar archivos o ejecutar comprobaciones solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if delivery {
+                    "Por seguridad, reenviar la tarea de una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if typed {
                     "Por seguridad, integrar o descartar una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else {
@@ -3415,6 +3427,11 @@ impl Aether {
 
     /// `deliver_later`, then `after` runs on the same thread once the instruction's first Enter is in (a mission's watch).
     fn deliver_then(&self, hosted: String, task: String, automatic: bool, after: Option<Box<dyn FnOnce() + Send>>) {
+        self.deliver_first(hosted, task, automatic, after, None);
+    }
+
+    fn deliver_first(&self, hosted: String, task: String, automatic: bool, after: Option<Box<dyn FnOnce() + Send>>, mission: Option<Arc<direct::deliver::Track>>) {
+        use direct::deliver::Phase;
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let wait = self.task_wait;
@@ -3430,9 +3447,21 @@ impl Aether {
             };
             let cancelled = || epoch.load(Ordering::SeqCst) != born
                 || (automatic && !assistant.memory().is_some_and(|m| m.settings().effective().auto_message));
-            let Some(term) = assistant.terminals() else { return };
+            let set_phase = |phase| { if let Some(m) = &mission { m.set(phase); } };
+            let retry = |message: String| {
+                set_phase(Phase::Retryable);
+                if !cancelled() { say(&message); }
+            };
+            let Some(term) = assistant.terminals() else {
+                retry("No pude pasarle la tarea al agente nuevo: el host de terminales no está activo.".into());
+                return;
+            };
             let mut after = after;
             let started = std::time::Instant::now();
+            let cap = wait * DELIVERY_CAP_FACTOR;
+            let mut last_poll = started;
+            let mut readiness = Duration::ZERO;
+            let mut question = false;
             let mut held_back = false;
             // Once a program said it was ready, later output that scrolls the line away does not unsay it.
             let mut announced = false;
@@ -3444,13 +3473,19 @@ impl Aether {
             let mut rejected_native: Option<crate::terminal::protocol::SessionInfo> = None;
             let mut recovered_owner = None;
             let mut delivery_wait = wait;
-            while started.elapsed() < delivery_wait && !cancelled() {
-                // Bounded backoff while observing readiness, never a replay after a possibly accepted write.
-                std::thread::sleep(Duration::from_millis(poll_ms).min(delivery_wait.saturating_sub(started.elapsed())));
+            while readiness < delivery_wait && started.elapsed() < cap && !cancelled() {
+                // When the last observation was a question, time until the next observation is the user's,
+                // not the agent's startup time. The fixed wall-clock cap also covers unresponsive polling.
+                let left = if question { cap } else { delivery_wait.saturating_sub(readiness) };
+                std::thread::sleep(Duration::from_millis(poll_ms).min(left).min(cap.saturating_sub(started.elapsed())));
                 poll_ms = (poll_ms * 2).min(500);
-                if started.elapsed() >= delivery_wait || cancelled() { break; }
+                let now = std::time::Instant::now();
+                if !question { readiness += now - last_poll; }
+                last_poll = now;
+                if readiness >= delivery_wait || started.elapsed() >= cap || cancelled() { break; }
                 let Ok(list) = term.list() else { continue };
                 let Some(current) = list.iter().find(|s| s.id == hosted) else { continue };
+                if mission.as_ref().is_some_and(|m| !m.matches(current)) { break; }
                 if let Some(original) = &rejected_native {
                     // Only the native -> feed link of this exact launch can recover. No
                     // replacement process/agent/run, and never a second ownership retry.
@@ -3458,28 +3493,31 @@ impl Aether {
                         || current.started_ms != original.started_ms || !current.alive
                         || current.linked_session_id.is_none() || !current.agents.is_empty() { break; }
                 }
-                let Some(t) = targets(&list).into_iter().find(|t| t.hosted_id == hosted) else { continue };
+                let target = targets(&list).into_iter().find(|t| t.hosted_id == hosted);
+                let asks = |lines: &[String]| first_task::asks_now(&current.program, lines);
+                let Ok(tail) = term.tail(&hosted, first_task::SCREEN_LINES) else { continue };
+                question = asks(&tail) || target.as_ref().and_then(|t| t.owner.as_ref())
+                    .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
+                held_back |= question;
+                if question { continue; }
+                let Some(t) = target else { continue };
                 let Some(owner) = t.owner.clone() else { continue };
                 if rejected_native.is_some() {
                     if recovered_owner.as_ref().is_some_and(|previous| previous != &owner) { break; }
                     recovered_owner = Some(owner.clone());
                 }
                 // Quiet means the program said so: no news is not "quiet".
-                let quiet = list.iter().find(|s| s.id == hosted).and_then(|s| s.idle_ms).is_some_and(|ms| ms >= 1_500);
-                if !quiet { continue; }
-                if crate::assistant::waiting_sessions(&assistant.events()).contains(&owner.session_id) { continue; }
-                let Ok(tail) = term.tail(&hosted, first_task::SCREEN_LINES) else { continue };
+                if !current.idle_ms.is_some_and(|ms| ms >= 1_500) { continue; }
                 // A process can be quiet for seconds before it draws anything: silence alone is not a screen.
                 if !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
-                if looks_like_question(&tail) { held_back = true; continue; }
                 // A program that names its own ready state is taken at its word, for a while: a version that
                 // words it differently must not strand the task. What follows the typing settles the rest.
                 let declared = first_task::declares_ready(&current.program, &tail);
                 announced |= declared == Some(true);
-                if declared.is_some() && !announced && started.elapsed() < pace.declared { continue; }
-                if cancelled() { break; }
+                if declared.is_some() && !announced && readiness < pace.declared { continue; }
+                if cancelled() || started.elapsed() >= cap { break; }
                 // The log first: with no audit row, nothing is typed.
-                let Some(memory) = assistant.memory() else { return };
+                let Some(memory) = assistant.memory() else { break };
                 let row = match &audit_id {
                     Some(row) => row.clone(),
                     None => {
@@ -3489,11 +3527,12 @@ impl Aether {
                             target_session: Some(format!("{} | host={hosted} owner={}", t.reference, owner.session_id)), payload: crate::assistant::redact(&task).chars().take(FIRST_TASK_CHARS).collect(),
                             approved_by_user: !automatic, execution_status: "pending".into(),
                         }).is_ok();
-                        if !logged { say("No pude dejar constancia en el registro, así que no le pasé la tarea al agente nuevo."); return; }
+                        if !logged { retry("No pude dejar constancia en el registro, así que no le pasé la tarea al agente nuevo.".into()); return; }
                         audit_id = Some(row.clone());
                         row
                     }
                 };
+                if cancelled() || started.elapsed() >= cap { break; }
                 let typed_at = crate::collector::now_ms();
                 let first = term.write_guarded(&hosted, task.as_bytes(), &owner);
                 if matches!(&first, Err(e) if e.code == "profile_unconfirmed") {
@@ -3511,12 +3550,14 @@ impl Aether {
                     rejected_native = Some(current.clone());
                     continue;
                 }
-                // The text is typed once and never again. Enter follows when the input shows it, and what the
-                // Enter did is observed: bytes in a terminal are not an agent at work.
+                // The text was accepted or might have reached the input. A confirmed retry is unsafe now,
+                // even when we never see an echo or Enter. The mission's watch counts idle only after Enter.
+                set_phase(Phase::PossiblyWritten);
                 let outcome = match first {
-                    // A mission's watch starts with the first Enter, as it always did: from there the terminal's
-                    // own silence and exit are the mission's, whatever this delivery goes on to observe.
-                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, typed_at, pace, &looks_like_question, &cancelled, &mut || if let Some(after) = after.take() { after(); }),
+                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, typed_at, pace, &asks, &cancelled, &mut || {
+                        set_phase(Phase::Sent);
+                        if let Some(after) = after.take() { after(); }
+                    }),
                     Err(_) => first_task::Delivery::Unsent,
                 };
                 let _ = memory.audit_update_status(&row, if outcome.sent() { "ok" } else { "failed" });
@@ -3526,15 +3567,20 @@ impl Aether {
             }
             // Never typed: a row left pending says so.
             if let (Some(row), Some(memory)) = (&audit_id, assistant.memory()) { let _ = memory.audit_update_status(row, "failed"); }
-            if !cancelled() {
-                say(&if unconfirmed {
-                    crate::terminal::gentle_extension::binding_unconfirmed().message
-                } else if held_back {
-                    "El agente nuevo parece estar preguntándote algo (por ejemplo si confías en la carpeta). Respóndele en su terminal y dime cuando quieras que le pase la tarea.".to_owned()
+            let hint = mission.as_ref().map(|m| format!(" Usa /deliver {} para pasarle la tarea aprobada.", m.slug));
+            retry(if unconfirmed {
+                format!("{}{}", crate::terminal::gentle_extension::binding_unconfirmed().message, hint.as_deref().unwrap_or(""))
+            } else if let Some(m) = &mission {
+                if held_back {
+                    format!("El agente de la misión «{}» parece estar preguntándote algo (por ejemplo si confías en la carpeta). Respóndele en su terminal y usa /deliver {} para pasarle la tarea aprobada.", m.slug, m.slug)
                 } else {
-                    "El agente nuevo no estuvo listo a tiempo, así que no le pasé la tarea. Dímelo y se la mando.".to_owned()
-                });
-            }
+                    format!("El agente de la misión «{}» no estuvo listo a tiempo, así que no le pasé la tarea.{}", m.slug, hint.unwrap_or_default())
+                }
+            } else if held_back {
+                "El agente nuevo parece estar preguntándote algo (por ejemplo si confías en la carpeta). Respóndele en su terminal; si ya no estoy esperando, envíale la tarea desde allí.".to_owned()
+            } else {
+                "El agente nuevo no estuvo listo a tiempo, así que no le pasé la tarea. Dímelo y se la mando.".to_owned()
+            });
         });
     }
 
@@ -3767,6 +3813,9 @@ impl Aether {
         if matches!(op, Op::ScheduleIntegration(_)) && !approved {
             return Err("preautorizar una integración programada requiere tu confirmación explícita; no hice nada".into());
         }
+        if matches!(op, Op::DeliverMission(_)) && !approved {
+            return Err("reenviar una tarea de misión requiere un comando escrito y tu confirmación; no hice nada".into());
+        }
         if op.typed_only() && !approved {
             return Err("integrar o descartar una misión solo se hace desde un comando que escribiste, siempre con tu confirmación; no hice nada".into());
         }
@@ -3775,6 +3824,7 @@ impl Aether {
             Op::Delegate(m) => self.delegation_ready(m, approved)?,
             Op::MergeMission(m) => self.merge_ready(m)?,
             Op::DiscardMission(d) => self.discard_ready(d)?,
+            Op::DeliverMission(d) => self.deliver_ready(d)?,
             _ => {}
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -3832,6 +3882,7 @@ impl Aether {
             Op::DeleteAgent(a) => self.run_delete_agent(a),
             Op::MergeMission(m) => self.run_merge(m),
             Op::DiscardMission(d) => self.run_discard(d),
+            Op::DeliverMission(d) => self.run_deliver(d),
             Op::Edit(e) => {
                 let start = std::time::Instant::now();
                 let result = self.run_edit(e);

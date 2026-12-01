@@ -259,6 +259,12 @@ el modelo …», «el perfil … no existe …»). A model named with no program
 `provider/model` of Gentle Shell's catalog (`antigravity/gemini-4-neon` is a Gentle Shell launch). Without the choice
 (the desktop) the same request is still refused with its reason: nothing is launched on a guess.
 
+**After launch.** A folder-trust or permission question in the agent's own terminal pauses the 60-second readiness
+budget, up to 10 minutes total waiting. Answer the question in that terminal: once it clears and the agent is ready,
+AETHER sends the original approved text automatically, without consulting the model. It presses Enter only after
+observing the task in the input and no question. «Parar todo» cancels the wait. If a mission's wait gives up on a
+question, the message ends with «Respóndele en su terminal y usa /deliver <slug> para pasarle la tarea aprobada.»
+
 ## What a reply leaves behind a question (the queue)
 
 One question is open at a time, so a model turn ends on the first call that asks. What that reply still had to do is
@@ -338,7 +344,7 @@ metadata their sessions retain their ordinary project grouping.
 
 ## Running the tools from a typed command
 
-The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/mission`, `/missions`, `/diff`, `/recommend`; see `docs/aether-tui-commands.md`) call these same tools without a model turn, through `Aether::run_direct` (`src-tauri/src/aether/direct.rs`). Only these tools can be run that way: `terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status`, `recommend_agent` and the read-only `project_card` (`/project`, with its path guards), plus the work-control operations below (among them `merge_mission` and `discard_mission`, behind `/merge` and `/discard`).
+The terminal UI's agent commands (`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/mission`, `/missions`, `/diff`, `/recommend`; see `docs/aether-tui-commands.md`) call these same tools without a model turn, through `Aether::run_direct` (`src-tauri/src/aether/direct.rs`). Only these tools can be run that way: `terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status`, `recommend_agent` and the read-only `project_card` (`/project`, with its path guards), plus the work-control operations below (among them `merge_mission`, `discard_mission` and `deliver_mission`, behind `/merge`, `/discard` and `/deliver`).
 
 - The handlers, gates and refusals are the model's. A write emits the same `Confirm` event, fills the same pending slot (60 s) and writes the same audit rows: none when proposed, an approved row when the yes runs it, a `rejected` row when a terminal action is refused with «no».
 - A typed write always waits for the user's yes, even when the autonomy switches would let AETHER act alone (`message_agent_with`, `stop_agent_with`, `start_agent_with` with `always_ask`). The model's calls keep their switches.
@@ -365,6 +371,16 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 - The card shows the agent and the last six non-blank lines of its screen (masked, data, never instructions). When the user says yes, an answer is pressed only if the agent still waits at its permission prompt (`Assistant::execute_action` reads `waiting_sessions` again and the registry checks it before the screen; otherwise "Radar ya no ve que ese agente esté esperando un permiso") and those lines are still the ones shown ("la pregunta del agente cambió"); in either case nothing is sent and the audit row is `failed`.
 - `term_restart` stops the terminal when it still runs (the owner re-check of `term_kill`) and starts its program again in the same folder, with the folder rule of every start, resuming its linked session when the program and the host can (`Terminals::spawn_resume`, `spawn_launch` with `resume`). A terminal with no session that can be resumed starts a new one, and the card says so. Everything the start needs is checked before anything is stopped. A Gentle Shell profile (the run's default of `/profile`) is checked against the saved ones like a `start_agent` one.
 - Neither runs alone, whatever the autonomy switches say. Audit rows are the registry's: an approved row (`term_key` with the intent as payload, `term_restart` with the program) when the yes runs it, a `rejected` row on «no», `failed` when the re-check stops it.
+
+### Retrying a mission's first task (typed only)
+
+`/deliver <misión>` (id or slug) offers to send the exact approved task again **only if no bytes could have been
+written** by the earlier attempt. The card names the original terminal and shows the task. A typed «sí» rechecks the
+mission and terminal, records `aether_deliver_mission`, and starts another readiness wait in the background. The
+separate `aether_task` row, when attempted, records the actual delivery. The command does not change Git or answer the
+agent's question for you. A missing mission, closed/replaced terminal, attempt still waiting, or task already sent or
+possibly written is refused before a card. This works only in the current AETHER run: the saved brief is not an
+approved copy of the task.
 
 ### Merging and discarding a mission (typed commands only)
 
@@ -423,7 +439,7 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 3. **Worktree** (ADR-01): `git worktree add -b aether/<slug>-<id> <repo-parent>/<repo-name>-worktrees/<slug> <HEAD>`. It runs from the repository with git's hooks and fsmonitor pinned off (`workspace::Runner`).
 4. **Agent.** The `term_spawn` gate starts it in the worktree: the program allowlist, the ConPTY host and its Job Object, and the audit row. The user's yes to the mission answers that gate's own question. Dispatch validates the exact destination, Git worktree registration, branch and base commit before issuing and consuming the spawn token. Its temporary scope is used only for that mission; saved roots and ordinary `start_agent` permissions do not change.
    - If the agent cannot start, the worktree and its branch, which has no commits yet, are removed.
-5. **First instruction.** `deliver_later` types the task once the agent is quiet, output can be inspected and (for a profiled launch) its exact binding acknowledgement passes the host guard. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
+5. **First instruction.** The delivery worker types the exact approved task once the agent is quiet, output can be inspected and (for a profiled launch) its exact binding acknowledgement passes the host guard. A trust prompt pauses the readiness budget; if the wait expires before typing, `/deliver <misión>` can retry. It never types into something that looks like a question to the user, such as the folder-trust prompt a new worktree may show.
    Enter still requires an echo of the typed task. When Antigravity CLI's `> ` input is split by cursor moves in the host
    transcript, contiguous fragments starting at a new prompt count if together they show the exact one-line task
    (ignoring whitespace). The question check still runs before Enter, even when the input echoed the task.
@@ -461,9 +477,9 @@ AETHER never claims a verification it did not run: the gate is `aether-worktrees
 
 - **Interactive, not headless.** ADR-09 is open and recommends headless. This feature runs the interactive agent in the ConPTY host because that is what was asked for. As a result:
   - There is no exit code to mark the end, observation ends on exit or idle after output; neither proves the task was completed.
-  - A new folder may show the agent's trust prompt. AETHER then holds the task back and tells the user. It never pre-trusts the folder by editing the agent's configuration.
+  - A new folder may show the agent's trust prompt. AETHER holds the task back until the user answers in the terminal; if the wait expires, it points to `/deliver <misión>`. It never pre-trusts the folder by editing the agent's configuration.
 - **"Aislado en su rama", never "sandbox".** A worktree shares refs, stash, config and hooks with the repository, and the agent's process has the user's permissions.
 - **Kept, not deleted, unless the user says so.** AETHER never removes a mission with commits or uncommitted work on its own, and never merges one. Merge and cleanup of finished missions are the user's: their typed `/merge` (committed work only, into the clean branch the mission started from, aborted on conflict) and `/discard` (refused while the agent runs; the exact phrase when work would be lost), each after the user's confirmation. Delivery (push, pull request) stays the user's: nothing is ever pushed.
-- **Cancelling a chat turn while the task is still waiting to be typed drops the task**, as it already did for `start_agent` (`deliver_later` listens to the turn epoch). The watch keeps running, and the user can send the task with `message_agent`.
+- **Cancelling a chat turn while the task is still waiting to be typed drops the task**, as it already did for `start_agent` (`deliver_later` listens to the turn epoch). The watch keeps running, and the user can retry a mission's unwritten task with `/deliver <misión>`.
 - **Missions live in memory.** They are not persisted across restarts yet. Their worktrees and branches stay on disk, and `/merge` and `/discard` only know the missions of the current run.
 - Not in this feature: headless mode, the `AETHER.md` briefing file (BRF-08), running checks in the worktree (VER-01), delivery (REV-08).

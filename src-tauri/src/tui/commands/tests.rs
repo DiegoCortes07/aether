@@ -17,11 +17,26 @@ fn the_table_is_well_formed() {
         seen,
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
-            "approve", "deny", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
+            "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
             "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
+}
+
+#[test]
+fn deliver_help_keeps_the_existing_deny_completion() {
+    let help = find("deliver").unwrap();
+    assert_eq!((help.usage, help.takes_args), ("/deliver <misión>", true));
+    assert!(help.about.contains("pide confirmación"));
+    let parsed = direct::Direct::parse("deliver", "prueba").unwrap().unwrap();
+    assert!(parsed.is_write());
+    let call = parsed.call(None).unwrap();
+    assert_eq!((call.tool.as_str(), call.text("mission").as_str()), ("deliver_mission", "prueba"));
+    for arg in ["", "prueba otra"] {
+        assert!(direct::Direct::parse("deliver", arg).unwrap().unwrap_err().contains("/deliver <misión>"));
+    }
+    assert_eq!(matching("de").iter().map(|c| c.name).collect::<Vec<_>>(), ["deny", "deliver"]);
 }
 
 #[test]

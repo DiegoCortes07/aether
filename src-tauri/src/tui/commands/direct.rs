@@ -42,6 +42,8 @@ pub(crate) enum Direct {
     /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
     Merge { mission: String },
     Discard { mission: String },
+    /// Retry the exact, unwritten first task of an existing mission.
+    Deliver { mission: String },
     Recommend { task: String },
     /// S13 `/approve`, `/deny`, `/interrupt`: one allowlisted key to that agent (`key` is the intent the registry knows).
     Key { key: Key, agent: String },
@@ -169,6 +171,7 @@ impl Direct {
             "diff" => only_word(arg).map(|mission| Direct::Diff { mission }),
             "merge" => only_word(arg).map(|mission| Direct::Merge { mission }),
             "discard" => only_word(arg).map(|mission| Direct::Discard { mission }),
+            "deliver" => only_word(arg).map(|mission| Direct::Deliver { mission }),
             "recommend" => rest(arg).map(|task| Direct::Recommend { task }),
             "new" => word(arg).and_then(|(program, after)| match word(after) {
                 Some((at, task)) if at.starts_with('@') => {
@@ -249,7 +252,7 @@ impl Direct {
         matches!(
             self,
             Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
-                | Direct::Forget { .. }
+                | Direct::Forget { .. } | Direct::Deliver { .. }
         )
     }
 
@@ -277,6 +280,7 @@ impl Direct {
             Direct::Diff { .. } => "diff",
             Direct::Merge { .. } => "merge",
             Direct::Discard { .. } => "discard",
+            Direct::Deliver { .. } => "deliver",
             Direct::Recommend { .. } => "recommend",
             Direct::Key { key: Key::Approve, .. } => "approve",
             Direct::Key { key: Key::Deny, .. } => "deny",
@@ -337,6 +341,7 @@ impl Direct {
             Direct::Diff { mission } => ("mission_status", json!({ "mission": mission })),
             Direct::Merge { mission } => ("merge_mission", json!({ "mission": mission })),
             Direct::Discard { mission } => ("discard_mission", json!({ "mission": mission })),
+            Direct::Deliver { mission } => ("deliver_mission", json!({ "mission": mission })),
             Direct::Recommend { task } => ("recommend_agent", json!({ "task": task })),
         };
         Some(Call { tool: tool.into(), args })

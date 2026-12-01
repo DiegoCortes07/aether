@@ -22,6 +22,8 @@ use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions,
 mod work;
 /// `/merge` and `/discard` of S13 over this same rig, with real git.
 mod mission;
+/// First task delivery over a real dispatch and a synthetic terminal screen.
+mod deliver;
 /// Approved launch folders over this same rig (what a yes saves and what never does).
 mod folders;
 
@@ -42,7 +44,7 @@ impl Provider for Counting {
 /// A host whose terminals are what the test says; writes, kills and starts are logged, never run.
 struct Host {
     sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
-    kill_result: Mutex<Option<Result<i64, TermError>>>,
+    kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
@@ -66,7 +68,11 @@ impl Terminals for Host {
         }
         Ok(())
     }
-    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> {
+        let lines = self.tail.lock().unwrap().clone();
+        self.tail_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(lines)
+    }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.spawn_launch(program, cwd, title, &LaunchOptions::default()) }
     fn spawn_launch(&self, program: &str, cwd: &str, _: &str, _: &LaunchOptions) -> Result<String, TermError> {
         let id = format!("n{}", self.sessions.lock().unwrap().len() + 1);
@@ -130,7 +136,9 @@ impl Rig {
 fn rig() -> Rig { rig_with(Arc::new(workspace::SystemRunner)) }
 
 /// The rig with the git runner a test chooses (one that does something of its own around a git command).
-fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
+fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig { rig_with_wait(runner, Duration::from_millis(1_500)) }
+
+fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig {
     let t = temp_repo();
     let repo = t.repo.to_string_lossy().into_owned();
     let model = Arc::new(Counting(AtomicUsize::new(0), Mutex::new(vec![]), Mutex::default()));
@@ -141,6 +149,7 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
         log: Mutex::new(vec![]),
         tail: Mutex::new(vec!["ready".into()]),
         kill_result: Mutex::new(None),
+        tail_reads: AtomicUsize::new(0),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -149,7 +158,7 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
     assistant.set_memory(memory.clone());
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, Duration::from_millis(1_500));
+    let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, task_wait);
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
 }
@@ -340,7 +349,7 @@ fn claude_code_waiting_with_its_permission_mode_in_the_footer_receives_the_task(
 
 #[test]
 fn a_trust_question_never_receives_the_task() {
-    let r = rig();
+    let r = rig_with_wait(Arc::new(workspace::SystemRunner), Duration::from_millis(200));
     let mut screen = claude_ready_screen();
     screen.extend(["Do you trust the files in this folder?".to_string(), "❯ 1. Yes, proceed".into(), "  2. No, exit".into()]);
     *r.host.tail.lock().unwrap() = screen;

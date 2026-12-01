@@ -526,12 +526,16 @@ impl Aether {
         };
         self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
         let started_ms = now_ms();
+        let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false };
+        let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));
         {
             let mut missions = self.missions.lock().unwrap();
-            missions.push(Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false });
+            let mut deliveries = self.mission_deliveries.lock().unwrap();
+            if let Some(track) = &delivery { deliveries.insert(m.id.clone(), track.clone()); }
+            missions.push(mission);
             while missions.len() > MAX_KEPT {
                 let Some(i) = missions.iter().position(|x| x.settled.is_some()) else { break };
-                missions.remove(i);
+                deliveries.remove(&missions.remove(i).request.id);
             }
         }
         // What it was asked and why outlive this run, so the agent can be explained after AETHER restarts. Bookkeeping:
@@ -539,16 +543,15 @@ impl Aether {
         if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        let delivered = Arc::new(AtomicBool::new(false));
-        self.spawn_mission_watch(m.clone(), hosted.clone(), delivered.clone());
+        self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone());
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
-        if m.task.is_empty() {
+        let Some(delivery) = delivery else {
             return Ok(format!(
                 "Creé el worktree {} (rama {}) y lancé {}{} allí {}. No le escribí nada: la tarea se la envías tú; tu árbol y tus terminales no se tocan.",
                 m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch), crate::aether::NO_TASK,
             ));
-        }
-        self.deliver_then(hosted, m.task.clone(), false, Some(Box::new(move || delivered.store(true, Ordering::SeqCst))));
+        };
+        self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         Ok(format!(
             "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
@@ -559,7 +562,7 @@ impl Aether {
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
-    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivered: Arc<AtomicBool>) {
+    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>) {
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
         let epoch = self.mission_epoch.clone();
@@ -635,13 +638,13 @@ impl Aether {
                 }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
                 // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
-                if !delivered.load(Ordering::SeqCst) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
+                if !delivery.as_ref().is_some_and(|d| d.sent()) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
                 let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
                 if v != watch::Settled::Idle { break v; }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
                 let owner = crate::assistant::actions::targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
                 let waiting = owner.is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id))
-                    || crate::aether::looks_like_question(&term.tail(&hosted, 30).unwrap_or_default());
+                    || crate::aether::first_task::asks_now(&m.program, &term.tail(&hosted, 30).unwrap_or_default());
                 if !waiting { break v; }
                 watch.rearm();
                 if !std::mem::replace(&mut told_waiting, true) {

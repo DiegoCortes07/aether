@@ -103,7 +103,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
-        "recommend t", "approve a", "deny a", "interrupt a", "restart a", "forget a", "folders", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+        "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
         "hide a", "unhide a", "hidden",
     ];
     let mut named: Vec<&str> = Vec::new();
