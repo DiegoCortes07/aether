@@ -152,11 +152,59 @@ fn merge_refuses_an_unknown_mission_a_branch_with_nothing_new_and_uncommitted_wo
     // Committed work next to uncommitted work: only committed work is merged, so it waits for the commit.
     commit_file(&tree, "done.txt", "hecho\n");
     std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
-    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 cambio sin commitear (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
+    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
     std::fs::write(tree.join("README.md"), "# cambiado en la misión\n").unwrap();
-    assert!(refused(&r, || merge(&r, "m2")).starts_with("el worktree de la misión tiene 2 cambios sin commitear (README.md, draft.txt)"));
+    assert_eq!(refused(&r, || merge(&r, "m2")), "el worktree de la misión tiene 1 archivo modificado sin commitear (README.md) y 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo");
     assert!(r.audit("aether_merge_mission").is_empty());
     assert_eq!(r.model_calls(), 0);
+}
+
+/// The source repository's `.aether/project.json` lists `.atl` as regenerable, committed before the dispatch.
+fn regenerable_atl(r: &Rig) {
+    std::fs::create_dir_all(r.t.repo.join(".aether")).unwrap();
+    commit_file(&r.t.repo, ".aether/project.json", r#"{ "integrate": { "regenerable": [".atl"] } }"#);
+}
+
+#[test]
+fn merge_and_mission_status_ignore_untracked_files_under_a_regenerable_folder_of_the_project() {
+    let r = rig();
+    regenerable_atl(&r);
+    let (tree, branch, hosted) = dispatched(&r, "m10");
+    stopped(&r, "m10", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    // What a tool hook leaves in every worktree: untracked, never the agent's work.
+    std::fs::create_dir_all(tree.join(".atl")).unwrap();
+    std::fs::write(tree.join(".atl").join("skill-registry.md"), "# registro\n").unwrap();
+    let diff = row(&r, "m10")["diff"].as_str().unwrap().to_owned();
+    assert!(diff.contains("feature.txt") && !diff.contains(".atl"), "a regenerable untracked file is no change of the mission: {diff}");
+    assert!(matches!(merge(&r, "m10"), Direct::Asked(_)), "the tool folder does not block /merge");
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with(&format!("Hecho. Integré la rama {branch} (1 commit)")), "{reply}");
+    assert_eq!(text(&r.t.repo.join("feature.txt")), "nuevo\n");
+    assert!(!r.t.repo.join(".atl").exists(), "tool files never reach the source branch");
+    assert!(tree.join(".atl").join("skill-registry.md").is_file(), "and they stay where the tool left them");
+    assert_eq!(r.audit("aether_merge_mission"), [(true, "ok".to_owned())]);
+    // A regenerable name never hides a tracked change: modified work still waits for its commit.
+    std::fs::write(tree.join("feature.txt"), "cambiado\n").unwrap();
+    commit_file(&tree, "more.txt", "más\n");
+    assert!(refused(&r, || merge(&r, "m10")).starts_with("el worktree de la misión tiene 1 archivo modificado sin commitear (feature.txt);"));
+}
+
+#[test]
+fn merge_does_not_ask_to_commit_an_untracked_file_that_looks_like_a_tools_own() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "m11");
+    stopped(&r, "m11", &hosted);
+    commit_file(&tree, "feature.txt", "nuevo\n");
+    std::fs::create_dir_all(tree.join(".atl")).unwrap();
+    std::fs::write(tree.join(".atl").join("cache.json"), "{}\n").unwrap();
+    let why = refused(&r, || merge(&r, "m11"));
+    assert_eq!(why, "el worktree de la misión tiene 1 archivo sin seguimiento (.atl/cache.json) que parece de una herramienta: no lo commitees en la misión; añade su carpeta a integrate.regenerable de .aether/project.json (o a .git/info/exclude) y vuelve a intentarlo");
+    assert!(!why.contains("haga commit"), "{why}");
+    // Next to the agent's own untracked work, the commit advice is for that work only.
+    std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
+    assert_eq!(refused(&r, || merge(&r, "m11")), "el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo. Además tiene 1 archivo sin seguimiento (.atl/cache.json) que parece de una herramienta: no lo commitees en la misión; añade su carpeta a integrate.regenerable de .aether/project.json (o a .git/info/exclude)");
+    assert!(r.audit("aether_merge_mission").is_empty());
 }
 
 #[test]
@@ -215,7 +263,7 @@ fn a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_sa
     std::fs::write(tree.join("draft.txt"), "a medias\n").unwrap();
     let before = snapshot(&r.t.repo);
     let reply = r.aether.say("sí").unwrap().reply;
-    assert!(reply.starts_with("No pude hacerlo: el worktree de la misión tiene 1 cambio sin commitear (draft.txt)") && reply.ends_with("; no integré nada"), "{reply}");
+    assert!(reply.starts_with("No pude hacerlo: el worktree de la misión tiene 1 archivo sin seguimiento (draft.txt)") && reply.ends_with("; no integré nada"), "{reply}");
     assert_eq!(snapshot(&r.t.repo), before);
     // The check comes before the audit row: a yes that the check stops ran nothing and left no row, like any refusal,
     // and the chat's tool line says it failed.

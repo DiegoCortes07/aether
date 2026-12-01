@@ -21,6 +21,12 @@ const NAMED: usize = 6;
 const DETAIL: usize = 400;
 /// Folders whose ignored content a build or an install makes again (at any depth): deleting them loses no work.
 const REGENERABLE: [&str; 7] = ["target", "node_modules", "dist", "build", ".venv", "__pycache__", ".next"];
+/// Folders and files agent programs, editors and hooks write by themselves in any checkout. Untracked, they are a tool's
+/// own and never the agent's work: a refusal never asks to commit them.
+const TOOL_FOLDERS: [&str; 14] = [
+    ".atl", ".codegraph", ".claude", ".codex", ".gemini", ".agy", ".antigravity", ".agents", ".pi", ".serena", ".cursor", ".vscode", ".idea", ".aider.tags.cache.v4",
+];
+const TOOL_FILES: [&str; 3] = ["Thumbs.db", "desktop.ini", ".DS_Store"];
 /// What git leaves while an operation waits to be finished.
 const IN_PROGRESS: [(&str, &str); 5] = [
     ("MERGE_HEAD", "una integración (merge)"), ("CHERRY_PICK_HEAD", "un cherry-pick"), ("REVERT_HEAD", "un revert"),
@@ -99,6 +105,79 @@ fn changed(runner: &dyn Runner, dir: &Path, untracked: bool) -> Result<Vec<Strin
     }
 }
 
+/// The uncommitted paths of a mission's worktree, said apart: tracked files changed (`modified`) and files git does not
+/// track (`untracked`). Untracked files under a folder the project lists in `integrate.regenerable` (`extra`) are left
+/// out: a tool or a build makes them again, and they are never the mission's work.
+fn worktree_changes(runner: &dyn Runner, dir: &Path, extra: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let out = match git(runner, dir, &["status", "--porcelain", "--untracked-files=all"]) {
+        Ok((0, out)) => out,
+        _ => return Err(format!("{NO_ANSWER} al leer el estado de {}", dir.to_string_lossy())),
+    };
+    let (mut modified, mut untracked) = (Vec::new(), Vec::new());
+    for line in lines(&out) {
+        match line.strip_prefix("?? ") {
+            Some(path) if listed_regenerable(path.trim(), extra) => {}
+            Some(path) => untracked.push(path.trim().to_owned()),
+            None => modified.push(line.get(3..).unwrap_or(line).trim().to_owned()),
+        }
+    }
+    Ok((modified, untracked))
+}
+
+/// The project's own regenerable folders (`integrate.regenerable` of `.aether/project.json` in `repo`, the checkout
+/// the mission came from). A missing or unreadable file lists none.
+pub(crate) fn project_regenerable(repo: &Path) -> Vec<String> {
+    aether_worktrees::config::load(repo).map(|c| c.regenerable).unwrap_or_default()
+}
+
+/// Whether `path` (relative, `/`-separated) lies inside a folder of `extra`, judged the way `aether-worktrees integrate`
+/// does: an entry without `/` names a folder at any depth, one with `/` a folder by its relative path; only the folders
+/// above a file count, never its own name.
+pub(crate) fn listed_regenerable(path: &str, extra: &[String]) -> bool {
+    let path = path.trim_end_matches('/');
+    let folders: Vec<&str> = path.rsplit_once('/').map_or_else(Vec::new, |(dirs, _)| dirs.split('/').collect());
+    let joined = folders.join("/");
+    extra.iter().map(|e| e.trim_matches('/')).filter(|e| !e.is_empty()).any(|entry| {
+        if entry.contains('/') { joined == entry || joined.starts_with(&format!("{entry}/")) } else { folders.contains(&entry) }
+    })
+}
+
+/// Whether an untracked `path` looks like a tool's own file (`TOOL_FOLDERS`, `TOOL_FILES`) rather than the agent's work.
+fn looks_like_tool(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or(path);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    (path.contains('/') && TOOL_FOLDERS.contains(&first)) || TOOL_FILES.contains(&name)
+}
+
+fn files_word(n: usize) -> String { if n == 1 { "1 archivo".into() } else { format!("{n} archivos") } }
+
+/// Why uncommitted work keeps a mission from merging, or `None` when there is none. Tracked changes and untracked files
+/// are said apart; only the agent's own work is something to commit, never a tool's files (`looks_like_tool`).
+fn uncommitted_refusal(modified: &[String], untracked: &[String]) -> Option<String> {
+    let (tools, own): (Vec<String>, Vec<String>) = untracked.iter().cloned().partition(|p| looks_like_tool(p));
+    let mut work = Vec::new();
+    if !modified.is_empty() {
+        let changed = if modified.len() == 1 { "modificado" } else { "modificados" };
+        work.push(format!("{} {changed} sin commitear ({})", files_word(modified.len()), named(modified)));
+    }
+    if !own.is_empty() { work.push(format!("{} sin seguimiento ({})", files_word(own.len()), named(&own))); }
+    let tooling = (!tools.is_empty()).then(|| {
+        let (seems, them, folder) = if tools.len() == 1 { ("parece de una herramienta", "lo", "su carpeta") } else { ("parecen de herramientas", "los", "sus carpetas") };
+        format!(
+            "{} sin seguimiento ({}) que {seems}: no {them} commitees en la misión; añade {folder} a integrate.regenerable de .aether/project.json (o a .git/info/exclude)",
+            files_word(tools.len()), named(&tools),
+        )
+    });
+    match (work.is_empty(), tooling) {
+        (true, None) => None,
+        (true, Some(tooling)) => Some(format!("el worktree de la misión tiene {tooling} y vuelve a intentarlo")),
+        (false, tooling) => Some(format!(
+            "el worktree de la misión tiene {}; solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo{}",
+            work.join(" y "), tooling.map(|t| format!(". Además tiene {t}")).unwrap_or_default(),
+        )),
+    }
+}
+
 /// The paths of `dir` git ignores: a folder whose whole content is ignored by one pattern is listed once (`target/`),
 /// never file by file (`--ignored=matching`), so a build folder stays one bounded line.
 fn ignored(runner: &dyn Runner, dir: &Path) -> Result<Vec<String>, String> {
@@ -174,12 +253,9 @@ pub(crate) fn merge_facts(runner: &dyn Runner, plan: &Plan) -> Result<MergeFacts
         "no sé de qué rama salió esta misión: tu repositorio no estaba en ninguna rama (HEAD suelto) cuando se despachó; intégrala tú con git".to_owned()
     })?;
     worktree::registered(runner, plan).map_err(|_| format!("{NOT_OWN}; no integro nada"))?;
-    let dirty = changed(runner, &plan.path, true)?;
-    if !dirty.is_empty() {
-        return Err(format!(
-            "el worktree de la misión tiene {} sin commitear ({}); solo se integra lo commiteado: pídele al agente que haga commit (/send <agente> haz commit de tus cambios) y vuelve a intentarlo",
-            changes_word(dirty.len()), named(&dirty),
-        ));
+    let (modified, untracked) = worktree_changes(runner, &plan.path, &project_regenerable(&plan.repo))?;
+    if let Some(why) = uncommitted_refusal(&modified, &untracked) {
+        return Err(why);
     }
     if let Some(what) = in_progress(runner, &plan.repo)? {
         return Err(format!("tu repositorio tiene {what} a medias: termina esa operación o abórtala y vuelve a intentarlo"));

@@ -226,10 +226,14 @@ impl Aether {
     }
 }
 
-/// The mission's changes now, read inside its worktree.
+/// The mission's changes now, read inside its worktree. Untracked files under a folder the project lists in
+/// `integrate.regenerable` are a tool's or a build's, never the mission's work, so they are left out (as `/merge` does).
 fn read_changes(plan: &worktree::Plan) -> Result<diff::MissionDiff, String> {
     let stop = AtomicBool::new(false);
-    diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)
+    let mut read = diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)?;
+    let extra = super::integrate::project_regenerable(&plan.repo);
+    read.uncommitted.retain(|(path, status)| !(status == "?" && super::integrate::listed_regenerable(path, &extra)));
+    Ok(read)
 }
 
 /// The mission's changes now as one sentence, and whether it has none at all (no commit and no diff since its base).
