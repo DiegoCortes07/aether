@@ -60,6 +60,15 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
     }
     match engine.direct(&call).map_err(|why| refusal(&why, name))? {
         Ran::Answer(answer) => match &command {
+            Direct::Integrator => {
+                let value: serde_json::Value = serde_json::from_str(&answer).map_err(|_| "No pude leer el estado del integrador.".to_owned())?;
+                let body = value["body"].as_str().unwrap_or_default().to_owned();
+                Ok(Finished { output: Some(("Integrador".into(), body)), ..Finished::default() })
+            }
+            Direct::IntegratorPrompt { .. } => {
+                let session = serde_json::from_str(&answer).map_err(|_| "No pude leer la terminal del aviso.".to_owned())?;
+                Ok(Finished { note: Some("Abriendo el aviso del integrador; la respuesta la das tú.".into()), request: Some(Request::OpenIntegratorPrompt(Box::new(session))), ..Finished::default() })
+            }
             Direct::Profile { name: Some(chosen) } => {
                 let note = format!("Perfil de /new gentle-shell en esta sesión: {chosen} (no se guarda).");
                 Ok(Finished { note: Some(note), effect: Some(Effect::Profile(chosen.clone())), ..Finished::default() })

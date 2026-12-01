@@ -266,6 +266,34 @@ fn background_host_snapshot_reaches_board_without_feed_and_respects_hidden_choic
 }
 
 #[test]
+fn integrator_is_outside_the_radar_and_session_totals_even_with_a_host_and_feed_row() {
+    let store = crate::store::EventStore::new(10);
+    let memory = crate::persistence::Memory::open_in_memory().unwrap();
+    let hidden = store.hidden();
+    memory.attach_hidden(&hidden);
+    memory.mark_integrator_folder("C:/work/resolve-internal", 1).unwrap();
+    let session = |id: &str, cwd: &str| SessionInfo {
+        id: id.into(), program: "claude".into(), title: id.into(), cwd: cwd.into(), linked_session_id: Some(id.into()),
+        started_ms: 10, alive: true, exit_code: None, idle_ms: None, agents: vec![],
+    };
+    let visible = session("normal", "C:/work/repo");
+    let internal = session("internal", "C:/work/resolve-internal");
+    for s in [&visible, &internal] {
+        let mut event = crate::model::AgentEvent::new(crate::model::Agent::Claude, &s.id, 20, crate::model::Kind::Prompt);
+        event.project = Some(s.cwd.clone());
+        store.push(event);
+    }
+    let (terminals, _) = with_link(FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![visible, internal])), ..Default::default() });
+    let observation = HostObservation::start(Arc::new(terminals), hidden);
+    let mut board = crate::tui::Board { events: store.snapshot(), coverage: Some(crate::tui::Coverage::Live), ..Default::default() };
+    board.sync_hosted(observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1.unwrap(), 100);
+    assert_eq!(board.radar_ids(), ["normal"]);
+    assert_eq!(board.content().unwrap().stats.sessions, 1);
+    assert_eq!(board.content().unwrap().stats.working, 1);
+    assert!(memory.hidden_agents().is_empty(), "internal is not a user visibility flag");
+}
+
+#[test]
 fn listing_with_no_host_running_is_empty_and_never_asks_the_host() {
     let (terminals, calls) = with_link(FakeLink::default());
     assert!(terminals.list().unwrap().is_empty());

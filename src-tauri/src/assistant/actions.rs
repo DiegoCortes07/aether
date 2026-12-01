@@ -183,6 +183,31 @@ pub struct Target {
 
 fn safe_id(id: &str) -> bool { !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) }
 
+impl super::Assistant {
+    pub(crate) fn hide_integrator_folder(&self, path: &str) { self.store.hidden().suppress_integrator(path); }
+
+    pub(crate) fn internal_folder(&self, path: &str) -> bool { self.store.hidden().internal_folder(path) }
+
+    pub(crate) fn internal_terminal(&self, session: &SessionInfo) -> bool {
+        self.store.hidden().internal_terminal(session) || self.memory().is_some_and(|m| m.internal_terminal(session))
+    }
+
+    /// Worker access to its own observed events even though ordinary views exclude these sessions.
+    pub(crate) fn integrator_events(&self, path: &str) -> Vec<crate::model::AgentEvent> {
+        if !self.internal_folder(path) { return vec![]; }
+        let folder = super::norm(path.trim_start_matches(r"\\?\"));
+        let mut events = vec![];
+        let mut cursor = None;
+        for _ in 0..32 {
+            let Ok(page) = self.store.read_page(cursor.as_ref(), crate::store::MAX_EVENT_PAGE_SIZE) else { break };
+            events.extend(page.events.into_iter().map(|row| row.event).filter(|e| e.project.as_deref().is_some_and(|cwd| super::norm(cwd.trim_start_matches(r"\\?\")) == folder)));
+            if page.next == page.highwater { break; }
+            cursor = Some(page.next);
+        }
+        events
+    }
+}
+
 /// The live terminals an action may point at, in a stable order.
 pub fn targets(list: &[SessionInfo]) -> Vec<Target> {
     let mut sorted: Vec<&SessionInfo> = list.iter().filter(|s| s.alive && safe_id(&s.id)).collect();

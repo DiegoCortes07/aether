@@ -1490,6 +1490,13 @@ where
                 }
                 changed = true;
             }
+            chat::Request::OpenIntegratorPrompt(target) => {
+                // Only the typed command's observed permission gate can build this request. Never add it to radar.
+                open_pane(terminal, &target, attached, leaving, host)?;
+                *selection = None;
+                state.focus = Focus::Navigation;
+                changed = true;
+            }
             // A bell the terminal does not take is not worth stopping for: the next frame reports a broken terminal.
             chat::Request::Bell => drop(terminal.backend_mut().ring()),
             chat::Request::Copy(text) => {

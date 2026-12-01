@@ -69,6 +69,206 @@ fn text(path: &Path) -> String { std::fs::read_to_string(path).unwrap().replace(
 
 fn merge(r: &Rig, mission: &str) -> Direct { r.direct("merge_mission", serde_json::json!({ "mission": mission })) }
 fn discard(r: &Rig, mission: &str) -> Direct { r.direct("discard_mission", serde_json::json!({ "mission": mission })) }
+fn resolve(r: &Rig, mission: &str) -> Direct { r.direct("resolve_mission", serde_json::json!({ "mission": mission })) }
+
+#[test]
+fn resolve_refuses_missing_and_nonconflicting_missions_without_a_card() {
+    let r = rig();
+    let (tree, _, host) = dispatched(&r, "clean");
+    stopped(&r, "clean", &host);
+    commit_file(&tree, "README.md", "# clean\n");
+    assert_eq!(refused(&r, || resolve(&r, "missing")), "no hay ninguna misión «missing» en esta sesión; /missions las lista");
+    assert!(refused(&r, || resolve(&r, "clean")).contains("no hay conflictos"));
+    assert!(r.audit("aether_resolve_mission").is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ResolutionCase { Both, SilentDrop, DeclaredDrop, Markers, WrongParents }
+
+fn resolve_case(case: ResolutionCase) {
+    use ResolutionCase::*;
+    let keep_both = matches!(case, Both | DeclaredDrop);
+    let r = rig();
+    std::fs::create_dir(r.t.repo.join(".aether")).unwrap();
+    commit_file(&r.t.repo, ".aether/project.json", r#"{"verify":{"full":[{"run":"git diff --cached --check"}]}}"#);
+    if case == Markers { commit_file(&r.t.repo, ".gitattributes", "README.md conflict-marker-size=4\n"); }
+    let (alpha, _, a) = dispatched(&r, "alpha");
+    let (beta, _, b) = dispatched(&r, "beta");
+    stopped(&r, "alpha", &a);
+    stopped(&r, "beta", &b);
+    commit_file(&alpha, "README.md", "# alpha\n");
+    commit_file(&beta, "README.md", "# beta\n");
+    assert!(matches!(merge(&r, "alpha"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
+    let before = snapshot(&r.t.repo);
+    let original = git(&beta, &["rev-parse", "HEAD"]);
+    assert!(matches!(merge(&r, "beta"), Direct::Asked(_)));
+    let reply = r.aether.say("sí").unwrap().reply;
+    let offer = reply.contains("/resolve beta");
+    assert_eq!(snapshot(&r.t.repo), before);
+    *r.host.on_submit.lock().unwrap() = Some(Box::new(move |_, tree| {
+        assert!(text(&tree.join("README.md")).contains("<<<<"));
+        if case == WrongParents { git(tree, &["merge", "--abort"]); }
+        let resolved = match case { Both | WrongParents => "# alpha\n# beta\n", SilentDrop | DeclaredDrop => "# beta\n", Markers => "<<<< HEAD\n# beta\n====\n# alpha\n>>>> base\n" };
+        std::fs::write(tree.join("README.md"), resolved).unwrap();
+        git(tree, &["add", "README.md"]);
+        if case != Markers { assert_eq!(git(tree, &["diff", "--cached", "--check"]), ""); }
+        if case == DeclaredDrop {
+            git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md"]);
+        } else { git(tree, &["commit", "-q", "-m", "resuelve"]); }
+    }));
+    let result = resolve(&r, "beta");
+    assert!(matches!(&result, Direct::Asked(_)), "{result:?}");
+    assert!(offer, "{reply}");
+    let what = card(&r);
+    for expected in ["README.md", "# alpha", "# beta", "conserva la intención de ambos lados", ".aether/project.json"] {
+        assert!(what.contains(expected), "missing {expected}: {what}");
+    }
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert!(r.audit("aether_resolve_mission").is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("segundo plano"), "{reply}");
+    let result = || r.events.lock().unwrap().iter().find_map(|e| match e {
+        AetherEvent::IntegratorResult { text } if text.starts_with("Integrador «beta»:") => Some(text.clone()),
+        _ => None,
+    });
+    assert!(wait_for_integrator_test(|| result().is_some()), "no final integrator report");
+    let result = result().unwrap();
+    assert!(result.contains("README.md"), "{result}");
+    assert_eq!(git(&r.t.repo, &["rev-parse", "HEAD"]), before[0]);
+    assert_eq!(git(&beta, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git(&beta, &["status", "--porcelain"]), "");
+    assert_eq!(git(&r.t.repo, &["status", "--porcelain"]), before[1]);
+    assert_eq!(r.audit("aether_merge_mission"), [(true, "failed".into()), (true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_mission"), [(true, if keep_both { "ok" } else { "failed" }.into())]);
+    if keep_both {
+        assert!(result.contains("/merge resolve-beta"), "{result}");
+        assert_eq!(row(&r, "beta")["resolution"], "resolve-beta");
+        assert_eq!(row(&r, "resolve-beta")["resolves"], "beta");
+        assert!(matches!(merge(&r, "resolve-beta"), Direct::Asked(_)));
+        assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
+        let expected = if case == DeclaredDrop { "# beta\n" } else { "# alpha\n# beta\n" };
+        assert_eq!(text(&r.t.repo.join("README.md")), expected);
+    } else {
+        let reason = match case { Markers => "marcadores de conflicto", WrongParents => "sus padres no son exactamente", _ => "faltan líneas" };
+        assert!(result.contains(reason) && !result.contains("/merge"), "{result}");
+        assert!(matches!(merge(&r, "resolve-beta"), Direct::Refused(_)));
+    }
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn resolve_conflicting_missions_and_merge_verified_resolution() { resolve_case(ResolutionCase::Both); }
+
+#[test]
+fn resolve_rejects_a_silent_loss_of_one_side() { resolve_case(ResolutionCase::SilentDrop); }
+
+#[test]
+fn resolve_accepts_an_explicitly_declared_side() { resolve_case(ResolutionCase::DeclaredDrop); }
+
+#[test]
+fn resolve_rejects_even_custom_width_conflict_markers() { resolve_case(ResolutionCase::Markers); }
+
+#[test]
+fn resolve_rejects_the_wrong_commit_parents_even_when_all_lines_are_present() { resolve_case(ResolutionCase::WrongParents); }
+
+// The Windows full suite can have dozens of concurrent Git processes; this wait is for the verified outcome, not a UI deadline.
+fn wait_for_integrator_test(f: impl Fn() -> bool) -> bool {
+    (0..1_600).any(|_| {
+        if f() { return true; }
+        std::thread::sleep(Duration::from_millis(25));
+        false
+    })
+}
+
+fn active_integrator(screen: Option<Vec<String>>) -> (Rig, std::path::PathBuf, crate::terminal::protocol::SessionInfo) {
+    let r = rig();
+    r.memory.attach_hidden(&r.store.hidden());
+    *r.aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 120_000, max_ms: 180_000 };
+    let (tree, _, host) = dispatched(&r, "beta");
+    stopped(&r, "beta", &host);
+    commit_file(&tree, "README.md", "# beta\n");
+    commit_file(&r.t.repo, "README.md", "# alpha\n");
+    let (other, _, _) = dispatched(&r, "other");
+    assert!(other.exists());
+    if let Some(screen) = screen { *r.host.tail.lock().unwrap() = screen; }
+    assert!(matches!(resolve(&r, "beta"), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.contains("segundo plano"));
+    let terminal = || r.host.sessions.lock().unwrap().iter().find(|s| std::path::Path::new(&s.cwd).ends_with("resolve-beta")).cloned();
+    assert!(wait_for_integrator_test(|| terminal().is_some()));
+    let session = terminal().unwrap();
+    let mut event = AgentEvent::new(Agent::Claude, "internal-beta", crate::collector::now_ms(), Kind::Prompt);
+    event.project = Some(session.cwd.clone());
+    r.store.push(event);
+    (r, tree, session)
+}
+
+#[test]
+fn resolve_internal_agent_is_not_counted_or_targetable() {
+    let (r, _, s) = active_integrator(None);
+    let Direct::Answer(answer) = r.direct("terminal_agents", serde_json::json!({})) else { panic!("/agents") };
+    assert!(!answer.contains(&s.cwd) && !answer.contains(&format!("t-{}", s.id)), "{answer}");
+    assert!(crate::assistant::session_rows(&r.store.snapshot()).iter().all(|row| row.id != "internal-beta"));
+    assert!(r.aether.resolve_terminal(&s.id).is_err());
+    assert!(matches!(r.direct("message_agent", serde_json::json!({"target":s.id,"text":"hola"})), Direct::Refused(_)));
+    r.aether.stop_all();
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into())]);
+}
+
+#[test]
+fn resolve_waits_at_trust_without_writing_and_respects_capacity() {
+    let (r, _, s) = active_integrator(Some(vec!["sk-proj-abcdefghijklmnop1234".into(), "Do you trust the files in this folder?".into(), "1. Yes, proceed".into()]));
+    let status = || match r.direct("integrator_status", serde_json::json!({})) { Direct::Answer(text) => text, other => panic!("{other:?}") };
+    assert!(wait_for(|| status().contains("necesita tu respuesta")));
+    let status = status();
+    assert!(status.contains("/integrator-prompt") && status.contains("Do you trust") && !status.contains("abcdefghijklmnop1234"), "{status}");
+    assert!(matches!(r.direct("integrator_prompt", serde_json::json!({"mission":"beta"})), Direct::Answer(a) if a.contains(&s.id)));
+    assert!(!r.writes().iter().any(|w| w.starts_with(&format!("{}:", s.id))));
+    assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "at-limit" })), Direct::Answer(_)));
+    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "over-limit" }))).contains("3 misiones en marcha"));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+}
+
+#[test]
+fn resolve_running_status_keeps_chat_free_has_one_card_and_stops_without_touching_either_branch() {
+    let (r, tree, s) = active_integrator(None);
+    let state = |dir: &Path| (git(dir, &["rev-parse", "HEAD"]), git(dir, &["status", "--porcelain"]));
+    let (main, original) = (state(&r.t.repo), state(&tree));
+    assert!(matches!(r.direct("mission_status", serde_json::json!({})), Direct::Answer(a) if a.contains("\"slug\":\"other\"")));
+    r.model.2.lock().unwrap().push_back(r#"{"say":"El integrador está resolviendo; la misión other sigue en marcha."}"#.into());
+    assert!(r.aether.say("¿qué tal todo?").unwrap().reply.contains("other sigue"));
+    assert!(r.model.1.lock().unwrap().last().is_some_and(|p| p.contains("resolviendo") && p.contains("other")));
+    let Direct::Answer(status) = r.direct("integrator_status", serde_json::json!({})) else { panic!("/integrador") };
+    assert!(status.contains("resolviendo") && status.contains("README.md"));
+    let owner = crate::terminal::protocol::native_launch_owner(&s).unwrap();
+    assert!(wait_for(|| r.writes().iter().any(|w| w == &format!("{}:\r", s.id))), "task submitted");
+    let mut verifying = AgentEvent::new(Agent::Claude, owner.session_id, crate::collector::now_ms(), Kind::ToolStart);
+    verifying.tool = Some("Bash".into());
+    verifying.detail = Some("aether-worktrees verify".into());
+    verifying.project = Some(s.cwd.clone());
+    verifying.model = Some("fixture-model".into());
+    r.store.push(verifying);
+    assert!(wait_for(|| matches!(r.direct("integrator_status", serde_json::json!({})), Direct::Answer(a) if a.contains("verificando") && a.contains("fixture-model"))));
+    assert!(matches!(r.direct("stop_integrator", serde_json::json!({"mission":"beta"})), Direct::Asked(_)));
+    assert!(!r.writes().contains(&format!("kill {}", s.id)), "no stop before the yes");
+    assert!(r.aether.say("sí").unwrap().reply.contains("detener"));
+    assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
+    let cards = || r.events.lock().unwrap().iter().map(|e| serde_json::to_value(e).unwrap()).filter(|e| e["type"] == "integrator").collect::<Vec<_>>();
+    assert!(wait_for(|| cards().last().is_some_and(|c| c["phase"] == "detenido")));
+    let updates = cards();
+    assert!(updates.len() >= 3 && updates.iter().all(|c| c["id"] == updates[0]["id"]));
+    assert_eq!(updates[0]["phase"], "preparando worktree");
+    assert!(updates.iter().any(|c| c["phase"] == "resolviendo"));
+    assert!(wait_for(|| r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::IntegratorResult { text } if text.starts_with("Integrador «beta»:"))).count() == 1));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say{text,..} if text.starts_with("Integrador «beta»:"))));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_end"), [(false, "stopped".into())]);
+    assert_eq!((state(&r.t.repo), state(&tree)), (main, original));
+}
 
 /// A refusal that asked nothing and changed nothing: its sentence.
 fn refused(r: &Rig, run: impl Fn() -> Direct) -> String {
@@ -479,7 +679,7 @@ fn a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was() 
     assert!(matches!(merge(&r, "m5"), Direct::Asked(_)));
     let before = snapshot(&r.t.repo);
     let reply = r.aether.say("sí").unwrap().reply;
-    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge");
+    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge; o usa /resolve m5 para lanzar un integrador de Aether");
     assert_eq!(snapshot(&r.t.repo), before, "the same commit, status, branches and worktrees");
     assert!(!r.t.repo.join(".git").join("MERGE_HEAD").exists(), "no merge is left half done");
     assert_eq!(text(&r.t.repo.join("README.md")), "# del usuario\n");

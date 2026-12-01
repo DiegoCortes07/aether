@@ -102,9 +102,9 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 #[test]
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
-        "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "discard m",
+        "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
-        "hide a", "unhide a", "hidden",
+        "hide a", "unhide a", "hidden", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
     let mut named: Vec<&str> = Vec::new();
     for line in samples {
@@ -126,6 +126,7 @@ fn merge_and_discard_name_one_mission_and_call_their_typed_only_tools() {
     }
     let call = |d: Direct| d.call(Some("C:/radar")).map(|c| (c.tool, c.args));
     assert_eq!(call(ok("merge m1")), Some(("merge_mission".into(), json!({"mission": "m1"}))), "the mission, never the radar's folder");
+    assert_eq!(call(ok("resolve m1")), Some(("resolve_mission".into(), json!({"mission": "m1"}))));
     assert_eq!(call(ok("discard m1")), Some(("discard_mission".into(), json!({"mission": "m1"}))));
     assert!(!ok("merge m1").takes_profile() && !ok("discard m1").takes_profile());
     assert_eq!((ok("merge m1").name(), ok("discard m1").name()), ("merge", "discard"));

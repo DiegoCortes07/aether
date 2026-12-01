@@ -3401,6 +3401,7 @@ later `@` word, shows it again. With nothing to mention there is no popup and En
 
 - The radar's hosted terminals: `@t-<id>`, found by the start of their ref or id, or of the name `/alias` gave them on
   this computer; the row says «terminal «<nombre>» · <programa> · <carpeta>».
+- Conflict resolution (`/resolve <misión>`) runs separately from the chat. One card updates in place with the mission, conflicting files, program/model, elapsed time and the observed phase. The final result is a separate message. An integrator’s session and terminal do not appear in the normal radar, agent list, filter or counters. `/integrador` shows its status and masked tail; the card offers `/integrator-prompt <id>` only when it needs your response. `/stop-integrator <misión|id>` and «parar todo» stop it without changing your branch or the mission’s original branch.
 - The missions of this run: their slug, the word `/diff`, `/merge` and `/discard` already take (read from the name of
   the mission's worktree, `<repo>-worktrees/<slug>`; a name that is no slug is not offered); «misión · <repo>».
 - The files of the radar-selected session's project folder, else of the selected hosted terminal's folder (the first

@@ -41,10 +41,12 @@ impl Provider for Counting {
     }
 }
 
+type OnSubmit = Box<dyn Fn(&str, &std::path::Path) + Send>;
+
 /// A host whose terminals are what the test says; writes, kills and starts are logged, never run.
 struct Host {
     sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
-    kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize,
+    kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize, on_submit: Mutex<Option<OnSubmit>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
@@ -58,7 +60,16 @@ impl Terminals for Host {
     fn write_guarded(&self, id: &str, bytes: &[u8], _: &ExpectedOwner) -> Result<(), TermError> {
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
         // An agent's input shows what is typed into it.
-        if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
+        if bytes != b"\r" {
+            self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+        } else if let Some(hook) = self.on_submit.lock().unwrap().as_ref() {
+            let session = self.sessions.lock().unwrap().iter().find(|s| s.id == id).unwrap().clone();
+            hook(id, std::path::Path::new(&session.cwd));
+            let mut sessions = self.sessions.lock().unwrap();
+            let s = sessions.iter_mut().find(|s| s.id == id).unwrap();
+            s.alive = false;
+            s.exit_code = Some(0);
+        }
         Ok(())
     }
     fn kill(&self, id: &str) -> Result<(), TermError> {
@@ -150,6 +161,7 @@ fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig
         tail: Mutex::new(vec!["ready".into()]),
         kill_result: Mutex::new(None),
         tail_reads: AtomicUsize::new(0),
+        on_submit: Mutex::new(None),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -159,6 +171,7 @@ fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), runner, task_wait);
+    aether.attach();
     *aether.settle.lock().unwrap() = Settle { active_ms: 40, idle_ms: 200, max_ms: 2_000 };
     Rig { aether, host, memory, model, store, events, t }
 }

@@ -184,6 +184,9 @@ impl Aether {
     pub(in crate::aether) fn resolve_agent(&self, raw: &str, list: &[SessionInfo]) -> Result<String, String> {
         let raw = raw.trim();
         if raw.is_empty() { return Err("falta decir a qué agente (su ref t-..., el id de su terminal, o el id o nombre corto de su misión); consúltalos con terminal_agents".into()); }
+        if list.iter().any(|s| s.id == raw.strip_prefix("t-").unwrap_or(raw) && self.assistant.internal_terminal(s)) {
+            return Err("esa terminal pertenece a un integrador de Aether; consulta /integrador".into());
+        }
         if raw.starts_with("t-") { return Ok(raw.to_owned()); }
         let mission = self.missions.lock().unwrap().iter().rev().find(|m| m.request.id == raw || m.request.plan.slug == raw).cloned();
         if let Some(m) = mission {
@@ -202,7 +205,8 @@ impl Aether {
         const TOOL: &str = "terminal_agents";
         self.state("investigando");
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar: el host de terminales no está activo; ábrelo desde Radar y vuelve a preguntar") };
-        let list = match term.list() { Ok(l) => l, Err(e) => return self.refuse(TOOL, &format!("no pude consultar las terminales: {}; reinicia Radar e inténtalo de nuevo", clean(&e.message, 120))) };
+        let mut list = match term.list() { Ok(l) => l, Err(e) => return self.refuse(TOOL, &format!("no pude consultar las terminales: {}; reinicia Radar e inténtalo de nuevo", clean(&e.message, 120))) };
+        list.retain(|s| !self.assistant.internal_terminal(s));
         let wanted = [call.text("target"), call.text("mission")].into_iter().find(|t| !t.trim().is_empty());
         let lines = call.args.get("lines").and_then(|v| v.as_u64()).map_or(DEFAULT_LINES, |n| (n as usize).clamp(1, MAX_LINES));
         let selected = match wanted.as_deref().map(|w| self.resolve_selected(w, &list)).transpose() { Ok(s) => s, Err(why) => return self.refuse(TOOL, &why) };

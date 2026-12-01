@@ -16,9 +16,9 @@ fn the_table_is_well_formed() {
     assert_eq!(
         seen,
         [
-            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+            "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "theme", "keys", "clear",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "planet", "integrador", "stop-integrator", "integrator-prompt", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -248,8 +248,8 @@ fn forget_follows_restart_alias_follows_alerts_and_clear_stays_last() {
 }
 
 /// The names of the table before terminal-manager T5b, in their order.
-const BEFORE_T5B: [&str; 46] = [
-    "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "discard", "recommend",
+const BEFORE_T5B: [&str; 47] = [
+    "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
     "approve", "deny", "interrupt", "restart", "forget", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
     "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "cost", "usage", "theme", "keys", "clear",
 ];

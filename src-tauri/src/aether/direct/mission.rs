@@ -174,7 +174,7 @@ impl DiscardOp {
 
 impl Aether {
     /// The newest mission of this run with that id or slug.
-    fn mission_named(&self, raw: &str) -> Result<Mission, String> {
+    pub(in crate::aether) fn mission_named(&self, raw: &str) -> Result<Mission, String> {
         let raw = raw.trim();
         if raw.is_empty() {
             return Err("falta decir qué misión: su id o su slug; /missions las lista".into());
@@ -215,6 +215,9 @@ impl Aether {
             return self.refuse(MERGE, &format!("{why}; no integro nada"));
         }
         let facts = match integrate::merge_facts(&*self.runner, &m.request.plan) { Ok(f) => f, Err(why) => return self.refuse(MERGE, &why) };
+        if self.integrators.changed(&m.request.id, &facts.tip) {
+            return self.refuse(MERGE, "la rama de resolución cambió desde la comprobación de Aether; no integro un commit sin comprobar");
+        }
         let op = MergeOp { id: m.request.id.clone(), slug: m.request.plan.slug.clone(), plan: m.request.plan.clone(), facts, alive: self.mission_alive(&m), hosted: m.hosted.clone() };
         self.ask_op(Op::MergeMission(Box::new(op)), vec![])
     }

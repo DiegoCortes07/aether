@@ -103,6 +103,10 @@ pub enum AetherEvent {
     /// reposo | escuchando | pensando | investigando | hablando | actuando | esperando | peligro | parado
     State { state: &'static str },
     Say { text: String, #[serde(rename = "final")] is_final: bool },
+    /// One background integrator card, replaced by its stable id even while another turn runs.
+    Integrator { id: String, title: String, body: String, phase: &'static str },
+    /// A separate final message cannot consume the draft of a concurrent chat turn.
+    IntegratorResult { text: String },
     /// Live incremental text chunk from a streaming provider while AETHER is generating `Say`.
     SayDelta { text: String },
     /// The alternatives the final `Say` just before it leaves to the user (chat-decision-selector S1b): one to three
@@ -239,6 +243,8 @@ enum Op {
     IntegrateWorktrees(Box<worktree_tools::IntegrateOp>),
     /// Launch an isolated agent in a dedicated resolution worktree to resolve real merge conflicts, always after confirmation.
     ResolveConflicts(Box<worktree_tools::ResolveConflictsOp>),
+    ResolveMission(Box<resolve::Request>),
+    StopIntegrator(Box<resolve::StopRequest>),
     /// Register a pre-authorized deferred integration for a concrete batch of missions, always after confirmation.
     ScheduleIntegration(Box<deferred_integrate::DeferredIntegration>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
@@ -268,6 +274,8 @@ impl Op {
             Op::Publish(_) => "aether_git_publish",
             Op::IntegrateWorktrees(_) => "aether_worktrees_integrate",
             Op::ResolveConflicts(_) => "aether_resolve_conflicts",
+            Op::ResolveMission(_) => resolve::AUDIT,
+            Op::StopIntegrator(_) => resolve::STOP_AUDIT,
             Op::ScheduleIntegration(_) => "aether_schedule_integration",
             Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
             Op::DeleteAgent(_) => "aether_delete_agent",
@@ -287,6 +295,8 @@ impl Op {
             Op::Publish(p) => p.target(),
             Op::IntegrateWorktrees(w) => w.target(),
             Op::ResolveConflicts(r) => r.target(),
+            Op::ResolveMission(r) => r.target(),
+            Op::StopIntegrator(r) => r.target(),
             Op::ScheduleIntegration(s) => s.target(),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
@@ -299,10 +309,10 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
-    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_)) }
+    fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_) | Op::ResolveMission(_)) }
 }
 
 /// Explicit provenance carried only by code entry points, never tool JSON or telemetry.
@@ -318,6 +328,7 @@ mod launch_selection;
 mod open_question;
 mod backlog;
 mod background;
+mod resolve;
 #[cfg(test)]
 mod backlog_tests;
 pub(crate) use launch_selection::{Approval as LaunchApproval, Chosen as ChosenLaunch, GentleChoice as GentleLaunchChoice, View as LaunchSelection};
@@ -450,6 +461,7 @@ pub struct Aether {
     scheduled: deferred_integrate::Schedules,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
+    integrators: resolve::Integrators,
     /// The saved Gentle Shell profiles (read-only), so a profile that does not exist is refused before the user is asked.
     profile_source: Mutex<Arc<dyn Fn() -> Vec<crate::terminal::gentle_profiles::ProfileInfo> + Send + Sync>>,
     /// Reads what a launched Gentle Shell session acknowledged about its orchestrator (`dispatch::effective`).
@@ -1223,6 +1235,8 @@ fn op_summary(op: &Op) -> String {
         Op::Publish(p) => p.summary(),
         Op::IntegrateWorktrees(w) => w.summary(),
         Op::ResolveConflicts(r) => r.summary(),
+        Op::ResolveMission(r) => r.summary(),
+        Op::StopIntegrator(r) => r.summary(),
         Op::ScheduleIntegration(s) => s.confirm_summary(),
         Op::Dispatch(m) => m.summary(),
         Op::Delegate(m) => {
@@ -1250,6 +1264,7 @@ fn op_summary(op: &Op) -> String {
 fn op_details(op: &Op) -> String {
     match op {
         Op::MergeMission(m) => m.details(),
+        Op::ResolveMission(r) => r.details(),
         Op::Run(r) => format!(
             "\nComando: {}\nCarpeta: {}",
             clean(&r.command, 200),
@@ -1269,6 +1284,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::DeliverMission(d) => d.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
         Op::ResolveConflicts(r) => r.parts(),
+        Op::ResolveMission(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
@@ -1350,7 +1366,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
+        Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) })
     }
 
     pub(crate) fn with_checkpoints(self: Arc<Self>, store: edit::checkpoint::CheckpointStore) -> Arc<Self> {
@@ -1688,6 +1704,7 @@ impl Aether {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
         self.scheduled.cancel_all("detenido por «parar todo»");
+        self.stop_integrators();
         self.drop_pending();
         self.drop_backlog();
         if let Some(m) = self.assistant.memory() {
@@ -2622,13 +2639,15 @@ impl Aether {
         let now = crate::collector::now_ms();
         let memory = self.assistant.memory();
         let events = self.assistant.events();
-        let alerts = self.monitor.open_alerts();
+        let mut alerts = self.monitor.open_alerts();
+        alerts.retain(|a| !a.project.as_deref().is_some_and(|path| self.assistant.internal_folder(path)));
+        let terminals = snapshot.terminals.iter().filter(|s| !self.assistant.internal_terminal(s)).cloned().collect::<Vec<_>>();
         let roots = self.roots();
         let audit = memory.as_ref().map(|m| m.audit_list(6)).unwrap_or_default();
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
-        format!("{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), world::world_text(&world::WorldInput { events: &events, terminals: &snapshot.terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        format!("{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), world::world_text(&world::WorldInput { events: &events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -3700,6 +3719,7 @@ impl Aether {
     fn start_background(&self, op: Op, ran: &mut bool) -> String {
         // Set again only once its thread is running.
         *ran = false;
+        if let Op::ResolveMission(r) = op { return self.start_integrator(*r, ran); }
         let summary = op_summary(&op);
         // One at a time per repository, whatever branches each one names.
         let folder = match &op {
@@ -3876,6 +3896,8 @@ impl Aether {
             Op::Publish(p) => self.git_folder_allowed(&p.folder.to_string_lossy()).and_then(|_| git_tools::publish::run(&*self.runner, p)),
             Op::IntegrateWorktrees(w) => self.git_folder_allowed(&w.repo.to_string_lossy()).and_then(|_| worktree_tools::run_integrate(w)),
             Op::ResolveConflicts(r) => self.mission_repo_allowed(&r.repo).and_then(|_| self.run_resolve_conflicts(r)),
+            Op::ResolveMission(_) => Err("el integrador requiere una confirmación desde /resolve".into()),
+            Op::StopIntegrator(r) => self.stop_integrator(r),
             Op::ScheduleIntegration(s) => self.register_preauthorized_schedule(s),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),

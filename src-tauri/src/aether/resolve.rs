@@ -1,0 +1,408 @@
+//! The typed integrator: snapshot the two parents, resolve only in a new worktree, then register only a checked tip.
+//! The model's existing `resolve_worktree_conflicts` remains a separate tool: it does not certify a resolution.
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::dispatch::{router, tools, worktree};
+use crate::assistant::actions::launch;
+use super::{background, first_task, looks_like_question, record_turn, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
+use crate::assistant::actions::{targets, Terminals};
+use crate::assistant::{clean, redact};
+use crate::collector::now_ms;
+use crate::terminal::protocol::LaunchOptions;
+use crate::aether::workspace::Runner;
+
+mod live;
+pub(super) use live::{StopRequest, STOP_AUDIT};
+use live::{Active, CHECKING, RESOLVING, VERIFYING, WAITING};
+pub(super) const STOP: &str = live::STOP;
+pub(super) const STATUS: &str = live::STATUS;
+pub(super) const PROMPT: &str = live::PROMPT;
+
+pub(super) const TOOL: &str = "resolve_mission";
+pub(super) const AUDIT: &str = "aether_resolve_mission";
+const TASK: &str = "Resuelve el merge en este worktree aislado: conserva la intención de ambos lados. Si no puedes combinarlos sin perder trabajo, no elijas un lado ni hagas el commit de merge: explica qué decisión necesita la persona. Si una línea se conserva de otra forma, declara el lado y el archivo en un trailer del commit: Aether-Drop: mision ruta o Aether-Drop: base ruta, y explica por qué en el cuerpo del commit. No declares ambos lados de un archivo. Ejecuta verify.full de .aether/project.json (por ejemplo, con aether-worktrees verify) y solo si pasa haz el commit de merge. No hagas push ni cambies ninguna otra rama. Al terminar, deja la terminal en reposo.";
+
+#[derive(Debug, Clone)]
+pub(super) struct Request {
+    original: String,
+    slug: String,
+    source: String,
+    base: String,
+    ancestor: String,
+    files: Vec<String>,
+    diff: String,
+    mission: tools::MissionRequest,
+}
+
+impl Request {
+    pub(super) fn target(&self) -> String { format!("{} | {}", self.mission.plan.repo.display(), self.slug) }
+    fn program(&self) -> String {
+        let model = launch::describe(&self.mission.launch);
+        format!("{}{}", self.mission.label, if model.is_empty() { " (modelo predeterminado del programa)".into() } else { model })
+    }
+    pub(super) fn summary(&self) -> String {
+        format!("resolver los conflictos de la misión «{}» con {} en [{}] con {}, en un worktree aislado y en segundo plano; comprobaré el commit antes de ofrecer /merge; no tocaré la base ni la rama original",
+            self.slug, self.source, self.files.iter().map(|f| redact(f)).collect::<Vec<_>>().join(", "), self.program())
+    }
+    pub(super) fn details(&self) -> String { format!("\nTarea: {TASK}\nDiff de los archivos en conflicto:\n{}", self.diff) }
+    pub(super) fn parts(&self) -> Vec<ConfirmPart> {
+        vec![ConfirmPart::action(self.summary()), ConfirmPart::prompt(format!("Tarea para {}", self.program()), TASK), ConfirmPart::data("Diff de los archivos en conflicto", self.diff.clone())]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Integrators {
+    completed: Mutex<Vec<Resolution>>,
+    live: Mutex<Vec<Active>>,
+}
+
+struct Resolution { original: String, source_slug: String, id: String, slug: String, tip: String }
+
+impl Integrators {
+    pub(super) fn links(&self, id: &str) -> (Option<String>, Option<String>) {
+        let rows = self.completed.lock().unwrap();
+        (rows.iter().find(|r| r.id == id).map(|r| r.source_slug.clone()), rows.iter().rev().find(|r| r.original == id).map(|r| r.slug.clone()))
+    }
+
+    pub(super) fn changed(&self, id: &str, tip: &str) -> bool {
+        self.completed.lock().unwrap().iter().any(|r| r.id == id && r.tip != tip)
+    }
+}
+
+impl Aether {
+    pub(super) fn active_integrators(&self) -> usize {
+        self.background.running().iter().filter(|j| j.kind == AUDIT).count()
+    }
+
+    fn resolve_capacity(&self, term: &dyn Terminals) -> Result<(), String> {
+        let live = term.list().map_err(|_| "no pude consultar las terminales para comprobar el límite de misiones")?;
+        let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none() && live.iter().any(|s| s.id == m.hosted && s.alive)).count();
+        if active + self.active_integrators() >= tools::MAX_ACTIVE {
+            return Err(format!("ya hay {} misiones en marcha (incluidos integradores); espera a que alguna termine o detenla", tools::MAX_ACTIVE));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_mission(&self, call: &super::protocol::Call) -> ToolOutcome {
+        match self.prepare_resolution(&call.text("mission")) {
+            Ok(req) => self.ask_op(Op::ResolveMission(Box::new(req)), vec![]),
+            Err(why) => self.refuse(TOOL, &why),
+        }
+    }
+
+    fn prepare_resolution(&self, name: &str) -> Result<Request, String> {
+        let m = self.mission_named(name)?;
+        if m.discarded { return Err("la misión ya se descartó: su rama ya no existe".into()); }
+        let p = &m.request.plan;
+        let source = p.source_branch.clone().ok_or("no sé de qué rama salió esta misión; no puedo comprobar sus conflictos")?;
+        self.mission_repo_allowed(&p.repo)?;
+        self.background.available(&p.repo.to_string_lossy(), now_ms())?;
+        let r = &*self.runner;
+        let tip = tip(r, &p.repo, &p.branch)?;
+        let base = self::tip(r, &p.repo, &source)?;
+        // The probe and the patch are made from object IDs, not mutable branch names. NUL separates Git paths.
+        let files = conflict_paths(r, &p.repo, &tip, &base)?;
+        if files.is_empty() { return Err(format!("no hay conflictos entre «{}» y «{source}»; usa /merge {}", p.slug, p.slug)); }
+        let ancestor = git(r, &p.repo, &["merge-base", "--all", &tip, &base])?.trim().to_owned();
+        if ancestor.split_whitespace().count() != 1 {
+            return Err("hay más de un ancestro común; no puedo comprobar automáticamente qué líneas aportó cada lado".into());
+        }
+        let diff = format!("Misión:\n{}\nBase:\n{}", preview(&patch(r, &p.repo, &ancestor, &tip, &files)?), preview(&patch(r, &p.repo, &ancestor, &base, &files)?));
+        let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
+        if let Some(why) = term.spawn_refusal() { return Err(why.into()); }
+        self.resolve_capacity(&*term)?;
+        let programs = term.programs().map_err(|_| "no se pudo consultar los programas disponibles del host de terminales")?;
+        let pick = router::choose("", TASK, &programs)?;
+        let id = uuid::Uuid::new_v4().simple().to_string()[..6].to_owned();
+        let preferred = worktree::slugify(&format!("resolve-{}", p.slug));
+        let plan = worktree::plan_from_branch(r, &p.repo, &p.branch, &source, &preferred, &id).or_else(|e| {
+            if !e.contains("ya existe la carpeta") { return Err(e); }
+            let retry = worktree::slugify(&format!("resolve-{id}-{}", p.slug));
+            worktree::plan_from_branch(r, &p.repo, &p.branch, &source, &retry, &id)
+        })?;
+        if plan.commit_base != tip { return Err("la rama de la misión cambió; vuelve a pedir /resolve".into()); }
+        let mission = tools::MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason,
+            task: TASK.into(), note: None, launch: LaunchOptions::default(), recommended: None, in_words: false, motive: None };
+        Ok(Request { original: m.request.id, slug: p.slug.clone(), source, base, ancestor, files, diff, mission })
+    }
+
+    pub(super) fn start_integrator(&self, req: Request, ran: &mut bool) -> String {
+        let epoch = self.mission_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let result = (|| {
+            let engine = self.engine().ok_or("el motor de Aether no está disponible")?;
+            let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
+            self.resolve_capacity(&*term)?;
+            self.resolve_still_current(&req)?;
+            let ticket = self.background.start(AUDIT, &req.mission.plan.repo.to_string_lossy(), &format!("integrador de «{}»", req.slug), now_ms())?;
+            let (memory, audit) = self.admit_op(&Op::ResolveMission(Box::new(req.clone())), true)?;
+            let conversation = self.conversation_key();
+            let row = (memory.clone(), audit.clone());
+            let active = Active::new(&req);
+            self.integrators.add(&active);
+            if epoch != self.mission_epoch.load(std::sync::atomic::Ordering::SeqCst) { self.stop_integrators(); }
+            let id = active.id.clone();
+            self.update_integrator(&active, "preparando worktree", None, &ticket);
+            std::thread::Builder::new().name("aether-integrator".into()).spawn(move || {
+                let outcome = engine.run_integrator(&req, &*term, &ticket, &active);
+                let accepted = engine.integrators.seal(&active.id);
+                let (phase, status, text) = match (accepted, outcome) {
+                    (true, Ok((commit, diff, declarations))) => {
+                        engine.integrators.completed.lock().unwrap().push(Resolution { original: req.original.clone(), source_slug: req.slug.clone(), id: req.mission.id.clone(), slug: req.mission.plan.slug.clone(), tip: commit });
+                        engine.missions.lock().unwrap().push(tools::Mission { request: req.mission.clone(), hosted: String::new(), started_ms: now_ms(), settled: Some("resolución comprobada por Aether".into()), failed: None, merged: None, discarded: false });
+                        ("listo", "ok", format!("Integrador «{}»: listo. Nada se integró en tu árbol; usa /merge {}.{declarations}\nDiff de los archivos en conflicto:\n{diff}", req.slug, req.mission.plan.slug))
+                    }
+                    (_, Err(why)) if why.starts_with("no pude detener la terminal aislada") => ("falló", "failed", format!("Integrador «{}»: {why}. No ofrecí integrar esa rama.", req.slug)),
+                    (false, _) => ("detenido", "stopped", format!("Integrador «{}»: detenido. No integré nada ni toqué la base o la rama original. El trabajo aislado se conserva.", req.slug)),
+                    (true, Err(why)) => {
+                        let phase = if why.starts_with("necesita tu decisión") { "necesita tu decisión" } else { "falló" };
+                        (phase, "failed", format!("Integrador «{}»: {why}. No ofrecí integrar esa rama.\nDiff de los lados en conflicto:\n{}", req.slug, req.diff))
+                    }
+                };
+                let _ = memory.audit_update_status(&audit, status);
+                live::record_end(&memory, &active, status);
+                engine.update_integrator(&active, phase, None, &ticket);
+                engine.integrators.remove(&active.id);
+                drop(ticket);
+                let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
+                engine.emit(AetherEvent::IntegratorResult { text });
+            }).map_err(|_| {
+                self.integrators.remove(&id);
+                let _ = row.0.audit_update_status(&row.1, "failed");
+                "no pude abrir el hilo del integrador"
+            })?;
+            *ran = true;
+            Ok::<_, String>("Empecé el integrador en segundo plano. Puedes seguir usando el chat; te aviso cuando termine.".into())
+        })();
+        result.unwrap_or_else(|why| format!("No pude hacerlo: {why}"))
+    }
+
+    fn resolve_still_current(&self, req: &Request) -> Result<(), String> {
+        let original = self.mission_named(&req.original)?;
+        let p = &req.mission.plan;
+        self.mission_repo_allowed(&p.repo)?;
+        if original.discarded || tip(&*self.runner, &p.repo, &original.request.plan.branch)? != p.commit_base
+            || tip(&*self.runner, &p.repo, &req.source)? != req.base {
+            return Err("la base o la rama original cambió; vuelve a pedir /resolve".into());
+        }
+        Ok(())
+    }
+
+    fn run_integrator(&self, req: &Request, term: &dyn Terminals, ticket: &background::Ticket, active: &Active) -> Result<(String, String, String), String> {
+        active.check_stop()?;
+        let p = &req.mission.plan;
+        let wt = &p.path;
+        let r = &*self.runner;
+        worktree::create(r, p)?;
+        active.check_stop()?;
+        let (code, _) = run(r, wt, &["merge", "--no-commit", "--no-ff", &req.base])?;
+        let unmerged = git(r, wt, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+        if code != 1 || paths(&unmerged) != req.files {
+            return Err("no se reprodujeron los conflictos de la tarjeta en el worktree aislado".into());
+        }
+        let folder = wt.to_string_lossy();
+        self.assistant.memory().ok_or("sin registro para mantener oculto el integrador")?.mark_integrator_folder(&folder, now_ms())?;
+        self.assistant.hide_integrator_folder(&folder);
+        active.check_stop()?;
+        let hosted = self.spawn_mission_terminal(&req.mission)?;
+        self.update_integrator(active, RESOLVING, Some(&hosted), ticket);
+        let result = self.wait_for_integrator(req, term, &hosted, active, ticket);
+        // Freeze the isolated agent before examining the branch. A failed kill of a live terminal cannot certify it.
+        if term.list().map_or(true, |list| list.iter().any(|s| s.id == hosted && s.alive)) {
+            term.kill(&hosted).map_err(|e| format!("no pude detener la terminal aislada: {}", e.message))?;
+        }
+        result?;
+        active.check_stop()?;
+        self.update_integrator(active, CHECKING, None, ticket);
+        self.resolve_still_current(req)?;
+        let commit = tip(r, wt, &p.branch)?;
+        if commit == p.commit_base {
+            let last = live::tail(term, &hosted).join("\n");
+            return Err(format!("necesita tu decisión: no hay commit de merge; revisa el worktree {}\nÚltima salida del integrador (no verificada):\n{last}", redact(&wt.to_string_lossy())));
+        }
+        let diff = format!("Respecto de la base:\n{}\nRespecto de la misión:\n{}", preview(&patch(r, wt, &req.base, &commit, &req.files)?), preview(&patch(r, wt, &p.commit_base, &commit, &req.files)?));
+        let declarations = verify_resolution(r, req, &commit).map_err(|why| format!("{why}\nDiff del commit rechazado:\n{diff}"))?;
+        self.resolve_still_current(req)?;
+        Ok((commit, diff, declarations))
+    }
+
+    fn wait_for_integrator(&self, req: &Request, term: &dyn Terminals, hosted: &str, active: &Active, ticket: &background::Ticket) -> Result<(), String> {
+        use aether_worktrees::config;
+        let mut commands = vec!["aether-worktrees verify".into(), "aether-worktrees verify --full".into()];
+        if let Ok(cfg) = config::load(&req.mission.plan.path) {
+            commands.extend(cfg.verify.full.unwrap_or_default().into_iter().map(|step| step.argv.join(" ")));
+        }
+        let pace = first_task::Pace::of(self.task_wait);
+        let settle = *self.settle.lock().unwrap();
+        let start = Instant::now();
+        let started_ms = now_ms();
+        let mut submitted = None;
+        let mut waiting_since: Option<Instant> = None;
+        let mut waiting_for = Duration::ZERO;
+        let mut wrote = false;
+        while start.elapsed() < Duration::from_millis(settle.max_ms) {
+            std::thread::sleep(Duration::from_millis((settle.active_ms / 2).clamp(10, 500)));
+            active.check_stop()?;
+            let Ok(list) = term.list() else { continue };
+            let Some(s) = list.iter().find(|s| s.id == hosted) else { return Err("la terminal aislada ya no está en el host".into()); };
+            if !s.alive { return if submitted.is_some() { Ok(()) } else { Err("la terminal se cerró antes de entregar la tarea".into()) }; }
+            let tail = term.tail(hosted, first_task::SCREEN_LINES).unwrap_or_default();
+            let owner = targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
+            let folder = req.mission.plan.path.to_string_lossy();
+            let events = self.assistant.integrator_events(&folder);
+            if let Some(model) = owner.as_ref().and_then(|o| events.iter().rev().filter(|e| e.session_id == o.session_id).find_map(|e| e.model.as_deref())) {
+                self.note_integrator_model(active, model);
+            }
+            if looks_like_question(&tail) || owner.as_ref().is_some_and(|o| crate::assistant::waiting_sessions(&events).contains(&o.session_id)) {
+                self.update_integrator(active, WAITING, None, ticket);
+                if waiting_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(600) {
+                    return Err("agoté la espera del aviso de confianza o permiso".into());
+                }
+                continue;
+            }
+            if let Some(since) = waiting_since.take() { waiting_for += since.elapsed(); }
+            let phase = if live::verifying(&events, s, &commands, started_ms) { VERIFYING } else { RESOLVING };
+            self.update_integrator(active, phase, None, ticket);
+            let idle = s.idle_ms.unwrap_or_default();
+            if let Some(sent) = submitted {
+                if idle >= settle.idle_ms && Instant::now().duration_since(sent) >= Duration::from_millis(settle.idle_ms) { return Ok(()); }
+                continue;
+            }
+            if start.elapsed().saturating_sub(waiting_for) >= self.task_wait { return Err("el agente no estuvo listo a tiempo; no le pasé la tarea".into()); }
+            let Some(owner) = owner else { continue };
+            if idle < 1_500 || !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
+            if first_task::declares_ready(&s.program, &tail) == Some(false) && start.elapsed() < pace.declared { continue; }
+            active.check_stop()?;
+            if wrote {
+                // A dialog interrupted the first submit after typing. Do not replay the text or answer it for the user.
+                if self.runner.run("git", &["rev-parse".into(), "HEAD".into()], &req.mission.plan.path).is_ok_and(|(code, out)| code == 0 && out.trim() != req.mission.plan.commit_base) {
+                    submitted = Some(Instant::now());
+                }
+                continue;
+            }
+            let at = now_ms();
+            term.write_guarded(hosted, req.mission.task.as_bytes(), &owner).map_err(|e| e.message)?;
+            wrote = true;
+            let owner_id = owner.session_id.clone();
+            let asks = |screen: &[String]| looks_like_question(screen)
+                || crate::assistant::waiting_sessions(&self.assistant.integrator_events(&folder)).contains(&owner_id);
+            let delivery = first_task::submit(term, &self.assistant, hosted, s, owner, &req.mission.task, &tail, at, pace, &asks, &|| active.stopped(), &mut || submitted = Some(Instant::now()));
+            if delivery == first_task::Delivery::Question {
+                waiting_since = Some(Instant::now());
+                self.update_integrator(active, WAITING, None, ticket);
+                continue;
+            }
+            if !delivery.sent() { return Err(delivery.report(&req.mission.label)); }
+        }
+        Err("el integrador agotó su tiempo de espera".into())
+    }
+}
+
+fn run(r: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    r.run("git", &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), dir)
+}
+
+fn git(r: &dyn Runner, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let (code, out) = run(r, dir, args)?;
+    if code == 0 { Ok(out) } else { Err(format!("git {} falló: {}", args[0], clean(&redact(out.trim()), 160))) }
+}
+
+fn tip(r: &dyn Runner, repo: &Path, branch: &str) -> Result<String, String> {
+    Ok(git(r, repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")])?.trim().to_owned())
+}
+
+fn paths(s: &str) -> Vec<String> {
+    let mut files = s.split('\0').take_while(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn conflict_paths(r: &dyn Runner, repo: &Path, tip: &str, base: &str) -> Result<Vec<String>, String> {
+    let (status, out) = run(r, repo, &["merge-tree", "--write-tree", "--name-only", "-z", tip, base])?;
+    match status {
+        0 => Ok(vec![]),
+        1 => {
+            let files = paths(out.split_once('\0').map_or("", |(_, paths)| paths));
+            if files.is_empty() { Err("Git no identificó los archivos en conflicto".into()) } else { Ok(files) }
+        }
+        _ => Err("no pude comprobar los conflictos con git merge-tree".into()),
+    }
+}
+
+fn patch(r: &dyn Runner, repo: &Path, from: &str, to: &str, files: &[String]) -> Result<String, String> {
+    let mut args = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--unified=0", from, to, "--"];
+    args.extend(files.iter().map(String::as_str));
+    git(r, repo, &args)
+}
+
+fn preview(diff: &str) -> String {
+    let masked = redact(diff);
+    if masked.trim().is_empty() { return "(sin cambios)".into(); }
+    let bounded = masked.chars().take(3_000).collect::<String>();
+    if bounded.len() < masked.len() { format!("{bounded}\n(diff recortado)") } else { bounded }
+}
+
+fn verify_resolution(r: &dyn Runner, req: &Request, commit: &str) -> Result<String, String> {
+    let p = &req.mission.plan;
+    let wt = &p.path;
+    let parents = git(r, wt, &["show", "-s", "--format=%P", commit])?;
+    if parents.trim() != format!("{} {}", p.commit_base, req.base) {
+        return Err("rechacé el commit: sus padres no son exactamente la punta original y la base de la tarjeta".into());
+    }
+    let trailers = git(r, wt, &["show", "-s", "--format=%(trailers:key=Aether-Drop,valueonly,unfold)", commit])?;
+    let mut dropped = vec![];
+    for file in &req.files {
+        let shown = || redact(file);
+        // Inspect committed blobs, never the filesystem the agent can keep editing. Non-text conflicts fail closed.
+        let entry = git(r, wt, &["--literal-pathspecs", "ls-tree", "-z", commit, "--", file])?;
+        if !entry.is_empty() && !(entry.starts_with("100644 blob ") || entry.starts_with("100755 blob ")) {
+            return Err(format!("rechacé el commit: {} no es un archivo de texto regular", shown()));
+        }
+        let text = if entry.is_empty() { String::new() } else { git(r, wt, &["cat-file", "blob", &format!("{commit}:{file}")])? };
+        if text.contains('\0') { return Err(format!("no puedo comprobar el archivo binario {}", shown())); }
+        let mut widths = vec![7];
+        for rev in [&p.commit_base[..], &req.base, commit] {
+            let attr = git(r, wt, &["check-attr", "-z", &format!("--source={rev}"), "conflict-marker-size", "--", file])?;
+            if let Some(width) = attr.split('\0').nth(2).and_then(|value| value.parse::<usize>().ok()).filter(|w| *w > 0) {
+                if !widths.contains(&width) { widths.push(width); }
+            }
+        }
+        if text.lines().any(|line| marker(line, &widths)) { return Err(format!("rechacé el commit: aún hay marcadores de conflicto en {}", shown())); }
+        let have = counts(text.lines());
+        let excludes = |side| trailers.lines().any(|line| line == format!("{side} {file}"));
+        if excludes("mision") && excludes("base") { return Err(format!("se declararon descartados ambos lados de {}", shown())); }
+        for (side, rev) in [("mision", &p.commit_base), ("base", &req.base)] {
+            let delta = patch(r, wt, &req.ancestor, rev, std::slice::from_ref(file))?;
+            if delta.lines().any(|line| line.starts_with("Binary files ")) { return Err(format!("no puedo comprobar el archivo binario {}", shown())); }
+            let mut in_hunk = false;
+            let wanted = counts(delta.lines().filter_map(|line| {
+                if line.starts_with("@@ ") { in_hunk = true; }
+                if in_hunk { line.strip_prefix('+') } else { None }
+            }));
+            if excludes(side) { dropped.push(format!("{side}: {}", shown())); }
+            else if wanted.into_iter().any(|(line, n)| have.get(line).copied().unwrap_or(0) < n) {
+                return Err(format!("rechacé el commit: faltan líneas de {side} en {} sin declaración Aether-Drop", shown()));
+            }
+        }
+    }
+    Ok(if dropped.is_empty() { String::new() } else { format!(" Descartes declarados: {}.", dropped.join(", ")) })
+}
+
+fn counts<'a>(lines: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for line in lines { *counts.entry(line).or_default() += 1; }
+    counts
+}
+
+fn marker(line: &str, widths: &[usize]) -> bool {
+    let line = line.trim_start();
+    for sign in ['<', '>', '=', '|'] {
+        let rest = line.trim_start_matches(sign);
+        let run = line.len() - rest.len();
+        if (run >= 7 || widths.contains(&run)) && (rest.is_empty() || rest.starts_with(char::is_whitespace)) { return true; }
+    }
+    false
+}

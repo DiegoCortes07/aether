@@ -2,6 +2,25 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
+fn integrator_card_updates_in_place_without_eating_a_chat_draft() {
+    let mut log = Log::default();
+    let card = |phase: &'static str| AetherEvent::Integrator { id: "job-1".into(), title: "Integrador «beta»".into(), body: phase.into(), phase };
+    assert!(log.apply(&card("preparando worktree")));
+    log.push(Entry::User("¿qué tal todo?".into()));
+    log.apply(&AetherEvent::SayDelta { text: "Otra ".into() });
+    let pushed = log.pushed;
+    for phase in ["resolviendo", "verificando", "comprobación de Aether", "listo"] { assert!(log.apply(&card(phase))); }
+    assert_eq!(log.pushed, pushed);
+    assert!(matches!(log.entries().next(), Some(Entry::Integrator { id, body, .. }) if id == "job-1" && body == "listo"));
+    log.apply(&AetherEvent::IntegratorResult { text: "Usa /merge resolve-beta.".into() });
+    log.apply(&AetherEvent::SayDelta { text: "respuesta".into() });
+    assert!(matches!(log.entries().last(), Some(Entry::Aether { text, is_final: false }) if text == "Otra respuesta"));
+    log.apply(&say("Otra respuesta", true));
+    assert_eq!(log.entries().filter(|e| matches!(e, Entry::Integrator { .. })).count(), 1);
+    assert_eq!(log.entries().filter(|e| matches!(e, Entry::Aether { text, is_final: true } if text == "Usa /merge resolve-beta.")).count(), 1);
+}
+
+#[test]
 fn the_idle_chat_header_is_sky_and_the_engram_reading_stays_in_the_telemetry_bar() {
     let panel = Panel::unavailable("sin backend");
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 32)).unwrap();

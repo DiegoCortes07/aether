@@ -696,7 +696,7 @@ impl Aether {
             .filter(|m| m.settled.is_none())
             .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive)))
             .count();
-        if active >= dispatch_tools::MAX_ACTIVE {
+        if active + self.active_integrators() >= dispatch_tools::MAX_ACTIVE {
             return self.refuse(
                 TOOL,
                 &format!(

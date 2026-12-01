@@ -352,10 +352,11 @@ impl Engine for aether::Aether {
 }
 
 /// What a command asks of the loop, which owns the screen (S11). Taken with `Panel::take_requests` after `poll`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::tui) enum Request {
     /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
     OpenTerminal(String),
+    OpenIntegratorPrompt(Box<crate::terminal::protocol::SessionInfo>),
     /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
     /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
     Bell,

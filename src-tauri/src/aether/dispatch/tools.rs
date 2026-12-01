@@ -459,7 +459,7 @@ impl Aether {
         let live = term.list().ok();
         let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none())
             .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive))).count();
-        if active >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
+        if active + self.active_integrators() >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let plan = match worktree::plan(&*self.runner, repo, &slug, &id) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why, named_slug)) };
         let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
@@ -495,7 +495,7 @@ impl Aether {
 
     /// Launches the approved mission's agent inside an already-created registered worktree.
     /// When `cleanup_on_error` is true, removes the untouched worktree if launching fails.
-    pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+    pub(in crate::aether) fn spawn_mission_terminal(&self, m: &MissionRequest) -> Result<String, String> {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
@@ -514,7 +514,11 @@ impl Aether {
             self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
                 .map_err(|e| e.message)
         } else { spawn() };
-        let hosted = match spawned {
+        spawned
+    }
+
+    pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
+        let hosted = match self.spawn_mission_terminal(m) {
             Ok(hosted) => hosted,
             Err(why) => {
                 if !cleanup_on_error {
@@ -699,8 +703,11 @@ impl Aether {
             } else {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
+            let (resolves, resolution) = self.integrators.links(&m.request.id);
             serde_json::json!({
-                "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label, "terminal": format!("t-{}", m.hosted),
+                "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label,
+                "terminal": (!m.hosted.is_empty()).then(|| format!("t-{}", m.hosted)),
+                "resolves": resolves, "resolution": resolution,
                 "branch": m.request.plan.branch, "worktree": m.request.plan.path.to_string_lossy(), "base": short(&m.request.plan.commit_base),
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
                 "session": session.as_ref().map(|(id, _, _)| id), "now": session.as_ref().map_or(NO_SESSION, |(_, _, doing)| doing.as_str()),
