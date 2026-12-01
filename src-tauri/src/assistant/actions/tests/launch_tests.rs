@@ -145,3 +145,62 @@ fn the_executables_named_in_a_refusal_are_the_ones_the_host_looks_for() {
     assert_eq!(launch::executables("nope"), "su ejecutable");
     assert!(crate::terminal::protocol::cli_executables("nope").is_empty());
 }
+
+/// A host of another build that still runs terminals: it refuses a start that asks for the shared Cargo directory
+/// (`host_stale`, or `host_outdated` when `outdated`) and takes any other; `refuse_all` refuses every start.
+struct StaleHost { outdated: bool, refuse_all: bool, log: Mutex<Vec<String>> }
+impl StaleHost {
+    fn new(outdated: bool, refuse_all: bool) -> Self { Self { outdated, refuse_all, log: Mutex::new(vec![]) } }
+    fn refusal(&self) -> TermError { if self.outdated { TermError::host_outdated() } else { TermError::host_stale() } }
+}
+impl Terminals for StaleHost {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![]) }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { Ok(vec![]) }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &ExpectedOwner) -> Result<(), TermError> { Ok(()) }
+    fn kill(&self, _: &str) -> Result<(), TermError> { Ok(()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
+    fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
+        self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
+        if self.refuse_all { return Err(self.refusal()); }
+        Ok("plain-1".into())
+    }
+    fn spawn_launch(&self, program: &str, cwd: &str, _: &str, o: &LaunchOptions) -> Result<String, TermError> {
+        self.log.lock().unwrap().push(format!("spawn_launch {program} {cwd} {:?} shared={}", o.model, o.shared_cargo_target));
+        if o.shared_cargo_target || self.refuse_all { return Err(self.refusal()); }
+        Ok("launch-1".into())
+    }
+}
+
+#[test]
+fn a_host_that_refuses_the_shared_cargo_directory_gets_one_retry_without_it() {
+    for outdated in [false, true] {
+        let host = StaleHost::new(outdated, false);
+        let shared = LaunchOptions { shared_cargo_target: true, ..Default::default() };
+        assert_eq!(launch::start_noted(&host, "claude", "C:/w", "t", &shared), Ok(("plain-1".to_owned(), true)), "no choice: a plain spawn");
+        assert_eq!(host.log.lock().unwrap().clone(), vec!["spawn_launch claude C:/w None shared=true".to_owned(), "spawn claude C:/w".to_owned()]);
+        let host = StaleHost::new(outdated, false);
+        let chosen = LaunchOptions { model: Some("claude-opus-5-5".into()), shared_cargo_target: true, ..Default::default() };
+        assert_eq!(launch::start_noted(&host, "claude", "C:/w", "t", &chosen), Ok(("launch-1".to_owned(), true)), "a choice: the same choice, still launched");
+        assert_eq!(host.log.lock().unwrap().clone(), vec![
+            "spawn_launch claude C:/w Some(\"claude-opus-5-5\") shared=true".to_owned(),
+            "spawn_launch claude C:/w Some(\"claude-opus-5-5\") shared=false".to_owned()]);
+        assert_eq!(launch::start(&StaleHost::new(outdated, false), "claude", "C:/w", "t", &shared), Ok("plain-1".to_owned()), "start keeps its signature");
+        let current = StaleHost::new(outdated, false);
+        assert_eq!(launch::start_noted(&current, "claude", "C:/w", "t", &LaunchOptions::default()), Ok(("plain-1".to_owned(), false)), "nothing degraded");
+    }
+}
+
+#[test]
+fn a_retry_the_host_also_refuses_says_the_hosts_cause_and_alternatives() {
+    let host = StaleHost::new(true, true);
+    let chosen = LaunchOptions { model: Some("claude-opus-5-5".into()), shared_cargo_target: true, ..Default::default() };
+    let why = launch::start_noted(&host, "claude", "C:/w", "t", &chosen).unwrap_err();
+    assert_eq!(why, launch::spawn_error("claude", &TermError::host_outdated()));
+    assert!(why.contains("Ciérralo") && why.contains("sin elegir modelo") && !why.contains("directorio de Cargo compartido"), "{why}");
+    assert_eq!(host.log.lock().unwrap().len(), 2, "one retry, never a loop");
+    // Without the shared directory asked for, a refusal is not retried.
+    let host = StaleHost::new(false, true);
+    let plain = LaunchOptions { model: Some("claude-opus-5-5".into()), ..Default::default() };
+    assert_eq!(launch::start_noted(&host, "claude", "C:/w", "t", &plain).unwrap_err(), launch::spawn_error("claude", &TermError::host_stale()));
+    assert_eq!(host.log.lock().unwrap().len(), 1);
+}

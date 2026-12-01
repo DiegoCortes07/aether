@@ -253,16 +253,27 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
     }
 }
 
+/// What follows a start that ran without the shared Cargo directory: the host of the terminals is of another AETHER build.
+pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido porque el host de terminales es de otra compilación (versión) de AETHER; las compilaciones de este agente no compartirán la caché.";
+
 /// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
 pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
-    let started = if launch.is_empty() && !launch.shared_cargo_target { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, launch) };
-    started.map_err(|e| {
-        if launch.shared_cargo_target && matches!(e.code.as_str(), "host_stale" | "host_outdated") {
-            "El host de terminales es de una versión anterior y no admite el directorio de Cargo compartido. Cierra sus terminales y vuelve a pedir el inicio.".into()
-        } else {
-            spawn_error(program, &e)
+    start_noted(term, program, cwd, title, launch).map(|(id, _)| id)
+}
+
+/// `start`, also saying whether the agent runs without the shared Cargo directory: a host of another build or an older
+/// protocol refuses that request (`host_stale`, `host_outdated`), so the start is retried once without it, keeping the
+/// rest of the choice. A refusal of the retry is the host's own cause and its alternatives, never a loop.
+pub fn start_noted(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<(String, bool), String> {
+    let attempt = |o: &LaunchOptions| if o.is_empty() && !o.shared_cargo_target { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, o) };
+    match attempt(launch) {
+        Ok(id) => Ok((id, false)),
+        Err(e) if launch.shared_cargo_target && matches!(e.code.as_str(), "host_stale" | "host_outdated") => {
+            let without = LaunchOptions { shared_cargo_target: false, ..launch.clone() };
+            attempt(&without).map(|id| (id, true)).map_err(|retry| spawn_error(program, &retry))
         }
-    })
+        Err(e) => Err(spawn_error(program, &e)),
+    }
 }
 
 /// `start`, continuing the agent session `resume` when one is given (`/restart`). A host that cannot continue it refuses;
