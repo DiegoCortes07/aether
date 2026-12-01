@@ -40,7 +40,10 @@ impl Provider for Counting {
 }
 
 /// A host whose terminals are what the test says; writes, kills and starts are logged, never run.
-struct Host { sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>> }
+struct Host {
+    sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
+    kill_result: Mutex<Option<Result<i64, TermError>>>,
+}
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
@@ -56,7 +59,13 @@ impl Terminals for Host {
         if bytes != b"\r" { self.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes))); }
         Ok(())
     }
-    fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
+    fn kill(&self, id: &str) -> Result<(), TermError> {
+        self.log.lock().unwrap().push(format!("kill {id}"));
+        if let Some(result) = self.kill_result.lock().unwrap().take() {
+            self.exit(id, result?);
+        }
+        Ok(())
+    }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.spawn_launch(program, cwd, title, &LaunchOptions::default()) }
     fn spawn_launch(&self, program: &str, cwd: &str, _: &str, _: &LaunchOptions) -> Result<String, TermError> {
@@ -76,6 +85,15 @@ impl Terminals for Host {
         self.log.lock().unwrap().push(format!("forget {id}"));
         self.sessions.lock().unwrap().retain(|s| s.id != id);
         Ok(())
+    }
+}
+
+impl Host {
+    fn exit(&self, id: &str, code: i64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.alive = false;
+        session.exit_code = Some(code);
     }
 }
 
@@ -122,6 +140,7 @@ fn rig_with(runner: Arc<dyn workspace::Runner>) -> Rig {
         sessions: Mutex::new(vec![agent("a1", "codex", "build", &repo, true), agent("a2", "claude", "review", &repo, true), agent("a3", "claude", "docs", &repo, true), agent("a4", "claude", "old", &repo, false)]),
         log: Mutex::new(vec![]),
         tail: Mutex::new(vec!["ready".into()]),
+        kill_result: Mutex::new(None),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());

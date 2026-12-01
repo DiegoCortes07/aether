@@ -89,6 +89,138 @@ fn row(r: &Rig, mission: &str) -> serde_json::Value {
     serde_json::from_str::<serde_json::Value>(&text).unwrap()["rows"][0].clone()
 }
 
+fn model_call(r: &Rig, tool: &str, args: serde_json::Value, answer: &str) {
+    r.model.2.lock().unwrap().extend([
+        serde_json::json!({"calls": [{"tool": tool, "args": args}]}).to_string(),
+        serde_json::json!({"say": answer}).to_string(),
+    ]);
+}
+
+#[test]
+fn lab_small_dispatch_rejects_nonliteral_repo_paths_before_confirmation() {
+    let r = rig();
+    let parent = r.t.repo.join("..").join("proj").to_string_lossy().into_owned();
+    let why = "Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí";
+    let audit = r.memory.audit_list(50);
+    for repo in [parent.clone(), "proj".into(), format!("{}\t", r.repo()), format!("{}\u{200b}", r.repo())] {
+        assert_eq!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo": repo, "task": "agrega un test"}))), why);
+        assert_eq!(r.memory.audit_list(50), audit);
+    }
+    assert_eq!(r.model_calls(), 0);
+    let before = snapshot(&r.t.repo);
+    let answer = "¿Cuál es la ruta completa del repositorio?";
+    model_call(&r, "dispatch_mission", serde_json::json!({"repo": parent, "task": "agrega un test"}), answer);
+    assert_eq!(r.aether.say("Agrega un test en ese repositorio").unwrap().reply,
+        format!("{answer}\n\nNo se ejecutó: dispatch_mission — {why}."));
+    assert!(r.model.1.lock().unwrap()[1].contains(&format!("refused: {why}")));
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert_eq!(r.confirms(), 0);
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert!(r.writes().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+}
+
+#[test]
+fn lab_small_dispatch_keeps_the_start_folder_refusal() {
+    let r = rig();
+    let outside = temp_repo();
+    let folder = outside.repo.join("..").join("proj");
+    assert_eq!(refused(&r, || r.direct("start_agent", serde_json::json!({"folder": folder, "program": "codex"}))),
+        "Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí");
+    assert!(r.audit("term_spawn").is_empty());
+    assert!(r.writes().is_empty());
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn lab_small_dispatch_leaves_an_explicit_slug_collision_to_the_user() {
+    let r = rig();
+    let container = r.t.root.join("proj-worktrees");
+    std::fs::create_dir_all(container.join("lab-h-dup")).unwrap();
+    let sentinel = container.join("lab-h-dup").join("keep.txt");
+    std::fs::write(&sentinel, "mío\n").unwrap();
+    let args = serde_json::json!({"repo": r.repo(), "task": "agrega un test", "slug": "lab-h-dup"});
+    let why = "ya existe la carpeta de la misión «lab-h-dup»; no la toco; el usuario pidió ese nombre: pregúntale qué hacer y no elijas otro slug por tu cuenta";
+    let audit = r.memory.audit_list(50);
+    assert_eq!(refused(&r, || r.direct("dispatch_mission", args.clone())), why);
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert_eq!(r.model_calls(), 0);
+    let before = snapshot(&r.t.repo);
+    let answer = "El nombre lab-h-dup ya está ocupado. ¿Qué quieres hacer?";
+    model_call(&r, "dispatch_mission", args, answer);
+    assert_eq!(r.aether.say("Usa el nombre exacto lab-h-dup para agregar un test").unwrap().reply,
+        format!("{answer}\n\nNo se ejecutó: dispatch_mission — {why}."));
+    let prompts = r.model.1.lock().unwrap();
+    assert!(prompts[1].contains(&format!("refused: {why}")));
+    assert!(prompts[0].contains("If the requested slug is taken, ask the user; don't substitute another."));
+    assert_eq!(snapshot(&r.t.repo), before);
+    assert_eq!(text(&sentinel), "mío\n");
+    assert_eq!(std::fs::read_dir(&container).unwrap().count(), 1);
+    assert_eq!(r.confirms(), 0);
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.memory.audit_list(50), audit);
+    assert!(r.writes().is_empty());
+    // A slug derived from the task was not requested by the user; retain the existing recovery advice.
+    std::fs::create_dir(container.join("agrega-un-test")).unwrap();
+    assert_eq!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "agrega un test"}))),
+        "ya existe la carpeta de la misión «agrega-un-test»; no la toco; revisa la carpeta del repositorio o usa otro nombre corto (slug) e inténtalo de nuevo");
+    assert_eq!(r.memory.audit_list(50), audit);
+}
+
+fn settlement(r: &Rig, slug: &str) -> String {
+    let prefix = format!("Misión «{slug}» con ");
+    let report = || r.events.lock().unwrap().iter().find_map(|e| match e {
+        AetherEvent::Say { text, is_final: true } if text.starts_with(&prefix) && text.contains("nada se integró") => Some(text.clone()),
+        _ => None,
+    });
+    assert!(wait_for(|| report().is_some()), "the watch reported {slug}");
+    report().unwrap()
+}
+
+#[test]
+fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_failed_kill() {
+    use serde_json::json;
+    for (slug, chat, kill) in [("typed-stop", false, Ok(1)), ("chat-stop", true, Ok(1)), ("failed-stop", false, Err(TermError::io()))] {
+        let r = rig();
+        r.aether.settle.lock().unwrap().max_ms = 60_000;
+        let (tree, branch, hosted) = dispatched(&r, slug);
+        let base = git(&tree, &["rev-parse", "--short=7", "HEAD"]);
+        let before = (snapshot(&r.t.repo), snapshot(&tree));
+        let writes = r.writes();
+        let audit_status = if kill.is_ok() { "ok" } else { "failed" };
+        *r.host.kill_result.lock().unwrap() = Some(kill);
+        let args = json!({"target": slug});
+        let Direct::Asked(question) = (if chat {
+            model_call(&r, "stop_agent", args, "");
+            Direct::Asked(r.aether.say("Detén esa misión").unwrap().reply)
+        } else { r.direct("stop_agent", args) }) else { panic!("stop must ask") };
+        assert!(question.starts_with("Para esto necesito tu OK: voy a detener "), "{question}");
+        assert_eq!(r.confirms(), 1);
+        assert_eq!(r.writes(), writes);
+        assert!(r.audit("term_kill").is_empty());
+        let reply = r.aether.say("sí").unwrap().reply;
+        let why = if audit_status == "ok" {
+            assert_eq!(reply, "Hecho. Terminal detenida.");
+            "la detuviste tú (la terminal terminó con código 1)"
+        } else {
+            assert_eq!(reply, "No pude hacerlo: No se pudo detener la terminal");
+            assert_eq!(row(&r, slug)["state"], "terminal iniciada; este estado no confirma entrega ni ejecución");
+            r.host.exit(&hosted, 1);
+            "el agente terminó (código 1)"
+        };
+        let report = settlement(&r, slug);
+        let state = row(&r, slug);
+        let agent = state["agent"].as_str().unwrap();
+        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}. Rama {branch} en {}; nada se integró en tu árbol.", tree.display()));
+        assert_eq!(state["state"], why);
+        assert_eq!(r.audit("term_kill"), [(true, audit_status.to_owned())]);
+        assert_eq!(r.writes(), [writes, vec![format!("kill {hosted}")]].concat());
+        assert_eq!((snapshot(&r.t.repo), snapshot(&tree)), before);
+        assert_eq!(r.model_calls(), usize::from(chat));
+    }
+}
+
 fn set_plan(r: &Rig, slug: &str, change: impl Fn(&mut crate::aether::dispatch::worktree::Plan)) {
     let mut missions = r.aether.missions.lock().unwrap();
     change(&mut missions.iter_mut().find(|m| m.request.plan.slug == slug).unwrap().request.plan);

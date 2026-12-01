@@ -38,6 +38,15 @@ impl Settled {
     }
 }
 
+pub(in crate::aether) const STOPPED_BY_USER: &str = "la detuviste tú";
+
+pub(super) fn describe_user_stop(verdict: Option<&Settled>) -> String {
+    match verdict {
+        Some(Settled::Exited(Some(code))) => format!("{STOPPED_BY_USER} (la terminal terminó con código {code})"),
+        _ => STOPPED_BY_USER.to_owned(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Watch { started_ms: u64, settle: Settle, worked: bool }
 

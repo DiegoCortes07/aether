@@ -248,14 +248,19 @@ fn start_folder(path: &str, list: &[SessionInfo], known_projects: &[String], roo
         return Err(invalid(&format!("Indica la carpeta sin el prefijo «\\\\?\\», así: «{}», para iniciar el agente ahí", clean(&visible(local), 200))));
     }
     if is_network_path(path) { return Err(unavailable(path)); }
-    let folder = std::path::Path::new(path);
-    // What the card shows is what is used: no `..` to resolve and no character that renders differently.
-    let hidden = path.chars().any(|c| c.is_control() || is_invisible(c));
-    if hidden || !folder.is_absolute() || folder.components().any(|c| c == std::path::Component::ParentDir) {
+    if !is_literal_absolute_path(path) {
         return Err(invalid("Indica la carpeta por su ruta completa, sin «..», para iniciar el agente ahí"));
     }
-    if !folder.is_dir() { return Err(unavailable(path)); }
+    if !std::path::Path::new(path).is_dir() { return Err(unavailable(path)); }
     Ok((path.to_owned(), true))
+}
+
+/// What the card shows is what is used: no `..` to resolve and no character that renders differently.
+/// Check the original argument for hidden characters even when the caller accepts surrounding spaces.
+pub(crate) fn is_literal_absolute_path(path: &str) -> bool {
+    let folder = std::path::Path::new(path.trim());
+    folder.is_absolute() && !folder.components().any(|c| c == std::path::Component::ParentDir)
+        && !path.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 /// The rest of `path` when it names a local drive with the `\\?\` prefix (`\\?\C:\...`): a local folder, but not in

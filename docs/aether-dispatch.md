@@ -402,8 +402,8 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 ## A mission, step by step
 
 1. **Checks, before anything exists.** The task gets the same checks as `start_agent` (one clean line, no leading `!`, at most 2000 characters — the limit of any message typed into an agent; past 800 it needs the user's yes — and the danger classifier).
-   - The repository must be a working root or inside one, be its own git top level and have at least one commit. A project registered as a root can dispatch to its sibling `<repo>-worktrees/<slug>` without adding the parent folder as a root.
-   - The slug comes from the task when it is not given. It is `[a-z0-9-]`, at most 40 characters.
+   - The repository must be a working root or inside one, be its own git top level and have at least one commit. A project registered as a root can dispatch to its sibling `<repo>-worktrees/<slug>` without adding the parent folder as a root. `dispatch_mission` and `/mission` both check the path before resolving it: a relative path, `..`, or control or invisible characters are refused before any card with «Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí».
+   - The slug comes from the task when it is not given. It is `[a-z0-9-]`, at most 40 characters. If the user names a slug and its folder already exists, the refusal asks the model to leave the choice to the user, for example «ya existe la carpeta de la misión «lab-h-dup»; no la toco; el usuario pidió ese nombre: pregúntale qué hacer y no elijas otro slug por tu cuenta».
    - The target folder and branch must not exist yet.
    - `<repo>-worktrees` must be a real folder, not a link.
    - At most 3 missions are watched at once.
@@ -425,6 +425,8 @@ The user's client may switch AETHER into plan mode (`Aether::set_plan_mode`; the
 
    Quiet at what looks like a question (a permission prompt) is not "finished". AETHER says once that the agent seems to be waiting for an answer and keeps watching. Only "parar todo" ends the watch; cancelling a chat turn does not. A mission holds one of the 3 slots only while its terminal is still alive.
 7. **Report.** AETHER says the diff, read inside the worktree only through `verify::git`: the commits since the base, plus uncommitted and untracked files. AETHER merges nothing; the announcement says when the user's own `/merge` already integrated the branch, or `/discard` removed it. `mission_status` gives the same diff on demand.
+
+   A successful user-approved `/stop` or `stop_agent` is attributed to the user in the report and `mission_status`: «la detuviste tú (la terminal terminó con código 1)», or «la detuviste tú» when no exit code was observed. A failed stop does not change the mission's status or how a later exit is reported.
 
    **A mission with no commit and no diff is never reported as finished work.** Its report opens with «sin cambios» and then says what was observed («Misión «slug» con X: sin cambios. Lo observado: el agente terminó; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar.»). In the terminal UI, the card of a session that closes its turn in such a worktree is amber and reads «○ X cerró su turno sin cambios», with «la misión sigue en <commit>: sin commits ni diff, nada que revisar ni integrar» under it, instead of the gold «✔ X terminó su tarea». An uncommitted file already counts as a change. Changes that cannot be read are never said as "no changes". Only missions of the current run are known this way; any other folder keeps the ordinary card.
 
