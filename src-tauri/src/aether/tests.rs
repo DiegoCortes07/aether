@@ -3860,6 +3860,57 @@ fn after_a_hop_the_rest_of_the_turn_stays_on_the_engine_that_answered_and_the_ne
     assert_eq!(engine_events(&r).len(), 2, "the hop was announced, and so was the return");
 }
 
+/// The engine `primary` times out on every call and the backup it hops to answers `replies` in order. AGY hops to
+/// DeepSeek; Claude Code and the Codex CLI (`openai`) hop to AGY.
+fn timed_out_engine(primary: &str, replies: &[&str]) -> (Rig, Arc<Seq>, Arc<Flaky>) {
+    let backup = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    let slow = Flaky::new(usize::MAX, "timeout");
+    let r = if primary == "agy" {
+        let r = rig_with(slow.clone() as Arc<dyn Provider>, backup.clone(), none());
+        r.aether.assistant.set_deepseek(backup.clone() as Arc<dyn Provider>);
+        r
+    } else {
+        let r = rig_with(backup.clone() as Arc<dyn Provider>, backup.clone(), none());
+        match primary {
+            "claude" => r.aether.assistant.set_claude(slow.clone() as Arc<dyn Provider>),
+            _ => r.aether.assistant.set_openai(slow.clone() as Arc<dyn Provider>),
+        }
+        r
+    };
+    r.memory.set_engine_settings(&crate::persistence::EngineSettings { engine: primary.into(), fallback: true }, 1).unwrap();
+    (r, backup, slow)
+}
+
+/// odd/tasks/fix-fallback-progress-final.md S1-S2: the primary engine times out mid-turn and the backup answers the
+/// step that takes no calls with a progress note (with calls or without): the user gets the complete answer, asked for
+/// once more, never the note. The same with Claude Code, the Codex CLI and AGY as the engine.
+#[test]
+fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
+    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let synthesis = r#"{"say":"Síntesis completa: hay espacios de trabajo y ninguno tiene cambios."}"#;
+    let with_calls = r#"{"say":"Ya tengo lo necesario… Cierro la respuesta.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let without_calls = r#"{"say":"Ya tengo lo necesario… Cierro la respuesta."}"#;
+    for primary in ["claude", "openai", "agy"] {
+        for note in [with_calls, without_calls] {
+            let (r, backup, slow) = timed_out_engine(primary, &[read, note, synthesis]);
+            let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+            let case = format!("{primary} / {note}");
+            assert!(reply.starts_with("Síntesis completa") && !reply.contains("Cierro la respuesta"), "{case}: {reply}");
+            assert_eq!(r.says().last().map(String::as_str), Some(reply.as_str()), "{case}: the published answer");
+            let prompts = backup.prompts.lock().unwrap().clone();
+            assert_eq!((slow.runs(), prompts.len()), (1, 3), "{case}: one timeout, then the backup for the rest");
+            assert!(prompts[2].contains("from what Radar already read above"), "{case}: asked for the answer: {}", prompts[2]);
+            assert!(engine_events(&r).iter().any(|e| matches!(e, AetherEvent::Engine { fell_back_from: Some(from), .. } if *from == primary)), "{case}");
+        }
+        // Still a note when asked for the answer: the turn says it did not conclude, never the note as the answer.
+        let (r, _, _) = timed_out_engine(primary, &[read, with_calls, without_calls]);
+        let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+        assert!(!reply.starts_with("Ya tengo lo necesario") && reply.contains("No llegué a redactar la respuesta final"), "{primary}: {reply}");
+    }
+    TEST_READING_BUDGET.with(|b| b.set(None));
+}
+
 struct RejectedApiDraft;
 impl Provider for RejectedApiDraft {
     fn name(&self) -> &'static str { "openai-api" }
@@ -5590,9 +5641,12 @@ fn a_git_call_that_already_failed_on_a_folder_is_not_run_again_and_the_turn_ends
         {"tool": "git_status", "args": {"folder": left}},
     ]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([insist]);
-    r.aether.say("qué cambió en esa carpeta").unwrap();
+    let reply = r.aether.say("qué cambió en esa carpeta").unwrap().reply;
     let prompts = r.prompts();
-    assert!(prompts.len() <= 3, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
+    // Plus the one ask for the answer after a last reply that was only a progress note
+    // (odd/tasks/fix-fallback-progress-final.md S2): that note is never the answer.
+    assert!(prompts.len() <= 4, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
+    assert!(!reply.starts_with("Miro el historial."), "{reply}");
     let runs = cmds.calls().iter().filter(|line| line.starts_with("git --no-optional-locks")).count();
     assert_eq!(runs, 1, "the failing command ran once: {:?}", cmds.calls());
     let last = prompts.last().unwrap();

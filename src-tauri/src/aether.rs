@@ -15,7 +15,7 @@ use crate::assistant::{clean, Assistant, AssistantError, INFERENCE_MARKER};
 use crate::monitor::Monitor;
 use crate::persistence::verify_receipts::{ReceiptFilter, ReceiptRow, INVALID_INPUT as RECEIPT_INVALID_INPUT};
 use crate::persistence::agent_digest::{AgentDigestRow, DigestFilter, COMMAND_CHARS, EXCERPT_CHARS, FILE_CHARS, INVALID_INPUT};
-use protocol::{parse_answer, parse_reply, Answer, Call};
+use protocol::{parse_answer, parse_reply, Answer, Call, Reply};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1071,6 +1071,15 @@ fn reading_budget(seeded: bool, deep: bool) -> Duration {
     if deep { DEEP_READING_BUDGET } else if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
 }
 
+/// A reply that only reports progress (`announces_work`), with or without calls: on the step that takes no calls it
+/// is not the answer (odd/tasks/fix-fallback-progress-final.md S1-S2). A question or a choice is the user's to answer.
+fn progress_note(reply: &Reply) -> bool {
+    !reply.say.contains('?') && reply.choices().is_empty() && announces_work(&reply.say)
+}
+
+/// The opening of the answer of a turn that ended on a progress note twice (`progress_note`).
+const NO_FINAL_ANSWER: &str = "No llegué a redactar la respuesta final.";
+
 /// What the step after a reply that only announced work is told (`announces_work`).
 const WORK_NUDGE: &str = "\n[Your last reply only announced what you would do and called nothing, so the user got no answer. Now either put the calls you announced in \"calls\", or reply with the complete final answer from what you already have.]\n";
 
@@ -1083,7 +1092,7 @@ fn announces_work(said: &str) -> bool {
     const OPENINGS: [&str; 9] = ["reviso", "busco", "leo", "compruebo", "confirmo", "consultando", "verifico", "miro", "voy"];
     let first = head.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("");
     OPENINGS.contains(&first)
-        || ["voy a ", "déjame ", "dejame ", "ahora leo", "ahora reviso", "ahora busco", "a continuación leo", "primero leo", "primero reviso", "quiero confirmar", "puedo contestar con lo que", "puedo responder con lo que", "no hace falta otra lectura", "me falta leer", "me falta revisar", "me falta ver", "falta leer"].iter().any(|p| head.contains(p))
+        || ["voy a ", "déjame ", "dejame ", "ahora leo", "ahora reviso", "ahora busco", "a continuación leo", "primero leo", "primero reviso", "quiero confirmar", "puedo contestar con lo que", "puedo responder con lo que", "no hace falta otra lectura", "ya tengo lo necesario", "ya tengo lo que necesito", "cierro la respuesta", "redacto la respuesta", "preparo la respuesta", "me falta leer", "me falta revisar", "me falta ver", "falta leer"].iter().any(|p| head.contains(p))
 }
 
 fn over_step_cap() -> String { format!("quedó fuera del paso (solo corren {MAX_CALLS_PER_STEP} llamadas por paso)") }
@@ -2311,6 +2320,23 @@ impl Aether {
                     return Ok(finish(&sources.finish(&msg, omitted, shortened)));
                 }
             };
+            // odd/tasks/fix-fallback-progress-final.md S1-S2: on the step that takes no calls, a progress note («Ya tengo lo
+            // necesario… Cierro la respuesta», with the calls it has no step left for or without them) is not the answer.
+            // A backup engine that took over mid-turn answers this step that way: it is asked once, with no calls, for
+            // the answer from what was read; a second note is never shown as the answer either.
+            let reply = if last && delegation_only.is_none() && progress_note(&reply) && !self.stop.load(Ordering::SeqCst) {
+                let answer_now = format!("{prompt}{ANSWER_NOW}");
+                let again = (answer_now.len() <= limit).then(|| {
+                    let (attempt, used) = self.measured_call(engine, &answer_now, sticky, step, true);
+                    self.note_engine(&used);
+                    attempt.ok().map(|r| parse_reply(&r.response)).filter(|r| !r.say.trim().is_empty() && !progress_note(r))
+                }).flatten();
+                match again {
+                    Some(answer) => answer,
+                    None if self.stop.load(Ordering::SeqCst) => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
+                    None => return Ok(finish(&self.stopped(&sources, omitted, shortened, NO_FINAL_ANSWER, "pasos agotados"))),
+                }
+            } else { reply };
             let declared = if delegation_only.is_none() { backlog::clean_steps(reply.tasks.iter().cloned()) } else { Vec::new() };
             if reply.calls.is_empty() || last {
                 if delegation_only.is_some() { return Ok(String::new()); }
