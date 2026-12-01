@@ -95,6 +95,15 @@ impl Request {
             .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
     }
 
+    /// What the agent is for, in the words the user approves it by: a delegation's objective (its typed task only points to
+    /// the handoff), else the task it gets. Empty for a start without one.
+    fn purpose(&self) -> &str {
+        match self {
+            Self::Delegation(d) => d.mission.purpose(),
+            _ => self.task(),
+        }
+    }
+
     /// The task as the router read it, what the agent tabs and the recommendations are worked out from: `task` for every
     /// request but a delegation, whose typed task is only the pointer to its handoff.
     fn routed(&self) -> &str {
@@ -248,7 +257,7 @@ impl Aether {
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
         let note = if own { request.note() } else { None };
-        let (task, routed) = (request.task(), request.routed());
+        let routed = request.routed();
         // Gentle Shell with something to choose: the profile and the effort are chosen too, each against what the
         // request asked for and what is recommended for the task.
         let gentle = if gentle_shell && !models.is_empty() {
@@ -278,7 +287,7 @@ impl Aether {
         };
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note,
-            gentle, brief, recommended, task: dispatch::router::brief(task, dispatch::router::TITLE_CHARS), reason, star, tabs: Vec::new(),
+            gentle, brief, recommended, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
         };
         (view, catalog)
     }
@@ -376,7 +385,7 @@ impl Aether {
             return Err("El catálogo no confirma que ese modelo admita el esfuerzo solicitado.".into());
         }
         let launch = launch::validate(program, &chosen_model, effort.as_deref().unwrap_or_default(), profile.as_deref().unwrap_or_default())?;
-        let confirmed = confirmation(program, &launch, request.task());
+        let confirmed = confirmation(program, &launch, request.task(), request.purpose());
         let (pending, title, what, parts, expires_at) = match &mut request {
             Request::Agent { raw, then, no_task, recommended } => {
                 let recommended = recommended.as_ref();
@@ -441,6 +450,8 @@ pub(crate) struct Chosen {
     pub profile: Option<String>,
     /// The task on one line; empty for a start without one.
     pub task: String,
+    /// What the agent is for (`Request::purpose`) on one line: the task itself, or a delegation's objective.
+    pub purpose: String,
 }
 
 impl Chosen {
@@ -450,21 +461,30 @@ impl Chosen {
         let beside: Vec<String> = [self.effort.as_deref().map(|e| format!("esfuerzo {e}")), self.profile.as_deref().map(|p| format!("perfil {p}"))]
             .into_iter().flatten().collect();
         let beside = if beside.is_empty() { String::new() } else { format!(" ({})", beside.join(", ")) };
-        let what = if self.task.is_empty() { format!("iniciar {} sin tarea", self.agent) } else { format!("la tarea «{}»", self.task) };
+        // A delegation's typed task only points to its handoff: what the agent is for is what tells the request apart.
+        let what = match (self.task.is_empty(), self.purpose.is_empty()) {
+            (true, true) => format!("iniciar {} sin tarea", self.agent),
+            (_, false) if self.purpose != self.task => format!("«{}»", self.purpose),
+            _ => format!("la tarea «{}»", self.task),
+        };
         format!("Escogiste el modelo {}{beside} para {what}. Falta confirmar el inicio de {}.", self.model, self.agent)
     }
 }
 
 /// What the chat shows once the launch choice is made (`Chosen`).
-pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str) -> Chosen {
+pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str, purpose: &str) -> Chosen {
     Chosen {
         agent: crate::assistant::actions::launch::label(program).to_owned(),
         model: launch.model.as_deref().map_or_else(|| "por defecto".to_owned(), |m| clean(m, 80)),
         effort: launch.effort.as_deref().map(|e| clean(e, 20)),
         profile: launch.profile.as_deref().map(|p| clean(p, 60)),
         task: dispatch::router::brief(task, CONFIRMED_TASK_CHARS),
+        purpose: dispatch::router::brief(purpose, PURPOSE_CHARS),
     }
 }
+
+/// Characters of what an agent is for that a launch choice and its confirmation show: two lines of a modal.
+pub(crate) const PURPOSE_CHARS: usize = 220;
 
 /// Characters of the task the choice's confirmation names: enough to tell which request it answers.
 const CONFIRMED_TASK_CHARS: usize = 120;

@@ -1063,7 +1063,7 @@ fn a_recommendation_is_explained_in_the_launch_choice_not_in_the_conversation() 
 
 fn chosen(effort: Option<&str>, profile: Option<&str>, task: &str) -> crate::aether::ChosenLaunch {
     crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "antigravity/gemini-4-neon".into(),
-        effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), task: task.into() }
+        effort: effort.map(str::to_owned), profile: profile.map(str::to_owned), task: task.into(), purpose: task.into() }
 }
 
 #[test]
@@ -1077,7 +1077,8 @@ fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirm
         let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{text}"));
         assert!(rows[at("╭ Elección de inicio ")].trim_end().ends_with('╮'), "{text}");
         assert!(at("Agente   Gentle Shell") < at("Modelo   antigravity/gemini-4-neon · alto"), "{text}");
-        assert!(at("Modelo   ") < at("Perfil   solo-gemini") && at("Perfil   ") < at("Tarea    «rediseñar el popup de recomendación»"), "{text}");
+        assert!(at("Modelo   ") < at("Perfil   solo-gemini") && at("Perfil   ") < at("Para qué «rediseñar el popup de recomendación»"), "{text}");
+        assert!(!text.contains("Tarea"), "a task that is its purpose is said once: {text}");
         assert!(rows[at("╰ Falta confirmar el inicio ")].trim_end().ends_with('╯'), "{text}");
         // A frame: every row of the card is as wide as its edges.
         let card: Vec<&String> = rows.iter().skip(at("╭")).take(6).collect();
@@ -1096,18 +1097,32 @@ fn a_choice_without_profile_or_task_says_only_what_it_has_and_a_long_task_wraps_
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(None, None, "")));
     let text = plain(&window(&log, 100, usize::MAX, 0)).join("\n");
-    assert!(text.contains("Modelo   antigravity/gemini-4-neon ") && !text.contains("Perfil") && text.contains("Tarea    sin tarea"), "{text}");
+    assert!(text.contains("Modelo   antigravity/gemini-4-neon ") && !text.contains("Perfil") && text.contains("Para qué sin tarea"), "{text}");
     let long = "una tarea larga ".repeat(12);
     let mut log = Log::default();
     log.push(Entry::Choice(chosen(Some("xhigh"), None, long.trim())));
     let rows = plain(&window(&log, 60, usize::MAX, 0));
     let text = rows.join("\n");
     assert!(text.contains("antigravity/gemini-4-neon · muy alto"), "{text}");
-    let tarea = rows.iter().position(|r| r.contains("Tarea    «una tarea larga")).unwrap();
+    let tarea = rows.iter().position(|r| r.contains("Para qué «una tarea larga")).unwrap();
     let under = format!("│{}", " ".repeat(10));
     assert!(rows[tarea + 1].contains(&under) && rows[tarea + 1].contains("tarea"), "the task wraps under its own column\n{text}");
     let widths: Vec<usize> = rows.iter().filter(|r| r.contains('│') || r.contains('╭') || r.contains('╰')).map(|r| r.trim_end().chars().count()).collect();
     assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}\n{text}");
+}
+
+/// 2026-12-01: «cada agente que se cree, debería tener un apartado para permitirte ver PARA QUÉ es ese agente». A
+/// delegation types only a pointer to its handoff: the card says what the agent is for, and the pointer under it.
+#[test]
+fn a_delegations_choice_says_what_the_agent_is_for_above_the_pointer_it_types() {
+    let mut log = Log::default();
+    let mut c = chosen(None, None, "Lee primero el handoff: C:\\h\\ab12.md");
+    c.purpose = "Arreglar cómo se visualiza la interfaz del proyecto x".into();
+    log.push(Entry::Choice(c));
+    let rows = plain(&window(&log, 100, usize::MAX, 0));
+    let text = rows.join("\n");
+    let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{text}"));
+    assert!(at("Para qué «Arreglar cómo se visualiza la interfaz del proyecto x»") < at("Tarea    «Lee primero el handoff"), "{text}");
 }
 
 #[test]

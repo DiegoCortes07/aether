@@ -507,6 +507,7 @@ impl Log {
                 let line = |s: String| clean(s).replace('\n', " ");
                 Entry::Choice(crate::aether::ChosenLaunch {
                     agent: line(c.agent), model: line(c.model), effort: c.effort.map(line), profile: c.profile.map(line), task: line(c.task),
+                    purpose: line(c.purpose),
                 })
             }
             Entry::Diff(_) | Entry::Check { .. } => entry,
@@ -1280,10 +1281,14 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
     let width = inner.saturating_sub(INDENT).min(READ_MAX).max(CHOICE_LABEL + 8);
     let room = width.saturating_sub(4 + CHOICE_LABEL).max(1);
     let model = match &c.effort { Some(e) => format!("{} · {}", c.model, effort_words(e)), None => c.model.clone() };
-    let task = if c.task.is_empty() { "sin tarea".to_owned() } else { format!("«{}»", c.task) };
+    let quoted = |text: &str| if text.is_empty() { "sin tarea".to_owned() } else { format!("«{text}»") };
     let mut facts = vec![("Agente", c.agent.clone(), false), ("Modelo", model, true)];
     if let Some(profile) = &c.profile { facts.push(("Perfil", profile.clone(), false)); }
-    facts.push(("Tarea", task, false));
+    // What the agent is for, and the task typed into it only when that is something else (a delegation's pointer to
+    // its handoff).
+    let purpose = if c.purpose.is_empty() { &c.task } else { &c.purpose };
+    facts.push(("Para qué", quoted(purpose), false));
+    if !c.task.is_empty() && c.task != *purpose { facts.push(("Tarea", quoted(&c.task), false)); }
     let lead = || vec![margin(), Span::styled(" ".repeat(INDENT), base())];
     let edge = |left: &str, text: &str, right: &str, style: Style| {
         let rule = width.saturating_sub(2 + cells(text) + 2);

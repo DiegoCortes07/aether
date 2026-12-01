@@ -1240,7 +1240,7 @@ fn op_summary(op: &Op) -> String {
         Op::Dispatch(m) => m.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
-            format!("Delegación con handoff ({}): {}.{restore}", m.reason.code(), m.mission.summary())
+            format!("Delegación con handoff ({}) para «{}»: {}.{restore}", m.reason.code(), clean(m.mission.purpose(), 200), m.mission.summary())
         }
         Op::DeleteAgent(a) => visibility::summary(a),
         Op::MergeMission(m) => m.summary(),
@@ -1278,7 +1278,12 @@ fn op_details(op: &Op) -> String {
 fn op_parts(op: &Op) -> Vec<ConfirmPart> {
     match op {
         Op::Dispatch(m) => m.parts(),
-        Op::Delegate(m) => m.mission.parts(),
+        Op::Delegate(m) => {
+            // The typed task only points to the handoff: what the agent is for is said above it.
+            let mut parts = m.mission.parts();
+            parts.insert(1.min(parts.len()), ConfirmPart::data(format!("Para qué ({})", clean(&m.mission.label, 40)), clean(m.mission.purpose(), FIRST_TASK_CHARS)));
+            parts
+        }
         Op::MergeMission(m) => m.parts(),
         Op::DeliverMission(d) => d.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
