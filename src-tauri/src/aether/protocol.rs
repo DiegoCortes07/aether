@@ -111,8 +111,19 @@ fn filled(r: &Reply) -> bool { !r.say.trim().is_empty() || !r.calls.is_empty() |
 /// wrote inside the say of another is the one that counts: its calls are what it meant to run.
 fn read_envelope(response: &str) -> Option<Reply> {
     let strict = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).ok().filter(filled);
-    let reply = strict.or_else(|| envelope_starts(response).find_map(|at| envelope_at(&response[at..])))?;
+    // A repaired candidate, or one after other text, is an envelope only with calls in it or as the opening of the reply:
+    // prose holding a dict of its own (`d = {'tasks': [...]}`) stays prose.
+    let reply = strict.or_else(|| envelope_starts(response).find_map(|at| {
+        let inner = envelope_at(&response[at..])?;
+        (!inner.calls.is_empty() || opens(&response[..at])).then_some(inner)
+    }))?;
     Some(nested(reply))
+}
+
+/// Whether `before` is nothing but whitespace and an opening code fence.
+fn opens(before: &str) -> bool {
+    let before = before.trim();
+    before.is_empty() || before.strip_prefix("```").is_some_and(|tag| tag.chars().all(char::is_alphanumeric))
 }
 
 /// Where each object of `text` that opens with a quoted key of the envelope starts.
@@ -136,8 +147,10 @@ fn nested(reply: Reply) -> Reply {
     let say = reply.say.as_str();
     let inner = envelope_starts(say).find_map(|at| {
         let inner = envelope_at(&say[at..])?;
-        let whole = say[..at].trim().trim_end_matches("```json").trim_end_matches("```").trim().is_empty();
-        (whole || !inner.calls.is_empty()).then(|| (say[..at].trim().to_owned(), inner))
+        // Only an envelope that is the whole say: one quoted among prose is text (a quoted example never runs), with
+        // words before it or after it.
+        let closes = say.trim_end().trim_end_matches("```").trim_end().ends_with('}');
+        (opens(&say[..at]) && closes).then(|| (say[..at].trim().to_owned(), inner))
     });
     match inner {
         Some((before, mut inner)) => {
@@ -217,7 +230,9 @@ fn repair_json(text: &str) -> String {
 pub fn unusable_reply(response: &str) -> bool {
     if broken_envelope(response) { return true; }
     // Calls written out as text are never an answer (S5): the step is asked again.
-    if prints_calls(&parse_reply(response).say) { return true; }
+    // A real call next to an example quoted in its say is not this: its calls run.
+    let parsed = parse_reply(response);
+    if parsed.calls.is_empty() && parsed.tasks.is_empty() && prints_calls(&parsed.say) { return true; }
     // An envelope with nothing in it (DeepSeek, 2026-11-28: `{"say":""}`).
     if let Ok(r) = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)) {
         if first_key(response).is_some() && r.say.trim().is_empty() && r.calls.is_empty() && r.tasks.is_empty() { return true; }
@@ -647,6 +662,43 @@ mod tests {
         let after_prose = "Reviso {ok}.\n{\"say\":\"Detengo.\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]}";
         assert_eq!(tools(&parse_reply(after_prose)), ["stop_agent"], "prose with braces before the envelope");
         assert_eq!(tools(&parse_reply(&format!("```python\n{single}\n```"))), ["stop_agent"], "in a fence");
+    }
+
+    #[test]
+    fn an_envelope_quoted_inside_prose_is_not_run() {
+        // A quoted example inside a say with prose around it is text, not an order (S5).
+        let quoted = r#"{"say":"El formato es {\"say\":\"Detengo.\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]} y Radar pide confirmación."}"#;
+        assert!(parse_reply(quoted).calls.is_empty());
+        let then_prose = r#"{"say":"{\"say\":\"Detengo.\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]} es el formato que uso."}"#;
+        assert!(parse_reply(then_prose).calls.is_empty(), "words after it make it a quote too");
+    }
+
+    #[test]
+    fn a_real_call_next_to_a_quoted_example_of_calls_keeps_its_call() {
+        let real = r#"{"say":"Uso \"calls\": [{\"tool\": \"x\"}] así.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+        assert!(!unusable_reply(real), "a real call runs");
+        assert_eq!(tools(&parse_reply(real)), ["list_workspaces"]);
+    }
+
+    #[test]
+    fn a_dict_in_prose_is_not_an_envelope() {
+        let word = "Hola {'tasks': ['build']}";
+        assert_eq!((parse_reply(word).say.as_str(), parse_reply(word).tasks.is_empty()), (word, true));
+        // A Python dict in prose is prose, not an envelope (S6).
+        let dict = "Configura así: d = {'tasks': ['build','test']}";
+        let reply = parse_reply(dict);
+        assert_eq!((reply.say.as_str(), reply.tasks.is_empty()), (dict, true));
+    }
+
+    #[test]
+    fn reading_any_prefix_of_a_broken_envelope_never_panics() {
+        for t in ["{'say': 'ñandú «x» 😀', 'calls': [{'tool': 'stop_agent', 'args': {'id': 'a\\",
+                  "{\"say\":\"¿Qué? ñ {\\\"say\\\":\\\"x\\\",\\\"calls\\\":[{\\\"tool\\\":\\\"y\\\"}]}\"}",
+                  "{'say': 'a\\'", "{\"say\":\"\\", "{'say': True False None}", "{\u{0}'say'\u{1}: '\r\n\t'}"] {
+            for (i, _) in t.char_indices().chain(std::iter::once((t.len(), ' '))) {
+                let _ = (parse_reply(&t[..i]), unusable_reply(&t[..i]), readable_broken_say(&t[..i]), prints_calls(&t[..i]));
+            }
+        }
     }
 
     #[test]
