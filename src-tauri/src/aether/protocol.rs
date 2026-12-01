@@ -152,8 +152,11 @@ fn nested(reply: Reply) -> Reply {
         let blank = |rest: &str| rest.trim().trim_start_matches("```").trim().is_empty();
         let closes = match crate::assistant::first_json_value(&say[at..]) {
             Some(value) => blank(&say[at + value.len()..]),
-            // Repaired: its end in the say is not known, so the say must at least end where an object does.
-            None => say.trim_end().trim_end_matches("```").trim_end().ends_with('}'),
+            // Repaired: the same check on the repaired text, which keeps blanks, fences and words outside strings as written.
+            None => {
+                let repaired = repair_json(&say[at..]);
+                crate::assistant::first_json_value(&repaired).is_some_and(|value| blank(&repaired[value.len()..]))
+            }
         };
         (opens(&say[..at]) && closes).then(|| (say[..at].trim().to_owned(), inner))
     });
@@ -687,6 +690,37 @@ mod tests {
         assert!(reply.calls[0].flag("yolo") && !unusable_reply(python));
         let fenced = "{\"say\":\"```json\\n{\\\"say\\\":\\\"Lanzo.\\\",\\\"calls\\\":[{\\\"tool\\\":\\\"dispatch_mission\\\",\\\"args\\\":{}}]}\\n```\"}";
         assert_eq!(tools(&parse_reply(fenced)), ["dispatch_mission"]);
+    }
+
+    fn in_say(say: &str) -> String { serde_json::json!({ "say": say }).to_string() }
+    const STRICT_STOP: &str = r#"{"say":"Paro el agente ñ 🚀.","calls":[{"tool":"stop_agent","args":{"id":"á"}}]}"#;
+    const SINGLE_STOP: &str = "{'say': 'Paro el agente ñ 🚀.', 'calls': [{'tool': 'stop_agent', 'args': {'id': 'á', 'yolo': True}}]}";
+
+    // S5-S6: an envelope that is the whole say runs, written strictly or single-quoted, bare or fenced.
+    #[test]
+    fn a_nested_envelope_that_is_the_whole_say_runs_in_every_form() {
+        for say in [STRICT_STOP.to_owned(), SINGLE_STOP.to_owned(), format!("```json\n{STRICT_STOP}\n```\n"),
+                    format!("```\n{STRICT_STOP}\n```"), format!("```json\n{SINGLE_STOP}\n```"), format!("  {STRICT_STOP}  \n\t")] {
+            assert_eq!(tools(&parse_reply(&in_say(&say))), ["stop_agent"], "{say}");
+        }
+    }
+
+    // S5 (A1/A6): words after a strict nested envelope, multibyte or after its fence, or a second one, make it a quote.
+    #[test]
+    fn words_after_a_strict_nested_envelope_never_run_it() {
+        for say in [format!("{STRICT_STOP}é🚀}}"), format!("```json\n{STRICT_STOP}\n```\nListo {{x}}"),
+                    format!("{STRICT_STOP}{STRICT_STOP}"), format!("{STRICT_STOP} y listo ñ")] {
+            let reply = in_say(&say);
+            assert!(parse_reply(&reply).calls.is_empty(), "{say}");
+        }
+        assert!(unusable_reply(&in_say(&format!("{STRICT_STOP} y luego uso {{id}}"))));
+    }
+
+    // S5 (A1, A8): the same holds for a single-quoted (repaired) nested envelope whose trailing words end in a brace.
+    #[test]
+    fn words_after_a_repaired_nested_envelope_that_end_in_a_brace_are_a_quote() {
+        assert!(parse_reply(&in_say(&format!("{SINGLE_STOP} y luego uso {{id}}"))).calls.is_empty());
+        assert!(parse_reply(&in_say(&format!("{SINGLE_STOP} y listo"))).calls.is_empty());
     }
 
     // A1 (S5): words after a nested envelope make it a quote even when they end in a brace.
