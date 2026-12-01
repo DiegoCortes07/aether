@@ -3907,8 +3907,29 @@ fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
         let (r, _, _) = timed_out_engine(primary, &[read, with_calls, without_calls]);
         let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
         assert!(!reply.starts_with("Ya tengo lo necesario") && reply.contains("No llegué a redactar la respuesta final"), "{primary}: {reply}");
+        // The model's last words are kept, as what it wrote and not as the answer.
+        assert!(reply.contains("Lo último que escribió el modelo"), "{primary}: {reply}");
     }
     TEST_READING_BUDGET.with(|b| b.set(None));
+}
+
+/// A complete final answer whose opening reads like a step («Confirmo: …», «Reviso lo pedido: …») is the answer on
+/// the step that takes no calls (odd/tasks/fix-fallback-progress-final.md S1-S2).
+#[test]
+fn a_complete_last_answer_that_opens_like_a_step_is_still_the_answer() {
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    for answer in [
+        "Confirmo: hay dos espacios de trabajo y ninguno tiene cambios sin confirmar.",
+        "Reviso lo pedido: hay dos espacios de trabajo, ambos limpios, y el último commit es de ayer.",
+        "Ya tengo lo necesario para responder: hay dos espacios de trabajo y ambos están limpios.",
+    ] {
+        TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+        let r = rig(&[read, &serde_json::json!({"say": answer}).to_string()], none());
+        let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+        TEST_READING_BUDGET.with(|b| b.set(None));
+        assert!(reply.starts_with(answer), "{reply}");
+        assert_eq!(r.prompts().len(), 2, "no extra ask for an answer");
+    }
 }
 
 struct RejectedApiDraft;
@@ -5641,12 +5662,9 @@ fn a_git_call_that_already_failed_on_a_folder_is_not_run_again_and_the_turn_ends
         {"tool": "git_status", "args": {"folder": left}},
     ]}).to_string();
     *r.seq.replies.lock().unwrap() = VecDeque::from([insist]);
-    let reply = r.aether.say("qué cambió en esa carpeta").unwrap().reply;
+    r.aether.say("qué cambió en esa carpeta").unwrap();
     let prompts = r.prompts();
-    // Plus the one ask for the answer after a last reply that was only a progress note
-    // (odd/tasks/fix-fallback-progress-final.md S2): that note is never the answer.
-    assert!(prompts.len() <= 4, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
-    assert!(!reply.starts_with("Miro el historial."), "{reply}");
+    assert!(prompts.len() <= 3, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
     let runs = cmds.calls().iter().filter(|line| line.starts_with("git --no-optional-locks")).count();
     assert_eq!(runs, 1, "the failing command ran once: {:?}", cmds.calls());
     let last = prompts.last().unwrap();
