@@ -353,7 +353,7 @@ fn lab_small_dispatch_leaves_an_explicit_slug_collision_to_the_user() {
         format!("{answer}\n\nNo se ejecutó: dispatch_mission — {why}."));
     let prompts = r.model.1.lock().unwrap();
     assert!(prompts[1].contains(&format!("refused: {why}")));
-    assert!(prompts[0].contains("If the requested slug is taken, ask the user; don't substitute another."));
+    assert!(prompts[0].contains(r#""slug":"optional, a-z 0-9 and dashes; if taken, ask the user""#), "the model is told to ask, not to pick another slug");
     assert_eq!(snapshot(&r.t.repo), before);
     assert_eq!(text(&sentinel), "mío\n");
     assert_eq!(std::fs::read_dir(&container).unwrap().count(), 1);
