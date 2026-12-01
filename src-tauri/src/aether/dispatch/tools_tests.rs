@@ -257,7 +257,10 @@ fn launch_handoff_esc_after_poll_while_choose_worker_is_busy() {
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "model": "opus", "no_task": true})), DONE.into()]);
     crate::tui::test_busy_launch_handoff(r.aether.clone(), rx, entered, release);
-    assert_eq!(r.says().last().map(String::as_str), Some("Listo."), "queued sí reached the model, not the approval");
+    // The «sí» was queued before any question was on screen: it is discarded (S5), so it neither approves the launch
+    // nor reaches the model as a loose message, whose scripted next reply is still unread.
+    assert_eq!(r.says().last().map(String::as_str), Some("Elige el modelo del agente antes de confirmar su inicio."));
+    assert_eq!(r.script.replies.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(), [DONE], "the queued sí never reached the model");
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(!r.t.root.join("proj-worktrees").exists());
     assert!(r.memory.audit_list(20).iter().all(|a| !matches!(a.action_kind.as_str(), "term_spawn" | "aether_dispatch_mission")));
