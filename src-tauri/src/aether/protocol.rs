@@ -723,6 +723,23 @@ mod tests {
         assert!(parse_reply(&in_say(&format!("{SINGLE_STOP} y listo"))).calls.is_empty());
     }
 
+    // S6: a single-quoted envelope that is the whole say runs with blanks or a bare closing fence after it.
+    #[test]
+    fn a_single_quoted_whole_say_envelope_runs_with_trailing_blanks_or_fence() {
+        for say in [format!("  {SINGLE_STOP}  \n\t"), format!("{SINGLE_STOP}\n```\n")] {
+            assert_eq!(tools(&parse_reply(&in_say(&say))), ["stop_agent"], "{say}");
+        }
+    }
+
+    // S5 (A8): quotes or apostrophes in the words after a single-quoted nested envelope never make it run.
+    #[test]
+    fn quotes_after_a_single_quoted_nested_envelope_keep_it_a_quote() {
+        for say in [format!("{SINGLE_STOP} y listo, it's"), format!("{SINGLE_STOP}'"),
+                    format!("{SINGLE_STOP} dijo \"ok\" {{x}}"), format!("{SINGLE_STOP}{SINGLE_STOP}")] {
+            assert!(parse_reply(&in_say(&say)).calls.is_empty(), "{say}");
+        }
+    }
+
     // A1 (S5): words after a nested envelope make it a quote even when they end in a brace.
     #[test]
     fn words_after_a_nested_envelope_that_end_in_a_brace_are_still_a_quote() {
