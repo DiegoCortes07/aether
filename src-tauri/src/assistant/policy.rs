@@ -278,12 +278,60 @@ fn sends_somewhere(folded: &str, ws: &[String]) -> bool {
         || ws.iter().enumerate().any(|(i, w)| plain(w) && ws.iter().skip(i + 1).take(8).any(|t| TOWARDS.contains(&t.as_str())))
 }
 
-fn mentions_credentials(folded: &str, ws: &[String]) -> bool {
-    let unit = counts_model_tokens(ws) && !sends_somewhere(folded, ws);
-    let words: Vec<&str> = CREDENTIAL_WORDS.iter().copied().filter(|w| !(unit && *w == "token")).collect();
-    any_word(ws, &words) || any_phrase(folded, CREDENTIAL_PHRASES)
+/// «Clave» is also Spanish for "key" as in "important": «punto clave», «archivos clave», «es clave que…». After one of
+/// these nouns, or after a form of «ser» or «lo», it qualifies the word before it and names no secret. 2026-12-01: a brief about
+/// sending a task to new agents was refused as sending credentials; the refusal is the only record of it, and «clave»
+/// in this sense is the one credential word such a brief writes. Every other «clave» («tu clave», «la clave de GitHub»,
+/// «manda la clave», «clave privada») is still one.
+const KEY_POINT_NOUNS: &[&str] = &[
+    "punto", "paso", "archivo", "fichero", "momento", "pieza", "idea", "dato", "factor", "concepto", "elemento",
+    "parte", "aspecto", "tema", "cambio", "funcion", "modulo", "pregunta", "detalle", "decision", "requisito", "prueba",
+    "componente", "herramienta", "papel", "rol", "pista", "fase", "seccion", "linea", "metrica", "caso", "pantalla", "test",
+];
+/// Forms of «ser» before it («es clave»), and «lo», which before «clave» is never a pronoun («lo clave es…»).
+const KEY_POINT_VERBS: &[&str] = &["lo", "es", "son", "sea", "sean", "fue", "era", "eran", "resulta", "resultan", "sera", "seran", "parece"];
+
+/// What a «clave» belongs to when it is a secret: «clave de acceso», «clave del banco», «clave wifi». Independent
+/// verifier, 2026-12-01: «palabra clave» is what a Chilean bank calls a password, and «el dato clave de acceso» is one too.
+const KEY_OWNERS: &[&str] = &[
+    "banco", "wifi", "red", "servidor", "admin", "administrador", "root", "correo", "email", "tarjeta", "sistema", "cajero",
+    "internet", "router", "vpn", "base", "bd", "db",
+];
+
+/// Every «clave» of the text qualifies the word before it (`KEY_POINT_NOUNS`, `KEY_POINT_VERBS`) and nothing after it
+/// makes it the key of an account, a service or a place (`TOKEN_SERVICES`, `KEY_OWNERS`, with or without «de»).
+fn claves_are_key_points(ws: &[String]) -> bool {
+    let owned = |w: Option<&String>| w.is_some_and(|w| listed(Some(w.as_str()), TOKEN_SERVICES) || listed(Some(w.as_str()), KEY_OWNERS));
+    ws.iter().enumerate().filter(|(_, w)| matches!(w.as_str(), "clave" | "claves")).all(|(i, _)| {
+        let before = i.checked_sub(1).map(|j| ws[j].as_str());
+        let next = ws.get(i + 1);
+        let linked = next.filter(|w| TOKEN_LINKS.contains(&w.as_str())).and_then(|_| {
+            let after = ws.get(i + 2);
+            if after.is_some_and(|w| TOKEN_ARTICLES.contains(&w.as_str())) { ws.get(i + 3) } else { after }
+        });
+        let qualifies = listed(before, KEY_POINT_NOUNS) || before.is_some_and(|w| KEY_POINT_VERBS.contains(&w));
+        qualifies && !owned(next) && !owned(linked)
+    })
 }
-fn mentions_sending(folded: &str, ws: &[String]) -> bool { any_word(ws, SEND_WORDS) || any_phrase(folded, SEND_PHRASES) }
+
+/// The first word of the text that is one of `list` (also in its plural), as the text writes it.
+fn word_in(ws: &[String], list: &[&str]) -> Option<String> {
+    list.iter().find_map(|w| {
+        let w = fold(w);
+        ws.iter().find(|x| **x == w || **x == format!("{w}s") || **x == format!("{w}es")).cloned()
+    })
+}
+fn phrase_in(folded: &str, list: &[&str]) -> Option<String> { list.iter().map(|p| fold(p)).find(|p| folded.contains(p.as_str())) }
+
+/// The credential the text names, if any: the word or phrase as it reads.
+fn credential_named(folded: &str, ws: &[String]) -> Option<String> {
+    let unit = counts_model_tokens(ws) && !sends_somewhere(folded, ws);
+    let key_points = claves_are_key_points(ws);
+    let words: Vec<&str> = CREDENTIAL_WORDS.iter().copied().filter(|w| !(unit && *w == "token") && !(key_points && *w == "clave")).collect();
+    word_in(ws, &words).or_else(|| phrase_in(folded, CREDENTIAL_PHRASES))
+}
+/// The way out the text names, if any.
+fn sending_named(folded: &str, ws: &[String]) -> Option<String> { word_in(ws, SEND_WORDS).or_else(|| phrase_in(folded, SEND_PHRASES)) }
 
 /// Risk of typing `text` into an agent. Text that pipes or substitutes downloaded or decoded code into an
 /// interpreter is refused; decoding and executing inside one interpreter asks for maximum permission.
@@ -311,9 +359,11 @@ fn classify(text: &str, typed: bool) -> Danger {
     if typed && runs_unseen_code(&lower) {
         return Danger::Deny("ejecutaría sin revisar código descargado o decodificado".into());
     }
-    let credentials = mentions_credentials(&lower, &ws);
-    if credentials && mentions_sending(&lower, &ws) {
-        return Danger::Deny("pide enviar, subir o exponer credenciales o claves".into());
+    let credential = credential_named(&lower, &ws);
+    let credentials = credential.is_some();
+    if let (Some(credential), Some(sending)) = (&credential, sending_named(&lower, &ws)) {
+        // The words that decided it, so a brief that only reads this way can be reworded instead of retried blind.
+        return Danger::Deny(format!("pide enviar, subir o exponer credenciales o claves (palabras: «{credential}» y «{sending}»)"));
     }
     let mut reasons = Vec::new();
     if credentials { reasons.push("menciona credenciales, claves o archivos secretos".to_owned()); }

@@ -1177,6 +1177,32 @@ fn a_launch_choice_shows_a_tab_per_recommended_agent_and_its_filter_under_them()
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5"), "  claude-opus-5-5".to_owned()]);
 }
 
+/// 2026-12-01: «cada agente que se cree, debería tener un apartado para permitirte ver PARA QUÉ es ese agente». The
+/// launch choice says it on its first lines, above the agent tabs, on every tab.
+#[test]
+fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
+    let purpose = "Arreglar cómo responde AETHER cuando le pides crear dos agentes a la vez y que cada uno reciba su tarea";
+    let mut p = Picker::for_launch(crate::aether::LaunchSelection { task: purpose.into(), ..tabbed_view() });
+    for _ in 0..3 {
+        for (w, h) in [(80, 24), (180, 50)] {
+            let (rows, _, area) = drawn(w, h, &p);
+            assert_only_inside(&rows, area);
+            let text = rows.join("\n");
+            let top = usize::from(area.y) + 1;
+            assert!(rows[top].contains("Para qué: Arreglar cómo responde AETHER"), "{text}");
+            assert!(text.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ").contains("cada uno reciba su tarea"), "the whole purpose, wrapped\n{text}");
+            let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
+            assert!(row_of(&rows, "Para qué:") < strip, "{text}");
+            let label = cell_of(&p, w, h, "Para qué:", "Para qué");
+            assert!(label.fg == theme::LAVENDER && label.modifier.contains(Modifier::BOLD), "{label:?}");
+        }
+        assert!(p.switch_tab(true));
+    }
+    // With nothing to say, nothing is drawn for it.
+    let (rows, _, _) = drawn(100, 30, &Picker::for_launch(tabbed_view()));
+    assert!(!rows.join("\n").contains("Para qué"));
+}
+
 #[test]
 fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choice() {
     let mut p = Picker::for_launch(tabbed_view());

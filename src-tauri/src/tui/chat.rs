@@ -90,6 +90,7 @@ mod panel;
 mod constellation;
 mod memory_confirmation;
 mod selector;
+mod welcome;
 pub(super) mod usage_card;
 #[cfg(test)]
 mod tests;
@@ -194,7 +195,9 @@ pub(super) enum Entry {
     Options { labels: Vec<String>, pick: Pick },
     /// `waiting`: what the call stopped at when it ended in a question for the user (a card, a choice): neither done nor
     /// failed. Its words are the engine's (`AetherEvent::ToolWaiting`).
-    Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool },
+    /// `times`: how many calls in a row this row stands for (`Log::complete_tool` folds a call that went fine into the
+    /// row of the same tool right before it), drawn as «×N» after the name when more than one.
+    Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool, times: u32 },
     Diff(String),
     Check { header: String, body: String, truncated: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
@@ -298,7 +301,7 @@ impl Laid {
         std::mem::discriminant(entry).hash(&mut hasher);
         match entry {
             Entry::User(text) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
-            Entry::Tool { tool, summary, duration_ms, .. } => (tool, summary, duration_ms).hash(&mut hasher),
+            Entry::Tool { tool, summary, duration_ms, times, .. } => (tool, summary, duration_ms, times).hash(&mut hasher),
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
@@ -481,9 +484,9 @@ impl Log {
             Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
-            Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => Entry::Tool {
+            Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => Entry::Tool {
                 tool: clean(tool).replace('\n', " "), ok, waiting: waiting.map(|words| tool_ui_text(&words, 40)), summary: tool_ui_text(&summary, 80),
-                detail: tool_ui_text(&detail, 240), duration_ms, expanded,
+                detail: tool_ui_text(&detail, 240), duration_ms, expanded, times: times.max(1),
             },
             // The model's words: only what the engine's rule offers, cleaned like every text of the log.
             Entry::Options { labels, pick } => Entry::Options { labels: option_labels(&labels), pick },
@@ -507,6 +510,7 @@ impl Log {
                 let line = |s: String| clean(s).replace('\n', " ");
                 Entry::Choice(crate::aether::ChosenLaunch {
                     agent: line(c.agent), model: line(c.model), effort: c.effort.map(line), profile: c.profile.map(line), task: line(c.task),
+                    purpose: line(c.purpose),
                 })
             }
             Entry::Diff(_) | Entry::Check { .. } => entry,
@@ -581,20 +585,42 @@ impl Log {
     }
 
     pub(super) fn complete_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
+        // The same tool again right after itself, and fine both times: one row that counts the calls («read_file ×9»),
+        // with the newest argument beside it, every argument in its detail and the time of all of them. A turn that reads
+        // nine files is one line of its trail, not nine (2026-12-01: «reestructurar la vista del chat»). A failure, a call
+        // that waits for the user and a row whose detail is open always keep a row of their own.
+        if ok && self.draft.is_none() {
+            if let Some(Entry::Tool { tool: last, ok: true, waiting: None, summary, detail, duration_ms: spent, expanded: false, times }) = self.entries.back_mut() {
+                if last == tool {
+                    *times += 1;
+                    if let Some(argument) = argument {
+                        *summary = tool_ui_text(argument, 80);
+                        let joined = if detail.is_empty() { format!("Argumento: {argument}") } else { format!("{detail} · {argument}") };
+                        *detail = tool_ui_text(&joined, 240);
+                    }
+                    *spent = match (*spent, duration_ms) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
+                    return;
+                }
+            }
+        }
+        self.push_tool(tool, ok, argument, duration_ms);
+    }
+
+    fn push_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
         self.drop_draft();
         if let Some(expanded) = self.entries.iter_mut().rev().find_map(|entry| match entry {
             Entry::Tool { expanded, .. } => Some(expanded), _ => None,
         }) { *expanded = false; }
         self.push(Entry::Tool {
             tool: tool.into(), ok, waiting: None, summary: argument.unwrap_or_default().into(),
-            detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false,
+            detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false, times: 1,
         });
     }
 
     /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
     /// carries no duration (the call is not over).
     pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
-        self.complete_tool(tool, true, argument, None);
+        self.push_tool(tool, true, argument, None);
         if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
 
@@ -1280,10 +1306,14 @@ fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'stat
     let width = inner.saturating_sub(INDENT).min(READ_MAX).max(CHOICE_LABEL + 8);
     let room = width.saturating_sub(4 + CHOICE_LABEL).max(1);
     let model = match &c.effort { Some(e) => format!("{} · {}", c.model, effort_words(e)), None => c.model.clone() };
-    let task = if c.task.is_empty() { "sin tarea".to_owned() } else { format!("«{}»", c.task) };
+    let quoted = |text: &str| if text.is_empty() { "sin tarea".to_owned() } else { format!("«{text}»") };
     let mut facts = vec![("Agente", c.agent.clone(), false), ("Modelo", model, true)];
     if let Some(profile) = &c.profile { facts.push(("Perfil", profile.clone(), false)); }
-    facts.push(("Tarea", task, false));
+    // What the agent is for, and the task typed into it only when that is something else (a delegation's pointer to
+    // its handoff).
+    let purpose = if c.purpose.is_empty() { &c.task } else { &c.purpose };
+    facts.push(("Para qué", quoted(purpose), false));
+    if !c.task.is_empty() && c.task != *purpose { facts.push(("Tarea", quoted(&c.task), false)); }
     let lead = || vec![margin(), Span::styled(" ".repeat(INDENT), base())];
     let edge = |left: &str, text: &str, right: &str, style: Style| {
         let rule = width.saturating_sub(2 + cells(text) + 2);
@@ -1364,7 +1394,8 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
                 Line::from(spans)
             }).collect()
         }
-        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded } => {
+        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => {
+            let tool = &if *times > 1 { format!("{tool} ×{times}") } else { tool.clone() };
             let status = if *ok { "ok" } else { TOOL_FAILED };
             let tail = match (waiting, duration_ms) {
                 (Some(words), _) => format!(" {words}"),
@@ -1808,11 +1839,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         }
         lines.extend(tail);
     } else if lines.is_empty() && width > 2 * MARGIN {
-        // Nothing said yet in this session: one quiet line where the conversation will start, so the panel is not a void.
-        let room = width - 2 * MARGIN;
-        let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD))];
-        spans.extend(last::wrap(EMPTY_HINT, room.saturating_sub(INDENT).max(1)).into_iter().take(1).map(|l| Span::styled(l, Style::new().fg(MUTED).bg(NIGHT))));
-        lines.push(Line::from(spans));
+        // Nothing said yet in this session: the quiet line where the conversation will start and, when there is room,
+        // what AETHER can do (`welcome`), so the panel is not a void.
+        lines = welcome::lines(width, usize::from(body.height));
     }
     let top = body.height.saturating_sub(lines.len() as u16);
     let text_area = Rect::new(body.x, body.y + top, body.width, body.height - top);

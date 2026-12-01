@@ -175,6 +175,7 @@ pub(super) trait HostLink: Send + Sync {
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError>;
     fn kill(&self, id: &str) -> Result<(), TermError>;
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError>;
+    fn screen(&self, _id: &str) -> Result<Vec<String>, TermError> { Err(TermError::bad_request()) }
     /// Starts the host when it is not running (the client does it on its first request).
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError>;
     /// `spawn_launch` continuing the agent session `resume` (`/restart`). A link that cannot refuses.
@@ -218,6 +219,7 @@ impl HostLink for ClientLink {
     fn kill(&self, id: &str) -> Result<(), TermError> { self.client.kill(id) }
     fn forget(&self, id: &str) -> Result<(), TermError> { self.client.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.client.tail(id, lines) }
+    fn screen(&self, id: &str) -> Result<Vec<String>, TermError> { self.client.screen(id) }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.client.spawn_launch(program, cwd, Some(title), None, options, 120, 30).map(|s| s.id)
     }
@@ -288,6 +290,7 @@ impl Terminals for HostTerminals {
     fn kill(&self, id: &str) -> Result<(), TermError> { self.link.kill(id) }
     fn forget(&self, id: &str) -> Result<(), TermError> { self.link.forget(id) }
     fn tail(&self, id: &str, lines: usize) -> Result<Vec<String>, TermError> { self.link.tail(id, lines) }
+    fn screen(&self, id: &str) -> Result<Vec<String>, TermError> { self.link.screen(id) }
     fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> {
         self.link.spawn_launch(program, cwd, title, &LaunchOptions::default())
     }

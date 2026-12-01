@@ -104,6 +104,15 @@ pub(super) fn phase(m: &Mission, session: Option<&str>, git: &Result<diff::Missi
 }
 
 impl MissionRequest {
+    /// What the agent is for: the objective AETHER recorded for a delegation (whose task only points to its handoff),
+    /// else its task without the closing line every mission gets.
+    pub fn purpose(&self) -> &str {
+        if let Some(objective) = self.motive.as_ref().map(|m| m.objective.trim()).filter(|o| !o.is_empty()) { return objective; }
+        let task = self.task.as_str();
+        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
+            .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
+    }
+
     /// What the confirmation says it will do.
     pub fn summary(&self) -> String {
         let task = if self.task.is_empty() { crate::aether::NO_TASK.to_owned() } else { format!("con la tarea «{}»", clean(&self.task, crate::aether::FIRST_TASK_CHARS)) };
@@ -361,8 +370,11 @@ impl Aether {
             _ => Vec::new(),
         };
         let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
-        let summary = format!("{} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
-        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) });
+        // Which request it answers first: several recommendations in one turn each say what their agent would be for.
+        let purpose = format!("para «{}»", router::brief(&task, 60));
+        let summary = format!("{purpose} → {} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
+        // The terminal chat's row says the same beside the tool's name: which request this recommendation answers.
+        self.emit_console(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) }, Some(purpose), None);
         ToolOutcome::Result(serde_json::json!({
             "state": "recommendation", "program": r.program, "label": r.label, "kind": format!("{:?}", r.kind).to_lowercase(),
             // Which request this answers (several may be evaluated at once) and what a launch would send the agent.

@@ -52,6 +52,8 @@ struct Host {
     /// What the program in the terminal does with each accepted write (its screen, its idle clock). By default it
     /// shows typed text in its input, as every agent's does.
     on_write: Mutex<Option<Reaction>>,
+    /// The screen the host draws, when this fake host draws one (`None`: a host older than `screen`).
+    screen: Mutex<Option<Vec<String>>>,
 }
 type Reaction = Box<dyn FnMut(&Host, &[u8]) + Send>;
 impl Terminals for Host {
@@ -95,6 +97,7 @@ impl Terminals for Host {
     }
     fn kill(&self, id: &str) -> Result<(), TermError> { self.log.lock().unwrap().push(format!("kill {id}")); Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(self.tail.lock().unwrap().clone()) }
+    fn screen(&self, _: &str) -> Result<Vec<String>, TermError> { self.screen.lock().unwrap().clone().ok_or_else(TermError::bad_request) }
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
         if self.fail_spawn.load(Ordering::SeqCst) { return Err(TermError::new("spawn_failed", "no")); }
         let id = format!("n{}", self.spawned.lock().unwrap().len() + 1);
@@ -134,7 +137,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -1004,6 +1007,59 @@ fn no_enter_while_the_text_does_not_show_in_an_input_whatever_else_the_screen_do
     assert_eq!(task_rows(&r), ["failed"]);
 }
 
+/// 2026-12-01: two agents started from one message, and the user had to press Enter in both terminals. The host's
+/// transcript kept Claude Code's answered trust dialog under the pieces of the wrapped task («parece estar
+/// preguntándote algo»), and agy's repaint split its task into pieces with no start («no apareció en su entrada»).
+/// The screen the host draws showed each task in its input, with nothing else asked.
+#[test]
+fn a_task_the_drawn_screen_shows_in_its_input_is_submitted_whatever_the_transcript_kept() {
+    let claude_task = "Corregir dos fallos de Aether al crear varios agentes desde el chat. Confirma que el usuario no tenga que pulsar Intro y nunca contestes un aviso de trust";
+    let agy_task = "Quiero arreglar como se visualiza la interfaz del proyecto x y que la vista del chat se sienta mejor";
+    for (program, task, transcript, drawn) in [
+        ("claude", claude_task,
+            vec!["Do you trust the files in this folder?", "❯ 1. Yes, proceed", "Enter to confirm · Esc to exit", "│ > Corregir dos fallos de Aether al crear │", "varios agentes desde el chat. Confirma", "│ trust │"],
+            vec!["╭──────────────────────────────────────────╮", "│ > Corregir dos fallos de Aether al crear │", "│   varios agentes desde el chat. Confirma │", "│   que el usuario no tenga que pulsar     │", "│   Intro y nunca contestes un aviso de    │", "│   trust                                  │", "╰──────────────────────────────────────────╯", "  ? for shortcuts"]),
+        ("agy", agy_task,
+            vec!["Antigravity CLI 1.5.20", "> Auto mode: edits & safe commands run automatically", "Quiero arreglar como se visual", "iza la interfaz"],
+            vec!["Antigravity CLI 1.5.20", "", "> Quiero arreglar como se visualiza la interfaz del proyecto x y que", "  la vista del chat se sienta mejor", "", "  ctrl+c to exit"]),
+    ] {
+        let r = rig();
+        *r.host.listed_program.lock().unwrap() = Some(program);
+        r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+        *r.host.screen.lock().unwrap() = Some(vec!["".into()]);
+        let (transcript, drawn): (Vec<String>, Vec<String>) = (transcript.iter().map(|l| l.to_string()).collect(), drawn.iter().map(|l| l.to_string()).collect());
+        *r.host.on_write.lock().unwrap() = Some(Box::new(move |host: &Host, bytes: &[u8]| {
+            if bytes != b"\r" {
+                host.tail.lock().unwrap().extend(transcript.clone());
+                *host.screen.lock().unwrap() = Some(drawn.clone());
+            }
+        }));
+        r.aether.deliver_later("n1".into(), task.into(), false);
+        assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{program}: {:?}", r.says());
+        assert_eq!(*r.host.log.lock().unwrap(), [format!("n1:{task}"), "n1:\r".to_string()], "{program}");
+        assert_eq!(task_rows(&r), ["ok"], "{program}");
+    }
+}
+
+#[test]
+fn enter_is_never_pressed_into_a_dialog_the_drawn_screen_shows() {
+    // The transcript would read as the echo of the task; the screen shows a dialog, and Enter would answer it.
+    let r = rig();
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    *r.host.screen.lock().unwrap() = Some(vec!["".into()]);
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host: &Host, bytes: &[u8]| {
+        if bytes != b"\r" {
+            host.tail.lock().unwrap().push(format!("> {}", String::from_utf8_lossy(bytes)));
+            *host.screen.lock().unwrap() = Some(["Do you trust the files in this folder?", "❯ 1. Yes, proceed", "  2. No, exit", "Enter to confirm · Esc to exit"].map(String::from).to_vec());
+        }
+    }));
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("parece estar preguntándote algo y no pulsé Enter"))), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(*r.host.log.lock().unwrap(), ["n1:initial task"]);
+    assert_eq!(task_rows(&r), ["failed"]);
+}
+
 #[test]
 fn a_long_task_the_input_folds_into_a_paste_marker_is_still_submitted() {
     let r = rig();
@@ -1062,6 +1118,8 @@ fn an_enter_is_never_given_to_another_program_that_took_the_terminal() {
 fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     let r = rig();
     let ui = result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "arregla el CSS del menú"}) }, 4_000));
+    // Its row in the chat says which request it answers (2026-12-01, «PARA QUÉ»).
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: true, summary } if tool == "recommend_agent" && summary.starts_with("para «arregla el CSS del menú» → "))), "{:?}", r.events.lock().unwrap());
     let ui: serde_json::Value = serde_json::from_str(&ui).unwrap();
     assert_eq!(ui["program"], "claude");
     assert_eq!(ui["fallback"], false);
@@ -2450,7 +2508,7 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     assert_eq!(view.brief, "para interfaz");
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
     let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
-    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into() });
+    assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
     assert_eq!(chosen.text(), "Escogiste el modelo claude-opus-5-5 para la tarea «arregla el CSS del menú». Falta confirmar el inicio de Claude Code.");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "choosing is not launching");
 }
@@ -2504,13 +2562,13 @@ fn picking_on_another_agents_tab_launches_that_agent_with_its_own_catalog() {
 fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
     use crate::terminal::protocol::LaunchOptions;
     let chosen = LaunchOptions { model: Some("claude-bridge/claude-opus-5-5".into()), effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), ..Default::default() };
-    let gentle = crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README");
+    let gentle = crate::aether::launch_selection::confirmation("gentle-shell", &chosen, "documenta el README", "documenta el README");
     assert_eq!(gentle, crate::aether::ChosenLaunch { agent: "Gentle Shell".into(), model: "claude-bridge/claude-opus-5-5".into(),
-        effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into() });
+        effort: Some("medium".into()), profile: Some("opus-sonnet-deepseek".into()), task: "documenta el README".into(), purpose: "documenta el README".into() });
     assert_eq!(gentle.text(),
         "Escogiste el modelo claude-bridge/claude-opus-5-5 (esfuerzo medium, perfil opus-sonnet-deepseek) para la tarea «documenta el README». Falta confirmar el inicio de Gentle Shell.");
     let plain = LaunchOptions { model: Some("claude-sonnet-5-5".into()), ..LaunchOptions::default() };
-    assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, "").text(),
+    assert_eq!(crate::aether::launch_selection::confirmation("claude", &plain, "", "").text(),
         "Escogiste el modelo claude-sonnet-5-5 para iniciar Claude Code sin tarea. Falta confirmar el inicio de Claude Code.");
 }
 

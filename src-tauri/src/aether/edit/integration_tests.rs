@@ -542,6 +542,17 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     assert!(view.tabs[0].reason.ends_with(": el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)"), "{}", view.tabs[0].reason);
     assert!(view.tabs[1].reason.ends_with(": no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo"), "{}", view.tabs[1].reason);
     assert!(view.star && view.program == "claude");
+    // What the agent is for is the delegated objective, not the pointer the agent is typed (2026-12-01, «PARA QUÉ»).
+    assert_eq!(view.task, "revisa el diff de la rama");
+    let chosen = rig.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
+    assert_eq!(chosen.purpose, "revisa el diff de la rama");
+    assert!(chosen.task.starts_with("Lee primero el handoff"), "{chosen:?}");
+    assert!(chosen.text().contains("para «revisa el diff de la rama»"), "{}", chosen.text());
+    let AetherEvent::Confirm { what, parts, .. } = rig.aether.launch_approval().unwrap().card else { panic!("a card") };
+    assert!(what.contains("para «revisa el diff de la rama»"), "{what}");
+    let purpose = parts.iter().position(|p| p.label == "Para qué (Claude Code)" && p.text == "revisa el diff de la rama").expect("the card says what the agent is for");
+    let pointer = parts.iter().position(|p| p.label.starts_with("Tarea para ") && p.text.starts_with("Lee primero el handoff: ")).expect("and what it is typed");
+    assert!(purpose < pointer, "{parts:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -298,3 +298,14 @@ fn alternate_screen_switches_are_found_by_their_codes() {
     let block = b"a\x1b[?1049hb\x1b[?25l\x1b[?1;47lc\x1b[?1049";
     assert_eq!(alternate_switches(block), vec![(1, 9), (16, 24)]);
 }
+
+#[test]
+fn rows_are_what_the_screen_shows_now_wrapped_and_without_what_was_cleared() {
+    let mut mirror = Mirror::new(20, 6, 1 << 16);
+    // A dialog, then the program clears it and draws its input with a long line the terminal wraps.
+    mirror.feed(b"Do you trust this?\r\n> 1. Yes\r\n");
+    mirror.feed(b"\x1b[2J\x1b[H> revisa el flujo de login completo");
+    let rows = mirror.rows();
+    assert_eq!(rows, ["> revisa el flujo de", " login completo"], "down to the last written row");
+    assert!(!rows.iter().any(|row| row.contains("trust")), "{rows:?}");
+}

@@ -1240,7 +1240,7 @@ fn op_summary(op: &Op) -> String {
         Op::Dispatch(m) => m.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
-            format!("Delegación con handoff ({}): {}.{restore}", m.reason.code(), m.mission.summary())
+            format!("Delegación con handoff ({}) para «{}»: {}.{restore}", m.reason.code(), clean(m.mission.purpose(), 200), m.mission.summary())
         }
         Op::DeleteAgent(a) => visibility::summary(a),
         Op::MergeMission(m) => m.summary(),
@@ -1278,7 +1278,12 @@ fn op_details(op: &Op) -> String {
 fn op_parts(op: &Op) -> Vec<ConfirmPart> {
     match op {
         Op::Dispatch(m) => m.parts(),
-        Op::Delegate(m) => m.mission.parts(),
+        Op::Delegate(m) => {
+            // The typed task only points to the handoff: what the agent is for is said above it.
+            let mut parts = m.mission.parts();
+            parts.insert(1.min(parts.len()), ConfirmPart::data(format!("Para qué ({})", clean(&m.mission.label, 40)), clean(m.mission.purpose(), FIRST_TASK_CHARS)));
+            parts
+        }
         Op::MergeMission(m) => m.parts(),
         Op::DeliverMission(d) => d.parts(),
         Op::IntegrateWorktrees(w) => w.parts(),
@@ -3514,7 +3519,10 @@ impl Aether {
                 let target = targets(&list).into_iter().find(|t| t.hosted_id == hosted);
                 let asks = |lines: &[String]| first_task::asks_now(&current.program, lines);
                 let Ok(tail) = term.tail(&hosted, first_task::SCREEN_LINES) else { continue };
-                question = asks(&tail) || target.as_ref().and_then(|t| t.owner.as_ref())
+                // The drawn screen when the host has one: a dialog the user answered is gone from it, not from the transcript.
+                // It is also what the typing is compared with afterwards (`first_task::submit`).
+                let drawn = term.screen(&hosted).ok();
+                question = drawn.as_ref().map_or_else(|| asks(&tail), |rows| asks(crate::assistant::actions::echo::drawn_end(rows))) || target.as_ref().and_then(|t| t.owner.as_ref())
                     .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
                 held_back |= question;
                 if question { continue; }
@@ -3572,7 +3580,7 @@ impl Aether {
                 // even when we never see an echo or Enter. The mission's watch counts idle only after Enter.
                 set_phase(Phase::PossiblyWritten);
                 let outcome = match first {
-                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, typed_at, pace, &asks, &cancelled, &mut || {
+                    Ok(()) => first_task::submit(&*term, &assistant, &hosted, current, owner.clone(), &task, &tail, drawn.as_deref(), typed_at, pace, &asks, &cancelled, &mut || {
                         set_phase(Phase::Sent);
                         if let Some(after) = after.take() { after(); }
                     }),

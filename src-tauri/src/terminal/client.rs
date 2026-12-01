@@ -278,6 +278,13 @@ impl TerminalClient {
         parse(reply.get("lines").cloned().unwrap_or(Value::Null))
     }
 
+    /// The rows the session's screen shows now, as the host's own terminal emulator draws them. A host older than this
+    /// request refuses it with `bad_request`.
+    pub fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
+        let reply = self.inner.request("screen", json!({ "id": id }), REQUEST_TIMEOUT)?;
+        parse(reply.get("lines").cloned().unwrap_or(Value::Null))
+    }
+
     /// Asks the host to exit; refused with `busy` while any session runs.
     pub fn shutdown_host(&self) -> Result<(), TermError> {
         self.inner.request("shutdown", json!({}), REQUEST_TIMEOUT).map(|_| ())

@@ -105,6 +105,21 @@ pub(super) struct Launch {
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente · ";
+/// What heads the lines that say what the agent of a launch choice is for, and the most lines of them.
+const PURPOSE_LABEL: &str = "Para qué: ";
+const PURPOSE_LINES: usize = 2;
+
+/// A line of what the agent is for: its label lit on the first one.
+fn purpose_line(line: &str) -> Line<'static> {
+    match line.strip_prefix(PURPOSE_LABEL) {
+        Some(rest) => Line::from(vec![
+            Span::styled(PURPOSE_LABEL, Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
+            Span::styled(rest.to_owned(), Style::new().fg(theme::TEXT)),
+        ]),
+        None => Line::styled(line.to_owned(), Style::new().fg(theme::TEXT)),
+    }
+}
+
 /// The most lines of warning a launch choice draws above its rows (its tab strip, its path and its rules are apart).
 const HEAD_LINES: usize = 6;
 /// What a list that can be searched adds last to its bottom border (a narrow modal clips it first).
@@ -464,12 +479,16 @@ pub(super) struct Picker {
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
     tab: usize,
+    /// What the agent of a launch choice is for (`LaunchSelection::task`), said above its rows.
+    purpose: String,
 }
 
 /// One line above the rows: a launch choice's agent tabs and the rule under them, a warning, its path, the buttons of
 /// its filter, the rule before its rows; and the search line of any list being searched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Head {
+    /// A line of what the agent of a launch choice is for (`Picker::purpose`).
+    Purpose(String),
     Tabs,
     Rule,
     Warn(String),
@@ -491,7 +510,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, tabs: Vec::new(), tab: 0 }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, tabs: Vec::new(), tab: 0, purpose: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -533,9 +552,11 @@ impl Picker {
     pub(super) fn for_launch(mut view: crate::aether::LaunchSelection) -> Self {
         let tabs = std::mem::take(&mut view.tabs);
         let tab = tabs.iter().position(|t| t.program == view.program).unwrap_or(0);
+        let purpose = view.task.clone();
         let mut picker = Self::launch_choice(view);
         picker.tabs = tabs;
         picker.tab = tab;
+        picker.purpose = purpose;
         picker
     }
 
@@ -547,6 +568,7 @@ impl Picker {
         let tab = if forward { (self.tab + 1) % len } else { (self.tab + len - 1) % len };
         let tabs = std::mem::take(&mut self.tabs);
         let mut next = Self::launch_choice(tabs[tab].clone());
+        next.purpose = std::mem::take(&mut self.purpose);
         next.tabs = tabs;
         next.tab = tab;
         *self = next;
@@ -803,12 +825,14 @@ impl Picker {
         if step.launch.is_none() {
             return search.into_iter().collect();
         }
+        let purpose = (!self.purpose.is_empty()).then(|| wrap(&format!("{PURPOSE_LABEL}{}", self.purpose), width)).into_iter().flatten()
+            .take(PURPOSE_LINES).map(Head::Purpose);
         let tabs = (!self.tabs.is_empty()).then_some([Head::Tabs, Head::Rule]).into_iter().flatten();
         let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn).take(HEAD_LINES);
         let groups = step.filter.iter().flat_map(|filter| 0..filter.lines(width)).map(Head::Groups);
         let said: Vec<Head> = note.chain((!step.crumb.is_empty()).then_some(Head::Crumb)).chain(groups).collect();
         let split = (!said.is_empty()).then_some(Head::Split);
-        tabs.chain(said).chain(split).chain(search).collect()
+        purpose.chain(tabs).chain(said).chain(split).chain(search).collect()
     }
 
     /// The tab strip of a choice with agent tabs: each agent's label (★ on the router's first), the open one bracketed.
@@ -1054,6 +1078,7 @@ fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
             .or_else(|| head.iter().position(|h| *h == Head::Crumb))
             .or_else(|| head.iter().rposition(|h| matches!(h, Head::Groups(_))))
             .or_else(|| head.iter().position(|h| *h == Head::Rule))
+            .or_else(|| head.iter().rposition(|h| matches!(h, Head::Purpose(_))))
             .unwrap_or(0);
         head.remove(drop);
     }
@@ -1338,6 +1363,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
                 rows.push(Line::styled(clip(&format!("  Sin coincidencias para «{query}»"), inner), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)));
             }
             let head = head_in(picker, area).into_iter().map(|head| match head {
+                Head::Purpose(l) => purpose_line(&l),
                 Head::Tabs => tab_line(picker, inner),
                 Head::Rule => Line::styled("─".repeat(inner), Style::new().fg(theme::MUTED)),
                 Head::Split => Line::styled("─".repeat(inner), Style::new().fg(theme::FAINT)),

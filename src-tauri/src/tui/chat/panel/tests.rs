@@ -3183,7 +3183,7 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     let (tx, rx) = channel();
     panel.set_console_events(rx);
     let start = Instant::now();
-    for (tool, argument, elapsed) in [("read_file", "src/older.rs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
+    for (tool, argument, elapsed) in [("list_dir", "docs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
         tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
         tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok: true, summary: "raw output must stay hidden".into() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
     }
@@ -3194,9 +3194,41 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
     panel.toggle_tool_detail();
     let expanded = text(&panel);
-    assert!(expanded.contains("Argumento: src/latest.rs") && !expanded.contains("Argumento: src/older.rs"), "{expanded}");
+    assert!(expanded.contains("Argumento: src/latest.rs") && !expanded.contains("Argumento: docs"), "{expanded}");
     panel.toggle_tool_detail();
     assert_eq!(text(&panel), collapsed);
+}
+
+/// 2026-12-01: a turn that read nine files drew nine `read_file` rows before its answer. Calls of the same tool in a row
+/// that went fine are one row that counts them; a failure, a different tool or a call that waits keep their own.
+#[test]
+fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_keeps_its_own() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = channel();
+    panel.set_console_events(rx);
+    let start = Instant::now();
+    let send = |tool: &str, ok: bool, argument: &str, elapsed: u64| {
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, emitted_at: start, argument: None, duration_ms: None })).unwrap();
+        tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event: AetherEvent::Tool { tool: tool.into(), ok, summary: String::new() }, emitted_at: start + Duration::from_millis(elapsed), argument: Some(argument.into()), duration_ms: None })).unwrap();
+    };
+    send("session_read", true, "s1", 10);
+    send("session_read", true, "s2", 20);
+    for (i, file) in ["a.rs", "b.rs", "c.rs"].iter().enumerate() { send("read_file", true, file, 10 * (i as u64 + 1)); }
+    send("read_file", false, "secret.rs", 5);
+    send("read_file", true, "d.rs", 7);
+    send("git", true, "status", 3);
+    panel.poll();
+    let rows: Vec<String> = screen(100, 30, &panel).0.iter().map(|row| text_of(row)).filter(|r| !r.trim().is_empty()).collect();
+    let text = rows.join("\n");
+    assert!(text.contains("session_read ×2  s2 ok · 30 ms"), "{text}");
+    assert!(text.contains("read_file ×3  c.rs ok · 60 ms"), "{text}");
+    assert!(text.contains("read_file  secret.rs falló"), "a failure has its own row: {text}");
+    assert!(text.contains("read_file  d.rs ok · 7 ms") && text.contains("git  status ok · 3 ms"), "{text}");
+    assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
+    // Every argument of the folded calls is in its detail.
+    assert_eq!(panel.log().entries().count(), 5);
+    let detail = panel.log().entries().find_map(|e| match e { Entry::Tool { tool, times: 3, detail, .. } if tool == "read_file" => Some(detail.clone()), _ => None }).unwrap();
+    assert_eq!(detail, "Argumento: a.rs · b.rs · c.rs");
 }
 
 #[test]
