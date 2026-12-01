@@ -157,8 +157,8 @@ fn events_are_applied_in_arrival_order() {
         log.entries().cloned().collect::<Vec<_>>(),
         [
             Entry::Aether { text: "miro el radar".into(), is_final: false },
-            Entry::Tool { tool: "session_list".into(), ok: true, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
-            Entry::Tool { tool: "read_file".into(), ok: false, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false },
+            Entry::Tool { tool: "session_list".into(), ok: true, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false, times: 1 },
+            Entry::Tool { tool: "read_file".into(), ok: false, waiting: None, summary: String::new(), detail: String::new(), duration_ms: None, expanded: false, times: 1 },
             Entry::Aether { text: "listo".into(), is_final: true },
         ]
     );
@@ -1188,4 +1188,46 @@ fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() 
         let kept: usize = log.laid.borrow().slots.values().map(Vec::len).sum();
         assert!(kept <= LAID_MAX && kept == log.laid.borrow().kept, "{kept} kept rows after {n} changes");
     }
+}
+
+// ---- A new chat (`welcome`) -------------------------------------------------------------------------------------
+
+/// 2026-12-01: «hay información referente a las acciones que puede realizar aether que podríamos mostrar al usuario».
+#[test]
+fn a_new_chat_says_what_aether_can_do_with_examples_and_the_real_commands() {
+    let rows = plain(&super::welcome::lines(120, 40));
+    let text = rows.join("\n");
+    assert!(rows[0].contains("✧ sesión nueva · pulsa i y pregunta por tus agentes"), "{text}");
+    assert!(text.contains("antes de actuar te muestro una tarjeta para que confirmes"), "{text}");
+    let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not drawn:\n{text}"));
+    for (label, command) in [("Agentes", "/new"), ("Seguimiento", "/tail"), ("Misiones", "/mission"), ("Proyecto", "/project"), ("Esta charla", "/model")] {
+        assert!(at(label) < at(command), "{label} before its commands\n{text}");
+    }
+    assert!(at("Agentes") < at("Seguimiento") && at("Seguimiento") < at("Misiones") && at("Misiones") < at("Proyecto"), "{text}");
+    assert!(rows.last().unwrap().contains("/help los lista todos"), "{text}");
+    // Every command it names is one the table has.
+    for name in super::welcome::named_commands() {
+        assert!(crate::tui::commands::find(name).is_some(), "/{name} is not a command");
+    }
+    // Nothing is drawn past the panel's width.
+    assert!(rows.iter().all(|r| r.trim_end().chars().count() <= 120), "{text}");
+}
+
+#[test]
+fn a_new_chat_in_a_small_panel_keeps_its_quiet_line_and_only_the_sections_that_fit() {
+    for (width, height) in [(30, 40), (120, 5)] {
+        let rows = plain(&super::welcome::lines(width, height));
+        assert_eq!(rows.len(), 1, "{width}x{height}: {rows:?}");
+        assert!(rows[0].contains("✧ sesión nueva"), "{rows:?}");
+    }
+    let full = super::welcome::lines(120, 60).len();
+    for height in 8..full {
+        let rows = plain(&super::welcome::lines(120, height));
+        assert!(rows.len() <= height, "{height}: {} rows", rows.len());
+        assert!(rows.len() == 1 || rows.last().unwrap().contains("/help"), "a guide that is drawn ends with how to see the rest: {rows:?}");
+    }
+    // The examples wrap under their own column in a narrow panel.
+    let rows = plain(&super::welcome::lines(60, 60));
+    let agents = rows.iter().position(|r| r.contains("Agentes")).unwrap();
+    assert!(rows[agents + 1].starts_with(&" ".repeat(1 + 2 + 13)) && rows[agents + 1].trim().starts_with(|c: char| c.is_alphabetic()), "{rows:?}");
 }

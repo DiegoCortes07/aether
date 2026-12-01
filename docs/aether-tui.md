@@ -1985,7 +1985,16 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
 - **The chat opens empty (T20b).** `Panel::new` starts with an empty log: the turns of earlier sessions are not drawn
   again. Nothing is deleted: they stay in the `tui` conversation and the engine still hands the recent ones to the model
   as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
-  tus agentes`, which goes with the first message.
+  tus agentes`, which goes with the first message. Under it, when the panel has room (2026-12-01, `chat/welcome.rs`),
+  a short guide of what AETHER can do: one line saying that it asks before acting, then five sections (`Agentes`,
+  `Seguimiento`, `Misiones`, `Proyecto`, `Esta charla`), each with an example of asking in words and the commands that do
+  the same, and a closing line (`escribe / para buscar un comando · /help los lista todos · ? los atajos`). Only the
+  sections that fit whole are drawn; a narrow or short panel keeps the quiet line alone. Every command it names comes
+  from the command table, so a renamed one is left out.
+- **Tool rows fold (2026-12-01).** Calls of the same tool in a row that went fine are one row of the trail
+  (`read_file ×3  c.rs ok · 60 ms`): the newest argument beside it, every argument in its detail, the time of all of
+  them. A failed call, a call that waits for the user, another tool or a row whose detail is open keep a row of their
+  own.
 - **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
   true)` is on screen. Wide (≥ 100 columns): every panel stays where the everyday layout has it (AETHER is already the
   right column of the whole body, chat-libre-segundo-plano S3); the input bar becomes the foot of AETHER's column and the
