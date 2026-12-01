@@ -7061,7 +7061,12 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         u4_search("claude", "claude-w2-55bb"),
         u6_verify_call(serde_json::json!({})),
     ]);
-    assert!(p.iter().all(|prompt| prompt.len() <= 64 * 1024), "prompts stay within 64 KiB budget: {:?}", p.iter().map(String::len).collect::<Vec<_>>());
+    // The budget is the prompt's content: the rig's folder sits under the checkout, so its path (how deep the clone
+    // or worktree is) is counted as one short placeholder, however it is spelled in the prompt.
+    let parent = r.folder.parent().unwrap().to_string_lossy().into_owned();
+    let spellings = [parent.replace('\\', "\\\\"), parent.clone(), parent.replace('\\', "/")];
+    let sizes: Vec<usize> = p.iter().map(|prompt| spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>")).len()).collect();
+    assert!(sizes.iter().all(|size| *size <= 64 * 1024), "prompts stay within 64 KiB budget: {sizes:?}");
     let step2 = &p[1];
     let (open, close) = (step2.find("<tool_results>").unwrap(), step2.find("</tool_results>").unwrap());
     let rules_and_world = &step2[..open];
