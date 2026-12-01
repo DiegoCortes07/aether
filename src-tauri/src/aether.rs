@@ -2283,7 +2283,8 @@ impl Aether {
                 // line of placeholders) must not throw away the steps already done: ask the same step once more. A second
                 // broken envelope gives its say (`parse_reply`); a second line of placeholders is no answer at all.
                 (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
-                if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && protocol::parse_reply(&r.response).say == r.response.trim()) {
+                // Calls written out as text twice are no answer either: they never ran (S5).
+                if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && { let say = protocol::parse_reply(&r.response).say; say == r.response.trim() || protocol::prints_calls(&say) }) {
                     attempt = Err(AssistantError::new("invalid", "el modelo devolvió una respuesta sin contenido utilizable (lo intenté dos veces)"));
                 }
             } else if matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {

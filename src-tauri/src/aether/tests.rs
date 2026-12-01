@@ -6511,6 +6511,24 @@ fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
     assert_eq!(r.prompts().len(), 2);
 }
 
+/// odd/tasks/fix-fallback-progress-final.md S5-S6: calls written as a Python dict (single quotes) run like any others,
+/// and calls that cannot be read are asked once more and never shown as the answer, twice or not.
+#[test]
+fn calls_the_model_wrote_in_single_quotes_run_and_unreadable_ones_are_never_the_answer() {
+    let single = "{'say': 'Miro los espacios.', 'calls': [{'tool': 'list_workspaces', 'args': {}}]}";
+    let r = rig(&[single, r#"{"say":"Hay espacios de trabajo."}"#], none());
+    assert_eq!(r.aether.say("¿qué espacios hay?").unwrap().reply, "Hay espacios de trabajo.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "the call ran and the model answered from it, with no extra ask");
+    assert!(prompts[1].contains("list_workspaces"), "{}", prompts[1]);
+
+    let cut = "{'say': 'Detengo el agente.', 'calls': [{'tool': 'stop_agent', 'args': {'session': 'a1'";
+    let r = rig(&[cut, cut], none());
+    let reply = r.aether.say("para el agente a1").unwrap().reply;
+    assert_eq!(r.prompts().len(), 2, "asked once more");
+    assert!(!reply.contains("calls") && !reply.contains("stop_agent") && !reply.starts_with("Detengo"), "{reply}");
+}
+
 /// S6: a question that has only read gets its answer once its reading budget is spent; a request to do something, or a
 /// turn that acted, is never cut by it.
 #[test]

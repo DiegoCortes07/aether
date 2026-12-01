@@ -93,13 +93,122 @@ impl Call {
 
 /// A reply that is not the JSON we asked for is still something the model wanted to say.
 pub fn parse_reply(response: &str) -> Reply {
-    let payload = crate::assistant::json_payload(response);
-    match serde_json::from_str::<Reply>(payload) {
-        Ok(r) if !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty() => r,
+    match read_envelope(response) {
+        Some(r) => r,
         // A broken envelope whose say reads cleanly gives that say, never the JSON around it; any other reply is still
         // what the model wanted to say, whole.
-        _ => Reply { say: broken_envelope(response).then(|| lenient_say(response)).flatten().unwrap_or_else(|| response.trim().to_owned()), ..Reply::default() },
+        None => Reply { say: broken_envelope(response).then(|| lenient_say(response)).flatten().unwrap_or_else(|| response.trim().to_owned()), ..Reply::default() },
     }
+}
+
+const ENVELOPE_KEYS: [&str; 4] = ["say", "calls", "options", "tasks"];
+
+fn filled(r: &Reply) -> bool { !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty() }
+
+/// The envelope a reply holds (odd/tasks/fix-fallback-progress-final.md S5-S6): strict JSON first; then each object in
+/// it that opens with a key of the envelope, as written or repaired (`repair_json`: single quotes, unescaped quotes or
+/// raw line breaks in a string), so prose with braces of its own before it does not hide it. An envelope the model
+/// wrote inside the say of another is the one that counts: its calls are what it meant to run.
+fn read_envelope(response: &str) -> Option<Reply> {
+    let strict = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).ok().filter(filled);
+    let reply = strict.or_else(|| envelope_starts(response).find_map(|at| envelope_at(&response[at..])))?;
+    Some(nested(reply))
+}
+
+/// Where each object of `text` that opens with a quoted key of the envelope starts.
+fn envelope_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices('{').map(|(at, _)| at).filter(|&at| {
+        let rest = text[at + 1..].trim_start();
+        ENVELOPE_KEYS.iter().any(|key| [format!("\"{key}\""), format!("'{key}'")].iter().any(|quoted| rest.starts_with(quoted.as_str())))
+    })
+}
+
+/// The envelope `text` starts with, read as written or repaired; whatever follows it is left out.
+fn envelope_at(text: &str) -> Option<Reply> {
+    let read = |t: &str| crate::assistant::first_json_value(t).and_then(|v| serde_json::from_str::<Reply>(v).ok()).filter(filled);
+    read(text).or_else(|| read(&repair_json(text)))
+}
+
+/// A reply whose say is itself an envelope with calls (`{"say":"{\"say\":…,\"calls\":[…]}"}`): that envelope, with the
+/// words before it as its say when it has none. One level only: a say is never read as an envelope twice.
+fn nested(reply: Reply) -> Reply {
+    if !reply.calls.is_empty() || !reply.tasks.is_empty() { return reply; }
+    let say = reply.say.as_str();
+    let inner = envelope_starts(say).find_map(|at| {
+        let inner = envelope_at(&say[at..])?;
+        let whole = say[..at].trim().trim_end_matches("```json").trim_end_matches("```").trim().is_empty();
+        (whole || !inner.calls.is_empty()).then(|| (say[..at].trim().to_owned(), inner))
+    });
+    match inner {
+        Some((before, mut inner)) => {
+            if inner.say.trim().is_empty() { inner.say = before; }
+            inner
+        }
+        None => reply,
+    }
+}
+
+/// Rewrites a JSON-like object into JSON a parser reads: single-quoted strings become double-quoted, a quote that
+/// does not end its string (the next non-blank character is not `,` `:` `}` `]`) is escaped, raw line breaks and tabs
+/// inside a string are escaped, and Python's `True`/`False`/`None` become `true`/`false`/`null`. Only for an object
+/// that already failed strict parsing.
+fn repair_json(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    out.push('"');
+                } else if let Some((python, json)) = [("True", "true"), ("False", "false"), ("None", "null")].iter().find(|(p, _)| {
+                    chars[i..].iter().take(p.len()).copied().eq(p.chars())
+                        && !chars.get(i + p.len()).is_some_and(|n| n.is_alphanumeric())
+                        && !(i > 0 && chars[i - 1].is_alphanumeric())
+                }) {
+                    out.push_str(json);
+                    i += python.len();
+                    continue;
+                } else {
+                    out.push(c);
+                }
+            }
+            Some(q) => match c {
+                '\\' => {
+                    match chars.get(i + 1) {
+                        // JSON has no `\'`: the apostrophe itself.
+                        Some('\'') => out.push('\''),
+                        Some(next) => { out.push('\\'); out.push(*next); }
+                        None => out.push_str("\\\\"),
+                    }
+                    i += 2;
+                    continue;
+                }
+                c if c == q => {
+                    let next = chars[i + 1..].iter().find(|n| !n.is_whitespace());
+                    if next.is_none_or(|n| matches!(n, ',' | ':' | '}' | ']')) {
+                        quote = None;
+                        out.push('"');
+                    } else if q == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push('\'');
+                    }
+                }
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {}
+                c => out.push(c),
+            },
+        }
+        i += 1;
+    }
+    out
 }
 
 /// A reply that cannot be the answer as it stands (odd/tasks/aether-haiku-latency-live-detection.md S6): the envelope
@@ -107,6 +216,8 @@ pub fn parse_reply(response: &str) -> Reply {
 /// line (Haiku through `anthropic-api`: six lines of `_call_placeholder`). The step is asked once more.
 pub fn unusable_reply(response: &str) -> bool {
     if broken_envelope(response) { return true; }
+    // Calls written out as text are never an answer (S5): the step is asked again.
+    if prints_calls(&parse_reply(response).say) { return true; }
     // An envelope with nothing in it (DeepSeek, 2026-11-28: `{"say":""}`).
     if let Ok(r) = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)) {
         if first_key(response).is_some() && r.say.trim().is_empty() && r.calls.is_empty() && r.tasks.is_empty() { return true; }
@@ -119,10 +230,23 @@ pub fn unusable_reply(response: &str) -> bool {
 /// (asking again would only cost a whole model call for the same words).
 pub fn readable_broken_say(response: &str) -> bool { broken_envelope(response) && lenient_say(response).is_some() }
 
-/// An object that opens with a key of the envelope (`say`, `calls`, `options`, `tasks`) and does not parse.
+/// Text that writes out a list of calls (`"calls": [`, in either quote style or escaped, with a `tool` in it): what a
+/// reply must never show as its answer, since nothing in it ran (odd/tasks/fix-fallback-progress-final.md S5).
+pub fn prints_calls(text: &str) -> bool {
+    text.contains("tool") && ["\"calls\"", "'calls'", "\\\"calls\\\""].iter().any(|key| {
+        text.match_indices(key).any(|(at, _)| {
+            let rest = text[at + key.len()..].trim_start().trim_start_matches('\\').trim_start_matches('"').trim_start();
+            rest.strip_prefix(':').is_some_and(|r| r.trim_start().starts_with('['))
+        })
+    })
+}
+
+/// An object that opens with a key of the envelope (`say`, `calls`, `options`, `tasks`) and does not parse, not even
+/// repaired into one with calls (`read_envelope`): those run as they are.
 fn broken_envelope(response: &str) -> bool {
-    first_key(response).is_some_and(|key| ["say", "calls", "options", "tasks"].contains(&key))
+    first_key(response).is_some_and(|key| ENVELOPE_KEYS.contains(&key))
         && serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).is_err()
+        && !read_envelope(response).is_some_and(|r| !r.calls.is_empty())
 }
 
 /// The text of the `"say"` string of a broken envelope, read as a JSON string up to its closing quote.
@@ -183,12 +307,15 @@ fn opens_with_own_tag(response: &str) -> bool {
     rest[name..].lines().next().is_some_and(|after| after.starts_with('>') || (after.starts_with(char::is_whitespace) && after.contains('>')))
 }
 
-/// The first key of a reply that is a JSON object (after an optional ```json fence), if it is one.
+/// The first key of a reply that is a JSON object (after an optional ```json fence), if it is one; single-quoted as a
+/// Python dict too.
 fn first_key(response: &str) -> Option<&str> {
     let t = response.trim();
     let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t);
-    let rest = t.trim_start().strip_prefix('{')?.trim_start().strip_prefix('"')?;
-    rest.find('"').map(|end| &rest[..end])
+    let rest = t.trim_start().strip_prefix('{')?.trim_start();
+    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let rest = &rest[1..];
+    rest.find(quote).map(|end| &rest[..end])
 }
 
 /// Where the first marker starts in `text`, if one does.
@@ -492,6 +619,48 @@ mod tests {
         }
         // A say with raw line breaks (invalid JSON only because of them) is its text, never the JSON around it (S6).
         assert_eq!(parse_reply("{\"say\":\"Línea.\n\nOtra.\"}").say, "Línea.\n\nOtra.");
+    }
+
+    fn tools(reply: &Reply) -> Vec<&str> { reply.calls.iter().map(|c| c.tool.as_str()).collect() }
+
+    // odd/tasks/fix-fallback-progress-final.md S5-S6: an envelope with calls that is not strict JSON was shown as the
+    // answer and its calls never ran. It is read and its calls run, whatever the quoting or where it sits.
+    #[test]
+    fn an_envelope_with_calls_that_is_not_strict_json_still_runs_its_calls() {
+        let single = "{'say': 'Detengo el agente.', 'calls': [{'tool': 'stop_agent', 'args': {'id': 'a1', 'why': \"it's done\"}}]}";
+        let reply = parse_reply(single);
+        assert_eq!((reply.say.as_str(), tools(&reply)), ("Detengo el agente.", vec!["stop_agent"]), "single quotes");
+        assert_eq!(reply.calls[0].text("why"), "it's done");
+        assert!(!unusable_reply(single) && !leaked_native_tools(single), "read as it is, never asked again or dropped");
+
+        let inner_quotes = r#"{"say":"Ejecuto "stop_agent" ya.","calls":[{"tool":"stop_agent","args":{"id":"a1"}}]}"#;
+        let reply = parse_reply(inner_quotes);
+        assert_eq!((reply.say.as_str(), tools(&reply)), ("Ejecuto \"stop_agent\" ya.", vec!["stop_agent"]), "unescaped quotes in the say");
+        assert!(!unusable_reply(inner_quotes));
+
+        let in_say = r#"{"say":"{\"say\":\"Lanzo la misión.\",\"calls\":[{\"tool\":\"dispatch_mission\",\"args\":{}}]}"}"#;
+        let reply = parse_reply(in_say);
+        assert_eq!((reply.say.as_str(), tools(&reply)), ("Lanzo la misión.", vec!["dispatch_mission"]), "the envelope written inside a say");
+        let single_in_say = r#"{"say":"{'say': 'Lanzo la misión.', 'calls': [{'tool': 'dispatch_mission', 'args': {}}]}"}"#;
+        assert_eq!(tools(&parse_reply(single_in_say)), ["dispatch_mission"], "single quotes inside a say");
+
+        let after_prose = "Reviso {ok}.\n{\"say\":\"Detengo.\",\"calls\":[{\"tool\":\"stop_agent\",\"args\":{}}]}";
+        assert_eq!(tools(&parse_reply(after_prose)), ["stop_agent"], "prose with braces before the envelope");
+        assert_eq!(tools(&parse_reply(&format!("```python\n{single}\n```"))), ["stop_agent"], "in a fence");
+    }
+
+    #[test]
+    fn calls_that_cannot_be_read_are_never_the_answer_as_they_came() {
+        let cut = "{'say': 'Detengo el agente.', 'calls': [{'tool': 'stop_agent', 'args': {'id': 'a1'";
+        assert!(unusable_reply(cut), "asked again");
+        assert!(!readable_broken_say(cut), "never answered with its say: the calls it names would not run");
+        assert!(prints_calls(&parse_reply(cut).say), "what a second such reply would show");
+        for prose in ["Detengo el agente.", "usa {x} y {y} tal cual", "La clave `calls` es una lista.", "{\"say\":\"It's done\"}"] {
+            assert!(!prints_calls(&parse_reply(prose).say), "{prose}");
+        }
+        // Prose before the envelope and an apostrophe in a say are read as before.
+        assert_eq!(parse_reply("{\"say\":\"It's done\"}").say, "It's done");
+        assert_eq!(parse_reply("{'say': 'Hola'}").say, "Hola");
     }
 
     #[test]
