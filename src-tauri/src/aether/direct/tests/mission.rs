@@ -83,21 +83,25 @@ fn resolve_refuses_missing_and_nonconflicting_missions_without_a_card() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum ResolutionCase { Both, SilentDrop, DeclaredDrop, Markers, WrongParents }
+enum ResolutionCase { Both, SilentDrop, DeclaredDrop, NoDropReason, Duplicate, Markers, MovedMarkers, Setext, WrongParents }
 
 fn resolve_case(case: ResolutionCase) {
     use ResolutionCase::*;
-    let keep_both = matches!(case, Both | DeclaredDrop);
+    let accepted = matches!(case, Both | DeclaredDrop | Setext);
+    const COMMON: &str = "\nUnchanged section\n-----------------\n# alpha\n";
+    const SETEXT: &str = "# alpha\n# beta\n\nHeading\n=======\n";
     let r = rig();
     std::fs::create_dir(r.t.repo.join(".aether")).unwrap();
     commit_file(&r.t.repo, ".aether/project.json", r#"{"verify":{"full":[{"run":"git diff --cached --check"}]}}"#);
     if case == Markers { commit_file(&r.t.repo, ".gitattributes", "README.md conflict-marker-size=4\n"); }
+    if case == Duplicate { commit_file(&r.t.repo, "README.md", &format!("# original\n{COMMON}")); }
     let (alpha, _, a) = dispatched(&r, "alpha");
     let (beta, _, b) = dispatched(&r, "beta");
     stopped(&r, "alpha", &a);
     stopped(&r, "beta", &b);
-    commit_file(&alpha, "README.md", "# alpha\n");
-    commit_file(&beta, "README.md", "# beta\n");
+    let suffix = if case == Duplicate { COMMON } else { "" };
+    commit_file(&alpha, "README.md", &format!("# alpha\n{suffix}"));
+    commit_file(&beta, "README.md", &format!("# beta\n{suffix}"));
     assert!(matches!(merge(&r, "alpha"), Direct::Asked(_)));
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
     let before = snapshot(&r.t.repo);
@@ -109,13 +113,24 @@ fn resolve_case(case: ResolutionCase) {
     *r.host.on_submit.lock().unwrap() = Some(Box::new(move |_, tree| {
         assert!(text(&tree.join("README.md")).contains("<<<<"));
         if case == WrongParents { git(tree, &["merge", "--abort"]); }
-        let resolved = match case { Both | WrongParents => "# alpha\n# beta\n", SilentDrop | DeclaredDrop => "# beta\n", Markers => "<<<< HEAD\n# beta\n====\n# alpha\n>>>> base\n" };
-        std::fs::write(tree.join("README.md"), resolved).unwrap();
+        let resolved = match case {
+            Both | WrongParents | MovedMarkers => "# alpha\n# beta\n",
+            SilentDrop | DeclaredDrop | NoDropReason | Duplicate => "# beta\n",
+            Markers => "<<<< HEAD\n# beta\n====\n# alpha\n>>>> base\n",
+            Setext => SETEXT,
+        };
+        std::fs::write(tree.join("README.md"), format!("{resolved}{suffix}")).unwrap();
         git(tree, &["add", "README.md"]);
-        if case != Markers { assert_eq!(git(tree, &["diff", "--cached", "--check"]), ""); }
-        if case == DeclaredDrop {
-            git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md"]);
-        } else { git(tree, &["commit", "-q", "-m", "resuelve"]); }
+        if !matches!(case, Markers | MovedMarkers | Setext) { assert_eq!(git(tree, &["diff", "--cached", "--check"]), ""); }
+        if case == MovedMarkers {
+            std::fs::write(tree.join("notes.md"), "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> base\n").unwrap();
+            git(tree, &["add", "notes.md"]);
+        }
+        match case {
+            DeclaredDrop => { git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md\nAether-Drop-Reason: base README.md | La decisión alfa queda en la sección de beta."]); }
+            NoDropReason => { git(tree, &["commit", "-q", "-m", "resuelve", "-m", "Aether-Drop: base README.md"]); }
+            _ => { git(tree, &["commit", "-q", "-m", "resuelve"]); }
+        }
     }));
     let result = resolve(&r, "beta");
     assert!(matches!(&result, Direct::Asked(_)), "{result:?}");
@@ -140,17 +155,20 @@ fn resolve_case(case: ResolutionCase) {
     assert_eq!(git(&beta, &["status", "--porcelain"]), "");
     assert_eq!(git(&r.t.repo, &["status", "--porcelain"]), before[1]);
     assert_eq!(r.audit("aether_merge_mission"), [(true, "failed".into()), (true, "ok".into())]);
-    assert_eq!(r.audit("aether_resolve_mission"), [(true, if keep_both { "ok" } else { "failed" }.into())]);
-    if keep_both {
+    assert_eq!(r.audit("aether_resolve_mission"), [(true, if accepted { "ok" } else { "failed" }.into())], "{result}");
+    if accepted {
         assert!(result.contains("/merge resolve-beta"), "{result}");
         assert_eq!(row(&r, "beta")["resolution"], "resolve-beta");
         assert_eq!(row(&r, "resolve-beta")["resolves"], "beta");
         assert!(matches!(merge(&r, "resolve-beta"), Direct::Asked(_)));
         assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
-        let expected = if case == DeclaredDrop { "# beta\n" } else { "# alpha\n# beta\n" };
+        let expected = match case { DeclaredDrop => "# beta\n", Setext => SETEXT, _ => "# alpha\n# beta\n" };
         assert_eq!(text(&r.t.repo.join("README.md")), expected);
     } else {
-        let reason = match case { Markers => "marcadores de conflicto", WrongParents => "sus padres no son exactamente", _ => "faltan líneas" };
+        let reason = match case {
+            Markers => "marcadores de conflicto en README.md", MovedMarkers => "marcadores de conflicto en notes.md",
+            WrongParents => "sus padres no son exactamente", NoDropReason => "falta una explicación", _ => "faltan líneas",
+        };
         assert!(result.contains(reason) && !result.contains("/merge"), "{result}");
         assert!(matches!(merge(&r, "resolve-beta"), Direct::Refused(_)));
     }
@@ -171,6 +189,18 @@ fn resolve_rejects_even_custom_width_conflict_markers() { resolve_case(Resolutio
 
 #[test]
 fn resolve_rejects_the_wrong_commit_parents_even_when_all_lines_are_present() { resolve_case(ResolutionCase::WrongParents); }
+
+#[test]
+fn resolve_correction_rejects_an_unchanged_duplicate_in_place_of_a_lost_addition() { resolve_case(ResolutionCase::Duplicate); }
+
+#[test]
+fn resolve_correction_rejects_a_drop_with_no_explanation() { resolve_case(ResolutionCase::NoDropReason); }
+
+#[test]
+fn resolve_correction_rejects_markers_moved_to_another_file() { resolve_case(ResolutionCase::MovedMarkers); }
+
+#[test]
+fn resolve_correction_allows_a_markdown_setext_underline() { resolve_case(ResolutionCase::Setext); }
 
 // The Windows full suite can have dozens of concurrent Git processes; this wait is for the verified outcome, not a UI deadline.
 fn wait_for_integrator_test(f: impl Fn() -> bool) -> bool {
@@ -211,6 +241,7 @@ fn resolve_internal_agent_is_not_counted_or_targetable() {
     assert!(crate::assistant::session_rows(&r.store.snapshot()).iter().all(|row| row.id != "internal-beta"));
     assert!(r.aether.resolve_terminal(&s.id).is_err());
     assert!(matches!(r.direct("message_agent", serde_json::json!({"target":s.id,"text":"hola"})), Direct::Refused(_)));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
     r.aether.stop_all();
     assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
     assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into())]);
@@ -228,9 +259,63 @@ fn resolve_waits_at_trust_without_writing_and_respects_capacity() {
     assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
     assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "at-limit" })), Direct::Answer(_)));
     assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "over-limit" }))).contains("3 misiones en marcha"));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
     r.aether.stop_all();
     assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
     assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+}
+
+#[test]
+fn resolve_correction_hides_a_linked_session_even_without_a_project() {
+    let (r, _, s) = active_integrator(Some(vec!["Do you trust the files in this folder?".into()]));
+    let id = "linked-integrator-without-project";
+    r.host.sessions.lock().unwrap().iter_mut().find(|t| t.id == s.id).unwrap().linked_session_id = Some(id.into());
+    // Let the worker observe the host link before sending the first event for this session. No prior event can
+    // teach EventStore a project for it, so folder-only filtering cannot hide it.
+    let polls = r.host.tail_reads.load(Ordering::SeqCst);
+    assert!(wait_for(|| r.host.tail_reads.load(Ordering::SeqCst) >= polls + 2));
+    r.store.push(AgentEvent::new(Agent::Claude, id, crate::collector::now_ms(), Kind::PermissionRequest));
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    r.aether.stop_all();
+    assert!(wait_for(|| !r.audit("aether_resolve_end").is_empty()));
+    assert!(crate::assistant::session_rows(&r.store.snapshot()).iter().all(|row| row.id != id));
+    assert!(matches!(r.direct("work_alerts", serde_json::json!({})), Direct::Answer(a) if !a.contains(id)));
+    assert!(r.memory.hidden_agents().is_empty(), "not a user visibility flag");
+}
+
+#[test]
+fn resolve_correction_failed_stop_keeps_the_live_terminal_and_repo_reserved_for_retry() {
+    let (r, tree, s) = active_integrator(Some(vec!["Do you trust the files in this folder?".into()]));
+    let state = |dir: &Path| (git(dir, &["rev-parse", "HEAD"]), git(dir, &["status", "--porcelain"]));
+    let before = (state(&r.t.repo), state(&tree));
+    let status = || match r.direct("integrator_status", serde_json::json!({})) { Direct::Answer(text) => text, other => panic!("{other:?}") };
+    *r.host.kill_result.lock().unwrap() = Some(Err(TermError::io()));
+    r.aether.stop_all();
+    assert!(wait_for(|| r.events.lock().unwrap().iter().any(|event| match event {
+        AetherEvent::Integrator { body, .. } | AetherEvent::IntegratorResult { text: body } => body.contains("no pude detener"),
+        _ => false,
+    })), "the failure is reported");
+    let still = status();
+    assert!(still.contains("no pude detener") && still.contains("/stop-integrator") && still.contains("Do you trust"), "{still}");
+    assert!(r.host.sessions.lock().unwrap().iter().any(|t| t.id == s.id && t.alive));
+    assert!(r.audit("aether_resolve_end").is_empty(), "no end without observed exit");
+    assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
+    // stop_all ends mission watches; start two more missions to prove the retained integrator still consumes a slot.
+    assert!(wait_for(|| row(&r, "other")["state"].as_str().is_some_and(|s| s.contains("parar todo"))));
+    for slug in ["first-after-stop", "second-after-stop"] {
+        assert!(matches!(r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":slug})), Direct::Answer(_)));
+    }
+    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":"no-slot"}))).contains("3 misiones en marcha"));
+    let stop = || r.direct("stop_integrator", serde_json::json!({"mission":"beta"}));
+    assert!(matches!(stop(), Direct::Asked(_)));
+    assert_eq!(r.writes().iter().filter(|w| **w == format!("kill {}", s.id)).count(), 1);
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
+    assert!(r.aether.say("sí").unwrap().reply.contains("detener"));
+    assert!(wait_for(|| status().contains("No hay integradores activos")));
+    assert!(r.host.sessions.lock().unwrap().iter().any(|t| t.id == s.id && t.exit_code == Some(1)));
+    assert_eq!(r.audit("aether_resolve_stop"), [(true, "ok".into()), (true, "ok".into())]);
+    assert_eq!(r.audit("aether_resolve_end"), [(false, "stopped".into())]);
+    assert_eq!((state(&r.t.repo), state(&tree)), before);
 }
 
 #[test]
@@ -255,6 +340,7 @@ fn resolve_running_status_keeps_chat_free_has_one_card_and_stops_without_touchin
     assert!(wait_for(|| matches!(r.direct("integrator_status", serde_json::json!({})), Direct::Answer(a) if a.contains("verificando") && a.contains("fixture-model"))));
     assert!(matches!(r.direct("stop_integrator", serde_json::json!({"mission":"beta"})), Direct::Asked(_)));
     assert!(!r.writes().contains(&format!("kill {}", s.id)), "no stop before the yes");
+    *r.host.kill_result.lock().unwrap() = Some(Ok(1));
     assert!(r.aether.say("sí").unwrap().reply.contains("detener"));
     assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
     let cards = || r.events.lock().unwrap().iter().map(|e| serde_json::to_value(e).unwrap()).filter(|e| e["type"] == "integrator").collect::<Vec<_>>();

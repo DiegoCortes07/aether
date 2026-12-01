@@ -12,6 +12,13 @@ use std::sync::RwLock;
 const MAX_ID_CHARS: usize = 200;
 // Reserved namespace carried by the cross-process hidden mirror, never a user-facing hidden agent.
 const INTERNAL_FOLDER: &str = "@aether-integrator-folder:";
+const INTERNAL_SESSION: &str = "@aether-integrator-session:";
+
+fn internal_key(key: &str) -> bool { key.starts_with(INTERNAL_FOLDER) || key.starts_with(INTERNAL_SESSION) }
+
+fn hides_session(set: &HashMap<String, bool>, id: &str) -> bool {
+    set.contains_key(id) || set.contains_key(&format!("{INTERNAL_SESSION}{id}"))
+}
 
 fn folder_key(raw: &str) -> String { crate::assistant::norm(raw.trim_start_matches(r"\\?\")) }
 
@@ -64,11 +71,12 @@ impl Hidden {
     }
 
     pub(crate) fn suppress_integrator(&self, path: &str) { self.set(&format!("{INTERNAL_FOLDER}{}", folder_key(path)), false); }
+    pub(crate) fn suppress_integrator_session(&self, id: &str) { self.set(&format!("{INTERNAL_SESSION}{id}"), false); }
 
     /// Whether `event` belongs to a hidden session, or to a sub-agent of one.
     pub fn hides(&self, event: &AgentEvent) -> bool {
         let set = self.read();
-        !set.is_empty() && (set.contains_key(&event.session_id) || event.parent_session_id.as_deref().is_some_and(|p| set.contains_key(p))
+        !set.is_empty() && (hides_session(&set, &event.session_id) || event.parent_session_id.as_deref().is_some_and(|p| hides_session(&set, p))
             || event.project.as_deref().is_some_and(|path| contains_folder(&set, path)))
     }
 
@@ -83,7 +91,7 @@ impl Hidden {
 }
 
 fn valid(id: &str) -> Result<&str, String> {
-    if id.starts_with(INTERNAL_FOLDER) || id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.chars().any(char::is_control) { Err("invalid agent identity".to_owned()) } else { Ok(id) }
+    if internal_key(id) || id.is_empty() || id.chars().count() > MAX_ID_CHARS || id.chars().any(char::is_control) { Err("invalid agent identity".to_owned()) } else { Ok(id) }
 }
 
 fn load(conn: &Connection) -> HashMap<String, bool> {
@@ -118,6 +126,11 @@ impl Memory {
 
     pub(crate) fn internal_terminal(&self, session: &crate::terminal::protocol::SessionInfo) -> bool {
         self.hidden.lock().unwrap().internal_terminal(session)
+    }
+
+    /// The host bound this id to an internal terminal. Its later events also need hiding without a cwd.
+    pub(crate) fn mark_integrator_session(&self, id: &str, now: u64) -> Result<(), String> {
+        self.flag(&format!("{INTERNAL_SESSION}{}", valid(id)?), now, false)
     }
 
     /// Flags `session_id` hidden. Keeps the first time when it already was.
@@ -155,7 +168,7 @@ impl Memory {
         let conn = self.conn.lock().unwrap();
         let Ok(mut stmt) = conn.prepare("SELECT session_id, hidden_at, deleted FROM hidden_agents ORDER BY hidden_at, session_id") else { return vec![] };
         stmt.query_map([], |r| Ok(HiddenAgent { session_id: r.get(0)?, hidden_at: r.get::<_, i64>(1)? as u64, deleted: r.get::<_, i64>(2)? != 0 }))
-            .map(|rows| rows.flatten().filter(|h| !h.session_id.starts_with(INTERNAL_FOLDER)).collect())
+            .map(|rows| rows.flatten().filter(|h| !internal_key(&h.session_id)).collect())
             .unwrap_or_default()
     }
 

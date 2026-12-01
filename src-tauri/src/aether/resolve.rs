@@ -23,7 +23,7 @@ pub(super) const PROMPT: &str = live::PROMPT;
 
 pub(super) const TOOL: &str = "resolve_mission";
 pub(super) const AUDIT: &str = "aether_resolve_mission";
-const TASK: &str = "Resuelve el merge en este worktree aislado: conserva la intención de ambos lados. Si no puedes combinarlos sin perder trabajo, no elijas un lado ni hagas el commit de merge: explica qué decisión necesita la persona. Si una línea se conserva de otra forma, declara el lado y el archivo en un trailer del commit: Aether-Drop: mision ruta o Aether-Drop: base ruta, y explica por qué en el cuerpo del commit. No declares ambos lados de un archivo. Ejecuta verify.full de .aether/project.json (por ejemplo, con aether-worktrees verify) y solo si pasa haz el commit de merge. No hagas push ni cambies ninguna otra rama. Al terminar, deja la terminal en reposo.";
+const TASK: &str = "Resuelve el merge en este worktree aislado: conserva la intención de ambos lados. Si no puedes combinarlos sin perder trabajo, no elijas un lado ni hagas el commit de merge: explica qué decisión necesita la persona. Si conservas el trabajo de otra forma, declara cada excepción con dos trailers del commit: Aether-Drop: lado ruta y Aether-Drop-Reason: lado ruta | explicación (lado: mision o base). No declares ambos lados de un archivo. Ejecuta verify.full de .aether/project.json (por ejemplo, con aether-worktrees verify) y solo si pasa haz el commit de merge. No hagas push ni cambies ninguna otra rama. Al terminar, deja la terminal en reposo.";
 
 #[derive(Debug, Clone)]
 pub(super) struct Request {
@@ -154,7 +154,6 @@ impl Aether {
                         engine.missions.lock().unwrap().push(tools::Mission { request: req.mission.clone(), hosted: String::new(), started_ms: now_ms(), settled: Some("resolución comprobada por Aether".into()), failed: None, merged: None, discarded: false });
                         ("listo", "ok", format!("Integrador «{}»: listo. Nada se integró en tu árbol; usa /merge {}.{declarations}\nDiff de los archivos en conflicto:\n{diff}", req.slug, req.mission.plan.slug))
                     }
-                    (_, Err(why)) if why.starts_with("no pude detener la terminal aislada") => ("falló", "failed", format!("Integrador «{}»: {why}. No ofrecí integrar esa rama.", req.slug)),
                     (false, _) => ("detenido", "stopped", format!("Integrador «{}»: detenido. No integré nada ni toqué la base o la rama original. El trabajo aislado se conserva.", req.slug)),
                     (true, Err(why)) => {
                         let phase = if why.starts_with("necesita tu decisión") { "necesita tu decisión" } else { "falló" };
@@ -210,9 +209,7 @@ impl Aether {
         self.update_integrator(active, RESOLVING, Some(&hosted), ticket);
         let result = self.wait_for_integrator(req, term, &hosted, active, ticket);
         // Freeze the isolated agent before examining the branch. A failed kill of a live terminal cannot certify it.
-        if term.list().map_or(true, |list| list.iter().any(|s| s.id == hosted && s.alive)) {
-            term.kill(&hosted).map_err(|e| format!("no pude detener la terminal aislada: {}", e.message))?;
-        }
+        self.close_integrator_terminal(term, &hosted, active, ticket)?;
         result?;
         active.check_stop()?;
         self.update_integrator(active, CHECKING, None, ticket);
@@ -241,17 +238,24 @@ impl Aether {
         let mut submitted = None;
         let mut waiting_since: Option<Instant> = None;
         let mut waiting_for = Duration::ZERO;
+        let mut hidden_sessions = std::collections::HashSet::new();
         let mut wrote = false;
         while start.elapsed() < Duration::from_millis(settle.max_ms) {
             std::thread::sleep(Duration::from_millis((settle.active_ms / 2).clamp(10, 500)));
             active.check_stop()?;
             let Ok(list) = term.list() else { continue };
             let Some(s) = list.iter().find(|s| s.id == hosted) else { return Err("la terminal aislada ya no está en el host".into()); };
+            if let Some(id) = s.linked_session_id.as_ref().filter(|id| !hidden_sessions.contains(*id)) {
+                self.assistant.hide_integrator_session(id);
+                if self.assistant.memory().is_some_and(|m| m.mark_integrator_session(id, now_ms()).is_ok()) {
+                    hidden_sessions.insert(id.clone());
+                }
+            }
             if !s.alive { return if submitted.is_some() { Ok(()) } else { Err("la terminal se cerró antes de entregar la tarea".into()) }; }
             let tail = term.tail(hosted, first_task::SCREEN_LINES).unwrap_or_default();
             let owner = targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
             let folder = req.mission.plan.path.to_string_lossy();
-            let events = self.assistant.integrator_events(&folder);
+            let events = self.assistant.integrator_events(&folder, s.linked_session_id.as_deref());
             if let Some(model) = owner.as_ref().and_then(|o| events.iter().rev().filter(|e| e.session_id == o.session_id).find_map(|e| e.model.as_deref())) {
                 self.note_integrator_model(active, model);
             }
@@ -287,7 +291,7 @@ impl Aether {
             wrote = true;
             let owner_id = owner.session_id.clone();
             let asks = |screen: &[String]| looks_like_question(screen)
-                || crate::assistant::waiting_sessions(&self.assistant.integrator_events(&folder)).contains(&owner_id);
+                || crate::assistant::waiting_sessions(&self.assistant.integrator_events(&folder, s.linked_session_id.as_deref())).contains(&owner_id);
             let delivery = first_task::submit(term, &self.assistant, hosted, s, owner, &req.mission.task, &tail, at, pace, &asks, &|| active.stopped(), &mut || submitted = Some(Instant::now()));
             if delivery == first_task::Delivery::Question {
                 waiting_since = Some(Instant::now());
@@ -333,7 +337,7 @@ fn conflict_paths(r: &dyn Runner, repo: &Path, tip: &str, base: &str) -> Result<
 }
 
 fn patch(r: &dyn Runner, repo: &Path, from: &str, to: &str, files: &[String]) -> Result<String, String> {
-    let mut args = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--unified=0", from, to, "--"];
+    let mut args = vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--diff-algorithm=myers", "--no-indent-heuristic", "--unified=0", from, to, "--"];
     args.extend(files.iter().map(String::as_str));
     git(r, repo, &args)
 }
@@ -352,37 +356,22 @@ fn verify_resolution(r: &dyn Runner, req: &Request, commit: &str) -> Result<Stri
     if parents.trim() != format!("{} {}", p.commit_base, req.base) {
         return Err("rechacé el commit: sus padres no son exactamente la punta original y la base de la tarjeta".into());
     }
-    let trailers = git(r, wt, &["show", "-s", "--format=%(trailers:key=Aether-Drop,valueonly,unfold)", commit])?;
+    check_markers(r, req, commit)?;
+    let waivers = drop_waivers(r, wt, commit, &req.files)?;
     let mut dropped = vec![];
     for file in &req.files {
         let shown = || redact(file);
-        // Inspect committed blobs, never the filesystem the agent can keep editing. Non-text conflicts fail closed.
         let entry = git(r, wt, &["--literal-pathspecs", "ls-tree", "-z", commit, "--", file])?;
         if !entry.is_empty() && !(entry.starts_with("100644 blob ") || entry.starts_with("100755 blob ")) {
             return Err(format!("rechacé el commit: {} no es un archivo de texto regular", shown()));
         }
-        let text = if entry.is_empty() { String::new() } else { git(r, wt, &["cat-file", "blob", &format!("{commit}:{file}")])? };
-        if text.contains('\0') { return Err(format!("no puedo comprobar el archivo binario {}", shown())); }
-        let mut widths = vec![7];
-        for rev in [&p.commit_base[..], &req.base, commit] {
-            let attr = git(r, wt, &["check-attr", "-z", &format!("--source={rev}"), "conflict-marker-size", "--", file])?;
-            if let Some(width) = attr.split('\0').nth(2).and_then(|value| value.parse::<usize>().ok()).filter(|w| *w > 0) {
-                if !widths.contains(&width) { widths.push(width); }
-            }
-        }
-        if text.lines().any(|line| marker(line, &widths)) { return Err(format!("rechacé el commit: aún hay marcadores de conflicto en {}", shown())); }
-        let have = counts(text.lines());
-        let excludes = |side| trailers.lines().any(|line| line == format!("{side} {file}"));
-        if excludes("mision") && excludes("base") { return Err(format!("se declararon descartados ambos lados de {}", shown())); }
+        // Compare like with like: an unchanged occurrence elsewhere in the file cannot replace an added line.
+        let resolved = patch(r, wt, &req.ancestor, commit, std::slice::from_ref(file))?;
+        let have = additions(&resolved, file)?;
         for (side, rev) in [("mision", &p.commit_base), ("base", &req.base)] {
             let delta = patch(r, wt, &req.ancestor, rev, std::slice::from_ref(file))?;
-            if delta.lines().any(|line| line.starts_with("Binary files ")) { return Err(format!("no puedo comprobar el archivo binario {}", shown())); }
-            let mut in_hunk = false;
-            let wanted = counts(delta.lines().filter_map(|line| {
-                if line.starts_with("@@ ") { in_hunk = true; }
-                if in_hunk { line.strip_prefix('+') } else { None }
-            }));
-            if excludes(side) { dropped.push(format!("{side}: {}", shown())); }
+            let wanted = additions(&delta, file)?;
+            if waivers.contains(&(side, file.as_str())) { dropped.push(format!("{side}: {}", shown())); }
             else if wanted.into_iter().any(|(line, n)| have.get(line).copied().unwrap_or(0) < n) {
                 return Err(format!("rechacé el commit: faltan líneas de {side} en {} sin declaración Aether-Drop", shown()));
             }
@@ -391,18 +380,82 @@ fn verify_resolution(r: &dyn Runner, req: &Request, commit: &str) -> Result<Stri
     Ok(if dropped.is_empty() { String::new() } else { format!(" Descartes declarados: {}.", dropped.join(", ")) })
 }
 
-fn counts<'a>(lines: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+fn additions<'a>(diff: &'a str, file: &str) -> Result<HashMap<&'a str, usize>, String> {
     let mut counts = HashMap::new();
-    for line in lines { *counts.entry(line).or_default() += 1; }
-    counts
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("Binary files ") { return Err(format!("no puedo comprobar el archivo binario {}", redact(file))); }
+        if line.starts_with("@@ ") { in_hunk = true; }
+        if let Some(added) = line.strip_prefix('+').filter(|_| in_hunk) { *counts.entry(added).or_default() += 1; }
+    }
+    Ok(counts)
 }
 
-fn marker(line: &str, widths: &[usize]) -> bool {
-    let line = line.trim_start();
-    for sign in ['<', '>', '=', '|'] {
-        let rest = line.trim_start_matches(sign);
-        let run = line.len() - rest.len();
-        if (run >= 7 || widths.contains(&run)) && (rest.is_empty() || rest.starts_with(char::is_whitespace)) { return true; }
+fn drop_waivers<'a>(r: &dyn Runner, wt: &Path, commit: &str, files: &'a [String]) -> Result<Vec<(&'static str, &'a str)>, String> {
+    let drops = git(r, wt, &["show", "-s", "--format=%(trailers:key=Aether-Drop,valueonly)", commit])?;
+    if drops.trim().is_empty() { return Ok(vec![]); }
+    let reasons = git(r, wt, &["show", "-s", "--format=%(trailers:key=Aether-Drop-Reason,valueonly)", commit])?;
+    let mut waivers = vec![];
+    for drop in drops.lines().filter(|l| !l.is_empty()) {
+        let Some((side, path)) = drop.split_once(' ') else { return Err("la declaración Aether-Drop debe indicar lado y archivo".into()); };
+        let side = match side { "mision" => "mision", "base" => "base", _ => return Err("lado no válido en Aether-Drop; usa mision o base".into()) };
+        let file = files.iter().find(|f| f.as_str() == path).ok_or("Aether-Drop debe indicar un archivo exacto en conflicto")?;
+        if !reasons.lines().filter_map(|line| line.split_once(" | ")).any(|(key, why)| key == drop && !why.trim().is_empty()) {
+            return Err(format!("falta una explicación Aether-Drop-Reason para {side} en {}", redact(file)));
+        }
+        if let Some((previous, _)) = waivers.iter().find(|(_, path)| *path == file.as_str()) {
+            return Err(if *previous == side { format!("declaración Aether-Drop repetida para {}", redact(file)) }
+                else { format!("se declararon descartados ambos lados de {}", redact(file)) });
+        }
+        waivers.push((side, file.as_str()));
     }
-    false
+    Ok(waivers)
+}
+
+fn check_markers(r: &dyn Runner, req: &Request, commit: &str) -> Result<(), String> {
+    let p = &req.mission.plan;
+    let wt = &p.path;
+    let mut files = req.files.clone();
+    for parent in [&p.commit_base, &req.base] {
+        let changed = git(r, wt, &["diff", "--name-only", "--no-renames", "-z", parent, commit, "--"])?;
+        files.extend(paths(&changed));
+    }
+    files.sort();
+    files.dedup();
+
+    // Git grep reads the committed blobs (not the worktree), even if a binary blob contains marker bytes.
+    // Include widths from the original conflict paths: a misplaced block may have been copied into a file
+    // with a different attribute.
+    let mut widths = std::collections::BTreeSet::new();
+    for rev in [&p.commit_base[..], &req.base, commit] {
+        // Keep command lines bounded on Windows when a merge also brought many non-conflicting files.
+        for batch in files.chunks(16) {
+            let source = format!("--source={rev}");
+            let mut args = vec!["check-attr", "-z", &source, "conflict-marker-size", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            let attrs = git(r, wt, &args)?;
+            for field in attrs.split('\0').skip(2).step_by(3) {
+                if let Some(width) = field.parse::<usize>().ok().filter(|w| *w > 0 && *w < 7) { widths.insert(width); }
+            }
+        }
+    }
+    let mut edges = vec!["<{7,}".to_owned(), ">{7,}".to_owned()];
+    for w in widths { edges.extend([format!("<{{{w}}}"), format!(">{{{w}}}")]); }
+    // A bare separator (like a Markdown setext underline) isn't a conflict marker. Opening or closing edges alone
+    // are sufficient evidence, including an incomplete block left after an edit.
+    let pattern = format!("^[[:blank:]]*({})([[:space:]]|$)", edges.join("|"));
+    for batch in files.chunks(16) {
+        let mut args = vec!["--literal-pathspecs", "grep", "-a", "-l", "-z", "-E", "-e", &pattern, commit, "--"];
+        args.extend(batch.iter().map(String::as_str));
+        match run(r, wt, &args)? {
+            (1, _) => {},
+            (0, out) => {
+                let first = out.split('\0').next().unwrap_or_default();
+                let file = first.strip_prefix(commit).and_then(|s| s.strip_prefix(':')).unwrap_or(first);
+                return Err(format!("rechacé el commit: aún hay marcadores de conflicto en {}", redact(file)));
+            }
+            _ => return Err("no pude comprobar los marcadores de conflicto del commit".into()),
+        }
+    }
+    Ok(())
 }

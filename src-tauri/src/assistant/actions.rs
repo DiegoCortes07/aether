@@ -192,15 +192,19 @@ impl super::Assistant {
         self.store.hidden().internal_terminal(session) || self.memory().is_some_and(|m| m.internal_terminal(session))
     }
 
+    pub(crate) fn hide_integrator_session(&self, id: &str) { self.store.hidden().suppress_integrator_session(id); }
+
     /// Worker access to its own observed events even though ordinary views exclude these sessions.
-    pub(crate) fn integrator_events(&self, path: &str) -> Vec<crate::model::AgentEvent> {
+    pub(crate) fn integrator_events(&self, path: &str, linked: Option<&str>) -> Vec<crate::model::AgentEvent> {
         if !self.internal_folder(path) { return vec![]; }
         let folder = super::norm(path.trim_start_matches(r"\\?\"));
         let mut events = vec![];
         let mut cursor = None;
         for _ in 0..32 {
             let Ok(page) = self.store.read_page(cursor.as_ref(), crate::store::MAX_EVENT_PAGE_SIZE) else { break };
-            events.extend(page.events.into_iter().map(|row| row.event).filter(|e| e.project.as_deref().is_some_and(|cwd| super::norm(cwd.trim_start_matches(r"\\?\")) == folder)));
+            events.extend(page.events.into_iter().map(|row| row.event).filter(|e| {
+                linked == Some(e.session_id.as_str()) || e.project.as_deref().is_some_and(|cwd| super::norm(cwd.trim_start_matches(r"\\?\")) == folder)
+            }));
             if page.next == page.highwater { break; }
             cursor = Some(page.next);
         }

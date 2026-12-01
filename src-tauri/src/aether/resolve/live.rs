@@ -16,6 +16,7 @@ pub(super) const RESOLVING: &str = "resolviendo";
 pub(super) const CHECKING: &str = "comprobación de Aether";
 pub(super) const VERIFYING: &str = "verificando";
 pub(super) const WAITING: &str = "necesita tu respuesta";
+const STOP_FAILED: &str = "no pude detener la terminal aislada";
 
 #[derive(Clone)]
 pub(super) struct Active {
@@ -54,7 +55,11 @@ impl Active {
         if self.stopped() { Err("detenido".into()) } else { Ok(()) }
     }
     fn help(&self) -> String {
-        if self.phase == WAITING { format!(" · abre el aviso con /integrator-prompt {} y responde tú; si queda la tarea en la entrada, envíala ahí", self.id) } else { String::new() }
+        match self.phase {
+            WAITING => format!(" · abre el aviso con /integrator-prompt {} y responde tú; si queda la tarea en la entrada, envíala ahí", self.id),
+            STOP_FAILED => format!(" · no he observado su salida; vuelve a intentar con /stop-integrator {}", self.id),
+            _ => String::new(),
+        }
     }
     fn program_and_model(&self) -> String {
         self.model.as_ref().map_or_else(|| self.program.clone(), |m| format!("{} · modelo observado: {m}", self.program))
@@ -98,6 +103,38 @@ impl Aether {
     pub(super) fn note_integrator_model(&self, active: &Active, model: &str) {
         if let Some(j) = self.integrators.live.lock().unwrap().iter_mut().find(|j| j.id == active.id) {
             j.model = Some(clean(&redact(model), 80));
+        }
+    }
+
+    /// The worker keeps the ticket and the terminal record until a successful listing observes exit. A kill RPC
+    /// acknowledgement alone isn't proof. After a failure only a new authorized stop retries; resolution never resumes.
+    pub(super) fn close_integrator_terminal(&self, term: &dyn Terminals, hosted: &str, active: &Active, ticket: &background::Ticket) -> Result<(), String> {
+        let exited = || term.list().is_ok_and(|list| term.connected() != Some(false) && !list.iter().any(|s| s.id == hosted && s.alive));
+        let mut failure = None;
+        loop {
+            if exited() { return failure.map_or(Ok(()), Err); }
+            if failure.is_none() || active.stopped() {
+                let problem = match term.kill(hosted) {
+                    Err(e) => clean(&redact(&e.message), 160),
+                    Ok(()) => {
+                        let started = Instant::now();
+                        loop {
+                            if exited() { return failure.map_or(Ok(()), Err); }
+                            if started.elapsed() >= Duration::from_secs(2) { break; }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        "el host no confirmó su salida".into()
+                    }
+                };
+                failure = Some(format!("{STOP_FAILED}: {problem}"));
+                // Reset only the request bit so the same worker can accept another confirmed attempt. It cannot
+                // publish after a failed close: even if the process exits on its own, `failure` stays set.
+                if let Some(j) = self.integrators.live.lock().unwrap().iter().find(|j| j.id == active.id) {
+                    j.stop.store(false, Ordering::Release);
+                }
+            }
+            self.update_integrator(active, STOP_FAILED, None, ticket);
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -155,7 +192,7 @@ impl Aether {
             let list = term.list().ok()?;
             let s = list.iter().find(|s| s.id == id && s.alive && self.assistant.internal_terminal(s))?;
             let screen = term.tail(&id, first_task::SCREEN_LINES).ok()?;
-            let events = self.assistant.integrator_events(&j.folder);
+            let events = self.assistant.integrator_events(&j.folder, s.linked_session_id.as_deref());
             let owner = targets(&list).into_iter().find(|t| t.hosted_id == id).and_then(|t| t.owner);
             (looks_like_question(&screen) || owner.is_some_and(|o| crate::assistant::waiting_sessions(&events).contains(&o.session_id))).then(|| s.clone())
         });
