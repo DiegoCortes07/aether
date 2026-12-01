@@ -371,8 +371,10 @@ impl Aether {
         };
         let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
         // Which request it answers first: several recommendations in one turn each say what their agent would be for.
-        let summary = format!("para «{}» → {} · {}", router::brief(&task, 60), clean(&r.reason, 100), clean(&advice.reason, 100));
-        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) });
+        let purpose = format!("para «{}»", router::brief(&task, 60));
+        let summary = format!("{purpose} → {} · {}", clean(&r.reason, 100), clean(&advice.reason, 100));
+        // The terminal chat's row says the same beside the tool's name: which request this recommendation answers.
+        self.emit_console(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: clean(&summary, 200) }, Some(purpose), None);
         ToolOutcome::Result(serde_json::json!({
             "state": "recommendation", "program": r.program, "label": r.label, "kind": format!("{:?}", r.kind).to_lowercase(),
             // Which request this answers (several may be evaluated at once) and what a launch would send the agent.
