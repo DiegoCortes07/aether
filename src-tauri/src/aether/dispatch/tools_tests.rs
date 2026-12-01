@@ -42,6 +42,8 @@ struct Host {
     /// Every `spawn_launch` (a start that carried a choice), as `program cwd model/effort/profile`.
     launches: Mutex<Vec<String>>,
     launch_error: Mutex<Option<TermError>>,
+    /// A host of another build: `spawn_launch` refuses with this only when the start asks for the shared Cargo directory.
+    shared_refusal: Mutex<Option<TermError>>,
     sessions: Mutex<Option<Vec<SessionInfo>>>,
     // Tests that require a particular launched program can make the default listing report it.
     listed_program: Mutex<Option<&'static str>>,
@@ -107,6 +109,7 @@ impl Terminals for Host {
     }
     fn spawn_launch(&self, program: &str, cwd: &str, title: &str, o: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> {
         if let Some(e) = self.launch_error.lock().unwrap().clone() { return Err(e); }
+        if o.shared_cargo_target { if let Some(e) = self.shared_refusal.lock().unwrap().clone() { return Err(e); } }
         if o.shared_cargo_target && o.is_empty() {
             let id = self.spawn(program, cwd, title)?;
             self.log.lock().unwrap().push(format!("shared Cargo target {cwd}"));
@@ -137,7 +140,7 @@ fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Syn
     let script = Arc::new(Script { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
     let store = Arc::new(EventStore::new(100));
     let assistant = Arc::new(Assistant::new(store.clone(), script.clone() as Arc<dyn Provider>, None, Limits::default()));
-    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
+    let host = Arc::new(Host { log: Mutex::new(vec![]), spawned: Mutex::new(vec![]), alive: AtomicBool::new(true), idle: AtomicU64::new(5_000), fail_spawn: AtomicBool::new(false), tail: Mutex::new(vec!["ready".into()]), launches: Mutex::new(vec![]), launch_error: Mutex::new(None), shared_refusal: Mutex::new(None), sessions: Mutex::new(None), listed_program: Mutex::new(None), input_error: Mutex::new(None), write_attempts: AtomicU64::new(0), fail_enter: AtomicBool::new(false), link_on_write: Mutex::new(None), on_write: Mutex::new(None), screen: Mutex::new(None) });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     memory.set_settings(&AutonomySettings::default(), 1).unwrap();
@@ -1521,8 +1524,43 @@ fn a_mission_whose_start_the_host_refuses_says_the_cause_and_undoes_the_worktree
     let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "viejo"}));
     assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
     let done = r.aether.say("sí").unwrap().reply;
-    assert!(done.starts_with("No pude hacerlo: no pude lanzar el agente") && done.contains("versión anterior") && done.contains("directorio de Cargo compartido") && done.contains("deshice el worktree"), "{done}");
+    assert!(done.starts_with("No pude hacerlo: no pude lanzar el agente") && done.contains("versión anterior") && done.contains("Ciérralo") && done.contains("sin elegir modelo") && !done.contains("directorio de Cargo compartido") && done.contains("deshice el worktree"), "{done}");
     assert!(!r.t.root.join("proj-worktrees").join("viejo").exists());
+}
+
+const NO_SHARED_CARGO: &str = "sin el directorio de Cargo compartido";
+
+#[test]
+fn a_mission_on_a_host_of_another_build_runs_without_the_shared_cargo_directory_and_says_so() {
+    for error in [TermError::host_stale(), TermError::host_outdated()] {
+        let r = rig();
+        *r.host.shared_refusal.lock().unwrap() = Some(error);
+        let done = dispatch(&r, "otra-build");
+        assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("otra compilación") && done.contains("no compartirán la caché"), "{done}");
+        assert!(r.t.root.join("proj-worktrees").join("otra-build").exists(), "the worktree is kept");
+        assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+        assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("shared Cargo target ")), "{:?}", r.host.log.lock().unwrap());
+    }
+}
+
+#[test]
+fn a_mission_with_a_model_choice_on_a_host_of_another_build_keeps_the_choice_without_the_shared_directory() {
+    let r = rig();
+    *r.host.shared_refusal.lock().unwrap() = Some(TermError::host_stale());
+    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla", "program": "claude", "model": "opus", "slug": "elegido"}));
+    assert!(q.starts_with("Para esto necesito tu OK"), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("claude-opus-5-5"), "{done}");
+    assert!(r.t.root.join("proj-worktrees").join("elegido").exists());
+    assert_eq!(r.host.launches.lock().unwrap().len(), 1, "{:?}", r.host.launches.lock().unwrap());
+    assert!(r.host.launches.lock().unwrap()[0].contains("claude-opus-5-5"));
+}
+
+#[test]
+fn a_mission_on_a_current_host_does_not_say_the_shared_cargo_directory_is_missing() {
+    let r = rig();
+    let done = dispatch(&r, "actual");
+    assert!(done.starts_with("Hecho.") && !done.contains(NO_SHARED_CARGO), "{done}");
 }
 
 #[test]

@@ -81,6 +81,12 @@ AETHER_EVAL_BATTERY=battery.json AETHER_EVAL_OUT=aether.jsonl cargo test --lib -
 - `AETHER_EVAL_AGENT=<prompt>` starts a real `claude -p <prompt> --permission-mode dontAsk` in that root before the
   first question, without hooks and outside any terminal host, and prints `Live session detected by Tailer: <bool>
   (after <ms>)` once the in-process observer sees it (or after `AETHER_EVAL_AGENT_WAIT_SECS`, default 60).
+- `AETHER_EVAL_PRIMARY_TIMEOUT=1` (with `AETHER_EVAL_ENGINE` `claude`, `openai` or `agy`) makes the primary time out
+  mid-turn, with the engine fallback on: the engine chosen answers its first model call (`AETHER_EVAL_PRIMARY_OK_CALLS`,
+  default 1) and every later one fails with `timeout`, so the turn hops to the same real engine in the `agy` slot after real
+  reads (`claude` and `agy` run as settings engine `claude`, `openai` as `openai`). Each record adds `fellBack`,
+  `fellBackFrom`, `engineEvents`, `modelCalls` and `hopAtCall`, to check that after a fallback the answer is the full
+  synthesis and not a progress note.
 - Next to the records, `<out>.trace.jsonl` keeps AETHER's events per question (states, tool starts and results with
   their milliseconds), to see how many model steps a turn took and which calls it made.
 

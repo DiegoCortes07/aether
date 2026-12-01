@@ -3860,6 +3860,78 @@ fn after_a_hop_the_rest_of_the_turn_stays_on_the_engine_that_answered_and_the_ne
     assert_eq!(engine_events(&r).len(), 2, "the hop was announced, and so was the return");
 }
 
+/// The engine `primary` times out on every call and the backup it hops to answers `replies` in order. AGY hops to
+/// DeepSeek; Claude Code and the Codex CLI (`openai`) hop to AGY.
+fn timed_out_engine(primary: &str, replies: &[&str]) -> (Rig, Arc<Seq>, Arc<Flaky>) {
+    let backup = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    let slow = Flaky::new(usize::MAX, "timeout");
+    let r = if primary == "agy" {
+        let r = rig_with(slow.clone() as Arc<dyn Provider>, backup.clone(), none());
+        r.aether.assistant.set_deepseek(backup.clone() as Arc<dyn Provider>);
+        r
+    } else {
+        let r = rig_with(backup.clone() as Arc<dyn Provider>, backup.clone(), none());
+        match primary {
+            "claude" => r.aether.assistant.set_claude(slow.clone() as Arc<dyn Provider>),
+            _ => r.aether.assistant.set_openai(slow.clone() as Arc<dyn Provider>),
+        }
+        r
+    };
+    r.memory.set_engine_settings(&crate::persistence::EngineSettings { engine: primary.into(), fallback: true }, 1).unwrap();
+    (r, backup, slow)
+}
+
+/// odd/tasks/fix-fallback-progress-final.md S1-S2: the primary engine times out mid-turn and the backup answers the
+/// step that takes no calls with a progress note (with calls or without): the user gets the complete answer, asked for
+/// once more, never the note. The same with Claude Code, the Codex CLI and AGY as the engine.
+#[test]
+fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
+    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let synthesis = r#"{"say":"Síntesis completa: hay espacios de trabajo y ninguno tiene cambios."}"#;
+    let with_calls = r#"{"say":"Ya tengo lo necesario… Cierro la respuesta.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    let without_calls = r#"{"say":"Ya tengo lo necesario… Cierro la respuesta."}"#;
+    for primary in ["claude", "openai", "agy"] {
+        for note in [with_calls, without_calls] {
+            let (r, backup, slow) = timed_out_engine(primary, &[read, note, synthesis]);
+            let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+            let case = format!("{primary} / {note}");
+            assert!(reply.starts_with("Síntesis completa") && !reply.contains("Cierro la respuesta"), "{case}: {reply}");
+            assert_eq!(r.says().last().map(String::as_str), Some(reply.as_str()), "{case}: the published answer");
+            let prompts = backup.prompts.lock().unwrap().clone();
+            assert_eq!((slow.runs(), prompts.len()), (1, 3), "{case}: one timeout, then the backup for the rest");
+            assert!(prompts[2].contains("from what Radar already read above"), "{case}: asked for the answer: {}", prompts[2]);
+            assert!(engine_events(&r).iter().any(|e| matches!(e, AetherEvent::Engine { fell_back_from: Some(from), .. } if *from == primary)), "{case}");
+        }
+        // Still a note when asked for the answer: the turn says it did not conclude, never the note as the answer.
+        let (r, _, _) = timed_out_engine(primary, &[read, with_calls, without_calls]);
+        let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+        assert!(!reply.starts_with("Ya tengo lo necesario") && reply.contains("No llegué a redactar la respuesta final"), "{primary}: {reply}");
+        // The model's last words are kept, as what it wrote and not as the answer.
+        assert!(reply.contains("Lo último que escribió el modelo"), "{primary}: {reply}");
+    }
+    TEST_READING_BUDGET.with(|b| b.set(None));
+}
+
+/// A complete final answer whose opening reads like a step («Confirmo: …», «Reviso lo pedido: …») is the answer on
+/// the step that takes no calls (odd/tasks/fix-fallback-progress-final.md S1-S2).
+#[test]
+fn a_complete_last_answer_that_opens_like_a_step_is_still_the_answer() {
+    let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
+    for answer in [
+        "Confirmo: hay dos espacios de trabajo y ninguno tiene cambios sin confirmar.",
+        "Reviso lo pedido: hay dos espacios de trabajo, ambos limpios, y el último commit es de ayer.",
+        "Ya tengo lo necesario para responder: hay dos espacios de trabajo y ambos están limpios.",
+    ] {
+        TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+        let r = rig(&[read, &serde_json::json!({"say": answer}).to_string()], none());
+        let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+        TEST_READING_BUDGET.with(|b| b.set(None));
+        assert!(reply.starts_with(answer), "{reply}");
+        assert_eq!(r.prompts().len(), 2, "no extra ask for an answer");
+    }
+}
+
 struct RejectedApiDraft;
 impl Provider for RejectedApiDraft {
     fn name(&self) -> &'static str { "openai-api" }
@@ -6511,6 +6583,24 @@ fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
     assert_eq!(r.prompts().len(), 2);
 }
 
+/// odd/tasks/fix-fallback-progress-final.md S5-S6: calls written as a Python dict (single quotes) run like any others,
+/// and calls that cannot be read are asked once more and never shown as the answer, twice or not.
+#[test]
+fn calls_the_model_wrote_in_single_quotes_run_and_unreadable_ones_are_never_the_answer() {
+    let single = "{'say': 'Miro los espacios.', 'calls': [{'tool': 'list_workspaces', 'args': {}}]}";
+    let r = rig(&[single, r#"{"say":"Hay espacios de trabajo."}"#], none());
+    assert_eq!(r.aether.say("¿qué espacios hay?").unwrap().reply, "Hay espacios de trabajo.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2, "the call ran and the model answered from it, with no extra ask");
+    assert!(prompts[1].contains("list_workspaces"), "{}", prompts[1]);
+
+    let cut = "{'say': 'Detengo el agente.', 'calls': [{'tool': 'stop_agent', 'args': {'session': 'a1'";
+    let r = rig(&[cut, cut], none());
+    let reply = r.aether.say("para el agente a1").unwrap().reply;
+    assert_eq!(r.prompts().len(), 2, "asked once more");
+    assert!(!reply.contains("calls") && !reply.contains("stop_agent") && !reply.starts_with("Detengo"), "{reply}");
+}
+
 /// S6: a question that has only read gets its answer once its reading budget is spent; a request to do something, or a
 /// turn that acted, is never cut by it.
 #[test]
@@ -6989,7 +7079,12 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         u4_search("claude", "claude-w2-55bb"),
         u6_verify_call(serde_json::json!({})),
     ]);
-    assert!(p.iter().all(|prompt| prompt.len() <= 64 * 1024), "prompts stay within 64 KiB budget: {:?}", p.iter().map(String::len).collect::<Vec<_>>());
+    // The budget is the prompt's content: the rig's folder sits under the checkout, so its path (how deep the clone
+    // or worktree is) is counted as one short placeholder, however it is spelled in the prompt.
+    let parent = r.folder.parent().unwrap().to_string_lossy().into_owned();
+    let spellings = [parent.replace('\\', "\\\\"), parent.clone(), parent.replace('\\', "/")];
+    let sizes: Vec<usize> = p.iter().map(|prompt| spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>")).len()).collect();
+    assert!(sizes.iter().all(|size| *size <= 64 * 1024), "prompts stay within 64 KiB budget: {sizes:?}");
     let step2 = &p[1];
     let (open, close) = (step2.find("<tool_results>").unwrap(), step2.find("</tool_results>").unwrap());
     let rules_and_world = &step2[..open];

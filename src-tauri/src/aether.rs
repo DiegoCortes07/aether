@@ -15,7 +15,7 @@ use crate::assistant::{clean, Assistant, AssistantError, INFERENCE_MARKER};
 use crate::monitor::Monitor;
 use crate::persistence::verify_receipts::{ReceiptFilter, ReceiptRow, INVALID_INPUT as RECEIPT_INVALID_INPUT};
 use crate::persistence::agent_digest::{AgentDigestRow, DigestFilter, COMMAND_CHARS, EXCERPT_CHARS, FILE_CHARS, INVALID_INPUT};
-use protocol::{parse_answer, parse_reply, Answer, Call};
+use protocol::{parse_answer, parse_reply, Answer, Call, Reply};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1070,6 +1070,19 @@ fn reading_budget(seeded: bool, deep: bool) -> Duration {
     if let Some(budget) = TEST_READING_BUDGET.with(std::cell::Cell::get) { return budget; }
     if deep { DEEP_READING_BUDGET } else if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
 }
+
+/// A reply that only reports progress (`announces_work` or a closing phrase), with or without calls: on the step that
+/// takes no calls, after an engine fallback in the turn, it is not the answer (odd/tasks/fix-fallback-progress-final.md S1-S2). A question or a choice is the user's to answer.
+fn progress_note(reply: &Reply) -> bool {
+    if reply.say.contains('?') || !reply.choices().is_empty() { return false; }
+    // Closings of a step, only a note after a fallback: a complete answer can open like this, so `announces_work` has none.
+    const CLOSINGS: [&str; 5] = ["ya tengo lo necesario", "ya tengo lo que necesito", "cierro la respuesta", "redacto la respuesta", "preparo la respuesta"];
+    let head: String = reply.say.trim().chars().take(160).collect::<String>().to_lowercase();
+    announces_work(&reply.say) || CLOSINGS.iter().any(|p| head.contains(p))
+}
+
+/// The opening of the answer of a turn that ended on a progress note twice (`progress_note`).
+const NO_FINAL_ANSWER: &str = "No llegué a redactar la respuesta final.";
 
 /// What the step after a reply that only announced work is told (`announces_work`).
 const WORK_NUDGE: &str = "\n[Your last reply only announced what you would do and called nothing, so the user got no answer. Now either put the calls you announced in \"calls\", or reply with the complete final answer from what you already have.]\n";
@@ -2127,6 +2140,8 @@ impl Aether {
         let (mut launch_refusals, mut stuck): (Vec<(usize, String, String)>, Option<String>) = (Vec::new(), None);
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
+        // Whether any engine call of this turn was answered by a backup after the chosen one failed (`progress_note`).
+        let mut fell_back = false;
         let snapshot = self.snapshot.get();
         let events = self.assistant.events();
         let focus = self.thread.focus(self.conversation_key().as_ref()).map(|focus| focus.text()).unwrap_or_default();
@@ -2251,6 +2266,7 @@ impl Aether {
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
+            fell_back |= used.fell_back_from.is_some();
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
             let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
@@ -2262,6 +2278,7 @@ impl Aether {
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
                 (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
+                fell_back |= used.fell_back_from.is_some();
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
@@ -2272,6 +2289,7 @@ impl Aether {
                     let answer_now = format!("{again}{ANSWER_NOW}");
                     if answer_now.len() <= limit {
                         (attempt, used) = self.measured_call(engine, &answer_now, Some(used.engine), step, true);
+                        fell_back |= used.fell_back_from.is_some();
                         if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                             attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
                         }
@@ -2283,13 +2301,16 @@ impl Aether {
                 // line of placeholders) must not throw away the steps already done: ask the same step once more. A second
                 // broken envelope gives its say (`parse_reply`); a second line of placeholders is no answer at all.
                 (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
-                if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && protocol::parse_reply(&r.response).say == r.response.trim()) {
+                fell_back |= used.fell_back_from.is_some();
+                // Calls written out as text twice are no answer either: they never ran (S5).
+                if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && { let say = protocol::parse_reply(&r.response).say; say == r.response.trim() || protocol::prints_calls(&say) }) {
                     attempt = Err(AssistantError::new("invalid", "el modelo devolvió una respuesta sin contenido utilizable (lo intenté dos veces)"));
                 }
             } else if matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {
                 // Nothing gathered yet, so ending now answers nothing: a stalled provider process gets one fresh try.
                 timeout_retried = true;
                 (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
+                fell_back |= used.fell_back_from.is_some();
             }
             self.note_engine(&used);
             if attempt.is_ok() { sticky = Some(used.engine); }
@@ -2310,6 +2331,28 @@ impl Aether {
                     return Ok(finish(&sources.finish(&msg, omitted, shortened)));
                 }
             };
+            // odd/tasks/fix-fallback-progress-final.md S1-S2: on the step that takes no calls, a progress note («Ya tengo lo
+            // necesario… Cierro la respuesta», with the calls it has no step left for or without them) is not the answer.
+            // A backup engine that took over mid-turn answers this step that way: it is asked once, with no calls, for
+            // the answer from what was read; a second note is never shown as the answer either.
+            let reply = if last && fell_back && delegation_only.is_none() && progress_note(&reply) && !self.stop.load(Ordering::SeqCst) {
+                let answer_now = format!("{prompt}{ANSWER_NOW}");
+                let again = (answer_now.len() <= limit).then(|| {
+                    let (attempt, used) = self.measured_call(engine, &answer_now, sticky, step, true);
+                    self.note_engine(&used);
+                    attempt.ok().map(|r| parse_reply(&r.response))
+                }).flatten();
+                match again {
+                    Some(answer) if !answer.say.trim().is_empty() && !progress_note(&answer) => answer,
+                    _ if self.stop.load(Ordering::SeqCst) => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
+                    again => {
+                        // The model's own words are never lost, and never presented as the answer.
+                        let latest = again.map(|a| a.say).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| reply.say.clone());
+                        let opening = format!("{NO_FINAL_ANSWER} Lo último que escribió el modelo: «{}»", latest.trim());
+                        return Ok(finish(&self.stopped(&sources, omitted, shortened, &opening, "pasos agotados")));
+                    }
+                }
+            } else { reply };
             let declared = if delegation_only.is_none() { backlog::clean_steps(reply.tasks.iter().cloned()) } else { Vec::new() };
             if reply.calls.is_empty() || last {
                 if delegation_only.is_some() { return Ok(String::new()); }

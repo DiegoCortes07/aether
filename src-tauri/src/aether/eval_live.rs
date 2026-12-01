@@ -11,6 +11,13 @@
 //! - `AETHER_EVAL_ENGINE`: `claude` (the Claude Code CLI, default), `anthropic-api`, `openai` (the Codex CLI), `openai-api`, `deepseek` or `agy` (Antigravity), keys from the user's
 //!   credential store as in the app; `AETHER_EVAL_MODEL` its model (default `claude-haiku-5-5`, DeepSeek's first one for
 //!   `deepseek`); `AETHER_EVAL_EFFORT` its effort (optional).
+//! - `AETHER_EVAL_PRIMARY_TIMEOUT=1`: a primary that times out MID-TURN, with the engine fallback on. The engine chosen
+//!   (`claude`, `openai` or `agy`) is the one that answers, but its slot holds it wrapped so that only its first model call goes
+//!   through and every later one fails with `timeout` («<engine> no respondió dentro del límite de tiempo»); the same real
+//!   provider waits in the slot the order hops to (`claude` and `agy` run as engine `claude`, `openai` as engine `openai`; both hop to
+//!   the `agy` slot). `AETHER_EVAL_PRIMARY_OK_CALLS` (default 1) is how many calls go through. Each record then also has
+//!   `fellBack`, `fellBackFrom`, `engineEvents`, `modelCalls` and `hopAtCall` (the 1-based call that timed out): it checks that
+//!   after a fallback the user gets the synthesis, not a progress note.
 //! - `AETHER_EVAL_ONLY`: 1-based question numbers to ask, as `1-6` or `7,9` (default: all).
 //! - `AETHER_EVAL_CWD`: the working root AETHER may read (default: this repository).
 //! - `AETHER_EVAL_AGENT`: a prompt. When set, a real `claude -p <prompt> --permission-mode dontAsk` starts in the working
@@ -76,8 +83,29 @@ impl Provider for Recorded {
             // And its end: why a reply was taken as unusable is usually there (a cut envelope, a tool call).
             "replyTail": reply.as_ref().map(|r| { let n = r.response.chars().count(); r.response.chars().skip(n.saturating_sub(400)).collect::<String>() }).unwrap_or_default(),
             "error": reply.as_ref().err().map(|e| e.code),
+            "errorMessage": reply.as_ref().err().map(|e| e.message.chars().take(400).collect::<String>()),
         }));
         reply
+    }
+}
+
+/// The primary of `AETHER_EVAL_PRIMARY_TIMEOUT`: the real provider for its first `ok_calls` calls, then a timeout on every one.
+struct TimesOutAfter { inner: Arc<dyn Provider>, ok_calls: usize, seen: Arc<std::sync::atomic::AtomicUsize> }
+impl TimesOutAfter {
+    fn new(inner: Arc<dyn Provider>, ok_calls: usize) -> Self { Self { inner, ok_calls, seen: Arc::default() } }
+    /// Another model or effort of the same primary keeps the same count: the turn's calls are one sequence.
+    fn like(&self, inner: Arc<dyn Provider>) -> Arc<dyn Provider> { Arc::new(Self { inner, ok_calls: self.ok_calls, seen: self.seen.clone() }) }
+}
+impl Provider for TimesOutAfter {
+    fn name(&self) -> &'static str { self.inner.name() }
+    fn model(&self) -> String { self.inner.model() }
+    fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|inner| self.like(inner)) }
+    fn effort(&self) -> Option<String> { self.inner.effort() }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|inner| self.like(inner)) }
+    fn run(&self, prompt: &str, stop: &std::sync::atomic::AtomicBool, limits: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
+        if self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.ok_calls { return self.inner.run(prompt, stop, limits); }
+        Err(crate::assistant::AssistantError::new("timeout", format!("{} no respondió dentro del límite de tiempo", self.inner.name())))
     }
 }
 
@@ -276,14 +304,36 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let calls: CallLog = Arc::default();
     let recorded = |inner: Arc<dyn Provider>| Arc::new(Recorded { inner, log: calls.clone() }) as Arc<dyn Provider>;
     let claude = recorded(Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host)));
+    // `AETHER_EVAL_PRIMARY_TIMEOUT=1`: the chosen CLI engine times out after its first call(s) and the same engine answers from the
+    // slot the order hops to.
+    let primary_timeout = env("AETHER_EVAL_PRIMARY_TIMEOUT").as_deref() == Some("1");
+    if primary_timeout { assert!(matches!(engine.as_str(), "claude" | "openai" | "agy"), "AETHER_EVAL_PRIMARY_TIMEOUT needs AETHER_EVAL_ENGINE claude, openai or agy"); }
+    let ok_calls = env("AETHER_EVAL_PRIMARY_OK_CALLS").and_then(|n| n.parse().ok()).unwrap_or(1usize);
+    // The real provider of the engine chosen, on its model and effort (the engine snapshot only configures the slot of the
+    // engine in the settings, so the others are set up here).
+    let real = || -> Arc<dyn Provider> {
+        let inner: Arc<dyn Provider> = match engine.as_str() {
+            "openai" => Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host)),
+            "agy" => Arc::new(crate::assistant_agy::AgyProvider::detect()),
+            _ => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host)),
+        };
+        let inner = if inner.model() != model { inner.with_model(&model).unwrap_or(inner) } else { inner };
+        match env("AETHER_EVAL_EFFORT") { Some(effort) => inner.with_effort(&effort).unwrap_or(inner), None => inner }
+    };
+    // The engine in the settings: Antigravity runs as `claude` (a CLI engine, so its hop target is the `agy` slot, with AGY's own limits).
+    let settings_engine = if primary_timeout && engine == "agy" { "claude" } else { engine.as_str() };
     // Antigravity is the assistant's primary provider, as in the app; the other engines hop over it.
-    let primary = if engine == "agy" { recorded(Arc::new(crate::assistant_agy::AgyProvider::detect())) } else { claude.clone() };
+    let primary = match (engine.as_str(), primary_timeout) {
+        (_, true) => recorded(real()),
+        ("agy", false) => recorded(Arc::new(crate::assistant_agy::AgyProvider::detect())),
+        _ => claude.clone(),
+    };
     let assistant = Arc::new(Assistant::new(headless.events_arc(), primary, None, Limits::from_env()));
     assistant.set_memory(memory.clone());
-    assistant.set_claude(claude);
+    assistant.set_claude(if primary_timeout && settings_engine == "claude" { recorded(Arc::new(TimesOutAfter::new(real(), ok_calls))) } else { claude });
     // The Codex CLI with the user's own ChatGPT login (no API key), always wired as the app wires it: with `auto` a file
     // review asks it first (`engine_snapshot_deeper`); a chosen engine always answers with its own model.
-    assistant.set_openai(recorded(Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host))));
+    assistant.set_openai(if primary_timeout && engine == "openai" { recorded(Arc::new(TimesOutAfter::new(real(), ok_calls))) } else { recorded(Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host))) });
     // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store.
     match engine.as_str() {
         "claude" | "agy" | "openai" => {}
@@ -308,8 +358,10 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         Arc::new(HostedTerminals { client })
     });
     if let Some(terminals) = &hosted { assistant.set_terminals(terminals.clone()); }
-    assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table");
-    if let Some(effort) = env("AETHER_EVAL_EFFORT") { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
+    // Antigravity's model is in the provider of its slots, not in the `claude` table the settings engine would check it against.
+    if settings_engine == engine.as_str() { assistant.set_engine_and_model(&engine, &model, 1).expect("a model of the engine's table"); }
+    if primary_timeout { assistant.set_engine(settings_engine, true, 1).expect("the engine fallback on"); }
+    if let Some(effort) = env("AETHER_EVAL_EFFORT").filter(|_| settings_engine == engine.as_str()) { assistant.set_effort(&engine, &effort, 1).expect("an effort of the model"); }
     // `AETHER_EVAL_REVIEWER=engine:model[:effort]`: who answers a file review first, to measure another reviewer.
     if let Some(spec) = env("AETHER_EVAL_REVIEWER") {
         let mut parts = spec.split(':');
@@ -322,8 +374,12 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let trace: Arc<Mutex<Vec<(u128, serde_json::Value)>>> = Arc::default();
     let born = Instant::now();
     let sink = trace.clone();
+    // The `Engine` events of the question: which engine answered and, after a hop, the one it fell back from.
+    let hops: Arc<Mutex<Vec<(&'static str, Option<&'static str>)>>> = Arc::default();
+    let hop_sink = hops.clone();
     let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(move |e: &AetherEvent| {
         if matches!(e, AetherEvent::SayDelta { .. }) { return; }
+        if let AetherEvent::Engine { engine, fell_back_from, .. } = e { hop_sink.lock().unwrap().push((*engine, *fell_back_from)); }
         sink.lock().unwrap().push((born.elapsed().as_millis(), serde_json::to_value(e).unwrap_or_default()));
     }), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
     // As in the app: the reads the question names run before the first model step.
@@ -395,6 +451,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     for n in only {
         let q = &questions[n - 1];
         trace.lock().unwrap().clear();
+        hops.lock().unwrap().clear();
         calls.lock().unwrap().clear();
         *DUMP_TAG.lock().unwrap() = format!("q{n}");
         let base = baseline_out.as_ref().map(|_| {
@@ -423,6 +480,15 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
             "question": q.question, "model": model, "condition": "aether", "answer": answer,
             "durationMs": ms, "source": format!("aether-eval-{engine}-q{n}"),
         });
+        if primary_timeout {
+            let hops = hops.lock().unwrap();
+            let from = hops.iter().find_map(|(_, from)| *from);
+            record["fellBack"] = serde_json::json!(from.is_some());
+            record["fellBackFrom"] = serde_json::json!(from);
+            record["engineEvents"] = serde_json::json!(hops.iter().map(|(engine, from)| serde_json::json!({"engine": engine, "fellBackFrom": from})).collect::<Vec<_>>());
+            record["modelCalls"] = serde_json::json!(calls.lock().unwrap().len());
+            record["hopAtCall"] = serde_json::json!(calls.lock().unwrap().iter().position(|c| c["error"] == "timeout").map(|i| i + 1));
+        }
         if !q.expected.is_empty() { record["expected"] = serde_json::json!(q.expected); }
         records.push(record);
         traces.push(serde_json::json!({ "q": n, "calls": calls.lock().unwrap().clone(), "events":trace.lock().unwrap().iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>() }));

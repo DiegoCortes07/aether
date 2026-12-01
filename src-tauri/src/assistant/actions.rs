@@ -803,8 +803,9 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
             let mut launch = launch.clone();
             launch.shared_cargo_target = launch.shared_cargo_target
                 && crate::terminal::worktree_target::for_checkout(std::path::Path::new(cwd)).is_some();
-            let id = launch::start(term, program, cwd, "Asistente", &launch)?;
-            Ok(Done { message: "Agente iniciado.".into(), spawned: Some(id) })
+            let (id, degraded) = launch::start_noted(term, program, cwd, "Asistente", &launch)?;
+            let message = if degraded { format!("Agente iniciado. {}", launch::WITHOUT_SHARED_CARGO) } else { "Agente iniciado.".into() };
+            Ok(Done { message, spawned: Some(id) })
         }
         Plan::Key { hosted_id, owner, bytes, expect } => {
             let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar".to_owned())?;

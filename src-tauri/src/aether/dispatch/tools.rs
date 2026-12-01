@@ -508,6 +508,12 @@ impl Aether {
     /// Launches the approved mission's agent inside an already-created registered worktree.
     /// When `cleanup_on_error` is true, removes the untouched worktree if launching fails.
     pub(in crate::aether) fn spawn_mission_terminal(&self, m: &MissionRequest) -> Result<String, String> {
+        self.spawn_mission_terminal_noted(m).map(|(hosted, _)| hosted)
+    }
+
+    /// `spawn_mission_terminal`, also saying whether the agent runs without the shared Cargo directory (the host of the
+    /// terminals refused it and the start was retried without it).
+    fn spawn_mission_terminal_noted(&self, m: &MissionRequest) -> Result<(String, bool), String> {
         let raw = RawProposal {
             title: "Iniciar un agente en una misión".into(), target_session: m.plan.path.to_string_lossy().into_owned(),
             action: "term_spawn".into(), payload: m.program.clone(), explanation: format!("Misión {} aprobada por el usuario", m.id),
@@ -517,21 +523,24 @@ impl Aether {
         // the spawn is validated, audited as approved and run exactly like any other `term_spawn`.
         let spawn = || self.assistant.spawn_approved_mission(&raw, &m.plan)
             .map_err(|e| e.message)
-            .and_then(|out| out.spawned.ok_or_else(|| "el host no devolvió la terminal nueva".to_owned()));
+            .and_then(|out| {
+                let degraded = out.message.contains(launch::WITHOUT_SHARED_CARGO);
+                out.spawned.map(|hosted| (hosted, degraded)).ok_or_else(|| "el host no devolvió la terminal nueva".to_owned())
+            });
         #[cfg(not(test))]
         let spawned = spawn();
         #[cfg(test)]
         let spawned = if self.mock_mission_spawn.load(Ordering::SeqCst) {
             // Synthetic Git cannot satisfy the independent real-Git approval gate. Mock only this boundary.
             self.assistant.terminals().expect("fake host").spawn(&m.program, &raw.target_session, &m.label)
-                .map_err(|e| e.message)
+                .map_err(|e| e.message).map(|hosted| (hosted, false))
         } else { spawn() };
         spawned
     }
 
     pub(in crate::aether) fn launch_mission_in_worktree(&self, m: &MissionRequest, cleanup_on_error: bool) -> Result<String, String> {
-        let hosted = match self.spawn_mission_terminal(m) {
-            Ok(hosted) => hosted,
+        let (hosted, degraded) = match self.spawn_mission_terminal_noted(m) {
+            Ok(started) => started,
             Err(why) => {
                 if !cleanup_on_error {
                     return Err(format!("no pude lanzar el agente ({})", clean(&why, 400)));
@@ -560,19 +569,21 @@ impl Aether {
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone());
+        let cargo = if degraded { format!(" {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let Some(delivery) = delivery else {
             return Ok(format!(
                 "Creé el worktree {} (rama {}) y lancé {}{} allí {}. No le escribí nada: la tarea se la envías tú; tu árbol y tus terminales no se tocan.",
                 m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch), crate::aether::NO_TASK,
-            ));
+            ) + &cargo);
         };
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         Ok(format!(
-            "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.",
+            "Creé el worktree {} (rama {}) y lancé {}{} allí. {}La tarea queda pendiente hasta que esté listo; te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan.{}",
             m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch),
             // What was asked for is not what runs: the session's own word comes later, from the watch.
             if m.launch.is_empty() { "" } else { "Eso es lo aprobado, no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
+            cargo,
         ))
     }
 
