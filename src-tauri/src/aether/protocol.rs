@@ -145,16 +145,23 @@ fn lenient_say(response: &str) -> Option<String> {
 const DSML_MARKERS: &[&str] = &["<｜DSML｜", "<｜｜DSML｜｜", "<|DSML|"];
 /// Generic tool-call tags: a leak outside a clean envelope; a valid answer may still talk about them.
 const TOOL_TAGS: &[&str] = &["<tool_call>", "<function_calls>"];
+/// Anthropic-style call markup with no `<function_calls>` around it (2026-12-01: a retried `dispatch_mission` was
+/// printed as the answer and never ran). A call names its tool and its arguments, so both tags together are the leak,
+/// inside the envelope's words too; either one alone is prose that talks about them.
+const INVOKE_TAG: &str = "<invoke name=";
+const PARAMETER_TAG: &str = "<parameter name=";
+
+fn prints_a_call(text: &str) -> bool { text.contains(INVOKE_TAG) && text.contains(PARAMETER_TAG) }
 
 /// The model answered with a native tool call printed as text instead of the `{"say","calls"}` envelope: DSML markup
-/// anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
+/// or an `<invoke>` with its `<parameter>`s anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
 /// any of these is still an answer (`parse_reply` keeps it), and so is a broken object that starts with a key of the
 /// envelope itself (`say`, `calls`, `options`, or `tasks`).
 ///
 /// A reply with no envelope that opens with a tag of the model's own is markup in place of the answer as well
 /// (`opens_with_own_tag`): it is asked again like the rest, never shown.
 pub fn leaked_native_tools(response: &str) -> bool {
-    if DSML_MARKERS.iter().any(|m| response.contains(m)) { return true; }
+    if DSML_MARKERS.iter().any(|m| response.contains(m)) || prints_a_call(response) { return true; }
     let payload = crate::assistant::json_payload(response);
     let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty());
     if envelope {
@@ -298,7 +305,8 @@ pub struct SayStreamExtractor {
 /// The markers a stream must never show: DSML always, the generic tool tags too when the model skipped the envelope.
 fn stream_markers(plain: bool) -> Vec<&'static str> {
     let tags: &[&str] = if plain { TOOL_TAGS } else { &[] };
-    DSML_MARKERS.iter().chain(tags).copied().collect()
+    let invoke: &[&str] = if plain { &[INVOKE_TAG] } else { &[] };
+    DSML_MARKERS.iter().chain(tags).chain(invoke).copied().collect()
 }
 
 impl Default for SayStreamExtractor {
@@ -511,6 +519,29 @@ mod tests {
         ] {
             assert!(leaked_native_tools(leak), "not caught: {leak}");
         }
+    }
+
+    /// 2026-12-01: asked to retry a refused launch, the model wrote prose and then its call as Anthropic-style markup
+    /// («<invoke name="dispatch_mission"><parameter name="repo">…»), with no `<function_calls>` around it. The chat showed
+    /// it as the answer and nothing ran. Inside the envelope's own words it is the same mistake.
+    #[test]
+    fn a_bare_invoke_with_its_parameters_is_a_leak_wherever_it_is() {
+        let call = "<invoke name=\"dispatch_mission\">\n<parameter name=\"repo\">C:\\Users\\x\\Aether</parameter>\n</invoke>";
+        for leak in [
+            format!("Reintento el lanzamiento con el encargo reescrito.\n\n{call}"),
+            format!("{call}\n\nNo se ejecutó todavía."),
+            serde_json::json!({"say": format!("Reintento el lanzamiento.\n{call}"), "calls": []}).to_string(),
+            format!("{{\"say\":\"Reintento.\",\"calls\":[]}} {call}"),
+        ] {
+            assert!(leaked_native_tools(&leak), "not caught: {leak}");
+        }
+        for fine in [
+            r#"{"say":"Claude escribe sus llamadas como <invoke name=…> dentro de <function_calls>; aquí no hace falta."}"#,
+            "La etiqueta <parameter> aparece en la documentación de la API.",
+        ] {
+            assert!(!leaked_native_tools(fine), "flagged by mistake: {fine}");
+        }
+        assert_eq!(collect(&["Reintento. ", "<invoke name=\"git\">", "<parameter name=\"a\">b</parameter></invoke>"]), "Reintento. ");
     }
 
     /// 2026-11-25, `anthropic-api` with Haiku 5.5: asked to launch an agent, the model answered
