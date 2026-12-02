@@ -23,7 +23,7 @@ use super::mirror::{query, Query};
 use super::ownership::Ownership;
 use crate::observer::api::Response;
 use crate::observer::cli::label;
-use crate::terminal::win::spawn_detached_with_handle;
+use crate::terminal::sys::spawn_detached_with_handle;
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};

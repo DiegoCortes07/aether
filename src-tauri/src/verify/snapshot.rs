@@ -99,9 +99,11 @@ fn is_link(meta: &std::fs::Metadata) -> bool { meta.file_type().is_symlink() }
 /// `(size, modification time)` of a file, the way two looks are compared.
 fn signature(meta: &std::fs::Metadata) -> (u64, Option<std::time::SystemTime>) { (meta.len(), meta.modified().ok()) }
 
-/// The folders of a path, lowercased and without separators' differences, to compare places on a case-insensitive disk.
+/// The folders of a path, without separators' differences; lowercased on Windows, to compare places on a case-insensitive
+/// disk (on Unix case tells two folders apart).
 fn components(p: &Path) -> Vec<String> {
-    p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).filter(|c| c != "\\" && c != "/").collect()
+    let fold = |text: String| if cfg!(windows) { text.to_lowercase() } else { text };
+    p.components().map(|c| fold(c.as_os_str().to_string_lossy().into_owned())).filter(|c| c != "\\" && c != "/").collect()
 }
 
 /// The path with its longest existing part resolved (links and `..` included) and the rest appended as written.

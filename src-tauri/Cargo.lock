@@ -22,6 +22,7 @@ dependencies = [
  "aether-worktrees",
  "crossterm",
  "keyring",
+ "libc",
  "png",
  "portable-pty",
  "ratatui",

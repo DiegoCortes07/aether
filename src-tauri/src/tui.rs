@@ -52,7 +52,6 @@ mod tree;
 mod universe;
 #[cfg(windows)]
 mod observer;
-#[cfg(windows)]
 mod root;
 #[cfg(all(test, windows))]
 mod e2e;

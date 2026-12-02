@@ -35,6 +35,10 @@ png = "0.18"
 # is ready to integrate with the same facts `aether-worktrees status` reads.
 aether-worktrees = { path = "../crates/aether-worktrees" }
 
+[target."cfg(unix)".dependencies]
+# Process groups (`kill`, `setsid`), `getrandom` and `statfs` for the Unix process layer (src/terminal/sys/unix.rs).
+libc = "0.2"
+
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 

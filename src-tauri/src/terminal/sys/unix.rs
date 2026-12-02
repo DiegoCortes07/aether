@@ -1,0 +1,250 @@
+//! The POSIX counterpart of `win.rs`: the same names for what the terminal host and the contained runs need.
+//!
+//! A `Job` is a process group. The owner starts the child in its own group (`process_group(0)`, or `setsid` for a pty or
+//! detached child, where the group id is the pid), `assign` records that group and `terminate` or `Drop` sends it
+//! `SIGKILL`. The owner of the `Child` reaps it (`wait` / `try_wait`), so killing the group leaves no zombie of the
+//! leader. Limit: a descendant that leaves the group on purpose (`setsid`, `setpgid`) escapes the kill, as there is no
+//! kernel object here like a Windows job; a group id is also reusable once its last member is gone and reaped.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// A process group that is killed when terminated or dropped.
+pub struct Job(AtomicI32);
+
+impl Job {
+    /// An empty job: nothing is killed until a process is assigned.
+    pub fn new() -> io::Result<Job> {
+        Ok(Job(AtomicI32::new(0)))
+    }
+
+    /// `pid` must be the leader of its own process group (the child was started with `process_group(0)` or `setsid`).
+    pub fn assign(&self, pid: u32) -> io::Result<()> {
+        match i32::try_from(pid) {
+            Ok(group) if group > 0 => {
+                self.0.store(group, Ordering::SeqCst);
+                Ok(())
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a process id")),
+        }
+    }
+
+    /// Kills every process of the group. `code` only exists for the Windows signature. A group that is already gone
+    /// counts as killed. The job forgets the group once it has signalled it: a later `terminate` or the `Drop` sends
+    /// nothing, so a group id the kernel has reused since can never be hit.
+    pub fn terminate(&self, _code: u32) -> io::Result<()> {
+        let group = self.0.swap(0, Ordering::SeqCst);
+        if group == 0 {
+            return Ok(());
+        }
+        if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.terminate(1);
+    }
+}
+
+/// Held for the life of the host; a second host for the same base dir sees it taken. The lock is an advisory lock on a
+/// file in the runtime directory, released by the kernel when the process ends, however it ends.
+pub struct InstanceLock(#[allow(dead_code)] File);
+
+fn lock_path(name: &str) -> io::Result<PathBuf> {
+    let dir = crate::platform_paths::runtime_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no runtime directory"))?;
+    let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    Ok(dir.join(format!("{file}.lock")))
+}
+
+impl InstanceLock {
+    /// `Ok(None)` when another process already holds the lock.
+    pub fn acquire(name: &str) -> io::Result<Option<InstanceLock>> {
+        let path = lock_path(name)?;
+        if let Some(dir) = path.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let file = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(InstanceLock(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let got = unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
+        if got < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        filled += got as usize;
+    }
+    Ok(())
+}
+
+/// True when `path` (or the nearest folder of it that exists) is on NFS, CIFS or SMB.
+pub fn is_remote_path(path: &Path) -> bool {
+    const NFS: u32 = 0x6969;
+    const SMB: u32 = 0x517B;
+    const CIFS: u32 = 0xFF53_4D42;
+    const SMB2: u32 = 0xFE53_4D42;
+    let mut existing = path.to_path_buf();
+    loop {
+        if let Ok(c_path) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(existing.as_os_str())) {
+            let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+                return matches!(stat.f_type as u32, NFS | SMB | CIFS | SMB2);
+            }
+        }
+        if !existing.pop() {
+            return false;
+        }
+    }
+}
+
+/// Starts `exe args` in its own session with no stdio and `env` as its whole environment; returns the pid. A thread
+/// reaps the child when it ends, so it never stays a zombie of this process; if this process ends first, init adopts it.
+pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<u32> {
+    let (pid, mut child) = spawn_detached_with_handle(exe, args, env, cwd)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Like `spawn_detached`, but hands back the `Child` so the caller can wait on it and read its exit status; whoever
+/// holds it reaps it (`wait` / `try_wait`). Dropping it neither kills nor reaps the process.
+#[allow(dead_code)] // Its caller, observer/launch.rs, is Windows-only until the observer is ported.
+pub(crate) fn spawn_detached_with_handle(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<(u32, Child)> {
+    let mut command = Command::new(exe);
+    command.args(args).current_dir(cwd).env_clear();
+    command.envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let child = command.spawn()?;
+    Ok((child.id(), child))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn wait_gone(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A shell that starts a background `sleep` in its group and prints its pid, then sleeps itself.
+    fn group_with_grandchild() -> (Child, i32) {
+        let mut child = Command::new("/bin/sh").args(["-c", "sleep 60 & echo $!; sleep 60"]).stdout(Stdio::piped()).process_group(0).spawn().unwrap();
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+        (child, line.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn terminating_a_job_kills_the_group_and_the_leader_can_be_reaped() {
+        let (mut child, grandchild) = group_with_grandchild();
+        let job = Job::new().unwrap();
+        job.assign(child.id()).unwrap();
+        job.terminate(1).unwrap();
+        assert!(child.wait().is_ok_and(|status| !status.success()));
+        assert!(wait_gone(grandchild), "the grandchild survived the group kill");
+        assert!(job.terminate(1).is_ok(), "a group that is already gone is not an error");
+    }
+
+    #[test]
+    fn dropping_a_job_kills_the_group() {
+        let (mut child, grandchild) = group_with_grandchild();
+        let job = Job::new().unwrap();
+        job.assign(child.id()).unwrap();
+        drop(job);
+        let _ = child.wait();
+        assert!(wait_gone(grandchild), "the grandchild survived dropping the job");
+    }
+
+    #[test]
+    fn an_empty_job_kills_nothing_and_a_bad_pid_is_refused() {
+        let job = Job::new().unwrap();
+        assert!(job.terminate(1).is_ok());
+        assert_eq!(job.assign(0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(job.assign(u32::MAX).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn random_bytes_are_not_constant() {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        random_bytes(&mut a).unwrap();
+        random_bytes(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 32]);
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_and_owner_only() {
+        let name = format!("Local\\agent-radar-test-lock-{}", uuid::Uuid::new_v4());
+        let first = InstanceLock::acquire(&name).unwrap();
+        assert!(first.is_some());
+        assert!(InstanceLock::acquire(&name).unwrap().is_none());
+        let path = lock_path(&name).unwrap();
+        let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        drop(first);
+        assert!(InstanceLock::acquire(&name).unwrap().is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lock_names_become_plain_file_names() {
+        let path = lock_path("Local\\a/b c..").unwrap();
+        assert_eq!(path.file_name().unwrap(), "Local_a_b_c__.lock");
+    }
+
+    #[test]
+    fn a_local_folder_is_not_remote() {
+        assert!(!is_remote_path(&std::env::temp_dir()));
+        assert!(!is_remote_path(&std::env::temp_dir().join("does-not-exist-yet/inner")));
+    }
+
+    #[test]
+    fn a_detached_child_runs_in_its_own_session_with_only_the_given_environment() {
+        let dir = std::env::temp_dir().join(format!("aether-detached-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let script = format!("echo \"$AETHER_T $(pwd -P) $(ps -o sid= -p $$ | tr -d ' ') $$ ${{HOME:-nohome}}\" > '{}'", out.display());
+        let env = vec![("AETHER_T".to_string(), "yes".to_string()), ("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let (pid, mut child) = spawn_detached_with_handle(Path::new("/bin/sh"), &[OsStr::new("-c"), OsStr::new(&script)], &env, &dir).unwrap();
+        assert!(child.wait().unwrap().success());
+        let text = std::fs::read_to_string(&out).unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(text.trim(), format!("yes {} {pid} {pid} nohome", cwd.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

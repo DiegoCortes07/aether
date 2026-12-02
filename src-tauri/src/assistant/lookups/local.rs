@@ -13,8 +13,10 @@ fn permitted(path: &Path, internal: bool) -> bool {
     if !path.is_absolute() || normalized.starts_with("//") || text.chars().any(char::is_control) {return false;}
     #[cfg(windows)] {
         let bytes=text.as_bytes();
-        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return false;}
+        if bytes.get(1)==Some(&b':') && crate::terminal::sys::is_remote_drive(bytes[0] as char) {return false;}
     }
+    #[cfg(unix)]
+    if crate::terminal::sys::is_remote_path(path) {return false;}
     for (i,name) in normalized.split('/').enumerate() {
         if name.is_empty() || name=="." {continue;}
         if i==0 && name.len()==2 && name.as_bytes()[0].is_ascii_alphabetic() && name.ends_with(':') {continue;}

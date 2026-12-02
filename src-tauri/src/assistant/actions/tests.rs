@@ -910,4 +910,5 @@ mod launch_tests;
 // Approved launch folders outside the roots (`folders`).
 mod folder_tests;
 // The same against directory junctions and other spellings of a path.
+#[cfg(windows)] // junctions through `cmd` and 8.3 short names
 mod folder_spelling_tests;

@@ -5,7 +5,7 @@ use crate::observer::cli::label;
 use crate::observer::server::serve;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
-use crate::terminal::win::spawn_detached_with_handle;
+use crate::terminal::sys::spawn_detached_with_handle;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

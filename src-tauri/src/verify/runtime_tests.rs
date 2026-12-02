@@ -380,7 +380,7 @@ fn a_check_that_outlasts_the_time_limit_gives_timeout_and_leaves_nothing_behind(
 
 #[test]
 fn the_check_runs_in_a_folder_under_the_snapshots_dir_and_never_in_the_project() {
-    let rig = Rig::new("where", "const test = require('node:test');\nError.stackTraceLimit = 0;\ntest('where', () => { throw new Error('CWD=' + process.cwd()); });\n");
+    let rig = Rig::new("where", "const test = require('node:test');\nError.stackTraceLimit = 0;\ntest('where', () => { throw new Error('CWD ' + process.cwd()); });\n");
     let r = receipt_of(rig.run(false, None));
     assert_eq!(r.verdict, "failed", "excerpt: {}", r.excerpt);
     let shown = r.excerpt.replace('\\', "/").to_lowercase();

@@ -104,8 +104,10 @@ pub(super) fn guarded(requested: &str, access: &Access, scan: bool) -> Result<Pa
     if lookups::denied_anywhere(path) {return Err(Refusal::Denied);}
     #[cfg(windows)] {
         let bytes=requested.as_bytes();
-        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return Err(Refusal::Denied);}
+        if bytes.get(1)==Some(&b':') && crate::terminal::sys::is_remote_drive(bytes[0] as char) {return Err(Refusal::Denied);}
     }
+    #[cfg(unix)]
+    if crate::terminal::sys::is_remote_path(path) {return Err(Refusal::Denied);}
     let mut prefix=PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());

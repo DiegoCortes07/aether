@@ -4,7 +4,6 @@
 
 use super::base64;
 use super::protocol::{self, ExpectedOwner, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
-use super::win;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -621,7 +620,7 @@ pub fn host_copy_name(size: u64, modified_nanos: u128) -> String {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("agent-radar-host-{:012x}.exe", hash & 0xffff_ffff_ffff)
+    format!("agent-radar-host-{:012x}{}", hash & 0xffff_ffff_ffff, crate::platform_paths::exe(""))
 }
 
 /// Copies the executable into `<base>\bin` (once per build) and starts the copy, so
@@ -636,6 +635,8 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
     if !target.is_file() {
         let tmp = bin.join(format!("{name}.{}.tmp", std::process::id()));
         std::fs::copy(&cfg.exe, &tmp)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         if std::fs::rename(&tmp, &target).is_err() {
             let _ = std::fs::remove_file(&tmp);
             if !target.is_file() {
@@ -645,7 +646,7 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
     }
     remove_stale_copies(&bin, &name);
     let env = detached_host_env(cfg, std::env::vars());
-    win::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+    super::sys::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
 }
 
 fn detached_host_env(cfg: &ClientConfig, inherited: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -671,7 +672,7 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(bin) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(".exe") {
+        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(crate::platform_paths::exe("").as_str()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -809,8 +810,9 @@ mod tests {
         assert_eq!(a, host_copy_name(100, 1));
         assert_ne!(a, host_copy_name(101, 1));
         assert_ne!(a, host_copy_name(100, 2));
-        assert!(a.starts_with("agent-radar-host-") && a.ends_with(".exe"));
-        assert_eq!(a.len(), "agent-radar-host-".len() + 12 + ".exe".len());
+        let suffix = crate::platform_paths::exe("");
+        assert!(a.starts_with("agent-radar-host-") && a.ends_with(&suffix));
+        assert_eq!(a.len(), "agent-radar-host-".len() + 12 + suffix.len());
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn the_resolved_root_is_absolute_without_trailing_separator_and_ends_with_the_id
     assert!(!text.ends_with(std::path::MAIN_SEPARATOR) && !text.ends_with('/'), "{text}");
 }
 
+#[cfg(windows)]
 #[test]
 fn the_roaming_base_agrees_with_the_appdata_variable_when_it_is_set() {
     let Some(appdata) = std::env::var_os("APPDATA") else { return };

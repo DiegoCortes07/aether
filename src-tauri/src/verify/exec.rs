@@ -2,7 +2,13 @@
 //! priority, with a minimal environment, a time limit, and an output that is bounded and redacted. It is not a sandbox: the
 //! check runs the project's code with the user's permissions and no network isolation, and the window says so.
 use std::io::{self, Read};
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,12 +19,16 @@ use std::time::{Duration, Instant};
 
 use super::allowlist::{self, Program};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+#[cfg(windows)]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// After the program ends its output pipes are closed by killing the container; this is how long we wait for them.
 const DRAIN_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg(windows)]
 #[link(name = "ntdll")]
 extern "system" {
     /// Resumes every thread of a process created suspended.
@@ -42,6 +52,16 @@ pub const ENV_ALLOW: [&str; 27] = [
     "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
     "OS", "USERNAME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "GOPATH", "GOROOT", "GOCACHE", "DOTNET_ROOT",
 ];
+
+/// What a check may also see on Unix, where the Windows names above mean nothing. `TMPDIR` and `TERM` are passed on but
+/// replaced by the run's own fixed values (see `build_env`).
+#[cfg(unix)]
+const ENV_ALLOW_UNIX: [&str; 9] = ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "TERM", "LANG", "LC_ALL"];
+#[cfg(not(unix))]
+const ENV_ALLOW_UNIX: [&str; 0] = [];
+
+/// Environment names are case-insensitive on Windows only.
+pub fn same_name(a: &str, b: &str) -> bool { if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b } }
 
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -89,24 +109,25 @@ pub struct Run {
 
 /// What keeps a process tree from outliving the run.
 pub trait Containment: Send {
-    /// Puts the (still suspended) process in the container.
-    fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()>;
+    /// Puts the process in the container: still suspended on Windows, already leading its own process group on Unix.
+    fn assign(&self, process: crate::terminal::sys::ProcessRef) -> io::Result<()>;
     /// Kills everything in the container.
     fn terminate(&self);
 }
 
 pub type NewContainment = dyn Fn() -> io::Result<Box<dyn Containment>>;
 
-/// The job object the terminal host already uses: it kills every process in it when terminated or closed.
-struct JobContainment(crate::terminal::win::Job);
+/// The job the terminal host already uses (a job object on Windows, a process group on Unix): it kills every process in
+/// it when terminated or closed.
+struct JobContainment(crate::terminal::sys::Job);
 
 impl Containment for JobContainment {
-    fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> { self.0.assign(process) }
+    fn assign(&self, process: crate::terminal::sys::ProcessRef) -> io::Result<()> { self.0.assign(process) }
     fn terminate(&self) { let _ = self.0.terminate(1); }
 }
 
 pub fn job_containment() -> io::Result<Box<dyn Containment>> {
-    Ok(Box::new(JobContainment(crate::terminal::win::Job::new()?)))
+    Ok(Box::new(JobContainment(crate::terminal::sys::Job::new()?)))
 }
 
 /// Where a path is and why it may not be used: a network share, a UNC or device path or something that is not absolute.
@@ -114,6 +135,18 @@ pub fn location_problem(path: &Path, is_remote: &dyn Fn(char) -> bool) -> Option
     if !path.is_absolute() {
         return Some("debe ser una ruta absoluta".to_string());
     }
+    #[cfg(unix)]
+    {
+        // No drive letters, UNC or device paths here: an absolute path is local unless it sits on a network file system.
+        let _ = is_remote;
+        return crate::terminal::sys::is_remote_path(path).then(|| "está en un sistema de archivos de red".to_string());
+    }
+    #[cfg(windows)]
+    windows_location_problem(path, is_remote)
+}
+
+#[cfg(windows)]
+fn windows_location_problem(path: &Path, is_remote: &dyn Fn(char) -> bool) -> Option<String> {
     let text = path.to_string_lossy().replace('/', "\\");
     let lower = text.to_ascii_lowercase();
     let rest = if lower.starts_with("\\\\?\\unc\\") {
@@ -152,29 +185,57 @@ pub fn canonical_location_problem(path: &Path, is_remote: &dyn Fn(char) -> bool)
     }
 }
 
-fn real_location_problem(path: &Path) -> Option<String> { canonical_location_problem(path, &crate::terminal::win::is_remote_drive) }
+/// The drive check `location_problem` takes: the drive type on Windows; Unix has no drive letters and checks the path itself.
+pub fn drive_is_remote(letter: char) -> bool {
+    #[cfg(windows)]
+    return crate::terminal::sys::is_remote_drive(letter);
+    #[cfg(unix)]
+    return { let _ = letter; false };
+}
 
-/// True when `path` is `base` or inside it (case-insensitive, links resolved when they can be).
+fn real_location_problem(path: &Path) -> Option<String> { canonical_location_problem(path, &drive_is_remote) }
+
+/// True when `path` is `base` or inside it (case-insensitive on Windows, links resolved when they can be).
 fn inside(path: &Path, base: &Path) -> bool {
-    let parts = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let fold = |text: String| if cfg!(windows) { text.to_lowercase() } else { text };
+    let parts = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).components().map(|c| fold(c.as_os_str().to_string_lossy().into_owned())).collect::<Vec<_>>();
     let (p, b) = (parts(path), parts(base));
     p.len() >= b.len() && p[..b.len()] == b[..]
 }
 
 fn good_dirs(path_var: &str, forbidden: &[&Path]) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    path_var
-        .split(';')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    let entries = path_var.split(';').map(str::trim).filter(|entry| !entry.is_empty()).map(PathBuf::from);
+    #[cfg(unix)]
+    let entries = std::env::split_paths(path_var).filter(|entry| !entry.as_os_str().is_empty());
+    entries
         .filter(|dir| real_location_problem(dir).is_none() && dir.is_dir() && !forbidden.iter().any(|f| inside(dir, f)))
-        .filter(|dir| seen.insert(dir.to_string_lossy().to_lowercase()))
+        .filter(|dir| seen.insert(if cfg!(windows) { dir.to_string_lossy().to_lowercase() } else { dir.to_string_lossy().into_owned() }))
         .collect()
+}
+
+/// A file a check may run: on Unix it must have an execute bit.
+fn is_program(path: &Path) -> bool {
+    #[cfg(unix)]
+    return path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    #[cfg(windows)]
+    return path.is_file();
 }
 
 /// The first folder of `path_var` with the program in it: absolute folders that exist, outside `forbidden`.
 pub fn resolve_program(program: Program, path_var: &str, forbidden: &[&Path]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let files: &[&str] = match program {
+        Program::Cargo => &["cargo"],
+        Program::Node => &["node"],
+        Program::Npm => &["npm"],
+        Program::Pnpm => &["pnpm"],
+        Program::Pytest => &["pytest"],
+        Program::Go => &["go"],
+        Program::Dotnet => &["dotnet"],
+    };
+    #[cfg(windows)]
     let files: &[&str] = match program {
         Program::Cargo => &["cargo.exe"],
         Program::Node => &["node.exe"],
@@ -184,12 +245,15 @@ pub fn resolve_program(program: Program, path_var: &str, forbidden: &[&Path]) ->
         Program::Go => &["go.exe"],
         Program::Dotnet => &["dotnet.exe"],
     };
-    good_dirs(path_var, forbidden).into_iter().find_map(|dir| files.iter().map(|f| dir.join(f)).find(|candidate| candidate.is_file()))
+    good_dirs(path_var, forbidden).into_iter().find_map(|dir| files.iter().map(|f| dir.join(f)).find(|candidate| is_program(candidate)))
 }
 
 /// `PATH` reduced to absolute local folders that exist and are not inside `forbidden`.
 pub fn clean_path(path_var: &str, forbidden: &[&Path]) -> String {
-    good_dirs(path_var, forbidden).iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(";")
+    #[cfg(windows)]
+    return good_dirs(path_var, forbidden).iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(";");
+    #[cfg(unix)]
+    return std::env::join_paths(good_dirs(path_var, forbidden)).map(|joined| joined.to_string_lossy().into_owned()).unwrap_or_default();
 }
 
 /// The environment the check gets: the listed names of the app's own, a clean `PATH`, and a few fixed ones.
@@ -197,10 +261,10 @@ pub fn build_env(spec: &Spec) -> Vec<(String, String)> {
     let forbidden: Vec<&Path> = spec.forbidden.iter().map(PathBuf::as_path).collect();
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in &spec.host_env {
-        if name.is_empty() || !ENV_ALLOW.iter().any(|allowed| allowed.eq_ignore_ascii_case(name)) || out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if name.is_empty() || !ENV_ALLOW.iter().chain(&ENV_ALLOW_UNIX).any(|allowed| same_name(allowed, name)) || out.iter().any(|(n, _)| same_name(n, name)) {
             continue;
         }
-        let value = if name.eq_ignore_ascii_case("PATH") { clean_path(value, &forbidden) } else { value.clone() };
+        let value = if same_name(name, "PATH") { clean_path(value, &forbidden) } else { value.clone() };
         out.push((name.clone(), value));
     }
     let tmp = spec.scratch.join("tmp").to_string_lossy().into_owned();
@@ -209,9 +273,13 @@ pub fn build_env(spec: &Spec) -> Vec<(String, String)> {
         ("CARGO_TERM_COLOR", "never".to_string()), ("DOTNET_CLI_TELEMETRY_OPTOUT", "1".to_string()), ("DOTNET_NOLOGO", "1".to_string()),
         ("NoDefaultCurrentDirectoryInExePath", "1".to_string()),
     ];
+    #[cfg(unix)]
+    fixed.push(("TMPDIR", spec.scratch.join("tmp").to_string_lossy().into_owned()));
     if let Some(target) = &spec.target_dir {
         fixed.push(("CARGO_TARGET_DIR", target.to_string_lossy().into_owned()));
     }
+    // A fixed value wins over the app's own of the same name (`TERM`, and `TMPDIR` on Unix).
+    out.retain(|(name, _)| !fixed.iter().any(|(fixed_name, _)| same_name(fixed_name, name)));
     out.extend(fixed.into_iter().map(|(n, v)| (n.to_string(), v)));
     out
 }
@@ -448,7 +516,8 @@ fn not_run(why: impl Into<String>) -> Run {
 }
 
 /// Runs the program contained. Nothing is started unless the container exists and the process is inside it before it
-/// executes a single instruction (it is created suspended, put in the container and only then resumed).
+/// executes a single instruction: on Windows it is created suspended, put in the container and only then resumed; on
+/// Unix it is born leading its own process group (`process_group(0)`), which is the container.
 pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
     if stop.load(Ordering::SeqCst) {
         return not_run("la ejecución fue detenida antes de empezar");
@@ -480,18 +549,34 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
         .envs(build_env(spec))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS);
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+        // Low priority, like the Windows class; failing to lower it is not worth refusing the run.
+        unsafe {
+            command.pre_exec(|| {
+                libc::nice(5);
+                Ok(())
+            });
+        }
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return Run { outcome: Outcome::Failed(format!("no se pudo iniciar el programa ({})", e.kind())), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false, summary: String::new(), summary_truncated: false },
     };
-    if let Err(e) = contain.assign(child.as_raw_handle()) {
-        // Still suspended: it has not run anything, and it never will.
+    if let Err(e) = contain.assign(crate::terminal::sys::child_ref(&child)) {
+        // Windows: still suspended, it has not run anything and never will. Unix: it leads its own group, so the kill
+        // takes everything it has started by now.
+        #[cfg(unix)]
+        let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.kill();
         let _ = child.wait();
         return not_run(format!("no se pudo meter el proceso en el contenedor ({}): no se ejecuta", e.kind()));
     }
+    #[cfg(windows)]
     if unsafe { NtResumeProcess(child.as_raw_handle()) } < 0 {
         contain.terminate();
         let _ = child.wait();
@@ -518,6 +603,8 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
                 contain.terminate();
+                #[cfg(unix)]
+                let _ = child.wait();
                 break Outcome::Failed("no se pudo esperar al programa".to_string());
             }
         }
@@ -548,7 +635,7 @@ pub fn execute(command: &str, ctx: &Context, new_containment: &NewContainment, s
         Ok(checked) => checked,
         Err(why) => return not_run(why),
     };
-    let path_var = ctx.host_env.iter().find(|(name, _)| name.eq_ignore_ascii_case("PATH")).map_or("", |(_, value)| value.as_str());
+    let path_var = ctx.host_env.iter().find(|(name, _)| same_name(name, "PATH")).map_or("", |(_, value)| value.as_str());
     let forbidden: Vec<&Path> = ctx.forbidden.iter().map(PathBuf::as_path).collect();
     let Some(program) = resolve_program(checked.program, path_var, &forbidden) else {
         return not_run(format!("no se encontró `{}` en el PATH", checked.program.name()));

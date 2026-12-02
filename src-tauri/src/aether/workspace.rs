@@ -42,8 +42,10 @@ pub(crate) fn worktree_project(path: &Path) -> Option<WorktreeProject> {
         if !path.is_absolute() || path.to_string_lossy().replace('\\', "/").starts_with("//") { return None; }
         #[cfg(windows)] {
             let text = path.to_string_lossy();
-            if text.as_bytes().get(1) == Some(&b':') && crate::terminal::win::is_remote_drive(text.as_bytes()[0] as char) { return None; }
+            if text.as_bytes().get(1) == Some(&b':') && crate::terminal::sys::is_remote_drive(text.as_bytes()[0] as char) { return None; }
         }
+        #[cfg(unix)]
+        if crate::terminal::sys::is_remote_path(path) { return None; }
         let mut path = path.canonicalize().ok()?;
         // First Git boundary wins, including an ordinary repository or malformed pointer.
         // Never walk through a nested repository to claim its enclosing worktree.

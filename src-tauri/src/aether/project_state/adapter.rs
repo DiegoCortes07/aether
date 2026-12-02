@@ -361,8 +361,10 @@ fn bounded_metadata_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         let bytes = text.as_bytes();
-        if bytes.get(1) == Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) { return false; }
+        if bytes.get(1) == Some(&b':') && crate::terminal::sys::is_remote_drive(bytes[0] as char) { return false; }
     }
+    #[cfg(unix)]
+    if crate::terminal::sys::is_remote_path(path) { return false; }
     true
 }
 

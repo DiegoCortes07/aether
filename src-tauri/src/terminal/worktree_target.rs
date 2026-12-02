@@ -14,7 +14,7 @@ fn pointer(file: &Path) -> Option<String> {
 }
 
 fn local(path: &Path) -> bool {
-    crate::verify::exec::location_problem(path, &super::win::is_remote_drive).is_none()
+    crate::verify::exec::location_problem(path, &crate::verify::exec::drive_is_remote).is_none()
 }
 
 pub(crate) fn for_checkout(cwd: &Path) -> Option<PathBuf> {
