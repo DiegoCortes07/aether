@@ -116,8 +116,24 @@ fn read_envelope(response: &str) -> Option<Reply> {
     let reply = strict.or_else(|| envelope_starts(response).find_map(|at| {
         let inner = envelope_at(&response[at..])?;
         (!inner.calls.is_empty() || opens(&response[..at])).then_some(inner)
-    }))?;
+    })).or_else(|| plain_text_wrapper(response))?;
     Some(nested(reply))
+}
+
+const TEXT_WRAPPER_KEYS: [&str; 3] = ["response", "answer", "reply"];
+const TOOL_LEAK_KEYS: [&str; 7] = ["tool", "args", "arguments", "name", "folder", "command", "path"];
+
+/// A JSON object that wrapped a plain answer under `response`/`answer`/`reply` instead of `say` (without any tool-like keys).
+fn plain_text_wrapper(response: &str) -> Option<Reply> {
+    let payload = crate::assistant::json_payload(response);
+    let value: serde_json::Value = serde_json::from_str(payload)
+        .or_else(|_| serde_json::from_str(&repair_json(payload)))
+        .ok()?;
+    let map = value.as_object()?;
+    if TOOL_LEAK_KEYS.iter().any(|k| map.contains_key(*k)) { return None; }
+    let text = TEXT_WRAPPER_KEYS.iter().find_map(|k| map.get(*k).and_then(|v| v.as_str()))?.trim();
+    if text.is_empty() { return None; }
+    Some(Reply { say: text.to_owned(), ..Reply::default() })
 }
 
 /// Whether `before` is nothing but whitespace and an opening code fence.
@@ -243,7 +259,7 @@ pub fn unusable_reply(response: &str) -> bool {
     if parsed.calls.is_empty() && parsed.tasks.is_empty() && prints_calls(&parsed.say) { return true; }
     // An envelope with nothing in it (DeepSeek, 2026-11-28: `{"say":""}`).
     if let Ok(r) = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)) {
-        if first_key(response).is_some() && r.say.trim().is_empty() && r.calls.is_empty() && r.tasks.is_empty() { return true; }
+        if first_key(response).is_some_and(|k| ENVELOPE_KEYS.contains(&k)) && r.say.trim().is_empty() && r.calls.is_empty() && r.tasks.is_empty() { return true; }
     }
     let lines: Vec<&str> = response.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     lines.len() >= 2 && lines.iter().all(|l| *l == lines[0] && !l.contains(char::is_whitespace) && l.chars().count() <= 60)
@@ -265,25 +281,51 @@ pub fn prints_calls(text: &str) -> bool {
 }
 
 /// An object that opens with a key of the envelope (`say`, `calls`, `options`, `tasks`) and does not parse, not even
-/// repaired into one with calls (`read_envelope`): those run as they are.
+/// repaired (`read_envelope`): a repaired envelope is already a valid reply.
 fn broken_envelope(response: &str) -> bool {
     first_key(response).is_some_and(|key| ENVELOPE_KEYS.contains(&key))
         && serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).is_err()
-        && !read_envelope(response).is_some_and(|r| !r.calls.is_empty())
+        && read_envelope(response).is_none()
 }
 
-/// The text of the `"say"` string of a broken envelope, read as a JSON string up to its closing quote.
+/// The text of the `"say"` string of a broken envelope, tolerating unescaped inner quotes and raw newlines while still
+/// requiring the string's closing quote (so a reply cut mid-sentence is retried instead of shown truncated).
 fn lenient_say(response: &str) -> Option<String> {
     let at = response.find("\"say\"")? + "\"say\"".len();
     let rest = response[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    let mut escaped = false;
-    let end = rest.char_indices().find(|(_, c)| {
-        let close = *c == '"' && !escaped;
-        escaped = *c == '\\' && !escaped;
-        close
-    })?.0;
-    // A raw line break or tab inside the string is what made the envelope invalid (DeepSeek, 2026-11-28): read it as one.
-    let body = rest[..end].replace('\r', "").replace('\n', "\\n").replace('\t', "\\t");
+    let chars: Vec<char> = rest.chars().collect();
+    let mut body = String::with_capacity(rest.len());
+    let mut closed = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                match chars.get(i + 1) {
+                    Some('\'') => body.push('\''),
+                    Some(next) => { body.push('\\'); body.push(*next); }
+                    None => break,
+                }
+                i += 2;
+                continue;
+            }
+            '"' => {
+                let next = chars[i + 1..].iter().find(|n| !n.is_whitespace());
+                if next.is_none_or(|n| matches!(n, ',' | '}')) {
+                    closed = true;
+                    break;
+                }
+                body.push_str("\\\"");
+            }
+            '\n' => body.push_str("\\n"),
+            '\r' => {}
+            '\t' => body.push_str("\\t"),
+            c if c.is_control() => {}
+            c => body.push(c),
+        }
+        i += 1;
+    }
+    if !closed { return None; }
     serde_json::from_str::<String>(&format!("\"{body}\"")).ok().filter(|s| !s.trim().is_empty())
 }
 
@@ -310,7 +352,8 @@ fn prints_a_call(text: &str) -> bool { text.contains(INVOKE_TAG) && text.contain
 pub fn leaked_native_tools(response: &str) -> bool {
     if DSML_MARKERS.iter().any(|m| response.contains(m)) || prints_a_call(response) { return true; }
     let payload = crate::assistant::json_payload(response);
-    let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty());
+    let envelope = serde_json::from_str::<Reply>(payload).is_ok_and(|r| !r.say.trim().is_empty() || !r.calls.is_empty() || !r.tasks.is_empty())
+        || plain_text_wrapper(response).is_some();
     if envelope {
         let outside = response.replacen(payload, "", 1);
         return TOOL_TAGS.iter().any(|m| outside.contains(m));
@@ -980,6 +1023,43 @@ mod tests {
         assert_eq!(collect(&["{\"say\":\"1 <", " 2\"}"]), "1 < 2");
         assert_eq!(collect(&["{\"say\":\"menor <\"}"]), "menor <");
         assert_eq!(collect(&["{\"say\":\"usa <tool_call> así\"}"]), "usa <tool_call> así", "a clean envelope may name the tag");
+    }
+
+    #[test]
+    fn repaired_say_only_envelopes_are_usable_and_not_broken() {
+        for raw in [
+            "{\"say\":\"Hola\nmundo\",\"calls\":[]}",
+            "{\"say\":\"El error dijo \"foo\" al correr\",\"calls\":[]}",
+            "{'say': 'Todo listo en main', 'calls': []}",
+            "{\"say\":\"Resumen breve\"} Gracias.",
+        ] {
+            assert!(!unusable_reply(raw), "already repaired by read_envelope: {raw}");
+            assert!(!parse_reply(raw).say.trim().is_empty(), "parsed say: {raw}");
+        }
+    }
+
+    #[test]
+    fn common_text_wrapper_keys_are_accepted_as_plain_answers_not_native_tool_leaks() {
+        for (raw, expected) in [
+            (r#"{"response":"Hola, todo en orden."}"#, "Hola, todo en orden."),
+            (r#"{"answer":"El agente ya terminó T1."}"#, "El agente ya terminó T1."),
+            (r#"{"reply":"Listo, revisado."}"#, "Listo, revisado."),
+        ] {
+            assert!(!leaked_native_tools(raw), "should not be flagged as native tool leak: {raw}");
+            assert!(!unusable_reply(raw), "should be usable: {raw}");
+            assert_eq!(parse_reply(raw).say, expected, "{raw}");
+        }
+        // Objects with tool-like fields stay leaks even if they also carry another key.
+        assert!(leaked_native_tools(r#"{"response":"ok","tool":"git_status","args":{}}"#));
+        assert!(leaked_native_tools(r#"{"folder":"C:/repo","fetch":false}"#));
+    }
+
+    #[test]
+    fn lenient_say_recovers_full_text_with_unescaped_inner_quotes_while_rejecting_truncation() {
+        let with_quotes = "{\"say\":\"El agente dijo \"listo\" en T2\", \"calls\": [{\"tool\":";
+        assert_eq!(lenient_say(with_quotes).as_deref(), Some("El agente dijo \"listo\" en T2"));
+        let truncated = "{\"say\":\"Resumen corto: T0 y T1 ya están hechos";
+        assert_eq!(lenient_say(truncated), None);
     }
 }
 

@@ -3188,10 +3188,9 @@ fn staff_engineer_answer_goes_from_product_to_detail() {
     let rules = delivered_status_guidance();
     let parts = [
         "the real goal and the big picture (the problem it solves and the active branch or worktree; never open with bash commands)",
-        // e4b3455 asked for the delivered commits as a Markdown table.
-        "what is already delivered (present concrete commits in a clean Markdown table with columns `| Commit | Tipo | Descripción | Archivos clave |`, or list closed documents/modules with the value each adds)",
-        "what it is doing now (the milestone in progress and its intent; quote literal commands only for a blocker or a recurring failure)",
-        "the state of the tree and the next step (clean or dirty, whether it needs the user's action or is on its way to closing)",
+        "what is already delivered (short, plain-language bullets grouping milestones and the value each adds; only use a commit table `| Commit | Tipo | Descripción | Archivos clave |` when the user asks for commit-level detail)",
+        "what it is doing now (the milestone in progress and its intent in plain words; quote literal commands only for a blocker or a recurring failure)",
+        "the state of the tree and the next step (clean or dirty, what remains, and whether it needs the user's action or is on its way to closing)",
     ];
     let at: Vec<usize> = parts.iter().map(|p| rules.find(p).unwrap_or_else(|| panic!("missing answer part: {p}"))).collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "the parts must come in product-to-detail order: {at:?}");
@@ -6560,7 +6559,7 @@ fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
     for fine in [r#"{"say":"ok"}"#, "Una respuesta en prosa.", "sí\n", "{\"command\":1", r#"{"say":"","calls":[{"tool":"git_status","args":{}}]}"#] { assert!(!protocol::unusable_reply(fine), "{fine}"); }
     assert!(protocol::unusable_reply(r#"{"say":""}"#), "an envelope with nothing in it");
     let raw_lines = "{\"say\":\"El agente no hace cambios.\n\n- Su encargo: leer.\tFin\"}";
-    assert!(protocol::unusable_reply(raw_lines));
+    assert!(!protocol::unusable_reply(raw_lines), "a say-only envelope repaired cleanly by read_envelope is usable as-is");
     assert_eq!(protocol::parse_reply(raw_lines).say, "El agente no hace cambios.\n\n- Su encargo: leer.\tFin", "a raw line break inside the say is read as one");
 
     let placeholders = "_call_placeholder\n\n_call_placeholder";
