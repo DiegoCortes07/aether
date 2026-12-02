@@ -5,12 +5,12 @@ Esas terminales deben seguir ejecutándose cuando Radar se cierra, así que Rada
 viven en un proceso aparte y sin ventana, el **host de terminales**. Radar es solo un cliente.
 
 ```
-Radar (Tauri)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe -> gentle-shell ...
- term_* commands                            sessions, scrollback,
- term-* events                              job objects
+aether-tui (cliente Rust)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe / pwsh -> agente ...
+ TerminalClient (RPC JSON)                             sessions, scrollback,
+ eventos output/exit/list                               job objects
 ```
 
-Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `commands.rs`, `win.rs`, `base64.rs`).
+Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `console.rs`, `mirror.rs`, `gentle_extension.rs`, `gentle_profiles.rs`, `launch_models.rs`, `worktree_target.rs`, `win.rs`, `base64.rs`).
 
 ## Versión de protocolo y host antiguo
 
@@ -169,18 +169,16 @@ posee stdout mientras está abierta; las llamadas al host ocurren en un worker.
 
 ## Ciclo de vida
 
-- El host es el mismo ejecutable iniciado como `agent-radar.exe --terminal-host`. `main.rs`
-  despacha esta bandera antes de cualquier código de Tauri, así que el host nunca abre una ventana ni inicia
-  vigilantes.
-- Radar inicia el host de forma perezosa, con el primer comando `term_*`. Primero copia su propio
-  ejecutable a `<base>\bin\agent-radar-host-<hash of size+mtime>.exe` (se reutiliza si ya existe)
-  e inicia esa copia, de modo que reconstruir o reemplazar `agent-radar.exe` nunca falla porque un
+- El host es el mismo ejecutable iniciado como `aether-tui.exe --terminal-host`. `src-tauri/src/bin/aether-tui.rs`
+  llama a `agent_radar_lib::dispatch_helper` antes de iniciar la TUI o cualquier vigilante, así que el host nunca abre una interfaz.
+- `aether-tui` inicia el host de forma perezosa al realizar la primera operación de terminal. Primero copia su propio
+  ejecutable a `<base>\bin\agent-radar-host-<hash>.exe` (se reutiliza si ya existe)
+  e inicia esa copia, de modo que reconstruir o reemplazar `aether-tui.exe` nunca falla porque un
   host esté en ejecución. Las copias antiguas se borran cuando ningún host se ejecuta desde ellas.
 - La copia se inicia con `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
   CREATE_BREAKAWAY_FROM_JOB` (se reintenta sin breakaway cuando el job en el que corre Radar lo
   prohíbe), sin handles heredados y sin consola.
-- Cerrar Radar solo desconecta al cliente (`RunEvent::ExitRequested` llama a
-  `TerminalClient::close`). Nunca mata las sesiones ni el host.
+- Cerrar `aether-tui` solo desconecta al cliente (`TerminalClient::close`). Nunca mata las sesiones ni el host.
 - Una sola instancia por directorio base: un mutex con nombre (`Local\agent-radar-terminal-host-<hash>`)
   hace que un segundo host salga de inmediato; los clientes usan entonces el que está en ejecución mediante `host.json`.
 - El host sale tras **60 s** sin ninguna sesión en ejecución ni cliente conectado, o con
@@ -359,10 +357,10 @@ El lado de la interfaz (dock, vista de la terminal, acción de la tarjeta) se de
 
 ## Pruebas
 
-```
-cd src-tauri
-cargo test --offline --lib terminal        # unit tests: base64, framing, token, allowlist, cwd, tail, ring
-cargo test --offline --test terminal_host  # end-to-end through the real exe copy
+```powershell
+# En Windows usa scripts/verify.mjs para configurar TEMP fuera de AppData:
+node scripts/verify.mjs full -- --lib terminal
+node scripts/verify.mjs full -- --test terminal_host
 ```
 
 Una prueba de integración pone un `codex.cmd` falso en el `PATH` del host (nunca se inicia un CLI real) y comprueba el argv

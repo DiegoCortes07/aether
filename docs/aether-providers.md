@@ -6,7 +6,7 @@ starts a login and never calls an API of its own for them. `auto` still chooses 
 
 ## Direct APIs (opt-in)
 
-Save your API key in Windows Credential Manager (via `/key anthropic`, `/key openai`, or the desktop settings drawer — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. Select the API engine in desktop settings or with `/provider <id>` in the TUI. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
+Save your API key in Windows Credential Manager (via `/key anthropic` or `/key openai` — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. Select the API engine with `/provider <id>` in the TUI; `m` opens the model picker. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
 
 | Engine ID | Default model & effort | Credential store account (env fallback) | Optional initial model env |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ Save your API key in Windows Credential Manager (via `/key anthropic`, `/key ope
 `/model` and `/effort` select models and reasoning effort live from the verified Claude and OpenAI catalogs and persist your choice in AETHER's engine settings (applied on the next turn without restarting). Agent-launch catalogs are unchanged.
 
 - **Fallback:** If enabled, AETHER can fall back to ready DeepSeek or otherwise AGY and reports the hop. That target stays fixed throughout the turn; if it fails on a later step, AETHER does not switch again. It never substitutes Claude Code, Codex, or the other direct API. Disable fallback if you want the turn to go only to the selected provider.
-- **Spend:** Neither Anthropic nor OpenAI lets a standard API key read its balance, so AETHER shows what it spent instead. Each answered call is priced from the token counts the provider reported and the list prices in `assistant/pricing.rs`, then added to the `api_spend` table of `radar_memory.db` by local day (provider, model, calls, calls without a price, millionths of a dollar; no prompt, answer or key). The terminal's Cuotas panel shows `Gasto hoy ≈$… · mes ≈$…` for each key that has been charged, re-read at most every two seconds with no network call; the desktop and the terminal write to the same table. Where the panel is too short for a header and a row per key, each key takes one row (the label, then the word «API», give way before an amount), and in a three-row band every money reading shares one row under its brand's mark: `◈ $5.00  ✻ hoy ≈$0.12 · mes ≈$3.40  ⬡ …`. A band that three subscription providers already fill has no row left for it. It is an estimate at list prices and covers only calls made through AETHER: use of the same key elsewhere is not in it. A model outside the price table is counted as `sin precio`, never as free. To refresh the prices, read https://platform.claude.com/docs/en/about-claude/pricing and https://developers.openai.com/api/docs/pricing and edit the two arrays (a test fails if a model offered by `/model` has no price).
+- **Spend:** Neither Anthropic nor OpenAI lets a standard API key read its balance, so AETHER shows what it spent instead. Each answered call is priced from the token counts the provider reported and the list prices in `assistant/pricing.rs`, then added to the `api_spend` table of `radar_memory.db` by local day (provider, model, calls, calls without a price, millionths of a dollar; no prompt, answer or key). The terminal's Cuotas panel shows `Gasto hoy ≈$… · mes ≈$…` for each key that has been charged, re-read at most every two seconds with no network call; the terminal writes to that table. Where the panel is too short for a header and a row per key, each key takes one row (the label, then the word «API», give way before an amount), and in a three-row band every money reading shares one row under its brand's mark: `◈ $5.00  ✻ hoy ≈$0.12 · mes ≈$3.40  ⬡ …`. A band that three subscription providers already fill has no row left for it. It is an estimate at list prices and covers only calls made through AETHER: use of the same key elsewhere is not in it. A model outside the price table is counted as `sin precio`, never as free. To refresh the prices, read https://platform.claude.com/docs/en/about-claude/pricing and https://developers.openai.com/api/docs/pricing and edit the two arrays (a test fails if a model offered by `/model` has no price).
 - **Local retention:** AETHER saves the explicit engine ID, not the key or API model, in provider settings. API-selected chat turns do not add transcript entries or show provisional streaming text, even on fallback. They stay in the running client's memory (the last 60 lines of each conversation), so a follow-up knows what the turn before asked and answered; closing the client or clearing the conversation drops them, and nothing of them is written to disk. `/compact` is refused in API mode. `/prompt guardar` refuses a message handled in API mode even after switching providers; a new legacy turn can be saved. Existing history remains unchanged and can still be sent as context. The usage log holds counts and elapsed time grouped by provider/model; intentional tool actions keep their existing confirmation and audit rules. Remote retention is governed by the API provider.
 
 ## CLI contract
@@ -41,7 +41,7 @@ Save your API key in Windows Credential Manager (via `/key anthropic`, `/key ope
    `codex.cmd|codex.exe`, the same finder the modal uses) and the session file exists (`is_file` only; contents never opened).
    Reasons: «CLI no encontrada.» / «Sin sesión.». Nothing is spawned or written.
 7. **Not in `auto`.** `auto` keeps resolving to ready DeepSeek, otherwise AGY. Claude/OpenAI run only when chosen (`/provider`, the
-   picker or the desktop selector: `ui/aether-settings.js` lists both, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
+   picker, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
 
 ## Claude Code (`claude` 2.1.323)
 
@@ -175,6 +175,8 @@ cargo test --lib codex_answers_a_synthetic_prompt_without_any_tool -- --ignored 
 Each builds the real provider (real finder, real argv, isolated workspace), runs ONE turn with «Responde únicamente con la palabra LISTO.» and prints the model and the duration. For Claude, `Ok` implies `num_turns == 1`.
 
 ## Tests (all deterministic, fake `node` processes; no real CLI)
+
+On Windows, run `node scripts/verify.mjs full -- --lib <module>` from the repository root.
 
 `assistant_claude/tests.rs` and `assistant_codex/tests.rs`: exact argv (every isolation flag, written out by hand in the test),
 prompt on stdin and not in the command line, cwd is the empty workspace, env scrub, JSON/JSONL parsing, every tool-use shape →

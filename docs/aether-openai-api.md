@@ -1,6 +1,6 @@
 # Direct OpenAI transport (T6)
 
-`openai-api` is an opt-in Chat Completions engine billed to your OpenAI API key, not to your Codex session. Save your key in Windows Credential Manager with `/key openai` or in the desktop settings drawer (or set `OPENAI_API_KEY` in the process environment as fallback), then select `openai-api` in the desktop or with `/provider openai-api`. Default model is `gpt-6.1-sol`; change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
+`openai-api` is an opt-in Chat Completions engine billed to your OpenAI API key, not to your Codex session. Save your key in Windows Credential Manager with `/key openai` (or set `OPENAI_API_KEY` in the process environment as fallback), then select it with `/provider openai-api`. Default model is `gpt-6.1-sol`; change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
 ## Request and reply
 
@@ -23,6 +23,6 @@
 
 ## Verify locally
 
-From `src-tauri`, run `cargo test --locked --lib assistant_openai_api`. The tests use loopback HTTP and synthetic inputs only; they do not require a real key or model.
+On Windows, run `node scripts/verify.mjs full -- --lib assistant_openai_api` from the repository root. The tests use loopback HTTP and synthetic inputs only; they do not require a real key or model.
 
 OpenAI reference: [Create chat completion](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [Streaming events](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events).

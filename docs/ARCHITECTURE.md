@@ -1,84 +1,58 @@
-# Architecture
+# Arquitectura
 
 ```
- Claude Code ──hook──┐
- Codex ────notify────┤
- OpenCode ──SSE──────┼──> Adapters ──> Collector (Rust, Tauri core) ──> SQLite
- agy ──hook/JSONL────┘        (normalize)        │
-                                                   └──Tauri events──> Frontend (live timeline, agent cards)
+ Claude Code ──hooks HTTP / tailer──┐
+ Codex CLI ────rollouts JSONL───────┤
+ OpenCode ─────CLI api polling──────┼──> aether-observer (colector + vigilantes) ──> SQLite (radar_memory.db)
+ Antigravity ──transcripts──────────┤                     │
+ Gentle Shell ─JSONL + /hooks/pi-live┘          named pipe local (espejo)
+                                                          │
+                                                          ▼
+                                             aether-tui (TUI en Rust, ratatui)
+                                             ├── Radar, Detalle y Cuotas
+                                             ├── Chat de AETHER (proveedores + herramientas)
+                                             └── Cliente del host de terminales ConPTY
 ```
 
-## Unified event model
+## Modelo unificado de eventos
 
-```ts
-interface AgentEvent {
-  id: string;            // uuid
-  agent: 'claude' | 'codex' | 'opencode' | 'agy';
-  sessionId: string;
-  project?: string;      // cwd / workspace
-  ts: number;            // epoch ms
-  kind:
-    | 'session.start' | 'session.end'
-    | 'prompt'           // opt-in text
-    | 'model.call'       // when the agent exposes it
-    | 'tool.start' | 'tool.end'
-    | 'subagent.start' | 'subagent.end'
-    | 'permission.request'
-    | 'turn.end' | 'error';
-  model?: string;
-  tool?: string;
-  status?: 'ok' | 'error' | 'pending';
-  durationMs?: number;
-  tokens?: { input?: number; output?: number; cached?: number };
-  raw?: unknown;         // original payload, for debugging
-}
-```
+Definido en `src-tauri/src/model.rs` (`AgentEvent`):
 
-## Components
+- `id`: identificador único del evento.
+- `agent`: `claude`, `codex`, `opencode` o `agy` (los eventos de Pi / Gentle Shell se atribuyen al proveedor subyacente mediante `agent_for_provider` en `src-tauri/src/pi_session.rs`).
+- `sessionId` y `parentSessionId`: sesión y linaje de subagentes.
+- `project`: carpeta o workspace detectado.
+- `ts`: marca temporal en milisegundos epoch.
+- `kind`: ciclo de sesión (`session.start`, `session.end`), `prompt`, `model.call`, `tool.start`, `tool.end`, `subagent.start`, `subagent.end`, `permission.request`, `turn.end`, `error`.
+- Metadatos opcionales: `model`, `tool`, `status`, `durationMs`, `tokens`, `detail`.
 
-- **Collector**: local HTTP/WebSocket server bound to `127.0.0.1` only. Hook scripts POST events to it.
-- **Adapters**: one module per agent. Two kinds:
-  - *Push*: the agent calls us (Claude hooks, Codex `notify`, `agy` hooks).
-  - *Pull*: we subscribe or watch (OpenCode SSE, transcript file watchers).
-- **Store**: SQLite for history; in-memory ring buffer for the live view.
-- **UI**: timeline, one card per agent, filters by agent/project/session.
+## Componentes principales
 
-## Harnesses and how each is observed
+- **Observador compartido (`aether-observer` / `aether-tui --observer`)**: proceso sin ventana en Windows que posee el recolector HTTP (`127.0.0.1:47821`), los vigilantes nativos, los sondeos de cuota y el feed de digest (`src-tauri/src/observer/headless.rs`, `src-tauri/src/agent_feed/worker.rs`). Expone el estado en vivo a los clientes mediante un *named pipe* autenticado por usuario de Windows.
+- **Cliente de terminal (`aether-tui`)**: único cliente de interfaz (la anterior aplicación de escritorio Tauri en `ui/` fue eliminada; ver `odd/tasks/eliminar-ui-escritorio.md`). Lanza o se une al observador al iniciar, replica los eventos en memoria local (`EventStore`, anillo de 5 000 eventos) y presenta el radar, el panel de detalle, cuotas, el chat de AETHER y terminales embebidas.
+- **Almacén y persistencia (`src-tauri/src/persistence.rs`)**: base de datos SQLite `radar_memory.db` en `%APPDATA%\dev.diegocortes.agentradar\` (memoria de proyectos, sesiones, `action_audit_log`, conversaciones `aether_turns`, misiones, gasto de API, raíces de trabajo y ajustes de autonomía). Los ajustes visuales y alias de la TUI viven en `tui-settings.json` en esa misma carpeta.
+- **Utilidades CLI**: `agent-radar-history` (`src-tauri/src/bin/history.rs`) para lectura local sin iniciar la TUI y `aether-worktrees` (`crates/aether-worktrees/`) para estado, verificación e integración segura de ramas y worktrees git.
 
-Five harnesses are observed, all passively (`src-tauri/src/lib.rs` wires them in `setup`). The diagram above predates Pi.
+## Agentes observados
 
-| Harness | Observed through |
+Los cinco entornos se conectan de forma pasiva desde `src-tauri/src/observer/headless.rs` y alimentan el digest de herramientas en `src-tauri/src/agent_feed/worker.rs`:
+
+| Agente | Mecanismo de observación |
 |---|---|
-| Claude Code | `type: "http"` hooks POSTed to the collector (`POST /hooks/claude`, `collector.rs:5`, normalized in `adapters/claude.rs`) plus a transcript tailer over its projects folder (`tailer.rs`). The tailer follows a transcript a hook names, and once a second scans the projects folder for transcripts created after it started that no hook named (an interactive session or a `claude -p` without hooks, entrypoint `cli` or `sdk-cli`): those are read from their first line, and their prompt, tool calls and turn end come from the transcript, shaped by the same adapter. `sdk-ts` transcripts (Gentle Shell's own Agent SDK sessions) are never taken; Gentle Shell shows them. `PermissionRequest` exists only here. |
-| Codex | Polling of rollout files (`codex_watcher.rs`); plan usage from its app-server (`codex_usage.rs`). |
-| OpenCode | Polling of its local `GET /api/session` (`opencode_watcher.rs`); SSE is announced by its schema but not connected. |
-| Antigravity (`agy`) | Polling of transcripts under `~/.gemini/antigravity-cli/brain` (`agy_watcher.rs`). |
-| Pi / Gentle Shell | Scan of its session JSONL files (`pi_watcher.rs`, `pi_session.rs`) plus live frames over the collector (`pi_live.rs`). The event model has no `pi` agent: events land on the card of the underlying provider (`agent_for_provider`, `pi_session.rs:24`). |
+| **Claude Code** | Hooks HTTP hacia `POST http://127.0.0.1:47821/hooks/claude` (`collector.rs`, `adapters/claude.rs`) más lectura de transcripciones en `~/.claude/projects` (`tailer.rs`, override `CLAUDE_CONFIG_DIR`). Las sesiones `sdk-ts` propias de Gentle Shell se excluyen para no duplicarlas. Las cuotas llegan por OAuth y/o `POST /usage/claude` (`scripts/claude-statusline.mjs`). |
+| **Codex CLI** | Sondeo de archivos de sesión en `~/.codex/sessions` (`codex_watcher.rs`, overrides `CODEX_HOME` / `AGENT_RADAR_CODEX_DIR`); cuotas desde su `app-server` (`codex_usage.rs`). |
+| **OpenCode** | Sondeo mediante la CLI local `opencode` en `PATH` (`opencode_watcher.rs`, `opencode_process.rs`). |
+| **Antigravity (`agy`)** | Sondeo de transcripciones bajo `~/.gemini/antigravity-cli` (`agy_watcher.rs`, override `AGENT_RADAR_AGY_DIR`); cuotas en `agy_usage.rs`. |
+| **Gentle Shell (Pi)** | Sondeo de archivos JSONL en `~/.gentle-shell/agent/sessions` y `gentle-agents/sessions` (`pi_watcher.rs`, `pi_session.rs`, override `AGENT_RADAR_GENTLE_SHELL_DIR`) más eventos en vivo por `POST /hooks/pi-live` (`pi_live.rs`). |
 
-Only Claude has an adapter module under `adapters/`; the rest are watchers. Per-capability coverage and its gaps: `docs/adapters.md`.
+Solo Claude dispone de un módulo dedicado bajo `src-tauri/src/adapters/`; el resto son vigilantes. Cobertura y límites detallados en [docs/adapters.md](adapters.md).
 
-## Hosted terminals (ConPTY)
+## Terminales alojadas (ConPTY)
 
-`agent-radar.exe --terminal-host` (`terminal/host.rs`) is a windowless process that owns every ConPTY session, so they survive closing the window. It listens on `127.0.0.1:<random>` and accepts only clients with the token from `host.json`. The app copies it to `agent-radar-host-<hash>.exe` (`terminal/client.rs:450`). Agent starts and ends are learned from window-title markers written by a PowerShell prelude (`terminal/console.rs`). Only hosted terminals can be read or written; an external terminal's buffer is not reachable. Details: `docs/terminal-host.md`.
+`aether-tui.exe --terminal-host` (`src-tauri/src/terminal/host.rs`) es un proceso sin ventana que posee las sesiones ConPTY para que sobrevivan al cierre de la TUI. Escucha en `127.0.0.1:<puerto aleatorio>` y exige el token guardado en `%LOCALAPPDATA%\agent-radar\terminal-host\host.json`. El cliente copia el ejecutable a `agent-radar-host-<hash>.exe` (`src-tauri/src/terminal/client.rs`) antes de iniciarlo para no bloquear recompilaciones. El inicio y fin de agentes dentro de una consola se detecta mediante marcas de título emitidas por un preludio de PowerShell (`src-tauri/src/terminal/console.rs`). Solo las terminales alojadas se pueden leer o escribir; las terminales externas del usuario no se tocan. Detalles en [docs/terminal-host.md](terminal-host.md).
 
-## AETHER
+## Asistente AETHER
 
-`aether.rs` runs one turn: save the user's words, send world model + conversation to the model, run its tool calls through Rust gates, repeat at most `MAX_STEPS` (20, `aether.rs`). Before the first step, the reads the question itself names run through the same gates (`aether/prefetch.rs`: a file it names, the README of the resolved project, a why-question's commit history, a distinctive name's search, and for a question about an agent its git state and session), so the first step starts from that evidence; a question that has only read for 10 s gets its answer on the next step (`READING_BUDGET`). A reply that is a broken envelope, a line of placeholders, or only announces work is asked once more. No call is dropped in silence: the ones past the six a step runs are named to the model, and an action among them, or one called on the last step, is named in the answer unless it runs later («No se ejecutó: …»). A launch is a call, never a sentence: an answer that announces one (or follows `recommend_agent`) with no `start_agent`/`dispatch_mission` call is not shown; the model is asked once more, and if it still only announces it the answer says no agent was launched. Gates live in `assistant/`: keyword `policy.rs` (a heuristic, not a boundary), per-kind autonomy switches that start off, rationing, audit before every action, and a pending confirmation answered in the user's own words, never decided by the model. Read-only lookups are confined to known folders and exclude a secret-name list (`assistant/lookups.rs`). The engine is `auto` (default), `deepseek` or `agy`, with a one-hop fallback (`assistant/engine.rs:69`). DeepSeek uses the user's key from Windows Credential Manager (`deepseek_balance.rs`); the prompt, including project content AETHER read, leaves the machine to `api.deepseek.com`. AGY uses the local Antigravity session.
+`src-tauri/src/aether.rs` ejecuta cada turno del asistente: guarda el mensaje, construye el modelo del mundo (hasta 9 000 caracteres, con hasta 5 000 para el árbol de sesiones, `src-tauri/src/aether/world.rs`) y la evidencia inicial de prelectura (hasta 16 000 caracteres, `src-tauri/src/aether/prefetch.rs`), envía el turno al proveedor configurado (`auto`, `deepseek`, `agy`, `claude`, `openai`, `anthropic-api`, `openai-api`) y ejecuta llamadas de herramientas acotadas detrás de frenos en Rust (máximo `MAX_STEPS = 20` pasos por turno y `MAX_CALLS_PER_STEP = 6` llamadas por paso).
 
-## Digest and local store
-
-The digest turns filtered transcripts into masked, bounded evidence (command head, exit code, error excerpt, files modified) via `agent_digest*` and a low-priority feeder (`agent_feed/worker.rs`). **Today it feeds only Claude and Codex** (`worker.rs:79`); Pi, OpenCode and Antigravity are not fed, so `agent_status` has no rows for them ("no data", not zero).
-
-The store is SQLite, `radar_memory.db` (`persistence.rs`). Tables: `project_memory`, `session_records`, `action_audit_log`, `jarvis_settings`, `aether_turns`, `aether_roots`, `agent_digest`, `agent_feed_cursor`. Observation keeps metadata only; AETHER's conversation lives in `aether_turns` until cleared.
-
-## Why no proxy
-
-All agents are used with subscription logins (ChatGPT Plus, Claude Pro, Google AI Pro).
-These flows do not reliably support overriding the API base URL, so a MITM/proxy approach is
-fragile and may violate terms. Hooks, event streams and local files are used instead.
-
-## Known limits
-
-- Hooks report tool activity, not always the raw model request. `model.call` is best-effort.
-- Subagent lifecycle visibility varies per agent (`agy` reportedly lacks subagent hooks).
-- Gentle AI is not an agent; its orchestration shows up as subagent/tool events of the host agent.
+Las acciones con efectos requieren confirmación explícita evaluada en Rust (y `AUTORIZO PELIGRO` para operaciones críticas), se auditan en `action_audit_log` y bloquean rutas de credenciales. Las microediciones in-place viven detrás de `/edits on|off` (apagado por defecto). El despacho de misiones en worktrees aislados y los comandos directos (`/merge`, `/discard`, `/agents`, etc.) se describen en [docs/aether-dispatch.md](aether-dispatch.md) y [docs/aether-tui-commands.md](aether-tui-commands.md).

@@ -1,6 +1,6 @@
 # Direct Anthropic Messages (optional)
 
-`anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Save your key in Windows Credential Manager with `/key anthropic` or in the desktop settings drawer (or set `ANTHROPIC_API_KEY` in the process environment as fallback), then select `anthropic-api` in the desktop or with `/provider anthropic-api`. Default model is `claude-sonnet-5-5` (default effort `high`); change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
+`anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Save your key in Windows Credential Manager with `/key anthropic` (or set `ANTHROPIC_API_KEY` in the process environment as fallback), then select it with `/provider anthropic-api`. Default model is `claude-sonnet-5-5` (default effort `high`); change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
 ## Request and cache boundary
 
@@ -18,4 +18,4 @@ A refused request is reported with a fixed sentence chosen from the HTTP status:
 
 [Anthropic's message type](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/message.py) defines total input as `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. Total input is unknown unless all three are known; cache misses are uncached input plus cache writes when both are known. [Anthropic's stream accumulator](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/streaming/_messages.py) treats `message_delta` usage as cumulative: non-null fields replace earlier values, not add to them. Missing or null fields leave earlier counts unchanged; a field never reported as a number stays unknown. An explicit zero replaces the prior count. The reply carries usage and elapsed time; the transport does not write a spend row.
 
-Verify from `src-tauri` with `cargo test --locked --lib assistant_anthropic_api`. Fixtures use loopback and synthetic credentials, never the live API.
+On Windows, verify from the repository root with `node scripts/verify.mjs full -- --lib assistant_anthropic_api`. Fixtures use loopback and synthetic credentials, never the live API.

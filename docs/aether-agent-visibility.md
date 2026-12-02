@@ -62,7 +62,7 @@ no existing table changes.
 Another tool's files (transcripts, configuration), any process, the feed cursors, project memory, the
 audit log and the AETHER conversation. Delete is not a wipe.
 
-## Chat tools (AETHER, desktop and terminal)
+## Chat tools (AETHER in `aether-tui`)
 
 The user can do everything from the AETHER chat ("oculta el agente X", "ya no quiero ver Y", "borra Z",
 "qué tengo oculto"). The tools live in `src-tauri/src/aether/visibility.rs`:
@@ -94,8 +94,7 @@ processes Radar did not start.
 - **Internal** (a terminal AETHER/Radar hosts, found by its `t-` ref, its id, or the session it is linked to): after the
   yes, a running terminal is stopped (`Terminals::kill`, the same stop as `stop_agent`; one that already exited is not
   killed again), then `Memory::delete_agent` forgets the data side. The `Terminals` seam has no `forget`, so the
-  stopped terminal stays listed as exited until the user closes it in the terminals tab (the desktop's
-  `term_forget`). If the stop fails, nothing is deleted.
+  stopped terminal stays listed as exited until the user forgets it with `/forget <agente>` or `d` in the radar. If the stop fails, nothing is deleted.
 - **External** (observed from another tool's transcripts or hooks): only `Memory::delete_agent`. No kill, no file.
 
 ### What stays out of every view
@@ -105,7 +104,7 @@ agent disappears from them at once and is only visible through `hidden_agents`. 
 at the lowest layer that holds the rows:
 
 - `Memory::agent_digest_status`, `agent_digest_last_failure` and `verify_receipts` (behind `agent_status`,
-  `last_failure`, `verification_status` and the desktop receipts list) leave out rows of hidden or deleted sessions
+  `last_failure` and `verification_status`) leave out rows of hidden or deleted sessions
   whenever the read names no session id. Nothing is erased: the rows stay and come back with `unhide_agent`.
   `verify_receipt_last_for_project` (the verify gate's fact about a project) is not filtered.
 - `session_list` (the Pi store and the native/OpenCode lists) never lists a hidden session id.
@@ -114,24 +113,15 @@ Final behavior: **lists never include hidden agents; a read that names the exact
 is marked `hidden: true`** (`session_read` also adds a `hiddenNote` in Spanish saying the agent is hidden and
 `unhide_agent` shows it again). This is how "qué le pasó al agente que oculté" still works, while no overview shows it.
 
-An internal agent's terminal that `delete_agent` stopped stays listed as exited until the user closes it in the
-terminals tab (the `Terminals` seam has no `forget`).
+An internal agent's terminal that `delete_agent` stopped stays listed as exited until the user forgets it with `/forget <agente>` or `d` in the radar (`Terminals` seam has no automatic `forget`).
 
 The terminal chat shares the observer mirror's hidden set with its `Memory`
 (`memory.attach_hidden(&store.hidden())`), so hiding from the terminal chat takes effect without waiting for the
 once-a-second re-read of the database flag.
 
-## Desktop window
+## Terminal controls (`aether-tui`)
 
-`hide_agent`, `unhide_agent`, `delete_agent` and `list_hidden_agents` are Tauri commands (`sessionId` argument).
-In `ui/app.js` every session card has **Ocultar** and **Borrar** actions (the AETHER party panel's "Ocultar" chip
-calls the same re-read). After any change the window reads `get_recent` again, so the agent leaves every tab at once.
-**Borrar** asks inline ("¿Borrar este agente? ... No borra archivos de otras herramientas ni detiene su proceso") with
-**Borrar** / **Conservar**; from the window it only forgets what Radar stored (an internal agent's terminal is stopped
-with the card's **Detener** action, or by asking AETHER). A disclosure **Ocultos (n)** lists `list_hidden_agents`; a
-hidden agent has **Mostrar**, a deleted one is marked "borrado" and cannot be restored.
-
-"Quitar" on a card is a separate, older, per-window choice stored in the browser; it does not set the backend flag.
+In `aether-tui`, visibility is controlled via `/hide <agente>`, `/unhide <agente>`, `/hidden`, `d` / `D` in the radar, or by asking AETHER in chat (which invokes `hide_agent`, `unhide_agent`, `delete_agent`, or `hidden_agents`). *(Historical note: the former desktop window UI `ui/app.js` and its Tauri commands were removed in `odd/tasks/eliminar-ui-escritorio.md`.)*
 
 ## Which worktree an agent works in (U3)
 
