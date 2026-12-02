@@ -1,0 +1,69 @@
+# Guided setup (`aether setup`, `/setup`)
+
+One flow to get AETHER answering: it looks at the machine, saves the provider, helps with the key or the login and, if you want,
+wires Claude Code to the radar. It never asks about project folders: the working root is the `GitHub` folder inside your Documents
+folder (the real one, even when OneDrive moved it or Windows names it `Documentos`); `/roots` changes it afterwards. Every step asks before it writes, and a key is never written to a file
+of Aether.
+
+```
+aether setup            # the npm wrapper
+aether-tui --setup      # the same, straight from the executable
+```
+
+It needs an interactive terminal (exit code 2 otherwise). `Ctrl+C` or the end of input (`Ctrl+Z`) cancels: what you already
+confirmed stays saved, the rest is not touched (exit code 1). At the end it offers to open AETHER; «no» exits with 0.
+
+Inside the TUI, `/setup` shows the diagnosis and the exact command of each step but does not run the flow: the TUI owns the
+raw-mode terminal, and a hidden key prompt plus a login that inherits the console need the plain one. On the first start with no
+provider ready the chat shows one note suggesting `/setup` (a row `setup_offer_shown` in `radar_memory.db`; it is never shown
+again, and it never blocks quitting or the passive radar).
+
+## The five steps
+
+Each step has a header (`Paso 2 de 5 · Proveedor ●●○○○`), the diagnosis is a table with `✓ listo`, `○ falta iniciar sesión` or `· no instalado`
+per tool, and every message starts with `✓` (done), `!` (needs your attention) or `·` (information). Colours (the TUI's palette) appear
+only on a terminal and never when `NO_COLOR` is set; piped output is plain text.
+
+| Step | What it does | What it writes |
+|---|---|---|
+| 1. Entorno | Looks for `claude`, `codex`, `opencode`, `agy`, `gentle-shell` and `gh` on `PATH` (and where each CLI installs itself), whether Claude and Codex have a session on disk, and whether Engram answers on `127.0.0.1:7437`. It only checks that files exist and asks Engram's health URL: it starts nothing and opens no key. | Nothing |
+| 2. Proveedor | Lists the seven engines (`auto` is the recommended one, `claude`, `openai`, `deepseek`, `agy`, `anthropic-api`, `openai-api`) with an aligned badge: *listo*, *necesita login*, *necesita clave* or *falta la CLI*. Saves the choice; optionally the model and the effort, validated like `/model` and `/effort`. Enter keeps the current provider. | The `engine` row of `radar_memory.db` plus an `engine_settings` audit row (only when something changes) |
+| 3. Clave o inicio de sesión | **CLI engines.** `claude`: prints the official instructions (run `claude` and use `/login`); AETHER never launches or reads that login. `openai` (Codex): shows the session state and, only after an explicit «sí» (default no), runs `codex login` in your terminal. **API engines** (`deepseek`, `anthropic-api`, `openai-api`): either save the key in the Windows Credential Manager (hidden input, checked with the same format rule as `/key`), or use the environment variable (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`): it tells you whether it is present in this process (never its value) and, if not, prints `[Environment]::SetEnvironmentVariable("NAME", "<tu-clave>", "User")` for you to run yourself. | Credential Manager entry (option 1 only) and an audit row `deepseek_key` / `anthropic_key` / `openai_key` whose payload is `set`, never the key. The environment option writes nothing. |
+| 4. Claude Code | Reads `$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`), reports how many of the 11 HTTP hooks (`http://127.0.0.1:47821/hooks/claude`) and whether a `statusLine` are there, shows what it would add (the number of hooks and the `statusLine` command) and asks (default no). | After your «sí»: a backup, then the merged `settings.json` (below) |
+| 5. Resumen | A small card: active provider (with model and effort), which agents are ready, whether Claude Code is integrated and the projects folder (informational). Offers to open AETHER; on «no» it says to type `aether` later. | Nothing |
+
+## What is never written
+
+- No key, token or login reaches a file of Aether, the database or an audit row. `codex login` and `claude` keep their own
+  sessions; AETHER only checks that the file exists.
+- Nothing is changed in your shell profile or the registry: the environment-variable option only prints the command.
+- `settings.json` is the only file outside AETHER's own data the flow can write, and only in step 4.
+
+## The Claude Code merge
+
+- **Backup first.** When `settings.json` exists, it is copied byte for byte to `settings.json.aether-backup-YYYYMMDD-HHMMSS` (UTC) in
+  the same folder before anything changes; an earlier backup is never overwritten. When the file does not exist there is nothing
+  to back up. If the backup fails, `settings.json` is not touched.
+- **Only additions.** Every key and hook you have stays. For each event of `docs/claude-code-hooks.json` the flow appends its HTTP hook
+  unless that URL is already in the event; a second run changes nothing and says so. Your own hooks of the same event stay first.
+- **`statusLine`.** Set to `node "<absolute path of claude-statusline.mjs>"` when there is none. If you already have a different
+  one, it asks before replacing it (default no). The script is `AETHER_STATUSLINE_SCRIPT` (set by the npm wrapper), else the
+  copy in the source checkout; with neither, the status line is skipped with a sentence and only the hooks are merged. The hooks
+  template is `AETHER_HOOKS_TEMPLATE` (also set by the wrapper) or the copy built into the executable.
+- **Invalid JSON is never fixed or overwritten.** If `settings.json` is not valid JSON (or `hooks` has an unexpected shape), the step
+  says why and leaves the file as it is.
+- **Atomic write.** The new text goes to `settings.json.aether-tmp` and replaces the file in one rename, so an interruption leaves
+  the original.
+- The rewritten file is pretty-printed with its keys in alphabetical order (the JSON library keeps no order); the backup keeps the
+  original text and layout.
+
+## How to revert
+
+| To undo | Do this |
+|---|---|
+| The Claude Code merge | Copy `settings.json.aether-backup-<timestamp>` over `settings.json` (or delete only the Aether hooks and `statusLine` you do not want) |
+| The provider | `/provider <motor>` in the TUI (audited like any change) |
+| A key in the Credential Manager | Remove the entry from *Administrador de credenciales* → *Credenciales de Windows* (servicio `aether-radar`) |
+| An environment variable | `[Environment]::SetEnvironmentVariable("NAME", $null, "User")` in PowerShell |
+| A root you added with `/roots add` | `/roots remove <ruta>` |
+| The first-run note | It is shown once; there is nothing to undo |

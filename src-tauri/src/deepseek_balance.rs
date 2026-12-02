@@ -96,6 +96,36 @@ impl KeyStore for OsKeyStore {
     fn clear(&self) -> Result<(), String> { Ok(()) }
 }
 
+/// Name of the process-environment variable accepted when the credential store has no DeepSeek key.
+const ENV_KEY: &str = "DEEPSEEK_API_KEY";
+
+/// Reads the inner store first and, only when it has no entry, a valid key from the environment (read-only:
+/// never written to disk, never part of an error). `set`/`clear` only ever touch the inner store.
+pub struct EnvFallback<S> {
+    inner: S,
+    env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+}
+impl<S> EnvFallback<S> {
+    pub fn new(inner: S, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self { inner, env: Box::new(env) }
+    }
+}
+impl<S: KeyStore> KeyStore for EnvFallback<S> {
+    fn get(&self) -> Result<Option<String>, String> {
+        match self.inner.get()? {
+            Some(k) => Ok(Some(k)),
+            None => Ok((self.env)(ENV_KEY).and_then(|raw| validate_key(&raw).ok())),
+        }
+    }
+    fn set(&self, key: &str) -> Result<(), String> { self.inner.set(key) }
+    fn clear(&self) -> Result<(), String> { self.inner.clear() }
+}
+
+/// The production DeepSeek store: Credential Manager first, then `DEEPSEEK_API_KEY` from the process environment.
+pub fn deepseek_with_env() -> EnvFallback<OsKeyStore> {
+    EnvFallback::new(OsKeyStore::deepseek(), |name: &str| std::env::var(name).ok())
+}
+
 /// A key is one visible token. The text is never echoed back in the error.
 pub fn validate_key(raw: &str) -> Result<String, String> {
     let k = raw.trim();
@@ -168,8 +198,15 @@ impl Service {
         Self { store, base: base.to_owned(), cache: Mutex::new(None), generation: AtomicU64::new(0) }
     }
 
+    /// The production service: Credential Manager first, then `DEEPSEEK_API_KEY` (S2), for AETHER's turns, the balance
+    /// and `/key` alike.
     pub fn system() -> Self {
-        Self::new(Box::new(OsKeyStore::deepseek()), BASE)
+        Self::system_with(OsKeyStore::deepseek(), |name| std::env::var(name).ok())
+    }
+
+    /// `system` over any store and environment reader, so the env fallback of the real service is testable.
+    pub(crate) fn system_with<S: KeyStore + 'static>(store: S, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self::new(Box::new(EnvFallback::new(store, env)), BASE)
     }
 
     /// The saved key, for the one other place that sends it to DeepSeek (AETHER's own model turns). It never leaves Rust.
@@ -234,6 +271,76 @@ mod tests {
         fn get(&self) -> Result<Option<String>, String> { Ok(self.0.lock().unwrap().clone()) }
         fn set(&self, k: &str) -> Result<(), String> { *self.0.lock().unwrap() = Some(k.to_owned()); Ok(()) }
         fn clear(&self) -> Result<(), String> { *self.0.lock().unwrap() = None; Ok(()) }
+    }
+
+    fn fallback(store: Arc<Mem>, env: Option<&'static str>) -> (EnvFallback<Arc<Mem>>, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let reader = move |name: &str| { log.lock().unwrap().push(name.to_owned()); env.map(str::to_owned) };
+        (EnvFallback::new(store, reader), asked)
+    }
+
+    /// The service AETHER's turns, the balance and `/key` read (`Service::system`) takes the env key when the store has
+    /// none, so `DEEPSEEK_API_KEY` alone makes DeepSeek ready; a stored key still wins.
+    #[test]
+    fn the_system_service_reads_deepseek_api_key_when_the_store_has_none() {
+        let empty = Arc::new(Mem::default());
+        let service = Service::system_with(empty.clone(), |name: &str| (name == "DEEPSEEK_API_KEY").then(|| KEY.to_owned()));
+        assert_eq!(service.stored_key().as_deref(), Some(KEY));
+        assert!(service.configured());
+        assert_eq!(*empty.0.lock().unwrap(), None, "the env key is never saved");
+        let saved = Arc::new(Mem(Mutex::new(Some("sk-saved-0123456789".into()))));
+        let service = Service::system_with(saved, |_: &str| Some(KEY.to_owned()));
+        assert_eq!(service.stored_key().as_deref(), Some("sk-saved-0123456789"));
+    }
+
+    #[test]
+    fn the_store_wins_over_the_environment() {
+        let mem = Arc::new(Mem::default());
+        mem.set(KEY).unwrap();
+        let (f, asked) = fallback(mem, Some("sk-from-env-0123456789"));
+        assert_eq!(f.get(), Ok(Some(KEY.to_owned())));
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_environment_is_used_only_when_the_store_is_empty_and_is_never_persisted() {
+        let mem = Arc::new(Mem::default());
+        let (f, asked) = fallback(mem.clone(), Some("  sk-from-env-0123456789 "));
+        assert_eq!(f.get(), Ok(Some("sk-from-env-0123456789".to_owned())));
+        assert_eq!(*asked.lock().unwrap(), vec!["DEEPSEEK_API_KEY".to_owned()]);
+        assert_eq!(mem.get(), Ok(None));
+    }
+
+    #[test]
+    fn an_invalid_or_missing_environment_value_is_no_key() {
+        for env in [None, Some(""), Some("   "), Some("short"), Some("has space inside-0123456789")] {
+            let (f, _) = fallback(Arc::new(Mem::default()), env);
+            assert_eq!(f.get(), Ok(None), "{env:?}");
+        }
+    }
+
+    #[test]
+    fn a_store_error_is_passed_through_without_reading_the_environment() {
+        struct Broken;
+        impl KeyStore for Broken {
+            fn get(&self) -> Result<Option<String>, String> { Err("credential store unavailable".into()) }
+            fn set(&self, _: &str) -> Result<(), String> { Err("x".into()) }
+            fn clear(&self) -> Result<(), String> { Err("x".into()) }
+        }
+        let f = EnvFallback::new(Broken, |_: &str| Some("sk-from-env-0123456789".to_owned()));
+        assert_eq!(f.get(), Err("credential store unavailable".to_owned()));
+    }
+
+    #[test]
+    fn set_and_clear_only_touch_the_inner_store() {
+        let mem = Arc::new(Mem::default());
+        let (f, asked) = fallback(mem.clone(), Some("sk-from-env-0123456789"));
+        f.set(KEY).unwrap();
+        assert_eq!(mem.get(), Ok(Some(KEY.to_owned())));
+        f.clear().unwrap();
+        assert_eq!(mem.get(), Ok(None));
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     /// A one-route local server. Records (url, authorization) of every request.

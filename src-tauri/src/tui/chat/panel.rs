@@ -111,6 +111,8 @@ pub(in crate::tui) const QUIT_WAIT: Duration = Duration::from_secs(2);
 const BUSY_NOTE: &str = "AETHER sigue con el turno anterior: espera o pulsa Ctrl+X para cancelarlo";
 const CANCELLING_NOTE: &str = "cancelando…";
 const QUESTION_CANCELLED_NOTE: &str = "confirmación cancelada";
+/// The one note of the first run (aether-install-setup S4): no engine is ready yet.
+const FIRST_RUN_SETUP: &str = "Aún no hay ningún proveedor listo. Escribe /setup para ver cómo configurarlo, o ejecuta `aether setup` en una terminal.";
 const LOGIN_USAGE: &str = "Uso: /login openai (te dice cómo iniciar sesión en Codex)";
 /// `/login openai`: Radar never starts a login; OpenAI answers with the user's own Codex session.
 const LOGIN_OPENAI: &str = "OpenAI usa tu sesión de Codex: inicia sesión con `codex login` en otra terminal. Radar no inicia sesiones.";
@@ -611,6 +613,7 @@ impl Panel {
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match word {
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
+            "setup" => self.setup_command(arg),
             "login" => {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
@@ -1384,6 +1387,31 @@ impl Panel {
         Self { edits: false, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
+    /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
+    /// is taken in the database (`claim_setup_offer`), so the next start stays quiet; without a database nothing is said.
+    pub(in crate::tui) fn offer_setup_if(&mut self, none_ready: impl FnOnce() -> bool) -> bool {
+        let Some(memory) = self._backend.as_ref().and_then(|b| b.assistant.memory()) else { return false };
+        if memory.setup_offer_shown() || !none_ready() || !memory.claim_setup_offer(crate::collector::now_ms()) { return false; }
+        self.log.push(Entry::Notice(FIRST_RUN_SETUP.to_owned()));
+        self.rendered.take();
+        true
+    }
+
+    /// `offer_setup_if` for the real machine: no engine is ready when none of the seven can answer.
+    pub(in crate::tui) fn offer_setup_once(&mut self) -> bool {
+        self.offer_setup_if(|| crate::setup::provider::none_ready(&crate::setup::Env::system()))
+    }
+
+    /// `/setup` inside the TUI: the diagnosis and the exact command of every step. The interactive flow needs the plain terminal.
+    fn setup_command(&mut self, arg: &str) {
+        if !arg.trim().is_empty() {
+            self.note = Some(commands::direct::usage_note("setup"));
+            return;
+        }
+        self.note = None;
+        self.print(("Configuración de AETHER".into(), crate::setup::guidance(&crate::setup::Env::system())));
+    }
+
     /// For a session that has nothing to build the chat from.
     pub(in crate::tui) fn no_session() -> Self {
         Self::unavailable(NO_SESSION)
@@ -2086,10 +2114,11 @@ fn planet_note(arg: &str) -> String {
     super::universe::toggle(arg).unwrap_or_else(|refusal| refusal)
 }
 
-/// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.
+/// The real credential store, with `DEEPSEEK_API_KEY` read only when it holds no key (never saved); under test it
+/// refuses, so no test can reach the user's credentials by forgetting a fake.
 #[cfg(not(test))]
 fn default_store() -> Box<dyn KeyStore> {
-    Box::new(deepseek_balance::OsKeyStore::deepseek())
+    Box::new(deepseek_balance::deepseek_with_env())
 }
 
 #[cfg(not(test))]

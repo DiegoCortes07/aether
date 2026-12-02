@@ -28,18 +28,21 @@ pub(in crate::aether) mod mission;
 pub(in crate::aether) mod deliver;
 #[cfg(test)]
 mod tests;
+mod roots;
 mod work;
 
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations in `work`, `mission`, `deliver`, and `resolve`. Those operations exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 27] = [
+const TOOLS: [&str; 30] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
     "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
     // tui-remodel S4 (`/hide`, `/unhide`, `/hidden`): the model's own tools, with their own audit; a view flag, never asked.
     "hide_agent", "unhide_agent", "hidden_agents",
     // `/folders` and `/folders forget`: the approved launch folders (`assistant::actions::folders`), typed-only.
     work::FOLDERS, work::FORGET_FOLDER,
+    // `/roots`: the list, the model's `add_root` as a typed command, and the typed-only removal.
+    roots::LIST, roots::ADD, roots::REMOVE,
     deliver::DELIVER, super::resolve::TOOL, super::resolve::STATUS, super::resolve::STOP, super::resolve::PROMPT,
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).
@@ -98,6 +101,9 @@ impl Aether {
             work::PROFILES => self.work_profiles(&call),
             work::FOLDERS => self.work_launch_folders(BUDGET),
             work::FORGET_FOLDER => self.forget_launch_folder(&call),
+            roots::LIST => self.list_roots(),
+            roots::ADD => self.add_root_typed(&call),
+            roots::REMOVE => self.remove_root(&call),
             mission::MERGE => self.merge_mission(&call),
             mission::DISCARD => self.discard_mission(&call),
             deliver::DELIVER => self.deliver_mission(&call),

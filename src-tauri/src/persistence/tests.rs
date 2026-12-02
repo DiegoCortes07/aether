@@ -850,3 +850,46 @@ fn trimming_one_conversation_never_touches_a_sparse_one_with_interleaved_ids() {
     assert_eq!((t.len(), t[0].text.as_str(), t[499].text.as_str()), (500, "a200", "a699"));
     assert_eq!(m.conversation_turns("rare", 10_000).len(), 234);
 }
+
+#[test]
+fn removing_a_root_deletes_only_that_row_and_writes_its_audit_row_in_the_same_step() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_root("C:/w/uno", 1).unwrap();
+    m.aether_add_root("C:/w/dos", 2).unwrap();
+    m.aether_remove_root("C:/w/uno", 9).unwrap();
+    assert_eq!(m.aether_roots(), vec!["C:/w/dos"], "only the named root goes");
+    let rows: Vec<_> = m.audit_list(10).into_iter().filter(|a| a.action_kind == "aether_root_remove").collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].payload.as_str(), rows[0].timestamp, rows[0].approved_by_user, rows[0].execution_status.as_str()), ("C:/w/uno", 9, true, "ok"));
+}
+
+#[test]
+fn removing_a_root_that_is_not_saved_is_refused_and_writes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    m.aether_add_root("C:/w/uno", 1).unwrap();
+    let audit = m.audit_list(50).len();
+    assert_eq!(m.aether_remove_root("C:/w/otra", 9).unwrap_err(), "esa carpeta no está entre las raíces guardadas");
+    assert_eq!(m.aether_roots(), vec!["C:/w/uno"]);
+    assert_eq!(m.audit_list(50).len(), audit, "no audit row for a refusal");
+}
+
+#[test]
+fn the_setup_offer_is_claimed_once_and_stays_claimed() {
+    let m = Memory::open_in_memory().unwrap();
+    assert!(!m.setup_offer_shown());
+    assert!(m.claim_setup_offer(5), "the first claim wins");
+    assert!(m.setup_offer_shown());
+    assert!(!m.claim_setup_offer(6), "a second claim finds it taken");
+    assert!(m.setup_offer_shown());
+    assert!(m.audit_list(10).is_empty(), "showing a note is not a decision: no audit row");
+}
+
+#[test]
+fn the_setup_offer_survives_reopening_the_database() {
+    let dir = std::env::temp_dir().join(format!("agent-radar-setup-offer-{}", uuid::Uuid::new_v4()));
+    let db = dir.join("radar_memory.db");
+    assert!(Memory::open(&db).unwrap().claim_setup_offer(1));
+    assert!(Memory::open(&db).unwrap().setup_offer_shown());
+    assert!(!Memory::open(&db).unwrap().claim_setup_offer(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

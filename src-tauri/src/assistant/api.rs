@@ -64,8 +64,8 @@ impl Engine {
 
     pub(crate) fn key_required(self) -> &'static str {
         match self {
-            Self::Anthropic => "Sin API key de Anthropic. Usa /key anthropic o los ajustes.",
-            Self::OpenAi => "Sin API key de OpenAI. Usa /key openai o los ajustes.",
+            Self::Anthropic => "Sin API key de Anthropic. Usa /key anthropic o /setup.",
+            Self::OpenAi => "Sin API key de OpenAI. Usa /key openai o /setup.",
         }
     }
 
@@ -97,5 +97,16 @@ impl Engine {
             Self::Anthropic => Ok(Arc::new(crate::assistant_anthropic_api::AnthropicApiProvider::new(key, &model, crate::aether::stable_prompt_prefix())?)),
             Self::OpenAi => Ok(Arc::new(crate::assistant_openai_api::OpenAiApiProvider::new(key, &model)?)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_key_points_to_key_or_setup_and_not_to_settings() {
+        assert_eq!(Engine::Anthropic.key_required(), "Sin API key de Anthropic. Usa /key anthropic o /setup.");
+        assert_eq!(Engine::OpenAi.key_required(), "Sin API key de OpenAI. Usa /key openai o /setup.");
     }
 }

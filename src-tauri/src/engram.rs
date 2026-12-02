@@ -113,9 +113,9 @@ pub struct Engram {
 }
 
 impl Engram {
-    /// Default loopback port; offline mode read from `AETHER_OFFLINE`.
+    /// Loopback base (`AETHER_ENGRAM_URL` if it is `http://127.0.0.1:<port>`, else the default port); offline mode read from `AETHER_OFFLINE`.
     pub fn new() -> Self {
-        Self { base: DEFAULT_BASE.to_owned(), offline: crate::offline::enabled(), timeout: TIMEOUT }
+        Self { base: base_from_env(std::env::var("AETHER_ENGRAM_URL").ok()), offline: crate::offline::enabled(), timeout: TIMEOUT }
     }
 
     /// An explicit base, accepted only if it is `http://127.0.0.1:<port>`.
@@ -269,6 +269,14 @@ impl Default for Engram {
 fn loopback(base: &str) -> bool {
     let Some(port) = base.trim_end_matches('/').strip_prefix("http://127.0.0.1:") else { return false };
     !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The base URL from `AETHER_ENGRAM_URL` when it is literal `http://127.0.0.1:<port>`; anything else is ignored.
+fn base_from_env(url: Option<String>) -> String {
+    match url {
+        Some(u) if loopback(&u) => u.trim_end_matches('/').to_owned(),
+        _ => DEFAULT_BASE.to_owned(),
+    }
 }
 
 fn path_allowed(path: &str) -> bool {

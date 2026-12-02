@@ -768,6 +768,18 @@ impl Memory {
         read_last_seen(&conn)
     }
 
+    /// Whether the first-run offer of `/setup` was already shown (`jarvis_settings` key `'setup_offer_shown'`).
+    pub fn setup_offer_shown(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 1 FROM jarvis_settings WHERE key = 'setup_offer_shown'", [], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    /// Takes the one-time first-run offer: true for the first caller only, even across processes.
+    pub fn claim_setup_offer(&self, now: u64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR IGNORE INTO jarvis_settings (key, value) VALUES ('setup_offer_shown', ?1)", [now.to_string()]).is_ok_and(|changed| changed == 1)
+    }
+
     /// Records a look at the window. It only moves forward and is not a decision, so it is not audited.
     pub fn set_last_seen(&self, now: u64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
@@ -950,6 +962,21 @@ impl Memory {
             params![uuid::Uuid::new_v4().to_string(), now as i64, path],
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO aether_roots (path, added_at) VALUES (?1, ?2)", params![path, now as i64]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Removes a saved working root and writes the audit row in the same step, like `aether_add_root`: narrowing what AETHER
+    /// may touch is recorded too. `path` is the saved spelling. A root that is not saved is refused and nothing is written.
+    pub fn aether_remove_root(&self, path: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if tx.execute("DELETE FROM aether_roots WHERE path = ?1", [path]).map_err(|e| e.to_string())? == 0 {
+            return Err("esa carpeta no está entre las raíces guardadas".into());
+        }
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'aether_root_remove',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, path],
+        ).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 

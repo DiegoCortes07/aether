@@ -26,6 +26,8 @@ mod mission;
 mod deliver;
 /// Approved launch folders over this same rig (what a yes saves and what never does).
 mod folders;
+/// `/roots` over the real engine (S3 of aether-install-setup).
+mod roots;
 
 /// A model that a command must never reach: every call is counted.
 struct Counting(AtomicUsize, Mutex<Vec<String>>, Mutex<std::collections::VecDeque<String>>);
@@ -749,7 +751,8 @@ fn a_command_is_refused_while_a_turn_runs_and_only_the_agent_tools_can_be_run() 
     let held = r.aether.turn.lock().unwrap();
     assert!(r.aether.run_direct(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }).unwrap_err().contains("sigue con un turno"));
     drop(held);
-    for tool in ["add_root", "push_initial", "create_github_repo", "delete_agent", "memory_save", "nada"] {
+    // `add_root` left this list with `/roots add` (aether-install-setup S3): it is typed there, with its own tests (`roots`).
+    for tool in ["push_initial", "create_github_repo", "delete_agent", "memory_save", "remove_roots", "nada"] {
         assert!(r.aether.run_direct(&Call { tool: tool.into(), args: serde_json::json!({}) }).is_err(), "{tool}");
     }
     assert!(r.confirms() == 0 && r.writes().is_empty() && r.model_calls() == 0);

@@ -232,6 +232,8 @@ struct RunOp {
 enum Op {
     MemorySave { request: crate::engram::SaveRequest, client: memory::Client },
     AddRoot { path: String },
+    /// The user's typed `/roots remove`: a saved working root forgotten (nothing on disk is touched). Never the model's.
+    RemoveRoot { path: String },
     CreateProject { root: String, name: String, description: String },
     CreateRepo { folder: PathBuf, name: String, public: bool, description: String },
     /// `url` is the GitHub address `origin` had when the user was asked; a different one at run time stops the push.
@@ -268,6 +270,7 @@ impl Op {
         match self {
             Op::MemorySave { .. } => "aether_memory_save",
             Op::AddRoot { .. } => "aether_root_add",
+            Op::RemoveRoot { .. } => "aether_root_remove",
             Op::CreateProject { .. } => "aether_create_project",
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
@@ -289,7 +292,7 @@ impl Op {
     fn target(&self) -> String {
         match self {
             Op::MemorySave { .. } => "engram:memory".into(),
-            Op::AddRoot { path } => path.clone(),
+            Op::AddRoot { path } | Op::RemoveRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
@@ -309,7 +312,7 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -891,11 +894,49 @@ fn clear_turns(m: &crate::persistence::Memory, conversation: Option<&String>) ->
     match conversation { None => m.aether_clear_turns(), Some(key) => m.conversation_clear_turns(key) }
 }
 
-/// The default working root when the user has not named one.
+/// The default working root when the user has not named one: the `GitHub` folder inside the user's Documents folder, wherever
+/// Windows keeps it (OneDrive redirection, a localized name).
 pub fn default_root() -> String {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
-    std::path::Path::new(&home).join("Documents").join("GitHub").to_string_lossy().into_owned()
+    default_root_in(known_documents(), std::path::Path::new(&home)).to_string_lossy().into_owned()
 }
+
+/// The decision behind `default_root`: the known Documents folder when it resolved, else `<home>\Documents`.
+pub(crate) fn default_root_in(documents: Option<std::path::PathBuf>, home: &std::path::Path) -> std::path::PathBuf {
+    documents.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| home.join("Documents")).join("GitHub")
+}
+
+/// The user's real Documents folder (`FOLDERID_Documents`), which follows OneDrive and localized names; `None` when the API fails.
+#[cfg(windows)]
+pub(crate) fn known_documents() -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    const FOLDERID_DOCUMENTS: Guid = Guid { data1: 0xFDD3_9AD0, data2: 0x238F, data3: 0x46AF, data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7] };
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `raw` receives a NUL-terminated wide string owned by COM; it is copied and freed exactly once, also on failure.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw.cast());
+        path
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_documents() -> Option<std::path::PathBuf> { None }
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
@@ -1240,6 +1281,7 @@ fn op_summary(op: &Op) -> String {
     match op {
         Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
+        Op::RemoveRoot { path } => format!("quitar {} de las carpetas raíz de trabajo (no borro nada del disco; arrancar agentes ahí volverá a pedir permiso)", clean(path, 200)),
         Op::CreateProject { root, name, description } => format!("crear el proyecto «{name}» en {} (con README, .gitignore y git){}", clean(root, 200), if description.is_empty() { String::new() } else { format!(": {}", clean(description, 120)) }),
         Op::CreateRepo { folder, name, public, description } => format!("crear el repositorio {} «{name}» en tu GitHub y enlazarlo a {} (todavía no subo nada){}", if *public { "PÚBLICO" } else { "privado" }, clean(&folder.to_string_lossy(), 200),
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
@@ -3937,6 +3979,7 @@ impl Aether {
                 memory.aether_add_root(&p.to_string_lossy(), crate::collector::now_ms())?;
                 Ok(format!("Añadí {} como raíz de trabajo.", p.to_string_lossy()))
             }),
+            Op::RemoveRoot { path } => memory.aether_remove_root(path, crate::collector::now_ms()).map(|()| format!("Quité {path} de las raíces de trabajo.")),
             Op::CreateProject { root, name, description } => workspace::create_project(&*self.runner, root, name, description).map(|c| {
                 format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
             }),

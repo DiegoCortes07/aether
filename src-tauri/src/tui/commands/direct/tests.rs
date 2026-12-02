@@ -103,7 +103,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
         "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
-        "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
+        "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
         "hide a", "unhide a", "hidden", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
     let mut named: Vec<&str> = Vec::new();
@@ -502,4 +502,33 @@ fn folders_lists_the_approved_launch_folders_and_forget_revokes_one_by_its_whole
     assert!(title == "Carpetas aprobadas" && body.starts_with("No hay carpetas aprobadas."), "{title}\n{body}");
     let gone = json!({ "state": "launch_folders", "forgotten": r"D:\trabajo" }).to_string();
     assert_eq!(ok(r"folders forget D:\trabajo").present(&gone).unwrap(), ("Carpeta revocada".to_owned(), r"D:\trabajo ya no es una carpeta aprobada: el próximo arranque ahí te volverá a pedir permiso.".to_owned()));
+}
+
+#[test]
+fn roots_lists_adds_and_removes_by_the_whole_path_and_names_the_tools_that_do_it() {
+    assert_eq!(ok("roots"), Direct::Roots);
+    assert_eq!(ok(r"roots add C:\Users\u\Mis proyectos\app"), Direct::AddRoot { path: r"C:\Users\u\Mis proyectos\app".into() }, "a path with blanks");
+    assert_eq!(ok(r#"roots ADD "D:\trabajo""#), Direct::AddRoot { path: r"D:\trabajo".into() }, "quoted");
+    assert_eq!(ok(r"roots remove @D:\trabajo"), Direct::RemoveRoot { path: r"D:\trabajo".into() });
+    for line in ["roots add", "roots remove   ", "roots otra", r"roots C:\x"] {
+        assert_eq!(usage(line), usage_note("roots"), "{line:?}");
+    }
+    assert_eq!(ok("roots").call(Some(r"C:\radar")).map(|c| (c.tool, c.args)), Some(("list_roots".to_owned(), json!({}))));
+    assert_eq!(ok(r"roots add D:\x").call(None).map(|c| (c.tool, c.args)), Some(("add_root".to_owned(), json!({ "path": r"D:\x" }))));
+    assert_eq!(ok(r"roots remove D:\x").call(None).map(|c| (c.tool, c.args)), Some(("remove_root".to_owned(), json!({ "path": r"D:\x" }))));
+    assert!(!ok("roots").is_write() && ok(r"roots add D:\x").is_write() && ok(r"roots remove D:\x").is_write());
+}
+
+#[test]
+fn roots_says_when_the_default_is_in_use_and_whether_each_folder_exists() {
+    let default = json!({ "state": "roots", "default": true, "roots": [{ "path": r"C:\Users\u\Documents\GitHub", "exists": false }] }).to_string();
+    let (title, body) = ok("roots").present(&default).unwrap();
+    assert_eq!(title, "Raíces de trabajo (1)");
+    assert!(body.starts_with(r"C:\Users\u\Documents\GitHub · no existe en el disco"), "{body}");
+    assert!(body.contains("valor por defecto") && body.contains("/roots add <ruta>"), "{body}");
+    let saved = json!({ "state": "roots", "default": false, "roots": [{ "path": r"D:\dev", "exists": true }, { "path": r"E:\viejo", "exists": false }] }).to_string();
+    let (title, body) = ok("roots").present(&saved).unwrap();
+    assert_eq!(title, "Raíces de trabajo (2)");
+    assert!(body.starts_with("D:\\dev · existe\nE:\\viejo · no existe en el disco"), "{body}");
+    assert!(!body.contains("valor por defecto") && body.contains("/roots remove <ruta>"), "{body}");
 }

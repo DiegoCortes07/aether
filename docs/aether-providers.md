@@ -2,11 +2,12 @@
 
 `ClaudeProvider` (`src-tauri/src/assistant_claude.rs`, engine `claude`) and `OpenAiProvider` (`src-tauri/src/assistant_codex.rs`,
 engine `openai`) answer AETHER's turns through the user's own installed CLIs and sessions. Radar never reads a credential, never
-starts a login and never calls an API of its own for them. `auto` still chooses DeepSeek when configured, otherwise AGY.
+starts a login and never calls an API of its own for them. `auto` chooses DeepSeek when configured, otherwise AGY when its CLI is
+installed, otherwise the ready one of Claude then OpenAI (see rule 7).
 
 ## Direct APIs (opt-in)
 
-Save your API key in Windows Credential Manager (via `/key anthropic` or `/key openai` — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. Select the API engine with `/provider <id>` in the TUI; `m` opens the model picker. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
+Save your API key in Windows Credential Manager (via `/key anthropic` or `/key openai` — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. DeepSeek reads `DEEPSEEK_API_KEY` the same way when its store has no key; the value is never written anywhere. Select the API engine with `/provider <id>` in the TUI; `m` opens the model picker. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
 
 | Engine ID | Default model & effort | Credential store account (env fallback) | Optional initial model env |
 | --- | --- | --- | --- |
@@ -40,8 +41,11 @@ Save your API key in Windows Credential Manager (via `/key anthropic` or `/key o
 6. **Passive readiness.** `readiness()` is `assistant::availability` (T2): the CLI file is found (`claude.exe|claude.cmd`,
    `codex.cmd|codex.exe`, the same finder the modal uses) and the session file exists (`is_file` only; contents never opened).
    Reasons: «CLI no encontrada.» / «Sin sesión.». Nothing is spawned or written.
-7. **Not in `auto`.** `auto` keeps resolving to ready DeepSeek, otherwise AGY. Claude/OpenAI run only when chosen (`/provider`, the
-   picker, and a hop from one of them is announced as «Claude Code no respondió … Respondió DeepSeek.»). Fallback (one hop to the legacy target) and the sticky engine of a turn are unchanged.
+7. **Last in `auto`.** `auto` resolves to ready DeepSeek, otherwise AGY when its CLI is found. Only when neither can answer does it
+   go on to Claude, then OpenAI, each only when its CLI and session are ready (`availability`, passive) and the client wired it
+   (`engine.rs` `auto_chain`). On that chain a failing Claude hops once to a ready OpenAI and never to an engine known not to be
+   ready. Chosen explicitly (`/provider`, the picker), Claude/OpenAI keep their single hop to the legacy target, announced as
+   «Claude Code no respondió … Respondió DeepSeek.». The header and `EngineUse` always name the engine that answered.
 
 ## Claude Code (`claude` 2.1.323)
 

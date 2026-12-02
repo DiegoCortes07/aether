@@ -4,9 +4,9 @@
 //!
 //! Choices are `auto`, `claude`, `openai`, `deepseek` and `agy`, with fallback on or off. Claude and OpenAI (the
 //! Claude Code and Codex CLIs, T4) answer with the user's own session under the answer-only contract of their providers.
-//! `auto` still means ready DeepSeek, otherwise AGY, never one of them. A failing engine hands
-//! the same prompt to the legacy fallback target at most once
-//! per call, never on a cancel. Direct APIs are explicit IDs; their fallback can only be the legacy auto target.
+//! `auto` means ready DeepSeek, otherwise AGY when its CLI is there, otherwise the ready one of Claude then OpenAI
+//! (`auto_chain`; AGY again when none is). A failing engine hands the same prompt to the legacy fallback target at most
+//! once per call, never on a cancel; `auto` on a CLI engine hops only to the next ready CLI engine. Direct APIs are explicit IDs; their fallback can only be the legacy auto target.
 //! The caller keeps the engine that worked for the rest of the turn so a flaky
 //! engine is not asked again after every step. Nothing changes silently: every call says which engine answered and
 //! why it was not the first choice.
@@ -95,6 +95,16 @@ pub(crate) fn capabilities_for(deepseek: Option<bool>, host: &availability::Host
     table(deepseek, Some(host))
 }
 
+/// The CLI engines `auto` goes on to when DeepSeek has no key (S1): none when AGY's CLI is there (the legacy target
+/// answers), else the ready and wired ones of Claude then OpenAI. Only stats files, like the capability table.
+fn auto_chain(host: &availability::Host, claude_wired: bool, openai_wired: bool) -> Vec<&'static str> {
+    use availability::Availability::Ready;
+    if availability::agy(host) == Ready { return vec![]; }
+    let claude = (claude_wired && availability::claude(host) == Ready).then_some("claude");
+    let openai = (openai_wired && availability::openai(host) == Ready).then_some("openai");
+    claude.into_iter().chain(openai).collect()
+}
+
 /// Ready, or the passive reason (T2), of a CLI engine; `None` host means nothing was probed.
 fn cli_state(state: Option<availability::Availability>) -> (Option<bool>, Option<&'static str>) {
     match state {
@@ -108,8 +118,10 @@ fn table(deepseek: Option<bool>, host: Option<&availability::Host>) -> Vec<Engin
     let (agy_ready, agy_reason) = cli_state(host.map(availability::agy));
     let (claude_ready, claude_reason) = cli_state(host.map(availability::claude));
     let (openai_ready, openai_reason) = cli_state(host.map(availability::openai));
+    let cli_ready = claude_ready == Some(true) || openai_ready == Some(true);
     let (auto, ds) = match deepseek {
         Some(true) => ((Some(true), None), (Some(true), None)),
+        Some(false) if agy_ready != Some(true) && cli_ready => ((Some(true), None), (Some(false), Some("Sin clave."))),
         Some(false) => ((agy_ready, agy_reason), (Some(false), Some("Sin clave."))),
         None => ((None, Some(READINESS_UNCHECKED)), (None, Some(READINESS_UNCHECKED))),
     };
@@ -315,7 +327,8 @@ impl Assistant {
         }
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -350,6 +363,8 @@ pub(crate) struct EngineSnapshot {
     openai: Option<Arc<dyn Provider>>,
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
     api_fallback: Option<&'static str>,
+    /// The CLI engines `auto` answers with, in order, when neither DeepSeek nor AGY can (`auto_chain`); empty otherwise.
+    auto_cli: Vec<&'static str>,
     /// The engine a file review tries first, ahead of the chosen one (`engine_snapshot_deeper`).
     review_first: Option<&'static str>,
     limits: Limits,
@@ -397,6 +412,13 @@ impl EngineSnapshot {
     fn chosen_order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
         let settings = &self.settings;
         let deepseek = self.deepseek_ready;
+        // `auto` on a CLI engine (S1) stays on the chain of ready CLI engines: it never hops to one known not to be ready.
+        if let Some(first) = sticky.or(self.auto_cli.first().copied()) {
+            if let Some(at) = self.auto_cli.iter().position(|e| *e == first) {
+                let next = self.auto_cli.get(at + 1).copied().filter(|_| settings.fallback);
+                return std::iter::once(first).chain(next).collect();
+            }
+        }
         let first: &'static str = match sticky {
             Some(engine) => engine,
             None => match settings.engine.as_str() {
@@ -697,7 +719,7 @@ mod tests {
         assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto resolves to agy");
         assert_eq!((caps[1].supported, caps[1].ready, caps[1].reason), (true, Some(true), None), "claude: CLI and session");
         assert_eq!((caps[2].supported, caps[2].ready, caps[2].reason), (true, Some(false), Some("Sin sesión.")), "openai: CLI without a session");
-        assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto still resolves only to deepseek or agy");
+        assert_eq!((caps[0].ready, caps[0].reason), (Some(true), None), "auto resolves to agy before any CLI engine");
         assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0, "AGY readiness writes files and is never called");
     }
     #[test]
@@ -756,7 +778,7 @@ mod tests {
             assert_eq!((reply.unwrap().model.as_str(), used), (name, EngineUse { engine: name, fell_back_from: None, reason: None }));
             assert_eq!((claude.runs(), openai.runs(), agy.runs(), ds.runs()), if name == "claude" { (1, 0, 0, 0) } else { (0, 1, 0, 0) });
             a.set_engine("auto", true, 9).unwrap();
-            assert_eq!(a.engine_order(None), ["deepseek", "agy"], "auto keeps its contract: never a CLI engine");
+            assert_eq!(a.engine_order(None), ["deepseek", "agy"], "auto with a DeepSeek key keeps DeepSeek first");
             assert_eq!(go(&a, None).1.engine, "deepseek");
             assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
             a.set_engine(name, true, 10).unwrap();
@@ -814,6 +836,84 @@ mod tests {
         let a = rig(&agy, None, "auto", true);
         assert_eq!(a.engine_order(None), ["agy"], "no DeepSeek provider at all");
         assert!(!a.deepseek_ready());
+    }
+
+    /// A host where exactly the named CLIs are ready (the CLI and, for claude/openai, its session file). Kept alive by the caller.
+    fn host_with(ready: &[&str]) -> super::availability::tests::Tmp {
+        use super::availability::{tests::Tmp, tests_host, Host};
+        let d = Tmp::new();
+        let touch = |rel: &str| { let p = d.0.join(rel); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
+        let exe = |n: &str| if cfg!(windows) { format!("{n}.exe") } else { n.to_owned() };
+        if ready.contains(&"agy") { touch(&format!("bin/{}", exe("agy"))); }
+        if ready.contains(&"claude") { touch(&format!("bin/{}", exe("claude"))); touch("home/.claude/.credentials.json"); }
+        if ready.contains(&"openai") { touch(&format!("bin/{}", if cfg!(windows) { "codex.cmd" } else { "codex" })); touch("home/.codex/auth.json"); }
+        tests_host::set(Host { path: vec![d.0.join("bin")], home: Some(d.0.join("home")), local_app_data: Some(d.0.join("local")), app_data: Some(d.0.join("roaming")), ..Host::default() });
+        d
+    }
+
+    #[test]
+    fn auto_goes_on_to_claude_then_openai_only_when_neither_deepseek_nor_agy_is_ready() {
+        // (deepseek key, CLIs ready on disk, fallback) -> the order `auto` resolves to.
+        let cases: &[(bool, &[&str], bool, &[&str])] = &[
+            (true, &["claude", "openai"], true, &["deepseek", "agy"]),
+            (false, &["agy", "claude", "openai"], true, &["agy"]),
+            (false, &["claude", "openai"], true, &["claude", "openai"]),
+            (false, &["claude", "openai"], false, &["claude"]),
+            (false, &["claude"], true, &["claude"]),
+            (false, &["openai"], true, &["openai"]),
+            (false, &[], true, &["agy"]),
+        ];
+        for &(key, ready, fallback, expected) in cases {
+            let _host = host_with(ready);
+            let (claude, openai) = (Fake::new("claude", vec![]), Fake::new("openai", vec![]));
+            let agy = Fake::new("agy", vec![]);
+            let ds = if key { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
+            let a = rig(&agy, Some(&ds), "auto", fallback);
+            a.set_claude(claude.clone());
+            a.set_openai(openai.clone());
+            assert_eq!(a.engine_order(None), expected, "key={key} ready={ready:?} fallback={fallback}");
+            assert_eq!(a.engine_info().effective, expected[0], "the header says who answers");
+            let (reply, used) = go(&a, None);
+            assert_eq!(reply.unwrap().model, expected[0]);
+            assert_eq!(used, EngineUse { engine: expected[0], fell_back_from: None, reason: None });
+        }
+    }
+
+    #[test]
+    fn auto_on_a_cli_engine_hops_only_to_the_next_ready_cli_and_says_so() {
+        let _host = host_with(&["claude", "openai"]);
+        let claude = Fake::new("claude", vec![Err(("network", "sin red"))]);
+        let openai = Fake::new("openai", vec![]);
+        let agy = Fake::new("agy", vec![]);
+        let ds = Fake::not_ready("deepseek");
+        let a = rig(&agy, Some(&ds), "auto", true);
+        a.set_claude(claude.clone());
+        a.set_openai(openai.clone());
+        let (reply, used) = go(&a, None);
+        assert_eq!(reply.unwrap().model, "openai");
+        assert_eq!(used, EngineUse { engine: "openai", fell_back_from: Some("claude"), reason: Some("sin red".into()) });
+        assert_eq!((agy.runs(), ds.runs()), (0, 0), "a CLI chosen by auto never hops to an engine that is not ready");
+        assert_eq!(a.engine_order(Some("openai")), ["openai"], "a sticky openai has nothing after it");
+    }
+
+    #[test]
+    fn auto_skips_a_ready_cli_this_client_did_not_wire() {
+        let _host = host_with(&["claude", "openai"]);
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, Some(&Fake::not_ready("deepseek")), "auto", true);
+        a.set_openai(Fake::new("openai", vec![]));
+        assert_eq!(a.engine_order(None), ["openai"]);
+        let a = rig(&agy, Some(&Fake::not_ready("deepseek")), "auto", true);
+        assert_eq!(a.engine_order(None), ["agy"], "nothing wired: the legacy target stays");
+    }
+
+    #[test]
+    fn the_auto_capability_is_ready_when_a_cli_engine_will_answer() {
+        for (ready, expected) in [(&["claude"][..], (Some(true), None)), (&["openai"][..], (Some(true), None)), (&[][..], (Some(false), Some("CLI no encontrada.")))] {
+            let _host = host_with(ready);
+            let caps = capabilities_for(Some(false), &availability::Host::current());
+            assert_eq!((caps[0].ready, caps[0].reason), expected, "{ready:?}");
+        }
     }
 
     #[test]

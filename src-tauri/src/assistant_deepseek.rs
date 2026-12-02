@@ -252,7 +252,7 @@ fn parse_usage(value: &Value) -> (Usage, Reported) {
 /// A fixed sentence per failure; the server's own text is never passed on.
 pub fn status_error(status: u16) -> AssistantError {
     match status {
-        401 | 403 => fail("unauthorized", "DeepSeek rechazó la clave; revísala en los ajustes de AETHER"),
+        401 | 403 => fail("unauthorized", "DeepSeek rechazó la clave; revísala con /key deepseek o /setup"),
         402 => fail("no_balance", "A tu cuenta de DeepSeek no le queda saldo"),
         429 => fail("rate_limited", "DeepSeek pidió esperar: hay demasiadas peticiones"),
         500..=599 => fail("server", "DeepSeek no está disponible ahora"),
@@ -773,6 +773,7 @@ mod tests {
         let messages: std::collections::HashSet<String> = cases.iter().map(|(st, _)| status_error(*st).message).collect();
         assert!(messages.len() >= 5, "401/402/429/5xx/invalid are told apart");
         assert!(status_error(402).message.contains("saldo"));
+        assert_eq!(status_error(401).message, "DeepSeek rechazó la clave; revísala con /key deepseek o /setup");
     }
 
     #[test]
