@@ -123,7 +123,7 @@ impl<S: KeyStore> KeyStore for EnvFallback<S> {
 
 /// The production DeepSeek store: Credential Manager first, then `DEEPSEEK_API_KEY` from the process environment.
 pub fn deepseek_with_env() -> EnvFallback<OsKeyStore> {
-    EnvFallback::new(OsKeyStore::deepseek(), |name| std::env::var(name).ok())
+    EnvFallback::new(OsKeyStore::deepseek(), |name: &str| std::env::var(name).ok())
 }
 
 /// A key is one visible token. The text is never echoed back in the error.
@@ -198,8 +198,15 @@ impl Service {
         Self { store, base: base.to_owned(), cache: Mutex::new(None), generation: AtomicU64::new(0) }
     }
 
+    /// The production service: Credential Manager first, then `DEEPSEEK_API_KEY` (S2), for AETHER's turns, the balance
+    /// and `/key` alike.
     pub fn system() -> Self {
-        Self::new(Box::new(OsKeyStore::deepseek()), BASE)
+        Self::system_with(OsKeyStore::deepseek(), |name| std::env::var(name).ok())
+    }
+
+    /// `system` over any store and environment reader, so the env fallback of the real service is testable.
+    pub(crate) fn system_with<S: KeyStore + 'static>(store: S, env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self::new(Box::new(EnvFallback::new(store, env)), BASE)
     }
 
     /// The saved key, for the one other place that sends it to DeepSeek (AETHER's own model turns). It never leaves Rust.
@@ -271,6 +278,20 @@ mod tests {
         let log = asked.clone();
         let reader = move |name: &str| { log.lock().unwrap().push(name.to_owned()); env.map(str::to_owned) };
         (EnvFallback::new(store, reader), asked)
+    }
+
+    /// The service AETHER's turns, the balance and `/key` read (`Service::system`) takes the env key when the store has
+    /// none, so `DEEPSEEK_API_KEY` alone makes DeepSeek ready; a stored key still wins.
+    #[test]
+    fn the_system_service_reads_deepseek_api_key_when_the_store_has_none() {
+        let empty = Arc::new(Mem::default());
+        let service = Service::system_with(empty.clone(), |name: &str| (name == "DEEPSEEK_API_KEY").then(|| KEY.to_owned()));
+        assert_eq!(service.stored_key().as_deref(), Some(KEY));
+        assert!(service.configured());
+        assert_eq!(*empty.0.lock().unwrap(), None, "the env key is never saved");
+        let saved = Arc::new(Mem(Mutex::new(Some("sk-saved-0123456789".into()))));
+        let service = Service::system_with(saved, |_: &str| Some(KEY.to_owned()));
+        assert_eq!(service.stored_key().as_deref(), Some("sk-saved-0123456789"));
     }
 
     #[test]
