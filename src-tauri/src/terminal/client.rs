@@ -672,7 +672,8 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(bin) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(crate::platform_paths::exe("").as_str()) {
+        // Without an `.exe` suffix (Unix) the suffix test is empty, so a racing launch's `<copy>.<pid>.tmp` is excluded here.
+        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(crate::platform_paths::exe("").as_str()) && !name.ends_with(".tmp") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -802,6 +803,20 @@ mod tests {
         for other in [TermError::program_missing(), TermError::bad_launch(), TermError::launch_unsupported(), TermError::timeout()] {
             assert_eq!(outdated_host(other.clone()), other);
         }
+    }
+
+    #[test]
+    fn the_stale_sweep_removes_old_host_copies_and_spares_a_racing_copy_and_other_files() {
+        let bin = std::env::temp_dir().join(format!("host-sweep-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let ext = crate::platform_paths::exe("");
+        let (keep, old) = (format!("agent-radar-host-aaaaaaaaaaaa{ext}"), format!("agent-radar-host-bbbbbbbbbbbb{ext}"));
+        let (temp, other) = (format!("{keep}.4242.tmp"), "notes.txt".to_owned());
+        for name in [&keep, &old, &temp, &other] { std::fs::write(bin.join(name), b"x").unwrap(); }
+        remove_stale_copies(&bin, &keep);
+        let left: std::collections::BTreeSet<_> = std::fs::read_dir(&bin).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [keep, temp, other].into_iter().collect(), "only the old copy goes; a racing launch's temp file stays");
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     #[test]
