@@ -1,0 +1,25 @@
+{
+  "name": "@diegocortes07/aether",
+  "version": "1.0.0",
+  "description": "Aether: centro de mando en terminal para agentes de programación con IA (Windows x64)",
+  "bin": {
+    "aether": "bin/aether.js"
+  },
+  "files": [
+    "bin/aether.js",
+    "assets/claude-statusline.mjs",
+    "assets/claude-code-hooks.json"
+  ],
+  "optionalDependencies": {
+    "@diegocortes07/aether-win32-x64": "1.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DiegoCortes07/aether.git"
+  },
+  "homepage": "https://github.com/DiegoCortes07/aether#readme"
+}
