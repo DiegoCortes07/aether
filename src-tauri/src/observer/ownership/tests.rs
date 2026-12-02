@@ -180,3 +180,16 @@ fn cross_process_exclusion_and_exit_release() {
     drop(after_exit);
     assert_eq!(fs::read(path).unwrap(), contents);
 }
+
+/// A forked child holds a copy of the descriptor (the same open file description, so the same lock) until it execs; the
+/// lock must go with the guard anyway, or a process that forks at the wrong moment would keep the data root "owned".
+#[cfg(unix)]
+#[test]
+fn dropping_the_guard_releases_the_lock_even_while_a_copy_of_the_descriptor_lives() {
+    let root = root();
+    let guard = Ownership::try_acquire(&root).unwrap().unwrap();
+    let copy = guard._file.try_clone().unwrap(); // what fork() leaves in a child until exec
+    drop(guard);
+    assert!(Ownership::try_acquire(&root).unwrap().is_some(), "a leftover copy kept the lock");
+    drop(copy);
+}
