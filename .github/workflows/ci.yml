@@ -13,8 +13,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Linux x64 is a supported platform next to Windows. This job grows with the port: each suite joins it once it
+  # passes on Linux.
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/aether-worktrees -> target
+
+      - name: cargo test (aether-worktrees)
+        run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
+
   test:
-    # The app and several tests are Windows-specific (UNC paths, reparse points, 8.3 aliases).
+    # Several tests are Windows-specific (UNC paths, reparse points, 8.3 aliases).
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
