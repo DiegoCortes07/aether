@@ -339,3 +339,14 @@ fn the_real_404_and_409_bodies_never_surface_other_project_names() {
         assert!(!failure.message().contains("SECRET-OTHER"), "{failure:?}");
     }
 }
+
+#[test]
+fn engram_url_from_env_accepts_only_literal_loopback() {
+    let d = DEFAULT_BASE;
+    assert_eq!(base_from_env(None), d);
+    assert_eq!(base_from_env(Some("http://127.0.0.1:8123".into())), "http://127.0.0.1:8123");
+    assert_eq!(base_from_env(Some("http://127.0.0.1:8123/".into())), "http://127.0.0.1:8123");
+    for bad in ["http://localhost:8123", "http://example.com:8123", "http://user@127.0.0.1:8123", "http://127.0.0.1:8123/x", "https://127.0.0.1:8123", "http://127.0.0.1", "", "http://127.0.0.1:80a"] {
+        assert_eq!(base_from_env(Some(bad.into())), d, "{bad}");
+    }
+}

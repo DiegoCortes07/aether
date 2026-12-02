@@ -2086,10 +2086,11 @@ fn planet_note(arg: &str) -> String {
     super::universe::toggle(arg).unwrap_or_else(|refusal| refusal)
 }
 
-/// The real credential store; under test it refuses, so no test can reach the user's credentials by forgetting a fake.
+/// The real credential store, with `DEEPSEEK_API_KEY` read only when it holds no key (never saved); under test it
+/// refuses, so no test can reach the user's credentials by forgetting a fake.
 #[cfg(not(test))]
 fn default_store() -> Box<dyn KeyStore> {
-    Box::new(deepseek_balance::OsKeyStore::deepseek())
+    Box::new(deepseek_balance::deepseek_with_env())
 }
 
 #[cfg(not(test))]
