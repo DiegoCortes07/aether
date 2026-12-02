@@ -1092,6 +1092,33 @@ fn the_launch_choice_is_a_card_with_a_row_per_fact_the_model_lit_and_the_confirm
     }
 }
 
+/// 2026-12-02: «el chat utiliza un espacio máximo, y en pantallas más grandes, no aprovecha ese espacio». AETHER's
+/// answers, its options and the launch choice card wrap at the panel's own width, however wide it is.
+#[test]
+fn on_a_wide_panel_the_answers_the_options_and_the_choice_card_use_the_whole_width() {
+    let words = |prefix: &str| (1..=120).map(|n| format!("{prefix}{n}")).collect::<Vec<_>>().join(" ");
+    let mut log = Log::default();
+    log.push(Entry::Aether { text: words("respuesta"), is_final: true });
+    let options: Vec<String> = (1..=3).map(|n| format!("opción{n} con bastante texto para leer")).collect();
+    log.push(Entry::Options { labels: options.clone(), pick: Pick::Open });
+    log.push(Entry::Choice(chosen(None, None, &words("tarea"))));
+    for width in [160, 240] {
+        let rows = plain(&window(&log, width, usize::MAX, 0));
+        let text = rows.join("\n");
+        let widest = |needle: &str| rows.iter().filter(|r| r.contains(needle)).map(|r| r.trim_end().chars().count()).max().unwrap_or(0);
+        // Buttons that would wrap at a fixed width of reading sit side by side.
+        assert!(rows.iter().any(|r| options.iter().all(|o| r.contains(o.as_str()))), "{text}");
+        for needle in ["respuesta", "tarea"] {
+            let used = widest(needle);
+            assert!(used > width - 20 && used <= width, "{needle} uses {used} of {width} columns\n{text}");
+        }
+        assert!(rows.iter().all(|r| r.chars().count() <= width), "{text}");
+    }
+    // An agent's last message in the detail panel keeps its width of reading.
+    let detail = super::markdown(&words("mensaje"), 240, super::Paper::flush(theme::CANVAS));
+    assert!(plain(&detail).iter().all(|r| r.trim_end().chars().count() <= 100), "{:?}", plain(&detail));
+}
+
 #[test]
 fn a_choice_without_profile_or_task_says_only_what_it_has_and_a_long_task_wraps_inside_the_card() {
     let mut log = Log::default();

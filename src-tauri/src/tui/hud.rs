@@ -340,7 +340,7 @@ pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memo
             if !right.is_empty() {
                 right.push(Span::raw("  "));
             }
-            right.push(Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), muted));
+            right.push(Span::styled(crate::version::VERSION, muted));
         }
         if !right.is_empty() {
             right.push(Span::raw(" "));

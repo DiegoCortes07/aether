@@ -146,7 +146,8 @@ const MUTED: Color = theme::MUTED;
 const MARGIN: usize = 1;
 /// Cells the body of an answer and a tool pill are indented: the width of AETHER's mark, which heads the first row.
 const INDENT: usize = 2;
-/// Widest line of prose: longer lines are hard to read, however wide the panel is.
+/// Widest line of an agent's message in the detail panel. AETHER's own chat has no such cap: its answers, options and
+/// cards wrap at the panel's width, so a wide screen is used whole.
 const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
 const USER_LABEL: &str = "tú";
@@ -801,14 +802,16 @@ pub(super) struct Paper {
     ground: Color,
     margin: usize,
     indent: usize,
+    /// The widest line of prose on it.
+    widest: usize,
 }
 
 impl Paper {
-    const CHAT: Paper = Paper { ground: NIGHT, margin: MARGIN, indent: INDENT };
+    const CHAT: Paper = Paper { ground: NIGHT, margin: MARGIN, indent: INDENT, widest: usize::MAX };
 
-    /// No margin and no indent, on `ground`.
+    /// No margin and no indent, on `ground`, at most `READ_MAX` wide.
     pub(super) const fn flush(ground: Color) -> Paper {
-        Paper { ground, margin: 0, indent: 0 }
+        Paper { ground, margin: 0, indent: 0, widest: READ_MAX }
     }
 
     fn base(self) -> Style {
@@ -1065,7 +1068,7 @@ fn accent_prose(lines: &mut [Line<'static>]) {
 /// `answer_body` on any `paper`: the same Markdown look for `inner` columns, on the paper's ground and behind its lead.
 /// The detail panel draws an agent's last message with it (`Paper::flush`), so an agent's words and AETHER's read alike.
 pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'static>> {
-    let room = inner.saturating_sub(paper.indent).clamp(1, READ_MAX);
+    let room = inner.saturating_sub(paper.indent).clamp(1, paper.widest);
     let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
     let base = || paper.base();
@@ -1300,10 +1303,10 @@ pub(super) fn effort_words(level: &str) -> &str {
 
 /// The «Elección de inicio» card: a lavender frame with one row per fact (agent, model with its effort, profile when
 /// there is one, task), the model lit, and on its lower edge that the start still waits for its confirmation. Long
-/// values wrap under their own column. As wide as it reads (`READ_MAX`), never wider than the panel.
+/// values wrap under their own column. As wide as the panel.
 fn choice_lines(c: &crate::aether::ChosenLaunch, inner: usize) -> Vec<Line<'static>> {
     let frame = base().fg(LAVENDER);
-    let width = inner.saturating_sub(INDENT).min(READ_MAX).max(CHOICE_LABEL + 8);
+    let width = inner.saturating_sub(INDENT).max(CHOICE_LABEL + 8);
     let room = width.saturating_sub(4 + CHOICE_LABEL).max(1);
     let model = match &c.effort { Some(e) => format!("{} · {}", c.model, effort_words(e)), None => c.model.clone() };
     let quoted = |text: &str| if text.is_empty() { "sin tarea".to_owned() } else { format!("«{text}»") };
@@ -1383,8 +1386,8 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         }
         Entry::Aether { text, is_final: false } => marked(AETHER_MARK, aether, muted, text, inner),
         Entry::Options { labels, pick } => {
-            // Under the answer they belong to: indented like its words and no wider than they are read.
-            let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).clamp(1, READ_MAX), NIGHT);
+            // Under the answer they belong to: indented like its words and as wide as they are.
+            let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
             if *pick == Pick::Open {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }

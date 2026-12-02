@@ -105,9 +105,18 @@ pub(super) struct Launch {
 const LAUNCH_NEXT_HINT: &str = "Enter sigue · Esc cancela";
 /// What the bottom border of a choice with agent tabs adds before its other keys.
 const TABS_HINT: &str = "←/→ agente · ";
-/// What heads the lines that say what the agent of a launch choice is for, and the most lines of them.
+/// What heads the lines that say what the agent of a launch choice is for, and the most lines of them (a longer one
+/// ends in «…» on its last line, as does one a short screen cuts: `purpose_cut`).
 const PURPOSE_LABEL: &str = "Para qué: ";
-const PURPOSE_LINES: usize = 2;
+const PURPOSE_LINES: usize = 8;
+
+/// `lines` of what the agent is for, the last one ending in «…» when `cut`: the reader sees the text goes on.
+fn purpose_cut(mut lines: Vec<String>, cut: bool, width: usize) -> Vec<String> {
+    if let Some(last) = lines.last_mut().filter(|_| cut) {
+        *last = clip(&format!("{} …", last.trim_end()), width.max(1));
+    }
+    lines
+}
 
 /// A line of what the agent is for: its label lit on the first one.
 fn purpose_line(line: &str) -> Line<'static> {
@@ -825,8 +834,10 @@ impl Picker {
         if step.launch.is_none() {
             return search.into_iter().collect();
         }
-        let purpose = (!self.purpose.is_empty()).then(|| wrap(&format!("{PURPOSE_LABEL}{}", self.purpose), width)).into_iter().flatten()
-            .take(PURPOSE_LINES).map(Head::Purpose);
+        let mut purpose = if self.purpose.is_empty() { Vec::new() } else { wrap(&format!("{PURPOSE_LABEL}{}", self.purpose), width) };
+        let cut = purpose.len() > PURPOSE_LINES;
+        purpose.truncate(PURPOSE_LINES);
+        let purpose = purpose_cut(purpose, cut, width).into_iter().map(Head::Purpose);
         let tabs = (!self.tabs.is_empty()).then_some([Head::Tabs, Head::Rule]).into_iter().flatten();
         let note = step.note.iter().flat_map(|text| wrap(text, width)).map(Head::Warn).take(HEAD_LINES);
         let groups = step.filter.iter().flat_map(|filter| 0..filter.lines(width)).map(Head::Groups);
@@ -969,6 +980,8 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     let longest = longest.max(picker.models.as_ref().map_or(0, |m| m.crumb.join(CRUMB).chars().count() + 2));
     // And the buttons of its filter in one line; past `MAX_WIDTH` they wrap.
     let longest = longest.max(picker.models.as_ref().and_then(|m| m.filter.as_ref()).map_or(0, |f| f.width() + 2));
+    // And what its agent is for, in as few lines as it can.
+    let longest = longest.max(if picker.purpose.is_empty() { 0 } else { PURPOSE_LABEL.chars().count() + picker.purpose.chars().count() + 2 });
     let base = body.width.min(BASE_WIDTH);
     let room = body.width.saturating_sub(4).max(base);
     let width = u16::try_from(longest).unwrap_or(MAX_WIDTH).clamp(base, MAX_WIDTH).min(room);
@@ -1072,6 +1085,7 @@ fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
     let width = usize::from(inner.width);
     let room = usize::from(inner.height).saturating_sub(picker.notice_lines(width).len() + 1);
     let mut head = picker.head_lines(width);
+    let mut cut = false;
     while head.len() > room {
         let drop = head.iter().position(|h| *h == Head::Split)
             .or_else(|| head.iter().rposition(|h| matches!(h, Head::Warn(_))))
@@ -1080,7 +1094,11 @@ fn head_in(picker: &Picker, area: Rect) -> Vec<Head> {
             .or_else(|| head.iter().position(|h| *h == Head::Rule))
             .or_else(|| head.iter().rposition(|h| matches!(h, Head::Purpose(_))))
             .unwrap_or(0);
-        head.remove(drop);
+        cut |= matches!(head.remove(drop), Head::Purpose(_));
+    }
+    // What the agent is for, cut by the screen, says so on its last line left.
+    if let Some(Head::Purpose(last)) = head.iter_mut().rfind(|h| matches!(h, Head::Purpose(_))).filter(|_| cut) {
+        *last = purpose_cut(vec![std::mem::take(last)], true, width).remove(0);
     }
     head
 }

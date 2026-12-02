@@ -1203,6 +1203,39 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
     assert!(!rows.join("\n").contains("Para qué"));
 }
 
+/// 2026-12-02: «la sección «para qué» se corta de forma abrupta porque el mensaje suele ser mucho más largo». A long
+/// purpose is drawn whole when the modal has room for it; one cut (too many lines, or a short screen) ends in «…» on its
+/// last line drawn, and the rows keep their room.
+#[test]
+fn a_long_purpose_is_drawn_whole_when_it_fits_and_ends_in_an_ellipsis_when_it_is_cut() {
+    let purpose = (1..=80).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
+    let p = Picker::for_launch(crate::aether::LaunchSelection { task: purpose.clone(), ..tabbed_view() });
+    let purpose_rows = |rows: &[String], area: Rect| {
+        let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
+        rows[usize::from(area.y) + 1..strip].iter().map(|r| r.replace('│', " ").trim().to_owned()).collect::<Vec<_>>()
+    };
+    for (w, h) in [(180, 50), (80, 24)] {
+        let (rows, _, area) = drawn(w, h, &p);
+        assert_only_inside(&rows, area);
+        let drawn_purpose = purpose_rows(&rows, area);
+        assert_eq!(drawn_purpose.join(" "), format!("Para qué: {purpose}"), "the whole purpose\n{}", rows.join("\n"));
+    }
+    // Cut by a short screen, or by more lines than a choice gives it.
+    let longer = (1..=160).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
+    let q = Picker::for_launch(crate::aether::LaunchSelection { task: longer, ..tabbed_view() });
+    for (w, h, p, last) in [(80, 13, &p, "paso80"), (180, 50, &q, "paso160"), (80, 24, &q, "paso160")] {
+        let (rows, _, area) = drawn(w, h, p);
+        assert_only_inside(&rows, area);
+        let text = rows.join("\n");
+        let drawn_purpose = purpose_rows(&rows, area);
+        assert!(drawn_purpose.len() >= 2, "{text}");
+        assert!(drawn_purpose.last().unwrap().ends_with('…'), "a cut purpose says so\n{text}");
+        assert!(drawn_purpose[..drawn_purpose.len() - 1].iter().all(|l| !l.contains('…')), "{text}");
+        assert!(!text.contains(last), "{text}");
+        assert!(text.contains("claude-sonnet-5-5"), "the rows keep their room\n{text}");
+    }
+}
+
 #[test]
 fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choice() {
     let mut p = Picker::for_launch(tabbed_view());

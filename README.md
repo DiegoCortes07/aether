@@ -120,6 +120,10 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin agent-radar-history -- --he
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
+### Versión
+
+La cabecera muestra arriba a la derecha `v<mayor>.<menor>.<parche>`. Mayor y menor salen de `src-tauri/Cargo.toml` y se suben a mano. El parche cuenta los commits posteriores al que inició el contador: `build.rs` ejecuta `git rev-list --count HEAD` y le resta `BASE_COMMITS` (`src-tauri/src/version/label.rs`). Cada commit nuevo lo sube en uno, sin editar nada. Sin git ni historial, la compilación usa la versión de `Cargo.toml`. Al subir mayor o menor, pon en `BASE_COMMITS` el recuento de ese commit para que el parche vuelva a 0.
+
 ---
 
 ## Pruebas y verificación

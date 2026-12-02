@@ -48,6 +48,7 @@ pub mod store;
 pub mod tailer;
 pub mod terminal;
 pub mod timeutil;
+pub mod version;
 pub mod transcript;
 mod tui;
 pub mod usage;
