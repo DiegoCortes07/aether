@@ -13,7 +13,7 @@ fn setup_prints_the_diagnosis_and_the_exact_commands_and_writes_nothing() {
     r.run("setup");
     let (title, body) = output(&r.last());
     assert_eq!(title, "Configuración de AETHER");
-    for needle in ["Herramienta", "Engram", "/provider", "/key deepseek", "/roots add", "aether setup"] { assert!(body.contains(needle), "{needle}\n{body}"); }
+    for needle in ["Herramienta", "Engram", "/provider", "/key deepseek", "Paso 2 · Proveedor", "aether setup"] { assert!(body.contains(needle), "{needle}\n{body}"); }
     assert_eq!(r.calls(), 0, "no model call");
     assert!(r.writes().is_empty());
     assert_eq!(Memory::open(&r.db).unwrap().audit_list(50).len(), before, "no audit row, nothing saved");

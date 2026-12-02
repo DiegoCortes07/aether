@@ -1,7 +1,8 @@
 # Guided setup (`aether setup`, `/setup`)
 
-One flow to get AETHER answering: it looks at the machine, saves the provider, helps with the key or the login, sets the working
-roots and, if you want, wires Claude Code to the radar. Every step asks before it writes, and a key is never written to a file
+One flow to get AETHER answering: it looks at the machine, saves the provider, helps with the key or the login and, if you want,
+wires Claude Code to the radar. It never asks about project folders: the working root is the `GitHub` folder inside your Documents
+folder (the real one, even when OneDrive moved it or Windows names it `Documentos`); `/roots` changes it afterwards. Every step asks before it writes, and a key is never written to a file
 of Aether.
 
 ```
@@ -17,23 +18,26 @@ raw-mode terminal, and a hidden key prompt plus a login that inherits the consol
 provider ready the chat shows one note suggesting `/setup` (a row `setup_offer_shown` in `radar_memory.db`; it is never shown
 again, and it never blocks quitting or the passive radar).
 
-## The six steps
+## The five steps
+
+Each step has a header (`Paso 2 de 5 · Proveedor ●●○○○`), the diagnosis is a table with `✓ listo`, `○ falta iniciar sesión` or `· no instalado`
+per tool, and every message starts with `✓` (done), `!` (needs your attention) or `·` (information). Colours (the TUI's palette) appear
+only on a terminal and never when `NO_COLOR` is set; piped output is plain text.
 
 | Step | What it does | What it writes |
 |---|---|---|
-| 1. Diagnosis | Looks for `claude`, `codex`, `opencode`, `agy`, `gentle-shell` and `gh` on `PATH` (and where each CLI installs itself), whether Claude and Codex have a session on disk, and whether Engram answers on `127.0.0.1:7437`. It only checks that files exist and asks Engram's health URL: it starts nothing and opens no key. | Nothing |
-| 2. Provider | Lists the seven engines (`auto`, `claude`, `openai`, `deepseek`, `agy`, `anthropic-api`, `openai-api`) with *listo*, *necesita login*, *necesita clave* or *falta la CLI*. Saves the choice; optionally the model and the effort, validated like `/model` and `/effort`. Enter keeps the current provider. | The `engine` row of `radar_memory.db` plus an `engine_settings` audit row (only when something changes) |
-| 3. Key or login | **CLI engines.** `claude`: prints the official instructions (run `claude` and use `/login`); AETHER never launches or reads that login. `openai` (Codex): shows the session state and, only after an explicit «sí» (default no), runs `codex login` in your terminal. **API engines** (`deepseek`, `anthropic-api`, `openai-api`): either save the key in the Windows Credential Manager (hidden input, checked with the same format rule as `/key`), or use the environment variable (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`): it tells you whether it is present in this process (never its value) and, if not, prints `[Environment]::SetEnvironmentVariable("NAME", "<tu-clave>", "User")` for you to run yourself. | Credential Manager entry (option 1 only) and an audit row `deepseek_key` / `anthropic_key` / `openai_key` whose payload is `set`, never the key. The environment option writes nothing. |
-| 4. Roots | Says whether `%USERPROFILE%\Documents\GitHub` exists and, after a «sí» (default no), creates it. Then offers to add other folders: each one passes the rules of `/roots add` (absolute, not a network or system folder, not your whole profile or a secrets folder) and asks once more. | The folder you agreed to create; `aether_roots` rows plus `aether_root_add` audit rows |
-| 5. Claude Code | Reads `$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`), reports how many of the 11 HTTP hooks (`http://127.0.0.1:47821/hooks/claude`) and whether a `statusLine` are there, shows the exact block it would merge and asks (default no). | After your «sí»: a backup, then the merged `settings.json` (below) |
-| 6. Summary | Active provider (with model and effort), roots and which agents are ready; offers to open AETHER. | Nothing |
+| 1. Entorno | Looks for `claude`, `codex`, `opencode`, `agy`, `gentle-shell` and `gh` on `PATH` (and where each CLI installs itself), whether Claude and Codex have a session on disk, and whether Engram answers on `127.0.0.1:7437`. It only checks that files exist and asks Engram's health URL: it starts nothing and opens no key. | Nothing |
+| 2. Proveedor | Lists the seven engines (`auto` is the recommended one, `claude`, `openai`, `deepseek`, `agy`, `anthropic-api`, `openai-api`) with an aligned badge: *listo*, *necesita login*, *necesita clave* or *falta la CLI*. Saves the choice; optionally the model and the effort, validated like `/model` and `/effort`. Enter keeps the current provider. | The `engine` row of `radar_memory.db` plus an `engine_settings` audit row (only when something changes) |
+| 3. Clave o inicio de sesión | **CLI engines.** `claude`: prints the official instructions (run `claude` and use `/login`); AETHER never launches or reads that login. `openai` (Codex): shows the session state and, only after an explicit «sí» (default no), runs `codex login` in your terminal. **API engines** (`deepseek`, `anthropic-api`, `openai-api`): either save the key in the Windows Credential Manager (hidden input, checked with the same format rule as `/key`), or use the environment variable (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`): it tells you whether it is present in this process (never its value) and, if not, prints `[Environment]::SetEnvironmentVariable("NAME", "<tu-clave>", "User")` for you to run yourself. | Credential Manager entry (option 1 only) and an audit row `deepseek_key` / `anthropic_key` / `openai_key` whose payload is `set`, never the key. The environment option writes nothing. |
+| 4. Claude Code | Reads `$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`), reports how many of the 11 HTTP hooks (`http://127.0.0.1:47821/hooks/claude`) and whether a `statusLine` are there, shows what it would add (the number of hooks and the `statusLine` command) and asks (default no). | After your «sí»: a backup, then the merged `settings.json` (below) |
+| 5. Resumen | A small card: active provider (with model and effort), which agents are ready, whether Claude Code is integrated and the projects folder (informational). Offers to open AETHER; on «no» it says to type `aether` later. | Nothing |
 
 ## What is never written
 
 - No key, token or login reaches a file of Aether, the database or an audit row. `codex login` and `claude` keep their own
   sessions; AETHER only checks that the file exists.
 - Nothing is changed in your shell profile or the registry: the environment-variable option only prints the command.
-- `settings.json` is the only file outside AETHER's own data the flow can write, and only in step 5.
+- `settings.json` is the only file outside AETHER's own data the flow can write, and only in step 4.
 
 ## The Claude Code merge
 
@@ -61,5 +65,5 @@ again, and it never blocks quitting or the passive radar).
 | The provider | `/provider <motor>` in the TUI (audited like any change) |
 | A key in the Credential Manager | Remove the entry from *Administrador de credenciales* → *Credenciales de Windows* (servicio `aether-radar`) |
 | An environment variable | `[Environment]::SetEnvironmentVariable("NAME", $null, "User")` in PowerShell |
-| A root | `/roots remove <ruta>` |
+| A root you added with `/roots add` | `/roots remove <ruta>` |
 | The first-run note | It is shown once; there is nothing to undo |

@@ -1,7 +1,8 @@
 //! The console front end of the guided setup (`aether-tui --setup`): line-based questions on stdin/stdout, and a key typed
 //! without echo through crossterm's raw mode. The flow itself is `crate::setup`.
-use crate::setup::{Aborted, Ask, Prompter};
+use crate::setup::{Aborted, Ask, Prompter, Tone};
 use crossterm::event::KeyEvent;
+use crossterm::style::{Attribute, Color, Print, SetAttribute, SetForegroundColor};
 use std::io::{self, BufRead, Write};
 
 /// What one key does to a line typed without echo.
@@ -54,14 +55,65 @@ pub(crate) fn read_hidden() -> io::Result<Option<String>> {
 
 type HiddenReader = Box<dyn FnMut() -> io::Result<Option<String>>>;
 
+/// The glyph every question starts with.
+const PROMPT: &str = "  ›";
+
+/// Colour only on a terminal, and never when `NO_COLOR` is set to something (https://no-color.org).
+pub(crate) fn color_enabled(is_terminal: bool, no_color: Option<std::ffi::OsString>) -> bool {
+    is_terminal && no_color.is_none_or(|v| v.is_empty())
+}
+
+/// The TUI's own palette (`tui::theme`), so the setup looks like the app it opens.
+fn palette(tone: Tone) -> Option<(Color, bool)> {
+    use crate::tui::theme;
+    let rgb = |c: ratatui::style::Color| match c { ratatui::style::Color::Rgb(r, g, b) => Color::Rgb { r, g, b }, _ => Color::Reset };
+    match tone {
+        Tone::Plain => None,
+        Tone::Title => Some((rgb(theme::LAVENDER), true)),
+        Tone::Step => Some((rgb(theme::CYAN), true)),
+        Tone::Ok => Some((rgb(theme::EMERALD), false)),
+        Tone::Warn => Some((rgb(theme::AMBER), false)),
+        Tone::Info => None,
+        Tone::Dim => Some((rgb(theme::MUTED), false)),
+        Tone::Command => Some((rgb(theme::CYAN), false)),
+    }
+}
+
 pub(crate) struct Console<R, W> {
     pub(crate) input: R,
     pub(crate) out: W,
     hidden: HiddenReader,
+    color: bool,
 }
 
 impl<R: BufRead, W: Write> Console<R, W> {
-    pub(crate) fn new(input: R, out: W, hidden: HiddenReader) -> Self { Self { input, out, hidden } }
+    /// Plain text; `with_color` turns the palette on.
+    pub(crate) fn new(input: R, out: W, hidden: HiddenReader) -> Self { Self { input, out, hidden, color: false } }
+
+    pub(crate) fn with_color(mut self, color: bool) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Writes `text` and a line break, in the colour of `tone` when colour is on.
+    fn paint(&mut self, tone: Tone, text: &str, newline: bool) {
+        let end = if newline { "
+" } else { "" };
+        match palette(tone).filter(|_| self.color) {
+            Some((color, bold)) => {
+                let _ = crossterm::queue!(self.out, SetForegroundColor(color));
+                if bold { let _ = crossterm::queue!(self.out, SetAttribute(Attribute::Bold)); }
+                let _ = crossterm::queue!(self.out, Print(text), SetAttribute(Attribute::Reset), SetForegroundColor(Color::Reset), Print(end));
+            }
+            None => { let _ = write!(self.out, "{text}{end}"); }
+        }
+    }
+
+    /// The start of a question line: the glyph in the accent colour, then the text.
+    fn prompt(&mut self, text: &str) {
+        self.paint(Tone::Step, PROMPT, false);
+        let _ = write!(self.out, " {text}");
+    }
 
     /// One line of input without its line break; the end of input (Ctrl+Z, a closed pipe) is the user leaving.
     fn line(&mut self) -> Ask<String> {
@@ -75,42 +127,39 @@ impl<R: BufRead, W: Write> Console<R, W> {
 }
 
 impl<R: BufRead, W: Write> Prompter for Console<R, W> {
-    fn say(&mut self, text: &str) { let _ = writeln!(self.out, "{text}"); }
+    fn say(&mut self, text: &str) { self.paint(Tone::Plain, text, true); }
+
+    fn emit(&mut self, tone: Tone, text: &str) { self.paint(tone, text, true); }
 
     fn choice(&mut self, question: &str, options: &[String], default: usize) -> Ask<usize> {
-        let _ = writeln!(self.out, "{question}");
+        self.paint(Tone::Plain, question, true);
         for (i, option) in options.iter().enumerate() { let _ = writeln!(self.out, "  {}) {option}", i + 1); }
         loop {
-            let _ = write!(self.out, "Elige 1-{} [{}]: ", options.len(), default + 1);
+            self.prompt(&format!("Elige 1-{} [{}]: ", options.len(), default + 1));
             let answer = self.line()?;
             let answer = answer.trim();
             if answer.is_empty() { return Ok(default); }
             match answer.parse::<usize>() {
                 Ok(n) if (1..=options.len()).contains(&n) => return Ok(n - 1),
-                _ => self.say("Opción no válida."),
+                _ => self.emit(Tone::Warn, &format!("  ! Opción no válida; escribe un número del 1 al {}.", options.len())),
             }
         }
     }
 
     fn yes_no(&mut self, question: &str, default: bool) -> Ask<bool> {
         loop {
-            let _ = write!(self.out, "{question} ({}): ", if default { "S/n" } else { "s/N" });
+            self.prompt(&format!("{question} [{}] ", if default { "S/n" } else { "s/N" }));
             match self.line()?.trim().to_lowercase().as_str() {
                 "" => return Ok(default),
                 "s" | "si" | "sí" | "y" | "yes" => return Ok(true),
                 "n" | "no" => return Ok(false),
-                _ => self.say("Responde s o n."),
+                _ => self.emit(Tone::Warn, "  ! Responde s o n."),
             }
         }
     }
 
-    fn text(&mut self, question: &str) -> Ask<String> {
-        let _ = write!(self.out, "{question}: ");
-        self.line()
-    }
-
     fn hidden(&mut self, question: &str) -> Ask<String> {
-        let _ = write!(self.out, "{question}: ");
+        self.prompt(&format!("{question}: "));
         let _ = self.out.flush();
         let entered = (self.hidden)();
         let _ = writeln!(self.out);
@@ -140,7 +189,8 @@ pub(crate) fn main(_args: &[std::ffi::OsString]) -> i32 {
     };
     let env = crate::setup::Env::system();
     let outcome = {
-        let mut console = Console::new(io::stdin().lock(), io::stdout(), Box::new(read_hidden));
+        let color = color_enabled(io::stdout().is_terminal(), std::env::var_os("NO_COLOR"));
+        let mut console = Console::new(io::stdin().lock(), io::stdout(), Box::new(read_hidden)).with_color(color);
         crate::setup::run(&memory, &mut console, &env)
     };
     drop(memory);

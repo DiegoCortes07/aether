@@ -11,7 +11,7 @@ use std::sync::Mutex;
 const KEY: &str = "sk-test-0123456789abcdef";
 
 #[derive(Debug, Clone)]
-pub(crate) enum Reply { Choice(usize), Yes(bool), Text(String), Hidden(String) }
+pub(crate) enum Reply { Choice(usize), Yes(bool), Hidden(String) }
 
 /// Answers in order; an empty script is the user cancelling. Records every question, default and printed line.
 #[derive(Default)]
@@ -39,10 +39,6 @@ impl Prompter for Script {
         self.asked.push(q.to_owned());
         self.defaults.push(default.to_string());
         match self.replies.pop_front() { Some(Reply::Yes(b)) => Ok(b), Some(other) => panic!("{q}: {other:?}"), None => Err(Aborted) }
-    }
-    fn text(&mut self, q: &str) -> Ask<String> {
-        self.asked.push(q.to_owned());
-        match self.replies.pop_front() { Some(Reply::Text(t)) => Ok(t), Some(other) => panic!("{q}: {other:?}"), None => Err(Aborted) }
     }
     fn hidden(&mut self, q: &str) -> Ask<String> {
         self.asked.push(q.to_owned());
@@ -118,7 +114,7 @@ impl Fx {
                 logins.lock().unwrap().push(format!("{} {}", path.file_name().unwrap().to_string_lossy(), args.join(" ")));
                 result.lock().unwrap().clone()
             }),
-            home: Some(self.home()),
+            projects_root: Some(crate::aether::default_root_in(None, &self.home())),
             claude_settings: Some(self.settings()),
             statusline_script: self.script_file.clone(),
             hooks_template: include_str!("../../../docs/claude-code-hooks.json").to_owned(),
@@ -142,10 +138,11 @@ fn an_empty_machine_reports_everything_missing_in_a_table_with_every_row() {
     assert_eq!(names, ["claude", "codex", "opencode", "agy", "gentle-shell", "gh", "Engram"]);
     assert!(findings.iter().all(|f| !f.found));
     let table = diagnosis::render(&findings);
-    for name in names { assert!(table.contains(name), "{name}\n{table}"); }
-    assert!(table.contains("no encontrado"), "{table}");
+    for name in names { assert!(table.contains(name), "{name}
+{table}"); }
+    assert!(table.contains("· no instalado"), "{table}");
     assert!(table.contains("127.0.0.1:7437"), "{table}");
-    assert!(table.contains("no responde"), "{table}");
+    assert!(table.contains("· no responde"), "{table}");
 }
 
 #[test]
@@ -156,11 +153,28 @@ fn installed_tools_sessions_and_engram_are_told_apart() {
     fx.engram.store(true, Ordering::SeqCst);
     let findings = diagnosis::diagnose(&fx.env());
     let by = |n: &str| findings.iter().find(|f| f.name == n).unwrap();
-    assert!(by("claude").found && by("claude").detail.contains("sesión iniciada"), "{}", by("claude").detail);
-    assert!(by("codex").found && by("codex").detail.contains("sin sesión"), "{}", by("codex").detail);
+    assert!(by("claude").found && by("claude").status == "listo", "{}", by("claude").status);
+    assert!(by("codex").found && by("codex").status == "falta iniciar sesión", "{}", by("codex").status);
     assert!(by("opencode").found && by("gh").found);
     assert!(!by("agy").found && !by("gentle-shell").found);
-    assert!(by("Engram").found && by("Engram").detail.contains("responde"));
+    assert!(by("Engram").found && by("Engram").status == "responde");
+}
+
+#[test]
+fn the_diagnosis_is_an_aligned_table_with_an_icon_and_a_tone_per_row() {
+    let fx = Fx::new();
+    for cli in ["claude", "codex"] { fx.install(cli); }
+    fx.session("claude");
+    let lines = diagnosis::lines(&diagnosis::diagnose(&fx.env()));
+    let row = |name: &str| lines.iter().find(|(_, t)| t.trim_start().starts_with(name)).unwrap_or_else(|| panic!("{name}: {lines:?}")).clone();
+    assert_eq!(row("claude"), (Tone::Ok, "  claude         ✓ listo                 ".trim_end().to_owned()));
+    assert_eq!(row("codex"), (Tone::Warn, "  codex          ○ falta iniciar sesión  codex login".to_owned()));
+    assert_eq!(row("agy").0, Tone::Dim);
+    assert_eq!(row("Engram"), (Tone::Dim, "  Engram         · no responde           127.0.0.1:7437".to_owned()));
+    assert_eq!(lines[0].0, Tone::Dim, "the header is quiet");
+    let column = |t: &str| t.chars().position(|c| matches!(c, '✓' | '○' | '·')).unwrap();
+    let rows: Vec<usize> = lines[1..].iter().map(|(_, t)| column(t)).collect();
+    assert!(rows.iter().all(|c| *c == rows[0]), "the icons line up: {rows:?}");
 }
 
 // ---------------------------------------------------------------- provider status
@@ -258,7 +272,6 @@ fn the_menu_lists_the_seven_engines_with_their_state() {
         fn say(&mut self, t: &str) { self.0.say(t) }
         fn choice(&mut self, q: &str, o: &[String], d: usize) -> Ask<usize> { *self.1.borrow_mut() = o.to_vec(); self.0.choice(q, o, d) }
         fn yes_no(&mut self, q: &str, d: bool) -> Ask<bool> { self.0.yes_no(q, d) }
-        fn text(&mut self, q: &str) -> Ask<String> { self.0.text(q) }
         fn hidden(&mut self, q: &str) -> Ask<String> { self.0.hidden(q) }
     }
     provider::run(&m, &mut Spy(&mut p, &seen), &fx.env()).unwrap();
@@ -268,6 +281,10 @@ fn the_menu_lists_the_seven_engines_with_their_state() {
     assert!(options[1].contains("necesita login"), "{}", options[1]);
     assert!(options[3].contains("necesita clave"), "{}", options[3]);
     assert!(options[2].contains("falta la CLI"), "{}", options[2]);
+    assert!(options[0].contains("recomendado"), "{}", options[0]);
+    assert!(options[1].contains("○") && options[2].contains("·"), "{options:?}");
+    let column = |o: &str| o.chars().position(|c| matches!(c, '✓' | '○' | '·')).unwrap();
+    assert!(options.iter().all(|o| column(o) == column(&options[0])), "the badges line up: {options:?}");
 }
 
 #[test]
@@ -474,63 +491,6 @@ fn auto_and_agy_need_no_key_or_login() {
     }
 }
 
-// ---------------------------------------------------------------- roots
-
-fn default_root(fx: &Fx) -> PathBuf { fx.home().join("Documents").join("GitHub") }
-
-#[test]
-fn an_existing_default_root_is_reported_and_nothing_is_saved() {
-    let fx = Fx::new();
-    std::fs::create_dir_all(default_root(&fx)).unwrap();
-    let m = memory();
-    let mut p = Script::new(vec![no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert!(p.out().contains("Documents") && p.out().contains("existe"), "{}", p.out());
-    assert!(m.aether_roots().is_empty());
-}
-
-#[test]
-fn the_missing_default_root_is_created_only_on_an_explicit_yes() {
-    let fx = Fx::new();
-    let m = memory();
-    let mut p = Script::new(vec![no(), no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert!(!default_root(&fx).exists());
-    assert_eq!(p.defaults[0], "false");
-    let mut p = Script::new(vec![yes(), no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert!(default_root(&fx).is_dir());
-}
-
-#[test]
-fn another_root_is_validated_confirmed_and_saved_with_its_audit_row() {
-    let fx = Fx::new();
-    std::fs::create_dir_all(default_root(&fx)).unwrap();
-    let work = fx.root().join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    let m = memory();
-    let mut p = Script::new(vec![yes(), Reply::Text(work.to_string_lossy().into_owned()), yes(), no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert_eq!(m.aether_roots().len(), 1);
-    assert!(std::fs::canonicalize(&m.aether_roots()[0]).unwrap() == std::fs::canonicalize(&work).unwrap());
-    assert!(kinds(&m).contains(&"aether_root_add".to_owned()));
-}
-
-#[test]
-fn an_unacceptable_or_declined_root_saves_nothing() {
-    let fx = Fx::new();
-    std::fs::create_dir_all(default_root(&fx)).unwrap();
-    let work = fx.root().join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    let m = memory();
-    let mut p = Script::new(vec![yes(), Reply::Text("relativa\\carpeta".into()), no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert!(p.out().contains("la ruta debe ser absoluta"), "{}", p.out());
-    let mut p = Script::new(vec![yes(), Reply::Text(work.to_string_lossy().into_owned()), no(), no()]);
-    assert_eq!(roots::run(&m, &mut p, &fx.env()), Ok(()));
-    assert!(m.aether_roots().is_empty() && m.audit_list(10).is_empty());
-}
-
 // ---------------------------------------------------------------- Claude Code step
 
 fn write_settings(fx: &Fx, text: &str) {
@@ -555,7 +515,8 @@ fn no_file_means_a_new_one_with_no_backup() {
     let value = saved(&fx);
     assert_eq!(claude::inspect(&value, &serde_json::from_str(&fx.env().hooks_template).unwrap()), (11, 11, true, true));
     assert!(backups(&fx).is_empty());
-    assert!(p.out().contains(claude::HOOK_URL), "the block is shown before it is written: {}", p.out());
+    assert!(p.out().contains(claude::HOOK_URL) && p.out().contains("11 hooks HTTP") && p.out().contains("statusLine → node"), "what will be added is shown before it is written: {}", p.out());
+    assert!(p.out().lines().count() < 12 && !p.out().contains("\"PermissionRequest\""), "a summary, not the whole JSON: {}", p.out());
 }
 
 #[test]
@@ -698,30 +659,84 @@ fn the_hooks_template_is_the_wrappers_when_valid_else_the_embedded_one() {
 // ---------------------------------------------------------------- the whole flow
 
 #[test]
-fn a_full_run_walks_the_six_steps_and_offers_the_tui() {
+fn a_full_run_walks_the_five_steps_asks_nothing_about_folders_and_offers_the_tui() {
     let mut fx = Fx::new();
     fx.statusline();
     let m = memory();
-    // provider deepseek, no model; key from the environment option; create default root, add no other; merge Claude Code; open the TUI.
-    let mut p = Script::new(vec![Reply::Choice(3), no(), Reply::Choice(1), yes(), no(), yes(), yes()]);
+    // provider deepseek, no model; key from the environment option; merge Claude Code; open the TUI.
+    let mut p = Script::new(vec![Reply::Choice(3), no(), Reply::Choice(1), yes(), yes()]);
     assert_eq!(run(&m, &mut p, &fx.env()), Outcome::Done { open_tui: true });
     let out = p.out();
-    for needle in ["Paso 1", "Paso 2", "Paso 3", "Paso 4", "Paso 5", "Paso 6", "deepseek", "Documents"] { assert!(out.contains(needle), "{needle}\n{out}"); }
+    for needle in ["Paso 1 de 5 · Entorno", "Paso 2 de 5 · Proveedor", "Paso 3 de 5 · Clave o inicio de sesión", "Paso 4 de 5 · Claude Code", "Paso 5 de 5 · Resumen", "●○○○○", "●●●●●", "deepseek", "Proyectos"] {
+        assert!(out.contains(needle), "{needle}
+{out}");
+    }
+    for gone in ["Paso 6", "raíz", "Raíz", "carpeta"] { assert!(!out.contains(gone), "{gone}
+{out}"); }
+    assert!(p.asked.iter().all(|q| !q.contains("carpeta") && !q.contains("raíz")), "{:?}", p.asked);
     assert_eq!(m.engine_settings().engine, "deepseek");
+    assert!(m.aether_roots().is_empty(), "the flow never saves a root");
+    assert!(!fx.home().join("Documents").exists(), "the flow never creates a folder");
     assert!(fx.settings().is_file());
     assert_eq!(p.left(), 0);
 }
 
 #[test]
-fn the_summary_names_the_provider_the_roots_and_the_ready_agents() {
+fn each_step_has_a_header_with_progress_and_the_welcome_stays_within_72_columns() {
+    let fx = Fx::new();
+    let mut p = Script::new(vec![Reply::Choice(0), no(), no(), no()]);
+    run(&memory(), &mut p, &fx.env());
+    let out = p.out();
+    assert!(out.contains("AETHER") && out.contains("Ctrl+C"), "{out}");
+    assert!(out.contains("Paso 2 de 5 · Proveedor  ●●○○○"), "{out}");
+    assert!(out.lines().filter(|l| l.starts_with("Paso")).all(|l| l.chars().count() <= 72), "{out}");
+    assert!(out.lines().take(4).all(|l| l.chars().count() <= 72), "{out}");
+}
+
+#[test]
+fn messages_carry_their_tone_and_the_powershell_command_stands_alone() {
+    #[derive(Default)]
+    struct Tones(Vec<(Tone, String)>);
+    impl Prompter for Tones {
+        fn say(&mut self, t: &str) { self.0.push((Tone::Plain, t.to_owned())); }
+        fn emit(&mut self, tone: Tone, t: &str) { self.0.push((tone, t.to_owned())); }
+        fn choice(&mut self, _: &str, _: &[String], _: usize) -> Ask<usize> { Ok(1) }
+        fn yes_no(&mut self, _: &str, d: bool) -> Ask<bool> { Ok(d) }
+        fn hidden(&mut self, _: &str) -> Ask<String> { Err(Aborted) }
+    }
+    let fx = Fx::new();
+    let mut p = Tones::default();
+    auth::run(&memory(), &mut p, &fx.env(), "deepseek").unwrap();
+    assert!(p.0.iter().any(|(t, s)| *t == Tone::Warn && s.contains("DEEPSEEK_API_KEY no está definida")), "{:?}", p.0);
+    assert!(p.0.iter().any(|(t, s)| *t == Tone::Command && s == "    [Environment]::SetEnvironmentVariable(\"DEEPSEEK_API_KEY\", \"<tu-clave>\", \"User\")"), "{:?}", p.0);
+    assert!(p.0.iter().all(|(t, _)| *t != Tone::Ok), "nothing was saved: no success line");
+}
+
+#[test]
+fn the_summary_is_a_card_with_the_provider_the_agents_claude_code_and_the_projects_folder() {
+    let mut fx = Fx::new();
+    fx.statusline();
+    fx.install("agy");
+    let m = memory();
+    m.set_engine_settings(&EngineSettings { engine: "agy".into(), fallback: true }, 1).unwrap();
+    let lines = summary_lines(&m, &fx.env());
+    let text: Vec<&str> = lines.iter().map(|(_, t)| t.as_str()).collect();
+    assert!(text[0].contains("Todo listo"), "{text:?}");
+    for needle in ["Proveedor", "agy", "Agentes listos", "Claude Code", "pendiente", "Proyectos", "GitHub"] { assert!(text.iter().any(|t| t.contains(needle)), "{needle}
+{text:?}"); }
+    claude::run(&mut Script::new(vec![yes()]), &fx.env()).unwrap();
+    let after: Vec<String> = summary_lines(&m, &fx.env()).into_iter().map(|(_, t)| t).collect();
+    assert!(after.iter().any(|t| t.contains("Claude Code") && t.contains("✓ integrado")), "{after:?}");
+}
+
+#[test]
+fn the_summary_names_the_provider_and_the_ready_agents() {
     let fx = Fx::new();
     fx.install("agy");
     let m = memory();
     m.set_engine_settings(&EngineSettings { engine: "agy".into(), fallback: true }, 1).unwrap();
-    m.aether_add_root(&fx.root().join("work").to_string_lossy(), 2).unwrap();
     let text = summary(&m, &fx.env());
     assert!(text.contains("agy"), "{text}");
-    assert!(text.contains("work"), "{text}");
     assert!(text.contains("Agentes listos") && text.contains("agy"), "{text}");
 }
 
@@ -729,8 +744,9 @@ fn the_summary_names_the_provider_the_roots_and_the_ready_agents() {
 fn declining_the_tui_ends_with_done_false() {
     let fx = Fx::new();
     let m = memory();
-    let mut p = Script::new(vec![Reply::Choice(0), no(), no(), no(), no()]);
+    let mut p = Script::new(vec![Reply::Choice(0), no(), no(), no()]);
     assert_eq!(run(&m, &mut p, &fx.env()), Outcome::Done { open_tui: false });
+    assert!(p.out().contains("`aether`"), "a last line says how to come back: {}", p.out());
 }
 
 #[test]
@@ -749,5 +765,6 @@ fn cancelling_mid_run_keeps_what_was_confirmed_and_says_so() {
 fn the_panel_guidance_lists_the_diagnosis_and_the_exact_commands() {
     let fx = Fx::new();
     let text = guidance(&fx.env());
-    for needle in ["claude", "Engram", "/provider", "/key deepseek", "/roots add", "aether setup"] { assert!(text.contains(needle), "{needle}\n{text}"); }
+    for needle in ["claude", "Engram", "/provider", "/key deepseek", "aether setup", "Paso 1 · Entorno", "Paso 2 · Proveedor", "Paso 3 · Clave o inicio de sesión", "Paso 4 · Claude Code"] { assert!(text.contains(needle), "{needle}\n{text}"); }
+    for gone in ["/roots", "Raíces", "raíz"] { assert!(!text.contains(gone), "{gone}\n{text}"); }
 }

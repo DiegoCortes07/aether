@@ -11,7 +11,7 @@ npm install -g @diegocortes07/aether
 aether setup
 ```
 
-`aether setup` es el asistente de configuración inicial: diagnostica qué CLI y sesiones tienes, te deja elegir el proveedor de AETHER, guía el inicio de sesión o la clave (sin guardar secretos en archivos de Aether), prepara tu carpeta de trabajo y, solo si lo confirmas, añade los hooks de Claude Code con copia de seguridad previa. Detalles en [docs/aether-setup.md](docs/aether-setup.md).
+`aether setup` es el asistente de configuración inicial: diagnostica qué CLI y sesiones tienes, te deja elegir el proveedor de AETHER, guía el inicio de sesión o la clave (sin guardar secretos en archivos de Aether) y, solo si lo confirmas, añade los hooks de Claude Code con copia de seguridad previa. Detalles en [docs/aether-setup.md](docs/aether-setup.md).
 
 Después, `aether` abre la interfaz. Otros subcomandos: `aether stop` (detiene el observador compartido), `aether history <args>`, `aether worktrees <args>`, `aether --help` y `aether --version`.
 
@@ -62,7 +62,7 @@ Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `deepseek`, `ag
 
 ### 2. Prepara una carpeta de trabajo
 
-La raíz predeterminada es `%USERPROFILE%\Documents\GitHub`; `aether setup` ofrece crearla. `/roots` lista las raíces y dice si existen; `/roots add <ruta>` y `/roots remove <ruta>` las cambian con confirmación y quedan auditadas. Funcionan aunque aún no tengas ningún proveedor configurado.
+La raíz predeterminada es la carpeta `GitHub` dentro de tu carpeta Documentos (la real, aunque OneDrive la haya movido o tenga otro nombre); `aether setup` no pregunta por carpetas. `/roots` lista las raíces y dice si existen; `/roots add <ruta>` y `/roots remove <ruta>` las cambian con confirmación y quedan auditadas. Funcionan aunque aún no tengas ningún proveedor configurado.
 
 No se aceptan el perfil completo, carpetas del sistema como `Windows`, `Program Files` o `AppData`, carpetas de secretos como `.ssh`, `.aws`, `.claude` o `.gemini`, carpetas generales como `Documents`, `Desktop`, `Downloads` o `OneDrive*`, ni rutas de red/UNC. Elige una carpeta de proyectos más específica.
 

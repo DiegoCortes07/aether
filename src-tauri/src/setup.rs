@@ -1,4 +1,4 @@
-//! Guided setup (`aether-tui --setup`, `/setup`): diagnosis, provider, keys and logins, roots, Claude Code integration, summary.
+//! Guided setup (`aether-tui --setup`, `/setup`): diagnosis, provider, keys and logins, Claude Code integration, summary.
 //!
 //! UI-agnostic: every question goes through [`Prompter`] and every fact about the machine through [`Env`], so the flow is
 //! scripted in tests and the console (or any other front end) only supplies the two. Nothing here stores a secret in a
@@ -14,7 +14,7 @@ pub(crate) mod auth;
 pub(crate) mod claude;
 pub(crate) mod diagnosis;
 pub(crate) mod provider;
-pub(crate) mod roots;
+pub(crate) mod ui;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -24,16 +24,36 @@ pub(crate) struct Aborted;
 
 pub(crate) type Ask<T> = Result<T, Aborted>;
 
+/// What a printed line means; the front end decides how it looks (the console colours it, a test reads the plain text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Plain,
+    /// The name of the product in the welcome.
+    Title,
+    /// A step header.
+    Step,
+    /// Done (`✓`).
+    Ok,
+    /// Needs the user's attention (`!`, `○`).
+    Warn,
+    /// Information (`·`).
+    Info,
+    /// Quiet: hints, rules, things that are missing.
+    Dim,
+    /// Text to copy: a command, a block of JSON.
+    Command,
+}
+
 /// What the flow needs from a front end.
 pub(crate) trait Prompter {
     /// Prints text (may span lines).
     fn say(&mut self, text: &str);
+    /// Prints one line that means `tone`; without styling it is just `say`.
+    fn emit(&mut self, _tone: Tone, text: &str) { self.say(text); }
     /// One of `options` (index); `default` is what an empty answer picks.
     fn choice(&mut self, question: &str, options: &[String], default: usize) -> Ask<usize>;
     /// Yes or no; `default` is what an empty answer picks.
     fn yes_no(&mut self, question: &str, default: bool) -> Ask<bool>;
-    /// A visible line of text (a path).
-    fn text(&mut self, question: &str) -> Ask<String>;
     /// A line typed without echo (a key).
     fn hidden(&mut self, question: &str) -> Ask<String>;
 }
@@ -50,8 +70,8 @@ pub(crate) struct Env {
     pub keys: Box<dyn Fn(&str) -> Arc<dyn KeyStore>>,
     /// Runs an official login command with the terminal inherited; `Ok(true)` when it exited successfully.
     pub run_login: Box<dyn Fn(&Path, &[&str]) -> Result<bool, String>>,
-    /// The user's profile folder (`%USERPROFILE%`).
-    pub home: Option<PathBuf>,
+    /// The default working folder (`GitHub` inside the Documents folder), shown in the summary and never asked about.
+    pub projects_root: Option<PathBuf>,
     /// Claude Code's `settings.json`.
     pub claude_settings: Option<PathBuf>,
     /// `claude-statusline.mjs`, when there is a copy to point Claude Code at.
@@ -73,6 +93,7 @@ pub(crate) enum Outcome {
 const EMBEDDED_HOOKS: &str = include_str!("../../docs/claude-code-hooks.json");
 
 const CANCELLED: &str = "Configuración cancelada. Lo que ya confirmaste quedó guardado; lo demás no se tocó.";
+const COME_BACK: &str = "Cuando quieras, escribe `aether` en tu terminal para abrir la interfaz.";
 
 /// The status line script: `AETHER_STATUSLINE_SCRIPT` (set by the npm wrapper) when it names an existing absolute file, else the
 /// copy of the source checkout (`<repo>/scripts/claude-statusline.mjs`), else none.
@@ -112,7 +133,7 @@ impl Env {
     fn sandbox() -> Self {
         Self {
             host: Host::default(), var: Arc::new(|_| None), engram_up: Box::new(|| false), keys: Box::new(|_| Arc::new(NoStore)),
-            run_login: Box::new(|_, _| Err("sin ejecución en pruebas".into())), home: None, claude_settings: None, statusline_script: None,
+            run_login: Box::new(|_, _| Err("sin ejecución en pruebas".into())), projects_root: None, claude_settings: None, statusline_script: None,
             hooks_template: EMBEDDED_HOOKS.to_owned(), now_ms: 0,
         }
     }
@@ -140,68 +161,77 @@ impl Env {
             claude_settings: claude::settings_path(var("CLAUDE_CONFIG_DIR").as_deref(), home.as_deref()),
             statusline_script: statusline_script(&*var, &repo),
             hooks_template: hooks_template(&*var),
-            home,
+            projects_root: Some(PathBuf::from(crate::aether::default_root())),
             var,
             now_ms: crate::collector::now_ms(),
         }
     }
 }
 
-/// The six steps. A cancelled prompt ends the run; each step already saved what the user confirmed, atomically.
+/// The five steps. A cancelled prompt ends the run; each step already saved what the user confirmed, atomically.
 pub(crate) fn run(memory: &Memory, p: &mut dyn Prompter, env: &Env) -> Outcome {
     match flow(memory, p, env) {
         Ok(open_tui) => Outcome::Done { open_tui },
         Err(Aborted) => {
-            p.say(CANCELLED);
+            p.say("");
+            ui::warn(p, CANCELLED);
             Outcome::Aborted
         }
     }
 }
 
 fn flow(memory: &Memory, p: &mut dyn Prompter, env: &Env) -> Ask<bool> {
-    p.say("Asistente de configuración de AETHER. Ctrl+C lo cancela; nada se escribe sin tu confirmación.\n");
-    p.say("Paso 1 de 6 — Diagnóstico del entorno (solo lectura)");
-    p.say(&diagnosis::render(&diagnosis::diagnose(env)));
-    p.say("\nPaso 2 de 6 — Proveedor principal de AETHER");
+    ui::welcome(p);
+    ui::step(p, 1, "Reviso qué herramientas tienes instaladas (solo lectura).");
+    for (tone, line) in diagnosis::lines(&diagnosis::diagnose(env)) { p.emit(tone, &line); }
+    ui::step(p, 2, "Elige qué motor responde a AETHER; podrás cambiarlo con /provider.");
     let engine = provider::run(memory, p, env)?;
-    p.say("\nPaso 3 de 6 — Clave o inicio de sesión");
+    ui::step(p, 3, "Tu clave nunca se guarda en un archivo de AETHER.");
     auth::run(memory, p, env, &engine)?;
-    p.say("\nPaso 4 de 6 — Carpetas raíz de trabajo");
-    roots::run(memory, p, env)?;
-    p.say("\nPaso 5 de 6 — Integración opcional con Claude Code");
+    ui::step(p, 4, "Opcional: conecta Claude Code con AETHER (con copia de seguridad).");
     claude::run(p, env)?;
-    p.say("\nPaso 6 de 6 — Resumen");
-    p.say(&summary(memory, env));
-    p.yes_no("¿Abrir AETHER ahora?", true)
+    ui::step(p, 5, "Así queda tu configuración.");
+    for (tone, line) in summary_lines(memory, env) { p.emit(tone, &line); }
+    p.say("");
+    let open = p.yes_no("¿Abrir AETHER ahora?", true)?;
+    if !open { ui::info(p, COME_BACK); }
+    Ok(open)
 }
 
-/// The active provider, the roots and which agents are ready.
-pub(crate) fn summary(memory: &Memory, env: &Env) -> String {
+/// The closing card: the active provider, which agents are ready, the Claude Code integration and the projects folder.
+pub(crate) fn summary_lines(memory: &Memory, env: &Env) -> Vec<(Tone, String)> {
     let engine = memory.engine_settings().engine;
     let model = memory.engine_models().get(&engine).map(|m| format!(" · modelo {m}")).unwrap_or_default();
     let effort = memory.engine_efforts().get(&engine).map(|e| format!(" · esfuerzo {e}")).unwrap_or_default();
-    let state = provider::status(&engine, env).label();
-    let mut roots = memory.aether_roots();
-    if let Some(default) = roots::default_root(env).filter(|d| d.is_dir()) { roots.push(format!("{} (por defecto)", default.display())); }
+    let status = provider::status(&engine, env);
     let ready: Vec<&str> = provider::ENGINES.iter().copied().filter(|e| *e != "auto" && provider::status(e, env) == provider::Status::Ready).collect();
-    format!(
-        "Proveedor activo: {engine}{model}{effort} ({state})\nRaíces de trabajo: {}\nAgentes listos: {}",
-        if roots.is_empty() { "ninguna".to_owned() } else { roots.join(", ") },
-        if ready.is_empty() { "ninguno".to_owned() } else { ready.join(", ") },
-    )
+    let row = |label: &str, value: String| (Tone::Plain, format!("  │ {label:<15} {value}"));
+    let mut lines = vec![
+        if status == provider::Status::Ready { (Tone::Ok, "  ╭─ ✓ Todo listo ──────────────".to_owned()) } else { (Tone::Warn, "  ╭─ ! Casi listo ──────────────".to_owned()) },
+        row("Proveedor", format!("{engine}{model}{effort} · {}", status.label())),
+        row("Agentes listos", if ready.is_empty() { "ninguno".to_owned() } else { ready.join(", ") }),
+        row("Claude Code", claude::integration(env).label().to_owned()),
+    ];
+    if let Some(root) = &env.projects_root { lines.push(row("Proyectos", root.display().to_string())); }
+    lines.push((Tone::Dim, "  ╰─────────────────────────────".to_owned()));
+    lines
 }
 
-/// What `/setup` shows inside the TUI: the diagnosis and the exact commands of every step.
+/// The summary as plain text.
+#[cfg(test)]
+pub(crate) fn summary(memory: &Memory, env: &Env) -> String {
+    summary_lines(memory, env).into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n")
+}
+
+/// What `/setup` shows inside the TUI: the diagnosis and the exact commands of every step, named like the console flow.
 pub(crate) fn guidance(env: &Env) -> String {
     let states: Vec<String> = provider::ENGINES.iter().map(|e| format!("{e}: {}", provider::status(e, env).label())).collect();
     format!(
-        "{}\n\nProveedores: {}\n\n\
-         1. Proveedor: /provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort.\n\
-         2. Clave: /key deepseek, /key anthropic o /key openai (campo oculto, Administrador de credenciales); o la variable de entorno DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n\
-         3. Login: claude → ejecuta `claude` y usa /login; Codex → `codex login` en otra terminal.\n\
-         4. Raíces: /roots, /roots add <ruta>, /roots remove <ruta>.\n\
-         5. Claude Code (hooks y statusLine): lo hace el asistente con copia de seguridad.\n\n\
-         El asistente interactivo completo se abre desde una terminal con `aether setup` (o `aether-tui --setup`).",
+        "Paso 1 · Entorno\n{}\n\n\
+         Paso 2 · Proveedor\n  · /provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort.\n  · {}\n\n\
+         Paso 3 · Clave o inicio de sesión\n  · /key deepseek, /key anthropic o /key openai (campo oculto, Administrador de credenciales), o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n  · claude: ejecuta `claude` y usa /login. Codex: `codex login` en otra terminal.\n\n\
+         Paso 4 · Claude Code\n  · Hooks y statusLine, con copia de seguridad: lo hace el asistente.\n\n\
+         Paso 5 · Resumen\n  · El asistente interactivo completo se abre desde una terminal con `aether setup` (o `aether-tui --setup`).",
         diagnosis::render(&diagnosis::diagnose(env)),
         states.join(" · "),
     )

@@ -4,7 +4,7 @@
 //! or the user agrees), never removes, and a second run changes nothing. The step around it shows the block, asks, copies the
 //! file to `settings.json.aether-backup-<UTC time>` and writes through a temporary file, so an interruption leaves the original.
 //! `serde_json` here keeps no key order: the written file has its keys sorted (the backup keeps the original text).
-use super::{Ask, Env, Prompter};
+use super::{ui, Ask, Env, Prompter};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -183,64 +183,96 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
+/// Where the Claude Code integration stands, for the summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Integration { Integrated, Pending, Unknown }
+
+impl Integration {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Integrated => "✓ integrado",
+            Self::Pending => "○ pendiente (opcional)",
+            Self::Unknown => "· sin comprobar",
+        }
+    }
+}
+
+/// Whether merging the template would change `settings.json` (read only).
+pub(crate) fn integration(env: &Env) -> Integration {
+    let Some(path) = env.claude_settings.as_deref() else { return Integration::Unknown };
+    let current = match std::fs::read(path) {
+        Ok(bytes) => parse_settings(&String::from_utf8_lossy(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(_) => return Integration::Unknown,
+    };
+    let (Ok(current), Ok(template)) = (current, serde_json::from_str::<Value>(&env.hooks_template)) else { return Integration::Unknown };
+    let status_line = env.statusline_script.as_deref().map(status_line_value);
+    match plan(&current, &template, status_line.as_ref(), false) {
+        Ok(plan) if plan.changes_anything() => Integration::Pending,
+        Ok(_) => Integration::Integrated,
+        Err(_) => Integration::Unknown,
+    }
+}
+
 pub(crate) fn run(p: &mut dyn Prompter, env: &Env) -> Ask<()> {
     let Some(path) = env.claude_settings.clone() else {
-        p.say("No se pudo ubicar el settings.json de Claude Code (ni CLAUDE_CONFIG_DIR ni la carpeta de tu perfil); se omite este paso.");
+        ui::warn(p, "No se pudo ubicar el settings.json de Claude Code (ni CLAUDE_CONFIG_DIR ni la carpeta de tu perfil); se omite este paso.");
         return Ok(());
     };
     let original = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            p.say(&format!("No se pudo leer {} ({}). No se tocó.", path.display(), e.kind()));
+            ui::warn(p, &format!("No se pudo leer {} ({}). No se tocó.", path.display(), e.kind()));
             return Ok(());
         }
     };
     let current = match original.as_deref().map(String::from_utf8_lossy).map(|t| parse_settings(&t)).unwrap_or_else(|| Ok(json!({}))) {
         Ok(v) => v,
         Err(why) => {
-            p.say(&format!("{} {why}. No se tocó: corrígelo a mano y vuelve a ejecutar el asistente.", path.display()));
+            ui::warn(p, &format!("{} {why}. No se tocó: corrígelo a mano y vuelve a ejecutar el asistente.", path.display()));
             return Ok(());
         }
     };
     let template: Value = match serde_json::from_str(&env.hooks_template) {
         Ok(t) => t,
         Err(_) => {
-            p.say("La plantilla de hooks no es JSON válido; se omite este paso.");
+            ui::warn(p, "La plantilla de hooks no es JSON válido; se omite este paso.");
             return Ok(());
         }
     };
     let status_line = env.statusline_script.as_deref().map(status_line_value);
     let (present, total, has_line, our_line) = inspect(&current, &template);
-    p.say(&format!(
-        "Archivo: {}{}\nHooks HTTP de Aether ({HOOK_URL}): {present} de {total} presentes · statusLine: {}",
-        path.display(),
-        if original.is_some() { "" } else { " (no existe todavía)" },
+    ui::info(p, &format!("Archivo: {}{}", path.display(), if original.is_some() { "" } else { " (no existe todavía)" }));
+    ui::info(p, &format!(
+        "Hooks HTTP de Aether ({HOOK_URL}): {present} de {total} presentes · statusLine: {}",
         match (has_line, our_line) { (false, _) => "no hay", (true, true) => "es el de Aether", (true, false) => "hay uno distinto" },
     ));
     if status_line.is_none() {
-        p.say("No se encontró claude-statusline.mjs (define AETHER_STATUSLINE_SCRIPT o reinstala el paquete): el statusLine no se configura; solo se fusionan los hooks.");
+        ui::warn(p, "No se encontró claude-statusline.mjs: el statusLine no se configura (solo los hooks).");
     }
     let mut plan = match plan(&current, &template, status_line.as_ref(), false) {
         Ok(plan) => plan,
         Err(why) => {
-            p.say(&format!("No se tocó {}: {why}.", path.display()));
+            ui::warn(p, &format!("No se tocó {}: {why}.", path.display()));
             return Ok(());
         }
     };
     if plan.status_line == StatusLineChange::ForeignKept {
-        p.say("Ya tienes un statusLine propio; Aether no lo cambia sin tu permiso.");
+        ui::info(p, "Ya tienes un statusLine propio; Aether no lo cambia sin tu permiso.");
         if p.yes_no("¿Reemplazarlo por el de Aether?", false)? {
             plan = self::plan(&current, &template, status_line.as_ref(), true).expect("planned once already");
         }
     }
     if !plan.changes_anything() {
-        p.say("La integración con Claude Code ya está configurada: no hay nada que fusionar.");
+        ui::ok(p, "La integración con Claude Code ya está configurada: no hay nada que fusionar.");
         return Ok(());
     }
-    p.say(&format!("Se fusionará este bloque (no se borra ninguna clave ni hook tuyo):\n{}", pretty(&plan.additions)));
+    ui::info(p, "Se añadirá esto, sin borrar ninguna clave ni hook tuyo:");
+    if plan.hooks_added > 0 { ui::block(p, &format!("{} hooks HTTP → {HOOK_URL}", plan.hooks_added)); }
+    if let Some(line) = plan.additions.get("statusLine").and_then(|l| l.get("command")).and_then(Value::as_str) { ui::block(p, &format!("statusLine → {line}")); }
     if !p.yes_no(&format!("¿Aplicar el cambio a {}?", path.display()), false)? {
-        p.say("No se cambió nada.");
+        ui::info(p, "No se cambió nada.");
         return Ok(());
     }
     let mut note = String::new();
@@ -248,14 +280,14 @@ pub(crate) fn run(p: &mut dyn Prompter, env: &Env) -> Ask<()> {
         match back_up(&path, bytes, env.now_ms) {
             Ok(backup) => note = format!(" Copia de seguridad: {}.", backup.display()),
             Err(e) => {
-                p.say(&format!("No se pudo crear la copia de seguridad ({}); no se tocó {}.", e.kind(), path.display()));
+                ui::warn(p, &format!("No se pudo crear la copia de seguridad ({}); no se tocó {}.", e.kind(), path.display()));
                 return Ok(());
             }
         }
     }
     match write_atomically(&path, &format!("{}\n", pretty(&plan.merged))) {
-        Ok(()) => p.say(&format!("Claude Code configurado en {}.{note}", path.display())),
-        Err(e) => p.say(&format!("No se pudo escribir {} ({}); el archivo original sigue intacto.{note}", path.display(), e.kind())),
+        Ok(()) => ui::ok(p, &format!("Claude Code configurado en {}.{note}", path.display())),
+        Err(e) => ui::warn(p, &format!("No se pudo escribir {} ({}); el archivo original sigue intacto.{note}", path.display(), e.kind())),
     }
     Ok(())
 }

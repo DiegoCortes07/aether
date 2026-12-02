@@ -2,7 +2,7 @@
 //!
 //! The choice is saved with `Memory::set_engine_settings` and the model and effort with `set_engine_model` /
 //! `set_engine_effort`, the very calls `/provider`, `/model` and `/effort` end in, so the validation and the audit row are theirs.
-use super::{Ask, Env, Prompter};
+use super::{ui, Ask, Env, Prompter};
 use crate::assistant::availability::{CLI_MISSING, NO_SESSION};
 use crate::assistant::{api, engine, models};
 use crate::deepseek_balance::{EnvFallback, KeyStore};
@@ -22,6 +22,15 @@ impl Status {
             Self::NeedsKey => "necesita clave",
             Self::Missing => "falta la CLI",
             Self::NeedsSetup => "nada listo todavía",
+        }
+    }
+
+    /// `✓` ready, `○` the user can fix it, `·` not there.
+    pub(crate) fn icon(self) -> char {
+        match self {
+            Self::Ready => '✓',
+            Self::NeedsLogin | Self::NeedsKey => '○',
+            Self::Missing | Self::NeedsSetup => '·',
         }
     }
 }
@@ -70,19 +79,25 @@ pub(crate) fn none_ready(env: &Env) -> bool {
     !ENGINES.iter().any(|e| status(e, env) == Status::Ready)
 }
 
+/// One line of the provider menu: the engine, then its badge (icon and word) in a column of its own; `auto` is the recommended one.
+fn menu_row(engine: &str, status: Status) -> String {
+    let recommended = if engine == "auto" { "  recomendado" } else { "" };
+    format!("{engine:<14} {} {:<18}{recommended}", status.icon(), status.label()).trim_end().to_owned()
+}
+
 /// Asks and saves the engine, then optionally its model and effort. Returns the engine that is saved afterwards.
 pub(crate) fn run(memory: &Memory, p: &mut dyn Prompter, env: &Env) -> Ask<String> {
     let current = memory.engine_settings();
-    let options: Vec<String> = ENGINES.iter().map(|e| format!("{e:<14} {}", status(e, env).label())).collect();
+    let options: Vec<String> = ENGINES.iter().map(|e| menu_row(e, status(e, env))).collect();
     let default = ENGINES.iter().position(|e| *e == current.engine).unwrap_or(0);
     let engine = ENGINES[p.choice("¿Qué proveedor responde a AETHER?", &options, default)?];
     if engine == current.engine {
-        p.say(&format!("Se mantiene el proveedor «{engine}»."));
+        ui::info(p, &format!("Se mantiene el proveedor «{engine}»."));
     } else {
         match memory.set_engine_settings(&EngineSettings { engine: engine.to_owned(), fallback: current.fallback }, env.now_ms) {
-            Ok(()) => p.say(&format!("Proveedor guardado: «{engine}» (queda en el registro de auditoría).")),
+            Ok(()) => ui::ok(p, &format!("Proveedor guardado: «{engine}» (queda en el registro de auditoría).")),
             Err(e) => {
-                p.say(&format!("No se pudo guardar el proveedor: {e}."));
+                ui::warn(p, &format!("No se pudo guardar el proveedor: {e}."));
                 return Ok(current.engine);
             }
         }
@@ -94,24 +109,24 @@ pub(crate) fn run(memory: &Memory, p: &mut dyn Prompter, env: &Env) -> Ask<Strin
 fn model_and_effort(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {
     let names = models::names(engine);
     if names.is_empty() { return Ok(()); }
-    if !p.yes_no(&format!("¿Quieres elegir el modelo de {engine} ahora? (si no, se usa el predeterminado)"), false)? { return Ok(()); }
+    if !p.yes_no(&format!("¿Elegir el modelo de {engine} ahora? (si no, el predeterminado)"), false)? { return Ok(()); }
     let options: Vec<String> = names.iter().map(|n| format!("{n} ({})", models::display_name(engine, n).unwrap_or(n))).collect();
     let saved = memory.engine_models().get(engine).cloned();
     let default = saved.as_deref().and_then(|s| names.iter().position(|n| *n == s)).unwrap_or(0);
     let model = names[p.choice("Modelo", &options, default)?];
     if let Err(e) = memory.set_engine_model(engine, model, env.now_ms) {
-        p.say(&format!("No se pudo guardar el modelo: {e}."));
+        ui::warn(p, &format!("No se pudo guardar el modelo: {e}."));
         return Ok(());
     }
-    p.say(&format!("Modelo guardado: {model}."));
+    ui::ok(p, &format!("Modelo guardado: {model}."));
     let efforts = models::efforts_for(engine, model);
     if models::effort_is_in_model(engine) || efforts.is_empty() { return Ok(()); }
-    if !p.yes_no("¿Quieres elegir el esfuerzo de pensamiento ahora? (si no, se usa el predeterminado del modelo)", false)? { return Ok(()); }
+    if !p.yes_no("¿Elegir el esfuerzo de pensamiento ahora? (si no, el del modelo)", false)? { return Ok(()); }
     let default = models::default_effort(engine, model).and_then(|d| efforts.iter().position(|e| *e == d)).unwrap_or(0);
     let effort = efforts[p.choice("Esfuerzo", &efforts.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>(), default)?];
     match memory.set_engine_effort(engine, effort, env.now_ms) {
-        Ok(()) => p.say(&format!("Esfuerzo guardado: {effort}.")),
-        Err(e) => p.say(&format!("No se pudo guardar el esfuerzo: {e}.")),
+        Ok(()) => ui::ok(p, &format!("Esfuerzo guardado: {effort}.")),
+        Err(e) => ui::warn(p, &format!("No se pudo guardar el esfuerzo: {e}.")),
     }
     Ok(())
 }

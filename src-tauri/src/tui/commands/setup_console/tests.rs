@@ -52,23 +52,16 @@ fn yes_no_understands_spanish_and_english_and_defaults_on_an_empty_line() {
     assert!(shown(&c).contains("Responde s o n"), "{}", shown(&c));
     let mut c = console("");
     c.yes_no("¿Seguro?", true).unwrap_err();
-    assert!(shown(&c).contains("(S/n)"), "{}", shown(&c));
+    assert!(shown(&c).contains("[S/n]"), "{}", shown(&c));
     let mut c = console("\n");
     c.yes_no("¿Seguro?", false).unwrap();
-    assert!(shown(&c).contains("(s/N)"), "{}", shown(&c));
-}
-
-#[test]
-fn text_returns_the_line_without_its_line_break() {
-    assert_eq!(console("C:\\work\r\n").text("ruta"), Ok("C:\\work".to_owned()));
-    assert_eq!(console("\n").text("ruta"), Ok(String::new()));
+    assert!(shown(&c).contains("[s/N]"), "{}", shown(&c));
 }
 
 #[test]
 fn the_end_of_input_cancels_every_kind_of_question() {
     assert_eq!(console("").choice("q", &opts(), 0), Err(Aborted));
     assert_eq!(console("").yes_no("q", true), Err(Aborted));
-    assert_eq!(console("").text("q"), Err(Aborted));
 }
 
 #[test]
@@ -118,15 +111,80 @@ fn ctrl_c_cancels_escape_empties_and_releases_and_other_keys_are_ignored() {
 }
 
 #[test]
+fn prompts_share_one_glyph_and_show_the_default() {
+    let mut c = console("\n");
+    c.choice("¿Cuál?", &opts(), 1).unwrap();
+    assert!(shown(&c).contains("› Elige 1-3 [2]: "), "{}", shown(&c));
+    let mut c = console("\n");
+    c.yes_no("¿Seguro?", true).unwrap();
+    assert!(shown(&c).contains("› ¿Seguro? [S/n] "), "{}", shown(&c));
+    let mut c = console("");
+    c.hidden("Clave").unwrap();
+    assert!(shown(&c).contains("› Clave: ") && !shown(&c).contains("sk-test"), "{}", shown(&c));
+}
+
+#[test]
+fn color_is_for_a_terminal_without_no_color_only() {
+    use std::ffi::OsString;
+    assert!(color_enabled(true, None));
+    assert!(!color_enabled(false, None), "a pipe or a file gets plain text");
+    assert!(!color_enabled(true, Some(OsString::from("1"))), "NO_COLOR set");
+    assert!(color_enabled(true, Some(OsString::new())), "an empty NO_COLOR counts as unset");
+}
+
+#[test]
+fn tones_are_coloured_only_when_asked_and_the_text_is_the_same() {
+    use crate::setup::Tone;
+    let mut plain = console("");
+    plain.emit(Tone::Ok, "  ✓ listo");
+    assert_eq!(shown(&plain), "  ✓ listo\n");
+    let mut coloured = console("").with_color(true);
+    coloured.emit(Tone::Ok, "  ✓ listo");
+    coloured.emit(Tone::Plain, "sin color");
+    let out = shown(&coloured);
+    assert!(out.contains("\u{1b}[") && out.contains("  ✓ listo") && out.ends_with("sin color\n"), "{out:?}");
+    let stripped: String = {
+        let mut keep = String::new();
+        let mut chars = out.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' { for n in chars.by_ref() { if n.is_ascii_alphabetic() { break; } } } else { keep.push(ch); }
+        }
+        keep
+    };
+    assert_eq!(stripped, "  ✓ listo\nsin color\n");
+}
+
+#[test]
 fn the_whole_flow_runs_over_scripted_input() {
     let fx = Fx::new();
     let memory = crate::persistence::Memory::open_in_memory().unwrap();
-    // auto; no folder created; no other root; no Claude Code merge; do not open the TUI.
-    let mut c = console("1\nn\nn\nn\nn\n");
+    // auto; no Claude Code merge; do not open the TUI.
+    let mut c = console("1\nn\nn\n");
     assert_eq!(run(&memory, &mut c, &fx.env()), Outcome::Done { open_tui: false });
     let out = shown(&c);
-    for needle in ["Paso 1 de 6", "Paso 6 de 6", "Proveedor activo: auto", "¿Abrir AETHER ahora?"] { assert!(out.contains(needle), "{needle}\n{out}"); }
+    for needle in ["Paso 1 de 5", "Paso 5 de 5", "Proveedor", "auto", "¿Abrir AETHER ahora?", "[S/n]"] { assert!(out.contains(needle), "{needle}\n{out}"); }
+    assert!(!out.contains('\u{1b}'), "no colour in a test: {out:?}");
     assert!(!fx.settings().exists());
+}
+
+/// The plain text of one realistic run (shown to the user as a sample of the look): `cargo test --lib a_realistic_run -- --nocapture`.
+#[test]
+fn a_realistic_run_renders_as_a_cared_for_console_flow() {
+    let mut fx = Fx::new();
+    fx.statusline();
+    fx.install("claude");
+    fx.install("gh");
+    fx.install("codex");
+    fx.session("claude");
+    fx.engram.store(true, std::sync::atomic::Ordering::SeqCst);
+    let memory = crate::persistence::Memory::open_in_memory().unwrap();
+    // provider 2 (claude), no model, merge Claude Code, do not open the TUI.
+    let mut c = console("2\nn\ns\nn\n");
+    assert_eq!(run(&memory, &mut c, &fx.env()), Outcome::Done { open_tui: false });
+    let out = shown(&c).replace(&fx.root().to_string_lossy().into_owned(), "<tmp>");
+    println!("{out}");
+    for needle in ["AETHER", "✓ listo", "○ falta iniciar sesión", "· no instalado", "Todo listo", "Claude Code", "✓ integrado", "escribe `aether`"] { assert!(out.contains(needle), "{needle}\n{out}"); }
+    assert!(!out.contains("sk-"));
 }
 
 #[test]
