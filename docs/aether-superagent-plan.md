@@ -1,5 +1,7 @@
 # AETHER Superagente — motor propio, contexto rápido y web (plan)
 
+> **Documento histórico:** Plan de iteración redactado antes de la eliminación de la interfaz de escritorio (`ui/`). Consulta [README.md](../README.md) y [docs/aether-providers.md](aether-providers.md) para las capacidades actuales.
+
 Estado: v1.1 · 2026-11-05 · complementa `docs/aether-copilot-plan.md` (misiones) sin depender de él.
 Seguimiento: `odd/tasks/aether-superagent.md`.
 **Implementación actual:** T8a (I-01/I-05) verificada sobre el corpus local, con 20 pruebas focalizadas, umbrales cumplidos, 100 % de recuperación en los casos comprobados y tres mutaciones atrapadas/restauradas (§9.3). Corpus: `bee672c`; preservación de errores: `68e4f95`; R3: `369c74e` (279 líneas añadidas/9 borradas, código y pruebas con documentación). T8b en curso: extracción pura verificada localmente (commit `585cf68`, §9.4), almacén en validación e ingestión pendiente. T8c no iniciada: la Fase I aún no está cerrada. Los fallos y timeouts anteriores permanecen en el tracker como evidencia histórica.

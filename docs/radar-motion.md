@@ -1,5 +1,7 @@
 # Movimiento de Radar y anidación de sesiones
 
+> **Documento histórico:** Notas visuales y de pruebas del panel DOM de la aplicación de escritorio anterior (`ui/`), eliminada posteriormente (`odd/tasks/eliminar-ui-escritorio.md`).
+
 Radar actualiza el panel lateral de Hilo en el sitio. Las filas de agentes, las lámparas, las ventanas de cuota y los segmentos de reparto de Hoy conservan su identidad en el DOM mientras cambian el tiempo transcurrido, los porcentajes y las cuentas regresivas de reinicio. Las filas priorizan **te necesita**, luego **trabajando** y luego los proveedores inactivos; una breve animación de posición preserva la orientación cuando ese orden cambia. Las ventanas de cuota se identifican por proveedor y etiqueta de ventana, y los segmentos de Hoy por proveedor.
 
 ## Movimiento y desplazamiento

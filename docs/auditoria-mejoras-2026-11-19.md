@@ -1,5 +1,7 @@
 # Auditoría de mejoras de Aether
 
+> **Documento histórico:** Auditoría puntual del 2026-11-19 previa a la eliminación de la interfaz de escritorio (`ui/`) y a la migración completa a `aether-tui`.
+
 Fecha: 2026-11-19 · Rama: `aether/aether-auditoria-mejoras-6b4d6e` · Alcance: todo el repo, **solo lectura** (no se modificó código ni se hicieron commits; este documento es el único archivo añadido).
 
 ## 1. Cómo se hizo y qué valor tiene cada afirmación
@@ -41,7 +43,7 @@ Dejados como propuesta, no aplicados por ser una auditoría.
 | # | Cambio | Dónde | Conf. |
 |---|---|---|---|
 | Q1 | Añadir `hide_agent`, `unhide_agent`, `delete_agent`, `list_hidden_agents` a `generate_handler!` | `src-tauri/src/lib.rs:1084` (definiciones en `:427-449`) | V |
-| Q2 | `const SCRATCH = path.join(os.tmpdir(), 'aether-profile-ext-')` en lugar de `C:/Users/diego/Aether-test-temp` | `scripts/aether-profile-extension.test.cjs:4` | V |
+| Q2 | `const SCRATCH = path.join(os.tmpdir(), 'aether-profile-ext-')` en lugar de `C:/Users/<usuario>/Aether-test-temp` | `scripts/aether-profile-extension.test.cjs:4` | V |
 | Q3 | Ampliar el script de test: `node --test ui/*.test.cjs scripts/*.test.cjs scripts/*.test.mjs` (hacer Q2 antes) | `package.json:11` | V |
 | Q4 | Normalizar mayúsculas/espacios en el cierre de etiqueta: hoy solo neutraliza `</tag` exacto en minúsculas | `src-tauri/src/aether.rs:392` | V |
 | Q5 | Borrar los 12 `#[allow(dead_code)] // No production caller until the wiring in lib.rs` ya obsoletos (`lib.rs:536,848` los usan) y reexportar `DEFAULT_TIMEOUT` desde `exec.rs` | `verify/runtime.rs:23-197`, `verify/exec.rs:29` | V (parcial) |
@@ -64,8 +66,8 @@ Escalas: **Impacto** alto/medio/bajo · **Esfuerzo** S (<½ día) / M (1-3 días
 - **Propuesta:** Q1 + mostrar el fallo en la UI en vez de `console.error`; añadir un test que compare los `invoke('…')` del frontend con la lista del handler.
 
 #### TD-1 + TD-5 · Solo se ejecuta 1 de 5 grupos de tests JS; uno tiene una ruta de tu máquina — Conf. V
-- **Observado:** `package.json:11` es `node --test ui/*.test.cjs`; CI (`.github/workflows/ci.yml`) ejecuta `npm ci`, `cargo test`, `npm test` y nada más. Quedan fuera `scripts/aether-observer.test.cjs`, `aether-profile-extension.test.cjs`, `claude-statusline.test.mjs`, `smoke-app.test.mjs`. El segundo usa `C:/Users/diego/Aether-test-temp` (`:4`).
-- **Inferido:** esos archivos pueden estar rotos hoy sin que nada avise; al activarlos, el de `diego/` fallará en cualquier otra máquina.
+- **Observado:** `package.json:11` es `node --test ui/*.test.cjs`; CI (`.github/workflows/ci.yml`) ejecuta `npm ci`, `cargo test`, `npm test` y nada más. Quedan fuera `scripts/aether-observer.test.cjs`, `aether-profile-extension.test.cjs`, `claude-statusline.test.mjs`, `smoke-app.test.mjs`. El segundo usa `C:/Users/<usuario>/Aether-test-temp` (`:4`).
+- **Inferido:** esos archivos pueden estar rotos hoy sin que nada avise; al activarlos, el que fija una ruta de usuario local fallará en cualquier otra máquina.
 - **Impacto** alto · **Esfuerzo** S · **Riesgo** bajo (puede destapar fallos latentes: es el propósito).
 - **Propuesta:** Q2 → Q3, y un paso de CI para `test:smoke` o documentar por qué queda manual.
 

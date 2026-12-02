@@ -1,5 +1,7 @@
 # Prompt para Gentle Shell — implementar el Plan AETHER Superagente
 
+> **Documento histórico:** Prompt de delegación de una iteración anterior (previa a la eliminación de `ui/`). Se conserva como referencia con rutas anonimizadas.
+
 Pégalo completo como primer mensaje de la sesión. Está escrito para un agente que no ha visto esta conversación: no asume nada que no esté aquí o en los dos documentos que manda leer.
 
 ---
@@ -17,10 +19,10 @@ Idiomas: conversas con el usuario y escribes textos de interfaz **en español**;
 El usuario tiene archivos propios sin guardar en el checkout principal. **No trabajes ahí.** Crea un árbol de trabajo aparte:
 
 ```
-git -C C:\Users\diego\agent-radar worktree add C:\Users\diego\agent-radar-worktrees\aether-superagent -b feat/aether-superagent feat/deepseek-support
+git -C <RUTA_DEL_REPO> worktree add <WORKTREE_DIR>\aether-superagent -b feat/aether-superagent feat/deepseek-support
 ```
 
-Todo el trabajo ocurre en `C:\Users\diego\agent-radar-worktrees\aether-superagent`. La rama `feat/deepseek-support` ya contiene la Fase E terminada. La primera compilación de Rust en el árbol nuevo es larga; es normal.
+Todo el trabajo ocurre en `<WORKTREE_DIR>\aether-superagent`. La rama `feat/deepseek-support` ya contiene la Fase E terminada. La primera compilación de Rust en el árbol nuevo es larga; es normal.
 
 **Archivos del usuario que no existen en tu árbol y que no debes tocar nunca en el checkout principal:** `.atl/skill-registry.md`, `scripts/aether-preview.html`, `ui/aether-render.js`, `ui/aether.js` (tiene cambios suyos de `carryTransitions`), `ui/aether.test.cjs`, `docs/aether-copilot-plan.md`, `odd/tasks/aether-copilot.md`, `reports/`, `research_notes/`, `scripts/aether-backgrounds*.html`, `scripts/aether-ciudad-burlesca.html`, `ui/aether-transition.test.cjs`. Son de otra tarea del usuario. Como trabajas en un árbol separado, no deberías verlos; si por cualquier razón aparecen en tu `git status`, **no los añadas a un commit**.
 

@@ -1,7 +1,9 @@
 # AETHER — Hoja de ruta reenfocada
 
+> **Documento histórico:** Hoja de ruta anterior a la eliminación de la interfaz de escritorio (`odd/tasks/eliminar-ui-escritorio.md`). Las secciones sobre `ui/`, `tauri.conf.json` y residencia en bandeja del sistema (`tray`) no aplican a la TUI vigente (`aether-tui`); consulta [README.md](../README.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md).
+
 **Estado:** v1.0 · 2026-11-05 · pendiente de revisión por Gentle Shell
-**Ejecuta:** Gentle Shell con ODD · **Worktree:** `C:/Users/diego/agent-radar-worktrees/aether-superagent` (rama `feat/aether-superagent`, HEAD `bb2dd54`)
+**Ejecuta:** Gentle Shell con ODD · **Worktree:** `<WORKTREE_DIR>/aether-superagent` (rama `feat/aether-superagent`, HEAD `bb2dd54`)
 **Tracker (crear al empezar):** `odd/tasks/aether-refocused.md` · espejo Engram `odd/aether-refocused/tasks`
 **Origen:** auditoría `audit/aether-strategic-2026-11-05`. Sustituye el **orden** de `docs/aether-superagent-plan.md` y recorta partes de `docs/aether-copilot-plan.md` (§0.2). No borra IDs: quedan con estado y motivo.
 **Sin calendario:** el orden lo fijan dependencias y puertas. Los únicos números con unidad son umbrales técnicos.
@@ -36,7 +38,7 @@
 ### 0.3 Reglas de ejecución para Gentle Shell
 
 1. **Primer acto:** copiar este documento al worktree (`docs/aether-refocused-roadmap.md`), crear el tracker según ODD (Specs = §0.1 literal; Tasks = IDs de este documento; Log L1 = mensaje original del usuario) y su espejo Engram. Commit docs-only.
-2. **Solo el worktree.** Cada despacho a un worker lleva la ruta absoluta del worktree como precondición (en L46 un worker leyó el checkout principal). El checkout `C:/Users/diego/agent-radar` no se edita.
+2. **Solo el worktree.** Cada despacho a un worker lleva la ruta absoluta del worktree como precondición (en L46 un worker leyó el checkout principal). El checkout `<RUTA_DEL_REPO>` no se edita.
 3. **Orden estricto** Paso 0 → 3; dentro de un Paso, respetar `Depende`. Cada Paso termina en una **Puerta**.
 4. **Test primero** (RED observado → GREEN), una prueba por regla; mutación solo donde se protege algo irreversible o de seguridad. Cada tarea cierra con su línea `Risk:`. Las tareas con `Risk` numerado llevan **verificador independiente**; las demás, no.
 5. **Unidad de trabajo ≈ 400 líneas de autoría.** Si lo natural es mayor, excepción documentada en el commit; nunca separar test, docs y código.
@@ -124,7 +126,7 @@
 
 ---
 
-## Paso 1 — Residencia real en Windows («con y sin Diego»)
+## Paso 1 — Residencia real en Windows («con y sin el usuario»)
 
 **Objetivo.** Que Aether siga vivo con la ventana oculta, avise solo de lo crítico y, al volver, diga qué pasó.
 **Puerta 1.** Humo residente PASS en el exe compilado · toast verificado a mano una vez (captura en el tracker) · uso diario con 3 sesiones reales · exe de escritorio actualizado (§0.3, regla 10).

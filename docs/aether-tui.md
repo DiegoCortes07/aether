@@ -1,5 +1,7 @@
 # AETHER terminal: staged shared groundwork
 
+> **Nota de lectura:** Este archivo es el registro cronológico de ingeniería de la TUI (fases T5–T22). Algunas secciones tempranas (T6–T8) describen etapas intermedias cuando todavía existía la aplicación de escritorio o antes de conectar el chat de AETHER. Para el uso y la arquitectura vigentes consulta [README.md](../README.md), [docs/aether-tui-commands.md](aether-tui-commands.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md).
+
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
 service and its protocol). The later ones describe the standalone `aether-tui` client built on it (T7–T8): a
 **read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
@@ -887,6 +889,8 @@ ownership lock still allows a single observer per directory.
 
 ## Desktop takes the ownership guard (T6c4d1 / U13a; S1/S4)
 
+> **Histórico:** La aplicación de escritorio Tauri fue eliminada posteriormente (ver `odd/tasks/eliminar-ui-escritorio.md`). Hoy `aether-tui` es el único cliente.
+
 Desktop setup order: resolve `app_data_dir` (unchanged) → `DataRoot` → `observer::startup::decide`
 (`create_dir_all`, then `Ownership::try_acquire` on `observer.lock`) → open Memory at the same
 path → `observer::capture::start`. The guard lives in `AppState` and is dropped only after
@@ -1333,6 +1337,8 @@ Timing: the readiness deadline starts after the spawner returns, so the total bo
 Caller contract (T6c5c): `Running` and `AlreadyRunning` both mean "an observer for this root answers" and must be treated the same. `NotReady` may mean the lock is held by something without a pipe (e.g. an in-process owner): the caller decides through its own `Ownership` attempt.
 
 ## Desktop launches the observer (T6c5c1 / D5, D8; S1/S4)
+
+> **Histórico:** La aplicación de escritorio fue eliminada posteriormente; hoy `aether-tui` lanza o se une al observador.
 
 Desktop setup now plans startup with `observer::startup::plan(root, launcher, decide, opt_out)` instead of calling `decide`
 directly. The launcher (`startup::launch_real` = `launch::launch` with `ProcessSpawner`, `pipe_probe`, `SystemClock`,
@@ -2196,6 +2202,8 @@ Subagentes (sesiones hijas)», «140×44 · detalle · ficha de un subagente», 
 «100×32 · detalle · compacto (escribiendo a AETHER)».
 
 ## What the TUI shows today (T8e)
+
+> **Histórico (hito T8e):** Esta tabla refleja el estado temprano de la TUI antes de integrar el chat de AETHER, comandos `/` y gestión de terminales (ver secciones T16c y posteriores, y [README.md](../README.md)).
 
 Everything on screen comes from the observer's protocol (the terminal captures nothing, opens no Memory and runs no
 local usage producers); what is absent reads «sin lectura».

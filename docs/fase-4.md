@@ -1,5 +1,7 @@
 # AETHER — Paso 4: Chat contextual, recomendador y despacho supervisado
 
+> **Documento histórico:** Propuesta de especificación del Paso 4 redactada cuando existía `ui/`. Para el comportamiento vigente de despacho y worktrees consulta [docs/aether-dispatch.md](aether-dispatch.md) y [README.md](../README.md).
+
 **Estado:** propuesta de especificación · pendiente de aprobación e implementación.\
 **Ejecuta:** Gentle Shell con ODD, exclusivamente en el worktree autorizado de Aether.\
 **Tracker:** ampliar `odd/tasks/aether-refocused.md` con P4-1..P4-5 y su espejo Engram.\

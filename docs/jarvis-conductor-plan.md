@@ -1,5 +1,7 @@
 # Jarvis Supervisor Plan for Agent Radar (Informed by Agent Deck Conductor)
 
+> **Documento histórico:** Estudio y plan previo a la persistencia SQLite y a la migración a `aether-tui` (la interfaz de escritorio `ui/` fue eliminada en `odd/tasks/eliminar-ui-escritorio.md`). Consulta [README.md](../README.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md) para la arquitectura actual.
+
 ## 1. Verdict
 
 | Requirement | Feasibility | Status / Bottleneck | Recommended Phase |
@@ -37,13 +39,13 @@ Deliverable: An on-demand, read-only global snapshot query in the Assistant UI w
 
 | Claim | Status | Source & Citation |
 | :--- | :--- | :--- |
-| Radar stores events in an in-memory ring with capacity 5,000 | **VERIFIED** | [src-tauri/src/lib.rs:35](file:///C:/Users/diego/agent-radar/src-tauri/src/lib.rs#L35), `const RING_CAPACITY: usize = 5000;`, [src-tauri/src/store.rs](file:///C:/Users/diego/agent-radar/src-tauri/src/store.rs) |
-| Assistant context is capped at 40,000 characters and 150 events | **VERIFIED** | [src-tauri/src/assistant.rs:21-22](file:///C:/Users/diego/agent-radar/src-tauri/src/assistant.rs#L21-L22), `MAX_EVENTS = 150; MAX_CONTEXT_CHARS = 40_000;` |
-| `+N/-M` and modified labels are parsed from tool arguments, not filesystem diffs | **VERIFIED** | [src-tauri/src/agy_session.rs:323-355](file:///C:/Users/diego/agent-radar/src-tauri/src/agy_session.rs#L323-L355), [src-tauri/src/pi_session.rs:480-504](file:///C:/Users/diego/agent-radar/src-tauri/src/pi_session.rs#L480-L504), [src-tauri/src/adapters/claude.rs:135-161](file:///C:/Users/diego/agent-radar/src-tauri/src/adapters/claude.rs#L135-L161) |
-| AGY planner tool calls are emitted as request messages without completion verification | **VERIFIED** | [src-tauri/src/agy_session.rs:268-285](file:///C:/Users/diego/agent-radar/src-tauri/src/agy_session.rs#L268-L285) |
-| Native OpenCode watcher emits idle and user/assistant messages without tool/diff tracking | **VERIFIED** | [src-tauri/src/opencode_watcher.rs](file:///C:/Users/diego/agent-radar/src-tauri/src/opencode_watcher.rs) |
-| Assistant inference runs an isolated `agy` subprocess with tools stripped | **VERIFIED** | [src-tauri/src/assistant_agy.rs:18-35](file:///C:/Users/diego/agent-radar/src-tauri/src/assistant_agy.rs#L18-L35), `tools: []`, `excludeDefaultComponents: true` |
-| Terminal writes are guarded by alive state and runId/sessionId matching | **VERIFIED** | [src-tauri/src/terminal/host.rs:177-196](file:///C:/Users/diego/agent-radar/src-tauri/src/terminal/host.rs#L177-L196) |
+| Radar stores events in an in-memory ring with capacity 5,000 | **VERIFIED** | [src-tauri/src/lib.rs:35](../src-tauri/src/lib.rs), `const RING_CAPACITY: usize = 5000;`, [src-tauri/src/store.rs](../src-tauri/src/store.rs) |
+| Assistant context is capped at 40,000 characters and 150 events | **VERIFIED** | [src-tauri/src/assistant.rs:21-22](../src-tauri/src/assistant.rs), `MAX_EVENTS = 150; MAX_CONTEXT_CHARS = 40_000;` |
+| `+N/-M` and modified labels are parsed from tool arguments, not filesystem diffs | **VERIFIED** | [src-tauri/src/agy_session.rs:323-355](../src-tauri/src/agy_session.rs), [src-tauri/src/pi_session.rs:480-504](../src-tauri/src/pi_session.rs), [src-tauri/src/adapters/claude.rs:135-161](../src-tauri/src/adapters/claude.rs) |
+| AGY planner tool calls are emitted as request messages without completion verification | **VERIFIED** | [src-tauri/src/agy_session.rs:268-285](../src-tauri/src/agy_session.rs) |
+| Native OpenCode watcher emits idle and user/assistant messages without tool/diff tracking | **VERIFIED** | [src-tauri/src/opencode_watcher.rs](../src-tauri/src/opencode_watcher.rs) |
+| Assistant inference runs an isolated `agy` subprocess with tools stripped | **VERIFIED** | [src-tauri/src/assistant_agy.rs:18-35](../src-tauri/src/assistant_agy.rs), `tools: []`, `excludeDefaultComponents: true` |
+| Terminal writes are guarded by alive state and runId/sessionId matching | **VERIFIED** | [src-tauri/src/terminal/host.rs:177-196](../src-tauri/src/terminal/host.rs) |
 | Conductor sets `permissions.ask` for mutating agent-deck commands when configured | **VERIFIED** | `internal/session/conductor.go:55-80` (`ConductorSettings.PermissionAsk`, commit `2e897f2a62f6dd570628d2021a0994a3a7db1f4f`) |
 | Conductor watches all profile sessions including unparented ones via tmux discovery | **VERIFIED** | `cmd/agent-deck/conductor_cmd.go:120-165` (commit `2e897f2a62f6dd570628d2021a0994a3a7db1f4f`) |
 | Conductor heartbeat timer guarantees exactly-once inbox delivery without loss | **UNVERIFIED / UNKNOWN** | Pinned repo does not prove atomic transactions or idempotency across crashes; secondary docs claim "no completion missed". |
@@ -54,7 +56,7 @@ Deliverable: An on-demand, read-only global snapshot query in the Assistant UI w
 
 ## 4. Current Radar State and Constraints
 
-1. **In-Memory Volatility**: The core backend ([src-tauri/src/store.rs](file:///C:/Users/diego/agent-radar/src-tauri/src/store.rs)) stores up to 5,000 `AgentEvent` records in RAM. Closing the desktop window or restarting the machine resets all event history. The UI retains only a shallow `askHistory` (up to 30 items per card) in `localStorage`.
+1. **In-Memory Volatility**: The core backend ([src-tauri/src/store.rs](../src-tauri/src/store.rs)) stores up to 5,000 `AgentEvent` records in RAM. Closing the desktop window or restarting the machine resets all event history. The UI retains only a shallow `askHistory` (up to 30 items per card) in `localStorage`.
 2. **Provenance & Authorship Gap**:
    - `AgentEvent` has no provenance grade. Line deltas (`+N/-M`) reflect *requested tool arguments* (e.g., target content length in `edit_file` or `replace_file_content`), not disk diffs.
    - If an agent's edit command fails, errors, or is rejected by permissions, the event may still report the file path and line count under `touched_files_section`.
@@ -66,10 +68,10 @@ Deliverable: An on-demand, read-only global snapshot query in the Assistant UI w
    - **Codex**: Turn-level text and completion; no granular tool calls or delta tracking in passive watcher.
    - **OpenCode**: Idle status and message text only; no project directory or tool telemetry.
 4. **Context Composition Bottleneck**:
-   - [src-tauri/src/assistant.rs:591-615](file:///C:/Users/diego/agent-radar/src-tauri/src/assistant.rs#L591-L615) calculates context length in UTF-8 characters (`MAX_CONTEXT_CHARS = 40_000`), but providers enforce limits in bytes (`Limits.input_bytes = 64 KiB`) and tokens.
+   - [src-tauri/src/assistant.rs:591-615](../src-tauri/src/assistant.rs) calculates context length in UTF-8 characters (`MAX_CONTEXT_CHARS = 40_000`), but providers enforce limits in bytes (`Limits.input_bytes = 64 KiB`) and tokens.
    - `touched_files_section` is appended *after* event lines are budgeted, which can cause subtle context truncation if file lists are long.
 5. **ConPTY Terminal Execution Boundary**:
-   - Terminal host ([src-tauri/src/terminal/host.rs](file:///C:/Users/diego/agent-radar/src-tauri/src/terminal/host.rs)) writes raw bytes to the PTY stream. Sending `\n` or `\r` initiates stdin input, but provides no signal whether the underlying shell or agent completed, errored, or paused for confirmation.
+   - Terminal host ([src-tauri/src/terminal/host.rs](../src-tauri/src/terminal/host.rs)) writes raw bytes to the PTY stream. Sending `\n` or `\r` initiates stdin input, but provides no signal whether the underlying shell or agent completed, errored, or paused for confirmation.
    - Radar only controls terminals it spawned or attached to. External terminals cannot be inspected or controlled.
 
 ---

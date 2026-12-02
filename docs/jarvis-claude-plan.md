@@ -1,5 +1,7 @@
 # Jarvis Implementation Brief for Claude (Agent Radar / Aether)
 
+> **Documento histórico:** Especificación temprana de Jarvis para la interfaz de escritorio anterior (`ui/`), eliminada posteriormente (`odd/tasks/eliminar-ui-escritorio.md`). Consulta [README.md](../README.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md) para la implementación actual en `aether-tui`.
+
 ## Context & Human Authorizations
 
 The human user has explicitly approved the architecture and granted full authority for the following decisions:
@@ -169,7 +171,7 @@ Phase 1 (Global Context) ──► Phase 2 (SQLite Memory) ──► Phase 3 (Al
 ## Invariants & Preservation Checklist
 
 Claude must strictly observe these pre-existing UI and codebase contracts during implementation:
-- **Gentle Shell Identity**: Preserve `--gentle-rose` (`#d81b60` / `#ff2e88`), the blooming rose pixel-art sprite, and `GENTLE AI` branding in [ui/style.css](file:///C:/Users/diego/agent-radar/ui/style.css) and [ui/app.js](file:///C:/Users/diego/agent-radar/ui/app.js).
+- **Gentle Shell Identity**: Preserve `--gentle-rose` (`#d81b60` / `#ff2e88`), the blooming rose pixel-art sprite, and `GENTLE AI` branding in `ui/style.css` and `ui/app.js` (archivos de escritorio eliminados posteriormente).
 - **Child Session Quitar / Restaurar**: Maintain visibility-only hiding for inactive child sessions. Active/waiting subagents must never be hidden.
 - **Scroll & DOM Invariants**: Never force-scroll the reader's view on background events; keep `.sc-file` textContent as the clean file path for test compatibility.
 - **ConPTY Terminal Boundaries**: Do not attempt to inject into external unhosted processes; writes only apply to Radar-hosted terminals through `write_guarded`.

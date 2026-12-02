@@ -1,5 +1,7 @@
 # AETHER el Copiloto — Plan de producto, arquitectura e implementación
 
+> **Documento histórico:** Plan de producto redactado sobre la arquitectura anterior con Tauri 2 / WebView2 (`ui/`). La interfaz de escritorio fue eliminada (`odd/tasks/eliminar-ui-escritorio.md`); consulta [README.md](../README.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md) para el estado vigente en `aether-tui`.
+
 **Versión:** 1.1 — revisión de diseño aplicada (qué cambió y por qué: §14).
 **Ámbito:** Windows 10/11 · Rust + Tauri 2 · SQLite · WebView2
 **Documentos que este plan asume leídos:** `docs/ARCHITECTURE.md`, `docs/aether-design-plan.md`, `docs/adapters.md`, `odd/tasks/aether.md`, `odd/tasks/aether-observation.md`, `reports/Herramientas similares a Aether.md`.

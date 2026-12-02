@@ -1,5 +1,7 @@
 # Encargo: autonomía acotada de AETHER (v2)
 
+> **Documento histórico de encargo:** Especificación de trabajo de la autonomía acotada v2. Para el contrato vigente consulta [docs/aether-autonomy.md](aether-autonomy.md).
+
 > **v2, 2026-11-22.** Revisado contra el código. Cambios respecto de v1:
 > - El carril T2 (worktree fácil) queda fuera de este encargo (§11).
 > - Las líneas se cuentan como añadidas + borradas, no netas.

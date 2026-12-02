@@ -9,7 +9,7 @@ DeepSeek request diagnostics. It does not claim a measured provider cache hit or
 TTFT improvement. The oversized-builder fixture shrinks 32.8%; the first-turn
 fixture does not shrink.
 
-Worktree: `C:/Users/diego/aether-perf`; branch: `perf/context-cache-optimization`;
+Worktree: `<WORKTREE_DIR>/aether-perf`; branch: `perf/context-cache-optimization`;
 baseline: `b3b3fde`. References and measurements below describe audit commit
 `0ef8379`, not later `main` changes, unless marked **baseline**. The original
 worktree's uncommitted changes were excluded.

@@ -5,9 +5,9 @@ Implementation is committed on `feat/aether-engram-memory`, based on user-approv
 
 ## Worktree, authorization and commits
 
-Implementation worktree: `C:/Users/diego/agent-radar-worktrees/aether-engram-memory`.
+Implementation worktree: `<WORKTREE_DIR>/aether-engram-memory`.
 The principal checkout was not edited. All Cargo commands used `CARGO_BUILD_JOBS=3`.
-The human explicitly authorized disposable verification copies and tests only under the external exception `C:/Users/diego/AppData/Local/Temp/aether-engram-verification/`.
+The human explicitly authorized disposable verification copies and tests only under the external exception `%LOCALAPPDATA%/Temp/aether-engram-verification/`.
 
 | Commit | Work unit |
 | --- | --- |
@@ -74,7 +74,7 @@ The nested external temp path then made `assistant::lookups::tests::files_and_fo
 
 The human then explicitly granted the external scratch exception and a new bounded attempt. Fresh `mktemp` directory:
 
-`C:/Users/diego/AppData/Local/Temp/aether-engram-verification/run-N0phIsBz`
+`%LOCALAPPDATA%/Temp/aether-engram-verification/run-N0phIsBz`
 
 Candidate `91ff84a` and baseline `e5e1148` contain about 17 MiB of source each. No `.git`, build tree, forbidden private-material path or symlink was copied. Nested manifests and available capacity were validated before launch.
 

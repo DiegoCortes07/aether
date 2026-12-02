@@ -1,5 +1,7 @@
 # AETHER: plan de diseño de Jarvis como entidad global
 
+> **Documento histórico:** Plan de diseño inicial redactado cuando Aether tenía interfaz de escritorio (Canvas 2D y WebView2). La interfaz de escritorio fue eliminada (`odd/tasks/eliminar-ui-escritorio.md`); el producto vigente es la TUI en Rust (`aether-tui`), documentada en [README.md](../README.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md).
+
 Estado: decisiones del usuario incorporadas (ver §10); AETHER ya tiene implementación parcial. El agente se llama **AETHER**, igual que la app.
 Relacionado: `docs/jarvis-claude-plan.md` (fases 1-4, ya construidas), `docs/jarvis-conductor-plan.md` (estudio previo), `odd/tasks/jarvis-autonomy.md` (autonomía niveles 1-3, ya construida), `design/system.md` (identidad visual).
 
@@ -112,7 +114,7 @@ Lo que **no** se incluye, a propósito: una herramienta de "ejecuta este comando
 
 Hoy iniciar un agente solo se permite en carpetas donde ya hay una terminal de Radar. Para crear cosas "donde sea" sin abrir la puerta a todo el disco:
 
-- **Raíces de trabajo:** carpetas que defines hablando. La primera es **`C:\Users\diego\Documents\GitHub`** (D3), que Aether crea si no existe; puedes añadir más ("también guarda cosas en D:\dev"). Se guardan en la base local. Dentro de una raíz, Aether crea carpetas, inicializa repos y arranca agentes **sin pedir permiso** si el interruptor está activo.
+- **Raíces de trabajo:** carpetas que defines hablando. La primera es **`C:\Users\<usuario>\Documents\GitHub`** (D3), que Aether crea si no existe; puedes añadir más ("también guarda cosas en D:\dev"). Se guardan en la base local. Dentro de una raíz, Aether crea carpetas, inicializa repos y arranca agentes **sin pedir permiso** si el interruptor está activo.
 - **Fuera de una raíz:** Aether te dice la ruta completa y espera un "sí" en el chat (no en un prompt de agente). Nunca en la raíz de un disco, tu carpeta personal, `Windows`, `Program Files` ni `AppData`.
 - **Solo archivos nuevos:** crear no sobrescribe. Si el destino existe, Aether lo dice y propone otro nombre.
 
@@ -329,19 +331,18 @@ Verificación en cada fase: pruebas automáticas de Rust y de interfaz (como has
 
 ### 10.1 GitHub y la mudanza de proyectos
 
-Comprobado en tu equipo: `gh` 2.97 está instalado y con sesión iniciada como **DiegoCortes07** con permisos `repo`, `workflow`, `gist` y `read:org`. No tiene permiso de **borrar** repositorios, y así debe quedarse: Aether podrá crear, nunca borrar. Aether ejecuta la orden `gh`; no lee ni guarda tu token.
+Requisitos de GitHub CLI: `gh` instalado y con sesión iniciada (`gh auth status`) con permisos `repo`, `workflow`, `gist` y `read:org`. No tiene permiso de **borrar** repositorios, y así debe quedarse: Aether podrá crear, nunca borrar. Aether ejecuta la orden `gh`; no lee ni guarda tu token.
 
 Crear un repositorio remoto sigue este orden y siempre te muestra el resumen antes: nombre, privado o público (por defecto **privado**), carpeta local y si debe subir el contenido inicial. Subir código exige la frase de permiso máximo.
 
-Carpetas que hay hoy fuera de `Documents\GitHub`:
+Ejemplo de precauciones al reorganizar carpetas existentes fuera de `Documents\GitHub`:
 
-| Carpeta | Tipo | Cuidado al mover |
-|---|---|---|
-| `C:\Users\diego\agent-radar` | repositorio git (este proyecto) | Lo usa esta sesión, la app abierta y el host de terminales; Claude Code y el índice de código guardan su memoria por ruta. Se mueve **al final**, con Aether cerrada |
-| `C:\Users\diego\ProyectoIngSoftware2025-1` | repositorio git | Cerrar editores abiertos sobre él |
-| `...\OneDrive\Escritorio\Ayudantias - DSM` | carpeta sincronizada con OneDrive | Moverla fuera de OneDrive la quita de la nube; confirmar que es la que dices |
-| `...\Downloads\Desarrollo soluciones móviles -2026...` | descarga (parece un .zip extraído) | Probablemente no es un proyecto; confirmar |
-| `Desarrollo\AliPageStudio`, `IdeaProjects\*`, `Proyecto*`, `Pruebas-React` | proyectos sueltos | Sin tocar salvo que lo pidas |
+| Tipo de carpeta | Cuidado al mover |
+|---|---|
+| Repositorio activo de Aether (`C:\Users\<usuario>\<repo>`) | Cerrar Aether y el host de terminales antes de moverlo; las herramientas y cachés indexan por ruta |
+| Otros repositorios git locales | Cerrar editores y agentes activos sobre la carpeta |
+| Carpetas sincronizadas con OneDrive | Moverlas fuera de OneDrive las saca de la sincronización en la nube; confirmar siempre |
+| Descargas o carpetas de proyectos sueltos | No mover sin confirmación explícita |
 
 Primer paso sin riesgo: crear `Documents\GitHub` y registrarla como raíz de trabajo de Aether. Mover carpetas es un paso aparte, con tu confirmación una por una.
 

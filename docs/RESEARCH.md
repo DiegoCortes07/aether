@@ -1,5 +1,7 @@
 # Research notes
 
+> **Nota histórica:** Notas de investigación iniciales sobre observación de agentes; las referencias a apps de escritorio externas son comparativas y el cliente actual de Aether es la TUI (`aether-tui`).
+
 Findings come from web searches (Nov 2026) and are **not yet verified against the installed
 versions**. Items marked TODO must be checked on the real machine before building the adapter.
 
