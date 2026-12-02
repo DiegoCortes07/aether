@@ -43,7 +43,7 @@ La **Fase 2** completa la ejecución y verificación acotada de AETHER detrás d
 
 La función pura `aether::edit::check` es monotónica: nadie puede bajar de carril una propuesta ya escalada.
 
-`no_conversation` limita solo la edición in-place (T1) y `run_command`: necesitan un turno guardado para su checkpoint. Delegar (T3) no lo exige. Con un motor de API directa (que no guarda el turno) o en el escritorio (sin conversación), `dispatch_mission` propone la delegación igual, con tu confirmación; el handoff sale sin la sección de archivos leídos.
+`no_conversation` limita solo la edición in-place (T1) y `run_command`: necesitan un turno guardado para su checkpoint. Delegar (T3) no lo exige. Con un motor de API directa (que no guarda el turno), `dispatch_mission` propone la delegación igual, con tu confirmación; el handoff sale sin la sección de archivos leídos.
 
 ## Guardas de ruta y categorías
 
@@ -63,7 +63,7 @@ La función pura `aether::edit::check` es monotónica: nadie puede bajar de carr
   - dependencias y lockfiles (`Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `pyproject.toml`, `requirements*.txt`, `go.mod`, `go.sum`, `*.csproj`, `*.sln`);
   - CI, infra y despliegue (`.github/`, `Dockerfile*`, `docker-compose*`, `*.tf`, `*.yml`, `*.yaml`);
   - migraciones y esquema (`migrations/`, `migration/`, `*.sql`, `schema.prisma`, `schema.rb`);
-  - scripts de build y configuración (`build.rs`, `*.config.{js,ts,mjs,cjs}`, `.cargo/`, `rust-toolchain*`, `tauri.conf.json`, `src-tauri/capabilities/`);
+  - scripts de build y configuración (`build.rs`, `*.config.{js,ts,mjs,cjs}`, `.cargo/`, `rust-toolchain*`);
   - instrucciones de agentes (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`, `.cursor/`);
   - configuración de Git (`.gitattributes`, `.gitmodules`);
   - directorios de artefactos o dependencias (`vendor/`, `node_modules/`, `target/`, `dist/`, `build/`) y archivos generados (`@generated` o `DO NOT EDIT` en las primeras 5 líneas);
@@ -88,7 +88,7 @@ La función pura `aether::edit::check` es monotónica: nadie puede bajar de carr
 | `plan_mode` | `Refuse` | Modo plan activo (prevalece sobre `/edits`) |
 | `project_not_allowed` | `Refuse` | Proyecto fuera de raíces o proyectos conocidos |
 | `not_git` | `Refuse` | La carpeta no es un repositorio Git |
-| `no_conversation` | `Refuse` | Sin conversación activa (p. ej. escritorio) |
+| `no_conversation` | `Refuse` | Sin conversación activa |
 | `path`, `secret`, `binary`, `dirty_tree` | `Refuse` | Guardas de ruta, contenido o árbol del usuario |
 | `no_match`, `ambiguous_match`, `no_change`, `changed_since_proposal`, `diff_too_large` | `Refuse` | Errores de coincidencia o frescura de `edit_file` |
 

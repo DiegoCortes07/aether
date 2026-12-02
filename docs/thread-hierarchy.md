@@ -26,10 +26,7 @@ their existing behavior. This is an observation view, not a complete invocation 
 
 ## Checks
 
-Run `node --test ui/thread-tree.test.cjs` for the real app's mocked-DOM/Tauri public-interface
-checks: siblings, models, missing parents/IDs, source separation, folding, late roots,
-ordinary prompts/tools/text and child completion. This harness is not a browser or WebView;
-visual layout and native keyboard behavior still require manual acceptance.
+Run `node scripts/verify.mjs` for the repository checks. The current interface is `aether-tui`.
 
 ## Model and effort per call
 
@@ -76,4 +73,4 @@ Gentle Shell sessions and their observed child sessions use a decorative rose an
 
 Each window shows only `N% used · M% left`. A single extra line, `Will run out in ~X`, appears only when the
 current pace would exhaust the quota before it resets. OpenCode quota is switched off for now
-(`SHOW_OPENCODE_USAGE` in `ui/app.js`, `opencode_usage::ENABLED` in Rust); its code stays in place.
+(`opencode_usage::ENABLED` in Rust); its code stays in place.

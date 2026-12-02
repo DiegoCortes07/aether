@@ -6,13 +6,10 @@ The next decision is whether to optimize transport, context assembly or tool rou
 
 ## Read the latest turn
 
-The desktop exposes a read-only `aether_latency` command. Rust clients can call
-`Aether::latency()`. The result is `null` before the first admitted chat turn.
+Rust clients can call `Aether::latency()`. The result is `null` before the first admitted chat turn.
 Each Aether instance retains only its latest turn; no disk persistence or UI change.
 
-```javascript
-const timing = await window.__TAURI__.core.invoke('aether_latency');
-```
+The former desktop command has been removed with the desktop interface; these measurements are historical.
 
 | Field | Meaning |
 |---|---|

@@ -35,7 +35,7 @@ Public provider-boundary tests verify delivery of these instructions with real s
 
 ## Deterministic acceptance
 
-Run from the repository root with the existing Rust/Node toolchains and cached dependencies. On Windows, use an MSVC developer environment; select a separate `CARGO_TARGET_DIR` if the running desktop app locks the normal target.
+Run from the repository root with the existing Rust/Node toolchains and cached dependencies. On Windows, use an MSVC developer environment; select a separate `CARGO_TARGET_DIR` if a running process locks the normal target.
 
 ```sh
 cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib

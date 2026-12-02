@@ -1,6 +1,6 @@
 # Matriz de Perfiles de Gentle Shell para Delegación de AETHER
 
-Este documento define la taxonomía y la matriz de perfiles de **Gentle Shell** configurados en el sistema (`C:\Users\diego\AppData\Local\gentle-shell\config\gentle-ai\profiles.json`).
+Este documento define la taxonomía y la matriz de perfiles de **Gentle Shell** configurados en el sistema (`%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`).
 
 Está diseñado para que **AETHER** (el superagente/copiloto de Agent Radar) pueda consultar el estado de las cuotas/suscripciones restantes (`quota.rs` / balance de proveedores) y **seleccionar o delegar dinámicamente** tareas a Gentle Shell bajo el perfil más eficiente y seguro.
 
@@ -185,9 +185,9 @@ Cuando `recommend_agent` evalúa `gentle-shell`, cruza los proveedores de cada p
 El selector de inicio del chat de la TUI muestra para Gentle Shell el catálogo integrado de modelos de `antigravity-bridge` (`antigravity/gemini-4-neon`, `antigravity/gemini-4-neon-xhigh`, `antigravity/gemini-4-argon`, `antigravity/gemini-4-hydrogen`, `antigravity/gemini-4-hydrogen-xhigh`, `antigravity/gemini-3-8-flash`, `antigravity/gemini-pro-orchestrator-neon`, `antigravity/gemini-pro-orchestrator-g1-pro`) junto con los modelos de `claude-bridge`, `openai-codex` y `deepseek`. Radar no ejecuta `gentle-shell --list-models` porque ese flag arranca servicios antes de listar. Aether normaliza cualquier prefijo `antigravity-bridge/<modelo>` al ID de proveedor real `antigravity/<modelo>`. Esc cancela sin abrir nada.
 
 ### Ubicación de los Archivos de Configuración
-- **Archivo maestro:** `C:\Users\diego\AppData\Local\gentle-shell\config\gentle-ai\profiles.json`
-- **Settings del Orquestador:** `C:\Users\diego\.gentle-shell\agent\settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`).
-- **Subagentes y Jueces:** `C:\Users\diego\.gentle-shell\agent\subagents.json` (`model_profiles`).
+- **Archivo maestro:** `%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`
+- **Settings del Orquestador:** `%USERPROFILE%\.gentle-shell\agent\settings.json` (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`).
+- **Subagentes y Jueces:** `%USERPROFILE%\.gentle-shell\agent\subagents.json` (`model_profiles`).
 
 ### Cómo AETHER activa un perfil
 AETHER lanza Gentle Shell con un perfil **solo para esa terminal** y sin escribir ningún archivo global de Gentle Shell (ni `active` de `profiles.json`, ni `settings.json`, ni `subagents.json`, ni pins de repositorio). Lo hace en dos capas:

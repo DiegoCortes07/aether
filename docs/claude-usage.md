@@ -98,11 +98,9 @@ with an empty 200 response. Neither changes quota or connection state.
 
 ## Checks
 
-- `node --test ui/usage-status.test.cjs` (DOM/Tauri mock; no browser required)
 - `node --test scripts/claude-statusline.test.mjs`
-- `node --test ui/usage.test.cjs`
-- `cargo test --offline --manifest-path src-tauri/Cargo.toml claude_`
-- `cargo test --offline --manifest-path src-tauri/Cargo.toml`
+- `node scripts/verify.mjs full -- --lib claude_`
+- `node scripts/verify.mjs full`
 
 All test inputs are synthetic (OAuth tests use temp credential files and an injected HTTP
 function; the real endpoint and the real credentials file are never touched). No live quota or startup entitlement is claimed by

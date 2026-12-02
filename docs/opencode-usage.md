@@ -39,7 +39,7 @@ Other platforms currently report unavailable (the runner is Windows-only).
 Parser and public UI tests cover zero/missing/invalid data, initial/live updates,
 startup races, independent totals and replacement without duplicate model rows.
 Synthetic runner tests cover timeout, output caps and descendant cleanup. Rendered
-desktop appearance and live CLI compatibility remain unverified. Native request/reply
+The former desktop interface was removed; live CLI compatibility remains unverified. Native request/reply
 observation is separate: see [OpenCode activity](opencode-activity.md) and
 [agy activity](agy-activity.md). Antigravity cost and quota remain unavailable.
 

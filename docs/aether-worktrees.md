@@ -628,7 +628,7 @@ varios agentes o worktrees compilen a la vez y saturen la memoria.
 
 ## Herramientas en el chat de AETHER
 
-Desde el chat de AETHER (escritorio y TUI) se exponen las mismas operaciones sobre
+Desde el chat de AETHER (TUI `aether-tui`) se exponen las mismas operaciones sobre
 cualquier proyecto permitido (bajo una raíz de trabajo o visto en sesiones), invocando
 `aether-worktrees` directamente como biblioteca Rust:
 

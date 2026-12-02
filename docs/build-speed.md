@@ -139,7 +139,6 @@ es declarar su comprobación rápida (`pnpm run typecheck`), completa (`pnpm tes
   `aether::edit::integration_tests::advisory_a1_subdirectory_cwd_sees_parent_repo_ledger_and_live_agents_in_autonomy_status_line`.
 - **La ejecución de la suite (220 s)** no se analizó test a test (`cargo-nextest` no está instalado y el informe de
   tiempos de `cargo test` es inestable).
-- **Compilación release / Tauri de escritorio** (`scripts/build-desktop.ps1`): no se midió.
+- **Compilación release de la interfaz de escritorio anterior:** no se midió; esa interfaz fue eliminada.
 - **CI** no cambia de linker ni usa caché; solo recibe el perfil de depuración reducido.
-- **El checkout principal** tiene un `src-tauri/.cargo/config.toml` local sin versionar. Al integrar esta rama, git
-  se negará a sobrescribirlo: bórralo antes (su `jobs = 5` puede ir a `~/.cargo/config.toml`).
+- `src-tauri/.cargo/config.toml` está versionado.
