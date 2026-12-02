@@ -142,11 +142,18 @@ test('release workflow: only v* tags and manual dispatch; publish is gated and o
   assert.match(on, /publish:[\s\S]*type: boolean[\s\S]*default: false/);
   assert.doesNotMatch(on, /pull_request/);
   assert.doesNotMatch(on, /branches/);
-  assert.match(y, /if: github\.event_name == 'workflow_dispatch' && inputs\.publish/);
+  assert.match(y, /if: github\.event_name == 'workflow_dispatch' && inputs\.publish && startsWith\(github\.ref, 'refs\/tags\/v'\)/);
   assert.match(y, /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/);
-  assert.match(y, /id-token: write/);
-  const first = y.indexOf('npm publish npm/aether-win32-x64');
-  const second = y.indexOf('npm publish npm/aether ', first);
+  // Write permissions live only in the job that needs them: build reads, release writes contents, publish mints the id token.
+  const job = (name) => { const at = y.indexOf(`\n  ${name}:\n`); const next = y.slice(at + 1).search(/\n  [a-z-]+:\n/); return y.slice(at, next < 0 ? undefined : at + 1 + next); };
+  assert.doesNotMatch(job('build'), /: write/);
+  assert.doesNotMatch(job('build'), /npm publish/);
+  assert.match(job('github-release'), /contents: write/);
+  assert.doesNotMatch(job('github-release'), /id-token/);
+  assert.match(job('publish'), /id-token: write/);
+  assert.doesNotMatch(job('publish'), /contents: write/);
+  const first = y.indexOf('npm publish dist/pack/diegocortes07-aether-win32-x64-');
+  const second = y.indexOf('npm publish dist/pack/diegocortes07-aether-[0-9]', first);
   assert.ok(first > 0 && second > first, 'binary package is published first');
   assert.match(y, /--provenance --access public/);
   assert.match(y, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
