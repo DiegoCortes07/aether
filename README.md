@@ -1,10 +1,58 @@
 # Aether
 
-Aether es un centro de mando local para observar, coordinar y ejecutar agentes de programación con IA desde una interfaz de terminal (TUI) en Windows. Admite Claude Code, OpenAI Codex CLI, OpenCode, Antigravity CLI (`agy`) y Gentle Shell. Su asistente integrado se llama AETHER.
+Aether es un centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA desde un único panel. Supervisa sesiones, cuotas, terminales alojadas y *worktrees* de Git para **Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Antigravity CLI (`agy`)** y **Gentle Shell**, e incluye un asistente integrado llamado **AETHER**.
 
-## Instalación rápida (npm)
+Actualmente funciona de forma nativa en **Windows (x64)**; el soporte nativo para **Linux (x64)** está en desarrollo activo.
 
-Necesitas Windows 10 u 11 de 64 bits y Node.js 18 o posterior. No hace falta Rust, Cargo ni Visual Studio C++ Build Tools: el paquete trae los ejecutables ya compilados.
+## Instalación según tu sistema operativo
+
+### Windows (10 u 11, 64 bits)
+
+Hoy la forma real de instalar y usar Aether en Windows es **compilando desde el código fuente**. El paquete global de `npm` (`@diegocortes07/aether`) ya está preparado en el repositorio, pero todavía **no se ha publicado** ninguna versión etiquetada (`v*`) en el registro público de npm.
+
+#### Opción 1: Desde el código fuente (disponible ahora)
+
+Necesitas Windows 10 u 11 de 64 bits y estas herramientas:
+
+- Rust y Cargo con `rust-lld.exe` en el toolchain: el proyecto usa la edición 2021 y se ha probado con `rustc 1.99.1`.
+- Visual Studio C++ Build Tools, con MSVC y Windows SDK.
+- Git disponible en `PATH`.
+- Node.js 18 o posterior, necesario para `npm install`, las comprobaciones (`npm test`) y la barra de estado opcional de Claude.
+
+Opcionalmente instala las CLI de los agentes que quieras usar (`claude`, `codex`, `opencode`, `agy` o `gentle-shell`). Para crear repositorios en GitHub necesitas también GitHub CLI (`gh`).
+
+1. Abre PowerShell, clona el repositorio e instala las dependencias de Node.js:
+
+   ```powershell
+   git clone https://github.com/DiegoCortes07/aether.git aether
+   cd aether
+   npm install
+   ```
+
+2. Ejecuta el asistente de configuración inicial (recomendado la primera vez) o abre la TUI directamente:
+
+   ```powershell
+   # Asistente guiado de configuración inicial
+   cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --setup
+
+   # Abrir la interfaz TUI
+   cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui
+   ```
+
+   Como alternativa, ejecuta `cd src-tauri` y después `cargo run`: desde ese directorio Cargo usa `src-tauri/.cargo/config.toml`, que selecciona `rust-lld.exe` para `x86_64-pc-windows-msvc`.
+
+3. En la interfaz, pulsa `?` o `F1` para consultar la ayuda, escribe `/setup` para ver qué falta configurar y pulsa `q` para salir.
+
+Si prefieres generar los ejecutables `.exe` sueltos en `src-tauri/target/release/`, puedes compilar en modo *release* y, opcionalmente, probar el empaquetado local de `npm`:
+
+```powershell
+cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
+```
+
+#### Opción 2: Instalación rápida con `npm` (cuando se publique `v*`)
+
+Una vez publicada la primera versión etiquetada (`v*`), bastará con Windows 10 u 11 de 64 bits y Node.js 18 o posterior (sin Rust, Cargo ni Visual Studio C++ Build Tools, ya que `@diegocortes07/aether-win32-x64` incluirá los binarios compilados):
 
 ```powershell
 npm install -g @diegocortes07/aether
@@ -15,36 +63,22 @@ aether setup
 
 Después, `aether` abre la interfaz. Otros subcomandos: `aether stop` (detiene el observador compartido), `aether history <args>`, `aether worktrees <args>`, `aether --help` y `aether --version`.
 
-> El paquete se publica con la primera versión etiquetada (`v*`). Hasta entonces, usa la compilación desde el código fuente.
+### Linux (x64) — en desarrollo actualmente
 
-## Desarrollo desde el código fuente
+El soporte nativo para Linux está **en desarrollo activo en este momento** y todavía no está listo para instalarse ni ejecutarse en `main`:
 
-Para compilar Aether tú mismo necesitas Windows 10 u 11 de 64 bits y estas herramientas:
+- **Paquete `npm`:** el wrapper actual (`npm/aether/bin/aether.js`) solo admite `win32-x64` (`@diegocortes07/aether-win32-x64`). Si se ejecuta en Linux hoy, termina indicando que requiere Windows 64-bit.
+- **Compilación desde el código fuente:** la aplicación principal (`src-tauri`) aún depende de módulos y APIs de Windows (como el host de terminal, el observador, las rutas de datos y el almacén de credenciales), por lo que no compila ni funciona de forma completa en Linux todavía.
+- **Lo que sí funciona hoy en Linux:** únicamente el crate independiente de *worktrees* (`crates/aether-worktrees`) es portable actualmente:
 
-- Rust y Cargo con `rust-lld.exe` en el toolchain: el proyecto usa la edición 2021 y se ha probado con `rustc 1.99.1`.
-- Visual Studio C++ Build Tools, con MSVC y Windows SDK.
-- Git disponible en `PATH`.
-- Node.js 18 o posterior, necesario para las comprobaciones, `npm test` y la barra de estado opcional de Claude.
+  ```bash
+  git clone https://github.com/DiegoCortes07/aether.git aether
+  cd aether
+  cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
+  cargo test --manifest-path crates/aether-worktrees/Cargo.toml
+  ```
 
-Opcionalmente instala las CLI de los agentes que quieras usar (`claude`, `codex`, `opencode`, `agy` o `gentle-shell`). Para crear repositorios en GitHub necesitas también GitHub CLI (`gh`).
-
-1. Abre PowerShell. Sustituye `<URL_DEL_REPOSITORIO>` por la URL del repositorio y ejecuta:
-
-   ```powershell
-   git clone <URL_DEL_REPOSITORIO> aether
-   cd aether
-   npm install
-   ```
-
-2. Inicia la interfaz:
-
-   ```powershell
-   cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui
-   ```
-
-   Como alternativa, ejecuta `cd src-tauri` y después `cargo run`: desde ese directorio Cargo usa la configuración que selecciona `rust-lld.exe` para `x86_64-pc-windows-msvc`.
-
-3. En la interfaz, pulsa `?` o `F1` para consultar la ayuda y escribe `/setup` para ver qué falta configurar. El asistente interactivo completo se abre con `cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --setup`. Pulsa `q` para salir.
+Cuando el port a Linux (`@diegocortes07/aether-linux-x64`) quede integrado y se publique una versión etiquetada (`v*`), la instalación en Linux x64 usará el mismo flujo con `npm install -g @diegocortes07/aether` y `aether setup`.
 
 ## Configuración inicial
 
