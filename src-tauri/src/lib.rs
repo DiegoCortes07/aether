@@ -50,6 +50,7 @@ pub mod terminal;
 pub mod timeutil;
 pub mod version;
 pub mod transcript;
+mod setup;
 mod tui;
 pub mod usage;
 pub mod verify;
