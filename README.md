@@ -2,9 +2,24 @@
 
 Aether es un centro de mando local para observar, coordinar y ejecutar agentes de programación con IA desde una interfaz de terminal (TUI) en Windows. Admite Claude Code, OpenAI Codex CLI, OpenCode, Antigravity CLI (`agy`) y Gentle Shell. Su asistente integrado se llama AETHER.
 
-## Instalación y primer inicio
+## Instalación rápida (npm)
 
-Necesitas Windows 10 u 11 de 64 bits y estas herramientas:
+Necesitas Windows 10 u 11 de 64 bits y Node.js 18 o posterior. No hace falta Rust, Cargo ni Visual Studio C++ Build Tools: el paquete trae los ejecutables ya compilados.
+
+```powershell
+npm install -g @diegocortes07/aether
+aether setup
+```
+
+`aether setup` es el asistente de configuración inicial: diagnostica qué CLI y sesiones tienes, te deja elegir el proveedor de AETHER, guía el inicio de sesión o la clave (sin guardar secretos en archivos de Aether), prepara tu carpeta de trabajo y, solo si lo confirmas, añade los hooks de Claude Code con copia de seguridad previa. Detalles en [docs/aether-setup.md](docs/aether-setup.md).
+
+Después, `aether` abre la interfaz. Otros subcomandos: `aether stop` (detiene el observador compartido), `aether history <args>`, `aether worktrees <args>`, `aether --help` y `aether --version`.
+
+> El paquete se publica con la primera versión etiquetada (`v*`). Hasta entonces, usa la compilación desde el código fuente.
+
+## Desarrollo desde el código fuente
+
+Para compilar Aether tú mismo necesitas Windows 10 u 11 de 64 bits y estas herramientas:
 
 - Rust y Cargo con `rust-lld.exe` en el toolchain: el proyecto usa la edición 2021 y se ha probado con `rustc 1.99.1`.
 - Visual Studio C++ Build Tools, con MSVC y Windows SDK.
@@ -29,29 +44,31 @@ Opcionalmente instala las CLI de los agentes que quieras usar (`claude`, `codex`
 
    Como alternativa, ejecuta `cd src-tauri` y después `cargo run`: desde ese directorio Cargo usa la configuración que selecciona `rust-lld.exe` para `x86_64-pc-windows-msvc`.
 
-3. En la interfaz, pulsa `?` o `F1` para consultar la ayuda. Completa los pasos de proveedor y carpeta de trabajo siguientes antes de pedirle tareas a AETHER. Pulsa `q` para salir.
+3. En la interfaz, pulsa `?` o `F1` para consultar la ayuda y escribe `/setup` para ver qué falta configurar. El asistente interactivo completo se abre con `cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --setup`. Pulsa `q` para salir.
 
 ## Configuración inicial
 
+La forma guiada es `aether setup` (o `aether-tui --setup`); dentro de la TUI, `/setup` muestra el diagnóstico y el comando exacto de cada paso. Si al arrancar no hay ningún proveedor listo, la TUI lo sugiere una sola vez. Los pasos a mano son estos:
+
 ### 1. Elige un proveedor para AETHER
 
-Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `deepseek`, `agy`, `claude`, `openai`, `anthropic-api` y `openai-api`. `auto` es el valor inicial: usa `deepseek` si hay una clave guardada en el Administrador de credenciales de Windows; en caso contrario usa `agy`. **No selecciona automáticamente `claude` ni `openai`**. Si quieres usarlos, selecciónalos explícitamente.
+Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `deepseek`, `agy`, `claude`, `openai`, `anthropic-api` y `openai-api`. `auto` es el valor inicial: usa `deepseek` si tiene clave; si no, `agy` si su CLI está instalada; si tampoco, la primera lista de `claude` y luego `openai` (CLI instalada y sesión iniciada). La cabecera siempre dice qué motor responde.
 
 - Para guardar una clave, usa `/key deepseek`, `/key anthropic` o `/key openai`. Las claves se guardan en el Administrador de credenciales, servicio `aether-radar`, con las cuentas `deepseek-api-key`, `anthropic-api-key` y `openai-api-key`, respectivamente.
 - Para Codex, selecciona `openai` y usa `/login openai`.
 - Usa `/model <nombre>` y `/effort <nivel>` para ajustar modelo y esfuerzo.
-- Las API directas `anthropic-api` y `openai-api` buscan primero la clave guardada y después `ANTHROPIC_API_KEY` o `OPENAI_API_KEY`. Sus modelos por defecto son `claude-sonnet-5-5` y `gpt-6.1-sol`; puedes cambiarlos con `AETHER_ANTHROPIC_MODEL` y `AETHER_OPENAI_MODEL`. DeepSeek usa `deepseek-flash` por defecto y su clave se guarda solo en el Administrador de credenciales.
+- Las API directas `anthropic-api` y `openai-api` buscan primero la clave guardada y después `ANTHROPIC_API_KEY` o `OPENAI_API_KEY`. Sus modelos por defecto son `claude-sonnet-5-5` y `gpt-6.1-sol`; puedes cambiarlos con `AETHER_ANTHROPIC_MODEL` y `AETHER_OPENAI_MODEL`. DeepSeek usa `deepseek-flash` por defecto; lee la clave guardada y, si no hay ninguna, `DEEPSEEK_API_KEY` (solo lectura: Aether nunca la escribe en disco).
 - Como respaldo opcional puedes configurar `AGENT_RADAR_ASSISTANT_FALLBACK=opencode` y `AGENT_RADAR_ASSISTANT_FALLBACK_MODEL`.
 
 ### 2. Prepara una carpeta de trabajo
 
-La raíz predeterminada es `%USERPROFILE%\Documents\GitHub`. Si no existe, créala en el Explorador de archivos. Para añadir otra raíz, pulsa `i` y pídeselo a AETHER en el chat; la operación `add_root` requiere confirmación. Todavía no existe un comando `/roots`.
+La raíz predeterminada es `%USERPROFILE%\Documents\GitHub`; `aether setup` ofrece crearla. `/roots` lista las raíces y dice si existen; `/roots add <ruta>` y `/roots remove <ruta>` las cambian con confirmación y quedan auditadas. Funcionan aunque aún no tengas ningún proveedor configurado.
 
 No se aceptan el perfil completo, carpetas del sistema como `Windows`, `Program Files` o `AppData`, carpetas de secretos como `.ssh`, `.aws`, `.claude` o `.gemini`, carpetas generales como `Documents`, `Desktop`, `Downloads` o `OneDrive*`, ni rutas de red/UNC. Elige una carpeta de proyectos más específica.
 
 ### 3. Conecta los agentes que necesites
 
-- **Claude Code:** el observador lee pasivamente transcripciones en `~/.claude/projects` (puedes cambiar la ubicación con `CLAUDE_CONFIG_DIR`). Para eventos HTTP, haz una copia de seguridad de `~/.claude/settings.json` y añade el bloque de hooks de [docs/claude-code-hooks.json](docs/claude-code-hooks.json); envían eventos a `POST http://127.0.0.1:47821/hooks/claude` y usan `"timeout": 2`. Opcionalmente configura la barra de estado con [docs/claude-statusline.json](docs/claude-statusline.json) y `scripts/claude-statusline.mjs`: sustituye `<RUTA_AL_REPO>` por la ruta real del repositorio. Envía datos a `POST /usage/claude`.
+- **Claude Code:** el observador lee pasivamente transcripciones en `~/.claude/projects` (puedes cambiar la ubicación con `CLAUDE_CONFIG_DIR`). Para eventos HTTP, deja que `aether setup` fusione los hooks (crea `settings.json.aether-backup-<fecha>` antes y nunca borra lo tuyo) o, a mano, haz una copia de seguridad de `~/.claude/settings.json` y añade el bloque de hooks de [docs/claude-code-hooks.json](docs/claude-code-hooks.json); envían eventos a `POST http://127.0.0.1:47821/hooks/claude` y usan `"timeout": 2`. Opcionalmente configura la barra de estado con [docs/claude-statusline.json](docs/claude-statusline.json) y `scripts/claude-statusline.mjs`: sustituye `<RUTA_AL_REPO>` por la ruta real del repositorio. Envía datos a `POST /usage/claude`.
 - **Codex CLI:** no necesita configuración adicional; lee `~/.codex/sessions`. Puedes cambiar la ubicación con `CODEX_HOME` o `AGENT_RADAR_CODEX_DIR`.
 - **OpenCode:** necesita `opencode` en `PATH`.
 - **Antigravity:** lee `~/.gemini/antigravity-cli`; puedes cambiar la ubicación con `AGENT_RADAR_AGY_DIR`.
@@ -59,7 +76,7 @@ No se aceptan el perfil completo, carpetas del sistema como `Windows`, `Program 
 
 ### 4. Memoria opcional
 
-Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:7437`. Es un cliente pasivo: no instala ni inicia Engram. Usa `/memory` en la TUI; `AETHER_OFFLINE=1` desactiva esta integración.
+Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:7437`. Es un cliente pasivo: no instala ni inicia Engram. Usa `/memory` en la TUI; `AETHER_OFFLINE=1` desactiva esta integración. `AETHER_ENGRAM_URL` cambia el puerto, pero solo acepta `http://127.0.0.1:<puerto>`.
 
 ## Uso y seguridad
 
@@ -91,6 +108,8 @@ cargo run --manifest-path src-tauri/Cargo.toml --bin agent-radar-history -- --he
 cargo run --manifest-path crates/aether-worktrees/Cargo.toml -- --help
 # Detener el observador compartido
 cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --observer-stop
+# Prueba local del paquete npm (pack + install en una carpeta temporal; no publica nada)
+node scripts/npm-e2e.mjs --bin-dir <carpeta con los cuatro .exe de release>
 ```
 
 El manifiesto de `src-tauri` produce `aether-tui`, `aether-observer` y `agent-radar-history`; el de `crates/aether-worktrees` produce `aether-worktrees`. `aether-tui` también admite `--observer`, `--observer-stop [--data-root <ruta>]` y `--terminal-host`.
@@ -125,13 +144,13 @@ No uses `cargo test` sin preparar el entorno en Windows: falla en decenas de pru
 
 ## Versión
 
-La versión usa los componentes mayor y menor de `src-tauri/Cargo.toml`. El parche se calcula en `build.rs` como el número de commits menos `BASE_COMMITS`, definido en `src-tauri/src/version/label.rs`.
+El paquete npm toma la versión de `[package]` en `src-tauri/Cargo.toml` (`scripts/npm-stage.mjs`), igual para el paquete principal y el binario. La etiqueta de la TUI usa los componentes mayor y menor de `src-tauri/Cargo.toml`. El parche se calcula en `build.rs` como el número de commits menos `BASE_COMMITS`, definido en `src-tauri/src/version/label.rs`.
 
 ## Más documentación
 
 Guías técnicas:
 
-- [TUI](docs/aether-tui.md) y [comandos](docs/aether-tui-commands.md).
+- [TUI](docs/aether-tui.md), [comandos](docs/aether-tui-commands.md) y [configuración inicial](docs/aether-setup.md).
 - [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md) y [API OpenAI](docs/aether-openai-api.md).
 - [Despacho](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
 - [Arquitectura](docs/ARCHITECTURE.md), [host de terminal](docs/terminal-host.md) y [sistema de diseño](design/system.md).
