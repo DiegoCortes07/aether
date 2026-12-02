@@ -953,6 +953,21 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Removes a saved working root and writes the audit row in the same step, like `aether_add_root`: narrowing what AETHER
+    /// may touch is recorded too. `path` is the saved spelling. A root that is not saved is refused and nothing is written.
+    pub fn aether_remove_root(&self, path: &str, now: u64) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if tx.execute("DELETE FROM aether_roots WHERE path = ?1", [path]).map_err(|e| e.to_string())? == 0 {
+            return Err("esa carpeta no está entre las raíces guardadas".into());
+        }
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'aether_root_remove',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, path],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Folders outside the working roots where the user already said yes to starting an agent, oldest first
     /// (`assistant::actions::folders`). Only the folder itself counts, never what lies below it.
     pub fn aether_launch_folders(&self) -> Vec<String> {

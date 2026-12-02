@@ -16,12 +16,15 @@ use std::sync::Mutex;
 
 /// The work-control commands of S13 through the panel, over this same rig.
 mod work;
+/// `/roots` through the panel (S3 of aether-install-setup), with and without a provider.
+mod roots;
 
-struct Counting(Arc<AtomicUsize>);
+/// The flag says whether the provider is ready; an unready one is a machine with no provider configured yet.
+struct Counting(Arc<AtomicUsize>, bool);
 impl Provider for Counting {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "counting".into() }
-    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn readiness(&self) -> Result<(), String> { if self.1 { Ok(()) } else { Err("sin proveedor configurado".into()) } }
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(ProviderReply { response: r#"{"say":"respuesta del modelo"}"#.into(), model: "counting".into(), usage: None })
@@ -102,7 +105,9 @@ fn agent(id: &str, title: &str, cwd: &str) -> SessionInfo {
     }
 }
 
-fn rig() -> Rig {
+fn rig() -> Rig { rig_with(true) }
+
+fn rig_with(provider_ready: bool) -> Rig {
     let dir = crate::tui::tests::work_root_fixture("aether-tui-commands");
     std::fs::create_dir_all(dir.join("proj")).unwrap();
     let folder = dir.join("proj").to_string_lossy().into_owned();
@@ -115,7 +120,7 @@ fn rig() -> Rig {
     let store = Arc::new(EventStore::new(32));
     let parts = assistant::Parts { store: store.clone(), usage: Arc::new(Vec::new), claude: Arc::new(crate::usage::ClaudeUsageStatus::default) };
     let chat = assistant::assemble_with(&db, parts, move || assistant::Providers {
-        primary: Arc::new(Counting(counting)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
+        primary: Arc::new(Counting(counting, provider_ready)), fallback: None, limits: crate::assistant::Limits::default(), key_reader: Arc::new(|| None),
     }, host.clone()).ok().expect("assembles over an existing database");
     let panel = Panel::open(chat).observe_host_with(host.clone(), crate::persistence::Hidden::default());
     Rig { panel, host, model, db, dir, store }

@@ -74,6 +74,11 @@ pub(crate) enum Direct {
     /// no longer asks. `/folders forget <carpeta>` revokes one at once: it only narrows what starts without a yes.
     Folders,
     ForgetFolder { folder: String },
+    /// `/roots`: the working roots in use (aether-install-setup S3); `/roots add <ruta>` and `/roots remove <ruta>` ask, then
+    /// save or forget one with an audit row. Typed-only and with no model, so they work with no provider configured.
+    Roots,
+    AddRoot { path: String },
+    RemoveRoot { path: String },
 }
 
 /// What `/approve`, `/deny` and `/interrupt` press, by intent.
@@ -219,6 +224,15 @@ impl Direct {
                     .map(|folder| Direct::ForgetFolder { folder }),
                 Some(_) => None,
             },
+            // Like `/folders forget`: the path is the whole rest of the line (it may hold blanks).
+            "roots" => match word(arg) {
+                None => Some(Direct::Roots),
+                Some((first, after)) if first.eq_ignore_ascii_case("add") || first.eq_ignore_ascii_case("remove") => rest(after)
+                    .map(|p| p.trim_start_matches('@').trim_matches('"').trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                    .map(|path| if first.eq_ignore_ascii_case("add") { Direct::AddRoot { path } } else { Direct::RemoveRoot { path } }),
+                Some(_) => None,
+            },
             _ => return None,
         };
         Some(parsed.ok_or_else(usage))
@@ -260,7 +274,7 @@ impl Direct {
         matches!(
             self,
             Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Resolve { .. } | Direct::StopIntegrator { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
-                | Direct::Forget { .. } | Direct::Deliver { .. }
+                | Direct::Forget { .. } | Direct::Deliver { .. } | Direct::AddRoot { .. } | Direct::RemoveRoot { .. }
         )
     }
 
@@ -309,6 +323,7 @@ impl Direct {
             Direct::Memory { .. } => "memory",
             Direct::Profile { .. } => "profile",
             Direct::Folders | Direct::ForgetFolder { .. } => "folders",
+            Direct::Roots | Direct::AddRoot { .. } | Direct::RemoveRoot { .. } => "roots",
         }
     }
 
@@ -337,6 +352,9 @@ impl Direct {
             Direct::Profile { name } => ("gentle_profiles", match name { Some(name) => json!({ "name": name }), None => json!({}) }),
             Direct::Folders => ("launch_folders", json!({})),
             Direct::ForgetFolder { folder } => ("forget_launch_folder", json!({ "folder": folder })),
+            Direct::Roots => ("list_roots", json!({})),
+            Direct::AddRoot { path } => ("add_root", json!({ "path": path })),
+            Direct::RemoveRoot { path } => ("remove_root", json!({ "path": path })),
             Direct::Agents => ("terminal_agents", json!({})),
             Direct::Tail { agent, lines } => ("terminal_agents", json!({ "target": agent, "lines": lines })),
             Direct::Send { agent, text } => ("message_agent", json!({ "target": agent, "text": text })),
@@ -399,6 +417,7 @@ impl Direct {
             Direct::Profile { .. } => Ok(profiles_text(&value, None)),
             Direct::Hidden => Ok(hidden_text(&value)),
             Direct::Folders | Direct::ForgetFolder { .. } => Ok(folders_text(&value)),
+            Direct::Roots => Ok(roots_text(&value)),
             _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         }
     }
@@ -489,6 +508,21 @@ fn folders_text(value: &Value) -> (String, String) {
     }
     lines.push("/folders forget <carpeta> revoca una: el próximo arranque ahí vuelve a pedir permiso.".into());
     (title, lines.join("\n"))
+}
+
+/// `/roots`: the working roots in use, whether each folder exists, and what to type to change them.
+fn roots_text(value: &Value) -> (String, String) {
+    const PATH: usize = 240;
+    let rows = value["roots"].as_array().cloned().unwrap_or_default();
+    let mut lines: Vec<String> = rows.iter().map(|row| {
+        let exists = if row["exists"].as_bool() == Some(true) { "existe" } else { "no existe en el disco" };
+        format!("{} · {exists}", text(row["path"].as_str().unwrap_or_default(), PATH))
+    }).collect();
+    if value["default"].as_bool() == Some(true) {
+        lines.push("No hay raíces guardadas: se usa el valor por defecto (Documents\\GitHub de tu perfil).".into());
+    }
+    lines.push("/roots add <ruta> añade una raíz y /roots remove <ruta> quita una guardada; las dos piden confirmación.".into());
+    (format!("Raíces de trabajo ({})", rows.len()), lines.join("\n"))
 }
 
 /// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission

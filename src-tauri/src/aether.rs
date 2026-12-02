@@ -232,6 +232,8 @@ struct RunOp {
 enum Op {
     MemorySave { request: crate::engram::SaveRequest, client: memory::Client },
     AddRoot { path: String },
+    /// The user's typed `/roots remove`: a saved working root forgotten (nothing on disk is touched). Never the model's.
+    RemoveRoot { path: String },
     CreateProject { root: String, name: String, description: String },
     CreateRepo { folder: PathBuf, name: String, public: bool, description: String },
     /// `url` is the GitHub address `origin` had when the user was asked; a different one at run time stops the push.
@@ -268,6 +270,7 @@ impl Op {
         match self {
             Op::MemorySave { .. } => "aether_memory_save",
             Op::AddRoot { .. } => "aether_root_add",
+            Op::RemoveRoot { .. } => "aether_root_remove",
             Op::CreateProject { .. } => "aether_create_project",
             Op::CreateRepo { .. } => "aether_github_repo",
             Op::PushInitial { .. } => "aether_git_push",
@@ -289,7 +292,7 @@ impl Op {
     fn target(&self) -> String {
         match self {
             Op::MemorySave { .. } => "engram:memory".into(),
-            Op::AddRoot { path } => path.clone(),
+            Op::AddRoot { path } | Op::RemoveRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
             Op::CreateRepo { folder, .. } | Op::PushInitial { folder, .. } => folder.to_string_lossy().into_owned(),
             Op::Publish(p) => p.target(),
@@ -309,7 +312,7 @@ impl Op {
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
-    fn typed_only(&self) -> bool { matches!(self, Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
+    fn typed_only(&self) -> bool { matches!(self, Op::RemoveRoot { .. } | Op::MergeMission(_) | Op::DiscardMission(_) | Op::ResolveMission(_) | Op::StopIntegrator(_) | Op::DeliverMission(_) | Op::Edit(_) | Op::Run(_)) }
     /// The confirmed operations that can take minutes and so run on a thread of their own (chat-libre-segundo-plano S1):
     /// a worktree integration (its verification may take most of an hour) and a publish (pushes and pull requests).
     fn runs_in_background(&self) -> bool { matches!(self, Op::IntegrateWorktrees(_) | Op::Publish(_) | Op::ResolveMission(_)) }
@@ -1240,6 +1243,7 @@ fn op_summary(op: &Op) -> String {
     match op {
         Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
+        Op::RemoveRoot { path } => format!("quitar {} de las carpetas raíz de trabajo (no borro nada del disco; arrancar agentes ahí volverá a pedir permiso)", clean(path, 200)),
         Op::CreateProject { root, name, description } => format!("crear el proyecto «{name}» en {} (con README, .gitignore y git){}", clean(root, 200), if description.is_empty() { String::new() } else { format!(": {}", clean(description, 120)) }),
         Op::CreateRepo { folder, name, public, description } => format!("crear el repositorio {} «{name}» en tu GitHub y enlazarlo a {} (todavía no subo nada){}", if *public { "PÚBLICO" } else { "privado" }, clean(&folder.to_string_lossy(), 200),
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
@@ -3937,6 +3941,7 @@ impl Aether {
                 memory.aether_add_root(&p.to_string_lossy(), crate::collector::now_ms())?;
                 Ok(format!("Añadí {} como raíz de trabajo.", p.to_string_lossy()))
             }),
+            Op::RemoveRoot { path } => memory.aether_remove_root(path, crate::collector::now_ms()).map(|()| format!("Quité {path} de las raíces de trabajo.")),
             Op::CreateProject { root, name, description } => workspace::create_project(&*self.runner, root, name, description).map(|c| {
                 format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
             }),
