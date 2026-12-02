@@ -135,7 +135,7 @@ test('stage copies assets and exes, syncs versions and writes SHA256SUMS.txt', (
 });
 
 test('release workflow: only v* tags and manual dispatch; publish is gated and ordered', () => {
-  const y = read('.github', 'workflows', 'release.yml');
+  const y = read('.github', 'workflows', 'release.yml').replace(/\r\n/g, '\n');
   const on = y.slice(y.indexOf('\non:'), y.indexOf('\npermissions:'));
   assert.match(on, /push:\s*\n\s+tags: \['v\*'\]/);
   assert.match(on, /workflow_dispatch:/);
