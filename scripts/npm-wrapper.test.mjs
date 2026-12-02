@@ -11,7 +11,8 @@ import { stage, checkVersionSync, readCargoVersion, EXES } from './npm-stage.mjs
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const w = require('../npm/aether/bin/aether.js');
-const read = (...p) => readFileSync(path.join(root, ...p), 'utf8');
+// A Windows checkout with core.autocrlf gives CRLF files; the assertions below are written against LF.
+const read = (...p) => readFileSync(path.join(root, ...p), 'utf8').replace(/\r\n/g, '\n');
 
 test('every subcommand maps to its executable and arguments', () => {
   assert.deepEqual(w.resolveCommand([]), { kind: 'run', exe: 'aether-tui.exe', args: [] });
