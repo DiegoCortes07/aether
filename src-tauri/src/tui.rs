@@ -101,7 +101,6 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
 /// the shared data root, the one the TUI joins.
-#[cfg(windows)]
 pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
     crate::observer::cli::stop_main(args, || root::data_root().ok())
 }

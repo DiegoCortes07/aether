@@ -1,4 +1,4 @@
-//! Standalone observer process entry (Windows only): `aether-observer --data-root <absolute path>`.
+//! Standalone observer process entry: `aether-observer --data-root <absolute path>`.
 //!
 //! Order: arguments, `DataRoot`, ownership guard, headless capture (`headless`: Memory, collector
 //! bind, producers), `serve`. Ownership is taken before the pipe exists so two processes for one
@@ -14,9 +14,10 @@
 //! | 2 | usage error (anything but exactly `--data-root <absolute path>`) |
 //! | 3 | another observer owns this data root |
 //!
-//! The pipe label is `v1-` plus the lowercase 16-digit hex FNV-1a 64-bit hash of the root as
-//! spelled, taken as the UTF-16 code units of the Windows path, each as two little-endian bytes.
-//! It is identity derivation, not security (peers are authenticated by user, not by name).
+//! The pipe/socket label is `v1-` plus the lowercase 16-digit hex FNV-1a 64-bit hash of the root as
+//! spelled: on Windows the UTF-16 code units of the path, each as two little-endian bytes; on Unix the raw bytes
+//! of the path. It is identity derivation, not security (peers are authenticated by user, not by name).
+//! On Unix the socket is `<runtime folder>/observer-<label>.sock` and is removed when `serve` returns.
 //! Different spellings of one directory (case, trailing `\`, `..`) yield different labels; the
 //! ownership lock, not the label, is what keeps a single observer per directory.
 use super::control::{self, StopError};
@@ -25,9 +26,10 @@ use crate::persistence::Memory;
 use super::data_root::DataRoot;
 use super::headless::{Config, Headless};
 use super::ownership::Ownership;
-use super::server::serve;
-use super::windows_pipe::DEFAULT_TIMEOUT;
+use super::server::serve_as;
+use super::ipc::DEFAULT_TIMEOUT;
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -57,7 +59,10 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 pub(crate) fn label(root: &DataRoot) -> String {
+    #[cfg(windows)]
     let bytes: Vec<u8> = root.as_path().as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect();
+    #[cfg(unix)]
+    let bytes: Vec<u8> = std::os::unix::ffi::OsStrExt::as_bytes(root.as_path().as_os_str()).to_vec();
     format!("v1-{:016x}", fnv1a64(&bytes))
 }
 
@@ -87,7 +92,7 @@ pub(crate) fn execute_with(args: &[OsString], config: Config) -> (u8, String) {
         eprintln!("aether-observer: local memory unavailable; capturing without persistence");
     }
     let stop = AtomicBool::new(false);
-    let result = serve(&label(&root), DEFAULT_TIMEOUT, headless.events(), headless.usage(),
+    let result = serve_as(&label(&root), Some(&guard), DEFAULT_TIMEOUT, headless.events(), headless.usage(),
         || headless.status(), &stop);
     headless.stop();
     drop(guard);

@@ -133,7 +133,6 @@ impl MirrorView {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn from_report(report: &super::mirror::Report) -> Self {
         use super::mirror::End;
         let ended = report.ended.map(|end| match end { End::Stopped => EndedReason::Stopped, End::Panicked => EndedReason::Panicked });
@@ -155,11 +154,10 @@ impl ObserverView {
     /// The same view carrying how startup reached its mode (fixed for the whole run).
     pub(crate) fn with_launch(self, launch: Option<Launch>) -> Self { Self { launch, ..self } }
 
-    #[cfg(windows)]
     pub(crate) fn client(report: Option<&super::mirror::Report>, usage_merge_running: bool, observer: Option<ObserverFacts>) -> Self {
         Self { mode: Mode::Client, mirror: report.map(MirrorView::from_report), usage_merge_running: Some(usage_merge_running), observer, launch: None }
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::observer::api::{Request, Response};
 use crate::observer::protocol::Session;
-use crate::observer::windows_pipe::PipeStream;
+use crate::observer::ipc::IpcStream;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -62,6 +62,7 @@ fn fnv1a_matches_published_vectors() {
     assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
 }
 
+#[cfg(windows)]
 #[test]
 fn label_hashes_utf16_le_code_units_of_the_spelling_as_given() {
     // r"C:\x" as UTF-16LE bytes: 43 00 3a 00 5c 00 78 00
@@ -76,6 +77,24 @@ fn label_hashes_utf16_le_code_units_of_the_spelling_as_given() {
         && text[3..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
 }
 
+#[cfg(unix)]
+#[test]
+fn label_hashes_the_raw_bytes_of_the_spelling_as_given() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = |s: &str| DataRoot::new(PathBuf::from(s)).unwrap();
+    // Pinned, so the label of an existing install never changes by accident.
+    assert_eq!(label(&root("/tmp/aether-x")), "v1-f72dbff70f697e48");
+    assert_eq!(label(&root("/tmp/aether-x")), format!("v1-{:016x}", fnv1a64(b"/tmp/aether-x")));
+    assert_eq!(label(&root("/tmp/aether-x")), label(&root("/tmp/aether-x")));
+    assert_ne!(label(&root("/tmp/aether-x")), label(&root("/tmp/Aether-x")));
+    assert_ne!(label(&root("/tmp/aether-x")), label(&root("/tmp/aether-x/")));
+    let raw = DataRoot::new(PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()))).unwrap();
+    assert_eq!(label(&raw), format!("v1-{:016x}", fnv1a64(b"/tmp/\xff")), "a root that is not UTF-8 is hashed as spelled");
+    let text = label(&root("/tmp/aether-x"));
+    assert!(text.len() == 19 && text.starts_with("v1-")
+        && text[3..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+}
+
 #[test]
 fn already_owned_root_reports_exit_3_without_creating_a_pipe() {
     let path = temp_root();
@@ -83,7 +102,7 @@ fn already_owned_root_reports_exit_3_without_creating_a_pipe() {
     let _held = Ownership::try_acquire(&root).unwrap().unwrap();
     let (code, message) = execute(&args(&["--data-root", path.to_str().unwrap()]));
     assert_eq!((code, message.as_str()), (3, "observer already running for this data root"));
-    assert!(PipeStream::connect(&label(&root), Duration::from_millis(100)).is_err());
+    assert!(IpcStream::connect(&label(&root), Duration::from_millis(100)).is_err());
 }
 
 #[test]
@@ -106,10 +125,10 @@ fn config(addr: String) -> Config {
     config
 }
 
-fn connect(name: &str) -> Session<PipeStream> {
+fn connect(name: &str) -> Session<IpcStream> {
     let started = Instant::now();
     loop {
-        match PipeStream::connect(name, Duration::from_secs(5)) {
+        match IpcStream::connect(name, Duration::from_secs(5)) {
             Ok(stream) => return Session::connect(stream, |s| s.verify_peer_user()).unwrap(),
             Err(_) => {
                 assert!(started.elapsed() < Duration::from_secs(10), "observer never listened");
@@ -171,7 +190,7 @@ fn collector_bind_failure_is_a_runtime_error_that_releases_the_guard_and_creates
     let cfg = config(occupied.local_addr().unwrap().to_string());
     let (code, message) = execute_with(&args(&["--data-root", path.to_str().unwrap()]), cfg);
     assert_eq!((code, message.as_str()), (1, "cannot bind the collector port"));
-    assert!(PipeStream::connect(&label(&root), Duration::from_millis(100)).is_err());
+    assert!(IpcStream::connect(&label(&root), Duration::from_millis(100)).is_err());
     assert!(Ownership::try_acquire(&root).unwrap().is_some());
 }
 

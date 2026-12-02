@@ -187,17 +187,11 @@ impl Mirror {
     }
 }
 
-#[cfg(windows)]
 mod transport;
-#[cfg(windows)]
 pub(crate) use transport::{query, Query};
-#[cfg(windows)]
 mod client;
-#[cfg(windows)]
 pub(crate) use client::{Client, End, Report};
-#[cfg(windows)]
 mod usage;
-#[cfg(windows)]
 pub(crate) use usage::{FeedSink, UsageMirror};
 
 #[cfg(test)]

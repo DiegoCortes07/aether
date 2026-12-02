@@ -247,10 +247,10 @@ fn stop_requested_inside_the_sink_prevents_the_remaining_entries_of_the_response
 #[test]
 fn stop_and_join_stay_bounded_while_an_idle_peer_holds_the_serial_server() {
     use crate::observer::mirror::Client;
-    use crate::observer::windows_pipe::PipeStream;
+    use crate::observer::ipc::IpcStream;
     let (f, h) = (Fixture::new(), Host::new());
     f.run(|f, _| {
-        let holder = PipeStream::connect(&f.label, Duration::from_secs(1)).unwrap(); // idle: no handshake
+        let holder = IpcStream::connect(&f.label, Duration::from_secs(1)).unwrap(); // idle: no handshake
         let client = Client::start(f.label.clone(), Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
         let merge = UsageMirror::start(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink());
         sleep(Duration::from_millis(100));

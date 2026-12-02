@@ -2,7 +2,7 @@
 //! observer, only this does. It is the ONLY code path in the product that sends `Request::Stop`:
 //! the mirror transport has no stop (a structural test keeps it that way).
 //!
-//! Same authenticated path as the mirror: `PipeStream::connect` + `Session::connect` with the
+//! Same authenticated path as the mirror: `IpcStream::connect` + `Session::connect` with the
 //! peer-user check, one request (`Stop`), one response (`Stopping`), then the connection drops.
 //! Time bound, as in the mirror transport: connect waits at most `T`; handshake + exchange share
 //! one deadline of `T` enforced by `Bounded` (one operation that began just before it may finish
@@ -12,7 +12,7 @@
 use crate::observer::api::{Request, Response};
 use crate::observer::protocol::Session;
 use crate::observer::status_view::Mode;
-use crate::observer::windows_pipe::PipeStream;
+use crate::observer::ipc::IpcStream;
 use crate::persistence::{AuditEntry, Memory};
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
@@ -51,7 +51,7 @@ impl StopError {
 }
 
 /// A pipe stream under one total deadline: every read/write fails with `TimedOut` once it passes.
-struct Bounded { inner: PipeStream, deadline: Instant }
+struct Bounded { inner: IpcStream, deadline: Instant }
 
 impl Bounded {
     fn live(&self) -> io::Result<()> {
@@ -79,13 +79,14 @@ fn connect_error(error: io::Error) -> StopError {
 fn handshake_error(error: io::Error) -> StopError {
     match error.kind() {
         ErrorKind::PermissionDenied | ErrorKind::InvalidData => StopError::Rejected,
+        kind if crate::observer::ipc::peer_closed(kind) => StopError::Rejected,
         _ => StopError::Broken,
     }
 }
 
 /// Asks the observer on `label` to stop and waits for its acknowledgement.
 pub(crate) fn stop(label: &str, timeout: Duration) -> Result<(), StopError> {
-    let inner = PipeStream::connect(label, timeout).map_err(connect_error)?;
+    let inner = IpcStream::connect(label, timeout).map_err(connect_error)?;
     let stream = Bounded { inner, deadline: Instant::now() + timeout };
     let mut session = Session::connect(stream, |s| s.inner.verify_peer_user()).map_err(handshake_error)?;
     session.write(&Request::Stop {}).map_err(|_| StopError::Broken)?;
