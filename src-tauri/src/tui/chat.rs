@@ -1020,7 +1020,25 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
         accent_prose(&mut lines);
     }
+    mute_sources_footer(&mut lines);
     lines
+}
+
+/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a faint footnote so it never
+/// competes with AETHER's actual answer while keeping every source identifier intact for reading, copy and export.
+fn mute_sources_footer(lines: &mut [Line<'static>]) {
+    let Some(start) = lines.iter().position(|line| {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas")
+    }) else {
+        return;
+    };
+    let quiet = base().fg(theme::FAINT);
+    for line in &mut lines[start..] {
+        for span in &mut line.spans {
+            span.style = quiet;
+        }
+    }
 }
 
 /// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
