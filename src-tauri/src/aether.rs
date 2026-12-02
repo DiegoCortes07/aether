@@ -36,7 +36,7 @@ mod mediation;
 mod profile_intent;
 #[cfg(test)]
 mod first_task_live;
-#[cfg(test)]
+#[cfg(all(test, windows))] // drives the Windows-only headless observer
 mod eval_live;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
 #[cfg(test)]
@@ -4202,7 +4202,6 @@ impl Aether {
                     "Comprobación detenida por el usuario.\n\nEstado: sin verificar",
                 ))
             }
-            edit::run::RunOutcome::UnsupportedPlatform(msg) => Err(msg),
             edit::run::RunOutcome::NotRun(why) => {
                 Err(format!("No se pudo ejecutar: {why}\n\nEstado: sin verificar"))
             }

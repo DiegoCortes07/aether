@@ -18,7 +18,6 @@ pub(crate) enum RunOutcome {
     TimedOut,
     Stopped,
     NotRun(String),
-    UnsupportedPlatform(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,25 +153,6 @@ pub(crate) fn run_allowed_with_scratch(
         }
     };
 
-    #[cfg(not(windows))]
-    {
-        let _ = (timeout, scratch);
-        Ok(CommandRun {
-            command: checked.display(),
-            cwd: project.to_path_buf(),
-            outcome: RunOutcome::UnsupportedPlatform(
-                "sin verificar: run_command solo está disponible en Windows".to_owned(),
-            ),
-            duration_ms: 0,
-            output: String::new(),
-            total_bytes: 0,
-            truncated: false,
-            summary: String::new(),
-            summary_truncated: false,
-        })
-    }
-
-    #[cfg(windows)]
     {
         use crate::verify::exec::{
             job_containment, resolve_program, run as exec_run, spec_from, Context, Outcome,
@@ -182,7 +162,7 @@ pub(crate) fn run_allowed_with_scratch(
         let host_env = crate::verify::runtime::host_env_now();
         let path_var = host_env
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .find(|(name, _)| crate::verify::exec::same_name(name, "PATH"))
             .map_or("", |(_, value)| value.as_str());
         let forbidden_owned = vec![project.to_path_buf()];
         let forbidden: Vec<&Path> = forbidden_owned.iter().map(PathBuf::as_path).collect();

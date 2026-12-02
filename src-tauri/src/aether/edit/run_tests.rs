@@ -92,9 +92,8 @@ fn stop_flag_set_before_execution_returns_stopped_immediately() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_node_test_passes_and_fails_and_caps_large_output() {
+fn node_test_passes_and_fails_and_caps_large_output() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let project = temp_dir("node_pass_fail");
     let scratch = temp_dir("node_pass_fail_scratch");
@@ -155,9 +154,8 @@ fn windows_node_test_passes_and_fails_and_caps_large_output() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_timeout_kills_process_tree_and_grandchild() {
+fn timeout_kills_process_tree_and_grandchild() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let project = temp_dir("timeout_tree");
     let scratch = temp_dir("timeout_tree_scratch");
@@ -178,7 +176,7 @@ fn windows_timeout_kills_process_tree_and_grandchild() {
     let run = run_allowed_with_scratch(
         &project,
         "node --test hang.test.mjs",
-        Some(Duration::from_millis(2500)),
+        Some(Duration::from_millis(if cfg!(windows) { 2500 } else { 10_000 })), // a loaded Linux box may take seconds to start node
         scratch.clone(),
         &stop,
     )
@@ -200,7 +198,6 @@ fn windows_timeout_kills_process_tree_and_grandchild() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-#[cfg(windows)]
 #[test]
 fn concurrent_run_is_rejected_while_another_check_is_in_progress() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
