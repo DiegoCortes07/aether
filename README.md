@@ -1,184 +1,144 @@
 # Aether
 
-**Centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA en Windows.**
+Aether es un centro de mando local para observar, coordinar y ejecutar agentes de programación con IA desde una interfaz de terminal (TUI) en Windows. Admite Claude Code, OpenAI Codex CLI, OpenCode, Antigravity CLI (`agy`) y Gentle Shell. Su asistente integrado se llama AETHER.
 
-Aether unifica en tiempo real la actividad de **Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Antigravity CLI (`agy`)** y **Gentle Shell**. Permite ver qué hace cada agente y su árbol de subagentes, vigilar cuotas de suscripción, alojar terminales Windows persistentes (`ConPTY`) y usar un asistente integrado (**AETHER**) con acceso controlado al estado del sistema para crear workspaces, lanzar agentes, despachar misiones en git worktrees aislados e inspeccionar fallos.
+## Instalación y primer inicio
 
----
+Necesitas Windows 10 u 11 de 64 bits y estas herramientas:
 
-## Qué permite hacer Aether hoy
+- Rust y Cargo con `rust-lld.exe` en el toolchain: el proyecto usa la edición 2021 y se ha probado con `rustc 1.99.1`.
+- Visual Studio C++ Build Tools, con MSVC y Windows SDK.
+- Git disponible en `PATH`.
+- Node.js 18 o posterior, necesario para las comprobaciones, `npm test` y la barra de estado opcional de Claude.
 
-| Capacidad | Qué hace en la práctica |
+Opcionalmente instala las CLI de los agentes que quieras usar (`claude`, `codex`, `opencode`, `agy` o `gentle-shell`). Para crear repositorios en GitHub necesitas también GitHub CLI (`gh`).
+
+1. Abre PowerShell. Sustituye `<URL_DEL_REPOSITORIO>` por la URL del repositorio y ejecuta:
+
+   ```powershell
+   git clone <URL_DEL_REPOSITORIO> aether
+   cd aether
+   npm install
+   ```
+
+2. Inicia la interfaz:
+
+   ```powershell
+   cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui
+   ```
+
+   Como alternativa, ejecuta `cd src-tauri` y después `cargo run`: desde ese directorio Cargo usa la configuración que selecciona `rust-lld.exe` para `x86_64-pc-windows-msvc`.
+
+3. En la interfaz, pulsa `?` o `F1` para consultar la ayuda. Completa los pasos de proveedor y carpeta de trabajo siguientes antes de pedirle tareas a AETHER. Pulsa `q` para salir.
+
+## Configuración inicial
+
+### 1. Elige un proveedor para AETHER
+
+Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `deepseek`, `agy`, `claude`, `openai`, `anthropic-api` y `openai-api`. `auto` es el valor inicial: usa `deepseek` si hay una clave guardada en el Administrador de credenciales de Windows; en caso contrario usa `agy`. **No selecciona automáticamente `claude` ni `openai`**. Si quieres usarlos, selecciónalos explícitamente.
+
+- Para guardar una clave, usa `/key deepseek`, `/key anthropic` o `/key openai`. Las claves se guardan en el Administrador de credenciales, servicio `aether-radar`, con las cuentas `deepseek-api-key`, `anthropic-api-key` y `openai-api-key`, respectivamente.
+- Para Codex, selecciona `openai` y usa `/login openai`.
+- Usa `/model <nombre>` y `/effort <nivel>` para ajustar modelo y esfuerzo.
+- Las API directas `anthropic-api` y `openai-api` buscan primero la clave guardada y después `ANTHROPIC_API_KEY` o `OPENAI_API_KEY`. Sus modelos por defecto son `claude-sonnet-5-5` y `gpt-6.1-sol`; puedes cambiarlos con `AETHER_ANTHROPIC_MODEL` y `AETHER_OPENAI_MODEL`. DeepSeek usa `deepseek-flash` por defecto y su clave se guarda solo en el Administrador de credenciales.
+- Como respaldo opcional puedes configurar `AGENT_RADAR_ASSISTANT_FALLBACK=opencode` y `AGENT_RADAR_ASSISTANT_FALLBACK_MODEL`.
+
+### 2. Prepara una carpeta de trabajo
+
+La raíz predeterminada es `%USERPROFILE%\Documents\GitHub`. Si no existe, créala en el Explorador de archivos. Para añadir otra raíz, pulsa `i` y pídeselo a AETHER en el chat; la operación `add_root` requiere confirmación. Todavía no existe un comando `/roots`.
+
+No se aceptan el perfil completo, carpetas del sistema como `Windows`, `Program Files` o `AppData`, carpetas de secretos como `.ssh`, `.aws`, `.claude` o `.gemini`, carpetas generales como `Documents`, `Desktop`, `Downloads` o `OneDrive*`, ni rutas de red/UNC. Elige una carpeta de proyectos más específica.
+
+### 3. Conecta los agentes que necesites
+
+- **Claude Code:** el observador lee pasivamente transcripciones en `~/.claude/projects` (puedes cambiar la ubicación con `CLAUDE_CONFIG_DIR`). Para eventos HTTP, haz una copia de seguridad de `~/.claude/settings.json` y añade el bloque de hooks de [docs/claude-code-hooks.json](docs/claude-code-hooks.json); envían eventos a `POST http://127.0.0.1:47821/hooks/claude` y usan `"timeout": 2`. Opcionalmente configura la barra de estado con [docs/claude-statusline.json](docs/claude-statusline.json) y `scripts/claude-statusline.mjs`: sustituye `<RUTA_AL_REPO>` por la ruta real del repositorio. Envía datos a `POST /usage/claude`.
+- **Codex CLI:** no necesita configuración adicional; lee `~/.codex/sessions`. Puedes cambiar la ubicación con `CODEX_HOME` o `AGENT_RADAR_CODEX_DIR`.
+- **OpenCode:** necesita `opencode` en `PATH`.
+- **Antigravity:** lee `~/.gemini/antigravity-cli`; puedes cambiar la ubicación con `AGENT_RADAR_AGY_DIR`.
+- **Gentle Shell:** lee `~/.gentle-shell/agent/sessions` y `gentle-agents/sessions`; puedes cambiar la ubicación con `AGENT_RADAR_GENTLE_SHELL_DIR`. También recibe eventos en `POST /hooks/pi-live`.
+
+### 4. Memoria opcional
+
+Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:7437`. Es un cliente pasivo: no instala ni inicia Engram. Usa `/memory` en la TUI; `AETHER_OFFLINE=1` desactiva esta integración.
+
+## Uso y seguridad
+
+| Control | Acción |
 |---|---|
-| **Asistente AETHER** | Responde con contexto automático del estado actual, inspecciona archivos/diffs/terminales, crea workspaces y repositorios en GitHub (`gh`), lanza o detiene agentes con selector de modelo/esfuerzo/perfil, despacha misiones en worktrees aislados (`/merge`, `/discard`, `publish_branches`) y consulta/guarda memoria en Engram. |
-| **Observación Multi-Agente** | Un observador en segundo plano (`aether-observer`) captura la actividad de cada agente; el radar de la TUI lista las sesiones vivas con sus subagentes y el panel «Detalle» muestra subagentes, actividad, archivos y el último mensaje de la sesión elegida. |
-| **Monitor de Cuotas** | Muestra lo que queda de cada ventana de uso de Claude Code, Codex y Antigravity como una batería con su porcentaje y la cuenta atrás hasta el reinicio (ámbar desde el 30 % restante y rojo por debajo del 10 %), y el saldo de DeepSeek cuando hay una clave guardada. |
-| **Terminales Persistentes (ConPTY)** | Ejecuta consolas Windows en un proceso host desacoplado (`--terminal-host`) que sobrevive al cierre de la TUI, detectando automáticamente `claude`, `codex`, `opencode` y `agy` para vincularlos con su sesión. |
+| `?` o `F1` | Ayuda |
+| `i` | Chat |
+| `/` o `:` | Comandos; hay 59 integrados |
+| `m` | Proveedor y modelo |
+| `Shift+Tab` o `/plan` | Modo plan |
+| `o` o `O` | Abrir terminal alojada |
+| `q` | Salir |
 
----
+AETHER recibe un resumen de contexto de hasta 9 000 caracteres, con hasta 5 000 para el árbol, y hasta 16 000 caracteres de evidencia en el primer turno. Puede realizar hasta 20 pasos por turno y 6 llamadas por paso.
 
-## Capacidades principales
+Las confirmaciones sí/no se evalúan en Rust; las acciones críticas requieren `AUTORIZO PELIGRO`. Se bloquean rutas de credenciales como `.env`, `.git-credentials` y claves SSH, y las acciones se registran en `action_audit_log` en SQLite. Las microediciones están desactivadas por defecto y se controlan con `/edits on|off`. Existen otros interruptores granulares de autonomía en los valores predeterminados de SQLite, todos desactivados, sin control en la TUI por ahora.
 
-### 1. Asistente AETHER: contexto automático, motores y herramientas
+## Compilación y utilidades
 
-AETHER vive en el panel de chat del cliente de terminal (`aether-tui`):
-
-- **Contexto intrínseco en cada turno:** Construye un resumen actualizado del estado del mundo de hasta **9 000 caracteres** (incluyendo hasta **5 000 caracteres** de árbol de sesiones/subagentes) más hasta **16 000 caracteres** de evidencia en el primer turno, encapsulando salidas externas bajo delimitadores de datos no confiables.
-- **Motores de inferencia y streaming:** Soporta streaming de respuestas (`SayDelta` / SSE) y siete modos de motor configurables desde ajustes:
-  - `auto` (selección automática según credenciales/sesión disponible)
-  - `deepseek` (API de DeepSeek por SSE)
-  - `agy` (sesión local de Antigravity CLI)
-  - `claude` (Claude Code CLI)
-  - `openai` (Codex CLI)
-  - `anthropic-api` (`ANTHROPIC_API_KEY` + `AETHER_ANTHROPIC_MODEL`, SSE)
-  - `openai-api` (`OPENAI_API_KEY` + `AETHER_OPENAI_MODEL`, SSE)
-  - Además admite respaldo configurable (incluyendo `AGENT_RADAR_ASSISTANT_FALLBACK=opencode`).
-- **Herramientas supervisadas (hasta 20 pasos por turno, máx. 6 llamadas por paso):**
-  - **Workspaces y GitHub:** Crea carpetas dentro de raíces autorizadas (por defecto `Documents/GitHub`), inicializa repositorios (`git init`) y crea repositorios remotos en GitHub mediante `gh` CLI (privados por defecto).
-  - **Gestión de agentes:** Recomienda (`recommend_agent`), inicia, detiene, oculta o elimina sesiones de `claude`, `codex`, `opencode`, `agy` y `gentle-shell`, con selección de modelo, nivel de esfuerzo y perfil.
-  - **Misiones en worktrees y modo plan:** Despacha tareas en worktrees aislados (`dispatch_mission`, `mission_status`), gestiona integración o descarte (`/merge`, `/discard`), publica ramas (`publish_branches`) y soporta modo plan (`Shift+Tab` / `/plan`).
-  - **Inspección y memoria:** Lee archivos, salidas de terminal y `git diff`, consulta recibos de verificación (`verification_status`) e interactúa con Engram (`memory_status`, `memory_projects`, `memory_search`, `memory_context`, `memory_observation`, `memory_save`).
-- **Frenos de seguridad en Rust:**
-  - Interruptor maestro y permisos granulares de autonomía desactivados por defecto.
-  - Confirmaciones «sí» / «no» evaluadas directamente en Rust (no por el LLM).
-  - Acciones críticas (primer push, operaciones destructivas, etc.) exigen escribir literalmente `AUTORIZO PELIGRO` (pulsar el botón `1` «Autorizar» de su tarjeta la envía por ti; «sí» o `y` no bastan).
-  - Bloqueo de lectura y escritura sobre rutas de credenciales (`.env`, `.git-credentials`, claves SSH, tokens).
-  - Registro de auditoría en SQLite (`action_audit_log`) para cada acción solicitada, ejecutada o rechazada.
-
-### 2. Observación Multi-Agente
-
-| Agente | Canal de observación | Datos capturados |
-|---|---|---|
-| **Claude Code** | Hooks HTTP locales (`/hooks/claude`, `/usage/claude`) + transcripciones JSONL | Mensajes, bloques de pensamiento, llamadas a herramientas con duración, árbol completo de subagentes y esfuerzo reportado. |
-| **OpenAI Codex CLI** | Lectura pasiva en disco (`~/.codex/sessions`) | Sesiones nativas, turnos de prompt y respuesta, modelo y esfuerzo sin hooks. |
-| **OpenCode** | API local de sesión/contexto (`/api/session`) | Sesiones, modelo activo y tokens/costos reportados *(el sondeo periódico de estadísticas en `opencode_usage.rs` está desactivado actualmente).* |
-| **Antigravity CLI (`agy`)** | Lectura pasiva JSONL (`~/.gemini/antigravity-cli/brain`) | Prompts, respuestas del planificador, herramientas y linaje de subagentes. |
-| **Gentle Shell** | Sesiones JSONL (`~/.gentle-shell/agent/sessions`, `gentle-agents/sessions`) + `/hooks/pi-live` | Linaje recursivo de orquestadores y subagentes entre distintos proveedores. |
-
-- **Un observador compartido:** `aether-tui` lanza el observador (o se une al que ya corre) y refleja lo que este captura; el observador es el único que escucha en `127.0.0.1:47821`, lee las transcripciones y guarda en la base de datos.
-- **Jerarquía:** El radar agrupa los subagentes bajo su orquestador padre; el panel «Detalle» de una sesión abre sus ventanas de Subagentes, Actividad, Archivos y Mensaje.
-
-### 3. Monitor de Cuotas y Límites
-
-- Una batería por ventana de uso (**5 horas**, **semanal** y las que informe cada proveedor) para **Claude Code**, **Codex** y **Antigravity**, que se llena con lo que queda.
-- Ámbar desde el 30 % restante hasta el 10 % y rojo por debajo del 10 %; una ventana cuyo reinicio ya pasó se lee «reiniciado».
-- Cuenta atrás hasta el reinicio de cada ventana y, para DeepSeek, el saldo disponible de la cuenta.
-
-### 4. Terminales Alojadas Persistentes (`ConPTY`)
-
-- Host nativo en Windows basado en `portable-pty` (`--terminal-host`) desacoplado del cliente: las compilaciones y agentes siguen corriendo si cierras la TUI.
-- Detecta automáticamente procesos `claude`, `codex`, `opencode` y `agy` ejecutados dentro de la terminal alojada y los vincula con su sesión.
-
----
-
-## Arquitectura y almacenamiento local
-
-- **Binarios del workspace (`src-tauri/Cargo.toml`):**
-  - `aether-tui` (binario por defecto de `cargo run`): cliente de terminal independiente construido con `ratatui`, `crossterm` y `vt100` (comandos `/`, cielo de agentes, vista de terminal embebida y despacho en worktrees).
-  - `aether-observer`: observador headless en segundo plano para Windows, con el colector HTTP local en `127.0.0.1:47821`.
-  - `agent-radar-history`: utilidad CLI para consultar historial local.
-- **Datos y privacidad:** Toda la persistencia de conversaciones, memoria, auditoría y ajustes reside en SQLite local (`%APPDATA%\dev.diegocortes.agentradar\radar_memory.db`), y el estado del host ConPTY en `%LOCALAPPDATA%\agent-radar\terminal-host`. Las claves de API se guardan en el Administrador de credenciales de Windows (`keyring`) y solo se envían datos al proveedor del motor que elijas (`deepseek`, `anthropic-api`, `openai-api` o tu CLI local).
-- **Sin proxies invasivos:** No intercepta tráfico de red de tus suscripciones; observa únicamente mediante hooks HTTP locales y lectura pasiva en disco.
-
----
-
-## Requisitos del sistema
-
-- **Sistema operativo:** Windows 10 o Windows 11 (64-bit).
-- **Herramientas de compilación:**
-  - [Rust](https://www.rust-lang.org/) (edition 2021; compilado y probado con Cargo/Rust 1.99.1)
-  - MSVC Build Tools (Visual Studio C++ Build Tools con Windows SDK)
-  - [Node.js 18+](https://nodejs.org/) (solo para las pruebas de los scripts, `npm test`)
-
----
-
-## Instalación, ejecución y compilación
+Desde la raíz del repositorio:
 
 ```powershell
-git clone https://github.com/DiegoCortes07/aether.git
-cd aether
-npm install
-```
-
-### Ejecución
-
-```powershell
-# Cliente de terminal (TUI); lanza el observador si no está corriendo
-cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui
-
+# Binarios en src-tauri/target/release/
+cargo build --release --manifest-path src-tauri/Cargo.toml
+# Utilidad de worktrees
+cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
+# Ayuda de historial y worktrees
+cargo run --manifest-path src-tauri/Cargo.toml --bin agent-radar-history -- --help
+cargo run --manifest-path crates/aether-worktrees/Cargo.toml -- --help
 # Detener el observador compartido
 cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --observer-stop
-
-# Consultar el historial local (ver docs/history-cli.md)
-cargo run --manifest-path src-tauri/Cargo.toml --bin agent-radar-history -- --help
 ```
 
-### Compilación
+El manifiesto de `src-tauri` produce `aether-tui`, `aether-observer` y `agent-radar-history`; el de `crates/aether-worktrees` produce `aether-worktrees`. `aether-tui` también admite `--observer`, `--observer-stop [--data-root <ruta>]` y `--terminal-host`.
+
+## Datos locales
+
+- TUI y observador comparten `%APPDATA%\dev.diegocortes.agentradar\`: contiene `radar_memory.db`, `tui-settings.json`, `prompts/`, `commands/` y `exports/`.
+- El host de terminal, la extensión de Gentle Shell, los handoffs y los espacios de trabajo del asistente usan `%LOCALAPPDATA%\agent-radar\`. El archivo del host es `%LOCALAPPDATA%\agent-radar\terminal-host\host.json`.
+- Las claves API se guardan en el Administrador de credenciales de Windows, no en esas carpetas.
+
+## Pruebas
+
+Desde la raíz, usa las comprobaciones preparadas para Windows:
 
 ```powershell
-# Compila los binarios en src-tauri/target/release/
-cargo build --release --manifest-path src-tauri/Cargo.toml
-```
-
-### Versión
-
-La cabecera muestra arriba a la derecha `v<mayor>.<menor>.<parche>`. Mayor y menor salen de `src-tauri/Cargo.toml` y se suben a mano. El parche cuenta los commits posteriores al que inició el contador: `build.rs` ejecuta `git rev-list --count HEAD` y le resta `BASE_COMMITS` (`src-tauri/src/version/label.rs`). Cada commit nuevo lo sube en uno, sin editar nada. Sin git ni historial, la compilación usa la versión de `Cargo.toml`. Al subir mayor o menor, pon en `BASE_COMMITS` el recuento de ese commit para que el parche vuelva a 0.
-
----
-
-## Pruebas y verificación
-
-```powershell
-# Todas las comprobaciones con el entorno que necesitan (carpeta temporal fuera de AppData)
 node scripts/verify.mjs quick
 node scripts/verify.mjs full
-
-# Pruebas unitarias de los scripts (Node.js test runner)
+node scripts/verify.mjs build
 npm test
-
-# Pruebas unitarias y de integración en Rust
-cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
----
+No uses `cargo test` sin preparar el entorno en Windows: falla en decenas de pruebas porque `%TEMP%` suele estar dentro de `AppData`. `scripts/verify.mjs` redirige `TEMP`, `TMP` y `TMPDIR` a `../.aether-test-temp` y utiliza `sccache` y un semáforo de compilación.
 
-## Configuración opcional de agentes
+## Solución de problemas
 
-### Claude Code (Hooks HTTP)
+- **`auto` no responde:** guarda una clave DeepSeek o instala y configura `agy`; también puedes elegir explícitamente otro proveedor con `/provider <motor>`.
+- **Fallan pruebas con `cargo test`:** usa los comandos de verificación anteriores, que preparan las rutas temporales.
+- **Puerto 47821 ocupado u observador obsoleto:** detén el observador compartido con el comando de la sección de utilidades y vuelve a iniciar la TUI; comprueba también qué proceso ocupa el puerto.
+- **No llegan eventos o cuotas de Claude:** revisa los hooks y su destino local, y la configuración opcional de la barra de estado, incluida la sustitución de `<RUTA_AL_REPO>` y la disponibilidad de Node.js.
+- **Falta o se rechaza la raíz:** crea la raíz predeterminada o solicita una carpeta específica permitida en el chat y confirma su adición.
+- **Engram no está disponible:** comprueba que su servidor local esté funcionando y que `AETHER_OFFLINE` no sea `1`; la integración es opcional.
 
-Aether no modifica tus archivos de configuración automáticamente. Para conectar Claude Code:
+## Versión
 
-1. Haz una copia de seguridad de `~/.claude/settings.json`.
-2. Añade el bloque de hooks definido en [docs/claude-code-hooks.json](docs/claude-code-hooks.json).
-3. *(Opcional para cuotas)* Configura la barra de estado con [docs/claude-statusline.json](docs/claude-statusline.json) ejecutando [scripts/claude-statusline.mjs](scripts/claude-statusline.mjs).
+La versión usa los componentes mayor y menor de `src-tauri/Cargo.toml`. El parche se calcula en `build.rs` como el número de commits menos `BASE_COMMITS`, definido en `src-tauri/src/version/label.rs`.
 
-Si Aether está cerrado, los hooks usan `onFailure: "continue"` para no bloquear a Claude Code.
+## Más documentación
 
-### Codex CLI, OpenCode, Antigravity y Gentle Shell
+Guías técnicas:
 
-- **Codex CLI:** Cero configuración; descubre sesiones en `~/.codex/sessions`.
-- **OpenCode:** Requiere la CLI en tu `PATH` para consultar sesiones locales.
-- **Antigravity (`agy`):** Lee de forma pasiva las transcripciones en `~/.gemini/antigravity-cli/brain`.
-- **Gentle Shell:** Lee sesiones en `~/.gentle-shell/agent/sessions` (o `gentle-agents/sessions`) y eventos en `/hooks/pi-live`.
+- [TUI](docs/aether-tui.md) y [comandos](docs/aether-tui-commands.md).
+- [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md) y [API OpenAI](docs/aether-openai-api.md).
+- [Despacho](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
+- [Arquitectura](docs/ARCHITECTURE.md), [host de terminal](docs/terminal-host.md) y [sistema de diseño](design/system.md).
 
----
+Planes y registro históricos:
 
-## Documentación técnica adicional
-
-- [docs/aether-design-plan.md](docs/aether-design-plan.md): Especificación y diseño de AETHER.
-- [docs/aether-tui.md](docs/aether-tui.md) y [docs/aether-tui-commands.md](docs/aether-tui-commands.md): Cliente TUI y referencia de comandos `/`.
-- [docs/aether-dispatch.md](docs/aether-dispatch.md): Despacho de misiones en worktrees aislados y flujo de integración.
-- [docs/aether-providers.md](docs/aether-providers.md), [docs/aether-anthropic-api.md](docs/aether-anthropic-api.md) y [docs/aether-openai-api.md](docs/aether-openai-api.md): Motores y APIs directas soportadas.
-- [docs/aether-provider-fixtures-plan.md](docs/aether-provider-fixtures-plan.md): Fixtures reales por proveedor para detectar cambios de formato en los transcripts (propuesta, no implementada).
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Arquitectura del colector y almacén de eventos.
-- [docs/terminal-host.md](docs/terminal-host.md): Protocolo ConPTY, aislamiento y seguridad del terminal host.
-- [docs/thread-hierarchy.md](docs/thread-hierarchy.md): Reglas de linaje y jerarquía de subagentes.
-- [docs/history-cli.md](docs/history-cli.md): Uso de la CLI `agent-radar-history`.
-- [docs/aether-compare.md](docs/aether-compare.md): Comparar respuestas ya capturadas con y sin Aether (tiempo, detalle, cobertura).
-- [design/system.md](design/system.md): Sistema de diseño visual, tokens y tipografías.
-- [odd/tasks/aether.md](odd/tasks/aether.md): Registro de requerimientos y tareas de AETHER.
-
----
+- [Plan de diseño](docs/aether-design-plan.md), [plan de fixtures](docs/aether-provider-fixtures-plan.md) y [registro de tareas](odd/tasks/aether.md).
 
 ## Licencia
 
