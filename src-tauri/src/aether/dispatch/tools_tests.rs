@@ -2610,6 +2610,21 @@ fn the_choice_confirmation_names_effort_profile_and_a_start_without_task() {
         "Escogiste el modelo claude-sonnet-5-5 para iniciar Claude Code sin tarea. Falta confirmar el inicio de Claude Code.");
 }
 
+/// 2026-12-02: «el mensaje suele ser mucho más largo». What an agent is for reaches the choice and its confirmation whole
+/// up to `PURPOSE_CHARS`; a longer one is cut at a word and closed with «…».
+#[test]
+fn a_long_purpose_reaches_the_confirmation_whole_and_a_longer_one_ends_in_an_ellipsis() {
+    use crate::aether::launch_selection::{confirmation, PURPOSE_CHARS};
+    use crate::terminal::protocol::LaunchOptions;
+    let long = (1..=80).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
+    assert!(long.chars().count() > 500);
+    assert_eq!(confirmation("claude", &LaunchOptions::default(), "tarea", &long).purpose, long);
+    let longer = (1..=200).map(|n| format!("paso{n}")).collect::<Vec<_>>().join(" ");
+    let cut = confirmation("claude", &LaunchOptions::default(), "tarea", &longer).purpose;
+    assert!(cut.ends_with('…') && cut.chars().count() <= PURPOSE_CHARS, "{cut}");
+    assert!(longer.starts_with(cut.trim_end_matches('…')), "{cut}");
+}
+
 // ---- What a reply leaves behind a question (`aether/backlog.rs`) ------------------------------------------------
 
 /// One model reply that starts two agents in the repository, each with its own task.

@@ -483,8 +483,9 @@ pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str, pu
     }
 }
 
-/// Characters of what an agent is for that a launch choice and its confirmation show: two lines of a modal.
-pub(crate) const PURPOSE_CHARS: usize = 220;
+/// Characters of what an agent is for that a launch choice and its confirmation show: about eight lines of a narrow
+/// modal; a longer one is cut at a word and closed with «…».
+pub(crate) const PURPOSE_CHARS: usize = 600;
 
 /// Characters of the task the choice's confirmation names: enough to tell which request it answers.
 const CONFIRMED_TASK_CHARS: usize = 120;
