@@ -121,7 +121,7 @@ fn only_the_known_connected_word_is_live_and_an_unknown_word_is_never_painted_as
     assert_eq!(Signal::None.reading(), ("○ sin señal", theme::NEUTRAL));
 }
 
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+use crate::version::VERSION;
 
 fn well() -> HudModel {
     hud_model(WORD, &[], None, NOW)

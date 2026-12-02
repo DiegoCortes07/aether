@@ -104,7 +104,7 @@ fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.
     let hud = text.lines().next().unwrap();
     assert!(hud.starts_with(" ✦ AETHER │  Observador  ○ sin señal  sin lectura") && !hud.contains("conectado"), "{text}");
-    assert!(hud.trim_end().ends_with(concat!("v", env!("CARGO_PKG_VERSION"))), "the version sits at the right edge: {hud:?}");
+    assert!(hud.trim_end().ends_with(crate::version::VERSION), "the version sits at the right edge: {hud:?}");
     // AETHER is the right column of the whole body; the left column stacks the radar, the quota panel and the detail
     // (chat-libre-segundo-plano S3): the radar and AETHER share the row under the HUD, the other two titles have rows of their own.
     let Screen::Panels(p) = layout::layout_for(Rect::new(0, 0, 120, 30), false) else { panic!("120x30 has panels") };
@@ -2192,7 +2192,7 @@ mod visual {
         // tui-constelacion S2: the fleet is six sessions, three of them at work (Gentle Shell, Claude with a tool open,
         // OpenCode) and two that need the user (Codex waits for a permission, Antigravity ended in an error). A connected
         // observer is not named: the bar reads «en línea».
-        assert_eq!(words(&row), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea v{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(words(&row), format!("✦ AETHER │ 6 sesiones · 3 trabajando 2 avisos ● en línea {}", crate::version::VERSION));
         assert_fg(&cells(buf, bar, "✦ AETHER"), theme::LAVENDER, "brand");
         assert_fg(&cells(buf, bar, "│"), theme::FAINT, "divider");
         assert_fg(&cells(buf, bar, "6 sesiones"), theme::NEUTRAL, "the sessions");
