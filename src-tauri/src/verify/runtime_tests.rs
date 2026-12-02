@@ -145,9 +145,16 @@ fn an_unset_empty_or_relative_local_app_data_gives_no_base() {
     assert_eq!(base_from(Some(OsString::from("relative/dir"))), None);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_default_base_reads_local_app_data() {
     assert_eq!(default_base(), base_from(std::env::var_os("LOCALAPPDATA")));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_base_is_the_xdg_state_folder() {
+    assert_eq!(default_base(), crate::platform_paths::unix_state_dir(&|name| std::env::var_os(name)));
 }
 
 #[test]

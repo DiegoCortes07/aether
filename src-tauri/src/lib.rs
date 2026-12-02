@@ -40,6 +40,7 @@ pub mod model;
 pub mod monitor;
 pub mod notify;
 pub mod persistence;
+pub(crate) mod platform_paths;
 pub mod pi_live;
 pub mod pi_session;
 pub mod pi_watcher;

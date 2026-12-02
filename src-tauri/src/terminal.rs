@@ -33,15 +33,13 @@ pub const ENV_IDLE_MS: &str = "AGENT_RADAR_TERMINAL_IDLE_MS";
 /// build replaces an idle host before a launch, so a profile and a model never go through an older extension.
 pub const HOST_BUILD_ID: &str = env!("AETHER_TERMINAL_BUILD_ID");
 
-/// `%LOCALAPPDATA%\agent-radar\terminal-host`, or the `AGENT_RADAR_TERMINAL_DIR` override.
+/// `%LOCALAPPDATA%\agent-radar\terminal-host`, or the `AGENT_RADAR_TERMINAL_DIR` override. On Linux the state folder is
+/// `$XDG_STATE_HOME/aether` (`platform_paths::local_state_dir`).
 pub fn base_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(ENV_DIR).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    local.join("agent-radar").join("terminal-host")
+    crate::platform_paths::local_state_dir_or_temp().join("terminal-host")
 }
 
 /// Path of the state file that tells clients where the running host listens.

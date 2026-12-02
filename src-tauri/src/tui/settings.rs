@@ -25,10 +25,8 @@ const THEME: &str = "theme";
 fn root() -> Option<PathBuf> {
     #[cfg(test)]
     return TEST_ROOT.with(|root| root.borrow().clone());
-    #[cfg(all(windows, not(test)))]
+    #[cfg(not(test))]
     return super::root::data_root().ok().map(|root| root.as_path().to_path_buf());
-    #[cfg(all(not(windows), not(test)))]
-    return None;
 }
 
 #[cfg(test)]

@@ -72,16 +72,19 @@ impl AgyProvider {
 
 fn default_workspace() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(dir); }
-    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("agent-radar").join("assistant")
+    crate::platform_paths::local_state_dir_or_temp().join("assistant")
 }
 
 fn find_agy() -> Option<PathBuf> {
-    let file = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let file = crate::platform_paths::exe("agy");
+    let file = file.as_str();
     let from_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join(file));
-    let installed = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("agy").join("bin").join(file));
+    // Where the installer leaves it: `agy/bin` under `%LOCALAPPDATA%` on Windows, `~/.local/bin` elsewhere.
+    let installed = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("agy").join("bin").join(file))
+    } else {
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local").join("bin").join(file))
+    };
     from_path.chain(installed).find(|p| p.is_file())
 }
 
