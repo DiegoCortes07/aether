@@ -114,3 +114,25 @@ fn the_model_cannot_remove_a_root() {
     assert!(r.aether.pending.lock().unwrap().is_none());
     assert_eq!(r.memory.aether_roots(), vec![r.t.root.to_string_lossy().into_owned()]);
 }
+
+#[test]
+fn the_default_root_is_the_github_folder_of_the_known_documents_folder_when_there_is_one() {
+    let home = std::path::Path::new(r"C:\Users\u");
+    let moved = std::path::PathBuf::from(r"C:\Users\u\OneDrive\Documentos");
+    assert_eq!(crate::aether::default_root_in(Some(moved), home), std::path::PathBuf::from(r"C:\Users\u\OneDrive\Documentos\GitHub"));
+}
+
+#[test]
+fn without_a_known_documents_folder_the_default_root_falls_back_to_documents_of_the_profile() {
+    let home = std::path::Path::new(r"C:\Users\u");
+    let fallback = std::path::PathBuf::from(r"C:\Users\u\Documents\GitHub");
+    assert_eq!(crate::aether::default_root_in(None, home), fallback);
+    assert_eq!(crate::aether::default_root_in(Some(std::path::PathBuf::new()), home), fallback, "an empty answer is no answer");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_known_documents_folder_resolves_to_an_existing_absolute_folder_on_windows() {
+    let documents = crate::aether::known_documents().expect("the Known Folder API answers");
+    assert!(documents.is_absolute() && documents.is_dir(), "{documents:?}");
+}

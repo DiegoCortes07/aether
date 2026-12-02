@@ -519,7 +519,7 @@ fn roots_text(value: &Value) -> (String, String) {
         format!("{} · {exists}", text(row["path"].as_str().unwrap_or_default(), PATH))
     }).collect();
     if value["default"].as_bool() == Some(true) {
-        lines.push("No hay raíces guardadas: se usa el valor por defecto (Documents\\GitHub de tu perfil).".into());
+        lines.push("No hay raíces guardadas: se usa el valor por defecto (la carpeta GitHub de tus Documentos, aunque OneDrive los haya movido).".into());
     }
     lines.push("/roots add <ruta> añade una raíz y /roots remove <ruta> quita una guardada; las dos piden confirmación.".into());
     (format!("Raíces de trabajo ({})", rows.len()), lines.join("\n"))

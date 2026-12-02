@@ -894,11 +894,49 @@ fn clear_turns(m: &crate::persistence::Memory, conversation: Option<&String>) ->
     match conversation { None => m.aether_clear_turns(), Some(key) => m.conversation_clear_turns(key) }
 }
 
-/// The default working root when the user has not named one.
+/// The default working root when the user has not named one: the `GitHub` folder inside the user's Documents folder, wherever
+/// Windows keeps it (OneDrive redirection, a localized name).
 pub fn default_root() -> String {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
-    std::path::Path::new(&home).join("Documents").join("GitHub").to_string_lossy().into_owned()
+    default_root_in(known_documents(), std::path::Path::new(&home)).to_string_lossy().into_owned()
 }
+
+/// The decision behind `default_root`: the known Documents folder when it resolved, else `<home>\Documents`.
+pub(crate) fn default_root_in(documents: Option<std::path::PathBuf>, home: &std::path::Path) -> std::path::PathBuf {
+    documents.filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| home.join("Documents")).join("GitHub")
+}
+
+/// The user's real Documents folder (`FOLDERID_Documents`), which follows OneDrive and localized names; `None` when the API fails.
+#[cfg(windows)]
+pub(crate) fn known_documents() -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[repr(C)]
+    struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    const FOLDERID_DOCUMENTS: Guid = Guid { data1: 0xFDD3_9AD0, data2: 0x238F, data3: 0x46AF, data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7] };
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `raw` receives a NUL-terminated wide string owned by COM; it is copied and freed exactly once, also on failure.
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut raw);
+        let path = (hr >= 0 && !raw.is_null()).then(|| {
+            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(raw, len)))
+        });
+        CoTaskMemFree(raw.cast());
+        path
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn known_documents() -> Option<std::path::PathBuf> { None }
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
