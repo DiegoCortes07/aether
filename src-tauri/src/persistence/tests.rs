@@ -872,3 +872,24 @@ fn removing_a_root_that_is_not_saved_is_refused_and_writes_nothing() {
     assert_eq!(m.aether_roots(), vec!["C:/w/uno"]);
     assert_eq!(m.audit_list(50).len(), audit, "no audit row for a refusal");
 }
+
+#[test]
+fn the_setup_offer_is_claimed_once_and_stays_claimed() {
+    let m = Memory::open_in_memory().unwrap();
+    assert!(!m.setup_offer_shown());
+    assert!(m.claim_setup_offer(5), "the first claim wins");
+    assert!(m.setup_offer_shown());
+    assert!(!m.claim_setup_offer(6), "a second claim finds it taken");
+    assert!(m.setup_offer_shown());
+    assert!(m.audit_list(10).is_empty(), "showing a note is not a decision: no audit row");
+}
+
+#[test]
+fn the_setup_offer_survives_reopening_the_database() {
+    let dir = std::env::temp_dir().join(format!("agent-radar-setup-offer-{}", uuid::Uuid::new_v4()));
+    let db = dir.join("radar_memory.db");
+    assert!(Memory::open(&db).unwrap().claim_setup_offer(1));
+    assert!(Memory::open(&db).unwrap().setup_offer_shown());
+    assert!(!Memory::open(&db).unwrap().claim_setup_offer(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -18,6 +18,7 @@ use std::sync::Mutex;
 mod work;
 /// `/roots` through the panel (S3 of aether-install-setup), with and without a provider.
 mod roots;
+mod setup;
 
 /// The flag says whether the provider is ready; an unready one is a machine with no provider configured yet.
 struct Counting(Arc<AtomicUsize>, bool);

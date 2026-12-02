@@ -107,6 +107,13 @@ pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
     crate::observer::cli::stop_main(args, || root::data_root().ok())
 }
 
+/// `aether-tui --setup` (dispatched by `dispatch_helper`): the guided setup on the plain console, then, if the user says so,
+/// the TUI.
+#[cfg(windows)]
+pub(crate) fn setup(args: &[std::ffi::OsString]) -> i32 {
+    commands::setup_console::main(args)
+}
+
 /// Exit codes: 0 quit by the user, 1 terminal/IO failure, unresolved data root or failed terminal restore, 2 not attached to an interactive terminal.
 pub(crate) fn run() -> i32 {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
@@ -142,7 +149,9 @@ pub(crate) fn run() -> i32 {
         let hidden = parts.as_ref().map(|p| p.store.hidden()).unwrap_or_default();
         let terminals = assistant::HostTerminals::system();
         let terminals = match parts { Some(p) => terminals.with_store(p.store), None => terminals };
-        let panel = chat_panel(&*session).observe_host_with(std::sync::Arc::new(terminals), hidden);
+        let mut panel = chat_panel(&*session).observe_host_with(std::sync::Arc::new(terminals), hidden);
+        // First run: one quiet note suggesting `/setup` while no engine can answer; it never blocks the radar or quitting.
+        panel.offer_setup_once();
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
         run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})

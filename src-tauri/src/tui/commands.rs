@@ -28,6 +28,7 @@ use ratatui::Frame;
 
 pub(crate) mod conversation;
 pub(crate) mod direct;
+pub(crate) mod setup_console;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -56,7 +57,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 60] = [
+pub(crate) const COMMANDS: [Command; 61] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -88,6 +89,8 @@ pub(crate) const COMMANDS: [Command; 60] = [
     Command { name: "folders", usage: "/folders [forget <carpeta>]", about: "carpetas aprobadas para arrancar agentes sin preguntar; forget revoca una", takes_args: true },
     // No old name starts with `ro`, so no earlier completion changes.
     Command { name: "roots", usage: "/roots [add|remove <ruta>]", about: "carpetas raíz de trabajo: lista, añade o quita (add y remove piden confirmación)", takes_args: true },
+    // After `status`, `send` and `stop`: `/s`, `/se` and `/st` still complete to `/status`, `/send` and `/status`.
+    Command { name: "setup", usage: "/setup", about: "diagnóstico del entorno y cómo configurar proveedor, claves y raíces", takes_args: false },
     Command { name: "watch", usage: "/watch [off] [agente]", about: "avisa cuando un agente termina, pide permiso o queda en reposo", takes_args: true },
     Command { name: "alerts", usage: "/alerts", about: "sesiones que te necesitan ahora: permisos y errores", takes_args: false },
     // After `alerts`, so `/al` still completes to `/alerts` as it did before `/alias` existed.

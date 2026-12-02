@@ -768,6 +768,18 @@ impl Memory {
         read_last_seen(&conn)
     }
 
+    /// Whether the first-run offer of `/setup` was already shown (`jarvis_settings` key `'setup_offer_shown'`).
+    pub fn setup_offer_shown(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 1 FROM jarvis_settings WHERE key = 'setup_offer_shown'", [], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    /// Takes the one-time first-run offer: true for the first caller only, even across processes.
+    pub fn claim_setup_offer(&self, now: u64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR IGNORE INTO jarvis_settings (key, value) VALUES ('setup_offer_shown', ?1)", [now.to_string()]).is_ok_and(|changed| changed == 1)
+    }
+
     /// Records a look at the window. It only moves forward and is not a decision, so it is not audited.
     pub fn set_last_seen(&self, now: u64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();

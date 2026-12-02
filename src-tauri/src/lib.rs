@@ -80,6 +80,9 @@ pub const OBSERVER_FLAG: &str = "--observer";
 /// Helper mode that stops the observer of a data root: `--observer-stop [--data-root <absolute path>]`.
 pub const OBSERVER_STOP_FLAG: &str = "--observer-stop";
 
+/// Helper mode of the guided setup: `--setup` runs it on the console and goes on to the TUI when the user asks.
+pub const SETUP_FLAG: &str = "--setup";
+
 /// Entry of the headless observer (`aether-observer` binary and `aether-tui --observer`); returns its process exit code.
 #[cfg(windows)]
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
@@ -100,6 +103,16 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     if first == OBSERVER_STOP_FLAG {
         #[cfg(windows)]
         return Some(tui::observer_stop(&args[2..]));
+        #[cfg(not(windows))]
+        {
+            eprintln!("aether-tui: unsupported platform (Windows only)");
+            return Some(1);
+        }
+    }
+    // The guided setup: reads and writes only what the user confirms, then may continue into the terminal UI.
+    if first == SETUP_FLAG {
+        #[cfg(windows)]
+        return Some(tui::setup(&args[2..]));
         #[cfg(not(windows))]
         {
             eprintln!("aether-tui: unsupported platform (Windows only)");
