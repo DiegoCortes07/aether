@@ -19,6 +19,10 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 - Up/Down select these values; Tab, Enter on an empty or partial value, or a click inserts the value and a trailing space, never executing it. Enter on an explicitly typed complete value (for example `/theme claro`) executes that exact command even while suggestions remain visible. Once no next-stage value list remains, another Enter submits the completed line. Esc hides suggestions so you can execute the exact text instead.
 - Every built-in keeps a usage/description guide after a space, including commands without arguments. Existing model/effort hints still list the active provider/model's available values. Unknown commands remain unknown; completion never changes command recognition or dispatch.
 
+## Public web research (normal chat)
+
+Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», without a slash command. Before any search, review the exact query and Tavily destination on the confirmation card, then type «sí» or «no». See [setup, search limits and citation guidance](aether-web-research.md).
+
 ## Commands
 
 | Usage | What it does | Asks for confirmation |
