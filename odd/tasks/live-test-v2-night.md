@@ -48,7 +48,7 @@ Strategy: local-only work units, no branch chain or publication. Regressions fol
 - T3 S3: actual ConPTY #10 completed 16 ordered steps including two intentional failures; chat replied during run and closing the viewer did not cancel it. Actual isolated hosted shell read, protected and absent IDs rejected; instrumented host recorded no write or resize. Inline.
 - T4 S4: two consecutive 25-run series (#15–39 and #45–69) with fresh processes and one persistent SQLite. The second passed exact readback for quotes, emoji, newline and 240-character note. Forced exits #40, #70 never marked successful on reopening; 20 returned by history, old run still available. Inline. 3458e0d.
 - T5 S5: recommend → start_agent card read back from actual journal, written denial for #2/#3/#11/#12 produced zero terminals, writes or changed fixture files. Confirmed payload delivered once in a guarded-host test, excluding a later note. Actual nested authenticated Codex correction not established. Inline. e489061, 3458e0d.
-- T6 S1–S5: independent Windows check found a timestamp collision on 52089e5. Deterministic RED, local SHA-256 over checked file handles in e7af1ae, then final independent Windows quick (86/86) and affected Rust suites (183/183). Ubuntu attempted once, failed before cargo (Windows CRLF archive, corrected locally), Ubuntu scratch removed. Native Windows recursive cleanup refused, no owned lab processes. Pending: Ubuntu rerun permission, authenticated Codex proof, Windows lab folder removal. See `docs/aether-live-night-report.md`.
+- T6 S1–S5: independent Windows check found a timestamp collision on 52089e5. Deterministic RED, local SHA-256 over checked file handles in e7af1ae, then final independent Windows quick (86/86) and affected Rust suites (183/183). Ubuntu recheck of 20e3e40: clean patch, 14 matching hashes, native Node 12/12. Linux Rust suites unexecuted: no usable Rust toolchain, exit 21; Linux scratch removed. Authenticated Codex proof and Windows lab removal remain pending. See `docs/aether-live-night-report.md`.
 
 ## Log
 L1 (verbatim):
@@ -134,3 +134,5 @@ GOAL NOCTURNO: Quiero que dejes el sistema de pruebas en vivo (`/live` v2 en est
       resultados exactos de verificación en Windows y Linux, y confirmación de limpieza de recursos.
 
 L2: “si” — one temporary lab under the user's .tmp directory, TEMP/TMP only for lab processes; one application server plus the browser's mandatory internal loopback proxy. No exception for concurrency, external paid APIs, production data or approval guards.
+
+L3 (2026-12-03): “dale, sigue con las pruebas de ubuntu” — repeated the Ubuntu validation only, offline; no additional permission for installation or agent authentication.
