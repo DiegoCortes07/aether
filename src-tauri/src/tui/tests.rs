@@ -2570,6 +2570,22 @@ fn y_on_the_empty_input_answers_an_open_question_through_the_loop_and_an_expired
     assert_eq!(said, ["y"], "typed, then sent as a message");
 }
 
+#[test]
+fn the_bandejas_s_and_n_answer_aethers_question_as_y_and_n_do_and_a_dangerous_one_takes_only_n() {
+    // bandeja S4: «pregunta de AETHER» answered from the sheet, through the chat's own answer.
+    let later = crate::collector::now_ms() + 60_000;
+    let bandeja = |key: char| vec![Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('!'))), None, Some(press(KeyCode::Char(key))), None];
+    let (frame, said) = asked_run(later, true, false, bandeja('s'));
+    assert_eq!(said, ["sí"], "{frame}");
+    assert!(frame.contains("Bandeja") && frame.contains("nada te espera"), "answered, nothing else waits\n{frame}");
+    let (_, said) = asked_run(later, true, false, bandeja('n'));
+    assert_eq!(said, ["no"]);
+    let (frame, said) = asked_run(later, true, true, bandeja('s'));
+    assert!(said.is_empty(), "the danger phrase is typed in the chat: {said:?}\n{frame}");
+    let (_, said) = asked_run(later, true, true, bandeja('n'));
+    assert_eq!(said, ["no"]);
+}
+
 // ---- chat-decision-selector S2: the selector's digits and clicks through the loop --------------------------------
 
 /// The loop over `script` with a chat that received `events` (its engine holds a question until `held`), starting on

@@ -3799,4 +3799,42 @@ dismissed item stays in place, faint, until the sheet closes, and is gone after 
 request, a new question) is a new item. Ctrl+C keeps arming the quit; every other key does nothing under the sheet. A
 click selects an item or does what its hint says, and the wheel moves.
 
-**Not yet (later slices).** Answering from the sheet (T2) and the line of the day (T3).
+**Answers (T2; S4–S5).** Under the preview, each answer the selected item takes, one row each with its key in a cap,
+the first one lit (`inbox::choices`). Answering moves on to the next pending item by itself, and the answered one stays
+in place marked (`✓ respondiste: sí`, `✓ pedido a AETHER: integrar`) until the sheet closes; unlike a dismissal, `u`
+cannot take an answer back: it already left Aether.
+
+| Item | Keys | What they do |
+|---|---|---|
+| permission, Claude Code in a terminal Aether hosts, its dialog on screen | `1` Sí · `N` No | Enter (the cursor is on «1. Yes») or Esc (the «No» row says it takes it), written only while the screen is still the one read; `N` is the number the screen gives «No» |
+| AETHER's question | `s` sí · `n` no | the chat's own answer, as its `y`/`n` (keys rule 18); a dangerous one takes only `n`, its phrase is typed in the chat |
+| an agent that stopped, in a terminal Aether hosts | `R` reiniciar donde quedó | `/restart t-<id>` as if typed: AETHER asks its «sí» first |
+| a ready branch | `Enter` integrar en `<base>` | `/merge <misión>` as if typed: every precondition, then AETHER's «sí»; nothing is integrated before it |
+
+**Permission safety (S5).** Only one format is answered from the sheet, the one whose words say what each key does:
+Claude Code's own dialog at the end of its screen (`inbox::claude_dialog`): «Do you want to …?», the cursor `❯` on
+«1. Yes», and «N. No, and tell Claude what to do differently (esc)». The sheet's read of the hosted terminal (the same
+solo-lectura watch, the host's `screen` rows) is what the key is checked against: the bytes go to the host with those
+rows (`TerminalClient::write_if_screen`), and the host compares them with the screen it keeps and writes under the
+session's lock, the one its output reader takes to draw, so nothing the program prints can come between the check and
+the write. Then:
+
+- a screen that changed (`screen_changed`), a host built before the operation (`bad_request`), or no answer from it:
+  nothing is written, the sheet closes and the terminal opens, with a line in the chat saying why;
+- any other program or format (Gentle Shell, Codex, Antigravity, a `[y/n]`, «Yes, and don't ask again», a screen not
+  read yet): no answers are drawn («Este formato se responde en su terminal: o la abre.») and a key opens the terminal;
+- a session Aether only observes: never answered, only opened (`o` selects it in Radar).
+
+The host operation is `write_if_screen {id, data, screen}` (`terminal/host.rs`), tested against the real host in
+`tests/terminal_host.rs`; the sheet's side is tested with a fake terminal (`inbox/tests.rs`): the key writes exactly
+Enter or Esc while the dialog is still there, and writes nothing and opens the terminal when it changed.
+
+**The line of the day (T3; S6): not drawn.** The prototype ends the sheet with the day in one line (when some agent
+worked, when one waited for the user, and the minutes it waited). Aether does not keep that today: what the observer
+sees lives in an in-memory ring of the last 5000 events (`EventStore`, `observer/headless.rs` `EVENT_CAPACITY` and
+the TUI's copy, `tui/observer.rs` `RING_CAPACITY`), lost on every restart and too short for a day
+with several agents, and nothing writes when a session waited or for how long. The sheet is built without the line; it
+is not filled with estimates. How it could be recorded is a proposal waiting for the user's answer
+(`odd/tasks/bandeja-riel-orbita.md`, T3).
+
+**Not yet.** Clicking an answer (keys only for now).

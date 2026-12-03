@@ -335,15 +335,64 @@ fn inbox_scene(w: u16, h: u16, moves: usize, empty: bool) -> String {
         board.inbox.apply(inbox::Tray::Move(1), &entries);
     }
     let entries = board.inbox.entries(items);
+    sheet_html(w, h, &board, &hud, &entries, None)
+}
+
+/// The board and the chat with the open Bandeja over them, its selected terminal showing `screen`.
+fn sheet_html(w: u16, h: u16, board: &Board, hud: &super::hud::HudModel, entries: &[inbox::Entry], screen: Option<&[String]>) -> String {
     let panel = chat();
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal
         .draw(|f| {
-            render_board_chat(f, &State::default(), Some(&hud), board.content(), &Picker::default(), Some(&panel));
-            inbox::render(f, &board.inbox, &entries, None, NOW);
+            render_board_chat(f, &State::default(), Some(hud), board.content(), &Picker::default(), Some(&panel));
+            inbox::render(f, &board.inbox, entries, screen, NOW);
         })
         .unwrap();
     html(terminal.backend().buffer())
+}
+
+/// The Bandeja on a permission of a Claude Code terminal Aether hosts (bandeja S4–S5): its dialog on screen, so `1`
+/// and `3` answer it, the first one lit; with `answered`, after `1`, on to the next one with the first marked answered.
+fn inbox_answer_scene(answered: bool) -> String {
+    let mut board = Board::default();
+    let hud = hud_model("Observador conectado", &usage(), None, NOW);
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
+    let claude = inbox::Item {
+        id: "perm:h1".into(),
+        need: inbox::Need::Permission { tool: Some("Bash".into()), detail: Some("npm test".into()) },
+        agent: Some(("claude".into(), None)),
+        project: Some("c:/work/hackamine2026".into()),
+        model: Some("claude-opus-4-8".into()),
+        since: Some(NOW - 2 * MIN),
+        row: Some("c".into()),
+        hosted: Some("h1".into()),
+    };
+    let mut items = vec![claude];
+    items.extend(inbox::items(&inbox::Sources { rows: &board.rows, events: &board.events, hosted: &board.hosted, question: None, missions: &[], lows: hud.lows() }));
+    let screen: Vec<String> = [
+        "● Bash(npm test)",
+        "  ⎿  Running…",
+        "",
+        " Bash command",
+        "   npm test",
+        "   Run the test suite",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and don't ask again for npm test commands in C:\\work\\hackamine2026",
+        "   3. No, and tell Claude what to do differently (esc)",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    board.inbox.open(items.clone());
+    if answered {
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.answered(&entries, "respondiste: sí");
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.apply(inbox::Tray::Select(0), &entries);
+    }
+    let entries = board.inbox.entries(items);
+    sheet_html(140, 44, &board, &hud, &entries, Some(&screen))
 }
 
 #[test]
@@ -389,6 +438,8 @@ fn write_the_preview_page() {
         ("140×44 · Bandeja · rama lista", inbox_scene(140, 44, 3, false)),
         ("140×44 · Bandeja · cuota", inbox_scene(140, 44, 4, false)),
         ("140×44 · Bandeja · nada te espera", inbox_scene(140, 44, 0, true)),
+        ("140×44 · Bandeja · permiso de Claude Code con respuestas (1 · 3)", inbox_answer_scene(false)),
+        ("140×44 · Bandeja · permiso respondido", inbox_answer_scene(true)),
         ("88×30 · Bandeja a pantalla completa", inbox_scene(88, 30, 0, false)),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),

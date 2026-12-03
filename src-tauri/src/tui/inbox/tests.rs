@@ -195,7 +195,10 @@ fn the_sheets_keys_and_nothing_else() {
     assert_eq!(key(press(KeyCode::Char('o'))), Some(Tray::Open));
     assert_eq!(key(press(KeyCode::Char('x'))), Some(Tray::Dismiss));
     assert_eq!(key(press(KeyCode::Char('u'))), Some(Tray::Undo));
-    for code in [KeyCode::Char('q'), KeyCode::Char('i'), KeyCode::Enter, KeyCode::Char('!')] {
+    for (code, answer) in [(KeyCode::Enter, '\r'), (KeyCode::Char('1'), '1'), (KeyCode::Char('3'), '3'), (KeyCode::Char('s'), 's'), (KeyCode::Char('n'), 'n'), (KeyCode::Char('R'), 'R')] {
+        assert_eq!(key(press(code)), Some(Tray::Answer(answer)), "{code:?}");
+    }
+    for code in [KeyCode::Char('q'), KeyCode::Char('i'), KeyCode::Char('r'), KeyCode::Char('0'), KeyCode::Char('!')] {
         assert_eq!(key(press(code)), None, "{code:?}");
     }
     assert_eq!(key(KeyEvent { modifiers: KeyModifiers::CONTROL, ..press(KeyCode::Char('o')) }), None);
@@ -286,6 +289,205 @@ fn on_a_narrow_screen_the_sheet_is_the_whole_screen_with_the_preview_under_the_l
     let list = lines.iter().position(|l| l.contains("pide permiso")).unwrap();
     let preview = lines.iter().position(|l| l.contains("Quiere ejecutar")).unwrap();
     assert!(preview > list, "{text}");
+}
+
+// ---------- bandeja S4–S5: the answers ----------
+
+/// Claude Code's permission dialog as its terminal draws it, the cursor on «1. Yes».
+fn claude_screen() -> Vec<String> {
+    [
+        "● Bash(npm test)",
+        "  ⎿  Running…",
+        "╭──────────────────────────────────────────────╮",
+        "│ Bash command                                 │",
+        "│   npm test                                   │",
+        "│   Run the test suite                         │",
+        "│ Do you want to proceed?                      │",
+        "│ ❯ 1. Yes                                     │",
+        "│   2. Yes, and don't ask again for npm test commands in C:\\work\\rutas │",
+        "│   3. No, and tell Claude what to do differently (esc) │",
+        "╰──────────────────────────────────────────────╯",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn lines(text: &[&str]) -> Vec<String> {
+    text.iter().map(|l| (*l).to_owned()).collect()
+}
+
+/// A terminal host that holds one screen: it writes only while that screen is exactly the one given, as the real host's
+/// `write_if_screen` does, and records every write. `outdated` answers as a host built before the operation.
+#[derive(Default)]
+struct FakeTerminal {
+    screen: std::cell::RefCell<Vec<String>>,
+    writes: std::cell::RefCell<Vec<Vec<u8>>>,
+    calls: std::cell::Cell<usize>,
+    outdated: bool,
+}
+
+impl FakeTerminal {
+    fn showing(screen: Vec<String>) -> Self {
+        Self { screen: std::cell::RefCell::new(screen), ..Self::default() }
+    }
+}
+
+impl ScreenKeys for FakeTerminal {
+    fn write_if_screen(&self, id: &str, data: &[u8], screen: &[String]) -> Result<(), TermError> {
+        assert_eq!(id, "h1", "only the item's own terminal");
+        self.calls.set(self.calls.get() + 1);
+        if self.outdated {
+            return Err(TermError::bad_request());
+        }
+        if *self.screen.borrow() != screen {
+            return Err(TermError::screen_changed());
+        }
+        self.writes.borrow_mut().push(data.to_vec());
+        Ok(())
+    }
+}
+
+/// A permission of Claude Code's session `perm`, in the hosted terminal `h1` (or one Aether only observes).
+fn permission_item(hosted_by_aether: bool, source: Option<&str>) -> Item {
+    let mut rows = [row("perm", 0, "waiting-permission")];
+    rows[0].source = source.map(str::to_owned);
+    let host = [hosted("h1", "perm", true)];
+    let host: &[SessionInfo] = if hosted_by_aether { &host } else { &[] };
+    items(&sources(&rows, &[permission("perm", NOW - 60_000, "npm test")], host, &[], &[], None)).remove(0)
+}
+
+#[test]
+fn claude_codes_dialog_is_read_only_with_the_cursor_on_yes_and_a_no_that_takes_esc() {
+    assert_eq!(claude_dialog(&claude_screen()), Some(Dialog { no: '3' }));
+    let two = lines(&["Do you want to make this edit to search.ts?", "❯ 1. Yes", "  2. No, and tell Claude what to do differently (esc)"]);
+    assert_eq!(claude_dialog(&two), Some(Dialog { no: '2' }));
+    let glued = lines(&["Doyouwanttoproceed?", "❯1.Yes", "2.Yes,anddon'taskagain", "3.No,andtellClaudewhattododifferently(esc)"]);
+    assert_eq!(claude_dialog(&glued), Some(Dialog { no: '3' }), "the host sometimes drops the spaces");
+    let mut moved = claude_screen();
+    moved[7] = "│   1. Yes                                     │".into();
+    moved[8] = "│ ❯ 2. Yes, and don't ask again for npm test commands │".into();
+    assert_eq!(claude_dialog(&moved), None, "the cursor is not on «1. Yes»: Enter would not mean yes");
+    let mut no_esc = claude_screen();
+    no_esc[9] = "│   3. No, and tell Claude what to do differently │".into();
+    assert_eq!(claude_dialog(&no_esc), None, "a «No» that does not say it takes Esc");
+    for other in [
+        lines(&["run_command: rm -rf dist", "  Allow once", "  Allow always", "  Deny"]),
+        lines(&["Delete 3 files? [y/n]"]),
+        lines(&["Quick safety check: Is this a project you created or one you trust?", "❯ 1. Yes, I trust this folder", "  2. No, exit", "Enter to confirm · Esc to cancel"]),
+        Vec::new(),
+    ] {
+        assert_eq!(claude_dialog(&other), None, "{other:?}");
+    }
+    let mut answered = claude_screen();
+    answered.extend((0..25).map(|n| format!("● Write(f{n}.ts)")));
+    assert_eq!(claude_dialog(&answered), None, "a dialog already answered scrolls up: only the screen's end counts");
+}
+
+#[test]
+fn a_permission_key_writes_exactly_its_answer_while_the_question_is_still_on_screen() {
+    let item = permission_item(true, None);
+    let seen = claude_screen();
+    let yes = FakeTerminal::showing(seen.clone());
+    assert_eq!(answer_permission(&yes, &item, Some(&seen), '1'), Sent::Answered("respondiste: sí"));
+    assert_eq!(*yes.writes.borrow(), [b"\r".to_vec()], "Enter, with the cursor on «1. Yes»");
+    let no = FakeTerminal::showing(seen.clone());
+    assert_eq!(answer_permission(&no, &item, Some(&seen), '3'), Sent::Answered("respondiste: no"));
+    assert_eq!(*no.writes.borrow(), [b"\x1b".to_vec()], "Esc, as the «No» row says");
+}
+
+#[test]
+fn a_permission_key_writes_nothing_and_opens_the_terminal_when_the_screen_changed() {
+    let item = permission_item(true, None);
+    let seen = claude_screen();
+    // The program moved on between the sheet's read and the key: the host refuses, under its lock.
+    let mut now = seen.clone();
+    now.push("● Bash(npm test) · respondida en su terminal".into());
+    let changed = FakeTerminal::showing(now);
+    assert_eq!(answer_permission(&changed, &item, Some(&seen), '1'), Sent::Open(SCREEN_CHANGED));
+    assert!(changed.writes.borrow().is_empty());
+    assert_eq!(changed.calls.get(), 1);
+    // A host built before the check cannot promise it: nothing is written either.
+    let outdated = FakeTerminal { outdated: true, ..FakeTerminal::showing(seen.clone()) };
+    assert_eq!(answer_permission(&outdated, &item, Some(&seen), '1'), Sent::Open(CANNOT_CHECK));
+    assert!(outdated.writes.borrow().is_empty());
+}
+
+#[test]
+fn without_claude_codes_dialog_on_a_hosted_screen_the_key_opens_the_terminal_and_asks_the_host_nothing() {
+    let seen = claude_screen();
+    let never = |item: &Item, seen: Option<&[String]>, key: char| {
+        let terminal = FakeTerminal::showing(claude_screen());
+        let sent = answer_permission(&terminal, item, seen, key);
+        assert_eq!(terminal.calls.get(), 0, "the host is never asked");
+        sent
+    };
+    let claude = permission_item(true, None);
+    assert_eq!(never(&claude, Some(&seen), '2'), Sent::Open(ANSWER_THERE), "«Yes, and don't ask again» is answered in its terminal");
+    assert_eq!(never(&claude, Some(&seen), 's'), Sent::Open(ANSWER_THERE));
+    assert_eq!(never(&claude, None, '1'), Sent::Open(ANSWER_THERE), "a screen not read yet");
+    let allow = lines(&["run_command: rm -rf dist", "  Allow once", "  Deny"]);
+    assert_eq!(never(&claude, Some(&allow), '1'), Sent::Open(ANSWER_THERE), "another format");
+    let gentle = permission_item(true, Some("gentle-shell"));
+    assert_eq!(never(&gentle, Some(&seen), '1'), Sent::Open(ANSWER_THERE), "Gentle Shell draws Claude's words but is another program");
+    let observed = permission_item(false, None);
+    assert_eq!(never(&observed, Some(&seen), '1'), Sent::Open(ANSWER_THERE), "a session Aether only observes is only opened");
+    assert!(choices(&observed, Some(&seen)).is_empty() && choices(&gentle, Some(&seen)).is_empty());
+}
+
+#[test]
+fn each_need_offers_its_answers_and_the_ones_that_act_go_through_aether() {
+    let keys = |choices: Vec<Choice>| choices.into_iter().map(|c| (c.key, c.label, c.answer)).collect::<Vec<_>>();
+    assert_eq!(keys(choices(&permission_item(true, None), Some(&claude_screen()))), [
+        ('1', "Sí".to_owned(), Answer::Keys(b"\r")),
+        ('3', "No".to_owned(), Answer::Keys(b"\x1b")),
+    ]);
+    let rows = [row("err", 0, "error")];
+    let host = [hosted("h1", "err", false)];
+    let failed = items(&sources(&rows, &[event("err", EventKind::Error, NOW - 60_000)], &host, &[], &[], None)).remove(0);
+    assert_eq!(keys(choices(&failed, None)), [('R', "reiniciar donde quedó".to_owned(), Answer::Command("restart t-h1".into()))]);
+    let observed = items(&sources(&rows, &[event("err", EventKind::Error, NOW - 60_000)], &[], &[], &[], None)).remove(0);
+    assert!(choices(&observed, None).is_empty(), "only a terminal Aether hosts is restarted from here");
+    let question = items(&sources(&[], &[], &[], &[], &[], Some(asked()))).remove(0);
+    assert_eq!(keys(choices(&question, None)), [('s', "sí".to_owned(), Answer::Chat("sí")), ('n', "no".to_owned(), Answer::Chat("no"))]);
+    let danger = items(&sources(&[], &[], &[], &[], &[], Some(Asked { danger: true, ..asked() }))).remove(0);
+    assert_eq!(keys(choices(&danger, None)), [('n', "no".to_owned(), Answer::Chat("no"))], "the danger phrase is typed in the chat");
+    let mission = items(&sources(&[], &[], &[], &[note("m1", "", MissionOutcome::Ready(ready()))], &[], None)).remove(0);
+    assert_eq!(keys(choices(&mission, None)), [('\r', "integrar en main".to_owned(), Answer::Command("merge busqueda".into()))]);
+    let quota = items(&sources(&[], &[], &[], &[], &[low(3)], None)).remove(0);
+    assert!(choices(&quota, None).is_empty());
+}
+
+#[test]
+fn an_answer_moves_on_by_itself_stays_answered_after_closing_and_u_cannot_take_it_back() {
+    let (mut inbox, entries) = opened(three());
+    assert!(inbox.answered(&entries, "respondiste: sí"));
+    let entries = inbox.entries(three());
+    assert_eq!(entries[0].done.as_deref(), Some("respondiste: sí"));
+    assert_eq!(inbox.selected(&entries), Some(1), "on to the next pending one");
+    assert!(!inbox.apply(Tray::Undo, &entries), "an answer has left Aether");
+    assert!(!inbox.answered(&entries[..1], "otra vez"), "the selected one is pending; a done one is not answered twice");
+    inbox.close();
+    inbox.open(three());
+    assert_eq!(inbox.entries(three()).len(), 2, "gone once the sheet closed");
+}
+
+#[test]
+fn the_answers_are_drawn_under_the_preview_the_first_one_lit() {
+    let item = permission_item(true, None);
+    let (inbox, entries) = opened(vec![item]);
+    let screen = claude_screen();
+    let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    terminal.draw(|f| render(f, &inbox, &entries, Some(&screen), NOW)).unwrap();
+    let buf = terminal.backend().buffer();
+    let text: Vec<String> = (0..44).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+    let yes = text.iter().position(|l| l.contains(" 1  Sí")).expect("the yes row");
+    assert!(text[yes + 1].contains(" 3  No"), "{}", text.join("\n"));
+    let x = text[yes].find(" 1 ").map(|at| text[yes][..at].chars().count() as u16).unwrap();
+    assert_eq!(buf[(x + 1, yes as u16)].bg, theme::FOCUS, "the first answer is lit");
+    assert_eq!(buf[(x + 1, yes as u16 + 1)].bg, theme::PILL_BG);
+    let other = lines(&["run_command: rm -rf dist", "  Allow once", "  Deny"]);
+    let text = drawn(&inbox, &entries, Some(&other), 140, 44);
+    assert!(text.contains("Este formato se responde en su terminal: o la abre.") && !text.contains(" 1  Sí"), "{text}");
 }
 
 #[test]

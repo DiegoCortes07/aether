@@ -73,6 +73,7 @@ impl TermError {
     pub fn alive() -> Self { Self::new("alive", "La terminal sigue en ejecución") }
     pub fn busy() -> Self { Self::new("busy", "Todavía hay terminales en ejecución") }
     pub fn io() -> Self { Self::new("io", "La terminal no aceptó la solicitud") }
+    pub fn screen_changed() -> Self { Self::new("screen_changed", "La pantalla de la terminal cambió: no se envió nada") }
     pub fn unavailable() -> Self { Self::new("unavailable", "No se pudo iniciar el host de terminales") }
     pub fn timeout() -> Self { Self::new("timeout", "El host de terminales no respondió a tiempo") }
     pub fn disconnected() -> Self { Self::new("disconnected", "Se perdió la conexión con el host de terminales") }

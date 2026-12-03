@@ -2168,6 +2168,8 @@ where
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
+                // The Bandeja's watch follows the item now selected (bandeja S1).
+                sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
                 let size = terminal.size().map_err(io::Error::other)?;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
                 board.set_phase(board.motion.phase());
@@ -2230,12 +2232,14 @@ where
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
+                // The open Bandeja's preview shows the selected hosted terminal's screen as it changes (bandeja S1).
+                let screened = sync_inbox_screen(&mut board, panel.as_ref(), now.as_ref(), &host);
                 // New sessions or quota readings resize the radar and the quota panel (chat-libre-segundo-plano S3).
                 let size = terminal.size().map_err(io::Error::other)?;
                 let fit = state.fit;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
                 let refit = state.fit != fit;
-                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit {
+                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     board.set_phase(board.motion.phase());
@@ -2251,7 +2255,7 @@ where
                     Action::None
                 } else {
                     match inbox::key(key) {
-                        Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state),
+                        Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state, &host),
                         None => Action::None,
                     }
                 }
@@ -2260,7 +2264,7 @@ where
                 let size = terminal.size().map_err(io::Error::other)?;
                 let entries = board.inbox.entries(inbox_items(&board, panel.as_ref(), shown.as_ref()));
                 match inbox::mouse(&board.inbox, Rect::new(0, 0, size.width, size.height), &entries, event) {
-                    Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state),
+                    Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state, &host),
                     None => Action::None,
                 }
             }
@@ -2992,12 +2996,12 @@ fn inbox_items(board: &Board, panel: Option<&Panel>, hud: Option<&HudModel>) -> 
     })
 }
 
-/// The selected Bandeja item's terminal screen, when the watch is on that terminal and has read it.
+/// The selected Bandeja item's terminal screen, the host's rows as the watch last read them (and the sheet drew them),
+/// when the watch is on that terminal and has read it.
 fn inbox_screen_of(board: &Board, entries: &[inbox::Entry]) -> Option<Vec<String>> {
     let hosted = board.inbox.selected(entries).and_then(|at| entries.get(at)).and_then(|e| e.item.hosted.as_ref())?;
-    let (id, _, screen) = board.inbox_screen.as_ref().filter(|(id, _, _)| id == hosted)?;
-    let _ = id;
-    (!screen.trim().is_empty()).then(|| inbox::screen_tail(screen))
+    let (_, _, screen) = board.inbox_screen.as_ref().filter(|(id, _, _)| id == hosted)?;
+    (!screen.trim().is_empty()).then(|| screen.lines().map(str::to_owned).collect())
 }
 
 /// Keeps the Bandeja's read-only watch on the selected item's hosted terminal (bandeja S1): opened on the one now
@@ -3027,40 +3031,84 @@ fn sync_inbox_screen(board: &mut Board, panel: Option<&Panel>, hud: Option<&HudM
     }
 }
 
-/// A key or a click on the open Bandeja (bandeja S3). `o` closes it and opens the item's terminal the way `o` on the
-/// radar does (its row selected first); on AETHER's question it gives the chat the keys, where the card waits; on a
-/// session Aether only observes it selects it in Radar and says why nothing opened.
-fn act_inbox(tray: inbox::Tray, board: &mut Board, panel: Option<&mut Panel>, hud: Option<&HudModel>, state: &mut State) -> Action {
+/// A key or a click on the open Bandeja (bandeja S3, S4). `o` closes it and opens the item's terminal the way `o` on
+/// the radar does (its row selected first); on AETHER's question it gives the chat the keys, where the card waits; on a
+/// session Aether only observes it selects it in Radar and says why nothing opened. An answer's key answers and moves
+/// on: a permission through `inbox::answer_permission` (S5: when nothing could be written the terminal opens instead),
+/// AETHER's question as its `y`/`n` do, a restart or an integration as `/restart` and `/merge` typed (AETHER asks).
+fn act_inbox(tray: inbox::Tray, board: &mut Board, mut panel: Option<&mut Panel>, hud: Option<&HudModel>, state: &mut State, host: &crate::terminal::client::ClientConfig) -> Action {
     let entries = board.inbox.entries(inbox_items(board, panel.as_deref(), hud));
+    let selected = board.inbox.selected(&entries).and_then(|at| entries.get(at)).cloned();
     match tray {
         inbox::Tray::Close => {
             board.inbox.close();
             board.inbox_screen = None;
             Action::Redraw
         }
-        inbox::Tray::Open => {
-            let Some(item) = board.inbox.selected(&entries).and_then(|at| entries.get(at)).map(|e| e.item.clone()) else { return Action::None };
-            if matches!(item.need, inbox::Need::Question(_)) {
-                board.inbox.close();
-                board.inbox_screen = None;
-                state.focus = Focus::Input;
-                return Action::FocusInput;
+        inbox::Tray::Open => match selected {
+            Some(entry) => open_inbox_item(&entry.item, board, panel, None, state),
+            None => Action::None,
+        },
+        inbox::Tray::Answer(key) => {
+            let Some(entry) = selected.filter(|e| e.done.is_none()) else { return Action::None };
+            let item = entry.item;
+            let seen = inbox_screen_of(board, &entries);
+            if matches!(item.need, inbox::Need::Permission { .. }) {
+                let client = crate::terminal::client::TerminalClient::existing(host.clone(), std::sync::Arc::new(|_| {}));
+                return match inbox::answer_permission(&client, &item, seen.as_deref(), key) {
+                    inbox::Sent::Answered(said) => {
+                        board.inbox.answered(&entries, said);
+                        Action::Redraw
+                    }
+                    inbox::Sent::Open(why) => open_inbox_item(&item, board, panel, Some(why), state),
+                };
             }
-            let Some(row) = item.row else { return Action::None };
-            board.inbox.close();
-            board.inbox_screen = None;
-            let now = crate::collector::now_ms();
-            if board.reveal(&row) {
-                board.rebuild(now);
-            }
-            if item.hosted.is_some() {
-                Action::OpenTerminal
-            } else {
-                if let Some(panel) = panel { panel.tell(ONLY_OBSERVED.into()); }
-                Action::Redraw
+            let Some(choice) = inbox::choices(&item, seen.as_deref()).into_iter().find(|c| c.key == key) else { return Action::None };
+            match choice.answer {
+                inbox::Answer::Chat(word) => {
+                    board.inbox.answered(&entries, choice.said);
+                    Action::Submit(word.to_owned())
+                }
+                inbox::Answer::Command(command) => {
+                    let Some(panel) = panel.as_deref_mut() else { return Action::None };
+                    panel.run_command_scoped(&command, None);
+                    board.inbox.answered(&entries, choice.said);
+                    Action::Redraw
+                }
+                inbox::Answer::Keys(_) => Action::None,
             }
         }
         other => if board.inbox.apply(other, &entries) { Action::Redraw } else { Action::None },
+    }
+}
+
+/// Closes the Bandeja and opens `item`'s terminal, its row selected first, as `o` on the radar does; `why`, when the
+/// key meant to answer, is what the chat says. A session Aether only observes stays selected in Radar and the chat
+/// says why nothing opened; AETHER's question gives the chat the keys.
+fn open_inbox_item(item: &inbox::Item, board: &mut Board, panel: Option<&mut Panel>, why: Option<&str>, state: &mut State) -> Action {
+    if matches!(item.need, inbox::Need::Question(_)) {
+        board.inbox.close();
+        board.inbox_screen = None;
+        state.focus = Focus::Input;
+        return Action::FocusInput;
+    }
+    let Some(row) = item.row.clone() else { return Action::None };
+    board.inbox.close();
+    board.inbox_screen = None;
+    let now = crate::collector::now_ms();
+    if board.reveal(&row) {
+        board.rebuild(now);
+    }
+    if item.hosted.is_some() {
+        if let (Some(panel), Some(why)) = (panel, why) {
+            panel.tell(why.to_owned());
+        }
+        Action::OpenTerminal
+    } else {
+        if let Some(panel) = panel {
+            panel.tell(ONLY_OBSERVED.into());
+        }
+        Action::Redraw
     }
 }
 

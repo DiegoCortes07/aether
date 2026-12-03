@@ -2,7 +2,15 @@
 //! urgent first, and shows what they would otherwise go and read in each terminal.
 //!
 //! `!` opens it with the first pending item selected; inside, `j`/`k` and the arrows move, `o` opens the item's
-//! terminal, `x` dismisses it, `u` takes the last dismissal back and Esc closes. The screen behind steps back
+//! terminal, `x` dismisses it, `u` takes the last dismissal back and Esc closes. Each item's answers have their own
+//! key, the first one lit (S4, `choices`); answering moves on to the next pending item by itself.
+//!
+//! Answering a permission writes to the agent's terminal, so it holds to S5: only a terminal Aether hosts, only Claude
+//! Code's own dialog (`claude_dialog`: its question, the cursor on «1. Yes», a «No» that says it takes Esc), and only
+//! while the host's screen is still exactly the one the sheet read: the host checks it and writes under one lock
+//! (`write_if_screen`). A screen that changed, an older host, another program's format or a session Aether only
+//! observes: nothing is written and the key opens the terminal instead. Restarting and integrating are commands run as
+//! if typed (`/restart`, `/merge`): AETHER asks its «sí» before it acts, as it always does. The screen behind steps back
 //! (`dim_backdrop`, as the provider modal does). The sheet floats over the classic interface and over an attached
 //! terminal alike; when it does not fit as a sheet it takes the whole screen.
 //!
@@ -28,7 +36,7 @@ use super::radar::{self, RadarRow};
 use super::{sprite, theme, tree, universe};
 use crate::aether::dispatch::tools::{MissionNote, MissionOutcome, Ready};
 use crate::model::{AgentEvent, Kind as EventKind};
-use crate::terminal::protocol::SessionInfo;
+use crate::terminal::protocol::{SessionInfo, TermError};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -257,6 +265,8 @@ pub(super) enum Tray {
     Dismiss,
     /// `u`: take the last dismissal back.
     Undo,
+    /// One of the selected item's answers, by its key (`\r` is Enter).
+    Answer(char),
     /// Esc, or a click outside the sheet.
     Close,
 }
@@ -273,6 +283,8 @@ pub(super) fn key(key: KeyEvent) -> Option<Tray> {
         KeyCode::Char('o') => Some(Tray::Open),
         KeyCode::Char('x') => Some(Tray::Dismiss),
         KeyCode::Char('u') => Some(Tray::Undo),
+        KeyCode::Enter => Some(Tray::Answer('\r')),
+        KeyCode::Char(c @ ('1'..='9' | 's' | 'n' | 'R')) => Some(Tray::Answer(c)),
         _ => None,
     }
 }
@@ -379,8 +391,154 @@ impl Inbox {
                 sheet.selected = Some(id);
                 true
             }
-            Tray::Open | Tray::Close => false,
+            Tray::Open | Tray::Close | Tray::Answer(_) => false,
         }
+    }
+
+    /// Marks the selected entry answered (`said` is what the list says of it) and moves on to the next pending one
+    /// (S4). An answer has left Aether: it is kept like a dismissal, but `u` cannot take it back.
+    pub(super) fn answered(&mut self, entries: &[Entry], said: &str) -> bool {
+        let at = self.selected(entries);
+        let Some(sheet) = self.sheet.as_mut() else { return false };
+        let Some(at) = at.filter(|&at| entries[at].done.is_none()) else { return false };
+        let id = entries[at].item.id.clone();
+        sheet.done.push((id.clone(), said.to_owned()));
+        let len = entries.len();
+        if let Some(next) = (1..len).map(|step| (at + step) % len).find(|&i| entries[i].done.is_none()) {
+            sheet.selected = Some(entries[next].item.id.clone());
+        }
+        if self.dismissed.len() == KEPT {
+            self.dismissed.pop_front();
+        }
+        self.dismissed.push_back(id);
+        true
+    }
+}
+
+/// What an answer does (S4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// Bytes for the hosted terminal, written only while its screen is still the one read (`answer_permission`).
+    Keys(&'static [u8]),
+    /// AETHER's open question answered with this word, as typing it and Enter would.
+    Chat(&'static str),
+    /// A command run as if typed (`/restart`, `/merge`): AETHER asks its «sí» before it acts.
+    Command(String),
+}
+
+/// One answer of an item: its key, its words, what it does and what the list says once it is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Choice {
+    pub(super) key: char,
+    pub(super) label: String,
+    pub(super) answer: Answer,
+    pub(super) said: &'static str,
+}
+
+impl Choice {
+    fn cap(&self) -> String {
+        if self.key == '\r' { "Enter".into() } else { self.key.to_string() }
+    }
+}
+
+/// Claude Code's permission dialog, as the end of its screen draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Dialog {
+    /// The number the «No» option is drawn with (`3` beside «Yes, and don't ask again», `2` without it).
+    pub(super) no: char,
+}
+
+/// Rows of the screen's end looked at for the dialog, as `aether::screen_prompt` does.
+const DIALOG_ROWS: usize = 20;
+
+fn flat(line: &str) -> String {
+    line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Claude Code's permission dialog at the end of `screen` (S5), the one format answered from here: «Do you want to …?»,
+/// then the cursor `❯` on «1. Yes» (Enter takes it), then «N. No, and tell Claude what to do differently (esc)» (Esc
+/// takes it). Each of those words is on the screen, so nothing about the program is guessed. Anything else: `None`.
+pub(super) fn claude_dialog(screen: &[String]) -> Option<Dialog> {
+    let start = screen.len().saturating_sub(DIALOG_ROWS);
+    let rows: Vec<String> = screen[start..].iter().map(|row| flat(row)).collect();
+    let asked = rows.iter().rposition(|row| row.contains("doyouwantto"))?;
+    let yes = asked + 1 + rows[asked + 1..].iter().position(|row| row.contains("1.yes"))?;
+    let at = rows[yes].find("1.yes")?;
+    let cursor = rows[yes][..at].ends_with('❯');
+    let only_yes = !rows[yes][at + "1.yes".len()..].starts_with(',');
+    let no_at = yes + 1 + rows[yes + 1..].iter().position(|row| row.contains(".no,andtellclaude"))?;
+    let no_row = &rows[no_at];
+    let digit = no_row[..no_row.find(".no,andtellclaude")?].chars().last().filter(char::is_ascii_digit)?;
+    let others = rows[yes + 1..no_at].iter().all(|row| !row.contains('❯'));
+    (cursor && only_yes && others && no_row.contains("(esc)") && digit != '1').then_some(Dialog { no: digit })
+}
+
+/// Whether `item` is Claude Code's own session (not Gentle Shell or another program that runs on Claude).
+fn claude_code(item: &Item) -> bool {
+    matches!(&item.agent, Some((agent, None)) if agent == "claude")
+}
+
+/// The answers of `item` (S4), the first one lit. `screen` is its hosted terminal's screen as the sheet last read it.
+/// A permission has answers only when `claude_dialog` reads Claude Code's dialog there; any other one is answered in
+/// its own terminal (`o`).
+pub(super) fn choices(item: &Item, screen: Option<&[String]>) -> Vec<Choice> {
+    let choice = |key, label: &str, answer, said| Choice { key, label: label.to_owned(), answer, said };
+    match &item.need {
+        Need::Permission { .. } => match (&item.hosted, screen.and_then(claude_dialog)) {
+            (Some(_), Some(dialog)) if claude_code(item) => vec![
+                choice('1', "Sí", Answer::Keys(b"\r"), "respondiste: sí"),
+                choice(dialog.no, "No", Answer::Keys(b"\x1b"), "respondiste: no"),
+            ],
+            _ => Vec::new(),
+        },
+        Need::Failed { .. } => match &item.hosted {
+            Some(id) => vec![choice('R', "reiniciar donde quedó", Answer::Command(format!("restart t-{id}")), "pedido a AETHER: reiniciar")],
+            None => Vec::new(),
+        },
+        Need::Question(asked) if asked.danger => vec![choice('n', "no", Answer::Chat("no"), "respondiste: no")],
+        Need::Question(_) => vec![choice('s', "sí", Answer::Chat("sí"), "respondiste: sí"), choice('n', "no", Answer::Chat("no"), "respondiste: no")],
+        Need::Ready { slug, ready, .. } => vec![choice('\r', &format!("integrar en {}", ready.base), Answer::Command(format!("merge {slug}")), "pedido a AETHER: integrar")],
+        Need::Quota(_) => Vec::new(),
+    }
+}
+
+/// Writes to a hosted terminal only while its screen is the one given (`TerminalClient::write_if_screen`; a fake in
+/// the tests).
+pub(super) trait ScreenKeys {
+    fn write_if_screen(&self, id: &str, data: &[u8], screen: &[String]) -> Result<(), TermError>;
+}
+
+impl ScreenKeys for crate::terminal::client::TerminalClient {
+    fn write_if_screen(&self, id: &str, data: &[u8], screen: &[String]) -> Result<(), TermError> {
+        crate::terminal::client::TerminalClient::write_if_screen(self, id, data, screen)
+    }
+}
+
+/// What came of a permission's answer key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Sent {
+    /// Written: what the list says.
+    Answered(&'static str),
+    /// Nothing written: the terminal opens instead, and the chat says why.
+    Open(&'static str),
+}
+
+/// What the chat says when a permission's key opened the terminal instead of answering (S5).
+pub(super) const SCREEN_CHANGED: &str = "Su pantalla cambió antes de enviar: no respondí nada. Te abrí su terminal.";
+pub(super) const CANNOT_CHECK: &str = "No pude comprobar que la pregunta siguiera en su pantalla: no respondí nada. Te abrí su terminal.";
+pub(super) const ANSWER_THERE: &str = "Esa pregunta se responde en su terminal: te la abrí.";
+
+/// Key `key` on a permission item (S5): when `seen` (the hosted terminal's screen the sheet read) draws Claude Code's
+/// dialog and `key` is one of its answers, its bytes go to the host, which writes them only while the screen is still
+/// exactly `seen`. Anything else writes nothing and says why the terminal opens instead.
+pub(super) fn answer_permission(keys: &dyn ScreenKeys, item: &Item, seen: Option<&[String]>, key: char) -> Sent {
+    let Some(hosted) = &item.hosted else { return Sent::Open(ANSWER_THERE) };
+    let Some(choice) = choices(item, seen).into_iter().find(|c| c.key == key) else { return Sent::Open(ANSWER_THERE) };
+    let (Answer::Keys(bytes), Some(seen)) = (&choice.answer, seen) else { return Sent::Open(ANSWER_THERE) };
+    match keys.write_if_screen(hosted, bytes, seen) {
+        Ok(()) => Sent::Answered(choice.said),
+        Err(e) if e.code == "screen_changed" => Sent::Open(SCREEN_CHANGED),
+        Err(_) => Sent::Open(CANNOT_CHECK),
     }
 }
 
@@ -488,7 +646,7 @@ pub(super) fn screen_tail(screen: &str) -> Vec<String> {
 }
 
 /// Draws the open sheet over everything already in `frame`: the screen steps back, the sheet takes the light.
-/// `screen` is the selected item's terminal as the host shows it now, when Aether hosts it and could read it.
+/// `screen` is the selected item's terminal screen (the host's rows) as the sheet last read it, when Aether hosts it.
 pub(super) fn render(frame: &mut Frame, inbox: &Inbox, entries: &[Entry], screen: Option<&[String]>, now: u64) {
     let area = frame.area();
     let g = geometry(area);
@@ -672,7 +830,11 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
             let place = item.project.as_deref().map(|p| format!("  en {}", radar::clean(p, 60))).unwrap_or_default();
             put(buf, area.x, y, right, &[Span::styled(format!(" {} ", radar::clean(&what, width.saturating_sub(4))), chip), Span::styled(place, muted)]);
             y += 2;
-            render_screen(buf, area, y, item, screen);
+            y = render_screen(buf, area, y, item, screen);
+            if item.hosted.is_some() && screen.is_some() && choices(item, screen).is_empty() {
+                put(buf, area.x, y, right, &[Span::styled("Este formato se responde en su terminal: o la abre.", muted)]);
+                y += 1;
+            }
         }
         Need::Failed { why } => {
             put(buf, area.x, y, right, &[Span::styled("Se detuvo", muted)]);
@@ -684,7 +846,7 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
                 }
             }
             y += 1;
-            render_screen(buf, area, y, item, screen);
+            y = render_screen(buf, area, y, item, screen);
         }
         Need::Question(asked) => {
             put(buf, area.x, y, right, &[Span::styled(radar::clean(&asked.title, width), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))]);
@@ -700,6 +862,7 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
             }
             let left = asked.expires_at.saturating_sub(now).div_ceil(1000);
             put(buf, area.x, y, right, &[Span::styled(format!("caduca en {left} s"), muted)]);
+            y += 1;
         }
         Need::Ready { slug, branch, ready } => {
             put(buf, area.x, y, right, &[Span::styled("Terminó su misión", muted)]);
@@ -717,6 +880,7 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
                 y += 1;
             }
             put(buf, area.x, y, right, &[Span::styled("sus pruebas corren al integrar", muted)]);
+            y += 1;
         }
         Need::Quota(low) => {
             const BAR: u16 = 30;
@@ -730,7 +894,26 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
             if let Some(at) = low.resets_at.filter(|at| *at > now) {
                 put(buf, area.x, y, right, &[Span::styled("Se renueva en ", muted), Span::styled(super::quota::fmt_in(at - now), Style::new().fg(theme::TEXT))]);
             }
+            y += 1;
         }
+    }
+    render_choices(buf, area, y + 1, &choices(item, screen));
+}
+
+/// The answers under the preview, one row each: the key in a cap, the first one lit (S4), and its words. They stay
+/// inside the preview: on a short sheet they rise over its last rows.
+fn render_choices(buf: &mut Buffer, area: Rect, y: u16, choices: &[Choice]) {
+    let rows = choices.len() as u16;
+    let y = y.min(area.bottom().saturating_sub(rows));
+    for (i, choice) in choices.iter().enumerate() {
+        let lit = i == 0;
+        let cap = if lit {
+            Style::new().fg(theme::SURFACE).bg(theme::FOCUS).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme::TEXT).bg(theme::PILL_BG).add_modifier(Modifier::BOLD)
+        };
+        let words = Style::new().fg(if lit { theme::TEXT } else { theme::NEUTRAL });
+        put(buf, area.x, y + i as u16, area.right(), &[Span::styled(format!(" {} ", choice.cap()), cap), Span::raw(" "), Span::styled(choice.label.clone(), words)]);
     }
 }
 
@@ -748,7 +931,8 @@ fn render_screen(buf: &mut Buffer, area: Rect, y: u16, item: &Item, screen: Opti
             put(buf, area.x, y, right, &[Span::styled("Leyendo su pantalla…", muted)]);
             y + 1
         }
-        (Some(_), Some(lines)) => {
+        (Some(_), Some(screen)) => {
+            let lines = screen_tail(&screen.join("\n"));
             let rows = lines.len() as u16 + 2;
             let well = Rect::new(area.x, y, area.width, rows).intersection(area);
             buf.set_style(well, Style::new().bg(theme::CANVAS));

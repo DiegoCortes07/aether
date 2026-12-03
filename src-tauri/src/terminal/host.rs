@@ -240,6 +240,26 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Writes `data` only while the screen the host keeps is exactly `screen` (the rows `screen` returns): the check
+    /// and the write happen under the session's lock, which the output reader takes to draw, so nothing the program
+    /// prints can come between them. Anything else, or a session that ended, is refused and nothing is written.
+    fn write_if_screen(&self, data: &[u8], screen: &[String]) -> Result<(), TermError> {
+        let state = self.state.lock().unwrap();
+        if !state.alive {
+            return Err(TermError::exited());
+        }
+        if state.mirror.rows() != screen {
+            return Err(TermError::screen_changed());
+        }
+        let mut writer = self.writer.lock().unwrap();
+        let w = writer.as_mut().ok_or_else(TermError::exited)?;
+        let written = w.write_all(data).and_then(|_| w.flush()).map_err(|_| TermError::io());
+        drop(state);
+        written
+    }
+}
+
 struct Host {
     token: String,
     info_path: PathBuf,
@@ -426,6 +446,19 @@ impl Host {
                     .and_then(base64::decode)
                     .ok_or_else(TermError::bad_request)?;
                 session.write_input(&data, owner.as_ref())?;
+                Ok(Value::Null)
+            }
+            // The Bandeja's answer (bandeja S5): written only while the screen is exactly the rows the caller saw.
+            "write_if_screen" => {
+                let session = self.find(request)?;
+                let data = request
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .and_then(base64::decode)
+                    .ok_or_else(TermError::bad_request)?;
+                let screen: Vec<String> = serde_json::from_value(request.get("screen").cloned().ok_or_else(TermError::bad_request)?)
+                    .map_err(|_| TermError::bad_request())?;
+                session.write_if_screen(&data, &screen)?;
                 Ok(Value::Null)
             }
             "link" => {
