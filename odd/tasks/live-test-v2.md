@@ -1,0 +1,112 @@
+# Supervised live review v2
+Objective: durable, actionable review of isolated TUI, loopback SPA and approved local files. Branch: feat/live-test-view (e88d0ee); local Conventional Commits only, no PRs. Run: node scripts/verify.mjs quick + focused Rust/Node suites.
+Delivery: exception-ok for total branch size (local only); forecast ~1,200–1,800 authored lines in coherent units.
+
+## Specs
+### S1
+1. **Bitácora persistente + notas del usuario en vivo:**
+- Persistir cada corrida de `live_test` en SQLite (`radar_memory.db`, o tabla dedicada en `persistence`) con su objetivo, pasos, resultados
+(pasó/falló/motivo) y timestamp, para que no se pierda al iniciar otra corrida ni al cerrar Aether.
+- Permitir anotar hallazgos mientras corre o después de terminar, tanto por comando (`/live note <texto>`) como desde el chat (herramienta de
+AETHER para registrar una nota/observación del usuario ligada a la corrida y paso actual).
+- Mostrar las notas registradas en el panel `/live` y en el resumen de la corrida.
+
+### S2
+2. **Recomendación y puente directo para corregir con un agente:**
+- Al cerrar una corrida (o cuando el usuario pida revisar resultados/notas), AETHER debe poder leer el resumen persistido (pasos fallidos + notas
+del usuario), **explicar en español simple** qué falló o qué quiere cambiar el usuario, **recomendar la corrección concreta** y ofrecer con
+`options` lanzar un agente para corregirlo.
+- Si el usuario acepta (o lo pide en el chat), AETHER prepara el encargo de corrección incluyendo automáticamente el objetivo probado, los pasos
+fallidos y las notas del usuario, pasando por el flujo normal de recomendación/lanzamiento y confirmación de Radar (sin saltarse guardas de
+seguridad).
+
+### S3
+3. **Pruebas web reales con navegador visible (Playwright opcional + fallback HTTP):**
+- Mantener el adaptador HTTP actual como fallback seguro y rápido, y añadir un modo de **navegador real visible (`headed`)** cuando el objetivo
+sea una URL local aprobada (`127.0.0.1:<puerto>` o `localhost:<puerto>`) y el usuario quiera ver e interactuar con una web moderna
+(React/Vite/SPA).
+- Soportar acciones básicas acotadas en el plan: `goto` (solo dentro del mismo origen loopback aprobado), `click` (por selector o texto), `fill`,
+`expect_text` (sobre el DOM renderizado, no solo HTML crudo) y captura de pantalla opcional guardada en la carpeta local de Aether.
+- Usar un runner ligero (por ejemplo script Node con Playwright si está instalado en el entorno, o detección limpia); si Playwright/navegador no
+está disponible, informar claramente y ofrecer el modo HTTP básico sin romper nada.
+
+### S4
+4. **Revisión de documentos y archivos locales:**
+- Añadir un objetivo `document` (o `file`) acotado a archivos locales dentro de las raíces aprobadas por Aether (ej. `.html`, `.md`, `.pdf`,
+`.pptx`, `.docx`, `.png`, `.jpg`), nunca rutas de credenciales ni fuera de raíces permitidas.
+- Permitir abrir el documento con la aplicación predeterminada del sistema operativo mediante `/live open` (Windows y Linux), mientras el usuario
+conversa con AETHER en el chat, va registrando notas/cambios deseados (`/live note` o en lenguaje natural) y al final puede mandar un agente a
+corregir el documento o su fuente.
+
+### S5
+5. **Invariantes y calidad:**
+- El chat **nunca** se bloquea; `/live` sigue siendo solo lectura y cerrarlo no cancela la corrida.
+- Mantener el código compartido portable entre Windows y Linux (sin acoplamientos innecesarios a Windows ni tocar `linux-port`).
+- Aplicar desarrollo guiado por pruebas (tests unitarios + pruebas enfocadas del flujo completo de persistencia, notas, recomendación/handoff a
+agente, web y documentos) y dejar `node scripts/verify.mjs quick` y las suites tocadas en verde.
+- Actualizar `docs/aether-live-test.md` y `docs/aether-tui-commands.md` con ejemplos claros en español de cómo usar los 3 modos (TUI, web real y
+documentos), las notas y el envío a un agente corrector.
+- Commits pequeños y limpios con Conventional Commits en `feat/live-test-view`.
+
+## Tasks
+- T1 (S1/S5) SQLite journal with immutable run/step IDs, bounded notes, reopen tests; delegated storage unit + inline runner and viewer integration. Pending.
+- T2 (S3/S5) Optional headed browser and loopback confinement, truthful HTTP fallback; delegated adapter and tests + inline shared plan integration. Pending.
+- T3 (S4/S5) Existing local documents only, eligibility/recheck and OS handoff; delegated adapter and tests + inline shared plan integration. Pending.
+- T4 (S2/S1/S5) Chat summary, notes, options and explicit guarded correction handoff; shared integration inline. Pending.
+- T5 (S5) Spanish usage, quick + affected suites and independent guard checks. Pending.
+
+## Log
+L1 (request, verbatim):
+Trabaja sobre esta misma rama (`feat/live-test-view`, partiendo de `e88d0ee`) para llevar el sistema de pruebas en vivo (`/live`) a una v2 realmente
+    útil para el usuario en el día a día. Tienes autorización completa para implementar, probar y commitear en esta rama local (sin `git push`, sin PR y
+    sin merge a `main`; no modifiques el worktree hermano `linux-port`).
+
+    ### Objetivo
+    Que el flujo de pruebas en vivo en Aether sirva no solo para la TUI aislada, sino también para **páginas web reales** y **documentos/archivos
+    locales**, **anotando automáticamente hallazgos y notas del usuario** durante la revisión, y permitiendo que **AETHER recomiende qué corregir y
+    ofrezca enviar un agente** (`recommend_agent` + `dispatch_mission` / `start_agent`) con todo ese contexto listo.
+
+    ### Decisiones de producto cerradas (no preguntar, implementar directo)
+    1. **Bitácora persistente + notas del usuario en vivo:**
+       - Persistir cada corrida de `live_test` en SQLite (`radar_memory.db`, o tabla dedicada en `persistence`) con su objetivo, pasos, resultados
+       (pasó/falló/motivo) y timestamp, para que no se pierda al iniciar otra corrida ni al cerrar Aether.
+       - Permitir anotar hallazgos mientras corre o después de terminar, tanto por comando (`/live note <texto>`) como desde el chat (herramienta de
+       AETHER para registrar una nota/observación del usuario ligada a la corrida y paso actual).
+       - Mostrar las notas registradas en el panel `/live` y en el resumen de la corrida.
+
+    2. **Recomendación y puente directo para corregir con un agente:**
+       - Al cerrar una corrida (o cuando el usuario pida revisar resultados/notas), AETHER debe poder leer el resumen persistido (pasos fallidos + notas
+       del usuario), **explicar en español simple** qué falló o qué quiere cambiar el usuario, **recomendar la corrección concreta** y ofrecer con
+       `options` lanzar un agente para corregirlo.
+       - Si el usuario acepta (o lo pide en el chat), AETHER prepara el encargo de corrección incluyendo automáticamente el objetivo probado, los pasos
+       fallidos y las notas del usuario, pasando por el flujo normal de recomendación/lanzamiento y confirmación de Radar (sin saltarse guardas de
+       seguridad).
+
+    3. **Pruebas web reales con navegador visible (Playwright opcional + fallback HTTP):**
+       - Mantener el adaptador HTTP actual como fallback seguro y rápido, y añadir un modo de **navegador real visible (`headed`)** cuando el objetivo
+       sea una URL local aprobada (`127.0.0.1:<puerto>` o `localhost:<puerto>`) y el usuario quiera ver e interactuar con una web moderna
+       (React/Vite/SPA).
+       - Soportar acciones básicas acotadas en el plan: `goto` (solo dentro del mismo origen loopback aprobado), `click` (por selector o texto), `fill`,
+       `expect_text` (sobre el DOM renderizado, no solo HTML crudo) y captura de pantalla opcional guardada en la carpeta local de Aether.
+       - Usar un runner ligero (por ejemplo script Node con Playwright si está instalado en el entorno, o detección limpia); si Playwright/navegador no
+       está disponible, informar claramente y ofrecer el modo HTTP básico sin romper nada.
+
+    4. **Revisión de documentos y archivos locales:**
+       - Añadir un objetivo `document` (o `file`) acotado a archivos locales dentro de las raíces aprobadas por Aether (ej. `.html`, `.md`, `.pdf`,
+       `.pptx`, `.docx`, `.png`, `.jpg`), nunca rutas de credenciales ni fuera de raíces permitidas.
+       - Permitir abrir el documento con la aplicación predeterminada del sistema operativo mediante `/live open` (Windows y Linux), mientras el usuario
+       conversa con AETHER en el chat, va registrando notas/cambios deseados (`/live note` o en lenguaje natural) y al final puede mandar un agente a
+       corregir el documento o su fuente.
+
+    5. **Invariantes y calidad:**
+       - El chat **nunca** se bloquea; `/live` sigue siendo solo lectura y cerrarlo no cancela la corrida.
+       - Mantener el código compartido portable entre Windows y Linux (sin acoplamientos innecesarios a Windows ni tocar `linux-port`).
+       - Aplicar desarrollo guiado por pruebas (tests unitarios + pruebas enfocadas del flujo completo de persistencia, notas, recomendación/handoff a
+       agente, web y documentos) y dejar `node scripts/verify.mjs quick` y las suites tocadas en verde.
+       - Actualizar `docs/aether-live-test.md` y `docs/aether-tui-commands.md` con ejemplos claros en español de cómo usar los 3 modos (TUI, web real y
+       documentos), las notas y el envío a un agente corrector.
+       - Commits pequeños y limpios con Conventional Commits en `feat/live-test-view`.
+
+    Al finalizar, entrégame un resumen corto en español con: qué quedó funcionando, cómo probar cada modo paso a paso y qué pruebas corrieron en verde.
+
+L2: “te autorizo todo!” authorizes gpt-6.2-sol high in place of the unavailable explorer/writer. Original local-only delivery constraints unchanged. Parallel leaf units own disjoint surfaces; shared files have one integration owner. RDD off by clone. Preserve pre-existing .atl changes.

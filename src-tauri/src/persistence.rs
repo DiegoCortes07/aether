@@ -34,6 +34,10 @@ pub use hidden::{DeleteReport, Hidden, HiddenAgent, read_hidden_ids};
 pub(crate) mod ledger;
 #[cfg(test)]
 mod ledger_tests;
+pub(crate) mod live_journal;
+pub(crate) use live_journal::LiveStepOutcome;
+#[cfg(test)]
+mod live_tests;
 pub(crate) mod missions;
 #[cfg(test)]
 mod missions_tests;
@@ -435,6 +439,7 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        live_journal::init(&conn)?;
         let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
@@ -1021,11 +1026,12 @@ impl Memory {
     }
 
     /// Wipes derived tool evidence, project/session memory, AETHER turns (the legacy `aether_turns` and every named conversation), the
-    /// recorded missions and live counters.
+    /// recorded missions, live counters, and live test runs and notes.
     /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        live_journal::clear(&mut conn)?;
         conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
