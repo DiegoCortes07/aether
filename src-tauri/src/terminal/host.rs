@@ -191,6 +191,9 @@ struct Session {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     job: Option<Job>,
+    /// The program's process id, which on Unix is also its process group: the way to kill it when no job holds it.
+    #[cfg_attr(windows, allow(dead_code))]
+    pid: Option<u32>,
 }
 
 impl Session {
@@ -463,6 +466,9 @@ impl Host {
                     return Err(TermError::exited());
                 }
                 let killed = session.job.as_ref().map_or(false, |job| job.terminate(1).is_ok());
+                // No job (it could not be made): SIGKILL the program's own group, since the killer only sends SIGHUP.
+                #[cfg(unix)]
+                let killed = killed || session.pid.is_some_and(|pid| sys::kill_group(pid).is_ok());
                 if !killed {
                     session.killer.lock().unwrap().kill().map_err(|_| TermError::io())?;
                 }
@@ -583,9 +589,16 @@ impl Host {
         // Right after start, so everything the program launches is in the same job.
         let job = Job::new().ok().filter(|job| sys::pty_ref(&*child).map_or(false, |h| job.assign(h).is_ok()));
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let (reader, writer) = match (pair.master.try_clone_reader(), pair.master.take_writer()) {
             (Ok(r), Ok(w)) => (r, w),
             _ => {
+                #[cfg(unix)]
+                {
+                    // SIGHUP alone (portable-pty's `kill`) can be ignored, and nobody would reap the child.
+                    sys::kill_and_reap(&mut *child);
+                }
+                #[cfg(windows)]
                 let _ = child.kill();
                 return Err(TermError::spawn_failed());
             }
@@ -621,6 +634,7 @@ impl Host {
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
             job,
+            pid,
         });
         sessions.push(session.clone());
         prune_exited(&mut sessions);

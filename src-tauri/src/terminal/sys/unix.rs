@@ -27,11 +27,11 @@ impl Job {
     /// `pid` must be the leader of its own process group (the child was started with `process_group(0)` or `setsid`).
     pub fn assign(&self, pid: u32) -> io::Result<()> {
         match i32::try_from(pid) {
-            Ok(group) if group > 0 => {
+            Ok(group) if group > 1 => {
                 self.0.store(group, Ordering::SeqCst);
                 Ok(())
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a process id")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a process group leader")),
         }
     }
 
@@ -43,11 +43,38 @@ impl Job {
         if group == 0 {
             return Ok(());
         }
-        if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
+        signal_group(group)
+    }
+}
+
+/// SIGKILL to the process group `group` (already known to be `> 1`). A group that is gone is success.
+fn signal_group(group: i32) -> io::Result<()> {
+    if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
+}
+
+/// SIGKILL to the process group led by `pid` (a child started in its own group or session). Refuses a pid that is no
+/// real group leader (`<= 1`: `kill(-1)` would reach every process of the user). A group that is gone is success.
+pub fn kill_group(pid: u32) -> io::Result<()> {
+    match i32::try_from(pid) {
+        Ok(group) if group > 1 => signal_group(group),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a process group leader")),
+    }
+}
+
+/// Kills what a pseudo-terminal child started (its whole group, which `portable_pty::Child::kill` does not: it only sends
+/// SIGHUP, which a program may ignore) and reaps the child, so none is left a zombie. Bounded: never blocks for good.
+pub fn kill_and_reap(child: &mut dyn portable_pty::Child) {
+    let by_group = child.process_id().is_some_and(|pid| kill_group(pid).is_ok());
+    if !by_group {
+        let _ = child.kill();
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while !matches!(child.try_wait(), Ok(Some(_))) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -149,6 +176,62 @@ mod tests {
 
     fn alive(pid: i32) -> bool {
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+
+    #[test]
+    fn kill_group_refuses_pids_that_are_no_group_leader_and_accepts_a_gone_group() {
+        for pid in [0, 1, u32::MAX] {
+            assert_eq!(kill_group(pid).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{pid}");
+        }
+        let mut child = Command::new("true");
+        std::os::unix::process::CommandExt::process_group(&mut child, 0);
+        let mut child = child.spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        kill_group(pid).unwrap(); // reaped and gone (ESRCH): nothing to kill is not an error
+    }
+
+    #[test]
+    fn a_pty_child_that_ignores_sighup_is_killed_with_its_group_and_reaped() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let dir = std::env::temp_dir().join(format!("aether-sys-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!("trap '' HUP; sleep 60 & echo $! > '{d}/grandchild'; echo $$ > '{d}/leader'; wait", d = dir.display());
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", &script]);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let pid_of = |name: &str| -> i32 {
+            (0..200).find_map(|_| { std::thread::sleep(std::time::Duration::from_millis(20)); std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok() }).expect("pid file")
+        };
+        let (leader, grandchild) = (pid_of("leader"), pid_of("grandchild"));
+        assert_eq!(child.process_id(), Some(leader as u32));
+        // What the old code did: SIGHUP only. The program shrugs it off.
+        child.kill().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(alive(leader), "the premise: a program that ignores SIGHUP survives portable-pty's kill");
+        kill_and_reap(&mut *child);
+        assert!(wait_gone(grandchild), "the group must die with the leader");
+        assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists(), "the leader must be reaped, not a zombie");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_job_refuses_the_group_ids_that_would_signal_everything() {
+        // `kill(-1, SIGKILL)` reaches every process of the user: pid 1 (and 0) must never become a group. The group is
+        // read back and cleared before any assertion, so even a failing run never signals anything.
+        for pid in [0, 1] {
+            let job = Job::new().unwrap();
+            let result = job.assign(pid);
+            let held = job.0.swap(0, Ordering::SeqCst);
+            assert_eq!(result.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::InvalidInput), "assign({pid})");
+            assert_eq!(held, 0, "assign({pid}) must not store a group");
+            job.terminate(1).unwrap();
+        }
+        let job = Job::new().unwrap();
+        job.assign(2).unwrap();
+        assert_eq!(job.0.swap(0, Ordering::SeqCst), 2, "the smallest real group is still accepted");
     }
 
     fn wait_gone(pid: i32) -> bool {
