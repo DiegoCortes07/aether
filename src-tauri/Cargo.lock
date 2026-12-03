@@ -25,6 +25,7 @@ dependencies = [
  "png",
  "portable-pty",
  "ratatui",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

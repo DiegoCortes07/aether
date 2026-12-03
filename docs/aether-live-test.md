@@ -21,7 +21,7 @@ Pide a AETHER una prueba, lee el plan y apruébalo por escrito. `/live` abre el 
 ## 3. Documento local
 
 1. Pide **«Quiero revisar el documento C:\\Proyectos\\demo\\informe.pptx»**, o **«Revisa /home/ana/proyectos/demo/informe.pdf»** en Linux. Usa la ruta absoluta de un archivo existente bajo una raíz aprobada.
-2. Aprueba el paso de disponibilidad y escribe `/live open`. Solo entonces se solicita abrir el archivo en la aplicación predeterminada. «Disponible» no significa que AETHER haya leído, renderizado o aprobado el contenido.
+2. Aprueba el paso de disponibilidad y escribe `/live open`. Solo entonces se solicita abrir el archivo en la aplicación predeterminada. Aether compara una huella SHA-256 local para detectar cambios, sin enviar el contenido al chat ni guardarlo en la bitácora. «Disponible» no significa que AETHER haya interpretado, renderizado o aprobado el documento.
 3. Mientras lo miras, escribe `/live note Cambiar el título de la diapositiva 2`. También puedes decir **«Anota: falta el pie del gráfico»**. Puedes seguir añadiendo notas después de que termine el paso.
 
 Se admiten HTML, Markdown, PDF, PPTX, DOCX, PNG y JPEG. Se rechazan rutas protegidas y salidas de la raíz. Si editas o reemplazas el archivo, retiras la raíz o reinicias Aether, vuelve a proponer el documento para abrirlo. El historial guarda evidencia, no permiso para abrir el archivo. Revisa solo archivos de confianza: la aplicación externa tiene sus propios permisos.

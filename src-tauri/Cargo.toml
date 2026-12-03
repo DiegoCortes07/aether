@@ -23,6 +23,9 @@ uuid = { version = "1", features = ["v4"] }
 # ConPTY sessions inside the persistent terminal host (src/terminal/).
 portable-pty = "0.9"
 rusqlite = { version = "0.35", features = ["bundled"] }
+# Stream a document fingerprint without loading its contents into chat or memory.
+# Already in the dependency graph for TLS.
+ring = "0.17"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # Standalone terminal UI (src/tui/, bin aether-tui). One crossterm: ratatui's backend must resolve to the direct 0.29.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

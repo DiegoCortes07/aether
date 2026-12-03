@@ -26,6 +26,7 @@ pub(super) struct Binding {
     path: PathBuf,
     original: Arc<File>,
     identity: Identity,
+    digest: [u8; 32],
 }
 
 impl std::fmt::Debug for Binding {
@@ -53,10 +54,12 @@ pub(super) fn bind(path: &str, roots: &[String]) -> Result<Binding, String> {
     let path = eligible(path, roots)?;
     let file = open_for_identity(&path, false)?;
     let identity = check_handle(&file, &path)?;
+    let digest = content_digest(&file, &path, identity)?;
     Ok(Binding {
         path,
         original: Arc::new(file),
         identity,
+        digest,
     })
 }
 
@@ -72,6 +75,14 @@ impl Binding {
     }
 
     fn current(&self, roots: &[String], pin: bool) -> Result<File, String> {
+        let file = self.checked_handle(roots, pin)?;
+        if content_digest(&file, &self.path, self.identity)? != self.digest {
+            return Err(CHANGED.into());
+        }
+        Ok(file)
+    }
+
+    fn checked_handle(&self, roots: &[String], pin: bool) -> Result<File, String> {
         let path = eligible(self.path.to_str().ok_or(UNSAFE)?, roots)?;
         if path != self.path {
             return Err(CHANGED.into());
@@ -93,7 +104,7 @@ impl Binding {
     ) -> Result<(), String> {
         // Reject a now-unapproved root before touching the path or pinning its parents.
         #[cfg(windows)]
-        let _checked = self.current(roots, false)?;
+        let _checked = self.checked_handle(roots, false)?;
         #[cfg(windows)]
         let _ancestors = pin_ancestors(&self.path)?;
         let _guard = self.current(roots, true)?;
@@ -267,6 +278,52 @@ fn check_handle(file: &File, path: &Path) -> Result<Identity, String> {
         return Err(UNSAFE.into());
     }
     file_identity(file)
+}
+
+/// File timestamps can collide even for two different revisions. Read only the checked
+/// regular file, never more than the approved length plus one byte, in constant space.
+fn content_digest(checked: &File, path: &Path, expected: Identity) -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let reader = readable_handle(checked, path)?;
+    if check_handle(&reader, path)? != expected {
+        return Err(CHANGED.into());
+    }
+    let mut input = reader.take(expected.length.saturating_add(1));
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0_u8; 32 * 1024];
+    let mut length = 0_u64;
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(MISSING.into()),
+        };
+        hash.update(&buffer[..count]);
+        length += count as u64;
+    }
+    if length != expected.length || file_identity(input.get_ref())? != expected {
+        return Err(CHANGED.into());
+    }
+    Ok(hash
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes"))
+}
+
+#[cfg(target_os = "linux")]
+fn readable_handle(checked: &File, _: &Path) -> Result<File, String> {
+    use std::os::fd::AsRawFd;
+    // Reopen the already-validated O_PATH descriptor, not a potentially changed pathname.
+    File::open(format!("/proc/self/fd/{}", checked.as_raw_fd())).map_err(|_| MISSING.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn readable_handle(_: &File, path: &Path) -> Result<File, String> {
+    // On Windows the pinned handle has GENERIC_READ and opens reparse points themselves.
+    // Its path and identity are checked before any bytes are read.
+    open_for_identity(path, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -646,6 +703,18 @@ mod tests {
         ] {
             assert!(bind(&candidate, &root.roots()).is_err(), "{candidate:?}");
         }
+    }
+
+    #[test]
+    fn different_bytes_are_refused_even_if_the_filesystem_reports_the_same_revision() {
+        let root = Workspace::new();
+        let path = root.file("slide.pdf");
+        let mut proposal = bind(path.to_str().unwrap(), &root.roots()).unwrap();
+        fs::write(&path, b"other PDF").unwrap();
+        // Model the timestamp collision observed in a native Windows run, independently
+        // of the actual clock resolution on the machine running this regression.
+        proposal.identity = file_identity(&proposal.original).unwrap();
+        assert_eq!(proposal.revalidate(&root.roots()).unwrap_err(), CHANGED);
     }
 
     #[test]
