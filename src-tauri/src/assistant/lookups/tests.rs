@@ -733,3 +733,110 @@ mod unix_system_dirs {
         }
     }
 }
+
+// ---- Aether's own folders (T7, closes L20a): the local read and the project lookups --------------------------------------
+#[cfg(unix)]
+mod aether_data_dirs {
+    use super::*;
+    use crate::platform_paths::fixture::Fixture;
+    use crate::platform_paths::with_env_for_test;
+
+    #[test]
+    fn the_name_guards_refuse_aether_s_folders_and_anything_under_them_and_keep_the_siblings() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for path in [folder.clone(), folder.join("child"), folder.join("aether.db"), folder.join("a/b/c.txt")] {
+                        assert!(agent_data_path(&path), "{mode:?} agent_data_path {path:?}");
+                        assert!(denied_anywhere(&path), "{mode:?} denied_anywhere {path:?}");
+                        assert!(!local::permitted(&path, false), "{mode:?} permitted {path:?}");
+                        assert!(!local::permitted(&path, true), "{mode:?} permitted (real) {path:?}");
+                    }
+                }
+                for folder in fx.allowed(mode) {
+                    for path in [folder.clone(), folder.join("notes.txt")] {
+                        assert!(!agent_data_path(&path), "{mode:?} agent_data_path {path:?}");
+                        assert!(!denied_anywhere(&path), "{mode:?} denied_anywhere {path:?}");
+                    }
+                }
+                assert!(local::permitted(&fx.home.join(".local/share/aether-notes/notes.txt"), false), "a sibling is an ordinary file");
+                assert!(local::permitted(&fx.home.join(".local/share/other/notes.txt"), false));
+            });
+        }
+    }
+
+    #[test]
+    fn a_local_read_of_the_database_or_a_listing_of_aether_s_folders_is_refused_and_a_sibling_is_read() {
+        let fx = Fixture::new();
+        let project = fx.home.join("projects/app").to_string_lossy().into_owned();
+        let memory = Memory::open_in_memory().unwrap();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for (kind, path) in [("read_file", folder.join("aether.db")), ("list_dir", folder.clone()), ("search", folder.clone())] {
+                        let out = local::run(&lookup(kind, &project, &path.to_string_lossy()), &[project.clone()], Some(&memory), RESULT_CHARS);
+                        assert!(!out.ok && out.outside_reads == 0 && !out.text.contains("contenido"), "{mode:?} {kind} {path:?}: {}", out.text);
+                    }
+                }
+                let sibling = fx.home.join(".local/share/aether-notes/notes.txt");
+                let out = local::run(&lookup("read_file", &project, &sibling.to_string_lossy()), &[project.clone()], Some(&memory), RESULT_CHARS);
+                assert!(out.ok && out.text.contains("contenido") && out.outside_reads == 1, "{mode:?}: {}", out.text);
+            });
+        }
+        assert!(memory.audit_list(100).iter().all(|row| row.execution_status != "refused" || row.payload.is_empty()));
+    }
+
+    #[test]
+    fn a_project_lookup_never_opens_aether_s_folders_whether_the_project_is_the_folder_or_holds_it() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    let parent = folder.parent().unwrap().to_string_lossy().into_owned();
+                    let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+                    for (project, rel) in [(folder.to_string_lossy().into_owned(), String::new()), (folder.to_string_lossy().into_owned(), "aether.db".to_owned()),
+                        (parent, name.clone()), (folder.parent().unwrap().to_string_lossy().into_owned(), format!("{name}/aether.db"))] {
+                        let e = LookupEnv { folders: vec![project.clone()], roots: vec![], terminals: None, memory: None };
+                        for kind in ["list_dir", "read_file"] {
+                            let (text, logs) = run_round(&[lookup(kind, &project, &rel)], &e);
+                            assert!(!logs[0].ok && !text.contains("contenido"), "{mode:?} {kind} {project} {rel}: {text}");
+                        }
+                    }
+                }
+                for folder in fx.allowed(mode) {
+                    let project = folder.to_string_lossy().into_owned();
+                    let e = LookupEnv { folders: vec![project.clone()], roots: vec![], terminals: None, memory: None };
+                    let (text, logs) = run_round(&[lookup("list_dir", &project, "")], &e);
+                    assert!(logs[0].ok, "{mode:?} {project}: {text}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_project_found_under_a_saved_root_is_refused_when_it_is_aether_s_folder() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    let root = folder.parent().unwrap().to_string_lossy().into_owned();
+                    let project = folder.to_string_lossy().into_owned();
+                    let e = LookupEnv { folders: vec![], roots: vec![root], terminals: None, memory: None };
+                    let (text, logs) = run_round(&[lookup("list_dir", &project, "")], &e);
+                    assert!(!logs[0].ok, "{mode:?} {project}: {text}");
+                }
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_the_aether_data_rule_adds_nothing_and_the_appdata_component_still_refuses() {
+    for text in [r"C:\Users\u\.local\share\aether\x", r"C:\Users\u\.local\state\aether"] {
+        assert!(!agent_data_path(Path::new(text)), "{text}");
+        assert!(!denied_anywhere(Path::new(text)), "{text}");
+    }
+    assert!(denied_anywhere(Path::new(r"C:\Users\u\AppData\Roaming\dev.diegocortes.agentradar")));
+}

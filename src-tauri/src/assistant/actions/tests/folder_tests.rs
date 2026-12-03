@@ -200,3 +200,50 @@ mod unix_system_dirs {
         let _ = std::fs::remove_dir_all(&roots[0]);
     }
 }
+
+#[cfg(unix)]
+mod aether_data_dirs {
+    use super::*;
+    use crate::platform_paths::fixture::{Fixture, Mode};
+    use crate::platform_paths::with_env_for_test;
+
+    #[test]
+    fn aether_s_own_folders_and_anything_under_them_are_never_saved_as_a_launch_folder() {
+        let (fx, roots) = (Fixture::new(), [dir()]);
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for path in [folder.clone(), folder.join("child"), folder.join("a/b")] {
+                        assert_eq!(folders::rememberable(&path.to_string_lossy(), &roots), Err(folders::PROTECTED), "{mode:?} {path:?}");
+                    }
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+
+    #[test]
+    fn a_link_to_aether_s_folder_is_refused_as_the_folder_it_leads_to() {
+        let (fx, roots) = (Fixture::new(), [dir()]);
+        let link = fx.base.join("alias");
+        std::os::unix::fs::symlink(fx.home.join(".local/share/aether"), &link).unwrap();
+        with_env_for_test(fx.env(Mode::Plain), || {
+            assert_eq!(folders::rememberable(&link.to_string_lossy(), &roots), Err(folders::PROTECTED));
+        });
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+
+    #[test]
+    fn a_sibling_such_as_aether_notes_and_an_ordinary_project_are_still_saved() {
+        let (fx, roots) = (Fixture::new(), [dir()]);
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.allowed(mode) {
+                    let text = folder.to_string_lossy().into_owned();
+                    assert_eq!(folders::rememberable(&text, &roots), Ok(shown(&text)), "{mode:?} {folder:?}");
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+}

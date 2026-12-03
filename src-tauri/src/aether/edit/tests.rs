@@ -687,3 +687,72 @@ mod unix_system_dirs {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(unix)]
+mod aether_data_dirs {
+    use super::*;
+    use crate::platform_paths::fixture::Fixture;
+    use crate::platform_paths::with_env_for_test;
+
+    #[test]
+    fn a_project_that_is_aether_s_folder_or_inside_it_never_authorizes_a_write() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for project in [folder.clone(), folder.join("child"), folder.join("a/b")] {
+                        assert_eq!(paths::classify_write_path(&project, Path::new("src/lib.rs")), paths::PathGuard::Refuse(Reason::Path), "{mode:?} {project:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_target_that_lands_in_aether_s_folder_from_a_project_above_it_is_refused() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    let (parent, name) = (folder.parent().unwrap(), folder.file_name().unwrap());
+                    for target in [Path::new(name).join("aether.db"), Path::new(name).join("a/b.txt")] {
+                        assert_eq!(paths::classify_write_path(parent, &target), paths::PathGuard::Refuse(Reason::Secret), "{mode:?} {parent:?} {target:?}");
+                        // The same target spelled absolutely.
+                        assert_eq!(paths::classify_write_path(parent, &parent.join(&target)), paths::PathGuard::Refuse(Reason::Secret), "{mode:?} {parent:?} {target:?} absolute");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn on_disk_the_database_cannot_be_validated_as_an_edit_target_from_the_folder_or_from_above() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    let file = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().file_name();
+                    assert_eq!(paths::validate_existing_file_on_disk(&folder, Path::new(&file)), Err(Reason::Path), "{mode:?} {folder:?}");
+                    let (parent, name) = (folder.parent().unwrap(), folder.file_name().unwrap());
+                    assert_eq!(paths::validate_existing_file_on_disk(parent, &Path::new(name).join(&file)), Err(Reason::Secret), "{mode:?} from {parent:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_sibling_such_as_aether_notes_and_an_ordinary_project_keep_accepting_edits() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.allowed(mode) {
+                    assert_eq!(paths::classify_write_path(&folder, Path::new("src/lib.rs")), paths::PathGuard::Ok, "{mode:?} {folder:?}");
+                    let file = std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).find(|e| e.path().is_file()).unwrap().file_name();
+                    assert!(paths::validate_existing_file_on_disk(&folder, Path::new(&file)).is_ok(), "{mode:?} {folder:?}");
+                }
+                let parent = fx.home.join(".local/share");
+                assert_eq!(paths::classify_write_path(&parent, Path::new("other/notes.txt")), paths::PathGuard::Ok, "{mode:?} a project above a sibling");
+            });
+        }
+    }
+}

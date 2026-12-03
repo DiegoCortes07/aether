@@ -570,3 +570,47 @@ mod unix_system_dirs {
         let _ = std::fs::remove_dir_all(base);
     }
 }
+
+#[cfg(unix)]
+mod aether_data_dirs {
+    use super::*;
+    use crate::platform_paths::fixture::{Fixture, Mode};
+    use crate::platform_paths::with_env_for_test;
+
+    #[test]
+    fn aether_s_own_folders_and_anything_under_them_are_never_a_working_root() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for root in [folder.clone(), folder.join("child"), folder.join("a/b"), folder.join("../aether")] {
+                        assert_eq!(root_is_acceptable(&root.to_string_lossy()).unwrap_err(), "esa carpeta guarda los datos de Aether; no puede ser una raíz", "{mode:?} {root:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_link_to_aether_s_folder_is_refused_as_the_folder_it_leads_to() {
+        let fx = Fixture::new();
+        std::os::unix::fs::symlink(fx.home.join(".local/share/aether"), fx.base.join("alias")).unwrap();
+        with_env_for_test(fx.env(Mode::Plain), || {
+            for root in ["alias", "alias/child"] {
+                assert!(root_is_acceptable(&fx.base.join(root).to_string_lossy()).is_err(), "{root}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_sibling_such_as_aether_notes_and_an_ordinary_project_stay_valid_roots() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.allowed(mode) {
+                    assert_eq!(root_is_acceptable(&folder.to_string_lossy()).unwrap_or_else(|e| panic!("{mode:?} {folder:?}: {e}")), folder, "{mode:?}");
+                }
+            });
+        }
+    }
+}

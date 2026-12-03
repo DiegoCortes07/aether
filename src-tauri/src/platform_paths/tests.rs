@@ -124,3 +124,102 @@ fn a_windows_path_is_never_a_unix_system_path() {
         assert!(!is_unix_system_path(Path::new(text)), "{text}");
     }
 }
+
+#[cfg(unix)]
+mod aether_data {
+    use super::*;
+    use crate::platform_paths::fixture::{Fixture, Mode};
+
+    #[test]
+    fn aether_own_folders_are_refused_as_themselves_and_for_anything_under_them_with_and_without_an_xdg_override() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            let env = fx.env(mode);
+            for folder in fx.protected(mode) {
+                let detour = fx.base.join("home/projects/../../").join(folder.strip_prefix(&fx.base).unwrap());
+                for text in [folder.clone(), folder.join("child"), folder.join("a/b/c.txt"), folder.join("./x"), folder.join("../aether/x"), detour] {
+                    assert!(is_aether_data_path_in(&text, &env), "{mode:?} {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_literal_folders_stay_protected_when_an_override_moves_the_resolved_ones() {
+        let fx = Fixture::new();
+        let env = fx.env(Mode::Xdg);
+        assert_eq!(unix_data_root(&env), Some(fx.base.join("xdg-data/aether")));
+        for folder in [".local/share/aether", ".local/state/aether"] {
+            assert!(is_aether_data_path_in(&fx.home.join(folder).join("x"), &env), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_sibling_a_parent_and_a_relative_or_unrelated_path_are_not_aether_s() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            let env = fx.env(mode);
+            for folder in fx.allowed(mode) {
+                assert!(!is_aether_data_path_in(&folder, &env), "{mode:?} {folder:?}");
+                assert!(!is_aether_data_path_in(&folder.join("notes.txt"), &env), "{mode:?} {folder:?}");
+            }
+            for fine in [fx.home.clone(), fx.home.join(".local"), fx.home.join(".local/share"), fx.home.join(".local/state"), fx.base.join("xdg-data"),
+                fx.home.join(".local/share/Aether"), fx.home.join(".local/share/aether.d"), fx.home.join("aether"), PathBuf::from("/"), PathBuf::from("/tmp")] {
+                assert!(!is_aether_data_path_in(&fine, &env), "{mode:?} {fine:?}");
+            }
+            for relative in [".local/share/aether", "aether", "", "./.local/share/aether/x"] {
+                assert!(!is_aether_data_path_in(Path::new(relative), &env), "{relative:?} is not absolute");
+            }
+        }
+    }
+
+    #[test]
+    fn the_real_spelling_of_a_link_to_aether_s_folder_and_of_a_linked_data_folder_is_protected() {
+        let fx = Fixture::new();
+        let env = fx.env(Mode::Plain);
+        std::os::unix::fs::symlink(fx.home.join(".local/share/aether"), fx.base.join("alias")).unwrap();
+        let real = fx.base.join("alias").canonicalize().unwrap();
+        assert!(is_aether_data_path_in(&real.join("aether.db"), &env));
+        // The data folder reached through a linked parent: the real folder counts as well as the spelled one.
+        let linked_home = fx.base.join("linked-home");
+        std::fs::create_dir_all(&linked_home).unwrap();
+        std::os::unix::fs::symlink(fx.base.join("xdg-data"), linked_home.join("data")).unwrap();
+        let (home, through) = (fx.home.clone(), linked_home.join("data"));
+        let linked = move |name: &str| match name {
+            "XDG_DATA_HOME" => Some(through.clone().into_os_string()),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        };
+        assert!(is_aether_data_path_in(&fx.base.join("xdg-data/aether/aether.db"), &linked), "the real spelling of a linked folder");
+        assert!(is_aether_data_path_in(&linked_home.join("data/aether/aether.db"), &linked), "the spelling through the link");
+    }
+
+    #[test]
+    fn without_a_home_or_with_a_relative_one_nothing_is_protected_and_nothing_panics() {
+        let none = |_: &str| None;
+        assert!(!is_aether_data_path_in(Path::new("/home/u/.local/share/aether/x"), &none));
+        let relative_home = |name: &str| (name == "HOME").then(|| OsString::from(".local"));
+        assert!(!is_aether_data_path_in(Path::new("/home/u/.local/share/aether/x"), &relative_home));
+    }
+
+    #[test]
+    fn the_process_answer_follows_the_injected_environment_on_this_thread_only() {
+        let fx = Fixture::new();
+        let inside = fx.home.join(".local/share/aether/aether.db");
+        assert!(!is_aether_data_path(&inside), "the real environment knows nothing of this scratch home");
+        crate::platform_paths::with_env_for_test(fx.env(Mode::Plain), || {
+            assert!(is_aether_data_path(&inside));
+            assert_eq!(data_root(), Some(fx.home.join(".local/share/aether")));
+            assert!(!is_aether_data_path(&fx.home.join("projects/app/lib.rs")));
+        });
+        assert_ne!(data_root(), Some(fx.home.join(".local/share/aether")), "the override is gone after the scope");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn on_windows_nothing_is_an_aether_data_path_because_the_appdata_component_keeps_its_own_rule() {
+    for text in [r"C:\Users\u\.local\share\aether", r"C:\Users\u\.local\state\aether\x", r"C:\Users\u\AppData\Roaming\dev.diegocortes.agentradar", "/home/u/.local/share/aether"] {
+        assert!(!is_aether_data_path(Path::new(text)), "{text}");
+    }
+}

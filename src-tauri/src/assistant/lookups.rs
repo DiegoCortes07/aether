@@ -145,6 +145,7 @@ pub(crate) fn agent_data_path(path: &Path) -> bool {
     }).collect();
     names.iter().any(|name| matches!(name.as_str(), ".codex" | ".gentle-shell"))
         || names.windows(3).any(|parts| parts == [".local", "share", "opencode"])
+        || crate::platform_paths::is_aether_data_path(path)
 }
 
 /// Strict deny-list for a whole path: ANY component (case-insensitive, trailing dots and spaces ignored), including the

@@ -85,6 +85,91 @@ pub(crate) fn is_unix_system_path(path: &Path) -> bool {
     parts.first().is_some_and(|first| UNIX_SYSTEM_DIRS.iter().any(|dir| first.to_str() == Some(dir)))
 }
 
+/// The folder each of these resolves to, spelled and (when it exists) real: Aether's own data, state and runtime folders.
+/// The real spellings cost a system call each and a listing asks for every entry, so they are kept for a few seconds per
+/// environment; the spelled folders are always recomputed.
+#[cfg(unix)]
+fn aether_folders(env: Lookup) -> Vec<PathBuf> {
+    type Key = Vec<Option<OsString>>;
+    static REAL: std::sync::Mutex<Option<(Key, std::time::Instant, Vec<PathBuf>)>> = std::sync::Mutex::new(None);
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut folders = Vec::new();
+    if let Some(home) = rooted(env, "HOME") {
+        // The literal folders under the home folder, whatever an XDG variable says now.
+        folders.extend([[".local", "share"], [".local", "state"]].map(|base| home.join(base[0]).join(base[1]).join(UNIX_NAME)));
+    }
+    folders.extend([unix_data_root(env), unix_state_dir(env), unix_runtime_dir(env)].into_iter().flatten());
+    let key: Key = ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"].iter().map(|name| env(name)).collect();
+    let mut cached = REAL.lock().unwrap_or_else(|e| e.into_inner());
+    let real = match cached.as_ref() {
+        Some((seen, at, real)) if *seen == key && at.elapsed() < KEEP => real.clone(),
+        _ => {
+            let real: Vec<PathBuf> = folders.iter().filter_map(|folder| folder.canonicalize().ok()).collect();
+            *cached = Some((key, std::time::Instant::now(), real.clone()));
+            real
+        }
+    };
+    folders.extend(real);
+    folders
+}
+
+/// `path` with `.` and `..` resolved by text, as the components it names.
+#[cfg(unix)]
+fn clean_components(path: &Path) -> Vec<&std::ffi::OsStr> {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir => { parts.pop(); }
+            _ => {}
+        }
+    }
+    parts
+}
+
+/// `true` on Unix when `path` is absolute and is, or is under, a folder of Aether's own: `~/.local/share/aether` and
+/// `~/.local/state/aether`, and the data, state and runtime folders this process resolves to (an `XDG_DATA_HOME`,
+/// `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` override moves them). It is what the `appdata` component of the Windows guards does
+/// for `%APPDATA%`: the assistant's local reads, folder actions, working roots and edit targets stay out of the database
+/// with the chat history. Whole components, case-sensitive, `.` and `..` resolved by text; each folder is compared as spelled
+/// and as it really is on disk, so callers pass real paths wherever they have them. A sibling such as
+/// `~/.local/share/aether-notes` is not Aether's. Always `false` on Windows, whose guards keep their own rule.
+pub(crate) fn is_aether_data_path(path: &Path) -> bool {
+    #[cfg(unix)]
+    return is_aether_data_path_in(path, &process_env);
+    #[cfg(not(unix))]
+    return { let _ = path; false };
+}
+
+/// `is_aether_data_path` over an injected environment.
+#[cfg(unix)]
+pub(crate) fn is_aether_data_path_in(path: &Path, env: Lookup) -> bool {
+    if !path.is_absolute() { return false; }
+    let wanted = clean_components(path);
+    aether_folders(env).iter().any(|folder| {
+        let folder = clean_components(folder);
+        !folder.is_empty() && wanted.starts_with(&folder)
+    })
+}
+
+/// Runs `body` with `env` standing in for the process environment on this thread only, so a test can try an XDG override
+/// without touching the variables the other tests read.
+#[cfg(all(test, unix))]
+pub(crate) fn with_env_for_test<T>(env: impl Fn(&str) -> Option<OsString> + 'static, body: impl FnOnce() -> T) -> T {
+    TEST_ENV.with(|slot| *slot.borrow_mut() = Some(Box::new(env)));
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) { TEST_ENV.with(|slot| *slot.borrow_mut() = None); }
+    }
+    let _restore = Restore;
+    body()
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<OsString>>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The file name of a native executable: `name.exe` on Windows, `name` elsewhere.
 pub(crate) fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
@@ -92,6 +177,10 @@ pub(crate) fn exe(name: &str) -> String {
 
 #[cfg(unix)]
 fn process_env(name: &str) -> Option<OsString> {
+    #[cfg(test)]
+    if let Some(value) = TEST_ENV.with(|slot| slot.borrow().as_ref().map(|env| env(name))) {
+        return value;
+    }
     std::env::var_os(name)
 }
 
@@ -186,3 +275,5 @@ pub(crate) mod windows {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) mod fixture;
