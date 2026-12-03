@@ -338,7 +338,9 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     if current {
         return Ok(());
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    // Unique per call, not per process: launches racing in one host must never share a temporary file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _ = std::fs::remove_file(&tmp);
     let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut file| {
         file.write_all(content.as_bytes())?;
@@ -652,6 +654,33 @@ mod tests {
             let linked = env_of(&[("SHELL", text(&bash)), (super::super::super::ENV_DIR, text(&other))]);
             assert!(ensure_shell_files(&linked).is_err());
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn launches_racing_in_one_host_all_succeed_and_leave_complete_private_files() {
+            let dir = scratch();
+            let bash = program(&dir, "bash");
+            for round in 0..6 {
+                let env = env_of(&[("SHELL", text(&bash)), (super::super::super::ENV_DIR, text(&dir.join(format!("state-{round}"))))]);
+                let start = std::sync::Barrier::new(12);
+                let results: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..12).map(|_| scope.spawn(|| { start.wait(); (0..10).try_for_each(|_| ensure_shell_files(&env)) })).collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect()
+                });
+                assert!(results.iter().all(Result::is_ok), "round {round}: {results:?}");
+                let shell = dir.join(format!("state-{round}")).join("shell");
+                let expected = [(shell.join("bashrc"), bash_rc()), (shell.join("zsh").join(".zshenv"), zsh_env()), (shell.join("zsh").join(".zshrc"), zsh_rc())];
+                for (file, content) in &expected {
+                    assert_eq!(&std::fs::read_to_string(file).unwrap(), content, "{file:?}");
+                    assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600, "{file:?}");
+                }
+                for folder in [&shell, &shell.join("zsh")] {
+                    assert_eq!(std::fs::metadata(folder).unwrap().permissions().mode() & 0o777, 0o700, "{folder:?}");
+                }
+                assert_eq!(std::fs::read_dir(&shell).unwrap().count(), 2, "no temporary file is left behind");
+                assert_eq!(std::fs::read_dir(shell.join("zsh")).unwrap().count(), 2, "no temporary file is left behind");
+            }
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
