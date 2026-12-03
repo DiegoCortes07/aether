@@ -524,6 +524,47 @@ fn path_guards_refuse_device_names_with_spaces_before_dot_and_curdir_only_paths(
 }
 
 #[test]
+fn a_nul_byte_past_8192_bytes_is_still_detected_as_binary() {
+    let mut big = vec![b'a'; 9000];
+    big[8500] = 0;
+    assert!(paths::is_binary_bytes(&big));
+}
+
+/// The Unix sibling of the Windows advisories test: an absolute proposal, `user_dirty` or ledger path inside the project
+/// normalizes against it, and (unlike on Windows) letter case counts.
+#[cfg(unix)]
+#[test]
+fn advisories_absolute_paths_normalize_against_the_project_and_keep_their_case_on_unix() {
+    let ctx = GateContext::new("/work/demo", Tier::InPlace);
+    let ledger = ImpactLedger::default();
+    assert_eq!(check(&ctx, &ledger, &Proposal::edit("/work/demo/src/lib.rs", 5)), Verdict::Allow(Tier::InPlace));
+    assert_eq!(
+        paths::relative_to_project(Path::new("/work/demo"), Path::new("/work/demo/src/lib.rs")),
+        Path::new("src/lib.rs")
+    );
+    assert_eq!(
+        paths::relative_to_project(Path::new("/work/demo"), Path::new("/WORK/demo/src/lib.rs")),
+        Path::new("/WORK/demo/src/lib.rs"),
+        "another case is another folder on Unix"
+    );
+    assert_eq!(check(&ctx, &ledger, &Proposal::edit("/WORK/demo/src/lib.rs", 5)), Verdict::Refuse(Reason::Path));
+
+    let mut dirty = BTreeSet::new();
+    dirty.insert(PathBuf::from("/work/demo/src/dirty.rs"));
+    let ctx_dirty = GateContext::new("/work/demo", Tier::InPlace).with_user_dirty(dirty);
+    assert_eq!(check(&ctx_dirty, &ledger, &Proposal::edit("src/dirty.rs", 1)), Verdict::Refuse(Reason::DirtyTree));
+
+    let mut abs_ledger = ImpactLedger::default();
+    abs_ledger.record("/work/demo/src/lib.rs", 12);
+    assert_eq!(check(&ctx, &abs_ledger, &Proposal::edit("src/lib.rs", 15)), Verdict::Allow(Tier::InPlace));
+    assert_eq!(
+        check(&ctx, &abs_ledger, &Proposal::edit("src/other.rs", 1)),
+        Verdict::Escalate(Tier::Delegate, Reason::Budget)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn advisories_verbatim_prefix_full_binary_scan_and_path_normalization() {
     // 1. Verbatim \\?\ project prefix matches non-verbatim absolute proposal path.
     let ctx_verbatim = GateContext::new(r"\\?\C:\work\demo", Tier::InPlace);
@@ -594,4 +635,55 @@ fn advisory_in_project_symlink_to_escalated_file_cannot_bypass_3_2() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+mod unix_system_dirs {
+    use super::*;
+    use crate::platform_paths::UNIX_SYSTEM_DIRS;
+
+    #[test]
+    fn a_project_inside_a_system_directory_never_authorizes_a_write() {
+        for name in UNIX_SYSTEM_DIRS {
+            for project in [format!("/{name}"), format!("/{name}/proj"), format!("/{name}/a/b")] {
+                assert_eq!(
+                    paths::classify_write_path(Path::new(&project), Path::new("src/lib.rs")),
+                    paths::PathGuard::Refuse(Reason::Path),
+                    "{project}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_whose_name_only_starts_like_a_system_directory_or_differs_in_case_is_allowed() {
+        for project in ["/etcetera", "/Etc/proj", "/ETC", "/usr2/p", "/tmp/etc", "/tmp/usr/bin", "/home/aether/project"] {
+            assert_eq!(paths::classify_write_path(Path::new(project), Path::new("src/lib.rs")), paths::PathGuard::Ok, "{project}");
+        }
+    }
+
+    #[test]
+    fn the_filesystem_root_is_never_a_project() {
+        assert_eq!(paths::classify_write_path(Path::new("/"), Path::new("src/lib.rs")), paths::PathGuard::Refuse(Reason::Path));
+    }
+
+    #[test]
+    fn on_disk_a_project_below_a_system_directory_and_a_link_into_etc_are_refused_while_tmp_works() {
+        let root = temp_dir("sysdirs");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/ok.rs"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink("/etc", proj.join("etc-link")).unwrap();
+        std::os::unix::fs::symlink("/etc/os-release", proj.join("src/os-release.txt")).unwrap();
+        assert!(paths::validate_existing_file_on_disk(&proj, Path::new("src/ok.rs")).is_ok(), "/tmp is allowed");
+        for rel in ["etc-link/os-release", "src/os-release.txt"] {
+            assert_eq!(paths::validate_existing_file_on_disk(&proj, Path::new(rel)), Err(Reason::Path), "{rel}");
+        }
+        // A link to a project that sits in /etc: the real path decides, as a junction does on Windows.
+        let hidden = root.join("alias");
+        std::os::unix::fs::symlink("/etc", &hidden).unwrap();
+        assert_eq!(paths::validate_existing_file_on_disk(&hidden, Path::new("hosts")), Err(Reason::Path));
+        assert_eq!(paths::validate_existing_file_on_disk(Path::new("/etc"), Path::new("hosts")), Err(Reason::Path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

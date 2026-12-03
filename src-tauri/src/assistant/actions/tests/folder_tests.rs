@@ -14,7 +14,7 @@ fn shown(path: &str) -> String {
 }
 
 fn sub(base: &str, name: &str) -> String {
-    let path = format!("{base}\\{name}");
+    let path = format!("{base}{SEP}{name}");
     std::fs::create_dir_all(&path).unwrap();
     path
 }
@@ -43,7 +43,7 @@ fn a_start_outside_the_roots_asks_and_carries_its_folder_and_once_saved_that_fol
         assert_eq!(reg.remembered_folder(&p.token), None, "a saved folder is not saved again");
     }
     // Any spelling of the same folder counts, and the agent starts where the user named it.
-    let spelled = outside.to_uppercase().replace('\\', "/");
+    let spelled = spelled_another_way(&outside);
     let Issued::Auto(again) = reg.issue_with(&raw("term_spawn", &spelled, "claude"), &w, &[], &ctx(&mem, all_on(), &roots, &saved, false), NOW).unwrap() else { panic!("{spelled}") };
     assert_eq!(again.proposal.target_session, spelled);
     // Only that folder: one below it asks, and would be saved on its own.
@@ -73,23 +73,25 @@ fn keys_agent_data_appdata_system_network_broad_and_root_folders_are_never_saved
         let inner = sub(&protected, "proyecto");
         assert_eq!(folders::rememberable(&inner, &roots), Err(folders::PROTECTED), "below a protected folder: {inner}");
     }
+    // A system folder: `C:\Windows` here, the twelve Unix directories in `unix_system_dirs` below.
+    #[cfg(windows)]
     assert_eq!(folders::rememberable(r"C:\Windows", &roots), Err(folders::PROTECTED), "a system folder");
     for network in [r"\\servidor\compartida\proyecto", "//servidor/compartida"] {
         assert_eq!(folders::rememberable(network, &roots), Err(folders::NETWORK), "{network}");
     }
     let drive = std::path::Path::new(&base).ancestors().last().unwrap().to_string_lossy().into_owned();
     assert_eq!(folders::rememberable(&drive, &roots), Err(folders::BROAD), "a whole drive: {drive}");
-    if let Ok(home) = std::env::var("USERPROFILE") {
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         assert_eq!(folders::rememberable(&home, &roots), Err(folders::BROAD), "the home folder");
     }
     assert_eq!(folders::rememberable(&root, &roots), Err(folders::ROOT), "a root itself");
     let parent = std::path::Path::new(&root).parent().unwrap().to_string_lossy().into_owned();
     assert_eq!(folders::rememberable(&parent, &roots), Err(folders::HOLDS_ROOT), "a folder that holds a root");
     assert_eq!(folders::rememberable(&sub(&root, "dentro"), &roots), Err(folders::INSIDE_ROOT));
-    for ambiguous in ["proyecto".to_owned(), format!("{base}\\..\\otra"), format!("{base}\u{202E}"), String::new()] {
+    for ambiguous in ["proyecto".to_owned(), format!("{base}{SEP}..{SEP}otra"), format!("{base}\u{202E}"), String::new()] {
         assert_eq!(folders::rememberable(&ambiguous, &roots), Err(folders::AMBIGUOUS), "{ambiguous:?}");
     }
-    assert_eq!(folders::rememberable(&format!("{base}\\no-existe"), &roots), Err(folders::UNAVAILABLE));
+    assert_eq!(folders::rememberable(&format!("{base}{SEP}no-existe"), &roots), Err(folders::UNAVAILABLE));
     let _ = (std::fs::remove_dir_all(base), std::fs::remove_dir_all(root));
 }
 
@@ -112,10 +114,20 @@ fn a_saved_folder_that_became_protected_a_root_or_holds_one_asks_again() {
 #[test]
 fn a_revocation_finds_the_saved_folder_by_any_spelling_and_also_when_it_no_longer_exists() {
     let base = dir();
-    let saved = vec![shown(&base), r"C:\ya\no\existe".to_owned()];
-    assert_eq!(folders::find(&base.to_uppercase().replace('\\', "/"), &saved), Some(shown(&base)));
-    assert_eq!(folders::find("c:/ya/no/existe/", &saved), Some(r"C:\ya\no\existe".to_owned()));
-    assert_eq!(folders::find(r"C:\otra", &saved), None);
+    let gone = if cfg!(windows) { r"C:\ya\no\existe" } else { "/ya/no/existe" }.to_owned();
+    let saved = vec![shown(&base), gone.clone()];
+    assert_eq!(folders::find(&spelled_another_way(&base), &saved), Some(shown(&base)));
+    #[cfg(windows)]
+    {
+        assert_eq!(folders::find("c:/ya/no/existe/", &saved), Some(gone.clone()));
+        assert_eq!(folders::find(r"C:\otra", &saved), None);
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(folders::find("/ya/no/existe/", &saved), Some(gone.clone()));
+        assert_eq!(folders::find("/YA/NO/EXISTE", &saved), None, "letter case counts on Unix");
+        assert_eq!(folders::find("/otra", &saved), None);
+    }
     assert_eq!(folders::find("  ", &saved), None);
     let _ = std::fs::remove_dir_all(base);
 }
@@ -137,4 +149,54 @@ fn saving_and_revoking_a_folder_is_audited_once_each_and_a_repeat_writes_nothing
     assert_eq!(kinds.iter().filter(|k| **k == "aether_launch_folder_add").count(), 2, "{rows:?}");
     assert_eq!(kinds.iter().filter(|k| **k == "aether_launch_folder_remove").count(), 1, "{rows:?}");
     assert!(rows.iter().all(|(_, payload, approved)| *approved && payload.contains(':')), "the path, nothing else: {rows:?}");
+}
+
+#[cfg(unix)]
+mod unix_system_dirs {
+    use super::*;
+    use crate::platform_paths::UNIX_SYSTEM_DIRS;
+
+    #[test]
+    fn each_system_directory_and_anything_below_it_is_never_saved() {
+        let roots = [dir()];
+        for name in UNIX_SYSTEM_DIRS {
+            for folder in [format!("/{name}"), format!("/{name}/"), format!("/{name}/child"), format!("/{name}/a/b")] {
+                assert_eq!(folders::rememberable(&folder, &roots), Err(folders::PROTECTED), "{folder}");
+            }
+        }
+        // `..` is refused as ambiguous before the folder is read, so it cannot hide one either.
+        assert_eq!(folders::rememberable("/tmp/../etc", &roots), Err(folders::AMBIGUOUS));
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+
+    #[test]
+    fn a_name_that_only_starts_like_a_system_directory_or_differs_in_case_is_not_one() {
+        let roots = [dir()];
+        for folder in ["/etcetera", "/Etc", "/ETC/passwd", "/usr2", "/Usr/bin", "/binary"] {
+            assert_eq!(folders::rememberable(folder, &roots), Err(folders::UNAVAILABLE), "{folder}: it is not /etc, it simply does not exist");
+        }
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+
+    #[test]
+    fn a_link_to_a_system_directory_is_refused_as_the_directory_it_leads_to() {
+        let (base, roots) = (dir(), [dir()]);
+        let link = format!("{base}/etc-link");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        assert_eq!(folders::rememberable(&link, &roots), Err(folders::PROTECTED));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
+
+    #[test]
+    fn tmp_a_folder_in_the_home_and_the_filesystem_root_keep_their_answers() {
+        let (base, roots) = (dir(), [dir()]);
+        assert_eq!(folders::rememberable(&base, &roots), Ok(shown(&base)), "/tmp is not in the list");
+        assert_eq!(folders::rememberable(&sub(&base, "proyecto"), &roots), Ok(shown(&sub(&base, "proyecto"))));
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(folders::rememberable(&format!("{home}/aether-probe-no-existe-{}", uuid::Uuid::new_v4()), &roots), Err(folders::UNAVAILABLE), "not protected, only absent");
+        assert_eq!(folders::rememberable("/", &roots), Err(folders::BROAD), "the filesystem root is a whole drive");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&roots[0]);
+    }
 }

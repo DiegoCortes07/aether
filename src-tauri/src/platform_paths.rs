@@ -11,7 +11,7 @@
 //! every existing install already uses, so they never change. A variable that is unset, empty or not an absolute path
 //! counts as missing, as the XDG Base Directory specification requires.
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// The folder under Roaming AppData every existing Windows install uses (pinned by `tui/root/tests.rs`).
 pub(crate) const WINDOWS_DATA_IDENTIFIER: &str = "dev.diegocortes.agentradar";
@@ -61,6 +61,28 @@ pub(crate) fn unix_runtime_dir(env: Lookup) -> Option<PathBuf> {
 pub(crate) fn windows_state_dir(local_app_data: Option<OsString>) -> Option<PathBuf> {
     let path = PathBuf::from(local_app_data.filter(|value| !value.is_empty())?);
     path.is_absolute().then(|| path.join(WINDOWS_STATE_NAME))
+}
+
+/// The system directories no tool of Aether reads, writes or works in on Unix: each one itself and everything under it.
+/// One list for every guard (`assistant/lookups/local.rs`, `assistant/actions/folders.rs`, `aether/workspace.rs`,
+/// `aether/edit/paths.rs`), so they cannot drift. The Windows guards keep their own lists.
+pub(crate) const UNIX_SYSTEM_DIRS: [&str; 12] = ["etc", "usr", "bin", "sbin", "lib", "lib64", "var", "proc", "sys", "boot", "dev", "root"];
+
+/// `true` on Unix when `path` is absolute and its first component, after resolving `.` and `..` by text, is one of
+/// `UNIX_SYSTEM_DIRS`. Whole components, case-sensitive (`/etcetera` and `/Etc` are not `/etc`). The bare root `/` is not
+/// answered here (every guard already refuses it as a drive root). Callers pass real paths wherever they have them, so a
+/// link into one of these folders is caught as the folder it leads to. Always `false` on Windows.
+pub(crate) fn is_unix_system_path(path: &Path) -> bool {
+    if cfg!(not(unix)) || !path.is_absolute() { return false; }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir => { parts.pop(); }
+            _ => {}
+        }
+    }
+    parts.first().is_some_and(|first| UNIX_SYSTEM_DIRS.iter().any(|dir| first.to_str() == Some(dir)))
 }
 
 /// The file name of a native executable: `name.exe` on Windows, `name` elsewhere.

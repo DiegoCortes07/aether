@@ -89,3 +89,38 @@ fn the_folders_of_this_process_are_absolute_and_end_with_the_platform_name() {
     assert!(local_state_dir_or_temp().is_absolute());
     assert!(runtime_dir().is_none_or(|dir| dir.is_absolute()));
 }
+
+#[test]
+fn the_unix_system_directories_are_these_twelve_and_nothing_else() {
+    assert_eq!(UNIX_SYSTEM_DIRS, ["etc", "usr", "bin", "sbin", "lib", "lib64", "var", "proc", "sys", "boot", "dev", "root"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_is_a_unix_system_path_when_its_first_component_is_one_of_the_twelve_directories() {
+    for dir in UNIX_SYSTEM_DIRS {
+        for text in [format!("/{dir}"), format!("/{dir}/"), format!("/{dir}/child"), format!("/{dir}/a/b/c"), format!("/./{dir}/x"), format!("//{dir}/x")] {
+            assert!(is_unix_system_path(Path::new(&text)), "{text}");
+        }
+        // Dot-dot is resolved by the text alone: no symlink is involved, so `..` cannot hide the directory.
+        assert!(is_unix_system_path(Path::new(&format!("/tmp/../{dir}/x"))), "/tmp/../{dir}/x");
+        assert!(is_unix_system_path(Path::new(&format!("/{dir}/../{dir}"))), "/{dir}/../{dir}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_system_path_is_compared_by_whole_case_sensitive_components() {
+    for fine in ["/etcetera", "/etc-old/x", "/usr2", "/binary", "/Etc", "/ETC/passwd", "/Usr/bin", "/tmp", "/tmp/x", "/home/aether/project",
+        "/home/aether/etc", "/home/aether/usr/bin", "/tmp/var/x", "/", "/tmp/..", "/mnt/c/etc", "relative/etc", "etc", ""] {
+        assert!(!is_unix_system_path(Path::new(fine)), "{fine:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_path_is_never_a_unix_system_path() {
+    for text in ["/etc", "/usr/bin", r"\etc", r"C:\etc", r"C:\usr\bin"] {
+        assert!(!is_unix_system_path(Path::new(text)), "{text}");
+    }
+}

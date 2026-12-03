@@ -267,13 +267,16 @@ fn a_folder_named_by_the_model_inside_a_root_is_checked_below_the_root_too() {
     assert!(!listing.1.ok);
 }
 
+/// A path spelled with a drive letter as the platform spells it: `C:/w/x` is `/w/x` on Unix, where `C:` would be a folder name.
+fn native(path: &str) -> String { if cfg!(windows) { path.to_owned() } else { path.replacen("C:/", "/", 1) } }
+
 #[test]
 fn the_strict_deny_list_checks_every_component_of_a_path_case_insensitively() {
     for denied in ["C:/w/.claude/proj", "C:/w/AppData/Local/x", "C:/w/APPDATA", "/h/.Gemini/p", "C:/w/.codex", "C:/w/.gentle-shell/x", "/h/.ssh", "C:/w/.claude./p", "C:/w/.CLAUDE /p", "C:/w/.git/modules/x", "C:/w/a:stream"] {
-        assert!(denied_anywhere(Path::new(denied)), "{denied}");
+        assert!(denied_anywhere(Path::new(&native(denied))), "{denied}");
     }
     for fine in ["C:/w/GitHub/agent-radar", "/home/me/code/app", "C:/w/.tmp/x", "C:/w/src-tauri"] {
-        assert!(!denied_anywhere(Path::new(fine)), "{fine}");
+        assert!(!denied_anywhere(Path::new(&native(fine))), "{fine}");
     }
 }
 
@@ -281,10 +284,10 @@ fn the_strict_deny_list_checks_every_component_of_a_path_case_insensitively() {
 fn the_strict_deny_list_matches_whole_components_not_ordinary_project_names() {
     for fine in ["C:/code/token-service", "C:/code/history-app", "C:/code/my-secret-santa", "C:/code/password-manager", "C:/code/auth-token",
         "C:/code/api-key-rotator", "C:/code/tokenizer", "C:/code/credentials", "C:/code/terraform-tfstate-tools", "/h/kubeconfig-gen"] {
-        assert!(!denied_anywhere(Path::new(fine)), "{fine}");
+        assert!(!denied_anywhere(Path::new(&native(fine))), "{fine}");
     }
     for denied in ["C:/code/.claude/p", "C:/code/x/.gemini", "C:/code/AppData", "C:/code/.claude./p"] {
-        assert!(denied_anywhere(Path::new(denied)), "{denied}");
+        assert!(denied_anywhere(Path::new(&native(denied))), "{denied}");
     }
 }
 
@@ -661,5 +664,72 @@ fn u2_forced_mid_run_cut_ending_in_sensitive_key_still_redacts_following_value()
         assert!(pages.len() > 1, "the line must be cut");
         assert!(!u2_text(&pages).contains("SUPERSECRET_LEAK"), "{line:.20}");
         assert_eq!(pages.last().unwrap()["reason"], "redacted");
+    }
+}
+
+// ---- Unix system directories (S10): the local read guard ---------------------------------------------------------------
+#[cfg(unix)]
+mod unix_system_dirs {
+    use super::*;
+    use crate::platform_paths::UNIX_SYSTEM_DIRS;
+
+    #[test]
+    fn a_local_read_never_permits_a_system_directory_or_anything_under_it() {
+        for dir in UNIX_SYSTEM_DIRS {
+            for text in [format!("/{dir}"), format!("/{dir}/child"), format!("/{dir}/a/b.txt"), format!("/tmp/../{dir}/x")] {
+                assert!(!local::permitted(Path::new(&text), false), "{text}");
+                assert!(!local::permitted(Path::new(&text), true), "{text} (real)");
+            }
+        }
+    }
+
+    #[test]
+    fn a_local_read_compares_whole_case_sensitive_components_and_keeps_tmp_and_the_home_folder() {
+        for fine in ["/etcetera", "/etc-old/x", "/Etc", "/ETC/hosts", "/usr2/x", "/tmp", "/tmp/x", "/tmp/var/x", "/home/aether/project/etc/x", "/mnt/data/usr"] {
+            assert!(local::permitted(Path::new(fine), false), "{fine}");
+        }
+    }
+
+    #[test]
+    fn list_dir_and_read_file_refuse_the_system_directories_that_exist_here() {
+        let p = Project::new();
+        let memory = Memory::open_in_memory().unwrap();
+        for dir in UNIX_SYSTEM_DIRS.map(|d| format!("/{d}")).iter().filter(|d| Path::new(d).is_dir()) {
+            let listing = local::run(&lookup("list_dir", &p.name(), dir), &[p.name()], Some(&memory), RESULT_CHARS);
+            assert!(!listing.ok && listing.text.contains("refused: lectura local no disponible o ruta no permitida"), "{dir}: {}", listing.text);
+            assert_eq!(listing.outside_reads, 0, "{dir}");
+        }
+        let file = local::run(&lookup("read_file", &p.name(), "/etc/os-release"), &[p.name()], Some(&memory), RESULT_CHARS);
+        assert!(!file.ok && file.outside_reads == 0, "{}", file.text);
+        assert!(memory.audit_list(100).is_empty(), "a refused read leaves no audit trail of an access");
+    }
+
+    #[test]
+    fn a_read_outside_the_project_in_tmp_is_still_allowed() {
+        let p = Project::new();
+        let memory = Memory::open_in_memory().unwrap();
+        let outside = p.outside.to_string_lossy().into_owned();
+        let out = local::run(&lookup("read_file", &p.name(), &outside), &[p.name()], Some(&memory), RESULT_CHARS);
+        assert!(out.ok && out.text.contains("NEEDLE_TOKEN outside") && out.outside_reads == 1, "{}", out.text);
+    }
+
+    #[test]
+    fn a_project_lookup_never_opens_a_folder_inside_a_system_directory() {
+        for dir in UNIX_SYSTEM_DIRS.map(|d| format!("/{d}")).iter().filter(|d| Path::new(d).is_dir()) {
+            let e = LookupEnv { folders: vec![dir.clone()], roots: vec![], terminals: None, memory: None };
+            let (text, logs) = run_round(&[lookup("list_dir", dir, "")], &e);
+            assert!(!logs[0].ok && text.contains("esa carpeta es del sistema"), "{dir}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_link_inside_the_project_that_leads_into_etc_is_refused() {
+        let p = Project::new();
+        std::os::unix::fs::symlink("/etc", p.root.join("etc-link")).unwrap();
+        let memory = Memory::open_in_memory().unwrap();
+        for (kind, path) in [("list_dir", "etc-link"), ("read_file", "etc-link/os-release")] {
+            let out = local::run(&lookup(kind, &p.name(), path), &[p.name()], Some(&memory), RESULT_CHARS);
+            assert!(!out.ok, "{kind} {path}: {}", out.text);
+        }
     }
 }

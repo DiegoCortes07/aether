@@ -210,7 +210,7 @@ pub fn root_is_acceptable(path: &str) -> Result<PathBuf, String> {
     let real = real_path(p)?;
     let lower = real.to_string_lossy().to_lowercase().replace('/', "\\");
     let bad = ["\\windows", "\\program files", "\\programdata", "\\appdata", "\\$recycle.bin", "\\system volume information"];
-    if real.parent().is_none() || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
+    if real.parent().is_none() || crate::platform_paths::is_unix_system_path(&real) || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).and_then(|h| real_path(Path::new(&h)).ok());
     if let Some(home) = home {
         if real == home || home.starts_with(&real) { return Err("tu carpeta personal (o una que la contiene) es demasiado amplia como raíz".into()); }
