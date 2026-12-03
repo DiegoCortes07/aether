@@ -306,3 +306,38 @@ fn event_loop() {
         );
     }
 }
+
+/// What one frame of «Riel · Órbita» costs (bandeja-riel-orbita S12) with 1 and 5 busy agents: at rest, and at each
+/// animation frame while they work (`Board::set_phase`, which moves the moons of the orbit and nothing else).
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn rail_frame() {
+    super::interface::set(super::interface::Interface::Rail);
+    for agents in [1, 5] {
+        let now = crate::collector::now_ms();
+        let mut board = Board::default();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(fleet(agents, STORE_CAP, now)) }), now);
+        assert!(board.moving(), "the agents work");
+        let (_tx, rx) = channel::<AetherEvent>();
+        let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
+        let hud = hud_model("observador conectado", &[], None, now);
+        let (state, picker) = (State::default(), Picker::default());
+        let mut terminal = Terminal::new(TestBackend::new(SCREEN.0, SCREEN.1)).unwrap();
+        let mut phase = 0;
+        let mut draw = |board: &Board| {
+            terminal.draw(|f| {
+                render_board_chat(f, &state, Some(&hud), board.content(), &picker, Some(&panel));
+                theme::repaint(f.buffer_mut(), Rect::default());
+            }).unwrap();
+        };
+        draw(&board);
+        println!("[rail_frame] agentes={agents} en reposo              : {}", summary(timed(200, || draw(&board))));
+        let animated = timed(200, || {
+            phase += 1;
+            board.set_phase(Some(phase));
+            draw(&board);
+        });
+        println!("[rail_frame] agentes={agents} cuadro de animación    : {}", summary(animated));
+    }
+    super::interface::set(super::interface::Interface::Classic);
+}

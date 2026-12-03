@@ -435,3 +435,17 @@ fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() 
     assert!(text(mark_of(&list, REVIEW)).contains("├ review-risk"));
     assert_eq!(list.height, 4 + 6 + 3 + 3);
 }
+
+/// bandeja-riel-orbita S12: one moon per root session of the rail, in its order, with what its agent does, its brand's
+/// colour, and the one the cursor stands on (or on one of its sub-agents) selected.
+#[test]
+fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_brands_colour() {
+    use crate::tui::universe::orbit::Doing::{Failed, Idle, Waiting, Working};
+    let tree = lines();
+    let orbit = moons(&tree, Some(REVIEW));
+    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Working, Working, Waiting, Failed, Idle, Working]);
+    assert_eq!(orbit.iter().map(|m| m.selected).collect::<Vec<_>>(), [true, false, false, false, false, false]);
+    assert_eq!(orbit[2].colour, theme::identity_of("codex", None).color);
+    assert_eq!(orbit[0].colour, theme::identity_of("claude", Some("gentle-shell")).color);
+    assert!(moons(&tree, None).iter().all(|m| !m.selected));
+}

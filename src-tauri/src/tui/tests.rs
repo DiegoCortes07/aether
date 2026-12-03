@@ -6781,3 +6781,28 @@ fn with_the_rail_o_opens_the_hosted_terminal_full_screen_under_one_row_of_tabs()
     assert!(!frame.contains('╭') && !frame.contains("INPUT") && !frame.contains(crate::version::VERSION), "{frame}");
     assert!(host.ops().iter().any(|op| op == "resize"), "{:?}", host.ops());
 }
+
+/// bandeja-riel-orbita S12: «La pantalla en reposo no se despierta nunca; la órbita solo se mueve mientras algún agente
+/// trabaja». The right column drawn at two animation frames: with a session at work its moon has moved; with every
+/// session resting the two frames are the same, and the loop is not woken (`Content::moving` is what wakes it).
+#[test]
+fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
+    let row = |state: &'static str| radar::RadarRow {
+        id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: Some("p".into()), model: None, state, word: radar::state_word(state),
+        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
+    };
+    let right = |state: &'static str, phase: u64| {
+        let tree = tree::tree(&[row(state)], &std::collections::HashSet::new());
+        let moving = roster::moving(&tree);
+        let content = Content { tree, moving, phase: Some(phase), ..Content::default() };
+        let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
+        terminal.draw(|f| render_right(f, f.area(), &Quota::empty(), &content)).unwrap();
+        (moving, terminal.backend().buffer().clone())
+    };
+    let (moving, at_rest) = right("idle", 0);
+    assert!(!moving, "nothing works: the loop does not wake for frames");
+    assert_eq!(right("idle", 400).1, at_rest, "a resting moon does not move when nothing works");
+    let (moving, before) = right("working", 0);
+    assert!(moving);
+    assert_ne!(right("working", 400).1, before, "a working moon goes round");
+}

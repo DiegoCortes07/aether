@@ -3949,3 +3949,26 @@ AETHER, no input row, no border around the child.
 The keys are today's. `Ctrl+B z` unzooms: the classic attached view comes back, with the chat beside it, its frame and its
 status bar. `Ctrl+B c` (the chat) unzooms too, and the terminal is full screen again once it takes the keys back. Mouse selection, the wheel and the child's own mouse work over the bare
 pane as over the framed one: they use the pane's cells.
+
+## Riel · Órbita: the moons of the orbit (`odd/tasks/bandeja-riel-orbita.md` T8; S12)
+
+**One moon per session.** Every root session the rail lists is a moon on the ellipse, in the rail's order and spread
+evenly round it (`roster::moons`). A folded project lists no session, so its sessions have no moon. How a moon looks
+says what its agent does (`orbit::Doing`):
+- **Working** (`working`, `running-tool`). A moon of 2×2 pixels in its brand's colour. It goes round in 48 s
+  (120 ticks of 0.4 s) with a trail of four fading pixels behind it.
+- **Resting.** One dim pixel of its brand's colour, drifting at an eighth of that speed.
+- **Waiting for the user** (`waiting-permission`). Amber, still. It beats: lit with a halo for two ticks, dim for two.
+- **Failed** (`error`). Ruby, still.
+
+The moon the cursor stands on (or whose sub-agent it stands on) wears a halo and is drawn over the others. Where moons
+cross, the one that needs the user stays on top.
+
+**When it moves.** The moons move only at the animations' frames (`motion.rs`). These run only while some session works,
+the same condition that turns a working session's dot (`Content::moving`). With nothing at work, every moon is at its
+place of rest, a waiting one lit, and the screen at rest never wakes for the orbit.
+
+**Cost.** `cargo test --release --lib tui::perf -- --ignored --nocapture --test-threads=1` has a `rail_frame`
+measurement: one frame of the rail at rest, and one at every animation frame. Both are with 1 and 5 busy agents, on a
+200×50 screen. Before the moons, on this machine, the medians were 0.44/0.44 ms (1 agent) and 0.45/0.45 ms (5 agents).
+With them, they were 0.44/0.44 ms and 0.46/0.46 ms. That is within the noise.

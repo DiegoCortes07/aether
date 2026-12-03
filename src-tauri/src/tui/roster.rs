@@ -39,6 +39,7 @@
 use super::radar::{clean, RadarRow};
 use super::theme;
 use super::tree::{is_active, TreeLine, CURSOR};
+use super::universe::orbit::{Doing, Moon};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::ops::Range;
@@ -470,6 +471,25 @@ fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize
 /// error and a rest keep their glyph still, and a sub-agent's row has no state glyph.
 fn turns(row: &RadarRow) -> bool {
     row.state == "working"
+}
+
+/// The moons of the orbit (bandeja-riel-orbita S12): one per root session of `tree` the rail lists, in its order, with
+/// what its agent does, its brand's colour and whether the cursor stands on it or on one of its sub-agents. A folded
+/// project lists no session, so its sessions have no moon either.
+pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>) -> Vec<Moon> {
+    projects(tree, selected)
+        .iter()
+        .flat_map(|project| project.families.iter())
+        .map(|family| {
+            let doing = match family.row.state {
+                "error" => Doing::Failed,
+                "waiting-permission" => Doing::Waiting,
+                "working" | "running-tool" => Doing::Working,
+                _ => Doing::Idle,
+            };
+            Moon { doing, colour: theme::identity_of(&family.row.agent, family.row.source.as_deref()).color, selected: family.open }
+        })
+        .collect()
 }
 
 /// Whether the list of `tree` has a row whose glyph turns: what keeps the loop waking for the animations' frames.
