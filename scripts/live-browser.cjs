@@ -22,7 +22,7 @@ function allowed(origin, value) {
 
 // Context routes are not rerun for every redirect hop. The deny-by-default Chromium proxy
 // checks those hops too, never resolves external names, and never opens a tunnel.
-async function fence(base, blockedRedirect) {
+async function fence(base, blockedRedirect, lostConnection = () => {}) {
   let probeUrl;
   const server = http.createServer({ requestTimeout: ACTION_MS }, (req, reply) => {
     if (probeUrl && req.url === probeUrl) {
@@ -62,11 +62,15 @@ async function fence(base, blockedRedirect) {
       }
       for (const name of ['alt-svc', 'connection', 'proxy-authenticate', 'upgrade']) delete output[name];
       reply.writeHead(statusCode, output);
-      response.on('error', () => reply.destroy());
+      response.on('error', () => {
+        if (!reply.destroyed) lostConnection(req);
+        reply.destroy();
+      });
       response.pipe(reply);
     });
     upstream.setTimeout(ACTION_MS, () => upstream.destroy());
     upstream.on('error', () => {
+      if (!reply.destroyed) lostConnection(req);
       if (reply.headersSent) reply.destroy();
       else reply.writeHead(502).end();
     });
@@ -109,7 +113,10 @@ async function session(chromium, initial, writeCapture = fs.writeFileSync) {
   if (!/^http:\/\/(?:localhost|127\.0\.0\.1):[1-9][0-9]*(?:\/|$)/.test(initial) ||
       !allowed(base.origin, initial)) failed('outside');
   let blocked = false;
-  const proxy = await fence(base, req => { if (req.headers['sec-fetch-dest'] === 'document') blocked = true; });
+  let unreachable = false;
+  const proxy = await fence(base,
+    req => { if (req.headers['sec-fetch-dest'] === 'document') blocked = true; },
+    req => { if (req.headers['sec-fetch-dest'] === 'document') unreachable = true; });
   let browser;
   async function close() {
     proxy.close();
@@ -156,7 +163,7 @@ async function session(chromium, initial, writeCapture = fs.writeFileSync) {
     probing = false;
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame() && !allowed(base.origin, frame.url())) {
-        blocked = true;
+        if (!unreachable || !frame.url().startsWith('chrome-error:')) blocked = true;
         page.close().catch(() => {});
       }
     });
@@ -170,14 +177,17 @@ async function session(chromium, initial, writeCapture = fs.writeFileSync) {
       try { response = await page.goto(url.href, { ...options, waitUntil: 'domcontentloaded' }); }
       catch {
         if (blocked) failed('outside');
+        if (unreachable) failed('target_unavailable');
         if (page.isClosed()) failed('closed');
         failed('step_failed');
       }
       if (blocked) failed('outside');
+      if (unreachable) failed('target_unavailable');
       if (response && !response.ok()) failed('step_failed');
     }
     const ensurePage = () => {
       if (blocked) failed('outside');
+      if (unreachable) failed('target_unavailable');
       if (page.isClosed()) failed('closed');
       if (!allowed(base.origin, page.url())) failed('outside');
     };
@@ -244,7 +254,7 @@ async function main() {
   let shuttingDown = false;
   let queue = Buffer.alloc(0);
   let busy = false;
-  const codes = new Set(['outside', 'closed', 'step_failed', 'text_missing', 'capture_failed']);
+  const codes = new Set(['outside', 'closed', 'target_unavailable', 'step_failed', 'text_missing', 'capture_failed']);
   async function close() {
     if (shuttingDown) return;
     shuttingDown = true;

@@ -194,6 +194,29 @@ test('a launch that succeeds cannot blame missing tools for an unreachable local
   await assert.rejects(session(m.chromium, 'http://localhost:4123/'), { message: 'step_failed' });
 });
 
+test('a lost document connection fails following steps without inspecting a stale page', async t => {
+  const app = http.createServer((_, res) => res.end()).listen(0, '127.0.0.1');
+  await once(app, 'listening');
+  const initial = 'http://127.0.0.1:' + app.address().port;
+  const m = mock();
+  m.page.url = () => initial;
+  const run = await session(m.chromium, initial);
+  t.after(() => run.close());
+  await new Promise(resolve => app.close(resolve));
+  const proxy = new URL(m.observed[0].args.find(s => s.startsWith('--proxy-server=')).split('=')[1]);
+  m.page.goto = url => new Promise((resolve, reject) => {
+    http.get({ hostname: proxy.hostname, port: proxy.port, path: url,
+      headers: { 'sec-fetch-dest': 'document' } }, res => {
+      res.resume();
+      resolve({ ok: () => res.statusCode < 400 });
+    }).on('error', reject);
+  });
+  for (const step of [{ action: 'goto', value: '/next' },
+    { action: 'expect_text', value: 'Rendered greeting' }, { action: 'screenshot' }]) {
+    await assert.rejects(run.step(step), { message: 'target_unavailable' });
+  }
+});
+
 test('proxy preflight failure never navigates to the target or retries another browser', async () => {
   const m = mock();
   let attempts = 0;

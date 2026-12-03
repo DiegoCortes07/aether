@@ -15,6 +15,7 @@ use std::{
 const SCRIPT: &str = include_str!("../../../scripts/live-browser.cjs");
 const UNAVAILABLE: &str = "Navegador no disponible: revisa Node, Playwright y Chromium/Chrome, o aprueba un plan HTTP básico.";
 const OUTSIDE: &str = "La navegación queda fuera del origen local aprobado.";
+const TARGET_UNAVAILABLE: &str = "El servidor local no respondió; no se pudo verificar este paso.";
 const STOPPED: &str = "El navegador visible se cerró o no respondió a tiempo.";
 const CAPTURE: &str = "No se pudo guardar la captura en la carpeta de Aether.";
 const BOOT: Duration = Duration::from_secs(18);
@@ -224,6 +225,7 @@ impl Browser {
         );
         match reply.as_deref() {
             Ok("ok") => Ok(runner),
+            Ok("target_unavailable") => Err(TARGET_UNAVAILABLE.into()),
             Ok("outside") => Err(OUTSIDE.into()),
             Ok("closed") => Err(STOPPED.into()),
             Ok("step_failed") => Err("El navegador no pudo abrir la página local aprobada.".into()),
@@ -277,6 +279,7 @@ impl Browser {
                 }
                 Ok(())
             }
+            Ok("target_unavailable") => Err(TARGET_UNAVAILABLE.into()),
             Ok("outside") => Err(OUTSIDE.into()),
             Ok("closed") => {
                 self.stop();
