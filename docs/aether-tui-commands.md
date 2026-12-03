@@ -31,6 +31,7 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
 | `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on, when `/edits` is active a concise autonomy line (tier, project, live agents and reason), and, when there are any, how many messages wait in the queue | No |
 | `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
+| `/live [open\|close]` | Toggle the read-only live-test spectator, close it without cancelling, or open the approved loopback page in the system browser. See [live tests](aether-live-test.md). | User gesture; no model call |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
 | `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
 | `/stop <agente>` | Stops the agent's terminal and everything it started | Yes, always |
