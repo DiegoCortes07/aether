@@ -64,6 +64,7 @@ fn events_after(headless: &Headless) -> Vec<crate::model::AgentEvent> {
 
 #[test]
 fn agy_existing_recent_observation_reaches_headless_store_without_resurrection() {
+    let _port = crate::collector::port_lock();
     use crate::model::{Agent, AgentEvent, Kind};
     // This fixture lives in the task's isolated runtime temp area, not target or user roots.
     let base = std::env::temp_dir().join(format!("agy-headless-{}", uuid::Uuid::new_v4()));
@@ -115,6 +116,7 @@ fn agy_existing_recent_observation_reaches_headless_store_without_resurrection()
 
 #[test]
 fn agy_old_subagent_metadata_does_not_invent_a_live_session() {
+    let _port = crate::collector::port_lock();
     let base = std::env::temp_dir().join(format!("agy-old-child-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).unwrap();
     let root = DataRoot::new(base.clone()).unwrap();
@@ -138,6 +140,7 @@ fn agy_old_subagent_metadata_does_not_invent_a_live_session() {
 
 #[test]
 fn captured_events_are_served_and_persisted_then_everything_stops() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();
@@ -157,6 +160,7 @@ fn captured_events_are_served_and_persisted_then_everything_stops() {
 
 #[test]
 fn capture_enabled_reports_the_live_flag_for_each_request() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     for flag in [true, false] {
@@ -170,6 +174,7 @@ fn capture_enabled_reports_the_live_flag_for_each_request() {
 
 #[test]
 fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();
@@ -217,6 +222,7 @@ fn an_oauth_outcome_folds_into_the_claude_status_slot() {
 
 #[test]
 fn unusable_memory_still_captures_without_persistence() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     std::fs::create_dir_all(base.join(crate::persistence::DB_FILE)).unwrap(); // a directory cannot be opened as a database
     let root = DataRoot::new(base.to_path_buf()).unwrap();
@@ -229,6 +235,7 @@ fn unusable_memory_still_captures_without_persistence() {
 
 #[test]
 fn occupied_collector_address_fails_without_starting_producers() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -267,6 +274,7 @@ fn feed_sources_read_only_the_configured_roots() {
 
 #[test]
 fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
+    let _port = crate::collector::port_lock();
     use crate::usage::ClaudeUsageState;
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
@@ -289,6 +297,7 @@ fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
 
 #[test]
 fn the_memory_write_failure_count_reaches_the_status_response_and_is_absent_without_memory() {
+    let _port = crate::collector::port_lock();
     let base = temp();
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();

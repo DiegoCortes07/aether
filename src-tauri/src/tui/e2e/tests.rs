@@ -201,6 +201,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
 
 #[test]
 fn agy_recent_transcript_reaches_the_rendered_tui() {
+    let _port = crate::collector::port_lock();
     use crate::observer::headless::{Config, Headless};
     let temp = Temp(std::env::temp_dir().join(format!("aether-agy-e2e-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&temp.0).unwrap();

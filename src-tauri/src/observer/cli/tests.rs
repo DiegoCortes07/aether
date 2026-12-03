@@ -108,6 +108,7 @@ fn already_owned_root_reports_exit_3_without_creating_a_pipe() {
 
 #[test]
 fn missing_root_is_a_runtime_error_and_is_not_created() {
+    let _port = crate::collector::port_lock();
     let path = temp_root().join("absent");
     let (code, message) = execute(&args(&["--data-root", path.to_str().unwrap()]));
     assert_eq!((code, message.as_str()), (1, "cannot open the observer data root"));
@@ -151,6 +152,7 @@ fn post_hook(addr: &str, body: &str) {
 
 #[test]
 fn captures_and_persists_until_authenticated_stop_then_releases_everything() {
+    let _port = crate::collector::port_lock();
     let path = temp_root();
     let root = DataRoot::new(path.clone()).unwrap();
     let name = label(&root);
@@ -185,6 +187,7 @@ fn captures_and_persists_until_authenticated_stop_then_releases_everything() {
 
 #[test]
 fn collector_bind_failure_is_a_runtime_error_that_releases_the_guard_and_creates_no_pipe() {
+    let _port = crate::collector::port_lock();
     let path = temp_root();
     let root = DataRoot::new(path.clone()).unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -41,6 +41,7 @@ fn callbacks() -> Callbacks {
 
 #[test]
 fn bind_failure_does_not_enter_producer_startup_or_emit() {
+    let _port = crate::collector::port_lock();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = occupied.local_addr().unwrap().to_string();
     let starts = Arc::new(AtomicUsize::new(0));
@@ -56,6 +57,7 @@ fn bind_failure_does_not_enter_producer_startup_or_emit() {
 
 #[test]
 fn offline_bundle_retains_native_capture_callbacks_and_owned_shutdown() {
+    let _port = crate::collector::port_lock();
     let starts = Arc::new(AtomicUsize::new(0));
     let events = Arc::new(Mutex::new(Vec::new()));
     let store = Arc::new(EventStore::new(10));
