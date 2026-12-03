@@ -38,20 +38,31 @@ fn kinds(seen: &Arc<Mutex<Vec<Alert>>>) -> Vec<(AlertKind, AlertState)> {
 #[test]
 fn two_unrelated_sessions_editing_the_same_file_within_five_minutes_collide() {
     let (m, seen) = monitor();
+    // The same file with the other slash; Windows also ignores the letter case, other systems do not.
+    let spelled = if cfg!(windows) { "SRC\\lib.rs" } else { "src\\lib.rs" };
     m.observe_at(&edit(Agent::Claude, "claude-1", "src/lib.rs", NOW - 100_000), NOW - 100_000);
     assert!(kinds(&seen).is_empty(), "one editor is not a collision");
-    m.observe_at(&edit(Agent::Codex, "codex-1", "SRC\\lib.rs", NOW - 10_000), NOW - 10_000);
+    m.observe_at(&edit(Agent::Codex, "codex-1", spelled, NOW - 10_000), NOW - 10_000);
     let alerts = seen.lock().unwrap().clone();
     assert_eq!(alerts.len(), 1);
     let a = &alerts[0];
     assert_eq!((a.kind, a.state), (AlertKind::FileCollision, AlertState::Open));
     assert_eq!(a.sessions, vec!["claude-1".to_string(), "codex-1".to_string()]);
-    assert_eq!(a.subject, "SRC\\lib.rs");
+    assert_eq!(a.subject, spelled);
     assert_eq!(a.project.as_deref(), Some("/w/p"));
     // The same pair on the same file does not alert again while the first one is open.
     m.observe_at(&edit(Agent::Claude, "claude-1", "src/lib.rs", NOW - 5_000), NOW - 5_000);
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert_eq!(m.open_alerts().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn files_whose_names_differ_only_in_case_are_different_files_on_unix() {
+    let (m, seen) = monitor();
+    m.observe_at(&edit(Agent::Claude, "claude-1", "src/lib.rs", NOW - 100_000), NOW - 100_000);
+    m.observe_at(&edit(Agent::Codex, "codex-1", "SRC/lib.rs", NOW - 10_000), NOW - 10_000);
+    assert!(kinds(&seen).is_empty(), "SRC/lib.rs is not src/lib.rs here");
 }
 
 #[test]

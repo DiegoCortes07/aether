@@ -452,7 +452,11 @@ fn codex_login_runs_only_after_an_explicit_yes() {
     assert_eq!(auth::run(&m, &mut p, &fx.env(), "openai"), Ok(()));
     let calls = fx.logins.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
+    // Windows runs the launcher by its file name (`codex.cmd`); elsewhere the program is `codex` itself.
+    #[cfg(windows)]
     assert!(calls[0].starts_with("codex.") && calls[0].ends_with(" login"), "{calls:?}");
+    #[cfg(unix)]
+    assert_eq!(calls, ["codex login"]);
 }
 
 #[test]

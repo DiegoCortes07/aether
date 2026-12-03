@@ -736,7 +736,7 @@ mod tests {
         let relative_var = std::env::join_paths([rel.join("bin")]).unwrap();
         assert_eq!(locate_vscode(&relative_var, &[]), None, "relative PATH entries are ignored");
         let _ = std::fs::remove_dir_all(&rel);
-        let none = std::env::join_paths([PathBuf::from("C:/nowhere")]).unwrap();
+        let none = std::env::join_paths([PathBuf::from(if cfg!(windows) { "C:/nowhere" } else { "/nowhere" })]).unwrap();
         assert_eq!(locate_vscode(&none, &[]), None);
         assert_eq!(locate_vscode(&none, &[dir.join(exe)]), Some(dir.join(exe)), "an extra known location");
         let _ = std::fs::remove_dir_all(dir);
