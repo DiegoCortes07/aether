@@ -604,8 +604,9 @@ fn a_handoff_pointer_names_its_mission_only_in_aethers_own_words() {
 #[test]
 fn an_orchestrator_in_a_missions_worktree_keeps_its_typed_task_and_names_the_mission() {
     let c = Agent::Claude;
-    // The events' folder is the mission's worktree (C:/w/radar), whatever the slashes and the case.
-    let missions = [mission("abc123", r"C:\W\radar", "arregla el CSS", None, 0)];
+    // The events' folder is the mission's worktree (C:/w/radar), whatever the slashes (and, on Windows, the case).
+    let worktree = if cfg!(windows) { r"C:\W\radar" } else { r"C:\w\radar" };
+    let missions = [mission("abc123", worktree, "arregla el CSS", None, 0)];
     let q = Query { session: None, limit: 6, budget: 12_000, missions: &missions };
     let v = tree(&[prompt(c, "typed", 1_000, Some("arregla el CSS ahora"))], &no_store, NOW, &q);
     let o = orchestrator(&v, "typed");

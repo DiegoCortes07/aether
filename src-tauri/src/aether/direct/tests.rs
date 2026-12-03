@@ -18,6 +18,12 @@ use crate::persistence::{AutonomySettings, Memory};
 use crate::store::EventStore;
 use crate::terminal::protocol::{native_launch_run, ExpectedOwner, LaunchOptions, ProgramInfo, SessionInfo, TermError};
 
+/// Another spelling of the same existing folder: Windows ignores letter case and takes either slash; elsewhere paths are
+/// case-sensitive and only a trailing slash can be added.
+fn spelled_another_way(path: &str) -> String {
+    if cfg!(windows) { path.to_uppercase().replace('\\', "/") } else { format!("{path}/") }
+}
+
 /// The work-control commands of S13 (approve, deny, interrupt, restart and the read-only views) over this same rig.
 mod work;
 /// `/merge` and `/discard` of S13 over this same rig, with real git.
@@ -859,7 +865,7 @@ fn folders_lists_the_approved_folders_and_forget_revokes_one_at_once_audited_wit
     assert_eq!(listed(&r).len(), 1);
     // Revoked by any spelling of its path, at once: no question, no write to the host, one audit row.
     let (confirms, writes) = (r.confirms(), r.writes().len());
-    let Direct::Answer(forgot) = r.direct("forget_launch_folder", serde_json::json!({"folder": folder.to_uppercase()})) else { panic!("revokes") };
+    let Direct::Answer(forgot) = r.direct("forget_launch_folder", serde_json::json!({"folder": if cfg!(windows) { folder.to_uppercase() } else { format!("{folder}/") }})) else { panic!("revokes") };
     let forgot: serde_json::Value = serde_json::from_str(&forgot).unwrap();
     assert_eq!(forgot["forgotten"].as_str().map(str::to_owned), r.audit_payload("aether_launch_folder_remove"));
     assert!(listed(&r).is_empty() && r.confirms() == confirms && r.writes().len() == writes);

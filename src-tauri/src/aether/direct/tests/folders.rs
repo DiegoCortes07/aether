@@ -66,7 +66,7 @@ fn the_yes_saves_exactly_that_folder_and_only_its_path_and_later_typed_starts_th
     assert!(adds[0].target_session.is_none() && adds[0].approved_by_user && !adds[0].payload.contains("README"));
     assert_eq!(r.memory.aether_roots(), roots_before, "aether_roots untouched");
     for args in [json!({"program": "codex", "folder": folder}), json!({"program": "codex", "folder": folder, "task": task}),
-                 json!({"program": "codex", "folder": folder.to_uppercase().replace('\\', "/")})] {
+                 json!({"program": "codex", "folder": spelled_another_way(&folder)})] {
         let confirms = r.confirms();
         let out = r.direct("start_agent", args.clone());
         assert!(matches!(&out, Direct::Answer(d) if d.starts_with("done:")), "{args}: {out:?}");
@@ -162,7 +162,7 @@ fn a_revocation_works_by_any_spelling_also_for_a_deleted_folder_and_is_audited()
     let saved = r.memory.aether_launch_folders();
     assert_eq!(saved, vec![real(&dir)]);
     std::fs::remove_dir_all(&dir).unwrap();
-    let spelled = format!("{}/", folder.to_uppercase().replace('\\', "/"));
+    let spelled = format!("{}/", spelled_another_way(&folder));
     let out = r.direct("forget_launch_folder", json!({"folder": spelled}));
     let Direct::Answer(text) = out else { panic!("{out:?}") };
     assert!(text.contains("forgotten"), "{text}");

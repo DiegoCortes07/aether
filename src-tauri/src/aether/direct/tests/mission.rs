@@ -471,6 +471,8 @@ fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_fai
         let r = rig();
         r.aether.settle.lock().unwrap().max_ms = 60_000;
         let (tree, branch, hosted) = dispatched(&r, slug);
+        // The Enter that submits the task is part of the delivery: wait for it, or it can land after the kill below.
+        assert!(wait_for(|| r.writes().contains(&format!("{hosted}:\r"))), "the task was submitted");
         let base = git(&tree, &["rev-parse", "--short=7", "HEAD"]);
         let before = (snapshot(&r.t.repo), snapshot(&tree));
         let writes = r.writes();

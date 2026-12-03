@@ -115,19 +115,26 @@ fn the_model_cannot_remove_a_root() {
     assert_eq!(r.memory.aether_roots(), vec![r.t.root.to_string_lossy().into_owned()]);
 }
 
+/// A profile folder and the folders under it, spelled the way this platform spells them.
+fn profile() -> std::path::PathBuf { std::path::PathBuf::from(if cfg!(windows) { r"C:\Users\u" } else { "/home/u" }) }
+
 #[test]
 fn the_default_root_is_the_github_folder_of_the_known_documents_folder_when_there_is_one() {
-    let home = std::path::Path::new(r"C:\Users\u");
-    let moved = std::path::PathBuf::from(r"C:\Users\u\OneDrive\Documentos");
-    assert_eq!(crate::aether::default_root_in(Some(moved), home), std::path::PathBuf::from(r"C:\Users\u\OneDrive\Documentos\GitHub"));
+    let home = profile();
+    let moved = home.join("OneDrive").join("Documentos");
+    assert_eq!(crate::aether::default_root_in(Some(moved.clone()), &home), moved.join("GitHub"));
+    #[cfg(windows)]
+    assert_eq!(crate::aether::default_root_in(Some(moved), &home), std::path::PathBuf::from(r"C:\Users\u\OneDrive\Documentos\GitHub"));
 }
 
 #[test]
 fn without_a_known_documents_folder_the_default_root_falls_back_to_documents_of_the_profile() {
-    let home = std::path::Path::new(r"C:\Users\u");
-    let fallback = std::path::PathBuf::from(r"C:\Users\u\Documents\GitHub");
-    assert_eq!(crate::aether::default_root_in(None, home), fallback);
-    assert_eq!(crate::aether::default_root_in(Some(std::path::PathBuf::new()), home), fallback, "an empty answer is no answer");
+    let home = profile();
+    let fallback = home.join("Documents").join("GitHub");
+    #[cfg(windows)]
+    assert_eq!(fallback, std::path::PathBuf::from(r"C:\Users\u\Documents\GitHub"));
+    assert_eq!(crate::aether::default_root_in(None, &home), fallback);
+    assert_eq!(crate::aether::default_root_in(Some(std::path::PathBuf::new()), &home), fallback, "an empty answer is no answer");
 }
 
 #[cfg(windows)]

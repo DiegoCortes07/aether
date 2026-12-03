@@ -1496,7 +1496,7 @@ fn a_mission_refuses_a_bad_choice_before_creating_anything() {
     let r = rig();
     for (extra, why) in [
         (serde_json::json!({"program": "claude", "model": "zzz"}), "claude-opus-5-5"),
-        (serde_json::json!({"program": "agy", "model": "gemini-4-hydrogen-high"}), "no encontré agy.exe"),
+        (serde_json::json!({"program": "agy", "model": "gemini-4-hydrogen-high"}), if cfg!(windows) { "no encontré agy.exe" } else { "no encontré agy en el PATH" }),
         (serde_json::json!({"program": "codex", "profile": "x"}), "solo existen en Gentle Shell"),
         (serde_json::json!({"model": "zzz"}), "No conozco el modelo"),
         (serde_json::json!({"program": "gentle-shell", "profile": "ghost"}), "no hay perfiles"),

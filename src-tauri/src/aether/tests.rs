@@ -1019,7 +1019,8 @@ fn first_request_treats_one_folder_spelled_two_ways_as_one_project() {
     let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("spelled-{}", uuid::Uuid::new_v4())).join("aether-proj");
     let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |store, cwd| {
         let mut event = AgentEvent::new(Agent::Codex, "other-spelling", crate::collector::now_ms(), Kind::Prompt);
-        event.project = Some(format!("{}/", cwd.replace('\\', "/").to_uppercase()));
+        // Windows ignores the letter case and takes either slash; elsewhere only the trailing slash can differ.
+        event.project = Some(if cfg!(windows) { format!("{}/", cwd.replace('\\', "/").to_uppercase()) } else { format!("{cwd}/") });
         store.push(event);
     });
     r.aether.say("¿cómo está aether-proj?").unwrap();
@@ -1661,6 +1662,7 @@ fn project_tools_accept_any_path_under_a_saved_root_without_an_active_session() 
         assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":path}))["state"],"refused");
     }
 }
+#[cfg(windows)]
 #[test]
 fn a_junction_inside_a_saved_root_never_reaches_outside_it() {
     struct Junction(std::path::PathBuf);impl Drop for Junction {fn drop(&mut self){let _=std::fs::remove_dir(&self.0);}}
@@ -1671,6 +1673,18 @@ fn a_junction_inside_a_saved_root_never_reaches_outside_it() {
     assert!(made.status.success(),"junction setup: {}",String::from_utf8_lossy(&made.stderr));let _link=Junction(alias.clone());
     assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":alias}))["state"],"refused");
     assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":alias}))["state"],"refused");
+}
+/// The Unix sibling of the junction test: a symbolic link inside a saved root that leads outside it is never followed.
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_a_saved_root_never_reaches_outside_it() {
+    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let root=tree.0.join("work");std::fs::create_dir_all(&root).unwrap();let outside=tree.project("elsewhere/lonely");
+    save_root(&r,&root);let alias=root.join("alias");
+    std::os::unix::fs::symlink(&outside,&alias).unwrap();
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":alias}))["state"],"refused");
+    assert_eq!(evidence(&r,"scan_projects",serde_json::json!({"base":alias}))["state"],"refused");
+    assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":alias.join("lonely")}))["state"],"refused","nor anything below the link");
 }
 #[test]
 fn a_project_only_seen_in_sessions_gets_a_card_but_scan_is_refused_with_a_fixed_note() {
@@ -2708,8 +2722,10 @@ fn a_new_working_root_needs_the_users_yes_and_system_folders_are_never_roots() {
     assert!(b.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Añadí "));
     assert!(b.aether.roots().iter().any(|r| r.contains("added-root-")));
     assert!(b.memory.audit_list(10).iter().any(|e| e.action_kind == "aether_root_add" && e.execution_status == "ok"));
-    *b.seq.replies.lock().unwrap() = VecDeque::from([call("add_root", r#"{"path":"C:\\Windows"}"#), DONE.into()]);
-    b.aether.say("usa C:\\Windows").unwrap();
+    // The system folder: `C:\Windows` on Windows, `/etc` elsewhere (the twelve Unix ones are in `workspace/tests.rs`).
+    let system = if cfg!(windows) { r"C:\Windows" } else { "/etc" };
+    *b.seq.replies.lock().unwrap() = VecDeque::from([call("add_root", &format!(r#"{{"path":"{}"}}"#, esc(system))), DONE.into()]);
+    b.aether.say(&format!("usa {system}")).unwrap();
     assert!(b.seq.prompts.lock().unwrap().last().unwrap().contains("refused: esa carpeta es del sistema"));
     let _ = std::fs::remove_dir_all(base);
 }
