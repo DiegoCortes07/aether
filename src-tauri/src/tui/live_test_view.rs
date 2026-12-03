@@ -24,6 +24,8 @@ pub(super) struct Viewer {
     snapshot: Option<Snapshot>,
     hosted: Option<super::live_terminal::Watch>,
     journal: journal::JournalView,
+    /// What the rail of «Riel · Órbita» shows of the run in course (bandeja-riel-orbita S13), read on the idle tick.
+    progress: Option<crate::live_test::Progress>,
 }
 
 impl Viewer {
@@ -63,6 +65,18 @@ impl Viewer {
         self.journal.forget();
         self.snapshot = Some(watch.snapshot());
         self.hosted = Some(watch);
+    }
+
+    /// Called on the chat's idle tick, open or not: how far the run in course has got (`progress`, bandeja-riel-orbita
+    /// S13), for the rail. True when that changed.
+    pub(super) fn track(&mut self, progress: impl FnOnce() -> Option<crate::live_test::Progress>) -> bool {
+        let next = progress();
+        std::mem::replace(&mut self.progress, next) != next
+    }
+
+    /// How far the run in course has got, as the last idle tick read it; `None` with none running.
+    pub(super) fn progress(&self) -> Option<crate::live_test::Progress> {
+        self.progress
     }
 
     /// Called on the chat's existing idle tick. The spectator takes no snapshots while hidden.

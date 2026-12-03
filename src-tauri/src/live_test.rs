@@ -561,3 +561,24 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
     );
     // Dropping the target tears down the PTY and child before the run may be replaced.
 }
+
+/// How far the live run has got (bandeja-riel-orbita S13): the steps it finished of all of them. «Riel · Órbita» shows it
+/// as a row of the rail and a lit stretch of the orbit while the run goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl Progress {
+    /// The progress of a run whose steps are at `states`: `None` once it stopped running, or with no step.
+    fn of(states: &[Outcome], running: bool) -> Option<Self> {
+        let done = states.iter().filter(|state| !matches!(state, Outcome::Pending | Outcome::Running)).count();
+        (running && !states.is_empty()).then_some(Self { done, total: states.len() })
+    }
+}
+
+/// The progress of the run in course, `None` with none running. One short lock, no I/O.
+pub(crate) fn progress() -> Option<Progress> {
+    slot().as_ref().and_then(|run| Progress::of(&run.states, run.running))
+}

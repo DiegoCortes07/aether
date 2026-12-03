@@ -3972,3 +3972,21 @@ place of rest, a waiting one lit, and the screen at rest never wakes for the orb
 measurement: one frame of the rail at rest, and one at every animation frame. Both are with 1 and 5 busy agents, on a
 200×50 screen. Before the moons, on this machine, the medians were 0.44/0.44 ms (1 agent) and 0.45/0.45 ms (5 agents).
 With them, they were 0.44/0.44 ms and 0.46/0.46 ms. That is within the noise.
+
+## Riel · Órbita: live tests in the rail (`odd/tasks/bandeja-riel-orbita.md` T9; S13)
+
+While a live test runs, the rail has one more row under the agents (the row after the last session, with a row of air
+before what standing on a session shows): a cyan dot, `▷ pruebas` and, at its right, the step the run is on of all of
+them (`4/7`). The dot beats with the animations' frame while some agent works, and is steady otherwise.
+
+The orbit of the right column says the same: the stretch of its ellipse of the finished steps is cyan (`orbit::ARC`),
+from the top round to the right. With every step done, the whole orbit is cyan.
+
+**Where the numbers come from.** `live_test::progress` gives the finished steps (passed, captured, key sent or failed)
+of all the steps of the run in course. A run that stopped is no progress, so the row and the arc go away when it ends.
+The chat's idle tick reads it once into the spectator (`Viewer::track`): drawing reads no lock. The TUI's tests never
+read the process's run.
+
+**What stays the same.** The row is not one of the rail's sessions: the keys and clicks do not reach it, and nothing
+opens from it. `/live` opens and closes the spectator as before, and its commands are unchanged. The row only shows
+when the rail has a row free under its sessions.

@@ -3007,10 +3007,17 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     frame.render_widget(Paragraph::new(mark), mark_area);
     render_radar(frame, p.radar, content, theme::Halo::Idle, false);
     // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
+    let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
+    let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
+    let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
+    // The live run in course, a row under the agents (S13), when there is room for it.
+    if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
+        if top < list.y + list.height {
+            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
+            top += 2;
+        }
+    }
     if let (Focus::Navigation, None, false, Some(session)) = (state.focus, state.modal, content.window_open(), content.session.as_ref()) {
-        let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
-        let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
-        let top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
         if top < list.y + list.height {
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
@@ -3045,7 +3052,23 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
     }
-    render_right(frame, p.quota, quota, content);
+    render_right(frame, p.quota, quota, content, panel.and_then(|panel| panel.live_test.progress()));
+}
+
+/// The live run in course as a row of the rail (bandeja-riel-orbita S13), `width` cells wide: a cyan dot that beats
+/// with the animations' frame (`phase`, steady without one), `▷ pruebas`, and at the right the step it is on of all of
+/// them. It is not one of the rail's sessions: the keys and the clicks do not reach it, and `/live` opens the run.
+fn live_row(progress: crate::live_test::Progress, width: usize, phase: Option<u64>) -> Line<'static> {
+    let dim = phase.is_some_and(|phase| (phase / 4) % 4 >= 2);
+    let cyan = Style::new().fg(theme::CYAN);
+    let dot = if dim { theme::mix(theme::CYAN, universe::NIGHT, 0.5) } else { theme::CYAN };
+    let count = format!("{}/{}", (progress.done + 1).min(progress.total), progress.total);
+    let left = [Span::raw("  "), Span::styled("●", Style::new().fg(dot)), Span::raw(" "), Span::styled("▷", cyan), Span::styled(" pruebas", cyan.add_modifier(Modifier::BOLD))];
+    let used: usize = left.iter().map(Span::width).sum::<usize>() + count.chars().count() + 1;
+    let mut spans = left.to_vec();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
+    spans.push(Span::styled(count, Style::new().fg(theme::MUTED)));
+    Line::from(spans)
 }
 
 /// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.
@@ -3058,13 +3081,14 @@ const RIGHT_INSET: u16 = 3;
 /// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead. The moons
 /// of the orbit (S12) are the rail's sessions; they move with the animations' frame only while some agent works
 /// (`Content::moving`), and are at their place of rest otherwise.
-fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content) {
+fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, live: Option<crate::live_test::Progress>) {
     if area.height <= 1 {
         frame.render_widget(Paragraph::new(quota.rail_line(usize::from(area.width))), area);
         return;
     }
     let moons = roster::moons(&content.tree, content.selected);
-    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase.filter(|_| content.moving));
+    let steps = live.map(|progress| (progress.done, progress.total));
+    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase.filter(|_| content.moving), steps);
     let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
     frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
     if area.height > RIGHT_QUOTAS_AT {

@@ -6796,7 +6796,7 @@ fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
         let moving = roster::moving(&tree);
         let content = Content { tree, moving, phase: Some(phase), ..Content::default() };
         let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
-        terminal.draw(|f| render_right(f, f.area(), &Quota::empty(), &content)).unwrap();
+        terminal.draw(|f| render_right(f, f.area(), &Quota::empty(), &content, None)).unwrap();
         (moving, terminal.backend().buffer().clone())
     };
     let (moving, at_rest) = right("idle", 0);
@@ -6805,4 +6805,37 @@ fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
     let (moving, before) = right("working", 0);
     assert!(moving);
     assert_ne!(right("working", 400).1, before, "a working moon goes round");
+}
+
+/// bandeja-riel-orbita S13: «Las pruebas en vivo aparecen como fila del riel; el arco cian muestra los pasos hechos».
+/// While a run goes on, a row under the agents says `▷ pruebas` and the step it is on of all of them (its dot beating
+/// with the animations' frame), and the orbit of the right column is cyan along the steps done; with no run, neither.
+#[test]
+fn a_live_run_is_a_row_of_the_rail_with_the_step_it_is_on_and_a_cyan_arc_of_the_orbit() {
+    let progress = crate::live_test::Progress { done: 3, total: 7 };
+    let text = |line: &Line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    assert_eq!(text(&live_row(progress, 24, None)), format!("  ● ▷ pruebas{}4/7", " ".repeat(7)));
+    let dot = |phase| live_row(progress, 24, phase).spans[1].style.fg;
+    assert_eq!((dot(None), dot(Some(0)), dot(Some(8))), (Some(theme::CYAN), Some(theme::CYAN), Some(theme::mix(theme::CYAN, universe::NIGHT, 0.5))));
+    let draw = |running: bool| {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+        panel.live_test.track(|| running.then_some(progress));
+        interface::set(interface::Interface::Rail);
+        let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &State::default(), None, Board::default().content(), &Picker::default(), Some(&panel))).unwrap();
+        interface::set(interface::Interface::Classic);
+        terminal
+    };
+    let arc = |terminal: &Terminal<TestBackend>| {
+        let buf = terminal.backend().buffer();
+        (0..13).flat_map(|y| (111..140).map(move |x| (x, y))).filter(|&(x, y)| [buf[(x, y)].fg, buf[(x, y)].bg].contains(&universe::orbit::ARC)).count()
+    };
+    let running = draw(true);
+    let frame = screen(&running);
+    let row = frame.lines().find(|line| line.contains("▷ pruebas")).unwrap_or_else(|| panic!("{frame}"));
+    assert!(row[..row.find("▷").unwrap()].chars().count() < 24 && row.contains("4/7"), "{row}");
+    assert!(arc(&running) > 0, "the steps done light the orbit");
+    let idle = draw(false);
+    assert!(!screen(&idle).contains("pruebas") && arc(&idle) == 0);
 }

@@ -420,6 +420,12 @@ fn terminal_scene(w: u16, h: u16) -> String {
     html(terminal.backend().buffer())
 }
 
+/// `panel` while a live run is at its fourth step of seven (bandeja-riel-orbita S13).
+fn running(mut panel: Panel) -> Panel {
+    panel.live_test.track(|| Some(crate::live_test::Progress { done: 3, total: 7 }));
+    panel
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -487,6 +493,7 @@ fn write_the_preview_page() {
         ("140×44 · Riel · detalle flotante (0)", rail(|| detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Session)]))),
         ("140×44 · Riel · detalle flotante · Subagentes (1)", rail(|| detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents)]))),
         ("140×44 · Riel · terminal a pantalla completa: una fila de pestañas", rail(|| terminal_scene(140, 44))),
+        ("140×44 · Riel · pruebas en vivo: una fila del riel, el arco cian de los pasos hechos", rail(|| scene_with(140, 44, &State::default(), true, running(chat())))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

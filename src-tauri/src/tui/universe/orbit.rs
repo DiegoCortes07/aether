@@ -28,6 +28,8 @@ const B: f32 = 11.0;
 const PLANET_AT: (usize, usize) = (1, 6);
 /// The orbit's line: barely lighter than the night.
 pub(in crate::tui) const TRACK: Color = Color::Rgb(27, 29, 64);
+/// The stretch of the orbit a live run has done: cyan, half into the night.
+pub(in crate::tui) const ARC: Color = Color::Rgb(56, 117, 144);
 /// Animation frames (`motion::FRAME`, 100 ms) in one tick of the orbit: 0.4 s, the prototype's.
 const FRAMES_PER_TICK: u64 = 4;
 /// Ticks a working moon takes to go round: 48 s.
@@ -76,14 +78,19 @@ fn angle(doing: Doing, index: usize, count: usize, tick: f32) -> f32 {
 }
 
 /// The box's pixels: the ellipse in `TRACK`, the planet over it (its sparkles left out), then the `moons` at the
-/// animation frame `frame` (`None`: every moon at its place of rest, a waiting one lit); `None` is the night.
-pub(in crate::tui) fn pixels(moons: &[Moon], frame: Option<u64>) -> Vec<Vec<Option<Color>>> {
+/// animation frame `frame` (`None`: every moon at its place of rest, a waiting one lit); `None` is the night. While a
+/// live run goes on, `steps` (finished, all) lights the stretch of the ellipse of its finished steps in cyan, from the
+/// top round to the right (bandeja-riel-orbita S13).
+pub(in crate::tui) fn pixels(moons: &[Moon], frame: Option<u64>, steps: Option<(usize, usize)>) -> Vec<Vec<Option<Color>>> {
     let (cols, rows) = (usize::from(COLS), 2 * usize::from(ROWS));
     let mut px = vec![vec![None; cols]; rows];
+    let done = steps.filter(|(_, total)| *total > 0).map_or(0.0, |(done, total)| done as f32 / total as f32);
     for step in 0..360 {
-        let (x, y) = point(step as f32 / 360.0 * std::f32::consts::TAU);
-        if let Some(cell) = px.get_mut(y).and_then(|row| row.get_mut(x)) {
-            *cell = Some(TRACK);
+        let turn = step as f32 / 360.0;
+        let (x, y) = point((turn - 0.25) * std::f32::consts::TAU);
+        // A pixel the end of the round shares with its start stays lit.
+        if let Some(cell) = px.get_mut(y).and_then(|row| row.get_mut(x)).filter(|cell| **cell != Some(ARC)) {
+            *cell = Some(if turn < done { ARC } else { TRACK });
         }
     }
     let (left, top) = PLANET_AT;
@@ -170,9 +177,10 @@ pub(in crate::tui) fn half_blocks(px: &[Vec<Option<Color>>]) -> Vec<Line<'static
         .collect()
 }
 
-/// The orbit's rows (`ROWS`) with `moons` at `frame`, then the row of words of `ornaments` (blank when both are off).
-pub(in crate::tui) fn lines(ornaments: Ornaments, moons: &[Moon], frame: Option<u64>) -> Vec<Line<'static>> {
-    let mut out = half_blocks(&pixels(moons, frame));
+/// The orbit's rows (`ROWS`) with `moons` at `frame` and the live run's `steps`, then the row of words of
+/// `ornaments` (blank when both are off).
+pub(in crate::tui) fn lines(ornaments: Ornaments, moons: &[Moon], frame: Option<u64>, steps: Option<(usize, usize)>) -> Vec<Line<'static>> {
+    let mut out = half_blocks(&pixels(moons, frame, steps));
     out.push(figure::words(COLS, ornaments));
     out
 }

@@ -1982,6 +1982,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             changed = true;
         }
         self.live_test.refresh_archive(|| self.engine.as_ref().and_then(|e| e.live_memory()));
+        // What the rail shows of the run in course (bandeja-riel-orbita S13). The TUI's tests never read the process's
+        // run: another test of the same process may have one going.
+        let progress: fn() -> Option<crate::live_test::Progress> = if cfg!(test) { || None } else { crate::live_test::progress };
+        changed |= self.live_test.track(progress);
         changed |= self.live_test.poll();
         changed
     }
