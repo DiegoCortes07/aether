@@ -1,5 +1,6 @@
 //! Non-modal, read-only spectator and the isolated terminal used by approved live tests.
 
+mod journal;
 use super::{theme, Board, Panel, Picker, State};
 use crate::live_test::Snapshot;
 use crate::model::{Agent, AgentEvent, Kind};
@@ -12,7 +13,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 
-pub(super) const USAGE: &str = "/live [open|close|terminal <t-ID>]";
+pub(super) const USAGE: &str = "/live [open|close|note <texto>|history|show <ID>|terminal <t-ID>]";
 const TITLE: &str = "Pruebas en vivo";
 const READY: &str = "Aether live test";
 const ISOLATED: &str = "Datos de ejemplo. Chat, terminales, comandos y configuración desactivados.";
@@ -22,6 +23,7 @@ pub(super) struct Viewer {
     open: bool,
     snapshot: Option<Snapshot>,
     hosted: Option<super::live_terminal::Watch>,
+    journal: journal::JournalView,
 }
 
 impl Viewer {
@@ -41,6 +43,7 @@ impl Viewer {
                 self.open = false;
                 self.snapshot = None;
                 self.hosted = None;
+                self.journal.forget();
                 "Vista en vivo cerrada; las pruebas no se interrumpen.".into()
             }
             "open" if self.hosted.is_some() => "La vista de terminal no es una página web.".into(),
@@ -57,12 +60,14 @@ impl Viewer {
 
     pub(super) fn observe(&mut self, watch: super::live_terminal::Watch) {
         self.open = true;
+        self.journal.forget();
         self.snapshot = Some(watch.snapshot());
         self.hosted = Some(watch);
     }
 
     /// Called on the chat's existing idle tick. The spectator takes no snapshots while hidden.
     pub(super) fn poll(&mut self) -> bool {
+        if self.journal.pinned() { return false; }
         self.update(crate::live_test::snapshot)
     }
 

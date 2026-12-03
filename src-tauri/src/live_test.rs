@@ -6,6 +6,7 @@ mod pty;
 mod tests;
 pub(crate) mod web;
 
+use crate::persistence::{LiveStepOutcome, Memory};
 use engine::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +57,8 @@ struct Step {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     target: Target,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objective: Option<String>,
     #[serde(
         default,
         deserialize_with = "present_url",
@@ -84,6 +87,9 @@ fn valid_text(value: &str, max_bytes: usize) -> bool {
 
 impl Plan {
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.objective.as_ref().is_some_and(|s| !valid_text(s, 256)) {
+            return Err("El objetivo debe tener entre 1 y 256 bytes de texto visible.".into());
+        }
         if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
             return Err(format!("A live test needs 1–{MAX_STEPS} steps."));
         }
@@ -130,6 +136,7 @@ impl Plan {
                 self.url.as_deref().unwrap_or_default()
             ),
         };
+        if let Some(objective) = &self.objective { let _ = write!(text, "\nObjetivo: {objective}"); }
         for (index, step) in self.steps.iter().enumerate() {
             let _ = write!(
                 text,
@@ -155,6 +162,10 @@ pub(crate) struct Snapshot {
 struct Run {
     plan: Plan,
     states: Vec<Outcome>,
+    id: i64,
+    owner: std::sync::Weak<Memory>,
+    notes: Vec<String>,
+    journal_error: bool,
     running: bool,
     screen: Option<Arc<pty::Screen>>,
 }
@@ -163,6 +174,10 @@ impl Run {
     fn new(plan: Plan) -> Self {
         Self {
             states: vec![Outcome::Pending; plan.steps.len()],
+            id: 0,
+            owner: Default::default(),
+            notes: Vec::new(),
+            journal_error: false,
             running: true,
             screen: matches!(plan.target, Target::Tui).then(|| Arc::new(pty::Screen::new())),
             plan,
@@ -202,6 +217,9 @@ impl Run {
                     .count(),
             );
         }
+        if self.id > 0 { let _ = write!(text, " · #{}", self.id); }
+        if self.journal_error { text.push_str("\nAviso: no se pudo guardar toda la bitácora."); }
+        for note in self.notes.iter().rev() { let _ = write!(text, "\n{note}"); }
         for (index, (step, state)) in self.plan.steps.iter().zip(&self.states).enumerate() {
             let _ = write!(
                 text,
@@ -221,9 +239,21 @@ fn slot() -> MutexGuard<'static, Option<Run>> {
     RUN.lock().unwrap_or_else(|locked| locked.into_inner())
 }
 
-/// Metadata-only status; chat never reads or copies the terminal buffer.
-pub(crate) fn status_summary() -> Option<String> {
-    slot().as_ref().map(Run::summary)
+pub(crate) fn current_id() -> Option<i64> { slot().as_ref().map(|run| run.id) }
+
+/// Caller has already resolved an exact run; never redirect its note to a replacement run.
+pub(crate) fn record_note(memory: &Memory, id: i64, text: &str) -> Result<String, String> {
+    let note = memory.live_run_note(id, text)?;
+    let step = note.step.map_or(String::new(), |i| format!(" · paso {}", i + 1));
+    let line = format!("Nota{step}: {}", note.text);
+    if let Some(run) = slot().as_mut().filter(|r| r.id == id && std::ptr::eq(r.owner.as_ptr(), memory)) {
+        run.notes.push(line);
+    }
+    Ok(format!("Nota guardada en la prueba #{id}{step}."))
+}
+
+pub(crate) fn active_summary(memory: &Memory, id: i64) -> Option<String> {
+    slot().as_ref().filter(|run| run.id == id && std::ptr::eq(run.owner.as_ptr(), memory)).map(Run::summary)
 }
 
 pub(crate) fn snapshot() -> Option<Snapshot> {
@@ -239,20 +269,30 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
     })
 }
 
-pub(crate) fn start(plan: Plan) -> Result<(), String> {
+pub(crate) fn start(plan: Plan, memory: Arc<Memory>) -> Result<(), String> {
+    static START: Mutex<()> = Mutex::new(());
     plan.validate()?;
-    let mut slot = slot();
-    if slot.as_ref().is_some_and(|run| run.running) {
+    // Serialize starters, never hold the spectator's lock across SQLite or target I/O.
+    let _start = START.lock().unwrap_or_else(|e| e.into_inner());
+    if slot().as_ref().is_some_and(|run| run.running) {
         return Err("A live test is already running.".into());
     }
-    let run = Run::new(plan.clone());
+    let target = match plan.target { Target::Tui => "tui", Target::Web => "web" };
+    let labels = plan.steps.iter().map(|s| (s.label.as_str(), s.action.name())).collect::<Vec<_>>();
+    let id = memory.live_run_start(plan.objective.as_deref().unwrap_or(&plan.steps[0].label), target, &labels)?;
+    let mut run = Run::new(plan.clone());
+    run.id = id;
+    run.owner = Arc::downgrade(&memory);
+    let worker_memory = memory.clone();
     let screen = run.screen.clone();
-    let previous = slot.replace(run);
+    let previous = slot().replace(run);
     let spawned = thread::Builder::new()
         .name("aether-live-test".into())
         .spawn(move || {
             // A setup or adapter crash must not leave the process-wide run slot permanently busy.
-            let _ = std::panic::catch_unwind(move || execute(plan, screen));
+            let db = worker_memory.clone();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || execute(plan, screen, &db, id)));
+            let finish_failed = worker_memory.live_run_finish(id).is_err();
             let mut slot = self::slot();
             if let Some(run) = slot.as_mut() {
                 for state in &mut run.states {
@@ -261,16 +301,18 @@ pub(crate) fn start(plan: Plan) -> Result<(), String> {
                     }
                 }
                 run.running = false;
+                run.journal_error |= finish_failed;
             }
         });
     if spawned.is_err() {
-        *slot = previous;
+        *slot() = previous;
+        memory.live_run_finish(id)?;
         return Err("Could not start the live test worker.".into());
     }
     Ok(())
 }
 
-fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>) {
+fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i64) {
     let mut tui = screen.map(|screen| pty::Target::open(screen).and_then(pty::Target::ready));
     let url = plan.url.as_deref();
 
@@ -299,9 +341,18 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>) {
             })
         },
         |index, state| {
+            let outcome = match &state {
+                Outcome::Running => LiveStepOutcome::Running,
+                Outcome::Passed => LiveStepOutcome::Passed,
+                Outcome::KeySent => LiveStepOutcome::KeySent,
+                Outcome::Failed(reason) => LiveStepOutcome::Failed(reason),
+                Outcome::Pending => return,
+            };
+            let failed = memory.live_run_step(id, index, outcome).is_err();
             let mut slot = slot();
             if let Some(run) = slot.as_mut() {
                 run.states[index] = state;
+                run.journal_error |= failed;
             }
         },
     );

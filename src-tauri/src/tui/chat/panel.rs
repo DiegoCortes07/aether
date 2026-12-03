@@ -189,6 +189,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
         self.say(text, session)
     }
     fn cancel(&self);
+    fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
     /// The commit a mission of this run is unchanged from, when `folder` is its worktree and it holds no commit and no
@@ -262,6 +263,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
 }
 
 impl Engine for aether::Aether {
+    fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.live_memory() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
     }
@@ -664,7 +666,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn live_command(&mut self, arg: &str) {
         let arg = arg.trim();
         let (verb, target) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
-        if verb == "terminal" {
+        let memory = || self.engine.as_ref().and_then(|e| e.live_memory());
+        if matches!(verb, "note" | "history" | "show") {
+            self.note = Some(self.live_test.journal_command(verb, target.trim(), memory()));
+        } else if verb == "terminal" {
             if let Some(id) = super::super::live_terminal::exact_id(target) {
                 self.requests.push(Request::ObserveTerminal(id.to_owned()));
             } else {
@@ -672,6 +677,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             }
         } else {
             self.note = Some(self.live_test.command(arg, crate::live_test::snapshot, crate::live_test::web::open));
+            if arg.is_empty() { self.live_test.restore_if_empty(memory()); }
         }
     }
 
@@ -1940,6 +1946,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
         changed |= self.send_queued();
+        if let Some(message) = self.live_test.poll_journal() {
+            self.print(("Pruebas en vivo".into(), message));
+            changed = true;
+        }
         changed |= self.live_test.poll();
         changed
     }

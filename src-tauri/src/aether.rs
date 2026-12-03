@@ -2644,6 +2644,9 @@ impl Aether {
         if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
             return self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL);
         }
+        if call.tool == "live_test_note" && !user.contains(call.text("text").trim()) {
+            return self.refuse_before_dispatch("live_test_note", "la observación debe citar las palabras del usuario de este turno");
+        }
         if delegation_only.is_some_and(|expected| {
             call.tool != "dispatch_mission" || call.flag("no_task")
                 || !self.git_folder_allowed(&call.text("repo"))
@@ -3202,6 +3205,7 @@ impl Aether {
             "terminal_agents" => self.terminal_agents(call, budget),
             live_test_tools::PLAN_TOOL => self.live_test_plan(call),
             live_test_tools::STATUS_TOOL => self.live_test_status(call, budget),
+            "live_test_note" => self.live_test_note(call),
             "start_agent" => self.start_agent(call),
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => self.dispatch_mission(call),
@@ -4024,7 +4028,7 @@ impl Aether {
                 result
             }
             Op::Run(r) => self.run_command_op(r, duration),
-            Op::LiveTest(plan) => live_test_tools::start(plan),
+            Op::LiveTest(plan) => self.start_live_test(plan),
         }
     }
 

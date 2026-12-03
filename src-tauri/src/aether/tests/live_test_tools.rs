@@ -128,6 +128,9 @@ fn live_test_written_approval_starts_once_and_chat_continues_while_http_is_pendi
     let active = observed();
     assert!(active.contains("Current: 1/1") && active.contains("Check fixture"), "{active}");
     assert!(!active.contains(&url) && !active.contains("EXPECTED_LITERAL"), "{active}");
+    let note = Call { tool: "live_test_note".into(), args: serde_json::json!({"text":"Alinear el título"}) };
+    let ToolOutcome::Result(result) = aether.dispatch_call(&note, "Anota: Alinear el título", None, None, 8_000, None) else { panic!("note should not start an operation") };
+    assert!(!result.contains("refused") && observed().contains("Alinear el título"), "{result}");
 
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
