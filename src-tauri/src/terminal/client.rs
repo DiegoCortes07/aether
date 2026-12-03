@@ -646,7 +646,23 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
     }
     remove_stale_copies(&bin, &name);
     let env = detached_host_env(cfg, std::env::vars());
-    super::sys::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+    retry_while_text_busy(|| super::sys::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir))
+}
+
+/// Runs `start`, again after a short wait while it fails with `ETXTBSY` ("text file busy"). On Linux a program cannot be
+/// started while any process still has it open for writing, and a child forked by another thread of this process just as the
+/// copy was being written holds that descriptor until its own `exec`: a spurious, momentary refusal, never a reason to give up.
+fn retry_while_text_busy(mut start: impl FnMut() -> std::io::Result<u32>) -> std::io::Result<u32> {
+    let mut attempts = 0;
+    loop {
+        match start() {
+            Err(err) if cfg!(unix) && err.raw_os_error() == Some(26) && attempts < 40 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
 }
 
 fn detached_host_env(cfg: &ClientConfig, inherited: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -682,6 +698,24 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_refused_as_text_file_busy_is_retried_and_any_other_failure_is_not() {
+        let mut calls = 0;
+        let started = retry_while_text_busy(|| {
+            calls += 1;
+            if calls < 4 { Err(std::io::Error::from_raw_os_error(26)) } else { Ok(4242) }
+        });
+        assert_eq!((started.unwrap(), calls), (4242, 4), "busy three times, then it starts");
+        let mut calls = 0;
+        let refused = retry_while_text_busy(|| { calls += 1; Err(std::io::Error::from_raw_os_error(2)) });
+        assert_eq!((refused.unwrap_err().raw_os_error(), calls), (Some(2), 1), "a missing program is not retried");
+        let mut calls = 0;
+        let stuck = retry_while_text_busy(|| { calls += 1; Err(std::io::Error::from_raw_os_error(26)) });
+        assert_eq!(stuck.unwrap_err().raw_os_error(), Some(26), "a file that stays busy is reported in the end");
+        assert!(calls > 4 && calls <= 41, "{calls}");
+    }
 
     #[test]
     fn detached_host_environment_excludes_direct_provider_keys() {

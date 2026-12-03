@@ -5,6 +5,9 @@
 //! `SIGKILL`. The owner of the `Child` reaps it (`wait` / `try_wait`), so killing the group leaves no zombie of the
 //! leader. Limit: a descendant that leaves the group on purpose (`setsid`, `setpgid`) escapes the kill, as there is no
 //! kernel object here like a Windows job; a group id is also reusable once its last member is gone and reaped.
+//! A pseudo-terminal child is a session leader (`setsid`), and an interactive shell puts every job in a group of its own
+//! under job control: so the kill also reaches the rest of the leader's **session** (read from `/proc` on Linux), or a
+//! background job would outlive the console and keep the pty open, and the host would never see the console end.
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -47,13 +50,33 @@ impl Job {
     }
 }
 
-/// SIGKILL to the process group `group` (already known to be `> 1`). A group that is gone is success.
+/// The processes whose session id is `session` (a pty child's pid), other than the leader itself: `/proc/<pid>/stat` reads
+/// `pid (comm) state ppid pgrp session ...`. Where there is no `/proc` (other Unix) there is nobody to find.
+fn session_members(session: i32) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let sid: i32 = stat.rsplit_once(')')?.1.split_whitespace().nth(3)?.parse().ok()?;
+            (sid == session && pid != session).then_some(pid)
+        })
+        .collect()
+}
+
+/// SIGKILL to the process group `group` (already known to be `> 1`) and to what is left of the session it leads (none, unless
+/// `group` is a session leader: no process can have a session id that is the pid of one that never led a session). A group that
+/// is gone is success.
 fn signal_group(group: i32) -> io::Result<()> {
-    if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
-        return Ok(());
-    }
+    // Looked up before the kill, and once more after it for what was forked in between.
+    let before = session_members(group);
+    let killed = unsafe { libc::kill(-group, libc::SIGKILL) };
     let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
+    for pid in before.into_iter().chain(session_members(group)) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    if killed == 0 || err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err) }
 }
 
 /// SIGKILL to the process group led by `pid` (a child started in its own group or session). Refuses a pid that is no
@@ -217,6 +240,32 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists(), "the leader must be reaped, not a zombie");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn killing_a_pty_child_also_ends_the_jobs_job_control_put_in_other_groups() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let dir = std::env::temp_dir().join(format!("aether-sys-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Job control (`set -m`) puts the background `sleep` in a group of its own, as an interactive shell does for every job.
+        let script = format!("set -m; sleep 60 & echo $! > '{d}/job'; echo $$ > '{d}/leader'; wait", d = dir.display());
+        let pair = native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut command = CommandBuilder::new("bash");
+        command.args(["-c", &script]);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let pid_of = |name: &str| -> i32 {
+            (0..200).find_map(|_| { std::thread::sleep(std::time::Duration::from_millis(20)); std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok() }).expect("pid file")
+        };
+        let (leader, job) = (pid_of("leader"), pid_of("job"));
+        let group_of = |pid: i32| unsafe { libc::getpgid(pid) };
+        assert_ne!(group_of(job), group_of(leader), "the premise: the job is not in the leader's group");
+        let session_of = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().rsplit_once(')').unwrap().1.split_whitespace().nth(3).unwrap().to_owned();
+        assert_eq!(session_of(job), session_of(leader), "the premise: it is in the leader's session");
+        kill_and_reap(&mut *child);
+        assert!(wait_gone(job), "a job in the session's other group must die with the console");
+        assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists(), "the leader is reaped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_job_refuses_the_group_ids_that_would_signal_everything() {
         // `kill(-1, SIGKILL)` reaches every process of the user: pid 1 (and 0) must never become a group. The group is
