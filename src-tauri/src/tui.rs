@@ -15,7 +15,6 @@
 //! text, model.rs) is what every other line carries.
 
 mod assistant;
-#[cfg(windows)]
 mod balance;
 mod chat;
 mod clipboard;
@@ -50,12 +49,11 @@ mod theme;
 mod terminal_view;
 mod tree;
 mod universe;
-#[cfg(windows)]
 mod observer;
 mod root;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod e2e;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod perf;
 #[cfg(test)]
 mod preview;
@@ -89,6 +87,8 @@ const NOT_INTERACTIVE: &str = "aether-tui needs an interactive terminal";
 /// What a copy or a paste of the terminal says when the system clipboard does not answer (tui-five-adjustments S5).
 const COPY_FAILED: &str = "No se pudo copiar al portapapeles.";
 const PASTE_FAILED: &str = clipboard::READ_FAILED;
+/// A paste where there is no system clipboard at all (a Unix session with no Wayland or X11 tool): not a failure of a read.
+const NO_CLIPBOARD: &str = "No hay portapapeles del sistema aquí; pega con el atajo de tu terminal.";
 /// Alt+V on a clipboard with neither an image nor text (terminal-manager S3).
 const NOTHING_TO_PASTE: &str = "El portapapeles no tiene ninguna imagen ni texto que pegar.";
 /// A `/copy` (or `y`, `Y`) of a text with nothing but blanks.
@@ -120,7 +120,6 @@ pub(crate) fn run() -> i32 {
         return 2;
     }
     // The observer is launched or joined BEFORE the alternate screen (see `observer`), so its notice and any failure land on the normal screen.
-    #[cfg(windows)]
     let session = match root::data_root() {
         Ok(root) => observer::with_wait_notice(observer::WAIT_NOTICE_AFTER, || eprintln!("{}", observer::WAIT_NOTICE), || observer::start_real(&root)),
         Err(e) => {
@@ -128,8 +127,6 @@ pub(crate) fn run() -> i32 {
             return 1;
         }
     };
-    #[cfg(not(windows))]
-    let session = Detached;
     // The theme the user chose last time (terminal-manager S12); the default when none was saved or the file is unreadable.
     theme::load_saved();
     // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
@@ -200,7 +197,6 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
 /// The chat of the AETHER panel: the real assembly over the shared data root, or the fixed reason it is not there
 /// (no database, unreadable database, no session data). The rest of the terminal works either way.
 fn chat_panel(session: &impl Stop) -> Panel {
-    #[cfg(windows)]
     if let (Ok(root), Some(parts)) = (root::data_root(), session.chat_parts()) {
         return assistant::open_with_feed(&root, parts, session.chat_feed()).map_or_else(Panel::unavailable, Panel::open);
     }
@@ -208,7 +204,6 @@ fn chat_panel(session: &impl Stop) -> Panel {
     Panel::no_session()
 }
 
-#[cfg(windows)]
 impl Stop for observer::Session {
     fn stop(&mut self) -> bool { observer::Session::stop(self) }
     // Only the observer view is read here, never the stores: this runs every 250 ms.
@@ -218,19 +213,7 @@ impl Stop for observer::Session {
     fn chat_feed(&self) -> Option<crate::agent_feed::worker::CoverageSnapshot> { Some(observer::Session::chat_feed(self)) }
 }
 
-/// Session for builds without a Windows observer (nothing to stop, no status).
-#[cfg(not(windows))]
-struct Detached;
-#[cfg(not(windows))]
-impl Stop for Detached {
-    fn stop(&mut self) -> bool { true }
-    fn hud(&self) -> Option<HudModel> { None }
-}
-
-#[cfg(windows)]
 type Session = observer::Session;
-#[cfg(not(windows))]
-type Session = Detached;
 
 /// Runs `body` with the session, stops the session (joins its workers) and only THEN restores the
 /// terminal through `finish`, so no worker thread can write after the terminal is back. The session is
@@ -1394,6 +1377,11 @@ fn copy_text(text: &str, empty: &str) -> String {
     }
 }
 
+/// What a paste the clipboard did not give says: that there is no clipboard (`Unsupported`), else that it could not be read.
+fn paste_failed(error: &io::Error) -> &'static str {
+    if error.kind() == io::ErrorKind::Unsupported { NO_CLIPBOARD } else { PASTE_FAILED }
+}
+
 /// What a copy the clipboard did not take says: the clipboard's own refusal (an OSC 52 copy over its bound,
 /// terminal-manager S4: an `InvalidInput` error of its own making, never one of the system's) word for word, else
 /// `COPY_FAILED`.
@@ -1711,7 +1699,7 @@ fn paste_clipboard(state: &mut State, panel: Option<&mut Panel>) -> Action {
     match clipboard::get() {
         Ok(Some(text)) => state.paste(&text),
         Ok(None) => paste_image(state, panel).unwrap_or(Action::None),
-        Err(_) => tell(panel, PASTE_FAILED),
+        Err(error) => tell(panel, paste_failed(&error)),
     }
 }
 
@@ -1742,7 +1730,7 @@ fn paste_image_first(state: &mut State, mut panel: Option<&mut Panel>) -> Action
     match clipboard::get() {
         Ok(Some(text)) if !text.trim().is_empty() => state.paste(&text),
         Ok(_) => tell(panel, NOTHING_TO_PASTE),
-        Err(_) => tell(panel, PASTE_FAILED),
+        Err(error) => tell(panel, paste_failed(&error)),
     }
 }
 
@@ -2122,8 +2110,8 @@ where
                                 Action::None
                             }
                             Ok(None) => Action::None,
-                            Err(_) => {
-                                if let Some(panel) = panel.as_mut() { panel.tell(PASTE_FAILED.to_owned()); }
+                            Err(error) => {
+                                if let Some(panel) = panel.as_mut() { panel.tell(paste_failed(&error).to_owned()); }
                                 Action::Redraw
                             }
                         }),
@@ -3540,6 +3528,5 @@ fn input_spans(state: &State, line: &str, style: Style) -> Vec<Span<'static>> {
 
 /// A key was saved by `/key deepseek` (T10b, S11): the quota panel's balance is read again at once, cache bypassed.
 fn key_saved() {
-    #[cfg(windows)]
     balance::refresh_system();
 }

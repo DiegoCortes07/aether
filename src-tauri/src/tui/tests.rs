@@ -6734,3 +6734,20 @@ fn the_stored_turn_count_of_the_bang_test_does_move_for_a_plain_message() {
     assert!(after.0 + after.1 > before.0 + before.1, "a message is stored: {before:?} -> {after:?}");
     assert!(runner.calls.lock().unwrap().is_empty());
 }
+
+// ---- the session is the observer's on every platform (linux-port S16) ----
+
+#[test]
+fn the_session_is_the_observer_connection_on_every_platform() {
+    // Unix used to build a `Detached` shell with no status; it now joins the observer like Windows does.
+    assert!(std::any::type_name::<Session>().ends_with("observer::Session"), "{}", std::any::type_name::<Session>());
+}
+
+#[test]
+fn a_paste_with_no_system_clipboard_says_so_and_any_other_failure_keeps_its_words() {
+    let none = io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles");
+    assert_eq!(paste_failed(&none), NO_CLIPBOARD);
+    assert!(NO_CLIPBOARD.contains("No hay portapapeles") && !NO_CLIPBOARD.contains("leer"));
+    assert_eq!(paste_failed(&io::Error::other("tool")), PASTE_FAILED);
+    assert_eq!(paste_failed(&io::Error::new(io::ErrorKind::TimedOut, "slow")), PASTE_FAILED);
+}

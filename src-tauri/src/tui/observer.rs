@@ -536,6 +536,7 @@ pub(super) fn coverage(view: &Value, now_ms: u64) -> Coverage {
     if live { Coverage::Live } else { Coverage::Incomplete }
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct TimeZoneInformation {
     bias: i32,
@@ -547,12 +548,14 @@ struct TimeZoneInformation {
     daylight_bias: i32,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
 }
 
 /// Minutes to add to UTC for the local clock now (standard or daylight as the system says); 0 when unknown.
+#[cfg(windows)]
 pub(super) fn local_offset_min() -> i32 {
     // SAFETY: `info` is a properly sized, writable TIME_ZONE_INFORMATION that the call only fills in.
     let mut info: TimeZoneInformation = unsafe { std::mem::zeroed() };
@@ -562,6 +565,26 @@ pub(super) fn local_offset_min() -> i32 {
         2 => -(info.bias + info.daylight_bias),
         _ => 0,
     }
+}
+
+/// Minutes to add to UTC for the local clock now (the zone `TZ` or `/etc/localtime` says, daylight time included); 0 when unknown.
+#[cfg(unix)]
+pub(super) fn local_offset_min() -> i32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    offset_min_at(i64::try_from(now).unwrap_or(0))
+}
+
+/// `tm_gmtoff / 60` of the local time at `epoch_secs`, from `localtime_r`; 0 when the C library cannot say.
+#[cfg(unix)]
+fn offset_min_at(epoch_secs: i64) -> i32 {
+    // `time_t` is 64-bit on every target the releases are built for.
+    let time = epoch_secs as libc::time_t;
+    // SAFETY: `tm` is a zeroed, writable struct that `localtime_r` only fills in; `time` outlives the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return 0;
+    }
+    i32::try_from(i64::from(tm.tm_gmtoff) / 60).unwrap_or(0)
 }
 
 #[cfg(test)]
