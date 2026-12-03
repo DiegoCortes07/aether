@@ -1,5 +1,6 @@
 //! Read-only view of Gentle Shell's saved model profiles
-//! (`%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`). AETHER never writes that file: a launch only borrows the
+//! (`%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`; `$XDG_CONFIG_HOME/gentle-shell/gentle-ai/profiles.json` on
+//! Linux). AETHER never writes that file: a launch only borrows the
 //! orchestrator flags and a normalized whole-profile snapshot for the per-launch session binding.
 
 use super::protocol::TermError;
@@ -223,9 +224,28 @@ pub fn role_models(env: &dyn Fn(&str) -> Option<String>) -> Vec<(String, Vec<Str
     out
 }
 
+/// `%LOCALAPPDATA%\gentle-shell\config\gentle-ai\profiles.json`. Where `LOCALAPPDATA` is not set (Linux) the same file under
+/// the XDG config folder: `$XDG_CONFIG_HOME/gentle-shell/gentle-ai/profiles.json`, else `~/.config/gentle-shell/gentle-ai/`.
+/// Gentle Shell documents no Linux folder in this repository, so that location is an assumption; `aether-profile.ts` reads the
+/// same one. A variable that is empty or not an absolute path counts as unset.
 fn profiles_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let local = env("LOCALAPPDATA").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(local).join("gentle-shell").join("config").join("gentle-ai").join("profiles.json"))
+    match env("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        Some(local) => Some(PathBuf::from(local).join("gentle-shell").join("config").join("gentle-ai").join("profiles.json")),
+        None => xdg_profiles_path(env),
+    }
+}
+
+#[cfg(unix)]
+fn xdg_profiles_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let rooted = |name: &str| env(name).map(PathBuf::from).filter(|p| p.has_root());
+    let config = rooted("XDG_CONFIG_HOME").or_else(|| rooted("HOME").map(|home| home.join(".config")))?;
+    Some(config.join("gentle-shell").join("gentle-ai").join("profiles.json"))
+}
+
+/// Windows has no fallback: without `LOCALAPPDATA` there is no Gentle Shell folder to read.
+#[cfg(windows)]
+fn xdg_profiles_path(_env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    None
 }
 
 /// The parsed file, or `None` when it is missing, too big or not JSON.
@@ -352,6 +372,8 @@ pub fn profile_listing(env: &dyn Fn(&str) -> Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::path::Path;
 
     fn with_profiles(contents: Option<&str>) -> (PathBuf, impl Fn(&str) -> Option<String>) {
         let dir = std::env::temp_dir().join(format!("radar-term-profiles-{}", uuid::Uuid::new_v4()));
@@ -466,6 +488,50 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(profile_listing(&|_: &str| None), "No hay perfiles de Gentle Shell guardados");
+    }
+
+    #[cfg(unix)]
+    fn unix_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k: &str| vars.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_localappdata_the_profiles_are_read_from_the_xdg_config_folder_of_gentle_shell() {
+        // The folder is an assumption (Gentle Shell documents none on Linux): `$XDG_CONFIG_HOME/gentle-shell`, else `~/.config/gentle-shell`.
+        assert_eq!(profiles_path(&unix_env(&[("HOME", "/home/ana")])).unwrap(), Path::new("/home/ana/.config/gentle-shell/gentle-ai/profiles.json"));
+        assert_eq!(profiles_path(&unix_env(&[("HOME", "/home/ana"), ("XDG_CONFIG_HOME", "/etc-ana")])).unwrap(), Path::new("/etc-ana/gentle-shell/gentle-ai/profiles.json"));
+        for bad in ["", "relative/config"] {
+            assert_eq!(profiles_path(&unix_env(&[("HOME", "/home/ana"), ("XDG_CONFIG_HOME", bad), ("LOCALAPPDATA", "")])).unwrap(), Path::new("/home/ana/.config/gentle-shell/gentle-ai/profiles.json"), "{bad:?}");
+        }
+        for env in [unix_env(&[]), unix_env(&[("HOME", "relative")]), unix_env(&[("HOME", "")])] {
+            assert_eq!(profiles_path(&env), None);
+        }
+        // A set LOCALAPPDATA keeps its Windows layout.
+        assert_eq!(profiles_path(&unix_env(&[("HOME", "/home/ana"), ("LOCALAPPDATA", "/l")])).unwrap(), Path::new("/l/gentle-shell/config/gentle-ai/profiles.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_saved_in_the_xdg_config_folder_is_listed_and_routed() {
+        let dir = std::env::temp_dir().join(format!("radar-term-profiles-xdg-{}", uuid::Uuid::new_v4()));
+        let cfg = dir.join("gentle-shell").join("gentle-ai");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("profiles.json"), r#"{"active":"mine","profiles":{"mine":{"orchestrator":{"model":"openai-codex/sol","thinking":"high"},"gentle-ai-worker":{"model":"openai-codex/terra"}}}}"#).unwrap();
+        let config = dir.to_string_lossy().to_string();
+        let env = unix_env(&[("HOME", "/nonexistent-home"), ("XDG_CONFIG_HOME", &config)]);
+        assert_eq!(orchestrator(&env, "mine").unwrap(), ("openai-codex/sol".to_string(), Some("high".to_string())));
+        assert!(list(&env).iter().any(|p| p.name == "mine" && p.active && p.worker_model.as_deref() == Some("openai-codex/terra")));
+        assert_eq!(orchestrator(&unix_env(&[("HOME", "/nonexistent-home")]), "mine").unwrap_err().code, "unknown_profile", "another config folder has no such profile");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_falls_back_to_a_home_folder() {
+        let env = |k: &str| match k { "HOME" => Some("C:\\Users\\ana".to_string()), "XDG_CONFIG_HOME" => Some("C:\\config".to_string()), _ => None };
+        assert_eq!(profiles_path(&env), None);
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! AETHER ships `gentle_extension/aether-profile.ts` inside the binary, copies it under `%LOCALAPPDATA%\agent-radar\gentle-shell`
 //! and starts Gentle Shell with `-e <that file>`. Right before the spawn it leaves a one-shot handoff keyed by the session id in
 //! `%LOCALAPPDATA%\agent-radar\launch`; the extension consumes it on `session_start` and binds the profile to that session only.
-//! Nothing here touches a Gentle Shell file. See `docs/aether-gentle-shell-profiles.md`.
+//! Nothing here touches a Gentle Shell file. See `docs/aether-gentle-shell-profiles.md`. On Linux (no `LOCALAPPDATA`) the same
+//! folders live under `$XDG_STATE_HOME/aether` (else `~/.local/state/aether`); `aether-profile.ts` resolves them the same way.
 
 use super::protocol::TermError;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,18 @@ const SWEEP_AGE_MS: u64 = 10 * 60_000;
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// AETHER's own folder for Gentle Shell: `%LOCALAPPDATA%\agent-radar`. Where `LOCALAPPDATA` is not set (Linux), AETHER's state
+/// folder (`$XDG_STATE_HOME/aether`, else `~/.local/state/aether`, `platform_paths::unix_state_dir`). `aether-profile.ts`
+/// resolves the same folder, so the two ends of the handoff always meet.
 fn radar_dir(env: Env) -> Result<PathBuf, TermError> {
-    let local = env("LOCALAPPDATA").filter(|s| !s.is_empty()).ok_or_else(TermError::extension_unavailable)?;
-    Ok(PathBuf::from(local).join("agent-radar"))
+    if let Some(local) = env("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(local).join("agent-radar"));
+    }
+    #[cfg(unix)]
+    if let Some(state) = crate::platform_paths::unix_state_dir(&|key| env(key).map(std::ffi::OsString::from)) {
+        return Ok(state);
+    }
+    Err(TermError::extension_unavailable())
 }
 
 /// Where the extension file lives. Pure: nothing is written. Refused when the path could change how `cmd.exe` parses the line.
@@ -392,9 +402,78 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_or_cmd_unsafe_location_refuses_without_writing() {
+    fn an_unusable_location_refuses_without_writing() {
         assert_eq!(ensure_extension(&|_: &str| None).unwrap_err().code, "extension_unavailable");
         assert_eq!(extension_path(&|_: &str| Some(String::new())).unwrap_err().code, "extension_unavailable");
+    }
+
+    /// An environment of a Linux user: only the variables listed.
+    #[cfg(unix)]
+    fn unix_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k: &str| vars.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_localappdata_the_files_live_in_the_xdg_state_folder_of_aether() {
+        let home = unix_env(&[("HOME", "/home/ana")]);
+        assert_eq!(extension_path(&home).unwrap(), Path::new("/home/ana/.local/state/aether/gentle-shell/aether-profile.ts"));
+        assert_eq!(handoff_path(&home, ID).unwrap(), Path::new("/home/ana/.local/state/aether/launch").join(format!("{ID}.json")));
+        let xdg = unix_env(&[("HOME", "/home/ana"), ("XDG_STATE_HOME", "/var/ana-state")]);
+        assert_eq!(extension_path(&xdg).unwrap(), Path::new("/var/ana-state/aether/gentle-shell/aether-profile.ts"));
+        assert_eq!(handoff_path(&xdg, ID).unwrap(), Path::new("/var/ana-state/aether/launch").join(format!("{ID}.json")));
+        // An empty or relative XDG variable counts as unset, as the XDG specification says; an empty LOCALAPPDATA too.
+        for bad in ["", "relative/state"] {
+            let env = unix_env(&[("HOME", "/home/ana"), ("XDG_STATE_HOME", bad), ("LOCALAPPDATA", "")]);
+            assert_eq!(extension_path(&env).unwrap(), Path::new("/home/ana/.local/state/aether/gentle-shell/aether-profile.ts"), "{bad:?}");
+        }
+        // No home and no XDG variable: nowhere to put anything.
+        for env in [unix_env(&[]), unix_env(&[("HOME", "relative")]), unix_env(&[("HOME", "")])] {
+            assert_eq!(extension_path(&env).unwrap_err().code, "extension_unavailable");
+            assert_eq!(handoff_path(&env, ID).unwrap_err().code, "extension_unavailable");
+        }
+        // A set LOCALAPPDATA still wins, so a Windows-style environment resolves as it always did.
+        let both = unix_env(&[("HOME", "/home/ana"), ("LOCALAPPDATA", "/mnt/c/Users/ana/AppData/Local")]);
+        assert_eq!(extension_path(&both).unwrap(), Path::new("/mnt/c/Users/ana/AppData/Local/agent-radar/gentle-shell/aether-profile.ts"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_and_the_handoff_are_written_under_the_xdg_state_folder() {
+        let dir = std::env::temp_dir().join(format!("radar-gext-xdg-{}", uuid::Uuid::new_v4()));
+        let state = dir.to_string_lossy().to_string();
+        let env = unix_env(&[("HOME", "/nonexistent-home"), ("XDG_STATE_HOME", &state)]);
+        let path = ensure_extension(&env).unwrap();
+        assert_eq!(path, dir.join("aether").join("gentle-shell").join("aether-profile.ts"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXTENSION_SOURCE);
+        let handoff = write_handoff_at(&env, ID, "work", 1_700_000_000_000).unwrap();
+        assert_eq!(handoff, dir.join("aether").join("launch").join(format!("{ID}.json")));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(handoff).unwrap()).unwrap(), serde_json::json!({"profile": "work", "createdMs": 1_700_000_000_000u64}));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_location_with_shell_characters_is_fine_on_unix_because_no_cmd_exe_reads_it() {
+        for bad in ["/tmp/a&calc", "/tmp/a|b", "/tmp/50%off", "/tmp/a^b", "/tmp/a!b", "/tmp/a\"b", "/tmp/a<b", "/tmp/a>b", "/tmp/it's $HOME"] {
+            let state = bad.to_string();
+            let env = unix_env(&[("XDG_STATE_HOME", &state)]);
+            assert_eq!(extension_path(&env).unwrap(), Path::new(bad).join("aether").join("gentle-shell").join("aether-profile.ts"), "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_falls_back_to_a_home_folder() {
+        let env = |k: &str| match k { "HOME" => Some("C:\\Users\\ana".to_string()), "XDG_STATE_HOME" => Some("C:\\state".to_string()), _ => None };
+        assert_eq!(extension_path(&env).unwrap_err().code, "extension_unavailable");
+        assert_eq!(handoff_path(&env, ID).unwrap_err().code, "extension_unavailable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_unsafe_location_refuses_without_writing() {
         for bad in ["C:\\a&calc", "C:\\a|b", "C:\\50%off", "C:\\a^b", "C:\\a!b", "C:\\a\"b", "C:\\a<b", "C:\\a>b"] {
             let env = move |k: &str| (k == "LOCALAPPDATA").then(|| bad.to_string());
             assert_eq!(extension_path(&env).unwrap_err().code, "extension_unavailable", "{bad}");
