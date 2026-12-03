@@ -5,15 +5,21 @@
 //! Windows: the Win32 clipboard as `CF_UNICODETEXT`, declared by hand like `terminal/win.rs` (no extra dependency), and a
 //! copied image as `CF_DIBV5` or `CF_DIB` (terminal-manager S3): `save_image` turns it into a PNG (`dib`) saved as a new
 //! file in the `pastes` folder of the app's data root, whose path the input then holds as an `[Image #N]` chip.
-//! Elsewhere (terminal-manager S4) there is no native clipboard to reach: a copy asks the terminal to do it with an
-//! OSC 52 sequence (`osc52`, bounded by `OSC52_LIMIT`), and reading fails, so a paste there is the terminal's own (its
-//! paste shortcut types the text, which the loop reads as one paste). The tests use an in-memory clipboard per test
+//! Unix (linux-port S16, `unix`): the tools of the desktop session, `wl-copy` / `wl-paste` on Wayland or `xclip` / `xsel` on X11,
+//! found on `PATH`; an image is a PNG the tool prints. With no tool a copy asks the terminal to do it with an OSC 52 sequence
+//! (`osc52`, bounded by `OSC52_LIMIT`, terminal-manager S4), as it does when a tool fails; reading then fails with
+//! `Unsupported`, so a paste there is the terminal's own (its paste shortcut types the text, which the loop reads as one
+//! paste). The tests use an in-memory clipboard per test
 //! thread, so they never touch the user's, and a data root they choose.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+// Unix tools print a PNG, so outside the tests only the size limits of `dib` are used there.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 mod dib;
+#[cfg(unix)]
+mod unix;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +84,7 @@ pub(super) fn osc52(text: &str) -> io::Result<Vec<u8>> {
 }
 
 /// The clipboard's image as a packed DIB (`CF_DIBV5` before `CF_DIB`), or `None` when it holds none.
+#[cfg(not(all(unix, not(test))))]
 fn image() -> Result<Option<Vec<u8>>, ImageError> {
     imp::image()
 }
@@ -85,23 +92,45 @@ fn image() -> Result<Option<Vec<u8>>, ImageError> {
 /// The image on the clipboard saved as a new PNG in the `pastes` folder of the data root (created when missing): its
 /// absolute path, or `None` when the clipboard holds no image. Nothing is written for an image that is refused.
 pub(super) fn save_image() -> Result<Option<PathBuf>, ImageError> {
-    let Some(dib) = image()? else { return Ok(None) };
-    let png = dib::png(&dib).map_err(|refused| match refused {
-        dib::Refused::Format => ImageError::Format,
-        dib::Refused::TooBig => ImageError::TooBig,
-    })?;
+    let Some(png) = clipboard_png()? else { return Ok(None) };
     let root = imp::data_root().map_err(|_| ImageError::Save)?;
     let path = save_png(&root.join(PASTES), &png, crate::collector::now_ms()).map_err(|_| ImageError::Save)?;
     std::path::absolute(&path).map(Some).map_err(|_| ImageError::Save)
 }
 
+/// The clipboard's image as PNG bytes: Unix tools print a PNG already (`unix::png`); Windows converts its DIB.
+#[cfg(all(unix, not(test)))]
+fn clipboard_png() -> Result<Option<Vec<u8>>, ImageError> {
+    imp::png()
+}
+
+#[cfg(not(all(unix, not(test))))]
+fn clipboard_png() -> Result<Option<Vec<u8>>, ImageError> {
+    let Some(dib) = image()? else { return Ok(None) };
+    dib::png(&dib).map(Some).map_err(|refused| match refused {
+        dib::Refused::Format => ImageError::Format,
+        dib::Refused::TooBig => ImageError::TooBig,
+    })
+}
+
 /// Writes `png` as `paste-<stamp>-<n>.png` in `dir` with the first `n` from 1 whose file does not exist yet, so a paste
 /// never replaces an earlier one.
 fn save_png(dir: &Path, png: &[u8], stamp: u64) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    unix::create_private_dir(dir)?;
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dir)?;
     for n in 1..=NAMES {
         let path = dir.join(format!("paste-{stamp}-{n}.png"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        #[cfg(unix)]
+        let options = unix::private_file();
+        #[cfg(not(unix))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            options
+        };
+        match options.open(&path) {
             Ok(mut file) => {
                 file.write_all(png)?;
                 return Ok(path);
@@ -283,33 +312,39 @@ mod imp {
     }
 }
 
-#[cfg(all(not(windows), not(test)))]
+#[cfg(all(unix, not(test)))]
 mod imp {
+    use super::unix::{self, System};
     use super::ImageError;
     use std::io::{self, Write};
     use std::path::PathBuf;
 
     /// OSC 52 (S4): the terminal puts the text on the system clipboard. Written between two frames, so it never lands
     /// inside one; a terminal without OSC 52 ignores it.
-    pub(super) fn set(text: &str) -> io::Result<()> {
+    fn osc52(text: &str) -> io::Result<()> {
         let sequence = super::osc52(text)?;
         let mut out = io::stdout().lock();
         out.write_all(&sequence)?;
         out.flush()
     }
 
-    /// No clipboard to read: the terminal's own paste shortcut types the text instead.
-    pub(super) fn get() -> io::Result<Option<String>> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "sin portapapeles"))
+    /// The desktop tool when there is one, OSC 52 when there is none or the tool fails.
+    pub(super) fn set(text: &str) -> io::Result<()> {
+        unix::set(&unix::detect(), &System::default(), text, osc52)
     }
 
-    /// No clipboard to read an image from: the terminal's own paste brings text only.
-    pub(super) fn image() -> Result<Option<Vec<u8>>, ImageError> {
-        Ok(None)
+    /// The tool's text; with no tool `Unsupported`, so the terminal's own paste shortcut types the text instead.
+    pub(super) fn get() -> io::Result<Option<String>> {
+        unix::get(&unix::detect(), &System::default())
+    }
+
+    /// The tool's image as a checked PNG; none for a session without a tool that can print one.
+    pub(super) fn png() -> Result<Option<Vec<u8>>, ImageError> {
+        unix::png(&unix::detect(), &System::default())
     }
 
     pub(super) fn data_root() -> io::Result<PathBuf> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "sin carpeta de datos"))
+        super::super::root::data_root().map(|root| root.as_path().to_path_buf())
     }
 }
 
