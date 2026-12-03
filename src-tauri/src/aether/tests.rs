@@ -1331,9 +1331,9 @@ fn first_request_marks_stale_history_and_keeps_newer_permission_current() {
         e.tool = Some("Bash".into()); e.detail = Some("new command".into()); store.push(e);
     });
     seed(&r.memory, evidence_row(Source::Claude, "radar-1", None, 8, 1, "old command", Some(0), &[]));
-    r.aether.snapshot.refresh();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while r.aether.snapshot.get().digests.is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(5)); }
+    // A pass that starts after the seed, then no more passes: neither the pass that was already running nor the timed refresh
+    // can overwrite the stale marker set below.
+    assert!(r.aether.freeze_snapshot_for_test(Duration::from_secs(10)), "the snapshot must settle");
     let mut cached = r.aether.snapshot.get();
     assert!(!cached.digests.is_empty());
     cached.digests_observed = Some((123, std::time::Instant::now().checked_sub(Duration::from_secs(10)).unwrap()));
@@ -7512,9 +7512,12 @@ fn t8_general_tools_refuse_handoff_path_spellings() {
     }
     assert_eq!(std::fs::read(&path).unwrap(), stored);
     // Explicit-folder lookups are audited even when refused; none was a successful read.
+    // The rows are told apart by id: `audit_list` orders by millisecond and then by a random id, so rows written in the
+    // same millisecond come back in any order and a position cannot say which ones are new.
     let rows = r.memory.audit_list(100);
-    let (new, previous) = rows.split_at(rows.len() - audit.len());
-    assert_eq!(previous, audit);
+    let (previous, new): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| audit.iter().any(|old| old.id == row.id));
+    assert_eq!(previous.len(), audit.len(), "no earlier row went away");
+    assert!(audit.iter().all(|old| previous.contains(old)), "no earlier row changed");
     assert_eq!(new.len(), 2);
     assert!(new.iter().all(|row| row.action_kind == "lookup" && row.execution_status == "refused" && row.payload.is_empty()));
     u1_passive(&r);
