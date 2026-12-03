@@ -792,9 +792,7 @@ Tools:
 {\"tool\":\"hidden_agents\",\"args\":{}}   (solo lectura: agentes ocultos o borrados y cuándo)
 {\"tool\":\"delete_agent\",\"args\":{\"session\":\"session id | t-... | mission id or slug\"}}   (olvida lo guardado por Radar y detiene su terminal si es interno; no borra archivos de otras herramientas; Radar pide confirmación)
 {\"tool\":\"terminal_agents\",\"args\":{\"target\":\"optional: t-..., terminal id, mission id or slug\",\"lines\":40}}   (read-only: every agent of the terminal host with program, folder, alive or exit code, linked session and mission; with target also the last lines of its output, masked and untrusted)
-{\"tool\":\"live_test_plan\",\"args\":{\"target\":\"tui\",\"steps\":[{\"label\":\"comprobar la pantalla de inicio\",\"action\":\"expect\",\"value\":\"AETHER\"}]}}
-{\"tool\":\"live_test_status\",\"args\":{}}
-- For a requested live or visual test, send one live_test_plan with the ordered steps needed for that request (1–20), not one call per step. Omit top-level tasks and do not batch this with other calls. The user must approve the exact plan in AETHER; never claim that it started before approval, or automatically repeat a declined or unavailable plan. The isolated Aether TUI supports expect (literal screen substring) and press (one of up, down, left, right, tab, esc, ?, or 1–9). For web, use target \"web\", include the explicit local loopback url, and use only html_contains (literal substring of the HTML response, not a browser assertion). There is no shell, no arbitrary input, and no browser-opening tool. Ask for the URL if missing. Use live_test_status for observed progress and results, not terminal_tail or guesses. Explain /live opens or closes the spectator without stopping the run; the user opens the browser from the spectator, not you.
+{\"tool\":\"live_test_status\",\"args\":{}} (schema)
 {\"tool\":\"project_card\",\"args\":{\"path\":\"absolute path of a project under a working root or seen in sessions\"}}
 {\"tool\":\"list_projects\",\"args\":{}}
 {\"tool\":\"scan_projects\",\"args\":{\"base\":\"explicit absolute base under a working root\"}}
@@ -2313,7 +2311,8 @@ impl Aether {
                 String::new()
             };
             let depth = if deep && !last { DEPTH_NOTE } else { "" };
-            let suffix = format!("{cut}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let live_test = live_test_tools::prompt_for(user);
+            let suffix = format!("{cut}{live_test}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
             );
@@ -3135,6 +3134,7 @@ impl Aether {
         match name {
             "edit_file" => Some("edit_file"),
             "run_command" => Some("run_command"),
+            live_test_tools::PLAN_TOOL => Some(live_test_tools::PLAN_TOOL),
             _ => RULES.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool)).find(|tool| *tool == name),
         }
     }

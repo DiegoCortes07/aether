@@ -153,3 +153,31 @@ fn live_test_written_approval_starts_once_and_chat_continues_while_http_is_pendi
     assert!(runs[0].approved_by_user && runs[0].execution_status == "ok");
     assert!(!runs[0].payload.contains(&url) && !runs[0].payload.contains("EXPECTED_LITERAL"));
 }
+
+/// Model discovery is scoped per turn, with a read-only fallback if phrasing does not match.
+#[test]
+fn live_test_prompt_catalog_is_scoped_and_status_can_supply_the_plan_schema() {
+    let ordinary = build_prompt("", &[], "Lee el recibo del agente", "", false);
+    assert!(ordinary.contains(r#"{"tool":"live_test_status","args":{}} (schema)"#));
+    assert!(!ordinary.contains("live_test_plan"));
+    for request in [
+        "Prueba esa web y comprueba los dos textos",
+        "Comprueba la interfaz del fixture",
+        "Watch the TUI while testing it",
+    ] {
+        let guide = crate::aether::live_test_tools::prompt_for(request);
+        assert!(guide.contains(r#"{"tool":"live_test_plan""#), "{request}");
+        assert!(guide.contains("html_contains") && guide.contains("written approval"), "{request}");
+    }
+    assert!(crate::aether::live_test_tools::prompt_for("¿Qué dice injected.rs en main-repo y hay recibos?").is_empty());
+
+    let (aether, _, _) = rig(vec![]);
+    let call = Call { tool: "live_test_status".into(), args: serde_json::json!({}) };
+    let status = |budget: usize| {
+        let ToolOutcome::Result(result) = aether.run_tool(&call, budget) else { panic!("status must not ask") };
+        assert!(result.len() <= budget);
+        serde_json::from_str::<serde_json::Value>(&result).unwrap()
+    };
+    assert!(status(8_000)["plan_schema"].as_str().unwrap().contains("live_test_plan"));
+    assert!(status(256).get("plan_schema").is_none(), "a small budget keeps the status but omits the optional schema");
+}
