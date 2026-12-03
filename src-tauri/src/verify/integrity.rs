@@ -110,7 +110,14 @@ fn has_drive(path: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':')
 }
 
-/// Lower case, `/` as separator, no leading `./`, no repeated or trailing separators, `.` and `..` resolved. `None` when
+/// How a path part is spelled for comparison: lower case on Windows, whose file names ignore case, and as written
+/// elsewhere, where `A.rs` and `a.rs` are two files. What a name means (`is_test_path`, `input_kind`) is read without
+/// regard to case on every platform.
+fn fold(part: &str) -> String {
+    if cfg!(windows) { part.to_lowercase() } else { part.to_owned() }
+}
+
+/// Lower case on Windows (as written elsewhere, see `fold`), `/` as separator, no leading `./`, no repeated or trailing separators, `.` and `..` resolved. `None` when
 /// the path climbs out of its root, is absolute, or is empty.
 pub fn normalize(path: &str) -> Option<String> {
     if path.trim().is_empty() || path.chars().any(char::is_control) {
@@ -125,7 +132,7 @@ pub fn normalize(path: &str) -> Option<String> {
         match part {
             "" | "." => {}
             ".." => { parts.pop()?; }
-            other => parts.push(other.to_lowercase()),
+            other => parts.push(fold(other)),
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
@@ -140,6 +147,8 @@ fn name_and_dirs(path: &str) -> (&str, Vec<&str>) {
 /// Whether a path (as `normalize` returns it) is a test file: in a `tests`, `test` or `__tests__` folder, or named
 /// `*.test.*`, `*.spec.*`, `*_test.*` or `test_*.py`.
 pub fn is_test_path(path: &str) -> bool {
+    let path = path.to_lowercase();
+    let path = path.as_str();
     let (name, dirs) = name_and_dirs(path);
     if dirs.iter().any(|d| matches!(*d, "tests" | "test" | "__tests__" | "spec" | "specs")) {
         return true;
@@ -161,7 +170,7 @@ pub fn is_test_path(path: &str) -> bool {
                 || (stem.len() > "_tests".len() && stem.ends_with("_tests"))
                 || (stem.ends_with("tests") && matches!(ext, "cs" | "fs" | "vb"))
                 || (stem.len() > "_spec".len() && stem.ends_with("_spec"))
-                // JUnit-style: FooTest.java, FooTests.kt (names are lower case by now)
+                // JUnit-style: FooTest.java, FooTests.kt (read in lower case)
                 || ((stem.ends_with("test") || stem.ends_with("tests")) && matches!(ext, "java" | "kt" | "scala" | "groovy"))
         }
         _ => false,
@@ -170,6 +179,8 @@ pub fn is_test_path(path: &str) -> bool {
 
 /// What a path is as an input of the check, if it is one. `package.json` is judged by `analyse`, which has its scripts.
 pub fn input_kind(path: &str) -> Option<InputKind> {
+    let path = path.to_lowercase();
+    let path = path.as_str();
     let (name, dirs) = name_and_dirs(path);
     if dirs.contains(&".cargo") && matches!(name, "config" | "config.toml") {
         return Some(InputKind::CargoConfig);
@@ -344,11 +355,11 @@ fn in_tree(path: &str, root: &str, project_rel: &str) -> Option<String> {
     let flat = path.replace('\\', "/");
     if flat.starts_with('/') || has_drive(&flat) {
         let root = root.replace('\\', "/");
-        let root = root.trim_end_matches('/').to_lowercase();
+        let root = fold(root.trim_end_matches('/'));
         if root.is_empty() {
             return None;
         }
-        return normalize(flat.to_lowercase().strip_prefix(&format!("{root}/"))?);
+        return normalize(fold(&flat).strip_prefix(&format!("{root}/"))?);
     }
     let under = project_rel.replace('\\', "/");
     let joined = if under.is_empty() || under.ends_with('/') { format!("{under}{flat}") } else { format!("{under}/{flat}") };
@@ -381,7 +392,7 @@ pub fn evidence_from_events(events: &[AgentEvent], agent: Agent, root: &str, pro
     evidence
 }
 
-fn is_package_json(path: &str) -> bool { path.rsplit('/').next() == Some("package.json") }
+fn is_package_json(path: &str) -> bool { path.rsplit('/').next().is_some_and(|name| name.to_lowercase() == "package.json") }
 
 /// Whether the `package.json` at `path` has other scripts than before, or whether that cannot be told.
 fn package_input(path: &str, kind: &Kind, scripts: Option<&Scripts>) -> Option<InputKind> {
