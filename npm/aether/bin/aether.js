@@ -155,6 +155,9 @@ const LATEST_URL = 'https://registry.npmjs.org/@diegocortes07%2Faether/latest';
 const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
 const CHECK_TIMEOUT_MS = 2000;
 const MANUAL_UPDATE = `npm install -g ${PACKAGE}@latest`;
+/** Set only on the relaunch right after an update, so the new version does not ask again; removed before Aether starts. */
+const JUST_UPDATED = 'AETHER_JUST_UPDATED';
+const OBSERVER_STOP_TIMEOUT_MS = 10_000;
 
 /** `x.y.z` as three numbers; null for anything else (a prerelease, a `v` prefix, junk), so only plain releases count. */
 function parseVersion(text) {
@@ -194,7 +197,7 @@ function updateStateFile(platform, env, home) {
 /** Only opening Aether asks, only in a terminal someone can answer, and never when switched off. */
 function wantsUpdateCheck(argv, env, interactive) {
   const opensAether = argv.length === 0 || (argv.length === 1 && argv[0] === 'setup');
-  return opensAether && interactive && env.AETHER_OFFLINE !== '1' && env.AETHER_NO_UPDATE_CHECK !== '1';
+  return opensAether && interactive && env.AETHER_OFFLINE !== '1' && env.AETHER_NO_UPDATE_CHECK !== '1' && env[JUST_UPDATED] !== '1';
 }
 
 /** The version npm marks `latest`, or a rejection after `CHECK_TIMEOUT_MS`. */
@@ -271,23 +274,37 @@ async function maybeUpdate(argv, deps = {}) {
   // The observer runs from the installed package: stopped, its executable can be replaced.
   const target = targetFor(platform, arch);
   const found = target ? findBinDir(target.pkg, resolve) : { error: 'sin binarios' };
-  if (!found.error) spawn(path.join(found.dir, `aether-tui${target.suffix}`), ['--observer-stop'], { stdio: 'ignore' });
+  if (!found.error) spawn(path.join(found.dir, `aether-tui${target.suffix}`), ['--observer-stop'], { stdio: 'ignore', timeout: OBSERVER_STOP_TIMEOUT_MS });
 
-  // `latest` passed parseVersion: digits and dots only, so it is safe on the command line `shell` builds on Windows.
-  const installed = spawn('npm', ['install', '-g', `${PACKAGE}@${latest}`], { stdio: 'inherit', shell: platform === 'win32' });
+  // On Windows npm is `npm.cmd`, which needs a shell; the shell gets one string, since arguments next to `shell: true`
+  // are deprecated (DEP0190). `latest` passed parseVersion: digits and dots only, nothing the shell could read as syntax.
+  const npmArgs = ['install', '-g', `${PACKAGE}@${latest}`];
+  const installed = platform === 'win32'
+    ? spawn(`npm ${npmArgs.join(' ')}`, [], { stdio: 'inherit', shell: true })
+    : spawn('npm', npmArgs, { stdio: 'inherit' });
   if (installed.error || installed.status !== 0) {
     err(`No se pudo actualizar Aether. Ciérralo (aether stop) y ejecuta: ${MANUAL_UPDATE}\nSe abre la versión actual (v${version}).\n`);
     return null;
   }
   out(`Aether se actualizó a v${latest}. Abriendo la nueva versión…\n`);
-  const relaunched = spawn(execPath, [script, ...argv], { stdio: 'inherit', env: { ...env, AETHER_NO_UPDATE_CHECK: '1' } });
+  const relaunched = spawn(execPath, [script, ...argv], { stdio: 'inherit', env: { ...env, [JUST_UPDATED]: '1' } });
   return exitCodeOf(relaunched);
 }
 
-/** The entry point: the update question first, then the requested command. */
-async function run(argv) {
-  const relaunched = await maybeUpdate(argv);
-  return relaunched === null ? main(argv) : relaunched;
+/**
+ * The entry point: the update question first, then the requested command. Whatever goes wrong in the update step, this
+ * version still opens; the relaunch marker never reaches Aether or the consoles it starts.
+ */
+async function run(argv, deps = {}) {
+  const env = deps.env || process.env;
+  let relaunched = null;
+  try {
+    relaunched = await maybeUpdate(argv, { ...deps, env });
+  } catch {
+    relaunched = null;
+  }
+  delete env[JUST_UPDATED];
+  return relaunched === null ? main(argv, { ...deps, env }) : relaunched;
 }
 
 module.exports = {

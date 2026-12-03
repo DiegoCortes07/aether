@@ -502,13 +502,18 @@ test('a yes stops the observer, installs exactly that version with npm and opens
     assert.equal(log.spawned.length, 3);
     assert.equal(path.basename(stop.cmd), platform === 'win32' ? 'aether-tui.exe' : 'aether-tui');
     assert.deepEqual(stop.args, ['--observer-stop'], 'the running observer would keep its executable busy');
-    assert.equal(npm.cmd, 'npm');
-    assert.deepEqual(npm.args, ['install', '-g', '@diegocortes07/aether@1.1.0']);
+    assert.equal(stop.opts.timeout, 10_000, 'a stuck observer stop cannot hold the launch');
+    if (platform === 'win32') {
+      // npm.cmd needs a shell, and the shell gets one string: arguments next to `shell: true` are deprecated (DEP0190).
+      assert.deepEqual([npm.cmd, npm.args, npm.opts.shell], ['npm install -g @diegocortes07/aether@1.1.0', [], true]);
+    } else {
+      assert.deepEqual([npm.cmd, npm.args, npm.opts.shell], ['npm', ['install', '-g', '@diegocortes07/aether@1.1.0'], undefined]);
+    }
     assert.equal(npm.opts.stdio, 'inherit');
-    assert.equal(npm.opts.shell, platform === 'win32', 'npm is npm.cmd on Windows');
     assert.equal(relaunch.cmd, '/usr/bin/node');
     assert.deepEqual(relaunch.args, ['/g/aether/bin/aether.js', 'setup']);
-    assert.equal(relaunch.opts.env.AETHER_NO_UPDATE_CHECK, '1', 'the new version does not ask again');
+    assert.equal(relaunch.opts.env.AETHER_JUST_UPDATED, '1', 'the new version does not ask again');
+    assert.equal(relaunch.opts.env.AETHER_NO_UPDATE_CHECK, undefined, 'the user switch is left alone');
     assert.equal(relaunch.opts.env.KEEP, '1');
     assert.match(log.out, /v1\.1\.0/);
   }
@@ -529,6 +534,7 @@ test('no question when it cannot or should not be asked, and at most one check a
   skipped.push({ argv: [], over: { interactive: false } });
   skipped.push({ argv: [], over: { env: { AETHER_OFFLINE: '1' } } });
   skipped.push({ argv: [], over: { env: { AETHER_NO_UPDATE_CHECK: '1' } } });
+  skipped.push({ argv: [], over: { env: { AETHER_JUST_UPDATED: '1' } } });
   skipped.push({ argv: [], over: { cache: { checkedAt: 1_000_000_000_000 - 60_000, latest: '1.1.0' } } });
   for (const { argv, over } of skipped) {
     const { deps, log } = updateDeps({ answer: 's', ...over });
@@ -549,6 +555,25 @@ test('an unreachable registry, the same version or a bad answer from it never as
     assert.deepEqual([log.asked, log.spawned, log.err], [[], [], ''], JSON.stringify(over));
     assert.equal(log.written.length, 1, 'remembered, so an offline machine does not wait at every launch');
   }
+});
+
+test('run opens this version whatever the update step throws, and the relaunch marker never reaches Aether', async () => {
+  const launched = [];
+  const base = {
+    platform: 'linux', arch: 'x64', interactive: true, ensureExecutable: () => {},
+    resolve: () => path.join(path.sep, 'g', 'aether-linux-x64', 'package.json'),
+    spawn: (cmd, args, opts) => { launched.push({ cmd, args, env: opts.env }); return { status: 0 }; },
+  };
+  // A broken state folder (here: the cache read throws) must not stop the launch.
+  assert.equal(await w.run([], { ...base, env: { KEEP: '1' }, readCache: () => { throw new Error('boom'); } }), 0);
+  assert.equal(path.basename(launched[0].cmd), 'aether-tui');
+  assert.equal(launched[0].env.KEEP, '1');
+  // Right after an update: no question, and the marker is gone from what Aether and its consoles inherit.
+  const env = { AETHER_JUST_UPDATED: '1', KEEP: '1' };
+  assert.equal(await w.run(['history', '--x'], { ...base, env, fetchLatest: async () => assert.fail('no check') }), 0);
+  assert.equal(launched[1].env.AETHER_JUST_UPDATED, undefined);
+  assert.equal(env.AETHER_JUST_UPDATED, undefined);
+  assert.deepEqual(launched[1].args, ['--x']);
 });
 
 test('the help says how to turn the update question off', () => {
