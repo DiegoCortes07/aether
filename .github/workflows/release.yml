@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publicar los paquetes en npm (requiere el secreto NPM_TOKEN)'
+        description: 'Publicar los paquetes en npm (trusted publishing, sin token)'
         type: boolean
         default: false
 
@@ -180,16 +180,17 @@ jobs:
             dist/linux-x64/SHA256SUMS-linux-x64.txt
 
   # Publishing is irreversible, so a tag push alone never publishes: it needs a manual run with `publish`
-  # checked, started on a v* tag, plus the NPM_TOKEN secret. It publishes the very tarballs the build jobs
-  # tested; both platform packages go first so the wrapper's optionalDependencies resolve the moment the
-  # wrapper is visible.
+  # checked, started on a v* tag. It authenticates with npm trusted publishing (the job's OIDC token, no
+  # npm token or secret), which also signs provenance. Each of the three packages on npmjs.com must trust
+  # this repository and release.yml. It publishes the very tarballs the build jobs tested; both platform
+  # packages go first so the wrapper's optionalDependencies resolve the moment the wrapper is visible.
   publish:
     needs: [build, build-linux]
     if: github.event_name == 'workflow_dispatch' && inputs.publish && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # npm provenance.
+      # npm trusted publishing and provenance.
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
@@ -207,11 +208,18 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
+      - name: Trusted publishing needs npm 11.5.1 or later
+        shell: bash
+        run: |
+          v=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -n1)" != 11.5.1 ]; then
+            echo "npm $v no admite trusted publishing; hace falta npm 11.5.1 o posterior" >&2
+            exit 1
+          fi
+
       - name: npm publish (platform packages, then wrapper)
         shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm publish dist/pack/diegocortes07-aether-win32-x64-*.tgz --provenance --access public
-          npm publish dist/linux-x64/pack/diegocortes07-aether-linux-x64-*.tgz --provenance --access public
-          npm publish dist/pack/diegocortes07-aether-[0-9]*.tgz --provenance --access public
+          npm publish dist/pack/diegocortes07-aether-win32-x64-*.tgz --access public
+          npm publish dist/linux-x64/pack/diegocortes07-aether-linux-x64-*.tgz --access public
+          npm publish dist/pack/diegocortes07-aether-[0-9]*.tgz --access public
