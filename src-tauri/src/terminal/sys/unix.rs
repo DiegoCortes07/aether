@@ -109,7 +109,15 @@ impl Drop for Job {
 
 /// Held for the life of the host; a second host for the same base dir sees it taken. The lock is an advisory lock on a
 /// file in the runtime directory, released by the kernel when the process ends, however it ends.
-pub struct InstanceLock(#[allow(dead_code)] File);
+pub struct InstanceLock(File);
+
+impl Drop for InstanceLock {
+    /// Unlocks on purpose instead of only closing: a child forked by another thread keeps a copy of the descriptor until
+    /// its exec, and the lock belongs to the open file, so closing this end alone would leave it taken meanwhile.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 fn lock_path(name: &str) -> io::Result<PathBuf> {
     let dir = crate::platform_paths::runtime_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no runtime directory"))?;
@@ -351,6 +359,18 @@ mod tests {
         drop(first);
         assert!(InstanceLock::acquire(&name).unwrap().is_some());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn dropping_the_instance_lock_frees_it_even_while_a_copy_of_its_descriptor_lives() {
+        // What a child forked by another thread holds until its exec: a copy of the descriptor, and with it the lock.
+        let name = format!("agent-radar-test-lock-copy-{}", uuid::Uuid::new_v4());
+        let first = InstanceLock::acquire(&name).unwrap().unwrap();
+        let copy = first.0.try_clone().unwrap();
+        drop(first);
+        assert!(InstanceLock::acquire(&name).unwrap().is_some(), "a leftover copy of the descriptor kept the lock");
+        drop(copy);
+        let _ = std::fs::remove_file(lock_path(&name).unwrap());
     }
 
     #[test]
