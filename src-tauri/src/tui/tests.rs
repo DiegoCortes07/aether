@@ -624,7 +624,8 @@ mod board_tests {
         board.sync(Some(feed(working, 2, Coverage::Live)), NOW + 1_000);
         let news = board.take_finished();
         assert_eq!(news.len(), 1, "{news:?}");
-        assert_eq!(news[0].project.as_deref(), Some("c:/work/one"));
+        // Windows folds the case of a project path into its key; Linux keeps it.
+        assert_eq!(news[0].project.as_deref(), Some(if cfg!(windows) { "c:/work/one" } else { "C:/work/one" }));
         assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(true), "the radar row wears the mark");
         assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "beta" => Some(row.done), _ => None }), Some(false));
         assert!(board.take_finished().is_empty(), "said once");
@@ -6038,7 +6039,7 @@ mod terminal_management {
         let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Enter))];
         let frame = drive(panel, board(), steps);
         // A long folder keeps its end in view, and why it is offered beside it.
-        assert!(frame.contains("Nueva terminal · carpeta para codex") && frame.contains(&format!(r"\proj  {}", picker::SESSION_PROJECT)) && frame.contains("❯ …"), "{frame}");
+        assert!(frame.contains("Nueva terminal · carpeta para codex") && frame.contains(&format!("{}proj  {}", std::path::MAIN_SEPARATOR, picker::SESSION_PROJECT)) && frame.contains("❯ …"), "{frame}");
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Esc)), (now(), press(KeyCode::Char('j')))];
         let frame = drive(panel, board(), steps);

@@ -120,6 +120,21 @@ impl Snapshot {
     pub fn get(&self) -> Data { self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     #[cfg(test)]
     pub fn set_for_test(&self, data: Data) { *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = data; }
+    /// Waits for a full pass (host, links and digests) and stops the refresher, so that what the snapshot holds stays as it is:
+    /// a fixture written afterwards is read by the tools and never by the world of the first turn. `false` when no pass came in time.
+    #[cfg(test)]
+    pub fn settle_and_freeze_for_test(&self, timeout: Duration) -> bool {
+        self.refresh();
+        let start = Instant::now();
+        while self.get().digests_observed.is_none() {
+            if start.elapsed() >= timeout { return false; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.0 = true;
+        self.shared.wake.notify_all();
+        true
+    }
     #[cfg(test)]
     pub fn refresh(&self) {
         let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());

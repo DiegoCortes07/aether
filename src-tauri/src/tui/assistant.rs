@@ -248,7 +248,12 @@ const HOST_DOWN: u8 = 2;
 
 impl HostTerminals {
     pub(super) fn system() -> Self {
-        Self::with_link(Box::new(ClientLink::system()), |key| std::env::var(key).ok())
+        // A unit test never reads this machine's environment (what is installed, and on WSL the whole Windows `PATH`, whose
+        // walk costs seconds a time); the ones that need programs build their own (`offline`).
+        #[cfg(test)]
+        return Self::with_link(Box::new(ClientLink::system()), |_| None);
+        #[cfg(not(test))]
+        return Self::with_link(Box::new(ClientLink::system()), |key| std::env::var(key).ok());
     }
 
     pub(super) fn with_store(mut self, store: Arc<EventStore>) -> Self {

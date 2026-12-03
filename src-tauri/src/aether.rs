@@ -1449,6 +1449,12 @@ impl Aether {
         }
     }
 
+    /// Fixture arrangement only: let the snapshot finish a pass and stop refreshing it (`Snapshot::settle_and_freeze_for_test`).
+    #[cfg(test)]
+    pub(crate) fn freeze_snapshot_for_test(&self, timeout: Duration) -> bool {
+        self.snapshot.settle_and_freeze_for_test(timeout)
+    }
+
     /// Provider for the quota section: bounded text with source, window and confidence.
     /// Without it the world says there are no reports; absence is never zero.
     pub fn set_quota_source(&self, source: Arc<dyn Fn() -> String + Send + Sync>) {

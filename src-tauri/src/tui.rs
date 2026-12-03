@@ -989,7 +989,10 @@ mod tests_hosted {
         let now = 100_000;
         let dir = std::env::temp_dir().join(format!("aether-native-identity-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("claude.exe"), b"synthetic fixture; never executed").unwrap();
+        let claude = dir.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+        std::fs::write(&claude, b"synthetic fixture; never executed").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let env = |key: &str| (key == "PATH").then(|| dir.to_string_lossy().into_owned());
         let launch = crate::terminal::protocol::resolve_program("claude", &env).unwrap();
         // Model the native CLI's own session when the producer fails to seed one.
@@ -1069,7 +1072,8 @@ mod tests_hosted {
         board.rebuild(now);
         let selected = board.rows.iter().find(|r| r.id == id).unwrap();
         assert_eq!(selected.agent, "codex");
-        assert_eq!(selected.project.as_deref(), Some("c:/work/repo-worktrees/task"));
+        // Windows folds the case of a project path into its key; Linux keeps it.
+        assert_eq!(selected.project.as_deref(), Some(if cfg!(windows) { "c:/work/repo-worktrees/task" } else { "C:/work/repo-worktrees/task" }));
         assert_eq!(board.content().unwrap().tree.iter().filter(|l| l.is_header()).count(), 1);
         assert!(board.content().unwrap().detail.iter().any(|s| s.contains("C:/work/repo-worktrees/task")));
         host.agents[0].session_id = Some("feed-console".into());
@@ -1080,7 +1084,7 @@ mod tests_hosted {
         assert_eq!(board.rows.len(), 2, "source and one linked console");
         assert_eq!(board.selected_session(), Some("feed-console"));
         assert_eq!(board.selected_terminal().unwrap().id, "console");
-        assert_eq!(board.rows.iter().find(|r| r.id == "source").unwrap().project.as_deref(), Some("c:/work/repo"));
+        assert_eq!(board.rows.iter().find(|r| r.id == "source").unwrap().project.as_deref(), Some(if cfg!(windows) { "c:/work/repo" } else { "C:/work/repo" }));
         assert!(board.host_unavailable(now));
         assert_eq!(board.rows.iter().find(|r| r.id == "feed-console").unwrap().state, "host-stale");
         let content = board.content().unwrap();
