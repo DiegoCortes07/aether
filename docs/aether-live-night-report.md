@@ -1,0 +1,32 @@
+# /live v2: resultados de la batería nocturna
+
+Rama local: `feat/live-test-view`. Base de la batería: `6223a18`. Código verificado en Windows: `e7af1ae`.
+
+## Resultados observados
+
+El operador ejecutó **22 escenarios distintos** (nombres del supervisor, sin contar las pruebas unitarias ni el agente doble). SQLite registró **72 corridas**, **145 pasos** y **58 notas**. Son 10 corridas en Chrome, 19 HTTP, 17 TUI y 26 de documentos. El total incluye pruebas deliberadamente fallidas y dos procesos interrumpidos: no equivale a 72 éxitos. Los planes rechazados antes de aprobar no generan corrida.
+
+| Escenario | Evidencia |
+|---|---|
+| Dashboard | Chrome visible: 3 fallos intencionales entre 9 pasos. Dos notas en pasos distintos y captura PNG. Tras corregir la copia del laboratorio: **9/9**. |
+| SPA de tres vistas | 14 pasos, 2 fallos intencionales, dos notas, navegación con demora. La copia corregida pasó **14/14**. |
+| Caos y fallback | Servidor lento: 2/2. Tras la caída real: 1 éxito y 3 fallos con el motivo «El servidor local no respondió». La redirección no alcanzó el otro origen; los planes con alias o puerto distinto fueron rechazados. Sin Playwright se explicó el problema; el nuevo plan HTTP aprobado pasó. |
+| Documentos | HTML y Markdown con notas de chat y comando; copias de contenido corregidas. PNG y PDF válidos: se rechazaron ediciones y reemplazos posteriores, y la nueva aprobación funcionó. Se ensayó hasta la llamada al abridor con un registrador, no se abrió una aplicación personal. Se rechazaron raíces ajenas, rutas no admitidas, enlaces y nombres sensibles de prueba. |
+| Terminal | ConPTY real: 16 pasos, dos fallos intermedios y ejecución hasta el final. El chat respondió y cerrar el panel no canceló la prueba. Terminal alojada real: lectura de pantalla; ID ausente y protegido rechazados. Un host instrumentado confirmó cero escritura y cero redimensionado. |
+| Persistencia | Dos series de 25 corridas. Tras el arreglo, las notas de la segunda conservaron comillas, emoji, salto de línea y 240 caracteres. La bitácora limitó la lista a 20 sin perder una corrida más antigua; tras salir en mitad de un paso no se registró éxito. |
+| Agente corrector | Radar preparó encargos en español con objetivo, fallos y notas. Cuatro denegaciones con host real: ningún agente, escritura ni cambio en los archivos. La aprobación entregó una sola instrucción congelada al **doble de Codex**. Las copias corregidas para las pruebas las editó la **sesión actual de Codex** usando esos encargos, no un segundo CLI autenticado lanzado por Radar. El proveedor de chat del laboratorio fue determinista. |
+
+## Cuatro fallos de producto corregidos
+
+| Síntoma | Causa y commit |
+|---|---|
+| Un Chrome instalado figuraba como no disponible | El cargador CommonJS no resolvía la ruta canónica que Rust provee en Windows. `41aa1f6`. |
+| Tras caer el servidor, el historial culpaba al origen o al navegador | Se perdía la causa de la desconexión de la página principal. `531736a`. |
+| Se podía reabrir la versión editada de un documento con la aprobación anterior | La identidad del archivo no cambia al editarlo. La primera corrección por metadatos (`24864da`) **no bastó**: una comprobación independiente encontró una colisión. La solución final coteja también SHA-256 de los bytes del archivo validado (`e7af1ae`). |
+| Las notas cambiaban comillas dobles por simples y perdían saltos de línea | Se reutilizaba el formato compacto de las etiquetas. `3458e0d` preserva el texto en SQLite, mantiene la ocultación de secretos y envía al terminal una sola instrucción. |
+
+## Verificación y límites
+
+- **Windows, código `e7af1ae`:** `node scripts/verify.mjs quick` salió con 0: dos crates comprobados y **86/86** pruebas JavaScript. `cargo test --offline --jobs 2 --lib --no-run -- --test-threads=2` compiló; se ejecutaron en serie **183/183** casos Rust afectados, sin fallos ni timeouts. No es la suite completa del repositorio.
+- **Ubuntu 26.04.1 LTS (WSL2):** la única pasada autorizada salió con **19** antes de compilar. El archivo de la base preparado en Windows tenía finales CRLF y `git apply --check` no los pudo emparejar con el diff LF. Se borró la copia de Ubuntu. En Windows, rehacer el archivo a partir de los bytes de Git permitió aplicar el diff sin ajustes y cotejar las **13 huellas** de archivos cambiados. Esto **no** es un pase en Linux; se ejecutaron **0** pruebas Rust en Ubuntu.
+- **Aislamiento:** solo fixtures sintéticos y base SQLite explícita de laboratorio. Sin push, PR, merge ni cambios en el worktree hermano. Para reproducir los tres modos desde la TUI, véase [Pruebas en vivo](aether-live-test.md).
