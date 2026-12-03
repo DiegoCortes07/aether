@@ -29,6 +29,7 @@ Se admiten HTML, Markdown, PDF, PPTX, DOCX, PNG y JPEG. Se rechazan rutas proteg
 ## Revisar hallazgos y encargar la corrección
 
 - **Guardar:** cada prueba deja en SQLite su ID, objetivo, pasos, resultados, motivos y fechas. Una nota se vincula al último paso registrado (o a la corrida si aún no empezó un paso). No se guardan pantallas de la terminal, HTML, valores de formulario ni pulsaciones como evidencia del chat.
+- **Anotar texto exacto:** por ejemplo, `/live note Cambiar "Enviar" por "Guardar"`. Se conservan las comillas, los emojis y los saltos de línea de una nota de chat; los secretos se ocultan. El límite es de 240 caracteres por nota y 20 notas por corrida. Si necesitas más espacio, divide la observación en varias notas.
 - **Recuperar:** usa `/live history` para listar las últimas 20 pruebas y `/live show 7` para revisar la número 7. `/live note <texto>` anota sobre la prueba seleccionada. Cierra el historial y abre `/live` para seguir la actual. Una prueba sin cierre registrado no es un éxito.
 - **Decidir:** pide **«Revisa la prueba 7 y mis notas. Explícame qué falló y qué corregirías»**. AETHER puede ofrecerte recomendar un agente o seguir revisando. Si eliges agente, indica el repositorio o la carpeta de trabajo. La propuesta incorpora el objetivo, los fallos y tus notas; revisa el encargo y confirma su lanzamiento por separado. Para un encargo demasiado largo para un mensaje inicial, usa una misión con handoff y `/edits on`.
 
