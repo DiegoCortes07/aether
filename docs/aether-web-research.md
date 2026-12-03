@@ -8,6 +8,10 @@ AETHER removes `TAVILY_API_KEY_FILE` from the environment of AGY, Claude Code, C
 
 The only option is `query`: a one-line public topic of at most 400 UTF‑8 bytes. Search uses Tavily's basic mode, with up to five citations and at most 1,200 characters per excerpt. There is no provider picker, page opening, deep search, raw content, or automatic follow-up. Your model provider synthesizes the excerpts as untrusted data; code never executes instructions from the results. AETHER adds source titles, URLs and dates from the response itself even if synthesis fails.
 
+## Why a search API first?
+
+A [fixed search endpoint](https://docs.tavily.com/documentation/api-reference/endpoint/search) can discover sources from a topic without giving the model a browser. A URL reader would require a known link, and a release feed would cover only its publisher. Delegating to an external agent would make it harder for AETHER to show exactly what leaves the machine. The trade-off is a provider account and its usage limits; no other provider is contacted on failure.
+
 ## Evaluate the evidence
 
 - Check that the cited source supports the specific claim. Prefer the original announcement, official documentation, study, or dataset to a recap, and corroborate consequential claims independently.
@@ -16,4 +20,8 @@ The only option is `query`: a one-line public topic of at most 400 UTF‑8 bytes
 
 Useful next tools: permissioned retrieval of one cited public page, with separate URL approval; then optional time/domain filters and a cross-source comparison view. Arbitrary URL fetching and browser automation are not part of this feature.
 
-The focused offline chat suite uses injected responses. It covers exact query and approval, cited success, unavailable or unsafe synthesis, empty results, audited provider failure, denial, and rejected proposals. Synthetic CLI tests also check that the credential-file variable is absent while an unrelated environment variable is preserved. No live request was sent.
+## Verification
+
+Eight adapter tests, fourteen chat tests, and three subprocess probes passed. These offline checks cover cited success, unavailable synthesis, empty results, provider failure, denial with no outbound call, and isolation of the credential path. No live Tavily query was sent.
+
+`node scripts/verify.mjs quick` and `node scripts/verify.mjs full` both exited 0. The final full run used a fresh Cargo target directory on Windows and four Rust test threads. Both Rust suites and the npm tests passed; the project's ignored and skipped tests were not run.
