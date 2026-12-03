@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, chmodSync, symlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { stage, checkVersionSync, readCargoVersion, hostTarget, TARGETS, EXES } from './npm-stage.mjs';
 import { maxGlibc, exceeds } from './check-glibc.mjs';
 
@@ -100,11 +101,11 @@ test('launch passes args, inherits stdio, sets asset env and propagates the exit
 test('the execute-bit guard runs only for the Linux binary it is about to launch', () => {
   const guarded = [];
   const resolve = (id) => path.join(path.sep, 'g', id.split('/')[1], 'package.json');
-  const run = (platform) => w.main(['stop'], { platform, arch: 'x64', resolve, spawn: () => ({ status: 0 }), ensureExecutable: (file) => guarded.push(file) });
+  const run = (platform) => w.main(['stop'], { platform, arch: 'x64', resolve, spawn: () => ({ status: 0 }), ensureExecutable: (file, binDir) => guarded.push(file, binDir) });
   assert.equal(run('win32'), 0);
   assert.deepEqual(guarded, [], 'nothing to chmod on Windows');
   assert.equal(run('linux'), 0);
-  assert.deepEqual(guarded, [path.join(path.sep, 'g', 'aether-linux-x64', 'bin', 'aether-tui')], 'only the launched binary, inside its package folder');
+  assert.deepEqual(guarded, [path.join(path.sep, 'g', 'aether-linux-x64', 'bin', 'aether-tui'), path.join(path.sep, 'g', 'aether-linux-x64', 'bin')], 'only the launched binary, with the package bin folder it must sit in');
 });
 
 test('a binary that lost its execute bit is repaired before launch, and an executable one is left alone', { skip: isWindowsHost && 'POSIX modes' }, () => {
@@ -113,12 +114,58 @@ test('a binary that lost its execute bit is repaired before launch, and an execu
     const file = path.join(tmp, 'aether-tui');
     writeFileSync(file, '#!/bin/sh\n');
     chmodSync(file, 0o644);
-    w.ensureExecutable(file);
+    w.ensureExecutable(file, tmp);
     assert.equal(statSync(file).mode & 0o111, 0o111);
     chmodSync(file, 0o750);
-    w.ensureExecutable(file);
+    w.ensureExecutable(file, tmp);
     assert.equal(statSync(file).mode & 0o777, 0o750, 'an executable file keeps its mode');
-    assert.doesNotThrow(() => w.ensureExecutable(path.join(tmp, 'missing')), 'a missing file is left to the launcher to report');
+    assert.doesNotThrow(() => w.ensureExecutable(path.join(tmp, 'missing'), tmp), 'a missing file is left to the launcher to report');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('the execute bits added match the read bits the file already has, never more', { skip: isWindowsHost && 'POSIX modes' }, () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'aether-chmod-'));
+  try {
+    for (const [before, after] of [[0o644, 0o755], [0o600, 0o700], [0o640, 0o750], [0o444, 0o555], [0o200, 0o200]]) {
+      const file = path.join(tmp, `aether-tui-${before.toString(8)}`);
+      writeFileSync(file, '#!/bin/sh\n');
+      chmodSync(file, before);
+      w.ensureExecutable(file, tmp);
+      assert.equal(statSync(file).mode & 0o777, after, `${before.toString(8)} → ${after.toString(8)}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a link in the bin folder is never followed and a file outside it is never touched', { skip: isWindowsHost && 'POSIX modes and links' }, () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'aether-chmod-'));
+  try {
+    const bin = path.join(tmp, 'bin');
+    mkdirSync(bin);
+    const target = path.join(tmp, 'elsewhere');
+    writeFileSync(target, 'secret\n');
+    chmodSync(target, 0o600);
+    const link = path.join(bin, 'aether-tui');
+    symlinkSync(target, link);
+    w.ensureExecutable(link, bin);
+    assert.equal(statSync(target).mode & 0o777, 0o600, 'the target of a link keeps its mode');
+    const outside = path.join(tmp, 'outside-tui');
+    writeFileSync(outside, '#!/bin/sh\n');
+    chmodSync(outside, 0o644);
+    w.ensureExecutable(outside, bin);
+    assert.equal(statSync(outside).mode & 0o777, 0o644, 'a file that is not in the package bin folder is left alone');
+    const inner = path.join(bin, 'nested');
+    mkdirSync(inner);
+    const deep = path.join(inner, 'aether-tui');
+    writeFileSync(deep, '#!/bin/sh\n');
+    chmodSync(deep, 0o644);
+    w.ensureExecutable(deep, bin);
+    assert.equal(statSync(deep).mode & 0o777, 0o644, 'a file in a sub-folder is not the package binary');
+    w.ensureExecutable(outside);
+    assert.equal(statSync(outside).mode & 0o777, 0o644, 'without a bin folder nothing is touched');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -354,4 +401,34 @@ test('ci workflow: Linux runs the whole suite and nothing in CI can publish', ()
   assert.doesNotMatch(linux, /libdbus/, 'keyring is built with vendored libdbus');
   assert.match(jobOf(y, 'test'), /runs-on: windows-latest/);
   assert.doesNotMatch(y, /npm publish|NPM_TOKEN|: write/);
+});
+
+test('workflows: a pull request only reads, and only a version tag can create a release or write', () => {
+  const ci = read('.github', 'workflows', 'ci.yml');
+  const release = read('.github', 'workflows', 'release.yml');
+  assert.match(ci, /^permissions:\n  contents: read$/m);
+  assert.match(ci, /^on:\n  push:\n    branches: \[main\]\n  pull_request:$/m);
+  assert.doesNotMatch(ci, /pull_request_target|secrets\.|contents: write|id-token/);
+  assert.match(release, /^permissions:\n  contents: read$/m);
+  const job = (name) => release.split(new RegExp(`^  ${name}:\n`, 'm'))[1].split(/^  [a-z-]+:\n/m)[0];
+  assert.match(job('github-release'), /if: startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.match(job('github-release'), /contents: write/);
+  for (const name of ['build', 'build-linux', 'publish']) assert.doesNotMatch(job(name), /contents: write/, name);
+  assert.equal((release.match(/contents: write/g) ?? []).length, 1, 'one job may write');
+  assert.equal((release.match(/id-token: write/g) ?? []).length, 1, 'only publish gets the OIDC token');
+  assert.doesNotMatch(release, /echo[^\n]*(NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.)/);
+});
+
+test('npm-stage and npm-e2e on a host that is neither target say which targets exist and that --target selects one', () => {
+  // The scripts run as a child whose `process.arch` is arm64, so the case does not depend on the machine running the tests.
+  const sentence = 'plataforma no compatible (' + process.platform + '-arm64): solo hay paquetes para win32-x64 y linux-x64; elige uno con --target <objetivo>';
+  assert.throws(() => hostTarget(process.platform, 'arm64'), { message: sentence });
+  for (const [script, prefix] of [['npm-stage.mjs', 'npm-stage falló: '], ['npm-e2e.mjs', 'e2e FALLÓ en el paso «objetivo»: ']]) {
+    const run = spawnSync(process.execPath, ['--import', "data:text/javascript,Object.defineProperty(process,'arch',{value:'arm64'})", path.join(root, 'scripts', script), '--bin-dir', path.join(tmpdir(), 'aether-no-such-bin-dir')], { encoding: 'utf8' });
+    assert.equal(run.status, 1, script);
+    assert.equal(run.stdout, '', script);
+    assert.equal(run.stderr, prefix + sentence + '\n', script);
+    assert.match(run.stderr, /win32-x64 y linux-x64/);
+    assert.match(run.stderr, /--target/);
+  }
 });

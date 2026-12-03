@@ -16,7 +16,7 @@ export const TARGETS = {
 /** The target of a host (default: this one); throws for a platform no package is built for. */
 export function hostTarget(platform = process.platform, arch = process.arch) {
   const key = `${platform}-${arch}`;
-  if (!(key in TARGETS)) throw new Error(`plataforma no compatible (${key}); usa --target win32-x64 o linux-x64`);
+  if (!(key in TARGETS)) throw new Error(`plataforma no compatible (${key}): solo hay paquetes para ${Object.keys(TARGETS).join(' y ')}; elige uno con --target <objetivo>`);
   return key;
 }
 

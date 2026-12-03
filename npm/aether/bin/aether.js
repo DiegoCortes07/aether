@@ -79,13 +79,27 @@ function assetEnv(packageRoot, base = process.env) {
   };
 }
 
-/** Gives `file` its execute bits when a tarball extraction lost them; a file that is already executable, or missing, is left alone. */
-function ensureExecutable(file) {
+/**
+ * Gives `file` the execute bits that match the read bits it already has (0644 → 0755, 0600 → 0700, 0640 → 0750) when a tarball
+ * extraction lost them. Only a regular file (never a link, so a link's target keeps its mode) that sits directly in `binDir`
+ * is touched; an executable, missing or any other file is left alone and spawning it reports the real problem.
+ */
+function ensureExecutable(file, binDir) {
+  if (!binDir) return;
+  let fd;
   try {
-    const mode = fs.statSync(file).mode;
-    if ((mode & 0o111) === 0) fs.chmodSync(file, mode | 0o755);
+    if (fs.realpathSync(path.dirname(file)) !== fs.realpathSync(binDir)) return;
+    const seen = fs.lstatSync(file);
+    if (!seen.isFile() || (seen.mode & 0o111) !== 0) return;
+    // O_NOFOLLOW: a link swapped in after the check is refused, and the mode is set on the very file that was opened.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.ino !== seen.ino || opened.dev !== seen.dev) return;
+    fs.fchmodSync(fd, (opened.mode & 0o7777) | ((opened.mode & 0o444) >> 2));
   } catch {
     // Not there or not ours to change: spawning it will report the real problem.
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 
@@ -118,7 +132,7 @@ function main(argv, deps = {}) {
   if (found.error) { err(missingBinaryMessage(found.error)); return 1; }
   const exe = path.join(found.dir, cmd.exe);
   // Only the binary about to run, inside its own package folder, and only where a mode exists.
-  if (platform !== 'win32') repair(exe);
+  if (platform !== 'win32') repair(exe, found.dir);
   const result = spawn(exe, cmd.args, { stdio: 'inherit', env: assetEnv(packageRoot, env) });
   if (result.error) {
     err(missingBinaryMessage(`no se pudo ejecutar ${cmd.exe} (${result.error.code || 'error'}).`));
