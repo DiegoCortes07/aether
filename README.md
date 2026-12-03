@@ -2,30 +2,51 @@
 
 Aether es un centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA desde un único panel en **Windows (x64)** y **Linux (x64)**. Supervisa sesiones, cuotas, terminales alojadas y *worktrees* de Git para **Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Antigravity CLI (`agy`)** y **Gentle Shell**, e incluye un asistente integrado llamado **AETHER**.
 
+[Ver el vídeo de presentación de Aether](assets/aether-presentacion.mp4) · 1 min 12 s · MP4, 14,9 MB
+
 ## Instalación
 
-El mismo comando sirve en Windows y en Linux. Necesitas Node.js 18 o posterior; no hace falta Rust, Cargo ni compiladores: el paquete trae los ejecutables ya compilados para tu sistema (una vez publicada una versión etiquetada `v*` en npm; mientras tanto, puedes compilar desde el código fuente más abajo).
+Si ya tienes este repositorio, puedes [compilar Aether desde el código fuente](#desarrollo-desde-el-código-fuente) sin esperar una publicación. Para usarlo **sin compilar**, busca el paquete en npm o descarga los ejecutables de una versión de GitHub.
+
+| Sistema compatible | Requisitos |
+|---|---|
+| Windows 10 u 11, x64 | La versión de 64 bits para procesadores Intel o AMD. |
+| Linux x64, incluido WSL2 | glibc 2.35 o posterior (por ejemplo, Ubuntu 22.04+ o Debian 12+). |
+
+No hay binarios para macOS ni ARM64. En Linux, **Bash y Zsh** son las consolas que puedes abrir *dentro de Aether*; esto no limita la terminal desde la que puedes instalar el paquete.
+
+### Con npm
+
+Necesitas Node.js 18 o posterior, pero no Rust ni compiladores. Comprueba si el paquete está publicado:
+
+```sh
+npm view @diegocortes07/aether version
+```
+
+Si devuelve un número de versión, instala el paquete y abre el asistente:
 
 ```sh
 npm install -g @diegocortes07/aether
 aether setup
 ```
 
-| Sistema | Paquete de binarios (se elige solo) | Requisitos |
+npm elige el binario de tu sistema. El [asistente de configuración](docs/aether-setup.md) detecta tus agentes, te ayuda a conectar el proveedor que elijas y pide permiso antes de añadir los hooks de Claude Code. Después, escribe **`aether`** para abrir la interfaz o `aether --help` para ver los demás comandos.
+
+### Sin npm: descarga los ejecutables
+
+Si npm devuelve `E404` o prefieres no usarlo, abre [Releases de Aether](https://github.com/DiegoCortes07/aether/releases). Una versión de GitHub puede ofrecer ejecutables aunque no esté publicada en npm. Si no ves una versión con binarios para tu sistema, sigue los [pasos de compilación](#desarrollo-desde-el-código-fuente).
+
+En **Assets**, descarga `aether-tui`, `aether-observer`, `agent-radar-history` y `aether-worktrees` de la misma versión. En Windows elige los cuatro archivos con extensión `.exe`; en Linux, los cuatro sin extensión. Guárdalos juntos y abre una terminal en esa carpeta:
+
+| Sistema | Primera configuración | Para volver a abrir Aether |
 |---|---|---|
-| Windows 10 u 11, x64 | `@diegocortes07/aether-win32-x64` | Node.js 18+ |
-| Linux x64 (Ubuntu 22.04+, Debian 12+, Fedora, Arch, WSL2) | `@diegocortes07/aether-linux-x64` | Node.js 18+, glibc 2.35 o posterior y una consola Bash o Zsh |
-
-**No se admiten** (el instalador lo dice y sale con error): Linux arm64, macOS, `fish` y `pwsh` como consola alojada en Linux, ni otros sistemas. Los binarios de Linux se compilan sobre Ubuntu 22.04 para enlazar glibc 2.35.
-
-`aether setup` es el asistente de configuración inicial: diagnostica qué CLI y sesiones tienes, te deja elegir el proveedor de AETHER, guía el inicio de sesión o la clave (sin guardar secretos en archivos de Aether) y, solo si lo confirmas, añade los hooks de Claude Code con copia de seguridad previa. Detalles en [docs/aether-setup.md](docs/aether-setup.md).
-
-Después, `aether` abre la interfaz. Otros subcomandos: `aether stop` (detiene el observador compartido), `aether history <args>`, `aether worktrees <args>`, `aether --help` y `aether --version`.
+| Windows (PowerShell) | `.\aether-tui.exe --setup` | `.\aether-tui.exe` |
+| Linux | Primero `chmod +x aether-tui aether-observer agent-radar-history aether-worktrees`, luego `./aether-tui --setup`. | `./aether-tui` |
 
 ### Linux: escritorio, SSH y WSL2
 
 - **Opcional en escritorio:** `wl-clipboard` (`wl-copy`/`wl-paste`, Wayland) o `xclip`/`xsel` (X11) para el portapapeles del sistema, y un servicio de secretos (Secret Service: GNOME Keyring, KeePassXC, KWallet) para guardar claves con `/key`. Ninguno es obligatorio.
-- **Sin escritorio (SSH, servidores, WSL2 sin D-Bus):** no hay servicio de secretos, así que `/key` y el asistente lo dicen con claridad y las claves se leen solo del entorno: `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY` y `OPENAI_API_KEY`. Defínelas en tu `~/.bashrc` o `~/.zshrc` (por ejemplo `export DEEPSEEK_API_KEY="..."`); Aether solo las lee y nunca las escribe en disco.
+- **Claves de API:** si tienes un servicio de secretos, usa `/key`. Si no lo tienes (por ejemplo, por SSH o en WSL2 sin D-Bus), pasa la clave solo a la sesión que abrirá Aether. En Bash o Zsh ejecuta `read -rs DEEPSEEK_API_KEY`, pega la clave cuando la terminal espere y pulsa Intro: no se mostrará. Luego ejecuta `export DEEPSEEK_API_KEY` y abre Aether en esa misma terminal. Para otros proveedores sustituye el nombre por `ANTHROPIC_API_KEY` u `OPENAI_API_KEY`. No pegues la clave en `~/.bashrc` o `~/.zshrc`: quedaría en texto plano en disco.
 - **Portapapeles sin herramientas gráficas:** copiar usa la secuencia OSC 52, que el emulador de terminal traduce al portapapeles de tu máquina (también a través de SSH si tu terminal la admite); pegar una imagen necesita una de las herramientas anteriores.
 - Las carpetas del sistema (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/var`, `/proc`, `/sys`, `/boot`, `/dev`, `/root`) nunca se aceptan como raíz de trabajo ni las leen o escriben las herramientas de AETHER.
 
