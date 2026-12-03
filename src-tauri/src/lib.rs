@@ -105,13 +105,7 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     }
     // The guided setup: reads and writes only what the user confirms, then may continue into the terminal UI.
     if first == SETUP_FLAG {
-        #[cfg(windows)]
         return Some(tui::setup(&args[2..]));
-        #[cfg(not(windows))]
-        {
-            eprintln!("aether-tui: unsupported platform (Windows only)");
-            return Some(1);
-        }
     }
     // So is the headless observer: `--observer --data-root <root>`.
     if first == OBSERVER_FLAG {

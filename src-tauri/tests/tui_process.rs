@@ -62,6 +62,22 @@ fn piped_stdin_also_refuses_and_prints_nothing_on_stdout() {
     assert_eq!(err, REFUSAL);
 }
 
+/// `aether-tui --setup` is the guided setup on every supported platform: without a terminal it refuses before touching the
+/// database or the user's files (the wizard is interactive only), with exit 2 and nothing on stdout.
+#[test]
+fn setup_without_a_terminal_refuses_with_exit_2_on_every_platform() {
+    let out = Command::new(env!("CARGO_BIN_EXE_aether-tui"))
+        .arg("--setup")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn aether-tui --setup");
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stdout.is_empty(), "stdout must stay empty, got {:?}", out.stdout);
+    assert_eq!(out.stderr, b"aether-tui --setup necesita una terminal interactiva.\n");
+}
+
 /// `aether-tui --observer ...` must be the observer entry, not the TUI: identical to the `aether-observer` binary.
 mod helper_dispatch {
     use std::ffi::OsString;

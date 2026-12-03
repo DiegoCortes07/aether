@@ -9,6 +9,50 @@ use crate::persistence::{AuditEntry, Memory};
 
 const ATTEMPTS: usize = 3;
 
+/// How the step names the OS key store; Windows' and the others' wording differ, never the behaviour.
+pub(crate) struct KeyStoreNames {
+    /// The option that saves the key.
+    pub save_option: &'static str,
+    /// The line after a successful save.
+    pub saved: &'static str,
+    /// "(…)" of «Ya hay una clave de …».
+    pub present: &'static str,
+    /// The line when the store refused a valid key.
+    pub failed: &'static str,
+    /// Short name, for the `/setup` panel.
+    pub short: &'static str,
+}
+
+pub(crate) fn key_store_names(windows: bool) -> KeyStoreNames {
+    if windows {
+        KeyStoreNames {
+            save_option: "Guardar en el Administrador de credenciales de Windows (campo oculto)",
+            saved: "Clave guardada en el Administrador de credenciales de Windows.",
+            present: "almacén de Windows o variable de entorno",
+            failed: "La clave era válida, pero no se pudo guardar en el almacén de claves de Windows.",
+            short: "Administrador de credenciales",
+        }
+    } else {
+        KeyStoreNames {
+            save_option: "Guardar en el almacén de claves del sistema (campo oculto)",
+            saved: "Clave guardada en el almacén de claves del sistema.",
+            present: "almacén de claves del sistema o variable de entorno",
+            failed: "La clave era válida, pero no se pudo guardar en el almacén de claves del sistema (Secret Service): sin escritorio, por SSH o en WSL no suele haberlo; usa la variable de entorno.",
+            short: "almacén de claves del sistema",
+        }
+    }
+}
+
+/// What the environment option tells the user to run once, and the command itself: PowerShell on Windows, Bash or Zsh elsewhere.
+/// Nothing is written by Aether; the value is a placeholder, never a key.
+pub(crate) fn env_hint(name: &str, windows: bool) -> (&'static str, String) {
+    if windows {
+        ("Defínela una vez en PowerShell y abre una terminal nueva (no se escribe ningún archivo):", format!("[Environment]::SetEnvironmentVariable(\"{name}\", \"<tu-clave>\", \"User\")"))
+    } else {
+        ("Añade esta línea a tu ~/.bashrc o ~/.zshrc (a mano: Aether no escribe ningún archivo) y abre una terminal nueva:", format!("export {name}=\"<tu-clave>\""))
+    }
+}
+
 pub(crate) fn env_name(engine: &str) -> Option<&'static str> {
     match engine {
         "deepseek" => Some("DEEPSEEK_API_KEY"),
@@ -59,14 +103,15 @@ fn codex_login(p: &mut dyn Prompter, env: &Env) -> Ask<()> {
 
 fn api_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {
     let name = env_name(engine).expect("an API engine");
+    let names = key_store_names(cfg!(windows));
     let ready = status(engine, env) == Status::Ready;
     if ready {
-        ui::ok(p, &format!("Ya hay una clave de {engine} (almacén de Windows o variable de entorno)."));
+        ui::ok(p, &format!("Ya hay una clave de {engine} ({}).", names.present));
     } else {
         ui::info(p, &format!("Todavía no hay una clave de {engine}."));
     }
     let options = vec![
-        "Guardar en el Administrador de credenciales de Windows (campo oculto)".to_owned(),
+        names.save_option.to_owned(),
         format!("Usar la variable de entorno {name}"),
         "Omitir por ahora".to_owned(),
     ];
@@ -77,8 +122,9 @@ fn api_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> As
                 ui::ok(p, &format!("{name} está presente en el entorno de este proceso (su valor no se muestra)."));
             } else {
                 ui::warn(p, &format!("{name} no está definida en el entorno de este proceso."));
-                ui::info(p, "Defínela una vez en PowerShell y abre una terminal nueva (no se escribe ningún archivo):");
-                ui::block(p, &format!("[Environment]::SetEnvironmentVariable(\"{name}\", \"<tu-clave>\", \"User\")"));
+                let (intro, command) = env_hint(name, cfg!(windows));
+                ui::info(p, intro);
+                ui::block(p, &command);
             }
         }
         _ => ui::info(p, "Sin cambios en la clave."),
@@ -92,6 +138,7 @@ fn audit_kind(engine: &str) -> &'static str {
 }
 
 fn store_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {
+    let names = key_store_names(cfg!(windows));
     for _ in 0..ATTEMPTS {
         let typed = p.hidden("Pega la clave (no se muestra; vacío cancela)")?;
         if typed.trim().is_empty() { break; }
@@ -114,9 +161,17 @@ fn store_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> 
         let saved = (env.keys)(engine).set(&key).is_ok();
         let closed = memory.audit_update_status(&id, if saved { "ok" } else { "error" });
         match (saved, closed.is_ok()) {
-            (true, true) => ui::ok(p, "Clave guardada en el Administrador de credenciales de Windows."),
+            (true, true) => ui::ok(p, names.saved),
             (true, false) => ui::warn(p, "Clave guardada, pero no se pudo cerrar su registro de auditoría."),
-            (false, _) => ui::warn(p, "La clave era válida, pero no se pudo guardar en el almacén de claves de Windows."),
+            (false, _) => {
+                ui::warn(p, names.failed);
+                // Without a key store (no Secret Service) the only way left is the user's own environment: show it.
+                if !cfg!(windows) {
+                    let (intro, command) = env_hint(env_name(engine).expect("an API engine"), false);
+                    ui::info(p, intro);
+                    ui::block(p, &command);
+                }
+            }
         }
         return Ok(());
     }

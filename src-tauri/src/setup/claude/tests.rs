@@ -27,7 +27,8 @@ fn invalid_json_or_a_non_object_is_refused_with_a_reason() {
 
 #[test]
 fn the_status_line_runs_node_on_the_absolute_script() {
-    assert_eq!(script(), json!({ "type": "command", "command": "node \"C:\\aether\\scripts\\claude-statusline.mjs\"" }));
+    let want = if cfg!(windows) { "node \"C:\\aether\\scripts\\claude-statusline.mjs\"" } else { "node 'C:\\aether\\scripts\\claude-statusline.mjs'" };
+    assert_eq!(script(), json!({ "type": "command", "command": want }));
 }
 
 #[test]
@@ -138,4 +139,29 @@ fn the_settings_path_follows_claude_config_dir_then_the_profile() {
     assert_eq!(settings_path(Some(""), Some(home)), Some(home.join(".claude").join("settings.json")));
     assert_eq!(settings_path(None, Some(home)), Some(home.join(".claude").join("settings.json")));
     assert_eq!(settings_path(None, None), None);
+}
+
+#[test]
+fn the_windows_status_line_command_double_quotes_the_path() {
+    assert_eq!(status_line_command(Path::new(r"C:\Program Files\a b\claude-statusline.mjs"), false), r#"node "C:\Program Files\a b\claude-statusline.mjs""#);
+}
+
+#[test]
+fn the_posix_status_line_command_single_quotes_the_path() {
+    assert_eq!(status_line_command(Path::new("/opt/aether/claude-statusline.mjs"), true), "node '/opt/aether/claude-statusline.mjs'");
+    assert_eq!(status_line_command(Path::new("/opt/a b/claude-statusline.mjs"), true), "node '/opt/a b/claude-statusline.mjs'");
+    // `$`, a backtick, a double quote and a single quote stay literal for the shell.
+    assert_eq!(status_line_command(Path::new("/o/$HOME`x`\"q\"'s/claude-statusline.mjs"), true), r#"node '/o/$HOME`x`"q"'\''s/claude-statusline.mjs'"#);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_posix_shell_reads_the_quoted_command_back_as_the_same_one_path() {
+    for path in ["/tmp/with space/claude-statusline.mjs", "/tmp/it's $HOME/`x`/claude-statusline.mjs"] {
+        let command = status_line_command(Path::new(path), true);
+        let rest = command.strip_prefix("node ").expect("node first");
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("printf '%s\\n' {rest}")).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{path}\n"), "one argument, byte for byte");
+    }
 }

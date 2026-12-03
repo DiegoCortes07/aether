@@ -107,7 +107,6 @@ pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
 
 /// `aether-tui --setup` (dispatched by `dispatch_helper`): the guided setup on the plain console, then, if the user says so,
 /// the TUI.
-#[cfg(windows)]
 pub(crate) fn setup(args: &[std::ffi::OsString]) -> i32 {
     commands::setup_console::main(args)
 }

@@ -229,10 +229,11 @@ pub(crate) fn guidance(env: &Env) -> String {
     format!(
         "Paso 1 · Entorno\n{}\n\n\
          Paso 2 · Proveedor\n  · /provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort.\n  · {}\n\n\
-         Paso 3 · Clave o inicio de sesión\n  · /key deepseek, /key anthropic o /key openai (campo oculto, Administrador de credenciales), o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n  · claude: ejecuta `claude` y usa /login. Codex: `codex login` en otra terminal.\n\n\
+         Paso 3 · Clave o inicio de sesión\n  · /key deepseek, /key anthropic o /key openai (campo oculto, {}), o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n  · claude: ejecuta `claude` y usa /login. Codex: `codex login` en otra terminal.\n\n\
          Paso 4 · Claude Code\n  · Hooks y statusLine, con copia de seguridad: lo hace el asistente.\n\n\
          Paso 5 · Resumen\n  · El asistente interactivo completo se abre desde una terminal con `aether setup` (o `aether-tui --setup`).",
         diagnosis::render(&diagnosis::diagnose(env)),
         states.join(" · "),
+        auth::key_store_names(cfg!(windows)).short,
     )
 }
