@@ -190,6 +190,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     }
     fn cancel(&self);
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
+    fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
     /// The commit a mission of this run is unchanged from, when `folder` is its worktree and it holds no commit and no
@@ -264,6 +265,7 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
 
 impl Engine for aether::Aether {
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.live_memory() }
+    fn live_roots(&self) -> Vec<String> { self.roots() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
     }
@@ -669,6 +671,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let memory = || self.engine.as_ref().and_then(|e| e.live_memory());
         if matches!(verb, "note" | "history" | "show") {
             self.note = Some(self.live_test.journal_command(verb, target.trim(), memory()));
+        } else if arg == "open" {
+            let engine = self.engine.clone();
+            self.note = Some(self.live_test.open_preview(move || engine.map(|e| e.live_roots()).unwrap_or_default()));
         } else if verb == "terminal" {
             if let Some(id) = super::super::live_terminal::exact_id(target) {
                 self.requests.push(Request::ObserveTerminal(id.to_owned()));
@@ -1947,9 +1952,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= self.sync_question();
         changed |= self.send_queued();
         if let Some(message) = self.live_test.poll_journal() {
-            self.print(("Pruebas en vivo".into(), message));
+            if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;
         }
+        self.live_test.refresh_archive(|| self.engine.as_ref().and_then(|e| e.live_memory()));
         changed |= self.live_test.poll();
         changed
     }

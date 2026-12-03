@@ -9,17 +9,28 @@ fn tui(steps: serde_json::Value) -> Plan {
 fn browser_plan_limits_actions_to_one_approved_origin_and_freezes_fill_selector() {
     let plan = |action: &str, value: &str, selector: Option<&str>| {
         let mut step = json!({"label":"Revisar formulario", "action":action, "value":value});
-        if let Some(s) = selector { step["selector"] = s.into(); }
-        serde_json::from_value::<Plan>(json!({"target":"browser","url":"http://localhost:5173/app","steps":[step]})).unwrap()
+        if let Some(s) = selector {
+            step["selector"] = s.into();
+        }
+        serde_json::from_value::<Plan>(
+            json!({"target":"browser","url":"http://localhost:5173/app","steps":[step]}),
+        )
+        .unwrap()
     };
     let fill = plan("fill", "Ana", Some("#nombre"));
     assert!(fill.validate().is_ok());
     assert!(fill.description().contains("#nombre") && fill.description().contains("Ana"));
     assert!(plan("goto", "/perfil", None).validate().is_ok());
-    assert!(plan("goto", "http://127.0.0.1:5173/perfil", None).validate().is_err());
+    assert!(plan("goto", "http://127.0.0.1:5173/perfil", None)
+        .validate()
+        .is_err());
     assert!(plan("fill", "Ana", None).validate().is_err());
-    assert!(plan("click", "text=Guardar", Some("#otro")).validate().is_err());
-    assert!(plan("screenshot", "../../outside", None).validate().is_err());
+    assert!(plan("click", "text=Guardar", Some("#otro"))
+        .validate()
+        .is_err());
+    assert!(plan("screenshot", "../../outside", None)
+        .validate()
+        .is_err());
     assert!(plan("html_contains", "Guardar", None).validate().is_err());
 }
 
@@ -47,6 +58,25 @@ fn approval_shows_exact_order_and_values_but_status_does_not_echo_values() {
     assert!(run
         .summary()
         .contains("Finished: 0 passed, 1 keys sent, 1 failed"));
+}
+
+#[test]
+fn document_plan_is_typed_and_serialization_does_not_mint_open_authority() {
+    let raw = json!({"target":"document","path":"not-an-approved-root/informe.pdf","objective":"Revisar informe",
+        "steps":[{"label":"Disponible","action":"review","value":"local"}]});
+    let mut plan: Plan = serde_json::from_value(raw.clone()).unwrap();
+    assert!(plan.description().contains("informe.pdf"));
+    assert!(plan.bind_document(&[]).is_err());
+    assert!(plan.recheck_document(&[]).is_err());
+    let mut conflicting = raw.clone();
+    conflicting["url"] = "http://127.0.0.1:4100".into();
+    assert!(serde_json::from_value::<Plan>(conflicting)
+        .unwrap()
+        .validate()
+        .is_err());
+    let mut forged = raw;
+    forged["document"] = json!({"approved":true});
+    assert!(serde_json::from_value::<Plan>(forged).is_err());
 }
 
 #[test]

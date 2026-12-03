@@ -1,5 +1,6 @@
 //! One operator-approved local visual test at a time. The worker owns all input; spectators only read snapshots.
 
+mod document;
 mod engine;
 mod headed;
 mod pty;
@@ -27,6 +28,7 @@ enum Target {
     Tui,
     Web,
     Browser,
+    Document,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -41,6 +43,7 @@ enum Action {
     ExpectText,
     Screenshot,
     Interact,
+    Review,
 }
 
 impl Action {
@@ -55,6 +58,7 @@ impl Action {
             Self::ExpectText => "expect_text",
             Self::Screenshot => "screenshot",
             Self::Interact => "interact",
+            Self::Review => "review",
         }
     }
 }
@@ -84,6 +88,15 @@ pub(crate) struct Plan {
         deserialize_with = "present_url",
         skip_serializing_if = "Option::is_none"
     )]
+    path: Option<String>,
+    // Only the proposal can create this capability. Neither model JSON nor SQLite can restore it.
+    #[serde(skip)]
+    document: Option<document::Binding>,
+    #[serde(
+        default,
+        deserialize_with = "present_url",
+        skip_serializing_if = "Option::is_none"
+    )]
     url: Option<String>,
     steps: Vec<Step>,
 }
@@ -106,6 +119,24 @@ fn valid_text(value: &str, max_bytes: usize) -> bool {
 }
 
 impl Plan {
+    pub(crate) fn bind_document(&mut self, roots: &[String]) -> Result<(), String> {
+        self.validate()?;
+        if let Some(path) = &self.path {
+            self.document = Some(document::bind(path, roots)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recheck_document(&self, roots: &[String]) -> Result<(), String> {
+        if matches!(self.target, Target::Document) {
+            self.document
+                .as_ref()
+                .ok_or("Vuelve a proponer el documento para esta sesión.")?
+                .revalidate(roots)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.objective.as_ref().is_some_and(|s| !valid_text(s, 256)) {
             return Err("El objetivo debe tener entre 1 y 256 bytes de texto visible.".into());
@@ -113,7 +144,16 @@ impl Plan {
         if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
             return Err(format!("A live test needs 1–{MAX_STEPS} steps."));
         }
+        if self.path.is_some() != matches!(self.target, Target::Document) {
+            return Err("Solo el objetivo document admite y requiere una ruta.".into());
+        }
         match self.target {
+            Target::Document => {
+                if self.url.is_some() || !valid_text(self.path.as_deref().unwrap_or_default(), 1000)
+                {
+                    return Err("Usa una ruta de documento local completa, sin URL.".into());
+                }
+            }
             Target::Tui if self.url.is_some() => {
                 return Err("A TUI test cannot specify a URL.".into())
             }
@@ -151,6 +191,7 @@ impl Plan {
                     headed::validate_goto(self.url.as_deref().unwrap_or_default(), &step.value)?
                 }
                 (Target::Browser, Action::Click | Action::Fill | Action::ExpectText) => {}
+                (Target::Document, Action::Review) if step.value == "local" => {}
                 (Target::Browser, Action::Screenshot) if step.value == "local" => {}
                 (Target::Browser, Action::Interact)
                     if step
@@ -178,6 +219,10 @@ impl Plan {
             Target::Browser => format!(
                 "Navegador visible (Playwright): abrir {}",
                 self.url.as_deref().unwrap_or_default()
+            ),
+            Target::Document => format!(
+                "Documento local (solo lectura): {} · /live open lo abre en su aplicación",
+                self.path.as_deref().unwrap_or_default()
             ),
             Target::Web => format!(
                 "Local web (web): {}",
@@ -244,6 +289,7 @@ impl Run {
                 Target::Tui => "Isolated Aether TUI",
                 Target::Web => "Local web",
                 Target::Browser => "Navegador visible",
+                Target::Document => "Documento local · /live open",
             }
         );
         if self.running {
@@ -294,6 +340,11 @@ impl Run {
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
+static NOTES_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_version() -> u64 {
+    NOTES_CHANGED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn slot() -> MutexGuard<'static, Option<Run>> {
     RUN.lock().unwrap_or_else(|locked| locked.into_inner())
@@ -303,9 +354,37 @@ pub(crate) fn current_id() -> Option<i64> {
     slot().as_ref().map(|run| run.id)
 }
 
+/// Freeze the exact current preview when the operator types /live open; never restore an opener from history.
+pub(crate) fn preview_opener() -> Option<impl FnOnce(Vec<String>) -> Result<String, String>> {
+    let (binding, url) = {
+        let guard = slot();
+        let run = guard.as_ref()?;
+        (
+            run.plan.document.clone(),
+            run.plan
+                .url
+                .clone()
+                .filter(|_| matches!(run.plan.target, Target::Web)),
+        )
+    };
+    if binding.is_none() && url.is_none() {
+        return None;
+    }
+    Some(move |roots: Vec<String>| {
+        if let Some(binding) = binding {
+            binding.open(&roots)?;
+            Ok("Apertura del documento solicitada a la aplicación predeterminada.".into())
+        } else {
+            web::open(url.as_deref().ok_or("Sin vista web aprobada.")?)?;
+            Ok("Apertura de la página local solicitada al navegador.".into())
+        }
+    })
+}
+
 /// Caller has already resolved an exact run; never redirect its note to a replacement run.
 pub(crate) fn record_note(memory: &Memory, id: i64, text: &str) -> Result<String, String> {
     let note = memory.live_run_note(id, text)?;
+    NOTES_CHANGED.fetch_add(1, std::sync::atomic::Ordering::Release);
     let step = note
         .step
         .map_or(String::new(), |i| format!(" · paso {}", i + 1));
@@ -319,12 +398,7 @@ pub(crate) fn record_note(memory: &Memory, id: i64, text: &str) -> Result<String
     Ok(format!("Nota guardada en la prueba #{id}{step}."))
 }
 
-pub(crate) fn active_summary(memory: &Memory, id: i64) -> Option<String> {
-    slot()
-        .as_ref()
-        .filter(|run| run.id == id && std::ptr::eq(run.owner.as_ptr(), memory))
-        .map(Run::summary)
-}
+// The live view uses only the in-memory frame; chat reads the durable journal.
 
 pub(crate) fn snapshot() -> Option<Snapshot> {
     let (summary, screen, url) = {
@@ -358,6 +432,7 @@ pub(crate) fn start(plan: Plan, memory: Arc<Memory>) -> Result<(), String> {
         Target::Tui => "tui",
         Target::Web => "web",
         Target::Browser => "browser",
+        Target::Document => plan.path.as_deref().ok_or("Falta la ruta aprobada.")?,
     };
     let labels = plan
         .steps
@@ -413,9 +488,15 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
         headed::Browser::open(url.unwrap_or_default(), &data)
     });
 
+    let storage_ok = std::cell::Cell::new(true);
     engine::run(
         &plan.steps,
         |step| {
+            if !storage_ok.get() {
+                return Outcome::Failed(
+                    "La bitácora no está disponible; acción no ejecutada.".into(),
+                );
+            }
             let outcome = match step.action {
                 Action::Goto
                 | Action::Click
@@ -436,6 +517,8 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
                     Some(Err(why)) => Err(why.clone()),
                     None => Err("Navegador no disponible.".into()),
                 },
+                // Proposal and written approval validated the bound file; this step never opens or parses it.
+                Action::Review => Ok(Outcome::Passed),
                 Action::HtmlContains => {
                     web::check_text(url.unwrap_or_default(), &step.value).map(|()| Outcome::Passed)
                 }
@@ -466,6 +549,9 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
                 Outcome::Pending => return,
             };
             let failed = memory.live_run_step(id, index, outcome).is_err();
+            if failed {
+                storage_ok.set(false);
+            }
             let mut slot = slot();
             if let Some(run) = slot.as_mut() {
                 run.states[index] = state;
