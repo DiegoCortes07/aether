@@ -3101,21 +3101,19 @@ fn first_request_guidance_distinguishes_future_capability_from_immediate_action(
 #[test]
 fn first_request_guidance_is_approachable_without_empty_introductions() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("Be approachable and empathetic without empty introductory phrases or forced cheerfulness."));
+    assert!(rules.contains("Be approachable without empty intros."));
 }
 
 #[test]
 fn first_request_guidance_explains_observed_failure_impact() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("When observations show an error, a repeated loop or risk, explain the likely impact and recommend one concrete next step"));
-    assert!(rules.contains("say in plain words when something is an inference instead of asserting an unobserved cause"));
+    assert!(rules.contains("On errors or risk, state impact and one concrete next step; call inferences plainly."));
 }
 
 #[test]
 fn first_request_guidance_structures_technical_evidence() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("Use short, natural-language paragraphs for the explanation and clean bullets for concrete technical facts such as files, commands and errors"));
-    assert!(rules.contains("do not turn the answer into a raw log"));
+    assert!(rules.contains("Use short prose and crisp bullets, never a raw log."));
 }
 
 /// odd/tasks/aether-staff-dsml-tui-selection.md S1: answering from World alone is only for greetings, presence or a
@@ -7095,10 +7093,20 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         u6_verify_call(serde_json::json!({})),
     ]);
     // The budget is the prompt's content: the rig's folder sits under the checkout, so its path (how deep the clone
-    // or worktree is) is counted as one short placeholder, however it is spelled in the prompt.
+    // or worktree is) is counted as one short placeholder, however it is spelled in the prompt. World clips a terminal's
+    // folder at 80 characters ("…"): in a deep checkout (CI's /home/runner/work/...) the cut falls inside the rig's
+    // folder, so that cut spelling is the placeholder too.
     let parent = r.folder.parent().unwrap().to_string_lossy().into_owned();
     let spellings = [parent.replace('\\', "\\\\"), parent.clone(), parent.replace('\\', "/")];
-    let sizes: Vec<usize> = p.iter().map(|prompt| spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>")).len()).collect();
+    let placeholder = |prompt: &String| -> String {
+        let mut text = spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>"));
+        for path in &spellings {
+            let cut = path.char_indices().map(|(at, _)| at).filter(|at| *at > path.len() / 2).rev().map(|at| format!("{}…", &path[..at])).find(|cut| text.contains(cut.as_str()));
+            if let Some(cut) = cut { text = text.replace(cut.as_str(), "<tmp>…"); }
+        }
+        text
+    };
+    let sizes: Vec<usize> = p.iter().map(|prompt| placeholder(prompt).len()).collect();
     assert!(sizes.iter().all(|size| *size <= 64 * 1024), "prompts stay within 64 KiB budget: {sizes:?}");
     let step2 = &p[1];
     let (open, close) = (step2.find("<tool_results>").unwrap(), step2.find("</tool_results>").unwrap());

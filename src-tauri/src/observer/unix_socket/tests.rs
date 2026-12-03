@@ -322,6 +322,10 @@ fn a_stale_socket_is_replaced_only_by_the_holder_of_the_ownership_lock() {
     let path = socket_path_in(&dir, "t-stale").unwrap();
     leave_stale(&path);
     let before = std::fs::symlink_metadata(&path).unwrap().ino();
+    // A second name keeps the stale inode allocated: once unlinked, ext4 and tmpfs may hand the same inode number to
+    // the new socket, which would make the comparison below say "not replaced" although it was.
+    let witness = dir.join("stale-witness");
+    std::fs::hard_link(&path, &witness).unwrap();
 
     let error = LocalSocketEndpoint::create_in(&dir, "t-stale", None).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "without the lock the path is not ours to unlink");
@@ -330,6 +334,7 @@ fn a_stale_socket_is_replaced_only_by_the_holder_of_the_ownership_lock() {
     let (owner, _root) = guard();
     let mut endpoint = LocalSocketEndpoint::create_in(&dir, "t-stale", Some(&owner)).unwrap();
     assert_ne!(std::fs::symlink_metadata(&path).unwrap().ino(), before, "the stale file was replaced");
+    assert_eq!(std::fs::symlink_metadata(&witness).unwrap().ino(), before, "the stale socket was unlinked, not reused");
     assert_eq!(mode(&path), 0o600);
     let _client = SocketStream::connect_in(&dir, "t-stale", DEFAULT_TIMEOUT).unwrap();
     assert!(endpoint.accept(DEFAULT_TIMEOUT).is_ok());

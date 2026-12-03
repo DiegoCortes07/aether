@@ -133,7 +133,7 @@ fn final_sources_are_engine_observations_not_the_models_claims() {
     assert!(!reply.contains(&r.folder.to_string_lossy().to_string()), "no raw path in provenance");
     let last = r.says().last().unwrap().clone();
     assert_eq!(last, reply, "the authoritative final event matches the returned answer");
-    assert!(r.prompts()[0].contains("small, relevant Markdown headings"));
+    assert!(r.prompts()[0].contains("use a few crisp bullets or small headings when helpful"));
     assert!(!r.prompts()[0].contains("no headings"));
 }
 
