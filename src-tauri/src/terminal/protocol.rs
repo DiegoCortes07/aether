@@ -486,7 +486,13 @@ fn gentle_shell_cmd(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 /// is a runnable file (and `HOME` is not an absolute folder).
 #[cfg(unix)]
 fn gentle_shell_cmd(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    find_in_path(&["gentle-shell"], env).or_else(|| {
+    gentle_shell_found_by(env, find_in_path)
+}
+
+/// `gentle_shell_cmd` with the `PATH` search made by `find` (the program list passes its cached one).
+#[cfg(unix)]
+fn gentle_shell_found_by(env: &dyn Fn(&str) -> Option<String>, find: fn(&[&str], &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>) -> Option<PathBuf> {
+    find(&["gentle-shell"], env).or_else(|| {
         let home = PathBuf::from(env("HOME").filter(|s| !s.is_empty())?);
         let user_bin = home.join(".local").join("bin").join("gentle-shell");
         (home.is_absolute() && is_runnable(&user_bin)).then_some(user_bin)
@@ -580,6 +586,47 @@ fn find_in_path(names: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<
     None
 }
 
+/// How long the answer of one `PATH` walk is reused by the program list. The list is asked for about every 2 s; in WSL
+/// the Windows `PATH` leaks in (about 100 entries on a slow `/mnt/c` mount) and one pass costs seconds.
+#[cfg(unix)]
+const LISTING_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The answers of recent `PATH` walks for the program list, by the exact `PATH` value and the names looked for. Only
+/// `programs` reads it: a launch (`resolve_program`) always looks at the disk.
+#[cfg(unix)]
+#[derive(Default)]
+struct ListingCache(std::sync::Mutex<Vec<(String, Vec<String>, std::time::Instant, Option<PathBuf>)>>);
+
+#[cfg(unix)]
+impl ListingCache {
+    const MAX_ENTRIES: usize = 16;
+
+    /// The answer of a walk made less than `ttl` before `now` for this `PATH` and these names; otherwise `walk()`, remembered.
+    fn get(&self, path: &str, names: &[&str], now: std::time::Instant, ttl: std::time::Duration, walk: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let same = |entry: &(String, Vec<String>, std::time::Instant, Option<PathBuf>)| entry.0 == path && entry.1.iter().map(String::as_str).eq(names.iter().copied());
+        if let Some(entry) = self.0.lock().unwrap().iter().find(|entry| same(entry) && now.saturating_duration_since(entry.2) < ttl) {
+            return entry.3.clone();
+        }
+        let found = walk();
+        let mut held = self.0.lock().unwrap();
+        held.retain(|entry| !same(entry) && now.saturating_duration_since(entry.2) < ttl);
+        while held.len() >= Self::MAX_ENTRIES { held.remove(0); }
+        held.push((path.to_owned(), names.iter().map(|name| (*name).to_owned()).collect(), now, found.clone()));
+        found
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.0.lock().unwrap().len() }
+}
+
+/// `find_in_path` for the program list: the same answer, reused for a few seconds while `PATH` is the same value.
+#[cfg(unix)]
+fn find_for_listing(names: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<ListingCache> = std::sync::OnceLock::new();
+    let Some(path) = env("PATH") else { return None };
+    CACHE.get_or_init(ListingCache::default).get(&path, names, std::time::Instant::now(), LISTING_TTL, || find_in_path(names, env))
+}
+
 /// `target args...`: a `.cmd` shim runs through `cmd.exe /d /c`, anything else directly (everything, on Unix).
 #[cfg_attr(unix, allow(unused_variables))]
 fn launch(target: PathBuf, args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Vec<OsString> {
@@ -597,17 +644,21 @@ fn launch(target: PathBuf, args: Vec<OsString>, env: &dyn Fn(&str) -> Option<Str
 
 /// The programs the host can start. `test-shell` exists only with the test flag set.
 pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
+    #[cfg(unix)]
+    let (gentle_shell, find): (Option<PathBuf>, fn(&[&str], &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>) = (gentle_shell_found_by(env, find_for_listing), find_for_listing);
+    #[cfg(windows)]
+    let (gentle_shell, find) = (gentle_shell_cmd(env), find_in_path);
     let mut out = vec![ProgramInfo {
         id: PROGRAM_GENTLE_SHELL.into(),
         label: "Gentle Shell".into(),
-        available: gentle_shell_cmd(env).map_or(false, |p| p.is_file()),
+        available: gentle_shell.map_or(false, |p| p.is_file()),
         can_resume: true,
     }];
     for cli in &CLI_PROGRAMS {
         out.push(ProgramInfo {
             id: cli.id.into(),
             label: cli.label.into(),
-            available: find_in_path(cli.executables, env).is_some(),
+            available: find(cli.executables, env).is_some(),
             can_resume: true,
         });
     }
@@ -977,6 +1028,62 @@ mod tests {
         assert_eq!(tail.last().unwrap(), "l999");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_walk_is_reused_for_the_same_path_until_it_expires_and_never_for_another_path() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let cache = ListingCache::default();
+        let (walks, t0) = (Cell::new(0), Instant::now());
+        let ttl = Duration::from_secs(5);
+        let found = |name: &str| { walks.set(walks.get() + 1); Some(PathBuf::from(format!("/usr/bin/{name}"))) };
+        // First answer walks; the same PATH and names a moment later reuse it, whatever the walk would say now.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0, ttl, || found("claude")), Some(PathBuf::from("/usr/bin/claude")));
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(4), ttl, || None), Some(PathBuf::from("/usr/bin/claude")), "hit");
+        assert_eq!(walks.get(), 1);
+        // Expired: it walks again, and a program that vanished reads as absent.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(5), ttl, || { walks.set(walks.get() + 1); None }), None, "expiry");
+        assert_eq!(walks.get(), 2);
+        // The new answer is the one reused afterwards, absent ones included.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(6), ttl, || found("claude")), None);
+        assert_eq!(walks.get(), 2);
+        // Another PATH or other names never share an answer.
+        assert_eq!(cache.get("/opt/bin", &["claude"], t0 + Duration::from_secs(6), ttl, || found("claude")), Some(PathBuf::from("/usr/bin/claude")), "changed PATH");
+        assert_eq!(cache.get("/usr/bin:/bin", &["codex"], t0 + Duration::from_secs(6), ttl, || found("codex")), Some(PathBuf::from("/usr/bin/codex")), "other names");
+        assert_eq!(walks.get(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_of_walks_never_grows_without_bound() {
+        use std::time::{Duration, Instant};
+        let cache = ListingCache::default();
+        let now = Instant::now();
+        for i in 0..200 { cache.get(&format!("/p{i}"), &["x"], now, Duration::from_secs(5), || None); }
+        assert!(cache.len() <= ListingCache::MAX_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_looks_at_the_disk_and_not_at_the_cached_program_list() {
+        let dir = std::env::temp_dir().join(format!("aether-programs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let env = |k: &str| (k == "PATH").then(|| path.clone());
+        let listed = |id: &str| programs(&env).into_iter().find(|p| p.id == id).unwrap().available;
+        let tool = dir.join("codex");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(listed("codex"));
+        assert!(!listed("claude"));
+        // `resolve_program` (a launch) never uses the cache: it sees a program added a moment ago.
+        let late = dir.join("claude");
+        std::fs::write(&late, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&late, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program("claude", &env).is_ok(), "a start looks at the disk, not at the list");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn remove_all_drops_every_occurrence() {
         assert_eq!(remove_all(b"\x1b[6nab\x1b[6n\x1b[6nc\x1b[6", b"\x1b[6n"), b"abc\x1b[6");
@@ -1292,7 +1399,9 @@ mod tests {
         assert_eq!(resolve_program("opencode", &fake.env()).unwrap_err().code, "program_missing");
         // Any one of the three execute bits is enough, as it is for the shell.
         std::fs::set_permissions(fake.dir.join("claude"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(state("claude"));
+        // The program list reuses a walk of the same `PATH` for a few seconds, so the changed folder is asked with another spelling.
+        let changed = |k: &str| fake.env()(k).map(|value| if k == "PATH" { format!("{value}:/definitely/missing/too") } else { value });
+        assert!(programs(&changed).into_iter().find(|p| p.id == "claude").unwrap().available);
         // No cmd.exe is ever in front of a program.
         assert_eq!(resolve_program("codex", &fake.env()).unwrap().argv, vec![OsString::from(fake.dir.join("codex"))]);
     }
