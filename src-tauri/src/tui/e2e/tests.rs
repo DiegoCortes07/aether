@@ -166,17 +166,31 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
         let gone = Instant::now();
         stop.store(true, Ordering::SeqCst);
         assert!(server.join().unwrap().is_ok());
+        // Two honest words, depending on who reached the stopped server first: when the mirror's own poll did, its
+        // connection breaks («Conexión perdida»); when another client's connection was still being served as the stop was set (a
+        // loaded machine), the server leaves before that poll and the poll finds nobody listening («Sin observador»). Either is
+        // reported at once; «Conexión perdida» then lasts only until the next attempt (500 ms), so the frames are drawn inside
+        // the wait, the moment the badge first stops claiming a live observer, and the words are checked as a sequence.
+        let mut frames = Vec::new();
         wait_until("the HUD to stop claiming a live observer", || {
             board.sync(Some(session.mirror(board.key())), crate::collector::now_ms());
-            session.hud().word != "Observador conectado" && board.content().is_some_and(|c| c.header.is_some())
+            if session.hud().word == "Observador conectado" || !board.content().is_some_and(|c| c.header.is_some()) {
+                return false;
+            }
+            // 80×44: the stacked radar takes at most a quarter of what the quota band leaves of the body, and with the
+            // incomplete-data row its list needs seven rows (at 80×40 the cap is six and the last row, beta's error, scrolls out).
+            frames = [(120, 40), (80, 44)].map(|(w, h)| draw(&session, &mut board, w, h)).to_vec();
+            true
         });
         let down = gone.elapsed();
-        // 80×44: the stacked radar takes at most a quarter of what the quota band leaves of the body, and with the
-        // incomplete-data row its list needs seven rows (at 80×40 the cap is six and the last row, beta's error, scrolls out).
-        for (w, h) in [(120, 40), (80, 44)] {
-            let text = draw(&session, &mut board, w, h);
+        let words: Vec<&str> = frames.iter().map(|text| {
+            let row = text.lines().next().unwrap();
+            ["Conexión perdida", "Sin observador"].into_iter().find(|word| row.starts_with(&format!(" ✦ AETHER │  Observador  ✕ desconectado  {word}"))).unwrap_or_else(|| panic!("a lost observer is reported as such\n{text}"))
+        }).collect();
+        // The state only moves on (lost, then nobody listening), never back.
+        assert!(words[0] == "Conexión perdida" || words[1] == "Sin observador", "{words:?}");
+        for text in &frames {
             let rows: Vec<&str> = text.lines().collect();
-            assert!(rows[0].starts_with(" ✦ AETHER │  Observador  ✕ desconectado  Conexión perdida"), "{text}");
             assert!(rows[2].contains("datos posiblemente incompletos"), "{text}");
             // Both projects fit the stacked 80-column radar too.
             let kept: &[&str] = &["alpha", "❯ ○ ✻ claude", "beta", "con error"];
