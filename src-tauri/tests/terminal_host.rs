@@ -2,7 +2,8 @@
 //! the client copies the built `aether-tui` (`aether-tui.exe` on Windows) into a temporary base directory and
 //! starts that copy with `--terminal-host`. The test-only `test-shell` program (`cmd.exe`, or `/bin/sh` on Unix)
 //! and fake agents are used; nothing touches the user's real terminal-host directory. On Linux the Bash and Zsh
-//! consoles run with a temporary `HOME` and a fixed `PATH`, so neither the machine's rc files nor its programs matter.
+//! consoles run with a temporary `HOME`, a fixed `PATH` and `skip_global_compinit=1` (Ubuntu's global zshrc otherwise asks a
+//! question on machines with writable completion folders), so neither the machine's rc files nor its programs matter.
 
 use agent_radar_lib::terminal::base64;
 use agent_radar_lib::terminal::client::{ClientConfig, TermEvent, TerminalClient};
@@ -350,6 +351,10 @@ impl LinuxConsole {
             ("PATH".to_string(), format!("{}:/usr/bin:/bin", shims.display())),
             ("HOME".to_string(), home.to_string_lossy().to_string()),
             ("SHELL".to_string(), exe.to_string_lossy().to_string()),
+            // Ubuntu's /etc/zsh/zshrc runs `compinit`, which stops at a y/n question when the machine has a group- or
+            // world-writable `fpath` folder (as on CI runners): nobody answers it here, so the console never got its prompt.
+            // This is the switch that file documents to skip that call; Bash ignores it.
+            ("skip_global_compinit".to_string(), "1".to_string()),
         ];
         if no_profile {
             host_env.push(("AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE".to_string(), "1".to_string()));
