@@ -126,6 +126,12 @@ const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
 const KEY_USAGE: &str = "Uso: /key deepseek | /key anthropic | /key openai";
 const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
 const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
+
+/// What a failed save says: the store's own fixed sentence when it is the «no secret service» one (Linux without a desktop, it names
+/// the variable to export), otherwise the generic words. No other store error reaches the screen.
+fn key_not_saved(store_error: String) -> String {
+    if store_error.starts_with(deepseek_balance::NO_SERVICE_PREFIX) { store_error } else { KEY_NOT_SAVED.to_owned() }
+}
 const KEY_AUDIT_OPEN: &str = "No se pudo escribir el registro de auditoría; no se guardó nada.";
 const NO_KEY_CHAT: &str = "Sin chat no hay dónde guardar la clave.";
 const CLEAR_DONE: &str = "Conversación limpiada en pantalla; lo guardado sigue como contexto de AETHER.";
@@ -1366,17 +1372,17 @@ impl Panel {
             return (KEY_AUDIT_OPEN.to_owned(), false);
         }
         let outcome = deepseek_balance::validate_key(secret.expose())
-            .map_err(|_| KEY_REJECTED)
+            .map_err(|_| KEY_REJECTED.to_owned())
             .and_then(|validated| match target {
-                SecretTarget::DeepSeek => self.keys.as_ref().ok_or(KEY_NOT_SAVED)?.set_key(&validated).map_err(|_| KEY_NOT_SAVED),
-                SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(|_| KEY_NOT_SAVED),
-                SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(|_| KEY_NOT_SAVED),
+                SecretTarget::DeepSeek => self.keys.as_ref().ok_or_else(|| KEY_NOT_SAVED.to_owned())?.set_key(&validated).map_err(key_not_saved),
+                SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(key_not_saved),
+                SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(key_not_saved),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {
             (Ok(()), Ok(())) => (format!("Clave de {label} guardada."), true),
             (Ok(()), Err(_)) => (format!("Clave de {label} guardada, pero no se pudo cerrar su registro de auditoría."), true),
-            (Err(note), _) => (note.to_owned(), false),
+            (Err(note), _) => (note, false),
         }
     }
 

@@ -42,6 +42,10 @@ libc = "0.2"
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Secret Service over D-Bus (sync, pure-Rust crypto). `vendored` builds libdbus in, so the released binary needs no system libdbus.
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
 # Faster local builds (docs/build-speed.md has the measurements). The test profile inherits these.
 [profile.dev]
 # Panics and backtraces keep file and line numbers; only inspecting variables in a debugger is lost. The test binary is
