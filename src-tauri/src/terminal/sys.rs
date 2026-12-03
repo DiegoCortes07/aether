@@ -34,3 +34,20 @@ pub fn pty_ref(child: &dyn portable_pty::Child) -> Option<ProcessRef> {
     #[cfg(unix)]
     return child.process_id();
 }
+
+/// Runs `start`, again after a short wait while it fails with `ETXTBSY` ("text file busy"). On Linux a program cannot be
+/// started while any process still has it open for writing, and a child forked by another thread of this process just as the
+/// copy was being written holds that descriptor until its own `exec`: a spurious, momentary refusal, never a reason to give up.
+/// Only that errno is retried, at most 40 times 25 ms; it never occurs on Windows, where this is a plain call.
+pub(crate) fn retry_while_text_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempts = 0;
+    loop {
+        match start() {
+            Err(err) if cfg!(unix) && err.raw_os_error() == Some(26) && attempts < 40 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}

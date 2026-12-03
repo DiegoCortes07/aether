@@ -23,11 +23,12 @@ use super::mirror::{query, Query};
 use super::ownership::Ownership;
 use crate::observer::api::Response;
 use crate::observer::cli::label;
-use crate::terminal::sys::spawn_detached_with_handle;
+use crate::terminal::sys::{retry_while_text_busy, spawn_detached_with_handle};
 #[cfg(windows)]
 use std::ffi::c_void;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::Path;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
@@ -149,9 +150,15 @@ impl Spawner for ProcessSpawner {
         let env: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .filter(|(k, _)| !k.starts_with('=')).collect();
-        let (_pid, handle) = spawn_detached_with_handle(&copy, &args, &env, root.as_path())?;
-        Ok(Box::new(ProcessChild::new(handle)))
+        start_copy(&copy, &args, &env, root.as_path())
     }
+}
+
+/// Starts the observer copy detached. A copy just written can be refused with `ETXTBSY` for a moment (see
+/// `retry_while_text_busy`: the same refusal the terminal host start retries), which the launcher must not report as a failed start.
+fn start_copy(copy: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<Box<dyn Child>> {
+    let (_pid, handle) = retry_while_text_busy(|| spawn_detached_with_handle(copy, args, env, cwd))?;
+    Ok(Box::new(ProcessChild::new(handle)))
 }
 
 /// The child's process handle from `CreateProcessW`; dropping it closes the handle, never the process.

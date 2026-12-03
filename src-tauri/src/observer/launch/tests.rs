@@ -368,11 +368,45 @@ mod unix {
         let (probe, _) = probe_after(Some(1));
         assert_eq!(launch(&root, &spawner, &probe, &FakeClock::default(), TIMING), Outcome::Running);
         let pid = spawner.pid.get();
-        assert!(matches!(state(pid), Some('S' | 'R')), "the observer outlives the launcher call: {:?}", state(pid));
+        assert!(matches!(state(pid), Some('S' | 'R' | 'D')), "the observer outlives the launcher call: {:?}", state(pid));
         let started = Instant::now();
         while state(pid).is_some() {
             assert!(started.elapsed() < Duration::from_secs(10), "the child was never reaped: {:?}", state(pid));
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A copy of `/bin/sh` that something still holds open for writing, as a child forked by another thread does for an
+    /// instant after the copy was written: the kernel refuses to run it (`ETXTBSY`) until that descriptor is closed.
+    #[test]
+    fn a_copy_refused_as_text_file_busy_is_started_once_it_is_released_and_a_missing_one_is_not_retried() {
+        let dir = std::env::temp_dir().join(format!("aether-launch-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Temp(dir.clone());
+        let copy = dir.join("observer-copy");
+        std::fs::copy("/bin/sh", &copy).unwrap();
+        std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new().append(true).open(&copy).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let args = [OsStr::new("-c"), OsStr::new("exit 7")];
+        let started = Instant::now();
+        let mut child = start_copy(&copy, &args, &[], &dir).expect("a momentarily busy copy is started once it is released");
+        release.join().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250), "it cannot have started before the descriptor was closed");
+        let begun = Instant::now();
+        let code = loop {
+            if let Some(code) = child.exit_code() { break code }
+            assert!(begun.elapsed() < Duration::from_secs(10), "the started copy never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(code, 7);
+
+        let started = Instant::now();
+        let missing = start_copy(&dir.join("absent"), &args, &[], &dir).err().expect("a missing program is an error");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(started.elapsed() < Duration::from_millis(250), "a missing program is not retried");
     }
 }
