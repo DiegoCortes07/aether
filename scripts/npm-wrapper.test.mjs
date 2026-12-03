@@ -342,7 +342,9 @@ test('release workflow: only v* tags and manual dispatch; publish is gated and o
   assert.doesNotMatch(on, /pull_request/);
   assert.doesNotMatch(on, /branches/);
   assert.match(y, /if: github\.event_name == 'workflow_dispatch' && inputs\.publish && startsWith\(github\.ref, 'refs\/tags\/v'\)/);
-  assert.match(y, /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/);
+  // Trusted publishing: npm exchanges the job's OIDC token, so no long-lived npm token or secret is read anywhere.
+  assert.doesNotMatch(y, /NPM_TOKEN|NODE_AUTH_TOKEN|secrets\./);
+  assert.match(jobOf(y, 'publish'), /npm 11\.5\.1/, 'the job fails early when npm is too old for trusted publishing');
   // Write permissions live only in the job that needs them: the builds read, release writes contents, publish mints the id token.
   for (const build of ['build', 'build-linux']) {
     assert.doesNotMatch(jobOf(y, build), /: write/, build);
@@ -359,7 +361,7 @@ test('release workflow: only v* tags and manual dispatch; publish is gated and o
   const linux = y.indexOf('npm publish dist/linux-x64/pack/diegocortes07-aether-linux-x64-');
   const wrapper = y.indexOf('npm publish dist/pack/diegocortes07-aether-[0-9]');
   assert.ok(win > 0 && linux > 0 && wrapper > win && wrapper > linux, 'platform packages are published first');
-  assert.match(y, /--provenance --access public/);
+  assert.equal((y.match(/npm publish [^\n]+ --access public\n/g) ?? []).length, 3, 'three public publishes');
   assert.match(y, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
 });
 
