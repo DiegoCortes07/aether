@@ -317,7 +317,18 @@ mod tests {
         owner.stop();
         await_end(ended);
         owner.join().unwrap();
-        assert_eq!(std::net::TcpListener::bind(addr).unwrap().local_addr().unwrap(), addr);
+        // The port is an ephemeral one: once the collector lets go of it the kernel may hand it at once to any other test
+        // that binds port 0, so one refused bind proves nothing. A collector that kept its listener would never let the
+        // bind through, which is what this waits out.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let rebound = loop {
+            match std::net::TcpListener::bind(addr) {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Err(error) => panic!("the collector's port was never free again: {error}"),
+            }
+        };
+        assert_eq!(rebound.local_addr().unwrap(), addr);
     }
 
     #[test]

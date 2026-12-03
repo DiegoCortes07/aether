@@ -154,7 +154,13 @@ fn captured_events_are_served_and_persisted_then_everything_stops() {
     let record = headless.memory.as_ref().unwrap().session("s").expect("observed session is persisted");
     assert_eq!(record.status, "closed");
     stop_bounded(headless);
-    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err(), "collector released");
+    // An ephemeral port: the kernel may hand it at once to another test that binds port 0, whose listener then answers
+    // this connect. A collector that kept listening would answer for good, which is what this waits out.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "collector released");
+        std::thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(crate::persistence::Memory::open(&root.memory_path()).unwrap().session("s").unwrap().status, "closed");
 }
 
