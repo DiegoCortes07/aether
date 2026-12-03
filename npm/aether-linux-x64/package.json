@@ -1,0 +1,22 @@
+{
+  "name": "@diegocortes07/aether-linux-x64",
+  "version": "1.0.0",
+  "description": "Binarios de Aether para Linux x64",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/aether-tui",
+    "bin/aether-observer",
+    "bin/agent-radar-history",
+    "bin/aether-worktrees"
+  ],
+  "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DiegoCortes07/aether.git"
+  }
+}

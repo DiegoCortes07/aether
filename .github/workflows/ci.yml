@@ -13,25 +13,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Linux x64 is a supported platform next to Windows. This job grows with the port: each suite joins it once it
-  # passes on Linux.
+  # Linux x64 is a supported platform next to Windows: the same three suites run here as on windows-latest.
   test-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # The Zsh console tests print SKIP without zsh. keyring is built vendored: no system D-Bus development package is needed.
+      - name: Install zsh
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - run: npm ci
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/aether-worktrees -> target
+          workspaces: |
+            src-tauri -> target
+            crates/aether-worktrees -> target
 
       - name: cargo test (aether-worktrees)
         run: cargo test --manifest-path crates/aether-worktrees/Cargo.toml
 
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: npm test
+        run: npm test
+
   test:
-    # Several tests are Windows-specific (UNC paths, reparse points, 8.3 aliases).
+    # Several tests are Windows-specific (UNC paths, reparse points, 8.3 aliases); the Linux twins run in test-linux.
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
