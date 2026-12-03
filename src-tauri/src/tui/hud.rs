@@ -280,12 +280,28 @@ pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<
     status_bar_with_edits(model, stats, memory, chat, false, width)
 }
 
-pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, edits: bool, width: usize) -> Line<'static> {
+/// What the bar says that is needed to operate (bandeja-riel-orbita S8), for an interface that has no bar: PLAN or
+/// EDITA, the observer's chip when it is not live (with its word, and the stale-build warning), and Engram's chip when
+/// it is not available. Empty when all of that is well: then nothing is drawn.
+pub(super) fn essentials(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: bool) -> Vec<Span<'static>> {
+    let (mut named, _, _) = named(model, memory, chat, edits);
+    named.remove(0);
+    if named.first().is_some_and(|span| span.content == " ") {
+        named.remove(0);
+    }
+    if named.first().is_some_and(|span| span.content == theme::divider().content) {
+        named.remove(0);
+    }
+    named
+}
+
+/// The bar's left part: the brand, PLAN or EDITA, and the observer's and Engram's chips when they are not well; whether
+/// the observer is well, and Engram's reading when it is not available.
+fn named(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: bool) -> (Vec<Span<'static>>, bool, Option<(&'static str, ratatui::style::Color)>) {
     let (signal, word, stale) = match model {
         Some(m) => (Signal::of(&m.word), m.word.as_str(), m.stale_build),
         None => (Signal::None, NO_READING, false),
     };
-    let muted = Style::new().fg(theme::MUTED);
     let observer_well = model.is_some() && signal == Signal::Live && signal.says(word) && !stale;
     let engram = memory.filter(|state| *state != MEMORY_AVAILABLE).map(memory_reading);
     let mut named = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD))];
@@ -312,6 +328,12 @@ pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memo
         named.push(theme::divider());
         named.extend(theme::chip("Engram", reading, accent));
     }
+    (named, observer_well, engram)
+}
+
+pub(super) fn status_bar_with_edits(model: Option<&HudModel>, stats: Stats, memory: Option<&str>, chat: &Chat, edits: bool, width: usize) -> Line<'static> {
+    let (named, observer_well, engram) = named(model, memory, chat, edits);
+    let muted = Style::new().fg(theme::MUTED);
     let mut sentence = Vec::new();
     if stats.sessions > 0 {
         sentence.push(Span::styled(plural(stats.sessions, "sesión", "sesiones"), Style::new().fg(theme::NEUTRAL)));

@@ -3838,3 +3838,39 @@ is not filled with estimates. How it could be recorded is a proposal waiting for
 (`odd/tasks/bandeja-riel-orbita.md`, T3).
 
 **Not yet.** Clicking an answer (keys only for now).
+
+## Riel · Órbita: the switch and the skeleton (`odd/tasks/bandeja-riel-orbita.md` T4; S7, S8, S14)
+
+**The switch (S7).** `/interfaz` says which interface is in use; `/interfaz riel` (also `orbita`) and `/interfaz clásica`
+change it and save the choice in `tui-settings.json` (`{"interface": "riel"}`, next to the theme, `tui/settings.rs`).
+Case, accents and blanks do not matter; an unknown word changes nothing and says which two there are. When the file
+cannot be written the change holds for this session and the chat says so. Without the key, or with a value that is not
+one of the two, the interface is the classic one. `tui/interface.rs` holds the choice (an atomic, per thread under
+test). The Bandeja (`!`) is the same in both.
+
+**The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
+under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 4 of
+air, the chat (80), 1, the right column (28), 1. Wider screens keep the chat at 80 and share what is left on both sides
+of it; from 120 down to 100 the right column goes and the quotas are one line over the chat; the chat is never narrower
+than 60 (it is 60 at 120 columns and 69 at 100). From the bottom: a margin row, the row of key hints, the input box (its
+text rows and two borders: the only box on the screen) and a row of air; the chat takes the rest of its column.
+
+The chat and the rail are drawn without borders, but `Panels::aether` and `Panels::radar` are given one cell larger on
+every side than what is drawn, as if they had one. Every hit-test that takes the inside of a panel's block (the chat's
+transcript, its buttons, the selection, the scroll, a click on the radar) therefore lands where the frame drew, through
+the same code as in the classic layout. `Panels::detail` is empty: the detail becomes a floating sheet (T5). `hud` is
+an empty rect at the top, which is how `layout::is_rail` tells this layout apart.
+
+**What is drawn (T4).** One sheet of night (`universe::NIGHT`, the chat's own colour), with no stars and no planet in the
+chat; the planet moves to the right column (T6). On the rail, «✦ AETHER» and the radar's rows; the filter, when there is
+one, on the row over them and «más» on the row under them. Over the chat, the engine at the left and, at the right, what
+the status bar says that is needed to operate (`hud::essentials`): PLAN or EDITA, the observer's chip when it is not live
+(with the stale-build warning) and Engram's when it is not available. Nothing is drawn there while all is well. The
+counts the bar showed (sessions, alerts, unread) are not drawn: the Bandeja and the rail say them. The input box is
+lavender while it takes the text and faint otherwise; under it are the key hints, quiet (the key a little brighter than
+its word, no caps, not clickable, as before). For now the quotas are the quota panel's own rows in the right column, or
+its first row on the line over the chat (T6 draws them as thin bars).
+
+**Not yet (later tramos).** The pixel wordmark, the rail's own rows (status mark, brand icon, subagent dots), hover and
+the floating detail (T5). The planet in its orbit and the quotas as bars (T6). The full-screen terminal (T7). The
+orbit's motion (T8). Live tests in the rail (T9).

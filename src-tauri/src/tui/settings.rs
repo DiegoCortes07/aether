@@ -63,6 +63,24 @@ pub(super) fn save_theme(name: &str) -> io::Result<()> {
     .map(drop)
 }
 
+/// The key of the interface in use (`tui::interface`, bandeja-riel-orbita S7): `{"interface": "riel"}`.
+const INTERFACE: &str = "interface";
+
+/// The saved interface's name, as it was written; `None` when there is no file, no root, no such key, or it is not text.
+pub(super) fn saved_interface() -> Option<String> {
+    let root = root()?;
+    read(&root.join(FILE)).get(INTERFACE).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Saves `name` as the interface (`/interfaz`), keeping every other key of the file. Fails, changing nothing, when there
+/// is no data root or the file cannot be written.
+pub(super) fn save_interface(name: &str) -> io::Result<()> {
+    update(|settings| {
+        settings.insert(INTERFACE.to_owned(), Value::String(name.to_owned()));
+    })
+    .map(drop)
+}
+
 /// The key of the planet's ornaments (planet-ornaments, `universe::Ornaments`): `{"planet": {"heart": true, "name": true}}`.
 const PLANET: &str = "planet";
 

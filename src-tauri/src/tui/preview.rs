@@ -395,6 +395,14 @@ fn inbox_answer_scene(answered: bool) -> String {
     sheet_html(140, 44, &board, &hud, &entries, Some(&screen))
 }
 
+/// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
+fn rail(scene: impl FnOnce() -> String) -> String {
+    super::interface::set(super::interface::Interface::Rail);
+    let page = scene();
+    super::interface::set(super::interface::Interface::Classic);
+    page
+}
+
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
@@ -443,6 +451,12 @@ fn write_the_preview_page() {
         ("88×30 · Bandeja a pantalla completa", inbox_scene(88, 30, 0, false)),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
+        ("140×44 · Riel · navegación (/interfaz riel)", rail(|| scene(140, 44, &State::default(), true))),
+        ("140×44 · Riel · escribiendo", rail(|| scene(140, 44, &typing, true))),
+        ("140×44 · Riel · sin observador (lo imprescindible de la barra, sobre el chat)", rail(|| scene(140, 44, &typing, false))),
+        ("110×40 · Riel · sin columna derecha: las cuotas en una línea sobre el chat", rail(|| scene(110, 40, &typing, true))),
+        ("96×40 · Riel · bajo 100 columnas: el layout estrecho de hoy", rail(|| scene(96, 40, &typing, true))),
+        ("140×44 · Riel · Bandeja", rail(|| inbox_scene(140, 44, 0, false))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

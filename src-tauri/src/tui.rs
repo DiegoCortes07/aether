@@ -24,6 +24,7 @@ mod finished;
 mod guard;
 mod help;
 mod inbox;
+mod interface;
 mod hud;
 mod keybar;
 mod keys;
@@ -133,6 +134,8 @@ pub(crate) fn run() -> i32 {
     theme::load_saved();
     // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
     universe::load_saved();
+    // The interface chosen last time (bandeja-riel-orbita S7): classic unless the settings file says «riel».
+    interface::load_saved();
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {
@@ -2906,7 +2909,6 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
         Screen::Panels(p) => {
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
-            render_hud(frame, hud, content, panel, p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
             let quota = match hud {
@@ -2920,42 +2922,17 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             let label = panel.and_then(Panel::engine_label);
             // A detail window on screen takes the navigation keys, so it takes the radar's halo too.
             let window = content.window_open();
-            for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
-                let halo = halo(title, state, window);
-                if title == "Radar" {
-                    render_radar(frame, area, content, halo);
-                    continue;
-                }
-                // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle
-                // a click is tested against. A project header keeps the summary rows below.
-                if let ("Detalle", Some(session)) = (title, &content.session) {
-                    detail::render(frame, area, session, &content.nav, halo);
-                    continue;
-                }
-                let block = match (title, label.as_deref()) {
-                    (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
-                    _ => theme::panel(title, halo),
-                };
-                let inner = block.inner(area);
-                if title == quota::TITLE {
-                    let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
-                    frame.render_widget(Paragraph::new(lines).block(block), area);
-                    continue;
-                }
-                if let (AETHER_TITLE, Some(panel)) = (title, panel) {
-                    frame.render_widget(block, area);
-                    chat::render(frame, inner, panel);
-                    continue;
-                }
-                let rows = panel_rows(title, content, usize::from(inner.height));
-                let paragraph = if rows.is_empty() {
-                    Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
-                } else {
-                    Paragraph::new(rows)
-                };
-                frame.render_widget(paragraph.block(block), area);
+            let bar = bar_for(state, window, picker.in_models());
+            if layout::is_rail(&p) {
+                // One sheet of night, the chat's (S8): no panel has a colour of its own.
+                frame.render_widget(Block::new().style(Style::new().bg(universe::NIGHT)), area);
+                render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
+                render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+            } else {
+                render_hud(frame, hud, content, panel, p.hud);
+                render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
+                render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), theme::SURFACE);
             }
-            render_input(frame, state, p.input, bar_for(state, window, picker.in_models()), panel.and_then(Panel::find_status));
             // The command preview floats over the lower part of the panels, right above the input bar (T21b).
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
@@ -2969,6 +2946,96 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             }
         }
     }
+}
+
+/// The classic screen's four panels (radar, quota panel, detail, AETHER), each in its rounded box.
+#[allow(clippy::too_many_arguments)]
+fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, window: bool) {
+    for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+        let halo = halo(title, state, window);
+        if title == "Radar" {
+            render_radar(frame, area, content, halo, true);
+            continue;
+        }
+        // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle a click
+        // is tested against. A project header keeps the summary rows below.
+        if let ("Detalle", Some(session)) = (title, &content.session) {
+            detail::render(frame, area, session, &content.nav, halo);
+            continue;
+        }
+        let block = match (title, label) {
+            (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
+            _ => theme::panel(title, halo),
+        };
+        let inner = block.inner(area);
+        if title == quota::TITLE {
+            let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+            continue;
+        }
+        if let (AETHER_TITLE, Some(panel)) = (title, panel) {
+            frame.render_widget(block, area);
+            chat::render(frame, inner, panel);
+            continue;
+        }
+        let rows = panel_rows(title, content, usize::from(inner.height));
+        let paragraph = if rows.is_empty() {
+            Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
+        } else {
+            Paragraph::new(rows)
+        };
+        frame.render_widget(paragraph.block(block), area);
+    }
+}
+
+/// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the
+/// brand and the radar's rows, unboxed), the chat in the centre with the engine over it and what the bar would say that
+/// is needed to operate at the right of that row (`hud::essentials`: only when something is not well, or PLAN/EDITA),
+/// the input box and the quiet key hints under it, and the quotas at the right (or one line over the chat). Every part
+/// is drawn inside the rects `layout::rail` gives, which every click is tested against.
+#[allow(clippy::too_many_arguments)]
+fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
+    let list = theme::block("Radar").inner(p.radar);
+    let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
+    let focus = state.focus == Focus::Input && state.modal.is_none();
+    let quiet = Style::new().fg(theme::MUTED);
+    // The brand, over the rail.
+    let brand = Line::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD));
+    frame.render_widget(Paragraph::new(brand), Rect::new(list.x, p.hud.y + 2, list.width, 1));
+    render_radar(frame, p.radar, content, theme::Halo::Idle, false);
+    // Over the chat: the engine at the left, what needs saying at the right.
+    let top = Rect::new(chat_area.x, p.aether.y, chat_area.width, 1);
+    if let Some(label) = label {
+        frame.render_widget(Paragraph::new(Line::styled(label.to_owned(), quiet)), top);
+    }
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
+    let essentials = hud::essentials(hud, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode));
+    if !essentials.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(essentials).right_aligned()), top);
+    }
+    if let Some(panel) = panel {
+        chat::render(frame, chat_area, panel);
+    }
+    // The input box, the only box on the screen: lavender while it takes the text.
+    let input_box = layout::input_box(p.input);
+    let border = if focus { theme::FOCUS } else { theme::FAINT };
+    frame.render_widget(Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(border)), input_box);
+    // The key hints under it, quiet: the key a little brighter than its word, no caps.
+    let hints_y = input_box.y + input_box.height;
+    if hints_y < frame.area().y + frame.area().height {
+        let mut spans = Vec::new();
+        for hint in bar {
+            if !spans.is_empty() {
+                spans.push(Span::raw("    "));
+            }
+            spans.push(Span::styled(hint.cap, Style::new().fg(theme::NEUTRAL)));
+            spans.push(Span::styled(format!(" {}", hint.word), Style::new().fg(theme::FAINT)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
+    }
+    // The quotas: the right column, or one line over the chat.
+    let lines = quota.lines(usize::from(p.quota.width), usize::from(p.quota.height));
+    frame.render_widget(Paragraph::new(lines), p.quota);
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
@@ -3149,7 +3216,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     if chat || state.modal.is_some() {
-        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status));
+        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status), theme::SURFACE);
     } else {
         // The terminal has the keys: the row is the badge and the terminal's key bar (S10).
         frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
@@ -3357,7 +3424,9 @@ fn radar_count(content: &Content) -> Option<String> {
 /// list of `roster.rs`, on the canvas like the panels beside it. The bottom border counts what is on the radar and,
 /// when the list is taller than the panel, says that there is more above or below. With nothing to show it says so,
 /// quietly: «sin lectura» with no board behind it, «sin sesiones activas» when the board lists none (S5).
-fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
+/// The radar in `area`: in its box (`bordered`), or, for the rail (bandeja-riel-orbita S8), its rows alone inside where
+/// the box would be, the filter on the row over them and «más» on the row under them, both at the right.
+fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo, bordered: bool) {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
     let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
@@ -3380,7 +3449,18 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
         let words = format!(" {FILTER_WORD} «{}» · {} de {} ", radar::clean(&filter.query, 24), filter.shown, filter.total);
         block = block.title(Line::from(Span::styled(words, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))).right_aligned());
     }
-    frame.render_widget(block, area);
+    if bordered {
+        frame.render_widget(block, area);
+    } else {
+        let quiet = Style::new().fg(theme::MUTED);
+        if let Some(filter) = &content.filter {
+            let words = format!("{FILTER_WORD} «{}» · {} de {}", radar::clean(&filter.query, 12), filter.shown, filter.total);
+            frame.render_widget(Paragraph::new(Line::styled(words, Style::new().fg(theme::CYAN)).right_aligned()), Rect::new(inner.x, area.y, inner.width, 1));
+        }
+        if let Some(more) = more {
+            frame.render_widget(Paragraph::new(Line::styled(more, quiet).right_aligned()), Rect::new(inner.x, area.y + area.height.saturating_sub(1), inner.width, 1));
+        }
+    }
     let buf = frame.buffer_mut();
     if let Some(header) = &content.header {
         buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
@@ -3510,8 +3590,8 @@ fn mode(state: &State) -> Span<'static> {
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
 /// The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal cursor is
 /// shown only while the input has focus, and the line scrolls so it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>) {
-    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, bg: ratatui::style::Color) {
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(bg)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));

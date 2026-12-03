@@ -176,6 +176,12 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> 
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Screen::TooSmall(area);
     }
+    // «Riel · Órbita» (bandeja-riel-orbita S8, S14), when it is the interface in use and the screen is wide enough.
+    if super::interface::rail() {
+        if let Some(panels) = rail(area, input_rows) {
+            return Screen::Panels(panels);
+        }
+    }
     let Rect { x, y, width, height } = area;
     let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - (MIN_HEIGHT - 1));
     let hud = Rect::new(x, y, width, HUD_ROWS);
@@ -221,6 +227,78 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> 
         )
     };
     Screen::Panels(Panels { hud, radar, quota, detail, aether, input })
+}
+
+/// From this width «Riel · Órbita» draws its own layout; under it, the classic narrow one (S14).
+pub(crate) const RAIL_FROM: u16 = 100;
+/// From this width the right column (the planet and the quotas) is on screen; under it the quotas are one line over
+/// the chat (S14).
+pub(crate) const RIGHT_FROM: u16 = 120;
+/// The rail's width, inside its margins (S8).
+pub(crate) const RAIL_W: u16 = 24;
+/// The right column's width (S8).
+pub(crate) const RIGHT_W: u16 = 28;
+/// The chat's width at most (S8); the layout never gives it fewer than `CHAT_MIN` (S14).
+pub(crate) const CHAT_MAX: u16 = 80;
+pub(crate) const CHAT_MIN: u16 = 60;
+/// The fewest rows the rail layout is drawn in; under it, the classic one.
+const RAIL_MIN_HEIGHT: u16 = 16;
+/// Rows from the top to the rail's list: a margin, the three rows of the pixel wordmark and a row of air.
+const RAIL_TOP: u16 = 5;
+
+/// Whether `p` is the rail layout's (it has no HUD row: the screen is one sheet, S8).
+pub(crate) fn is_rail(p: &Panels) -> bool {
+    p.hud.height == 0
+}
+
+/// «Riel · Órbita» (bandeja-riel-orbita S8, S14) for `area`, `None` under `RAIL_FROM` columns or `RAIL_MIN_HEIGHT`
+/// rows. One sheet with no HUD row (`hud` is empty at the top, so `modal_body` starts at the top): left, the rail
+/// (`RAIL_W`); in the centre the chat, `CHAT_MAX` at most and never under `CHAT_MIN`, its input box under it (the only
+/// box on the screen) and a row of quiet hints under that; right, from `RIGHT_FROM`, a column of `RIGHT_W` (the planet
+/// and the quotas), and under it one line over the chat for the quotas instead.
+///
+/// The chat and the rail are drawn without borders, but `aether` and `radar` are given one cell larger on every side
+/// than what is drawn, as if they had one: every hit-test that takes the inside of the panel's block (the chat's
+/// transcript, its buttons, the selection, a click on the radar) lands where the frame drew. `quota` is the right
+/// column, or the quota line, as drawn; `detail` is empty (the detail is a floating sheet); `input` is the text row(s)
+/// inside the box. No two rects overlap.
+pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
+    let Rect { x, y, width, height } = area;
+    if width < RAIL_FROM || height < RAIL_MIN_HEIGHT {
+        return None;
+    }
+    let right = width >= RIGHT_FROM;
+    // Left margin 2, the rail, 4 of air, the chat, then 1, the right column and 1 (or 1 when there is none).
+    let fixed = 2 + RAIL_W + 4 + if right { 1 + RIGHT_W + 1 } else { 1 };
+    let chat_w = (width - fixed).min(CHAT_MAX);
+    debug_assert!(chat_w >= CHAT_MIN, "{width} columns leave the chat {chat_w}");
+    let spare = width - fixed - chat_w;
+    let chat_x = x + 2 + RAIL_W + 4 + spare / 2;
+    // From the bottom: a margin row, the hints, the input box (its text rows and two borders), a row of air.
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - RAIL_MIN_HEIGHT + 1);
+    let hints_y = y + height - 2;
+    let box_y = hints_y - rows - 2;
+    let top = if right { y + 2 } else { y + 3 };
+    let chat = Rect::new(chat_x, top, chat_w, box_y - 1 - top);
+    let quota = if right {
+        Rect::new(x + width - 1 - RIGHT_W, y + 1, RIGHT_W, hints_y - y - 1)
+    } else {
+        Rect::new(chat_x, y + 1, chat_w, 1)
+    };
+    let list = Rect::new(x + 2, y + RAIL_TOP, RAIL_W, hints_y - y - RAIL_TOP);
+    Some(Panels {
+        hud: Rect::new(x, y, width, 0),
+        radar: Rect::new(list.x - 1, list.y - 1, list.width + 2, list.height + 2),
+        quota,
+        detail: Rect::default(),
+        aether: Rect::new(chat.x - 1, chat.y - 1, chat.width + 2, chat.height + 2),
+        input: Rect::new(chat_x + 2, box_y + 1, chat_w.saturating_sub(4), rows),
+    })
+}
+
+/// The input box around the rail layout's `input` rows: a border and a cell of air on each side.
+pub(crate) fn input_box(input: Rect) -> Rect {
+    Rect::new(input.x.saturating_sub(2), input.y.saturating_sub(1), input.width + 4, input.height + 2)
 }
 
 /// The screen while a hosted terminal is attached (terminal-manager S9): the HUD on top, the pane where the radar, the

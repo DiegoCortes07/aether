@@ -6730,3 +6730,27 @@ fn a_paste_with_no_system_clipboard_says_so_and_any_other_failure_keeps_its_word
     assert_eq!(paste_failed(&io::Error::other("tool")), PASTE_FAILED);
     assert_eq!(paste_failed(&io::Error::new(io::ErrorKind::TimedOut, "slow")), PASTE_FAILED);
 }
+
+/// bandeja-riel-orbita S7, S8: «/interfaz riel» draws one sheet with no boxes but the input's: no status bar, the brand
+/// over the rail, and what the bar said that is needed to operate (here: no observer) over the chat; under 100 columns,
+/// and with the classic interface, the screen is the one of today.
+#[test]
+fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_observers_state_over_the_chat() {
+    let classic = screen(&drawn(140, 44, &State::default()));
+    interface::set(interface::Interface::Rail);
+    let rail = screen(&drawn(140, 44, &State::default()));
+    let narrow = screen(&drawn(96, 40, &State::default()));
+    interface::set(interface::Interface::Classic);
+    let rows: Vec<&str> = rail.lines().collect();
+    assert_eq!(rail.matches('╭').count(), 1, "one box, the input's: {rail}");
+    assert!(rows[39].contains('╭') && rows[41].contains('╰'), "the input box sits over the hints: {rail}");
+    assert!(rows[2].starts_with("  ✦ AETHER"), "the brand over the rail: {rail}");
+    assert!(!rail.contains(crate::version::VERSION), "no status bar: {rail}");
+    assert!(rows[1].contains("Observador") && rows[1].contains("sin señal"), "the observer's state stays in sight: {rail}");
+    assert!(rows[42].contains("i escribir"), "the key hints under the box: {:?}", rows[42]);
+    for screen in [&classic, &narrow] {
+        let hud = screen.lines().next().unwrap();
+        assert!(hud.starts_with(" ✦ AETHER │  Observador"), "{screen}");
+    }
+    assert_eq!(classic, screen(&drawn(140, 44, &State::default())), "switching back draws today's screen again");
+}

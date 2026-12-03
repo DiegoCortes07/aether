@@ -57,7 +57,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 62] = [
+pub(crate) const COMMANDS: [Command; 63] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -120,6 +120,7 @@ pub(crate) const COMMANDS: [Command; 62] = [
     Command { name: "tools", usage: "/tools", about: "muestra las herramientas registradas en el turno actual (con /edits on)", takes_args: false },
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
+    Command { name: "interfaz", usage: "/interfaz [riel|clásica]", about: "cambia entre la interfaz clásica y Riel · Órbita (se guarda)", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
     Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
@@ -239,6 +240,12 @@ impl Preview {
                 let ornaments = super::universe::ornaments();
                 for (word, on) in [("corazón", ornaments.heart), ("nombre", ornaments.name)] {
                     add(word.to_owned(), if on { "encendido: lo apaga" } else { "apagado: lo enciende" }.to_owned());
+                }
+            }
+            "interfaz" => {
+                let current = super::interface::current();
+                for (word, which) in [("riel", super::interface::Interface::Rail), ("clásica", super::interface::Interface::Classic)] {
+                    add(word.to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
                 }
             }
             "profile" => for (name, active) in &context.profiles {

@@ -666,6 +666,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "status" => self.status_command(arg, session),
             "theme" => self.note = Some(theme_note(arg)),
             "planet" => self.note = Some(planet_note(arg)),
+            "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "tools" => self.tools_command(arg),
