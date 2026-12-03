@@ -6766,3 +6766,18 @@ fn the_peek_wraps_between_words_and_cuts_only_a_word_longer_than_its_row() {
     assert_eq!(peek_wrap("«Lancé dos subagentes: uno busca el cálculo»", 22), ["«Lancé dos subagentes:", "uno busca el cálculo»"]);
     assert_eq!(peek_wrap("a abcdefghij", 4), ["a", "abcd", "efgh", "ij"]);
 }
+
+/// bandeja-riel-orbita S11: «Terminal: pantalla completa con una fila de pestañas». With «Riel · Órbita», `o` on a
+/// hosted terminal opens it over the whole screen: no HUD row and no input under it, one row of tabs (with the way back
+/// at its right), the child's screen under it with no border, and the host terminal sized to all of it.
+#[test]
+fn with_the_rail_o_opens_the_hosted_terminal_full_screen_under_one_row_of_tabs() {
+    interface::set(interface::Interface::Rail);
+    let (frame, host) = attached_run(vec![]);
+    interface::set(interface::Interface::Classic);
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[0].contains("1:") && rows[0].trim_end().ends_with("✦ AETHER"), "{frame}");
+    assert!(rows[1].starts_with("snapshot-line"), "no HUD row and no border: {frame}");
+    assert!(!frame.contains('╭') && !frame.contains("INPUT") && !frame.contains(crate::version::VERSION), "{frame}");
+    assert!(host.ops().iter().any(|op| op == "resize"), "{:?}", host.ops());
+}

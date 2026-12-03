@@ -152,24 +152,30 @@ fn typed(key: KeyEvent) -> Option<char> {
 /// The rows of the pane area: the tab strip on top, the status bar at the bottom, the panes between.
 const CHROME_ROWS: u16 = 2;
 
-/// The frames of `count` panes side by side in the pane `area` (between its tab strip and its status bar).
-fn frames(area: Rect, count: usize) -> Vec<Rect> {
-    let body = Rect::new(area.x, area.y.saturating_add(1), area.width, area.height.saturating_sub(CHROME_ROWS));
+/// The frames of `count` panes side by side in the pane `area` (between its tab strip and its status bar). `bare`
+/// (bandeja-riel-orbita S11, `Attached::bare`): under the tab strip alone, with no border and a column between two.
+fn frames(area: Rect, count: usize, bare: bool) -> Vec<Rect> {
+    let chrome = if bare { 1 } else { CHROME_ROWS };
+    let body = Rect::new(area.x, area.y.saturating_add(1), area.width, area.height.saturating_sub(chrome));
     if count < 2 {
         return vec![body];
+    }
+    if bare {
+        let left = body.width.saturating_sub(1) / 2;
+        return vec![Rect::new(body.x, body.y, left, body.height), Rect::new(body.x + left + 1, body.y, body.width.saturating_sub(left + 1), body.height)];
     }
     let left = body.width / 2;
     vec![Rect::new(body.x, body.y, left, body.height), Rect::new(body.x + left, body.y, body.width - left, body.height)]
 }
 
-/// The cells of the child's screen inside a pane's frame (its border taken off).
-fn inside(frame: Rect) -> Rect {
-    frame.inner(Margin::new(1, 1))
+/// The cells of the child's screen inside a pane's frame (its border taken off; a `bare` frame has none).
+fn inside(frame: Rect, bare: bool) -> Rect {
+    if bare { frame } else { frame.inner(Margin::new(1, 1)) }
 }
 
 /// The size the pane at `index` of `count` panes in `area` gives its terminal (columns, rows).
-fn screen_at(area: Rect, count: usize, index: usize) -> (u16, u16) {
-    let inner = inside(frames(area, count)[index]);
+fn screen_at(area: Rect, count: usize, index: usize, bare: bool) -> (u16, u16) {
+    let inner = inside(frames(area, count, bare)[index], bare);
     (inner.width, inner.height)
 }
 
@@ -198,11 +204,20 @@ impl Attached {
     /// Attaches `session` into a pane of `area` (the pane area of the attached layout, empty when the screen has no room
     /// for that layout).
     pub(crate) fn open(session: &SessionInfo, area: Rect, config: ClientConfig) -> Self {
-        let pane = attach(session, screen_at(area, 1, 0), config.clone());
+        // «Riel · Órbita» opens a terminal full screen (bandeja-riel-orbita S11).
+        let rail = super::super::interface::rail();
+        let pane = attach(session, screen_at(area, 1, 0, rail), config.clone());
         Self {
-            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: false, hint: None, hint_expires: None, prefix: false,
+            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: rail, hint: None, hint_expires: None, prefix: false,
             history_mode: false, search: None, query: None, config, leaving: Vec::new(), area, aliases: Default::default(),
         }
+    }
+
+    /// Whether the view is drawn bare (bandeja-riel-orbita S11): «Riel · Órbita» with the pane zoomed, the terminal
+    /// takes the whole screen under one row of tabs, with no border and no status bar (what the status bar says that
+    /// one needs is at the right of the tabs, `tail`).
+    pub(crate) fn bare(&self) -> bool {
+        self.zoom && super::super::interface::rail()
     }
 
     /// The terminal the keys go to.
@@ -217,9 +232,12 @@ impl Attached {
         self.prefix = false;
     }
 
-    /// The focused pane takes the keys again.
+    /// The focused pane takes the keys again; with «Riel · Órbita» it is full screen again (bandeja-riel-orbita S11).
     pub(crate) fn focus_terminal(&mut self) {
         self.focus = Focus::Terminal;
+        if super::super::interface::rail() {
+            self.zoom = true;
+        }
     }
 
     /// A mouse event at screen cells. Over a pane's cells: a child that asked for the mouse gets it at its own cells
@@ -227,7 +245,8 @@ impl Attached {
     /// its cells and a right click pastes. A press also gives that pane the keys. Anywhere else it is the loop's.
     pub(crate) fn mouse(&mut self, event: MouseEvent) -> Pointer {
         let at = ratatui::layout::Position::new(event.column, event.row);
-        let found = frames(self.area, self.panes.len()).into_iter().map(inside).enumerate().find(|(_, inner)| inner.contains(at));
+        let bare = self.bare();
+        let found = frames(self.area, self.panes.len(), bare).into_iter().map(|frame| inside(frame, bare)).enumerate().find(|(_, inner)| inner.contains(at));
         let Some((index, inner)) = found else { return Pointer::Pass };
         let press = matches!(event.kind, MouseEventKind::Down(_));
         let moved = press && (index != self.focused || self.focus != Focus::Terminal);
@@ -533,7 +552,7 @@ impl Attached {
     fn cycle(&mut self, step: isize, hosted: &[SessionInfo]) -> Outcome {
         let Some(next) = self.neighbour(step, hosted) else { return self.say(NO_OTHER) };
         // The size of the focused pane's frame in the last frame: none on a screen without room for it.
-        let pane = attach(&next, screen_at(self.area, self.panes.len(), self.focused), self.config.clone());
+        let pane = attach(&next, screen_at(self.area, self.panes.len(), self.focused, self.bare()), self.config.clone());
         let old = std::mem::replace(&mut self.panes[self.focused], pane);
         self.leaving.extend(old.detach());
         Outcome::Redraw
@@ -546,7 +565,7 @@ impl Attached {
         }
         let Some(next) = self.neighbour(1, hosted) else { return self.say(NO_OTHER) };
         // The right half of the last frame; the next frame fits the left pane to its half.
-        self.panes.push(attach(&next, screen_at(self.area, 2, 1), self.config.clone()));
+        self.panes.push(attach(&next, screen_at(self.area, 2, 1, self.bare()), self.config.clone()));
         self.focused = 1;
         Outcome::Redraw
     }
@@ -556,17 +575,45 @@ impl Attached {
     /// and says `TOO_SMALL`. While the terminal has the focus the cursor is the child's.
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, hosted: &[SessionInfo]) {
         self.area = area;
+        let bare = self.bare();
         if area.height <= CHROME_ROWS + 2 || area.width < 4 {
             frame.render_widget(too_small(), area);
             return;
         }
-        frame.render_widget(Paragraph::new(self.tabs(hosted)).style(Style::new().bg(theme::SURFACE)), Rect::new(area.x, area.y, area.width, 1));
+        let strip = Rect::new(area.x, area.y, area.width, 1);
+        let tabs = self.tabs(hosted);
+        let tabs_width = u16::try_from(tabs.width()).unwrap_or(u16::MAX);
+        frame.render_widget(Paragraph::new(tabs).style(Style::new().bg(theme::SURFACE)), strip);
+        if bare {
+            // At the right of the tabs, in the room they leave: what the status bar would say that one needs, then the
+            // way back to AETHER's mark, which is the first to go; what still does not fit is cut at its end.
+            let room = area.width.saturating_sub(tabs_width + 1);
+            let tail = self.tail();
+            let mut marked = tail.clone();
+            marked.extend([Span::raw("   "), Span::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)), Span::raw(" ")]);
+            let line = [Line::from(marked), Line::from(tail)].into_iter().find(|line| line.width() <= usize::from(room)).unwrap_or_else(|| Line::from(self.tail()));
+            let width = u16::try_from(line.width()).unwrap_or(u16::MAX).min(room);
+            if width > 0 {
+                frame.render_widget(Paragraph::new(line).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), Rect::new(area.x + area.width - width, area.y, width, 1));
+            }
+        }
         let count = self.panes.len();
-        for (i, outer) in frames(area, count).into_iter().enumerate() {
-            let inner = inside(outer);
+        let outers = frames(area, count, bare);
+        if bare && count == 2 {
+            let x = outers[0].x + outers[0].width;
+            for y in outers[0].y..outers[0].y + outers[0].height {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                    cell.set_symbol("│").set_style(Style::new().fg(theme::FAINT));
+                }
+            }
+        }
+        for (i, outer) in outers.into_iter().enumerate() {
+            let inner = inside(outer, bare);
             let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
             let pane = &mut self.panes[i];
-            frame.render_widget(theme::panel(&pane.program, halo), outer);
+            if !bare {
+                frame.render_widget(theme::panel(&pane.program, halo), outer);
+            }
             if !roomy((inner.width, inner.height)) {
                 frame.render_widget(too_small(), inner);
                 continue;
@@ -584,8 +631,50 @@ impl Attached {
                 frame.set_cursor_position(position);
             }
         }
-        let bar = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-        frame.render_widget(Paragraph::new(self.status()).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), bar);
+        if !bare {
+            let bar = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+            frame.render_widget(Paragraph::new(self.status()).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), bar);
+        }
+    }
+
+    /// What the status bar says that one needs while the view is bare (`bare`, bandeja-riel-orbita S11): the state
+    /// when the terminal is not «vivo», the history it shows, the history mode, then the armed prefix, the search being
+    /// typed, a hint or a problem, or the way out. The name and where the keys go are the tabs'.
+    pub(crate) fn tail(&self) -> Vec<Span<'static>> {
+        let pane = self.current();
+        let term = pane.term();
+        let muted = Style::new().fg(theme::MUTED);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut part = |span: Span<'static>| {
+            if !spans.is_empty() {
+                spans.push(theme::divider());
+            }
+            spans.push(span);
+        };
+        match (term.exit, &term.problem) {
+            (Some(code), _) => part(Span::styled(ended(code), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD))),
+            (None, Some(_)) => part(Span::styled("desconectada", Style::new().fg(theme::RUBY).add_modifier(Modifier::BOLD))),
+            (None, None) => {}
+        }
+        if pane.scroll > 0 {
+            part(Span::styled(format!("historial −{}", pane.scroll), Style::new().fg(theme::AMBER)));
+        }
+        if self.history_mode {
+            part(Span::styled("modo historial", Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)));
+        }
+        if self.prefix {
+            part(Span::styled(PREFIX_ARMED, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)));
+        } else if let Some(search) = &self.search {
+            part(Span::styled(format!("buscar: {search}▏ (Enter busca, Esc cancela)"), Style::new().fg(theme::CYAN)));
+        } else {
+            match self.hint.as_deref().or(term.problem.as_deref()).or(term.notice()) {
+                Some(hint) => part(Span::styled(hint.to_owned(), Style::new().fg(theme::AMBER))),
+                None if self.history_mode => part(Span::styled(HISTORY_HELP, muted)),
+                None if self.focus == Focus::Chat => part(Span::styled(WAY_OUT_OF_CHAT, muted)),
+                None => part(Span::styled(WAY_OUT, muted)),
+            }
+        }
+        spans
     }
 
     /// The tab strip: every terminal of `hosted` (the ones one can switch to) by its number and its short name (the name

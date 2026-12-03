@@ -1439,7 +1439,8 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let size = terminal.size().map_err(io::Error::other)?;
-    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, false).map_or(Rect::default(), |l| l.pane);
+    // «Riel · Órbita» opens it zoomed, full screen (bandeja-riel-orbita S11): the pane it is first sized for.
+    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, interface::rail()).map_or(Rect::default(), |l| l.pane);
     if let Some(old) = attached.replace(terminal_view::Attached::open(target, area, host.clone())) {
         leaving.extend(old.close());
     }

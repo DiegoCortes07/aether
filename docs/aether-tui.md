@@ -3933,3 +3933,19 @@ moves; the agents' moons and their motion are T8's.
 **Under 120 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
 icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
 left out of that line. It is cut from the left when it does not fit.
+
+## Riel · Órbita: the terminal full screen (`odd/tasks/bandeja-riel-orbita.md` T7; S11)
+
+With «Riel · Órbita», `o` opens a hosted terminal zoomed (`Attached::bare`). It takes the whole screen: no status row of
+AETHER, no input row, no border around the child.
+- **The tabs.** The top row holds the tabs, numbered as `Ctrl+N` reaches them, the focused one lit.
+- **Right of the tabs.** Only what the terminal's status bar said that one needs: «finalizado (código N)» or
+  «desconectada» when it is not alive, the history being read back, the history mode, the armed `Ctrl+B` prefix, the
+  search being typed, a hint, or else the way out (`Ctrl+B prefijo · Ctrl+] volver`). Then `✦ AETHER`, the first to go
+  when the row is short. The name, `t-<id>` and «foco» are the tabs'.
+- **The child's size.** It is sized to every row under the tabs.
+- **Two panes.** `Ctrl+B %` puts the two side by side with a faint column between them.
+
+The keys are today's. `Ctrl+B z` unzooms: the classic attached view comes back, with the chat beside it, its frame and its
+status bar. `Ctrl+B c` (the chat) unzooms too, and the terminal is full screen again once it takes the keys back. Mouse selection, the wheel and the child's own mouse work over the bare
+pane as over the framed one: they use the pane's cells.

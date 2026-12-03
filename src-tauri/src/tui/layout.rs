@@ -246,9 +246,10 @@ const RAIL_MIN_HEIGHT: u16 = 16;
 /// Rows from the top to the rail's list: a margin, the three rows of the pixel wordmark and a row of air.
 const RAIL_TOP: u16 = 5;
 
-/// Whether `p` is the rail layout's (it has no HUD row: the screen is one sheet, S8).
+/// Whether `p` is the rail layout's (it has no HUD row: the screen is one sheet, S8). A terminal full screen has no HUD
+/// row either (S11), but no rail.
 pub(crate) fn is_rail(p: &Panels) -> bool {
-    p.hud.height == 0
+    p.hud.height == 0 && !p.radar.is_empty()
 }
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8, S14) for `area`, `None` under `RAIL_FROM` columns or `RAIL_MIN_HEIGHT`
@@ -345,6 +346,11 @@ pub(crate) fn attached(area: Rect, input_rows: u16, zoom: bool) -> Option<Attach
     }
     let Rect { x, y, width, height } = area;
     let hud = Rect::new(x, y, width, HUD_ROWS);
+    // «Riel · Órbita» (bandeja-riel-orbita S11): a zoomed terminal takes the whole screen, its one row of tabs on top;
+    // no HUD row and no input row (the chat's input comes back with the chat, which unzooms).
+    if zoom && super::interface::rail() {
+        return Some(Attached { hud: Rect::new(x, y, width, 0), pane: area, aether: Rect::default(), input: Rect::new(x, y + height - 1, width, 0) });
+    }
     let (by, bh) = (y + HUD_ROWS, height - HUD_ROWS);
     if zoom {
         return Some(Attached { hud, pane: Rect::new(x, by, width, bh - 1), aether: Rect::default(), input: Rect::new(x, by + bh - 1, width, 1) });

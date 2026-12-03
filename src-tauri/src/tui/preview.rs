@@ -395,6 +395,31 @@ fn inbox_answer_scene(answered: bool) -> String {
     sheet_html(140, 44, &board, &hud, &entries, Some(&screen))
 }
 
+/// What the sample Claude Code terminal shows when it is opened.
+const CLAUDE_SCREEN: &[u8] = "\x1b[38;5;209m✻\x1b[0m \x1b[1mWelcome to Claude Code\x1b[0m\r\n\r\n\
+    \x1b[2m> \x1b[0mcorre los tests y arregla lo que falle\r\n\r\n\
+    \x1b[32m●\x1b[0m Bash(npm test)\r\n  \x1b[2m⎿  388 passing\x1b[0m\r\n\r\n\
+    \x1b[32m●\x1b[0m Todos los tests pasan; no hubo nada que arreglar.\r\n\r\n\
+    \x1b[2m╭───\x1b[0m\r\n\x1b[2m│\x1b[0m > "
+    .as_bytes();
+
+/// A hosted terminal opened with «Riel · Órbita» (bandeja-riel-orbita S11): full screen under one row of tabs.
+fn terminal_scene(w: u16, h: u16) -> String {
+    use super::terminal_view::{test_session, Attached, FakeHost};
+    let sessions = vec![test_session("t1", "claude", true), test_session("t2", "codex", true), test_session("t3", "opencode", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", CLAUDE_SCREEN)]);
+    let mut board = Board::default();
+    board.sync_hosted(sessions.clone(), NOW);
+    let mut view = Attached::open(&sessions[0], Rect::new(0, 0, w, h), host.config());
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("388 passing")), "{:?}", host.ops());
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| super::render_attached(f, &State::default(), None, &board, &Picker::default(), None, &mut view)).unwrap();
+    for worker in view.close() {
+        worker.join().unwrap();
+    }
+    html(terminal.backend().buffer())
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -461,6 +486,7 @@ fn write_the_preview_page() {
         ("140×44 · Riel · de pie en un subagente (la lista se abre)", rail(|| detail_scene(140, 44, &State::default(), "g", &[]))),
         ("140×44 · Riel · detalle flotante (0)", rail(|| detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Session)]))),
         ("140×44 · Riel · detalle flotante · Subagentes (1)", rail(|| detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents)]))),
+        ("140×44 · Riel · terminal a pantalla completa: una fila de pestañas", rail(|| terminal_scene(140, 44))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\
