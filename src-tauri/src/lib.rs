@@ -2,6 +2,7 @@ pub mod agent_digest;
 pub mod agent_feed;
 pub mod adapters;
 pub mod aether;
+pub(crate) mod live_test;
 pub mod away;
 pub mod assistant;
 pub mod assistant_agy;
@@ -171,3 +172,6 @@ mod tests {
         assert_eq!(linked_session_ids(&list), vec!["s1".to_string(), "s2".to_string()]);
     }
 }
+
+/// Run the isolated interactive target used by supervised local tests.
+pub fn run_live_test_target() -> i32 { tui::run_live_test_target() }

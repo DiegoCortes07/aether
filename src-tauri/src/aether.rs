@@ -29,6 +29,8 @@ use workspace::Runner;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
+mod live_test_tools;
+mod live_test_handoff;
 mod deferred_integrate;
 pub mod protocol;
 mod first_task;
@@ -263,6 +265,8 @@ enum Op {
     Edit(Box<EditOp>),
     /// Bounded verification command (`run_command`).
     Run(Box<RunOp>),
+    /// One approved, bounded plan for an isolated TUI or loopback web target.
+    LiveTest(Box<crate::live_test::Plan>),
 }
 
 impl Op {
@@ -287,6 +291,7 @@ impl Op {
             Op::DeliverMission(_) => "aether_deliver_mission",
             Op::Edit(_) => "aether_edit",
             Op::Run(_) => "aether_run",
+            Op::LiveTest(_) => live_test_tools::AUDIT,
         }
     }
     fn target(&self) -> String {
@@ -309,6 +314,7 @@ impl Op {
             Op::DeliverMission(d) => d.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
             Op::Run(r) => clean(&r.command, 200),
+            Op::LiveTest(_) => "local live test".into(),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
@@ -787,6 +793,7 @@ Tools:
 {\"tool\":\"hidden_agents\",\"args\":{}}   (solo lectura: agentes ocultos o borrados y cuándo)
 {\"tool\":\"delete_agent\",\"args\":{\"session\":\"session id | t-... | mission id or slug\"}}   (olvida lo guardado por Radar y detiene su terminal si es interno; no borra archivos de otras herramientas; Radar pide confirmación)
 {\"tool\":\"terminal_agents\",\"args\":{\"target\":\"optional: t-..., terminal id, mission id or slug\",\"lines\":40}}   (read-only: every agent of the terminal host with program, folder, alive or exit code, linked session and mission; with target also the last lines of its output, masked and untrusted)
+{\"tool\":\"live_test_status\",\"args\":{}} (schema)
 {\"tool\":\"project_card\",\"args\":{\"path\":\"absolute path of a project under a working root or seen in sessions\"}}
 {\"tool\":\"list_projects\",\"args\":{}}
 {\"tool\":\"scan_projects\",\"args\":{\"base\":\"explicit absolute base under a working root\"}}
@@ -822,12 +829,12 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 32] = [
+const READ_ONLY_TOOLS: [&str; 33] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
-    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations",
+    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", live_test_tools::STATUS_TOOL,
 ];
 
 /// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
@@ -1322,6 +1329,7 @@ fn op_summary(op: &Op) -> String {
             clean(&e.rel_path.to_string_lossy(), 200),
             e.changed_lines
         ),
+        Op::LiveTest(_) => "iniciar en segundo plano la prueba local del plan que se muestra".into(),
         Op::Run(r) => format!(
             "ejecutar «{}» en {}",
             clean(&r.command, 200),
@@ -1335,6 +1343,7 @@ fn op_details(op: &Op) -> String {
     match op {
         Op::MergeMission(m) => m.details(),
         Op::ResolveMission(r) => r.details(),
+        Op::LiveTest(plan) => format!(":\n{}", plan.description()),
         Op::Run(r) => format!(
             "\nComando: {}\nCarpeta: {}",
             clean(&r.command, 200),
@@ -1361,6 +1370,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ResolveConflicts(r) => r.parts(),
         Op::ResolveMission(r) => r.parts(),
         Op::ScheduleIntegration(s) => s.confirm_parts(),
+        Op::LiveTest(plan) => live_test_tools::approval_parts(plan),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -1940,6 +1950,7 @@ impl Aether {
                 let save = matches!(&pending, Pending::Op { op: Op::MemorySave { .. }, .. });
                 let autonomy_op = matches!(&pending, Pending::Op { op: Op::Edit(_) | Op::Run(_), .. });
                 let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
+                let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -1950,6 +1961,8 @@ impl Aether {
                     "Por seguridad, guardar memoria requiere confirmación con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if autonomy_op {
                     "Por seguridad, editar archivos o ejecutar comprobaciones solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if live_test {
+                    "Para iniciar la prueba local, confirma el plan con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if delivery {
                     "Por seguridad, reenviar la tarea de una misión solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if typed {
@@ -2100,7 +2113,7 @@ impl Aether {
                 Ok(msg) => {
                     if matches!(op, Op::Edit(_)) {
                         format!("Hecho. {msg}\n\nEstado: sin verificar")
-                    } else if matches!(op, Op::Run(_)) {
+                    } else if matches!(op, Op::Run(_) | Op::LiveTest(_)) {
                         msg
                     } else {
                         format!("Hecho. {msg}")
@@ -2321,7 +2334,8 @@ impl Aether {
                 String::new()
             };
             let depth = if deep && !last { DEPTH_NOTE } else { "" };
-            let suffix = format!("{cut}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let live_test = live_test_tools::prompt_for(user);
+            let suffix = format!("{cut}{live_test}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
             );
@@ -2658,6 +2672,9 @@ impl Aether {
         // Plan mode (S14): a call that is not read-only is refused before any of its gates, its question or its audit row.
         if self.plan.load(Ordering::SeqCst) && !READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
             return self.refuse_before_dispatch(&call.tool, PLAN_REFUSAL);
+        }
+        if call.tool == "live_test_note" && !user.contains(call.text("text").trim()) {
+            return self.refuse_before_dispatch("live_test_note", "la observación debe citar las palabras del usuario de este turno");
         }
         if delegation_only.is_some_and(|expected| {
             call.tool != "dispatch_mission" || call.flag("no_task")
@@ -3149,6 +3166,7 @@ impl Aether {
         match name {
             "edit_file" => Some("edit_file"),
             "run_command" => Some("run_command"),
+            live_test_tools::PLAN_TOOL => Some(live_test_tools::PLAN_TOOL),
             _ => RULES.lines().filter_map(|line| line.strip_prefix("{\"tool\":\"")?.split_once('"').map(|(tool, _)| tool)).find(|tool| *tool == name),
         }
     }
@@ -3163,6 +3181,11 @@ impl Aether {
     }
 
     fn run_tool_recorded(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>) -> ToolOutcome {
+        let bound;
+        let call = if matches!(call.tool.as_str(), "recommend_agent" | "dispatch_mission" | "start_agent") && call.args.get("live_run_id").is_some() {
+            bound = match self.bind_live_brief(call) { Ok(call) => call, Err(why) => return self.refuse(&call.tool, &why) };
+            &bound
+        } else { call };
         let mut observed_ok = None;
         let outcome = match call.tool.as_str() {
             "session_list" | "session_read" | "source_coverage" => {
@@ -3214,6 +3237,9 @@ impl Aether {
             "message_agent" => self.message_agent(call),
             "stop_agent" => self.stop_agent(call),
             "terminal_agents" => self.terminal_agents(call, budget),
+            live_test_tools::PLAN_TOOL => self.live_test_plan(call),
+            live_test_tools::STATUS_TOOL => self.live_test_status(call, budget),
+            "live_test_note" => self.live_test_note(call),
             "start_agent" => self.start_agent(call),
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => self.dispatch_mission(call),
@@ -3500,7 +3526,7 @@ impl Aether {
             };
         }
         match task {
-            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask),
+            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask || call.args.get("live_run_id").is_some()),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }
     }
@@ -3906,6 +3932,9 @@ impl Aether {
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
     /// Returns the log and the row's id for the caller to update when the operation ends.
     fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
+        if matches!(op, Op::LiveTest(_)) && (!approved || self.stop.load(Ordering::SeqCst) || self.plan_mode()) {
+            return Err("La prueba local requiere una confirmación escrita y vigente, fuera del modo plan.".into());
+        }
         if matches!(op, Op::MemorySave { .. }) && (!approved || self.stop.load(Ordering::SeqCst)) {
             return Err("Guardado cancelado; requiere confirmación escrita vigente.".into());
         }
@@ -4033,6 +4062,7 @@ impl Aether {
                 result
             }
             Op::Run(r) => self.run_command_op(r, duration),
+            Op::LiveTest(plan) => self.start_live_test(plan),
         }
     }
 
@@ -5236,3 +5266,7 @@ enum ToolOutcome {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "aether/tests/live_test_tools.rs"]
+mod live_test_tools_tests;

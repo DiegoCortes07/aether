@@ -101,6 +101,7 @@ impl Sources {
             },
             "session_list" => ("Aether", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Aether", "capacidades/cobertura; no actividad nueva consultada"),
+            super::live_test_tools::STATUS_TOOL => ("Aether", if v["state"] == "idle" { "sin prueba registrada" } else { "bitácora de pasos y notas; no incluye pantallas ni contenido bruto" }),
             "session_read" => {
                 let source = v["foundIn"].as_str().or(v["source"].as_str()).unwrap_or("pi");
                 let source = if matches!(source,"pi"|"claude"|"codex"|"agy"|"opencode") { source } else { "sin identificar" };

@@ -31,6 +31,10 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 | `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
 | `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on, when `/edits` is active a concise autonomy line (tier, project, live agents and reason), and, when there are any, how many messages wait in the queue | No |
 | `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
+| `/live`, `/live close` | Abre u oculta el panel sin cancelar. Ejemplo TUI: «Prueba la TUI aislada y abre la ayuda». Para observar una terminal alojada: `/live terminal t-ID`. | Sin control del teclado del objetivo |
+| `/live open` | Documento: «Revisa /home/ana/proyectos/demo/informe.pdf», aprueba y abre. En web HTTP abre la URL aprobada; para una SPA pide «Prueba http://localhost:5173 con navegador visible y pulsa Guardar». | Gesto explícito; sin llamada al modelo |
+| `/live note <texto>` | Guarda hasta 240 caracteres en el paso de la corrida seleccionada: `/live note Cambiar "Enviar" por "Guardar"`. También puedes decir «Anota: falta el pie del gráfico». | Bitácora local |
+| `/live history`, `/live show <ID>` | Recupera los resultados. «Revisa la prueba 7 y recomienda un agente para corregirla» prepara el encargo; lanzarlo requiere otra confirmación. [Ejemplos de los tres modos](aether-live-test.md). | Consultar no lanza un agente |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
 | `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
 | `/stop <agente>` | Stops the agent's terminal and everything it started | Yes, always |

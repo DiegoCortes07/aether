@@ -154,6 +154,13 @@ fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], sn
                 send(json!({"ev":"snapshot", "id":id, "data":base64::encode(&snapshot)}));
                 Value::Null
             }
+            "screen" => {
+                let mut mirror = crate::terminal::mirror::Mirror::new(120, 30, 16_384);
+                if let Some(snapshot) = snapshots.get(&id) {
+                    mirror.feed(snapshot);
+                }
+                json!({"lines": mirror.rows()})
+            }
             "write" => {
                 let bytes = base64::decode(request["data"].as_str().unwrap()).unwrap();
                 writes.lock().unwrap().push(bytes.clone());

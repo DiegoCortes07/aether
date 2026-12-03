@@ -175,6 +175,8 @@ impl Backlog {
     /// What the turn of `request` leaves when its call `asking` asks: `later` are the calls of the same reply after that
     /// one, `unrun` the actions the turn had left refused. `None` when it leaves nothing.
     pub(super) fn after_ask(request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)], remaining_steps: &[String]) -> Option<Self> {
+        // A live test is a single independently approved plan, not a backlog of model actions.
+        if asking.tool == super::live_test_tools::PLAN_TOOL { return None; }
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
         let calls: VecDeque<Call> = actions.by_ref().take(MAX_QUEUED).collect();
         let overflow: Vec<Call> = actions.collect();
@@ -410,6 +412,7 @@ impl Aether {
         let mut said: Vec<String> = Vec::new();
         let mut results: Vec<String> = Vec::new();
         let mut asked = false;
+        let mut asked_live_plan = false;
         while !stopped() {
             let Some((call, place, total)) = backlog.next() else { break };
             self.publish_tasks(backlog.pending_labels());
@@ -424,6 +427,7 @@ impl Aether {
                     said.push(format!("Siguiente encargo ({place} de {total}): {question}"));
                     backlog.asked(&call.tool);
                     asked = true;
+                    asked_live_plan = call.tool == super::live_test_tools::PLAN_TOOL;
                     break;
                 }
             }
@@ -436,7 +440,11 @@ impl Aether {
             reply = format!("{reply}\n\n{more}");
         }
         if asked {
-            if !stopped() { self.keep_backlog(Some(backlog)); }
+            if !stopped() && !asked_live_plan {
+                self.keep_backlog(Some(backlog));
+            } else if asked_live_plan {
+                self.publish_tasks(Vec::new());
+            }
             return reply;
         }
         if stopped() || !backlog.should_continue(ran) {

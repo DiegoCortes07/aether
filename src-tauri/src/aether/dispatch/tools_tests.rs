@@ -1423,6 +1423,66 @@ fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
 }
 
 #[test]
+fn live_test_review_recommends_then_stages_the_frozen_journal_without_launching() {
+    let r = rig();
+    let id = r.memory.live_run_start("Revisar perfil", "browser", &[("Guardar nombre", "click")]).unwrap();
+    use crate::persistence::LiveStepOutcome::*;
+    r.memory.live_run_step(id, 0, Running).unwrap();
+    r.memory.live_run_step(id, 0, Failed("No apareció el aviso")).unwrap();
+    r.memory.live_run_finish(id).unwrap();
+    r.memory.live_run_note(id, "Alinear el título").unwrap();
+    let recommendation = outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id}));
+    assert!(recommendation.contains("recommendation"), "{recommendation}");
+    for tool in ["start_agent", "dispatch_mission"] {
+        let mut args = serde_json::json!({"live_run_id":id, "program":"claude", "task":"Corregir la confirmación"});
+        args[if tool == "start_agent" { "folder" } else { "repo" }] = r.repo().into();
+        let result = outcome(&r, tool, args);
+        let cards = r.events.lock().unwrap();
+        let card = cards.iter().rev().find_map(|event| match event {
+            AetherEvent::Confirm { parts, .. } => Some(parts.iter().map(|p|p.text.as_str()).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        }).unwrap_or_default();
+        for evidence in ["Revisar perfil","Guardar nombre","No apareció el aviso","Alinear el título"] {
+            assert!(card.contains(evidence) || result.contains(evidence), "{tool}: {result} / {card}");
+        }
+        drop(cards);
+        assert!(r.host.log.lock().unwrap().is_empty(), "recommendation or pending card launched");
+        assert!(r.aether.say("no").unwrap().reply.contains("Cancelado"));
+    }
+    assert!(outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id + 1})).contains("refused"));
+}
+
+#[test]
+fn live_review_delivers_the_confirmed_evidence_once_to_the_chosen_codex() {
+    use crate::persistence::LiveStepOutcome::{Failed, Running};
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    let id = r.memory.live_run_start("Revisar el informe", "document", &[("Ver título", "review")]).unwrap();
+    r.memory.live_run_step(id, 0, Running).unwrap();
+    r.memory.live_run_step(id, 0, Failed("Falta el título")).unwrap();
+    r.memory.live_run_finish(id).unwrap();
+    r.memory.live_run_note(id, "Usar un encabezado principal\nTexto: \"Informe\"").unwrap();
+    let args = serde_json::json!({"live_run_id":id,"program":"codex","folder":r.repo(),"task":"Corregir el informe"});
+    assert!(outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id})).contains("recommendation"));
+    let card = outcome(&r, "start_agent", args);
+    assert!(card.contains("Usar un encabezado principal"));
+    assert!(r.host.log.lock().unwrap().is_empty());
+    r.memory.live_run_note(id, "Otra idea aún no confirmada").unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.contains("Ya le pasé"))));
+    let writes = r.host.log.lock().unwrap().clone();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    assert!(writes[0].starts_with("spawn codex "));
+    for evidence in ["Revisar el informe", "Ver título", "Falta el título", "Usar un encabezado principal Texto: \"Informe\""] {
+        assert!(writes[1].contains(evidence), "{evidence} missing from guarded write");
+    }
+    assert!(!writes[1].contains("Otra idea"));
+    assert!(!writes[1].contains(['\n', '\r']));
+    assert_eq!(writes[2], "n1:\r");
+    r.aether.stop_all();
+}
+
+#[test]
 fn start_agent_refuses_a_bad_choice_before_asking_and_names_the_valid_ones() {
     let r = rig();
     r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));
