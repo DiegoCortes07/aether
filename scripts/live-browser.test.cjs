@@ -72,18 +72,19 @@ test('the embedded loader accepts the OS canonical spelling of a trusted local p
 test('the proxy allows same-origin HTTP and blocks cross-origin redirects, tunnels, and WebSockets', async t => {
   let seen = 0;
   let blocked = 0;
-  const other = await listening(t, (_, res) => { seen++; res.end(); });
   const approved = await listening(t, (req, res) => {
-    if (req.url === '/escape') res.writeHead(302, { location: other + '/secret' });
+    if (req.url === '/unapproved') seen++;
+    if (req.url === '/escape') res.writeHead(302, { location: other + '/unapproved' });
     if (req.url === '/same') res.writeHead(302, { location: '/landing' });
     res.end();
   });
+  const other = approved.replace('127.0.0.1', 'localhost');
   const proxy = await fence(new URL(approved), () => blocked++);
-  t.after(() => proxy.close());
+  t.after(() => { if (proxy.listening) proxy.close(); });
   assert.equal(await request(proxy, approved + '/landing'), 200);
   assert.equal(await request(proxy, approved + '/same'), 302);
   assert.equal(await request(proxy, approved + '/escape'), 403);
-  assert.equal(await request(proxy, other + '/secret'), 403);
+  assert.equal(await request(proxy, other + '/unapproved'), 403);
   for (const raw of [
     'CONNECT ' + new URL(other).host + ' HTTP/1.1\r\nHost: ' + new URL(other).host + '\r\n\r\n',
     'GET ' + approved + '/ws HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n',
@@ -98,7 +99,8 @@ test('the proxy allows same-origin HTTP and blocks cross-origin redirects, tunne
   }
   assert.equal(seen, 0);
   assert.equal(blocked, 2);
-  const localhost = new URL(approved.replace('127.0.0.1', 'localhost'));
+  await new Promise(resolve => proxy.close(resolve));
+  const localhost = new URL(other);
   const aliasProxy = await fence(localhost, () => {});
   t.after(() => aliasProxy.close());
   assert.equal(await request(aliasProxy, localhost.href), 200);
