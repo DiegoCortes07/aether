@@ -1,0 +1,85 @@
+use super::*;
+use serde_json::json;
+
+fn tui(steps: serde_json::Value) -> Plan {
+    serde_json::from_value(json!({"target": "tui", "steps": steps})).unwrap()
+}
+
+#[test]
+fn approval_shows_exact_order_and_values_but_status_does_not_echo_values() {
+    let plan = tui(json!([
+        {"label":"Observe base", "action":"expect", "value":"exact secret-free text"},
+        {"label":"Navigate", "action":"press", "value":"tab"},
+    ]));
+    plan.validate().unwrap();
+    let description = plan.description();
+    assert!(description.starts_with("Isolated Aether TUI (tui)"));
+    assert!(description.contains("1. \"Observe base\" — expect \"exact secret-free text\""));
+    assert!(description.contains("2. \"Navigate\" — press \"tab\""));
+    let mut run = Run::new(plan);
+    run.states[0] = Outcome::Failed("not visible".into());
+    run.states[1] = Outcome::Running;
+    let summary = run.summary();
+    assert!(summary.contains("Current: 2/2"));
+    assert!(summary.contains("1. [Failed: not visible] Observe base — expect"));
+    assert!(summary.contains("2. [Running] Navigate — press"));
+    assert!(!summary.contains("exact secret-free text"));
+    run.states[1] = Outcome::KeySent;
+    run.running = false;
+    assert!(run
+        .summary()
+        .contains("Finished: 0 passed, 1 keys sent, 1 failed"));
+}
+
+#[test]
+fn rejects_non_plan_payloads_and_steps_outside_the_target_allowlist() {
+    for raw in [
+        json!({"target":"shell","steps":[]}),
+        json!({"target":"tui","steps":[],"command":"echo ignored"}),
+        json!({"target":"tui","url":null,"steps":[]}),
+        json!({"target":"tui","steps":[{"label":"Read", "action":"expect", "value":"a", "extra":true}]}),
+        json!({"target":"tui","steps":[{"label":"Read", "action":"expect", "value":0}]}),
+    ] {
+        assert!(serde_json::from_value::<Plan>(raw).is_err());
+    }
+    let step = |action: &str, value: &str| json!({"label":"Step", "action":action, "value":value});
+    for candidate in [
+        step("press", "enter"),
+        step("press", "a"),
+        step("html_contains", "x"),
+        step("expect", ""),
+        step("expect", "\u{202e}x"),
+        step("expect", "before\nafter"),
+    ] {
+        assert!(tui(json!([candidate])).validate().is_err());
+    }
+    assert!(tui(json!(Vec::<serde_json::Value>::new()))
+        .validate()
+        .is_err());
+    assert!(tui(json!(vec![step("expect", "valid"); 21]))
+        .validate()
+        .is_err());
+    assert!(tui(json!(vec![step("expect", "valid"); 20]))
+        .validate()
+        .is_ok());
+    assert!(tui(json!([step("expect", &"a".repeat(257))]))
+        .validate()
+        .is_err());
+
+    let web_plan = |url: &str, action: &str| {
+        serde_json::from_value::<Plan>(json!({
+            "target":"web", "url":url, "steps":[step(action, "ready")]
+        }))
+        .unwrap()
+    };
+    let local = web_plan("http://127.0.0.1:8123/status", "html_contains");
+    assert!(local.validate().is_ok());
+    assert!(local.description().contains("http://127.0.0.1:8123/status"));
+    assert!(!Run::new(local).summary().contains("http://"));
+    assert!(web_plan("http://127.0.0.1:8123/status", "expect")
+        .validate()
+        .is_err());
+    assert!(web_plan("http://example.org/", "html_contains")
+        .validate()
+        .is_err());
+}

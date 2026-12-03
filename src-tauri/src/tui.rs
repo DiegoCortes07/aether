@@ -29,6 +29,7 @@ mod keybar;
 mod keys;
 mod last;
 mod layout;
+mod live_test_view;
 mod legend;
 mod mouse;
 mod picker;
@@ -168,6 +169,10 @@ pub(crate) fn run() -> i32 {
             1
         }
     }
+}
+
+pub(crate) fn run_live_test_target() -> i32 {
+    live_test_view::run_target()
 }
 
 /// What `shutdown` needs from the observer session.
@@ -2857,8 +2862,13 @@ fn render_board_with(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 /// `render_board_with` plus AETHER's chat: with a `panel` the AETHER block is the universe, the figure and the conversation;
 /// without one it is the empty «sin lectura» shell.
 fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
-    // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
     let area = frame.area();
+    render_board_chat_in(frame, area, state, hud, content, picker, panel);
+}
+
+/// Shared board renderer; the isolated target reserves a single line outside it for its readiness marker.
+fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
+    // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
     match screen_for(area, state) {
         Screen::TooSmall(area) => {

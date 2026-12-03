@@ -447,6 +447,7 @@ struct Turn {
 
 pub(in crate::tui) struct Panel {
     log: Log,
+    pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
     /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector are
     /// in it (`buttons`); laid out again only when the log or the width changed.
     rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, Vec<super::Spot>)>>,
@@ -548,7 +549,7 @@ impl Panel {
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -614,6 +615,9 @@ impl Panel {
         match word {
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
+            "live" => {
+                self.note = Some(self.live_test.command(arg, crate::live_test::snapshot, crate::live_test::web::open));
+            }
             "login" => {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
@@ -1384,7 +1388,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, last_input_origin: None, log, rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1511,7 +1515,7 @@ impl Panel {
     /// Visible log rows in the last frame, not the sky, header, live status, footer or scroll thumb.
     /// Use the renderer's recorded viewport and its wrapping helper so selection follows scroll and layout.
     pub(in crate::tui) fn transcript_area(&self, inner: ratatui::layout::Rect) -> Option<ratatui::layout::Rect> {
-        let body = super::universe::layout(inner).body;
+        let body = super::universe::layout(self.live_test.areas(inner).0).body;
         let (_, talk) = self.view.get();
         let rows = self.rendered_rows().len().saturating_sub(self.scroll.get()).min(talk);
         if rows == 0 || body.width < 2 {
@@ -1913,6 +1917,7 @@ impl Panel {
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
         changed |= self.send_queued();
+        changed |= self.live_test.poll();
         changed
     }
 
