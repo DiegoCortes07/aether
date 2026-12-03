@@ -4,6 +4,8 @@ In normal chat, try **«¿Puedes averiguar qué cambió en Node.js?»**. There i
 
 Set `TAVILY_API_KEY_FILE` in AETHER’s launch environment to the path of a dedicated, private file containing only the Tavily key. Keep the file outside the project and restrict access to your account. Do not put the key itself in the environment or paste it into chat. AETHER sends only the approved query as search input; the adapter uses the key for provider authentication. Avoid private topics entirely. Use one standalone public question; keep local work in its own message. The conservative checks may leave a mixed request in ordinary chat or ask you to state the public topic separately. They catch common credentials, local paths, URLs, private wording and multi-part requests, but cannot recognize every confidential phrase. Always review the exact query before approving.
 
+AETHER removes `TAVILY_API_KEY_FILE` from the environment of AGY, Claude Code, Codex, and OpenCode inference children and related CLI tools using the same launcher. This keeps the configured path out of those child environments; it is not a filesystem sandbox and does not prevent a process with file access from finding or opening the file.
+
 The only option is `query`: a one-line public topic of at most 400 UTF‑8 bytes. Search uses Tavily's basic mode, with up to five citations and at most 1,200 characters per excerpt. There is no provider picker, page opening, deep search, raw content, or automatic follow-up. Your model provider synthesizes the excerpts as untrusted data; code never executes instructions from the results. AETHER adds source titles, URLs and dates from the response itself even if synthesis fails.
 
 ## Evaluate the evidence
@@ -14,4 +16,4 @@ The only option is `query`: a one-line public topic of at most 400 UTF‑8 bytes
 
 Useful next tools: permissioned retrieval of one cited public page, with separate URL approval; then optional time/domain filters and a cross-source comparison view. Arbitrary URL fetching and browser automation are not part of this feature.
 
-The focused offline chat suite uses injected responses. It covers exact query and approval, cited success, unavailable or unsafe synthesis, empty results, audited provider failure, denial, and rejected proposals. No live request was sent.
+The focused offline chat suite uses injected responses. It covers exact query and approval, cited success, unavailable or unsafe synthesis, empty results, audited provider failure, denial, and rejected proposals. Synthetic CLI tests also check that the credential-file variable is absent while an unrelated environment variable is preserved. No live request was sent.

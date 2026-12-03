@@ -38,6 +38,12 @@ pub fn run_with_input(command: Command, input: &[u8], stop: &AtomicBool, timeout
     #[cfg(not(any(windows, unix)))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
+/// Keep the research credential-file locator in AETHER, not in the CLI child environment.
+#[cfg(any(windows, unix))]
+fn spawn_cli(command: &mut Command) -> Result<std::process::Child, Failure> {
+    command.env_remove("TAVILY_API_KEY_FILE").spawn().map_err(|_| Failure::Io)
+}
+
 #[cfg(windows)]
 pub use windows::PersistentChild;
 #[cfg(unix)]
@@ -121,7 +127,7 @@ mod windows {
         command.creation_flags(0x00000004 | 0x08000000)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|_| Failure::Io)?;
+        let mut child = spawn_cli(&mut command)?;
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
         let ready = assigned && !stop.load(Ordering::SeqCst) && unsafe { NtResumeProcess(child.as_raw_handle()) } >= 0;
         let result = if !ready {
@@ -170,7 +176,7 @@ mod windows {
             let job = Job::new()?;
             command.creation_flags(0x00000004 | 0x08000000)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = command.spawn().map_err(|_| Failure::Io)?;
+            let mut child = spawn_cli(&mut command)?;
             let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
             let resumed = assigned && unsafe { NtResumeProcess(child.as_raw_handle()) } >= 0;
             if !resumed {
@@ -237,7 +243,7 @@ mod unix {
     /// instruction. A child that cannot be put in the job is killed at once.
     fn start(command: &mut Command, job: &Job) -> Result<std::process::Child, Failure> {
         command.process_group(0);
-        let mut child = command.spawn().map_err(|_| Failure::Io)?;
+        let mut child = spawn_cli(command)?;
         if job.assign(child.id()).is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -370,6 +376,31 @@ mod tests {
     fn node(script: &str) -> Command {
         let mut c = Command::new("node"); c.args(["-e", script]); c
     }
+    fn research_env_probe() -> Command {
+        let mut command = node("console.log(('TAVILY_API_KEY_FILE' in process.env ? 'present' : 'absent') + ':' + (process.env.AETHER_TEST_KEEP === 'kept' ? 'kept' : 'lost'))");
+        command.env("TAVILY_API_KEY_FILE", "synthetic-path-not-opened").env("AETHER_TEST_KEEP", "kept");
+        command
+    }
+
+    #[test]
+    fn tavily_path_is_not_passed_to_inference_cli() {
+        let out = run_with_input(research_env_probe(), b"", &AtomicBool::new(false), Duration::from_secs(5), 100).unwrap();
+        assert!(out.success);
+        assert_eq!(out.bytes, b"absent:kept\n");
+    }
+
+    #[test]
+    fn tavily_path_is_not_passed_to_persistent_cli() {
+        let child = PersistentChild::spawn(research_env_probe()).unwrap();
+        assert_eq!(child.recv_line(Duration::from_secs(5)).unwrap(), b"absent:kept\n");
+    }
+
+    #[test]
+    fn tavily_path_is_not_passed_to_related_cli_tools() {
+        let out = run(research_env_probe(), &AtomicBool::new(false), Duration::from_secs(5), 100).unwrap();
+        assert_eq!(out, b"absent:kept\n");
+    }
+
     #[test]
     fn process_collects_and_rejects_failures() {
         let stop = AtomicBool::new(false);
