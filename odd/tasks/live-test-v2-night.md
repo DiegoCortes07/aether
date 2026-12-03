@@ -42,13 +42,15 @@ Strategy: local-only work units, no branch chain or publication. Regressions fol
     2. Verifica que **negar** la confirmación no lanza ningún agente ni toca archivos, y que **aprobar** ejecuta la corrección real y permite confirmar
     el arreglo en una nueva corrida `/live`.
 
+Último alcance autorizado: «Lanza una única corrida sintética de corrección usando `codex` CLI autenticado con mi sesión de ChatGPT». No repetir Ubuntu antes de integrar `aether/linux-port` ni borrar el laboratorio de Windows (L4–L5).
+
 ## Tasks
 - T1 S1: actual Chrome, dashboard #2 (3 intended failures) → #41 (9/9); SPA #3 (2 intended failures) → #42 (14/14). Local copies corrected by this Codex using the staged briefs, not a nested CLI. Server loss #4 → #5; slow, rejected redirect, invalid origin/port, missing Playwright and separate HTTP approval. Inline. 41aa1f6, 531736a, 06e06dc.
 - T2 S2: HTML/MD/PDF/PNG reviewed with notes, corrected text copies #43–44; real fixture edits and replacements refused until reapproval; recording opener, not an external viewer. Windows guards include a junction and protected mock names. Inline. 24864da.
 - T3 S3: actual ConPTY #10 completed 16 ordered steps including two intentional failures; chat replied during run and closing the viewer did not cancel it. Actual isolated hosted shell read, protected and absent IDs rejected; instrumented host recorded no write or resize. Inline.
 - T4 S4: two consecutive 25-run series (#15–39 and #45–69) with fresh processes and one persistent SQLite. The second passed exact readback for quotes, emoji, newline and 240-character note. Forced exits #40, #70 never marked successful on reopening; 20 returned by history, old run still available. Inline. 3458e0d.
-- T5 S5: recommend → start_agent card read back from actual journal, written denial for #2/#3/#11/#12 produced zero terminals, writes or changed fixture files. Confirmed payload delivered once in a guarded-host test, excluding a later note. Actual nested authenticated Codex correction not established. Inline. e489061, 3458e0d.
-- T6 S1–S5: independent Windows check found a timestamp collision on 52089e5. Deterministic RED, local SHA-256 over checked file handles in e7af1ae, then final independent Windows quick (86/86) and affected Rust suites (183/183). Ubuntu recheck of 20e3e40: clean patch, 14 matching hashes, native Node 12/12. Linux Rust suites unexecuted: no usable Rust toolchain, exit 21; Linux scratch removed. Authenticated Codex proof and Windows lab removal remain pending. See `docs/aether-live-night-report.md`.
+- T5 S5: recomendación y tarjeta verificadas con la bitácora; cuatro denegaciones sin lanzamientos ni cambios, entrega confirmada una vez con un doble (e489061, 3458e0d). Prueba real, Windows: #73 pasó 6/9, con dos notas; se comprobó que la tarjeta incluía el objetivo, los tres fallos y las notas. El «sí» de Radar lanzó un único Codex autenticado con ChatGPT. Tras 360 s en su aviso de confianza en la carpeta: 0 escrituras, ningún encargo enviado, host cerrado. El SHA-256 del fixture no cambió. La re-prueba #74 pasó 6/9; fallaron de nuevo los pasos 2, 4 y 7. **No se verificó una corrección en verde.** Sin segundo intento. Inline.
+- T6 S1–S5: Windows: colisión de metadatos reproducida en 52089e5 y corregida con SHA-256 en e7af1ae; quick 86/86 y Rust 183/183. Ubuntu: Node 12/12 en 20e3e40. Pasada Rust final como `aether` en 689dcf8: 14/14 huellas, Rust/Cargo 1.100.1, salida 101, 20 errores y 10 advertencias en la compilación de libtest; cero errores en módulos de `/live`, cero casos ejecutados. Los siete archivos con errores son idénticos a e88d0ee. Validación Rust diferida hasta integrar el port; copia de Ubuntu eliminada. Cero procesos del laboratorio Windows al cierre; el usuario se encarga de borrar su carpeta. [Informe y evidencias](../../docs/aether-live-night-report.md).
 
 ## Log
 L1 (verbatim):
@@ -136,3 +138,44 @@ GOAL NOCTURNO: Quiero que dejes el sistema de pruebas en vivo (`/live` v2 en est
 L2: “si” — one temporary lab under the user's .tmp directory, TEMP/TMP only for lab processes; one application server plus the browser's mandatory internal loopback proxy. No exception for concurrency, external paid APIs, production data or approval guards.
 
 L3 (2026-12-03): “dale, sigue con las pruebas de ubuntu” — repeated the Ubuntu validation only, offline; no additional permission for installation or agent authentication.
+
+L4 (2026-12-03, usuario):
+
+> Te autorizo a completar los dos pendientes de /live v2 en esta rama (`feat/live-test-view`), siguiendo estas indicaciones exactas:
+>
+> 1. **Validación Rust en Ubuntu (WSL2):**
+>    - Usa la distro `Ubuntu` con el usuario `aether`, donde ya está instalado `rustup`/`cargo` (no instales nada):
+>      `wsl -d Ubuntu -u aether -- bash -lc 'export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; ...'`
+>    - Usa una carpeta temporal aislada bajo `/tmp` (NO toques `/home/aether/linux-port` ni ningún archivo del otro worktree).
+>    - Aplica el diff limpio de `feat/live-test-view` (con el `canonical-base.tar` corregido), verifica RAM libre >= 2.5 GiB y corre en modo secuencial
+>      (`--jobs 2` y `-- --test-threads=2`) las suites enfocadas de `live_test`, `live_journal` y `document`.
+>    - Al terminar, borra tu carpeta temporal en `/tmp`.
+>
+> 2. **Prueba real con Codex CLI autenticado:**
+>    - Te autorizo explícitamente a lanzar una única corrida sintética de corrección usando `codex` CLI autenticado con mi sesión de ChatGPT sobre el
+>      laboratorio aislado (`C:\Users\diego\.tmp\aether-live-lab`), validando el flujo real de handoff → corrección → re-prueba `/live` en verde,
+>      cerrando cualquier proceso hijo al terminar.
+>
+> 3. **Cierre:**
+>    - No reintentes borrar `C:\Users\diego\.tmp\aether-live-lab` en Windows; yo lo borro manualmente al final.
+>    - Actualiza `docs/aether-live-night-report.md` y `odd/tasks/live-test-v2-night.md` con los resultados exactos en un commit local (sin `git push`,
+>      sin PR, sin merge y sin tocar `main`, `linux-port` ni el `radar_memory.db` real).
+
+L5 (2026-12-03, usuario):
+
+> Entendido el bloqueo de Ubuntu: es esperado porque `feat/live-test-view` parte de `main` antes de integrar `aether/linux-port`, y ninguno de los 20
+> errores es de `/live`. No hace falta repetir Ubuntu ahora (esa validación Rust en Linux se hará después de integrar `aether/linux-port`).
+>
+> Continúa ahora con el único punto pendiente en Windows:
+> 1. Lanza una única corrida sintética de corrección usando `codex` CLI autenticado con mi sesión de ChatGPT sobre el laboratorio aislado
+>    (`C:\Users\diego\.tmp\aether-live-lab`), verificando el flujo real completo: corrida `/live` con fallo + nota → recomendación y confirmación →
+>    ejecución real de `codex` corrigiendo el fixture → nueva corrida `/live` en verde.
+> 2. Verifica que no quede ningún proceso hijo abierto al terminar (no reintentes borrar `C:\Users\diego\.tmp\aether-live-lab`, yo lo borro
+>    manualmente).
+> 3. Actualiza `docs/aether-live-night-report.md` y `odd/tasks/live-test-v2-night.md` registrando:
+>    - El resultado exacto de la pasada Ubuntu como `aether` (bloqueada por el código base pre-`linux-port`, cero errores en módulos de `/live`).
+>    - El resultado exacto de esta prueba real con `codex` CLI autenticado.
+> 4. Haz el commit local de cierre en `feat/live-test-view` (sin `git push`, sin PR, sin merge y sin tocar `main`, `linux-port` ni `radar_memory.db`) y
+>    dame el resumen final.
+
+L6 (2026-12-03): T5 y T6 reflejan las dos pruebas nativas. Los 9/9 de #41 corresponden a una copia corregida aparte, no a la re-prueba de #73. El laboratorio cerró con 74 corridas, 163 pasos y 60 notas en SQLite.
