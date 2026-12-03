@@ -42,7 +42,7 @@ Strategy: local-only work units, no branch chain or publication. Regressions fol
     2. Verifica que **negar** la confirmación no lanza ningún agente ni toca archivos, y que **aprobar** ejecuta la corrección real y permite confirmar
     el arreglo en una nueva corrida `/live`.
 
-Último alcance autorizado: «Lanza una única corrida sintética de corrección usando `codex` CLI autenticado con mi sesión de ChatGPT». No repetir Ubuntu antes de integrar `aether/linux-port` ni borrar el laboratorio de Windows (L4–L5).
+Último alcance autorizado (L7): «Repite una única vez la prueba real con `codex` CLI autenticado» con un perfil temporal y confianza solo para el dashboard. No repetir Ubuntu antes de integrar `aether/linux-port` ni borrar el laboratorio de Windows (L4–L5).
 
 ## Tasks
 - T1 S1: actual Chrome, dashboard #2 (3 intended failures) → #41 (9/9); SPA #3 (2 intended failures) → #42 (14/14). Local copies corrected by this Codex using the staged briefs, not a nested CLI. Server loss #4 → #5; slow, rejected redirect, invalid origin/port, missing Playwright and separate HTTP approval. Inline. 41aa1f6, 531736a, 06e06dc.
@@ -50,6 +50,7 @@ Strategy: local-only work units, no branch chain or publication. Regressions fol
 - T3 S3: actual ConPTY #10 completed 16 ordered steps including two intentional failures; chat replied during run and closing the viewer did not cancel it. Actual isolated hosted shell read, protected and absent IDs rejected; instrumented host recorded no write or resize. Inline.
 - T4 S4: two consecutive 25-run series (#15–39 and #45–69) with fresh processes and one persistent SQLite. The second passed exact readback for quotes, emoji, newline and 240-character note. Forced exits #40, #70 never marked successful on reopening; 20 returned by history, old run still available. Inline. 3458e0d.
 - T5 S5: recomendación y tarjeta verificadas con la bitácora; cuatro denegaciones sin lanzamientos ni cambios, entrega confirmada una vez con un doble (e489061, 3458e0d). Prueba real, Windows: #73 pasó 6/9, con dos notas; se comprobó que la tarjeta incluía el objetivo, los tres fallos y las notas. El «sí» de Radar lanzó un único Codex autenticado con ChatGPT. Tras 360 s en su aviso de confianza en la carpeta: 0 escrituras, ningún encargo enviado, host cerrado. El SHA-256 del fixture no cambió. La re-prueba #74 pasó 6/9; fallaron de nuevo los pasos 2, 4 y 7. **No se verificó una corrección en verde.** Sin segundo intento. Inline.
+- T5b S5 (inline, L7): #75 reprodujo los tres fallos (6/9), con notas en los pasos 2 y 4 y cero hijos. Perfil temporal preparado y TOML verificado: solo el dashboard es de confianza; configuración personal y dashboard sin cambios. El comando que reutilizaba la sesión fue rechazado antes de ejecutarse. En el perfil sin credenciales, `codex login status` devolvió 1. Pendiente: inicio de sesión oficial en ese perfil → recomendación y confirmación → único lanzamiento → SHA-256 → re-prueba. Ningún lanzamiento de esta repetición se consumió.
 - T6 S1–S5: Windows: colisión de metadatos reproducida en 52089e5 y corregida con SHA-256 en e7af1ae; quick 86/86 y Rust 183/183. Ubuntu: Node 12/12 en 20e3e40. Pasada Rust final como `aether` en 689dcf8: 14/14 huellas, Rust/Cargo 1.100.1, salida 101, 20 errores y 10 advertencias en la compilación de libtest; cero errores en módulos de `/live`, cero casos ejecutados. Los siete archivos con errores son idénticos a e88d0ee. Validación Rust diferida hasta integrar el port; copia de Ubuntu eliminada. Cero procesos del laboratorio Windows al cierre; el usuario se encarga de borrar su carpeta. [Informe y evidencias](../../docs/aether-live-night-report.md).
 
 ## Log
@@ -179,3 +180,21 @@ L5 (2026-12-03, usuario):
 >    dame el resumen final.
 
 L6 (2026-12-03): T5 y T6 reflejan las dos pruebas nativas. Los 9/9 de #41 corresponden a una copia corregida aparte, no a la re-prueba de #73. El laboratorio cerró con 74 corridas, 163 pasos y 60 notas en SQLite.
+
+L7 (2026-12-03, usuario):
+
+> Repite una única vez la prueba real con `codex` CLI autenticado evitando el bloqueo del aviso de confianza (*trust prompt*), de forma segura y sin
+> modificar mi `~/.codex/config.toml` real:
+>
+> 1. Prepara un `CODEX_HOME` aislado dentro de `C:\Users\diego\.tmp\aether-live-lab` que reutilice mi sesión autenticada actual de ChatGPT y tenga un
+>    `config.toml` temporal que marque únicamente la carpeta sintética del dashboard como `trust_level = "trusted"`.
+> 2. Ejecuta el flujo real completo en el laboratorio aislado:
+>    - Corrida `/live` sobre el dashboard con los 3 bugs (verificando fallos + notas).
+>    - `recommend_agent` → `start_agent` → confirmación `"sí"` en Radar lanzando `codex` con ese `CODEX_HOME` aislado.
+>    - Verifica que Radar entrega el encargo, que `codex` edita realmente `index.html` (SHA-256 distinto antes y después) y termina limpiamente.
+>    - Corre una nueva `/live` sobre ese mismo archivo ya corregido y confirma si pasa **9/9 en verde**.
+> 3. Cierra cualquier proceso hijo al terminar (sin intentar borrar `C:\Users\diego\.tmp\aether-live-lab`).
+> 4. Actualiza `docs/aether-live-night-report.md` y `odd/tasks/live-test-v2-night.md` con la evidencia exacta en un commit local en
+>    `feat/live-test-view` (sin push, PR ni merge) y dame el resumen final.
+
+L8 (2026-12-03): verificación directa de T5b: SQLite contiene 75 corridas, 172 pasos y 62 notas. La copia de la sesión no llegó a ejecutarse; sin cambios de huella en `index.html`, sin agente ni veredicto posterior para #75. Se solicitó inicio de sesión oficial en el perfil privado sin transferir credenciales.

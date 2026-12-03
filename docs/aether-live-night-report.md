@@ -4,7 +4,7 @@ Rama local: `feat/live-test-view`. Base de la batería: `6223a18`. Código verif
 
 ## Resultados observados
 
-El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin contar las pruebas unitarias ni el lanzamiento del agente). SQLite registró **74 corridas**, **163 pasos** y **60 notas**: 12 corridas en Chrome, 19 HTTP, 17 TUI y 26 de documentos. El total incluye pruebas deliberadamente fallidas y dos interrupciones. Los planes rechazados antes de aprobar no generan corrida.
+El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin contar las pruebas unitarias ni el lanzamiento del agente). SQLite registró **75 corridas**, **172 pasos** y **62 notas**: 13 corridas en Chrome, 19 HTTP, 17 TUI y 26 de documentos. El total incluye pruebas deliberadamente fallidas y dos interrupciones. Los planes rechazados antes de aprobar no generan corrida.
 
 | Escenario | Evidencia |
 |---|---|
@@ -24,6 +24,14 @@ El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin co
 4. El SHA-256 de `index.html` antes y después coincidió. La re-prueba **#74** abrió ese mismo archivo, no la copia corregida: **6/9 pasados, los mismos tres fallos**. El 9/9 histórico de la corrida #41 es de otra copia y no demuestra una corrección por este CLI.
 
 Evidencia local: `evidence/native-codex-73.jsonl`, `evidence/review-73-True.log`, las dos huellas `evidence/dashboard-73-*.sha256` y las corridas #73–74 en la bitácora sintética.
+
+### Reintento con perfil temporal: dashboard verificado, agente pendiente de inicio de sesión
+
+- **#75**, Chrome sobre el dashboard original: **6/9**. Volvieron a fallar el título (2), el filtro (4) y el alta (7). SQLite conservó dos notas: «Revisar título de métricas» (panel, paso 2) y «El contador debe mostrar solo activas» (chat, paso 4). El paso 9 guardó la captura y el supervisor cerró con cero hijos.
+- Se preparó un `CODEX_HOME` privado en `runtime/codex-home-trusted-75`. Se verificó que su TOML contiene **una sola** carpeta de confianza (`app/dashboard`), con sandbox `workspace-write` y aprobaciones `on-request`. La configuración personal no cambió (SHA-256 comparado). El entorno rechazó el comando de preparación y lanzamiento **antes de ejecutarlo**; no se transfirió ninguna credencial. El perfil se preparó por separado, sin sesión. En él, `codex login status` devolvió **1: no autenticado**.
+- **Cero lanzamientos de corrección para #75:** no hay tarjeta aprobada, entrega, edición ni re-prueba que atribuir a Codex. El SHA-256 de `index.html` sigue siendo `51FDE2587FC152353FD4574A73F3FFCF16BF5DF079B65532D7CACF869D6E7648`. Para continuar falta iniciar sesión mediante el CLI oficial en el perfil temporal. No se repitió Ubuntu ni se borró el laboratorio.
+
+Evidencia local: fila #75 en `runtime/night.sqlite3`, último registro de #75 en `evidence/runs.jsonl` y huellas de partida en `evidence/trusted-preflight.json`.
 
 ## Cuatro fallos de producto corregidos
 
