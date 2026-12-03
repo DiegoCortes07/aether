@@ -36,7 +36,7 @@ mod mediation;
 mod profile_intent;
 #[cfg(test)]
 mod first_task_live;
-#[cfg(test)]
+#[cfg(all(test, windows))] // drives the Windows-only headless observer
 mod eval_live;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
 #[cfg(test)]
@@ -899,11 +899,22 @@ fn clear_turns(m: &crate::persistence::Memory, conversation: Option<&String>) ->
     match conversation { None => m.aether_clear_turns(), Some(key) => m.conversation_clear_turns(key) }
 }
 
-/// The default working root when the user has not named one: the `GitHub` folder inside the user's Documents folder, wherever
-/// Windows keeps it (OneDrive redirection, a localized name).
+/// The default working root when the user has not named one: on Windows the `GitHub` folder inside the user's Documents
+/// folder, wherever Windows keeps it (OneDrive redirection, a localized name); elsewhere `unix_default_root_in`.
 pub fn default_root() -> String {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
-    default_root_in(known_documents(), std::path::Path::new(&home)).to_string_lossy().into_owned()
+    let home = std::path::Path::new(&home);
+    let root = if cfg!(windows) { default_root_in(known_documents(), home) } else { unix_default_root_in(home, std::path::Path::is_dir) };
+    root.to_string_lossy().into_owned()
+}
+
+/// The default working root on Unix: the first of `~/Documents/GitHub` and `~/projects` that exists; when neither does, it
+/// stays `~/Documents/GitHub` (shown as missing, as Windows shows its default). Never the home folder itself: the root guard
+/// (`workspace::root_is_acceptable`) refuses it as too broad.
+pub(crate) fn unix_default_root_in(home: &std::path::Path, is_dir: impl Fn(&std::path::Path) -> bool) -> std::path::PathBuf {
+    let github = home.join("Documents").join("GitHub");
+    let projects = home.join("projects");
+    if is_dir(&github) || !is_dir(&projects) { github } else { projects }
 }
 
 /// The decision behind `default_root`: the known Documents folder when it resolved, else `<home>\Documents`.
@@ -1452,6 +1463,12 @@ impl Aether {
             if start.elapsed() >= timeout { return false; }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Fixture arrangement only: let the snapshot finish a pass and stop refreshing it (`Snapshot::settle_and_freeze_for_test`).
+    #[cfg(test)]
+    pub(crate) fn freeze_snapshot_for_test(&self, timeout: Duration) -> bool {
+        self.snapshot.settle_and_freeze_for_test(timeout)
     }
 
     /// Provider for the quota section: bounded text with source, window and confidence.
@@ -4213,7 +4230,6 @@ impl Aether {
                     "Comprobación detenida por el usuario.\n\nEstado: sin verificar",
                 ))
             }
-            edit::run::RunOutcome::UnsupportedPlatform(msg) => Err(msg),
             edit::run::RunOutcome::NotRun(why) => {
                 Err(format!("No se pudo ejecutar: {why}\n\nEstado: sin verificar"))
             }

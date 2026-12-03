@@ -8,9 +8,18 @@ use std::io;
 pub(crate) struct Ownership;
 
 /// Closing this private, unshared handle releases the OS lock, including on exit.
-/// No explicit unlock or lock-file removal: its stable identity must survive Drop.
+/// The lock file is never removed: its stable identity must survive Drop (Windows needs no explicit unlock; see Unix below).
 pub(crate) struct Guard {
     _file: File,
+}
+
+/// Unix: an advisory lock belongs to the open file description, which a forked child shares until it execs. Unlocking
+/// explicitly makes the release immediate and independent of any such copy (the file itself stays, as on Windows).
+#[cfg(unix)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 impl Ownership {

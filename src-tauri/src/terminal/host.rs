@@ -12,7 +12,7 @@ use super::protocol::{
     self, ExpectedOwner, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
     OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
 };
-use super::win::{self, InstanceLock, Job};
+use super::sys::{self, InstanceLock, Job};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -64,10 +64,16 @@ pub fn main() -> i32 {
     code
 }
 
+/// The base directory as the lock name sees it: case-insensitive on Windows, exact on Unix where case matters.
+fn lock_key(base: &Path) -> String {
+    let text = base.to_string_lossy();
+    if cfg!(windows) { text.to_lowercase() } else { text.into_owned() }
+}
+
 /// Mutex name derived from the base directory, so test hosts never collide with the real one.
 pub fn lock_name(base: &Path) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in base.to_string_lossy().to_lowercase().bytes() {
+    for b in lock_key(base).bytes() {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -106,7 +112,7 @@ fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let mut secret = [0u8; 32];
-    win::random_bytes(&mut secret)?;
+    sys::random_bytes(&mut secret)?;
     let token = protocol::to_hex(&secret);
     let info_path = super::host_file(base);
     protocol::write_host_info(&info_path, &HostInfo { pid: std::process::id(), port, token: token.clone(), version: PROTOCOL_VERSION })?;
@@ -185,6 +191,9 @@ struct Session {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     job: Option<Job>,
+    /// The program's process id, which on Unix is also its process group: the way to kill it when no job holds it.
+    #[cfg_attr(windows, allow(dead_code))]
+    pid: Option<u32>,
 }
 
 impl Session {
@@ -457,6 +466,9 @@ impl Host {
                     return Err(TermError::exited());
                 }
                 let killed = session.job.as_ref().map_or(false, |job| job.terminate(1).is_ok());
+                // No job (it could not be made): SIGKILL the program's own group, since the killer only sends SIGHUP.
+                #[cfg(unix)]
+                let killed = killed || session.pid.is_some_and(|pid| sys::kill_group(pid).is_ok());
                 if !killed {
                     session.killer.lock().unwrap().kill().map_err(|_| TermError::io())?;
                 }
@@ -524,7 +536,11 @@ impl Host {
         };
         let options = if chosen { protocol::LaunchOptions::from_request(request)? } else { protocol::LaunchOptions::default() };
         let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
-        let cwd = protocol::validate_cwd(cwd_text, &win::is_remote_drive)?;
+        #[cfg(windows)]
+        let is_remote_drive: &dyn Fn(char) -> bool = &sys::is_remote_drive;
+        #[cfg(unix)]
+        let is_remote_drive: &dyn Fn(&Path) -> bool = &sys::is_remote_path;
+        let cwd = protocol::validate_cwd(cwd_text, is_remote_drive)?;
         // A launch with a profile or a model needs its extension and one-shot handoff on disk before Gentle Shell starts; a
         // failure refuses the launch instead of starting a session that would ignore the profile or run on another model.
         let launch_id = uuid::Uuid::new_v4().to_string();
@@ -549,7 +565,14 @@ impl Host {
             .take(120)
             .collect();
 
+        // The console's startup files (Bash and Zsh) must exist before the shell reads them; a failure refuses the launch.
+        if program_id == console::PROGRAM_SHELL {
+            console::ensure_shell_files(&env_lookup).map_err(|_| TermError::spawn_failed())?;
+        }
         let mut cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
+        for (key, value) in &program.env {
+            cmd.env(key, value);
+        }
         apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
 
         // Serialize shutdown acceptance with the entire spawn transaction.
@@ -570,11 +593,18 @@ impl Host {
         let mut child = pair.slave.spawn_command(cmd).map_err(|_| TermError::spawn_failed())?;
         drop(pair.slave);
         // Right after start, so everything the program launches is in the same job.
-        let job = Job::new().ok().filter(|job| child.as_raw_handle().map_or(false, |h| job.assign(h).is_ok()));
+        let job = Job::new().ok().filter(|job| sys::pty_ref(&*child).map_or(false, |h| job.assign(h).is_ok()));
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let (reader, writer) = match (pair.master.try_clone_reader(), pair.master.take_writer()) {
             (Ok(r), Ok(w)) => (r, w),
             _ => {
+                #[cfg(unix)]
+                {
+                    // SIGHUP alone (portable-pty's `kill`) can be ignored, and nobody would reap the child.
+                    sys::kill_and_reap(&mut *child);
+                }
+                #[cfg(windows)]
                 let _ = child.kill();
                 return Err(TermError::spawn_failed());
             }
@@ -610,6 +640,7 @@ impl Host {
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(killer),
             job,
+            pid,
         });
         sessions.push(session.clone());
         prune_exited(&mut sessions);
@@ -851,6 +882,19 @@ mod tests {
         assert!(!expected.exists(), "launch configuration does not create the target folder");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lock_name_depends_on_the_directory_and_on_its_case() {
+        let a = lock_name(Path::new("/home/x/.local/state/aether/terminal-host"));
+        let b = lock_name(Path::new("/home/X/.local/state/aether/terminal-host"));
+        let c = lock_name(Path::new("/tmp/other"));
+        assert_eq!(a, lock_name(Path::new("/home/x/.local/state/aether/terminal-host")));
+        assert_ne!(a, b, "two folders that differ only in case are two folders on Unix");
+        assert_ne!(a, c);
+        assert!(a.starts_with("Local\\agent-radar-terminal-host-"));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn lock_name_depends_on_the_directory_but_not_its_case() {
         let a = lock_name(Path::new("C:\\Users\\x\\AppData\\Local\\agent-radar\\terminal-host"));

@@ -5,7 +5,7 @@ use crate::observer::cli::label;
 use crate::observer::server::serve;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
-use crate::terminal::win::spawn_detached_with_handle;
+use crate::terminal::sys::spawn_detached_with_handle;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,15 +214,14 @@ fn the_real_spawner_reports_a_child_that_exits_early() {
 
 #[test]
 fn a_child_that_exits_before_it_is_reopened_still_reports_its_code() {
-    let cmd = PathBuf::from(std::env::var("COMSPEC").unwrap());
+    let cmd = exit_with(7);
     let (_t, root) = temp_root();
-    struct Late(PathBuf);
+    struct Late((PathBuf, Vec<OsString>));
     impl Spawner for Late {
         fn spawn(&self, r: &DataRoot) -> io::Result<Box<dyn Child>> {
-            let args = [OsStr::new("/c"), OsStr::new("exit"), OsStr::new("7")];
-            let (_pid, handle) = spawn_detached_with_handle(&self.0, &args, &[], r.as_path())?;
+            let (_pid, handle) = spawn_detached_with_handle(&self.0.0, &self.0.1.iter().map(OsString::as_os_str).collect::<Vec<_>>(), &[], r.as_path())?;
             std::thread::sleep(Duration::from_millis(800));
-            Ok(Box::new(ProcessChild(handle)))
+            Ok(Box::new(ProcessChild::new(handle)))
         }
     }
     let timing = Timing { deadline: Duration::from_secs(2), interval: Duration::from_millis(100) };
@@ -301,18 +300,113 @@ fn concurrent_launchers_never_produce_two_owners() {
     }
 }
 
+#[cfg(windows)] // STILL_ACTIVE is a Win32 exit code; a Unix status is 0..=255
 #[test]
 fn a_real_exit_code_of_259_is_not_mistaken_for_a_running_child() {
-    let cmd = PathBuf::from(std::env::var("COMSPEC").unwrap());
+    let cmd = exit_with(259);
     let (_t, root) = temp_root();
-    struct Exit259(PathBuf);
+    struct Exit259((PathBuf, Vec<OsString>));
     impl Spawner for Exit259 {
         fn spawn(&self, r: &DataRoot) -> io::Result<Box<dyn Child>> {
-            let args = [OsStr::new("/c"), OsStr::new("exit"), OsStr::new("259")];
-            let (_pid, handle) = spawn_detached_with_handle(&self.0, &args, &[], r.as_path())?;
-            Ok(Box::new(ProcessChild(handle)))
+            let (_pid, handle) = spawn_detached_with_handle(&self.0.0, &self.0.1.iter().map(OsString::as_os_str).collect::<Vec<_>>(), &[], r.as_path())?;
+            Ok(Box::new(ProcessChild::new(handle)))
         }
     }
     let timing = Timing { deadline: Duration::from_secs(5), interval: Duration::from_millis(50) };
     assert_eq!(launch(&root, &Exit259(cmd), &|| false, &SystemClock::new(), timing), Outcome::Failed(Reason::ExitedEarly(259)));
+}
+
+/// A command that exits at once with `code`: the program and its arguments.
+fn exit_with(code: u32) -> (PathBuf, Vec<OsString>) {
+    #[cfg(windows)]
+    return (PathBuf::from(std::env::var("COMSPEC").unwrap()), vec!["/c".into(), "exit".into(), code.to_string().into()]);
+    #[cfg(unix)]
+    return (PathBuf::from("/bin/sh"), vec!["-c".into(), format!("exit {code}").into()]);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+
+    /// Starts `/bin/sh -c <script>` the way the real spawner does and tracks it.
+    struct Script { script: &'static str, pid: Cell<u32> }
+    impl Spawner for Script {
+        fn spawn(&self, r: &DataRoot) -> io::Result<Box<dyn Child>> {
+            let args = [OsStr::new("-c"), OsStr::new(self.script)];
+            let (pid, child) = spawn_detached_with_handle(std::path::Path::new("/bin/sh"), &args, &[], r.as_path())?;
+            self.pid.set(pid);
+            Ok(Box::new(ProcessChild::new(child)))
+        }
+    }
+
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit(')').next()?.trim().chars().next()
+    }
+
+    #[test]
+    fn a_real_exit_code_of_200_is_reported_not_taken_for_a_running_child() {
+        let (_t, root) = temp_root();
+        let spawner = Script { script: "exit 200", pid: Cell::new(0) };
+        let timing = Timing { deadline: Duration::from_secs(5), interval: Duration::from_millis(20) };
+        assert_eq!(launch(&root, &spawner, &|| false, &SystemClock::new(), timing), Outcome::Failed(Reason::ExitedEarly(200)));
+    }
+
+    #[test]
+    fn a_child_ended_by_a_signal_reports_128_plus_the_signal() {
+        let (_t, root) = temp_root();
+        let spawner = Script { script: "kill -9 $$", pid: Cell::new(0) };
+        let timing = Timing { deadline: Duration::from_secs(5), interval: Duration::from_millis(20) };
+        assert_eq!(launch(&root, &spawner, &|| false, &SystemClock::new(), timing), Outcome::Failed(Reason::ExitedEarly(137)));
+        assert_eq!(state(spawner.pid.get()), None, "an exit the launcher observed is reaped on the spot");
+    }
+
+    #[test]
+    fn a_running_child_the_launcher_lets_go_of_is_reaped_when_it_exits_and_never_left_a_zombie() {
+        let (_t, root) = temp_root();
+        let spawner = Script { script: "sleep 0.4", pid: Cell::new(0) };
+        let (probe, _) = probe_after(Some(1));
+        assert_eq!(launch(&root, &spawner, &probe, &FakeClock::default(), TIMING), Outcome::Running);
+        let pid = spawner.pid.get();
+        assert!(matches!(state(pid), Some('S' | 'R' | 'D')), "the observer outlives the launcher call: {:?}", state(pid));
+        let started = Instant::now();
+        while state(pid).is_some() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the child was never reaped: {:?}", state(pid));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A copy of `/bin/sh` that something still holds open for writing, as a child forked by another thread does for an
+    /// instant after the copy was written: the kernel refuses to run it (`ETXTBSY`) until that descriptor is closed.
+    #[test]
+    fn a_copy_refused_as_text_file_busy_is_started_once_it_is_released_and_a_missing_one_is_not_retried() {
+        let dir = std::env::temp_dir().join(format!("aether-launch-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Temp(dir.clone());
+        let copy = dir.join("observer-copy");
+        std::fs::copy("/bin/sh", &copy).unwrap();
+        std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new().append(true).open(&copy).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let args = [OsStr::new("-c"), OsStr::new("exit 7")];
+        let started = Instant::now();
+        let mut child = start_copy(&copy, &args, &[], &dir).expect("a momentarily busy copy is started once it is released");
+        release.join().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250), "it cannot have started before the descriptor was closed");
+        let begun = Instant::now();
+        let code = loop {
+            if let Some(code) = child.exit_code() { break code }
+            assert!(begun.elapsed() < Duration::from_secs(10), "the started copy never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(code, 7);
+
+        let started = Instant::now();
+        let missing = start_copy(&dir.join("absent"), &args, &[], &dir).err().expect("a missing program is an error");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(started.elapsed() < Duration::from_millis(250), "a missing program is not retried");
+    }
 }

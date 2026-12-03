@@ -9,7 +9,7 @@
 //!
 //! Time bound, with `T` = `timeout`: connect waits at most `T` (busy pipe). After that the whole
 //! handshake + request + response shares one IO deadline of `T`, enforced by `Bounded`, which
-//! refuses every read/write once it has passed. `PipeStream` cannot shorten its own per-operation
+//! refuses every read/write once it has passed. `IpcStream` cannot shorten its own per-operation
 //! deadline (also `T`), so one operation that began just before the deadline may finish up to `T`
 //! later. Total: at most `3T` plus scheduling noise, however slowly a peer drips bytes.
 //!
@@ -17,11 +17,11 @@
 //!
 //! | Phase                                              | Cause                                              | Kind          |
 //! |----------------------------------------------------|----------------------------------------------------|---------------|
-//! | `PipeStream::connect`                              | `NotFound` (no such pipe)                          | `Unavailable` |
-//! | `PipeStream::connect`                              | `TimedOut` (`PIPE_BUSY` until the deadline)        | `Busy`        |
-//! | `PipeStream::connect`                              | `PermissionDenied` (owner/DACL squatting defense)  | `Rejected`    |
-//! | `PipeStream::connect`                              | `InvalidInput` (bad label; retrying cannot help)   | `Rejected`    |
-//! | `PipeStream::connect`                              | any other OS error (no connection was made)        | `Unavailable` |
+//! | `IpcStream::connect`                              | `NotFound` (no such pipe)                          | `Unavailable` |
+//! | `IpcStream::connect`                              | `TimedOut` (`PIPE_BUSY` until the deadline)        | `Busy`        |
+//! | `IpcStream::connect`                              | `PermissionDenied` (owner/DACL squatting defense)  | `Rejected`    |
+//! | `IpcStream::connect`                              | `InvalidInput` (bad label; retrying cannot help)   | `Rejected`    |
+//! | `IpcStream::connect`                              | any other OS error (no connection was made)        | `Unavailable` |
 //! | `Session::connect` peer check                      | `PermissionDenied`                                 | `Rejected`    |
 //! | `Session::connect` hello exchange                  | `InvalidData`: bad hello, but also EOF/timeout/IO  | `Rejected`    |
 //! | request write, response read (or undecodable frame)| any error, including EOF and timeout               | `Broken`      |
@@ -30,10 +30,18 @@
 //! exceeds the deadline during the hello reads as `Rejected`, not `Broken`. A crashing or
 //! restarting observer can therefore show `Rejected` briefly; the mirror backs off the same way
 //! for both, so no behaviour depends on the difference.
+//!
+//! On Unix the stream is a socket (`ipc`), with two differences that change only the status word shown (the backoff
+//! is the same for every kind). A socket queues a client that
+//! arrives while the observer serves another, so a held observer is not refused at connect (`Busy`): the client waits for
+//! the hello answer and its deadline reads as `Rejected`. And a server that closed before the hello makes the hello
+//! write itself fail (`ipc::peer_closed`), which also reads as `Rejected`, as the pipe's end of stream does. A
+//! missing folder, a missing socket and a socket nobody listens on are `Unavailable`; a folder or socket that fails the
+//! ownership/mode checks is `Rejected`.
 use super::{Mirror, Outcome, TransportError};
 use crate::observer::api::{Request, Response};
 use crate::observer::protocol::Session;
-use crate::observer::windows_pipe::PipeStream;
+use crate::observer::ipc::IpcStream;
 use std::io::{self, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -56,7 +64,7 @@ impl Query {
 }
 
 /// A pipe stream under one total deadline: every read/write fails with `TimedOut` once it passes.
-struct Bounded { inner: PipeStream, deadline: Instant }
+struct Bounded { inner: IpcStream, deadline: Instant }
 
 impl Bounded {
     fn live(&self) -> io::Result<()> {
@@ -84,6 +92,7 @@ fn connect_error(error: io::Error) -> TransportError {
 fn handshake_error(error: io::Error) -> TransportError {
     match error.kind() {
         ErrorKind::PermissionDenied | ErrorKind::InvalidData => TransportError::Rejected,
+        kind if crate::observer::ipc::peer_closed(kind) => TransportError::Rejected,
         _ => TransportError::Broken,
     }
 }
@@ -91,7 +100,7 @@ fn handshake_error(error: io::Error) -> TransportError {
 /// Sends one request and returns its response over a fresh connection, dropped before return.
 /// Private on purpose: see the module docs (no `Stop` path).
 fn exchange(label: &str, request: &Request, timeout: Duration) -> Result<Response, TransportError> {
-    let inner = PipeStream::connect(label, timeout).map_err(connect_error)?;
+    let inner = IpcStream::connect(label, timeout).map_err(connect_error)?;
     let stream = Bounded { inner, deadline: Instant::now() + timeout };
     let mut session = Session::connect(stream, |s| s.inner.verify_peer_user()).map_err(handshake_error)?;
     session.write(request).map_err(|_| TransportError::Broken)?;

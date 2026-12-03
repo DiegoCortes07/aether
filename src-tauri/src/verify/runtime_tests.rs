@@ -145,9 +145,16 @@ fn an_unset_empty_or_relative_local_app_data_gives_no_base() {
     assert_eq!(base_from(Some(OsString::from("relative/dir"))), None);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_default_base_reads_local_app_data() {
     assert_eq!(default_base(), base_from(std::env::var_os("LOCALAPPDATA")));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_base_is_the_xdg_state_folder() {
+    assert_eq!(default_base(), crate::platform_paths::unix_state_dir(&|name| std::env::var_os(name)));
 }
 
 #[test]
@@ -373,7 +380,7 @@ fn a_check_that_outlasts_the_time_limit_gives_timeout_and_leaves_nothing_behind(
 
 #[test]
 fn the_check_runs_in_a_folder_under_the_snapshots_dir_and_never_in_the_project() {
-    let rig = Rig::new("where", "const test = require('node:test');\nError.stackTraceLimit = 0;\ntest('where', () => { throw new Error('CWD=' + process.cwd()); });\n");
+    let rig = Rig::new("where", "const test = require('node:test');\nError.stackTraceLimit = 0;\ntest('where', () => { throw new Error('CWD ' + process.cwd()); });\n");
     let r = receipt_of(rig.run(false, None));
     assert_eq!(r.verdict, "failed", "excerpt: {}", r.excerpt);
     let shown = r.excerpt.replace('\\', "/").to_lowercase();

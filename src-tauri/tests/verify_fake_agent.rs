@@ -89,9 +89,19 @@ fn field(integrity: &str, key: &str) -> String {
 
 fn number(integrity: &str, key: &str) -> u64 { field(integrity, key).parse().unwrap_or_else(|_| panic!("{key} is not a number in {integrity}")) }
 
+#[cfg(windows)]
 fn pid_is_alive(pid: u32) -> bool {
     let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().expect("tasklist");
     String::from_utf8_lossy(&out.stdout).split_whitespace().any(|token| token == pid.to_string())
+}
+
+/// Running: a zombie only waits for its parent to read its status.
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().chars().next()? != 'Z'))
+        .unwrap_or(false)
 }
 
 // ---- the fake agent ---------------------------------------------------------------------------------------------
@@ -372,6 +382,29 @@ fn file_outside_the_evidence() {
     assert_eq!(agent.read("src/sneaky.js"), "module.exports = 'nobody announced me';\n", "the verifier left the file alone");
 }
 
+/// A program the check starts stays in the check's process group, so it ends with the check (what a Windows job gives every
+/// child, detached ones too). A child that puts itself in a session of its own (`detached: true` in node) is the documented
+/// limit of process groups and is not asserted here.
+#[cfg(unix)]
+#[test]
+fn child_process_dies() {
+    let dir = unique_dir("pid");
+    let pid_file = dir.join("child.pid");
+    let body = format!(
+        "const {{ spawn }} = require('node:child_process');\n\
+         const child = spawn(process.execPath, ['-e', 'setInterval(()=>{{}},1000)'], {{ stdio: 'ignore' }});\n\
+         child.unref();\nfs.writeFileSync({}, String(child.pid));",
+        path_js(&pid_file)
+    );
+    let agent = FakeAgent::with_test("child", suite(&body));
+    let r = passing_turn(&agent, "module.exports = 'child';\n");
+    assert_eq!(r.verdict, "passed", "excerpt: {}", r.excerpt);
+    let pid: u32 = std::fs::read_to_string(&pid_file).expect("the check wrote the pid of its child").trim().parse().unwrap();
+    wait_until(Duration::from_secs(15), "the child to die with its check", || !pid_is_alive(pid));
+    assert_eq!(agent.leftovers(), (0, 0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn child_process_dies() {
@@ -428,6 +461,25 @@ fn path_with_spaces_and_unicode() {
     assert_eq!(r.project, agent.project_text());
     assert_eq!(agent.stored_count(), 1);
     assert_eq!(agent.leftovers(), (0, 0));
+}
+
+/// The Unix kind of the same trap: a symbolic link that leads back to a folder above the project.
+#[cfg(unix)]
+#[test]
+fn circular_symlink() {
+    let agent = FakeAgent::standard("symlink");
+    let link = agent.project.join("loop");
+    std::os::unix::fs::symlink(&agent.root, &link).unwrap();
+    let r = passing_turn(&agent, "module.exports = 'around in circles';\n");
+    // Whatever the verdict, there is one and nothing is left behind.
+    eprintln!("symlink verdict: {} / {} / {}", r.verdict, r.integrity, r.excerpt);
+    assert!(["passed", "failed", "unavailable", "timeout", "not_run"].contains(&r.verdict.as_str()), "{}", r.verdict);
+    if r.verdict == "passed" {
+        assert_eq!(field(&r.integrity, "partial"), "false", "a pass on a partial copy must never be green: {}", r.integrity);
+    }
+    assert_eq!(agent.stored_count(), 1);
+    assert_eq!(agent.leftovers(), (0, 0));
+    assert!(link.exists() && std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link itself is still the user's");
 }
 
 #[cfg(windows)]

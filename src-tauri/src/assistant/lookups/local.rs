@@ -6,15 +6,18 @@ pub(crate) struct Outcome { pub text: String, pub summary: String, pub ok: bool,
 struct Reader<'a> { known: Vec<PathBuf>, memory: Option<&'a Memory>, outside_reads: u64, outside_audits: u64, remaining_entries: usize }
 
 /// Accept only ordinary absolute local paths. Check names before and after canonicalization.
-fn permitted(path: &Path, internal: bool) -> bool {
+pub(super) fn permitted(path: &Path, internal: bool) -> bool {
     let raw=path.to_string_lossy();
     let text=if internal {raw.strip_prefix("\\\\?\\").filter(|s|s.as_bytes().get(1)==Some(&b':')).unwrap_or(&raw)} else {&raw};
     let normalized=text.replace('\\',"/");
     if !path.is_absolute() || normalized.starts_with("//") || text.chars().any(char::is_control) {return false;}
+    if crate::platform_paths::is_unix_system_path(path) {return false;}
     #[cfg(windows)] {
         let bytes=text.as_bytes();
-        if bytes.get(1)==Some(&b':') && crate::terminal::win::is_remote_drive(bytes[0] as char) {return false;}
+        if bytes.get(1)==Some(&b':') && crate::terminal::sys::is_remote_drive(bytes[0] as char) {return false;}
     }
+    #[cfg(unix)]
+    if crate::terminal::sys::is_remote_path(path) {return false;}
     for (i,name) in normalized.split('/').enumerate() {
         if name.is_empty() || name=="." {continue;}
         if i==0 && name.len()==2 && name.as_bytes()[0].is_ascii_alphabetic() && name.ends_with(':') {continue;}

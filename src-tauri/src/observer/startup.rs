@@ -7,15 +7,12 @@ use std::sync::Arc;
 
 /// The launcher's result types, re-exported (the `launch` module stays private) so the terminal client and tests
 /// can name them. Visibility only.
-#[cfg(windows)]
 pub(crate) use super::launch::Outcome as LaunchResult;
-#[cfg(windows)]
 pub(crate) use super::launch::Reason as LaunchFailure;
 
 /// The real launcher: starts the detached observer for `root` unless one answers, with the default timing.
 /// Blocks the caller: typically ~250 ms; on failure up to the copy time + 10 s (`launch::DEADLINE`) + one
 /// 500 ms probe (`launch::PROBE_TIMEOUT`).
-#[cfg(windows)]
 pub(crate) fn launch_real(root: &DataRoot) -> super::launch::Outcome {
     use super::launch::{launch, pipe_probe, ProcessSpawner, SystemClock, Timing};
     launch(root, &ProcessSpawner, &pipe_probe(root), &SystemClock::new(), Timing::DEFAULT)
@@ -26,7 +23,6 @@ pub(crate) fn launch_real(root: &DataRoot) -> super::launch::Outcome {
 /// `on_reset` runs right after the store was emptied (the observer's epoch changed) and before the
 /// events delivered again; `on_report` runs after each report was stored in `slot`. A panic in either
 /// ends the loop like any callback. The label is derived from `root` exactly as the observer derives it.
-#[cfg(windows)]
 pub(crate) fn start_mirror(
     root: &DataRoot,
     mirrored: Sink,
@@ -49,7 +45,6 @@ pub(crate) fn start_mirror(
 /// Client mode: merges the usage snapshots of the observer owning `root` through `sink` (the normal usage sink), only
 /// entries newer than `store`'s, reports the observer's own facts (`Status`) to `on_facts` and its feed coverage to
 /// `on_feed` on each `Status` answer that carries one. Same label derivation as `start_mirror`.
-#[cfg(windows)]
 pub(crate) fn start_usage_mirror_with_feed(
     root: &DataRoot,
     sink: crate::usage::UsageSink,

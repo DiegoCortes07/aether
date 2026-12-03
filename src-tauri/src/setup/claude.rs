@@ -44,9 +44,15 @@ pub(crate) fn parse_settings(text: &str) -> Result<Value, String> {
     }
 }
 
-/// Claude Code's status line entry for the script: `node "<absolute path>"`.
+/// The shell command of the status line: `node "<absolute path>"` for Windows, `node '<absolute path>'` for a POSIX shell, where
+/// single quotes keep `$`, a backtick, a double quote and a space literal (a single quote in the path becomes `'\''`).
+pub(crate) fn status_line_command(script: &Path, posix: bool) -> String {
+    if posix { format!("node '{}'", script.display().to_string().replace('\'', r"'\''")) } else { format!("node \"{}\"", script.display()) }
+}
+
+/// Claude Code's status line entry for the script, quoted for the shell of this platform.
 pub(crate) fn status_line_value(script: &Path) -> Value {
-    json!({ "type": "command", "command": format!("node \"{}\"", script.display()) })
+    json!({ "type": "command", "command": status_line_command(script, !cfg!(windows)) })
 }
 
 fn is_ours(status_line: &Value) -> bool {

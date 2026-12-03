@@ -41,7 +41,7 @@ impl OpenCodeProvider {
     pub fn from_env() -> Option<Self> {
         let on = std::env::var("AGENT_RADAR_ASSISTANT_FALLBACK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("opencode"));
         let model = std::env::var("AGENT_RADAR_ASSISTANT_FALLBACK_MODEL").ok().map(|m| m.trim().to_owned()).filter(|m| valid_model(m) && m.contains('/'))?;
-        on.then(|| Self { program: find_opencode().unwrap_or_else(|| PathBuf::from("opencode.exe")), prefix: vec![], workspace: workspace(), model })
+        on.then(|| Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model })
     }
 
     #[cfg(test)]
@@ -52,17 +52,20 @@ impl OpenCodeProvider {
 
 fn workspace() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(dir); }
-    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("agent-radar").join("assistant-opencode")
+    crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode")
 }
 
-/// The native executable. A bare `opencode.cmd` shim is never run, because cmd.exe would interpret arguments.
+/// The native executable (`opencode.exe` on Windows, `opencode` elsewhere). A bare `opencode.cmd` shim is never run,
+/// because cmd.exe would interpret arguments.
 fn find_opencode() -> Option<PathBuf> {
     let paths = std::env::split_paths(&std::env::var_os("PATH")?).collect::<Vec<_>>();
-    paths.iter().flat_map(|d| [d.join("opencode.exe"), d.join("node_modules").join("@opencode").join("cli").join("bin").join("opencode.exe")])
-        .find(|p| p.is_file())
+    paths.iter().flat_map(|d| opencode_candidates(d)).find(|p| p.is_file())
+}
+
+/// Where the executable may sit under one `PATH` folder: the folder itself or the npm package's `bin`.
+fn opencode_candidates(dir: &Path) -> [PathBuf; 2] {
+    let file = crate::platform_paths::exe("opencode");
+    [dir.join(&file), dir.join("node_modules").join("@opencode").join("cli").join("bin").join(&file)]
 }
 
 fn ensure_config(workspace: &Path) -> Result<(), AssistantError> {

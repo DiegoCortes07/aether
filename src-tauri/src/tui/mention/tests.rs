@@ -11,7 +11,11 @@ fn sample() -> Vec<Candidate> {
         ("1a2b".to_owned(), Some("revisor".to_owned()), "claude".to_owned(), r"C:\proj".to_owned()),
         ("9z".to_owned(), None, "codex".to_owned(), r"C:\otro".to_owned()),
     ];
+    // A mission's slug is the last component of its worktree path, spelled the way the platform spells it.
+    #[cfg(windows)]
     let missions = vec![(r"C:\src\demo-worktrees\arreglo-login".to_owned(), r"C:\src\demo".to_owned())];
+    #[cfg(unix)]
+    let missions = vec![("/src/demo-worktrees/arreglo-login".to_owned(), "/src/demo".to_owned())];
     let files = vec!["src/main.rs".to_owned(), "docs/revisar.md".to_owned(), "README.md".to_owned(), "notas varias/a b.txt".to_owned()];
     candidates(&terminals, &missions, &files)
 }
@@ -167,6 +171,8 @@ fn listing_a_repository_never_runs_the_fsmonitor_its_config_names() {
     touch(&dir.0, "a.txt");
     let hook = dir.0.join("fsmon.sh");
     std::fs::write(&hook, "#!/bin/sh\necho ran > \"$PWD/marca.txt\"\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     assert!(git(&["add", "a.txt"]).status.success(), "git asks an fsmonitor only once there is an index");
     assert!(git(&["config", "core.fsmonitor", &hook.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")]).status.success());
     // The control: this git does run it.

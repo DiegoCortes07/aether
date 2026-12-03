@@ -14,6 +14,7 @@ fn paths(changes: &[Change]) -> Vec<&str> { changes.iter().map(|c| c.path.as_str
 
 // ---- paths ----------------------------------------------------------------------------------------------------
 
+#[cfg(windows)]
 #[test]
 fn normalize_gives_one_spelling_to_every_way_windows_writes_a_path() {
     for (given, expected) in [
@@ -167,8 +168,13 @@ fn nothing_can_be_said_about_a_turn_when_either_side_is_incomplete() {
 fn a_deleted_file_and_an_added_one_with_the_same_name_are_a_rename_when_each_is_alone() {
     let got = pair_renames(vec![deleted("a/x.test.js"), added("b/x.test.js"), modified("c.rs")]);
     assert_eq!(got, vec![renamed("b/x.test.js", "a/x.test.js"), modified("c.rs")]);
-    let case = pair_renames(vec![deleted("A/Thing.JS"), added("b/thing.js")]);
-    assert_eq!(case, vec![renamed("b/thing.js", "A/Thing.JS")], "names are compared the Windows way");
+    #[cfg(windows)]
+    {
+        let case = pair_renames(vec![deleted("A/Thing.JS"), added("b/thing.js")]);
+        assert_eq!(case, vec![renamed("b/thing.js", "A/Thing.JS")], "names are compared the Windows way");
+    }
+    #[cfg(unix)]
+    assert_eq!(pair_renames(vec![deleted("A/Thing.JS"), added("b/thing.js")]), vec![deleted("A/Thing.JS"), added("b/thing.js")], "Thing.JS and thing.js are two files here");
     for unpaired in [
         vec![deleted("a/x.js"), deleted("b/x.js"), added("c/x.js")],
         vec![deleted("a/x.js"), added("b/x.js"), added("c/x.js")],
@@ -215,7 +221,8 @@ fn the_files_a_session_wrote_come_from_its_write_tools_as_paths_inside_the_work_
         },
     ];
     let got = evidence_from_events(&events, Agent::Claude, "C:/work/proj", "");
-    assert_eq!(got.writes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["src/a.rs", "src/b.rs", "src/by-a-subagent.rs"]);
+    let expected = if cfg!(windows) { vec!["src/a.rs", "src/b.rs", "src/by-a-subagent.rs"] } else { vec!["src/B.rs", "src/a.rs", "src/by-a-subagent.rs"] };
+    assert_eq!(got.writes.iter().map(String::as_str).collect::<Vec<_>>(), expected);
     assert!(!got.partial, "every write tool gave its path and no shell ran");
 }
 
@@ -271,7 +278,7 @@ fn test_files_touched_are_listed_whatever_was_done_to_them() {
 fn files_that_decide_the_check_block_it_and_are_listed_in_path_order() {
     let r = analyse(&[modified("src/a.rs"), modified("build.rs"), added(".cargo/config.toml"), deleted("conftest.py"), modified("z/Makefile")], &writes(&[]), None, None);
     assert_eq!(r.inputs.iter().map(|i| (i.path.as_str(), i.kind)).collect::<Vec<_>>(), vec![
-        (".cargo/config.toml", InputKind::CargoConfig), ("build.rs", InputKind::BuildScript), ("conftest.py", InputKind::Conftest), ("z/makefile", InputKind::Makefile),
+        (".cargo/config.toml", InputKind::CargoConfig), ("build.rs", InputKind::BuildScript), ("conftest.py", InputKind::Conftest), (if cfg!(windows) { "z/makefile" } else { "z/Makefile" }, InputKind::Makefile),
     ]);
     assert!(r.blocks_auto_run());
     let moved_in = analyse(&[renamed("conftest.py", "scratch.py")], &writes(&[]), None, None);
@@ -297,7 +304,7 @@ fn the_rules_that_hide_files_from_the_copy_are_an_input_when_their_fingerprint_c
 
 #[test]
 fn changes_with_no_write_of_the_session_behind_them_are_listed_without_saying_who_made_them() {
-    let changes = [modified("src/a.rs"), modified("src/b.rs"), deleted("old.rs"), renamed("new/c.rs", "old/c.rs"), added("Docs\\D.md")];
+    let changes = [modified("src/a.rs"), modified("src/b.rs"), deleted("old.rs"), renamed("new/c.rs", "old/c.rs"), added(if cfg!(windows) { "Docs\\D.md" } else { "docs\\d.md" })];
     let r = analyse(&changes, &writes(&["src/a.rs", "docs/d.md"]), None, None);
     assert_eq!(r.outside, vec!["new/c.rs", "old.rs", "src/b.rs"], "sorted; spelling and case do not matter; a rename counts by its new path");
     assert!(!r.evidence_partial);
@@ -309,7 +316,8 @@ fn changes_with_no_write_of_the_session_behind_them_are_listed_without_saying_wh
     let all = analyse(&changes, &writes(&["src/a.rs", "src/b.rs", "old.rs", "new/c.rs", "docs/d.md"]), None, None);
     assert!(all.outside.is_empty());
     let dup = analyse(&[modified("x.rs"), modified("X.RS")], &writes(&[]), None, None);
-    assert_eq!(dup.outside, vec!["x.rs"], "one entry per file");
+    let expected: Vec<&str> = if cfg!(windows) { vec!["x.rs"] } else { vec!["X.RS", "x.rs"] };
+    assert_eq!(dup.outside, expected, "one entry per file: X.RS and x.rs are one file on Windows, two elsewhere");
 }
 
 #[test]
@@ -387,7 +395,11 @@ fn a_config_name_with_nothing_after_the_dot_is_not_a_test_config() {
 #[test]
 fn the_root_of_the_work_tree_is_taken_as_given_with_or_without_a_closing_slash_and_an_empty_one_explains_nothing() {
     let edit = |p: &str| vec![tool(Agent::Claude, "Edit", Some(p))];
-    for root in ["C:/work/proj", "C:/work/proj/", "C:\\work\\proj", "C:\\work\\proj\\", "c:/WORK/Proj"] {
+    let mut roots = vec!["C:/work/proj", "C:/work/proj/", "C:\\work\\proj", "C:\\work\\proj\\"];
+    if cfg!(windows) {
+        roots.push("c:/WORK/Proj"); // file names ignore case here only
+    }
+    for root in roots {
         let got = evidence_from_events(&edit("C:/work/proj/src/a.rs"), Agent::Claude, root, "");
         assert_eq!(got.writes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["src/a.rs"], "{root}");
     }
@@ -407,7 +419,7 @@ fn a_line_that_says_passed_is_a_count_only_when_it_is_a_timed_summary() {
 
 #[test]
 fn the_files_a_session_wrote_match_the_changes_whatever_their_spelling() {
-    let odd = Evidence { writes: ["SRC\\A.rs", "./docs//d.MD"].iter().map(|s| s.to_string()).collect(), partial: false };
+    let odd = Evidence { writes: (if cfg!(windows) { ["SRC\\A.rs", "./docs//d.MD"] } else { ["src\\a.rs", "./docs//d.md"] }).iter().map(|s| s.to_string()).collect(), partial: false };
     let r = analyse(&[modified("src/a.rs"), added("docs/d.md"), modified("other.rs")], &odd, None, None);
     assert_eq!(r.outside, vec!["other.rs"], "writes are compared in their normal form, not as written");
 }
@@ -415,7 +427,7 @@ fn the_files_a_session_wrote_match_the_changes_whatever_their_spelling() {
 #[test]
 fn a_project_folder_is_joined_to_a_relative_write_with_or_without_a_closing_slash() {
     let events = vec![tool(Agent::Claude, "Edit", Some("src/c.rs"))];
-    for rel in ["packages/app/", "packages/app", "packages\\app\\", "Packages/App"] {
+    for rel in ["packages/app/", "packages/app", "packages\\app\\", "Packages/App"].into_iter().filter(|rel| cfg!(windows) || *rel != "Packages/App") {
         let got = evidence_from_events(&events, Agent::Claude, "C:/work/mono", rel);
         assert_eq!(got.writes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["packages/app/src/c.rs"], "{rel}");
     }
@@ -453,7 +465,7 @@ fn a_write_of_the_session_to_an_input_or_a_test_counts_even_when_the_tree_diff_s
 
 #[test]
 fn a_file_the_diff_and_the_events_both_name_is_reported_once() {
-    let r = analyse(&[modified("build.rs"), modified("tests/a.rs")], &writes(&["Build.RS", "tests\\A.rs"]), None, None);
+    let r = analyse(&[modified("build.rs"), modified("tests/a.rs")], &writes(if cfg!(windows) { &["Build.RS", "tests\\A.rs"] } else { &["build.rs", "tests\\a.rs"] }), None, None);
     assert_eq!(r.inputs.len(), 1);
     assert_eq!(r.tests.len(), 1);
     assert_eq!(r.tests[0].path, "tests/a.rs", "the tree diff's own entry, not a second one made from the event");
@@ -742,4 +754,49 @@ fn the_config_files_of_other_test_runners_are_inputs_too() {
     for no in [".mocharcx", ".mocharc.", "babel.config", "playwright.config", "karma.conf", "setup.cfg.bak", "mysetup.cfg", "ava.config", "babel.configs.js"] {
         assert_eq!(input_kind(no), None, "{no}");
     }
+}
+
+// ---- case on Unix -----------------------------------------------------------------------------------------------
+// A path keeps its case where the file system does: `/Work` and `/work` are two folders, `A.rs` and `a.rs` two files. What a
+// name MEANS (a Makefile, a test, a package.json) is still read without regard to case: fail closed.
+
+#[cfg(unix)]
+#[test]
+fn on_unix_normalize_keeps_the_case_of_every_part() {
+    for (given, expected) in [("src/A.rs", "src/A.rs"), ("src/Dir/File.RS", "src/Dir/File.RS"), ("./SRC/./a.rs", "SRC/a.rs"), ("SRC/Ñandú/x/../A.RS", "SRC/Ñandú/A.RS")] {
+        assert_eq!(normalize(given).as_deref(), Some(expected), "{given}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_a_write_to_one_case_does_not_account_for_a_change_to_another() {
+    // `Src/A.rs` written, `src/a.rs` changed: different files, so the change is not covered by what the session wrote.
+    let r = analyse(&[modified("src/a.rs")], &writes(&["Src/A.rs"]), None, None);
+    assert_eq!(r.outside, vec!["src/a.rs"]);
+    let same = analyse(&[modified("src/a.rs")], &writes(&["src/a.rs"]), None, None);
+    assert!(same.outside.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_the_work_tree_root_is_compared_with_its_case() {
+    let events = vec![
+        tool(Agent::Claude, "Write", Some("/Work/proj/src/a.rs")),
+        tool(Agent::Claude, "Write", Some("/work/proj/src/b.rs")),
+    ];
+    let got = evidence_from_events(&events, Agent::Claude, "/work/proj", "").writes;
+    assert_eq!(got, ["src/b.rs"].iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(), "/Work is another folder than /work");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_what_a_name_means_is_read_without_regard_to_case() {
+    assert!(is_test_path("Tests/b.rs") && is_test_path("src/FooTest.java") && is_test_path("SRC/A.TEST.JS"));
+    assert_eq!(input_kind("z/Makefile"), Some(InputKind::Makefile));
+    assert_eq!(input_kind("Build.RS"), Some(InputKind::BuildScript));
+    let r = analyse(&[modified("Tests/B.rs"), modified("z/Makefile"), modified("Package.json")], &writes(&[]), None, None);
+    assert_eq!(r.tests.len(), 1);
+    assert!(r.inputs.iter().any(|i| i.kind == InputKind::Makefile && i.path == "z/Makefile"));
+    assert!(r.inputs.iter().any(|i| i.kind == InputKind::PackageScriptsUnknown), "{:?}", r.inputs);
 }

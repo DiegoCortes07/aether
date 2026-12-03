@@ -1,4 +1,3 @@
-#[cfg(windows)]
 mod mirror {
     use super::super::start_mirror;
     use crate::model::{Agent, AgentEvent, Kind};
@@ -281,15 +280,20 @@ mod mirror {
         let (_temp, root) = temp_root();
         let base = root.as_path().to_str().unwrap().to_owned();
         let lbl = |s: &str| label(&DataRoot::new(std::path::PathBuf::from(s)).unwrap());
-        let mut lower_drive = base.clone();
-        lower_drive.replace_range(0..1, &base[0..1].to_lowercase());
-        let variants = [
-            format!("{base}\\"),
-            base.replace(std::path::MAIN_SEPARATOR, "/"),
-            lower_drive,
-            format!("{base}\\sub\\.."),
-            base.to_uppercase(),
-        ];
+        #[cfg(windows)]
+        let variants = {
+            let mut lower_drive = base.clone();
+            lower_drive.replace_range(0..1, &base[0..1].to_lowercase());
+            [
+                format!("{base}\\"),
+                base.replace(std::path::MAIN_SEPARATOR, "/"),
+                lower_drive,
+                format!("{base}\\sub\\.."),
+                base.to_uppercase(),
+            ]
+        };
+        #[cfg(unix)]
+        let variants = [format!("{base}/"), format!("{base}/sub/.."), format!("{base}/."), base.to_uppercase()];
         let expected = lbl(&base);
         assert_eq!(lbl(&base.clone()), expected, "identical spelling, same label");
         for (i, variant) in variants.iter().enumerate() {

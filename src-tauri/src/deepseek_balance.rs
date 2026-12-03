@@ -1,8 +1,8 @@
 //! Remaining DeepSeek balance (`GET /user/balance`).
 //!
 //! The API key is a credential: it lives only in the operating-system credential store (Windows
-//! Credential Manager), is never returned to the UI, never logged and never put in an error text. The only
-//! place it is sent is the `Authorization` header of one request to `https://api.deepseek.com`; redirects are
+//! Credential Manager; the Secret Service on Linux, with the environment as a read-only fallback), is never returned to the
+//! UI, never logged and never put in an error text. The only place it is sent is the `Authorization` header of one request to `https://api.deepseek.com`; redirects are
 //! not followed, so a server cannot bounce the key somewhere else.
 
 use serde::Serialize;
@@ -38,6 +38,12 @@ pub trait KeyStore: Send + Sync {
     fn set(&self, key: &str) -> Result<(), String>;
     fn clear(&self) -> Result<(), String>;
 }
+
+/// Start of the fixed sentence a Linux save answers when there is no Secret Service; the panel shows that one as it is.
+pub(crate) const NO_SERVICE_PREFIX: &str = "No hay un servicio de secretos";
+
+#[cfg(target_os = "linux")]
+mod secret_service;
 
 #[cfg(windows)]
 pub struct OsKeyStore {
@@ -75,21 +81,40 @@ impl KeyStore for OsKeyStore {
     }
 }
 
+/// Linux: the Secret Service when a session bus is there; otherwise nothing is read and a save says why (`secret_service`).
+#[cfg(target_os = "linux")]
+pub struct OsKeyStore(secret_service::Store<secret_service::Keyring>);
+#[cfg(target_os = "linux")]
+impl OsKeyStore {
+    pub fn new(account: &'static str) -> Self { Self(secret_service::Store::system(account)) }
+    pub fn deepseek() -> Self { Self::new(ACCOUNT) }
+}
+#[cfg(target_os = "linux")]
+impl Default for OsKeyStore {
+    fn default() -> Self { Self::deepseek() }
+}
+#[cfg(target_os = "linux")]
+impl KeyStore for OsKeyStore {
+    fn get(&self) -> Result<Option<String>, String> { self.0.get() }
+    fn set(&self, key: &str) -> Result<(), String> { self.0.set(key) }
+    fn clear(&self) -> Result<(), String> { self.0.clear() }
+}
+
 /// Other platforms have no credential store wired in: refuse rather than keep a secret in plain text.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub struct OsKeyStore {
     _account: &'static str,
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl OsKeyStore {
     pub const fn new(account: &'static str) -> Self { Self { _account: account } }
     pub const fn deepseek() -> Self { Self::new(ACCOUNT) }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Default for OsKeyStore {
     fn default() -> Self { Self::deepseek() }
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl KeyStore for OsKeyStore {
     fn get(&self) -> Result<Option<String>, String> { Ok(None) }
     fn set(&self, _: &str) -> Result<(), String> { Err("no credential store on this platform".into()) }
@@ -121,7 +146,7 @@ impl<S: KeyStore> KeyStore for EnvFallback<S> {
     fn clear(&self) -> Result<(), String> { self.inner.clear() }
 }
 
-/// The production DeepSeek store: Credential Manager first, then `DEEPSEEK_API_KEY` from the process environment.
+/// The production DeepSeek store: the OS credential store first (Credential Manager, the Secret Service), then `DEEPSEEK_API_KEY` from the process environment.
 pub fn deepseek_with_env() -> EnvFallback<OsKeyStore> {
     EnvFallback::new(OsKeyStore::deepseek(), |name: &str| std::env::var(name).ok())
 }

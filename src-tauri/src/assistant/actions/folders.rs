@@ -90,8 +90,13 @@ fn remote_drive(path: &str) -> bool {
     #[cfg(windows)]
     {
         let bytes = path.as_bytes();
-        if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() { return crate::terminal::win::is_remote_drive(bytes[0] as char); }
+        if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() { return crate::terminal::sys::is_remote_drive(bytes[0] as char); }
     }
-    let _ = path;
-    false
+    #[cfg(unix)]
+    return crate::terminal::sys::is_remote_path(std::path::Path::new(path));
+    #[cfg(windows)]
+    {
+        let _ = path;
+        false
+    }
 }

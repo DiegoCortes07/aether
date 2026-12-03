@@ -47,7 +47,7 @@ impl Fixture {
 fn parts() -> Parts {
     let store = Arc::new(EventStore::new(8));
     let mut e = AgentEvent::new(Agent::Claude, "s1", crate::collector::now_ms(), Kind::Prompt);
-    e.project = Some("C:/w/Alpha".into());
+    e.project = Some(if cfg!(windows) { "C:/w/Alpha" } else { "/w/Alpha" }.into());
     store.push(e);
     Parts { store, usage: Arc::new(Vec::new), claude: Arc::new(ClaudeUsageStatus::default) }
 }
@@ -112,13 +112,35 @@ fn an_action_the_model_asks_for_is_refused_because_this_client_hosts_no_terminal
     assert!(terminals.list().unwrap().is_empty(), "this client hosts no terminal, so there is no target to write to");
 }
 
-/// A `PATH` of one folder holding empty files named like the executables.
+/// A `PATH` of one folder holding empty files named like the executables (runnable ones, where that matters).
 fn path_with(files: &[&str]) -> (Fixture, HostTerminals) {
     let f = fixture("path");
-    for name in files { std::fs::write(f.dir.join(name), b"").unwrap(); }
+    for name in files { make_runnable(&f.dir.join(name)); }
     let path = f.dir.to_string_lossy().into_owned();
     let terminals = offline(move |key| (key == "PATH").then(|| path.clone()));
     (f, terminals)
+}
+
+/// An empty file at `path` the host would start.
+fn make_runnable(path: &std::path::Path) {
+    std::fs::write(path, b"").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The file a program has on this platform's `PATH`: `claude.exe` and `agy.exe`, an npm `.cmd` shim for `codex` and
+/// `opencode` on Windows, the bare name elsewhere.
+fn shims(programs: &[&str]) -> Vec<String> {
+    programs.iter().map(|p| match (cfg!(windows), *p) {
+        (true, "claude" | "agy") => format!("{p}.exe"),
+        (true, "codex" | "opencode") => format!("{p}.cmd"),
+        _ => p.to_string(),
+    }).collect()
+}
+
+/// `path_with` over the programs themselves.
+fn path_with_programs(programs: &[&str]) -> (Fixture, HostTerminals) {
+    path_with(&shims(programs).iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 fn availability(terminals: &HostTerminals) -> Vec<(String, bool)> {
@@ -129,12 +151,12 @@ fn availability(terminals: &HostTerminals) -> Vec<(String, bool)> {
 fn the_programs_found_on_the_path_are_the_ones_reported_available() {
     let (_none, empty) = path_with(&[]);
     assert!(availability(&empty).iter().all(|(_, available)| !available), "nothing installed, nothing available");
-    let (_all, some) = path_with(&["claude.exe", "codex.cmd", "agy.exe", "opencode.cmd"]);
+    let (_all, some) = path_with_programs(&["claude", "codex", "agy", "opencode"]);
     let found = availability(&some);
     for id in ["claude", "codex", "agy", "opencode"] {
         assert!(found.contains(&(id.to_owned(), true)), "{id} is on the PATH: {found:?}");
     }
-    assert!(found.contains(&("gentle-shell".to_owned(), false)), "gentle-shell lives under LOCALAPPDATA, which this env does not have: {found:?}");
+    assert!(found.contains(&("gentle-shell".to_owned(), false)), "gentle-shell lives under LOCALAPPDATA (the user's home, on Linux), which this env does not have: {found:?}");
     let (_wrong, odd) = path_with(&["claude.cmd", "codex.ps1", "claude-code.exe"]);
     assert!(availability(&odd).iter().all(|(_, available)| !available), "only the fixed executable names count");
 }
@@ -142,11 +164,14 @@ fn the_programs_found_on_the_path_are_the_ones_reported_available() {
 #[test]
 fn gentle_shell_is_available_when_its_launcher_is_installed() {
     let f = fixture("gentle");
-    let bin = f.dir.join("gentle-shell").join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("gentle-shell.cmd"), b"").unwrap();
+    #[cfg(windows)]
+    let (variable, launcher) = ("LOCALAPPDATA", f.dir.join("gentle-shell").join("bin").join("gentle-shell.cmd"));
+    #[cfg(unix)]
+    let (variable, launcher) = ("HOME", f.dir.join(".local").join("bin").join("gentle-shell"));
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    make_runnable(&launcher);
     let local = f.dir.to_string_lossy().into_owned();
-    let terminals = offline(move |key| (key == "LOCALAPPDATA").then(|| local.clone()));
+    let terminals = offline(move |key| (key == variable).then(|| local.clone()));
     assert!(availability(&terminals).contains(&("gentle-shell".to_owned(), true)));
 }
 
@@ -399,13 +424,13 @@ fn write_kill_and_tail_reach_the_host() {
 
 #[test]
 fn programs_come_from_the_environment_even_with_no_host() {
-    let (_f, terminals) = path_with(&["claude.exe"]);
+    let (_f, terminals) = path_with_programs(&["claude"]);
     assert!(availability(&terminals).contains(&("claude".to_owned(), true)));
 }
 
 #[test]
 fn the_world_of_the_chat_lists_the_programs_it_can_start_instead_of_none_available() {
-    let (_f, some) = path_with(&["claude.exe", "codex.cmd"]);
+    let (_f, some) = path_with_programs(&["claude", "codex"]);
     let f = fixture("world");
     f.create_db();
     let chat = assemble_with(&f.db(), parts(), || f.providers(&[r#"{"say":"Hola."}"#]), Arc::new(some)).ok().unwrap();
@@ -500,7 +525,9 @@ fn the_sessions_the_terminal_mirrors_reach_the_model_on_every_turn() {
     // The rules mention the tag too: the section itself is the last one.
     let world = prompts[0].rsplit("<world>").next().and_then(|w| w.split("</world>").next()).expect("a world section");
     let session = world.lines().find(|l| l.starts_with("- s1 ")).unwrap_or_else(|| panic!("the mirrored session is in the world:\n{world}"));
-    assert!(session.contains("claude") && session.contains("alpha") && session.contains("working"), "its agent, its project and its state: {session}");
+    // Windows folds the case of a path into one project key; Linux keeps it.
+    let project = if cfg!(windows) { "alpha" } else { "Alpha" };
+    assert!(session.contains("claude") && session.contains(project) && session.contains("working"), "its agent, its project and its state: {session}");
     assert!(world.contains("1 live of 1 seen"), "{world}");
 }
 
@@ -510,8 +537,11 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     // files it modified come back to the model as the result of the tool.
     let f = fixture("status");
     f.create_db();
-    seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"miro lo que hizo","calls":[{"tool":"agent_status","args":{}}]}"#, r#"{"say":"corrió los tests y tocó quota.rs"}"#])).ok().expect("builds");
+    // The world of the first turn carries whatever the background snapshot has read by then, and on a fast machine that is the
+    // digest too. Let it finish its pass first and write the digest after it: only the tool, which reads the database live, sees it.
+    assert!(chat.backend.aether.freeze_snapshot_for_test(std::time::Duration::from_secs(10)), "the snapshot never finished a pass");
+    seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
     let reply = chat.backend.aether.say("¿qué hizo claude?").unwrap().reply;
     let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "corrió los tests y tocó quota.rs");
@@ -522,7 +552,7 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     let answer = &prompts[1];
     assert!(answer.contains("cargo test --lib tui"), "the command the agent ran:\n{answer}");
     assert!(answer.contains("src/tui/quota.rs"), "the file it modified:\n{answer}");
-    assert!(!prompts[0].contains("cargo test --lib tui"), "it was read by the tool, not known beforehand");
+    assert!(!prompts[0].contains("cargo test --lib tui"), "it was read by the tool, not known beforehand:\n{}", prompts[0]);
 }
 
 #[test]
@@ -554,7 +584,7 @@ fn with_no_digest_yet_the_tool_says_so_instead_of_inventing_activity() {
 
 #[test]
 fn start_agent_is_now_offered_from_the_tui_chat_instead_of_refused_for_hosting_no_terminals() {
-    let (_path, terminals) = path_with(&["claude.exe"]);
+    let (_path, terminals) = path_with_programs(&["claude"]);
     let f = fixture("start");
     f.create_db();
     let on = crate::persistence::AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };

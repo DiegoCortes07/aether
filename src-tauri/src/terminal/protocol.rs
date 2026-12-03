@@ -420,6 +420,8 @@ const RESUME_ID_MAX: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProgram {
     pub argv: Vec<OsString>,
+    /// Variables the program starts with on top of the host's own (the Zsh console's `ZDOTDIR`); empty for everything else.
+    pub env: Vec<(OsString, OsString)>,
     pub linked_session_id: Option<String>,
     /// Set for a Gentle Shell launch that chose a profile or a model: the host writes the extension and the one-shot handoff
     /// for it (`gentle_extension`) just before the spawn. The resolver itself writes nothing.
@@ -446,11 +448,20 @@ struct CliProgram {
     executables: &'static [&'static str],
 }
 
+#[cfg(windows)]
 const CLI_PROGRAMS: [CliProgram; 4] = [
     CliProgram { id: PROGRAM_CLAUDE, label: "Claude Code", executables: &["claude.exe"] },
     CliProgram { id: PROGRAM_CODEX, label: "Codex", executables: &["codex.exe", "codex.cmd"] },
     CliProgram { id: PROGRAM_OPENCODE, label: "OpenCode", executables: &["opencode.exe", "opencode.cmd"] },
     CliProgram { id: PROGRAM_AGY, label: "Antigravity CLI", executables: &["agy.exe", "agy.cmd"] },
+];
+/// On Unix a program is a file with its bare name and an execute bit.
+#[cfg(unix)]
+const CLI_PROGRAMS: [CliProgram; 4] = [
+    CliProgram { id: PROGRAM_CLAUDE, label: "Claude Code", executables: &["claude"] },
+    CliProgram { id: PROGRAM_CODEX, label: "Codex", executables: &["codex"] },
+    CliProgram { id: PROGRAM_OPENCODE, label: "OpenCode", executables: &["opencode"] },
+    CliProgram { id: PROGRAM_AGY, label: "Antigravity CLI", executables: &["agy"] },
 ];
 
 /// The executable names the host looks for to start a CLI program (empty for any other id), for the words of a refusal.
@@ -458,14 +469,47 @@ pub fn cli_executables(program_id: &str) -> &'static [&'static str] {
     CLI_PROGRAMS.iter().find(|c| c.id == program_id).map_or(&[], |c| c.executables)
 }
 
+#[cfg(windows)]
 fn cmd_exe(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     let root = env("SystemRoot").filter(|s| !s.is_empty()).unwrap_or_else(|| "C:\\Windows".to_string());
     PathBuf::from(root).join("System32").join("cmd.exe")
 }
 
+/// `%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd`; it may not exist.
+#[cfg(windows)]
 fn gentle_shell_cmd(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let local = env("LOCALAPPDATA").filter(|s| !s.is_empty())?;
     Some(PathBuf::from(local).join("gentle-shell").join("bin").join("gentle-shell.cmd"))
+}
+
+/// The `gentle-shell` the user installed: the first one on the `PATH`, else `~/.local/bin/gentle-shell`. `None` when neither
+/// is a runnable file (and `HOME` is not an absolute folder).
+#[cfg(unix)]
+fn gentle_shell_cmd(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    gentle_shell_found_by(env, find_in_path)
+}
+
+/// `gentle_shell_cmd` with the `PATH` search made by `find` (the program list passes its cached one).
+#[cfg(unix)]
+fn gentle_shell_found_by(env: &dyn Fn(&str) -> Option<String>, find: fn(&[&str], &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>) -> Option<PathBuf> {
+    find(&["gentle-shell"], env).or_else(|| {
+        let home = PathBuf::from(env("HOME").filter(|s| !s.is_empty())?);
+        let user_bin = home.join(".local").join("bin").join("gentle-shell");
+        (home.is_absolute() && is_runnable(&user_bin)).then_some(user_bin)
+    })
+}
+
+/// A file the host may start: it needs an execute bit (any of the three).
+#[cfg(unix)]
+pub(super) fn is_runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// A file the host may start: on Windows it only has to be a file.
+#[cfg(windows)]
+pub(super) fn is_runnable(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn test_shell_allowed(env: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -484,8 +528,17 @@ pub fn validate_resume_id(id: &str) -> Result<&str, TermError> {
     if ok { Ok(id) } else { Err(TermError::bad_resume()) }
 }
 
+/// The `PATH` entries that may be searched: absolute directories only, so never the working directory, an empty, relative,
+/// quoted or unexpanded (`~`, `$HOME`) entry. The list is split by the platform's own rule.
+#[cfg(unix)]
+fn path_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let Some(path) = env("PATH") else { return Vec::new() };
+    std::env::split_paths(&path).filter(|dir| dir.as_os_str().as_encoded_bytes().first() == Some(&b'/')).collect()
+}
+
 /// The `PATH` entries that may be searched: absolute `X:\` or `X:/` directories only
 /// (never the working directory, relative or UNC entries). Surrounding quotes are dropped.
+#[cfg(windows)]
 fn path_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let Some(path) = env("PATH") else { return Vec::new() };
     path.split(';')
@@ -498,21 +551,34 @@ fn path_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(windows)]
 fn is_cmd_script(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).map_or(false, |e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
 /// A `.cmd` path goes through `cmd.exe /c`, where these characters change how the line is parsed.
+#[cfg(windows)]
 pub(super) fn cmd_safe_path(path: &Path) -> bool {
     !path.to_string_lossy().chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\0'))
 }
 
-/// The first existing candidate in the first `PATH` directory that has one.
+/// Nothing parses a path on Unix (no `cmd.exe`: it is one argv element), so every spelling is fine except a NUL, which an
+/// argv element cannot hold.
+#[cfg(unix)]
+pub(super) fn cmd_safe_path(path: &Path) -> bool {
+    !path.to_string_lossy().contains('\0')
+}
+
+/// The first runnable candidate in the first `PATH` directory that has one.
 fn find_in_path(names: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     for dir in path_dirs(env) {
         for name in names {
             let candidate = dir.join(name);
-            if candidate.is_file() && (!is_cmd_script(&candidate) || cmd_safe_path(&candidate)) {
+            #[cfg(windows)]
+            let usable = !is_cmd_script(&candidate) || cmd_safe_path(&candidate);
+            #[cfg(unix)]
+            let usable = true;
+            if is_runnable(&candidate) && usable {
                 return Some(candidate);
             }
         }
@@ -520,30 +586,79 @@ fn find_in_path(names: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<
     None
 }
 
-/// `target args...`: a `.cmd` shim runs through `cmd.exe /d /c`, anything else directly.
+/// How long the answer of one `PATH` walk is reused by the program list. The list is asked for about every 2 s; in WSL
+/// the Windows `PATH` leaks in (about 100 entries on a slow `/mnt/c` mount) and one pass costs seconds.
+#[cfg(unix)]
+const LISTING_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The answers of recent `PATH` walks for the program list, by the exact `PATH` value and the names looked for. Only
+/// `programs` reads it: a launch (`resolve_program`) always looks at the disk.
+#[cfg(unix)]
+#[derive(Default)]
+struct ListingCache(std::sync::Mutex<Vec<(String, Vec<String>, std::time::Instant, Option<PathBuf>)>>);
+
+#[cfg(unix)]
+impl ListingCache {
+    const MAX_ENTRIES: usize = 16;
+
+    /// The answer of a walk made less than `ttl` before `now` for this `PATH` and these names; otherwise `walk()`, remembered.
+    fn get(&self, path: &str, names: &[&str], now: std::time::Instant, ttl: std::time::Duration, walk: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        let same = |entry: &(String, Vec<String>, std::time::Instant, Option<PathBuf>)| entry.0 == path && entry.1.iter().map(String::as_str).eq(names.iter().copied());
+        if let Some(entry) = self.0.lock().unwrap().iter().find(|entry| same(entry) && now.saturating_duration_since(entry.2) < ttl) {
+            return entry.3.clone();
+        }
+        let found = walk();
+        let mut held = self.0.lock().unwrap();
+        held.retain(|entry| !same(entry) && now.saturating_duration_since(entry.2) < ttl);
+        while held.len() >= Self::MAX_ENTRIES { held.remove(0); }
+        held.push((path.to_owned(), names.iter().map(|name| (*name).to_owned()).collect(), now, found.clone()));
+        found
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize { self.0.lock().unwrap().len() }
+}
+
+/// `find_in_path` for the program list: the same answer, reused for a few seconds while `PATH` is the same value.
+#[cfg(unix)]
+fn find_for_listing(names: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<ListingCache> = std::sync::OnceLock::new();
+    let Some(path) = env("PATH") else { return None };
+    CACHE.get_or_init(ListingCache::default).get(&path, names, std::time::Instant::now(), LISTING_TTL, || find_in_path(names, env))
+}
+
+/// `target args...`: a `.cmd` shim runs through `cmd.exe /d /c`, anything else directly (everything, on Unix).
+#[cfg_attr(unix, allow(unused_variables))]
 fn launch(target: PathBuf, args: Vec<OsString>, env: &dyn Fn(&str) -> Option<String>) -> Vec<OsString> {
+    #[cfg(windows)]
     let mut argv: Vec<OsString> = if is_cmd_script(&target) {
         vec![cmd_exe(env).into(), "/d".into(), "/c".into(), target.into()]
     } else {
         vec![target.into()]
     };
+    #[cfg(unix)]
+    let mut argv: Vec<OsString> = vec![target.into()];
     argv.extend(args);
     argv
 }
 
 /// The programs the host can start. `test-shell` exists only with the test flag set.
 pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
+    #[cfg(unix)]
+    let (gentle_shell, find): (Option<PathBuf>, fn(&[&str], &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>) = (gentle_shell_found_by(env, find_for_listing), find_for_listing);
+    #[cfg(windows)]
+    let (gentle_shell, find) = (gentle_shell_cmd(env), find_in_path);
     let mut out = vec![ProgramInfo {
         id: PROGRAM_GENTLE_SHELL.into(),
         label: "Gentle Shell".into(),
-        available: gentle_shell_cmd(env).map_or(false, |p| p.is_file()),
+        available: gentle_shell.map_or(false, |p| p.is_file()),
         can_resume: true,
     }];
     for cli in &CLI_PROGRAMS {
         out.push(ProgramInfo {
             id: cli.id.into(),
             label: cli.label.into(),
-            available: find_in_path(cli.executables, env).is_some(),
+            available: find(cli.executables, env).is_some(),
             can_resume: true,
         });
     }
@@ -700,7 +815,7 @@ pub fn resolve_program_launch(
             if !super::console::shell_exe(env).is_file() {
                 return Err(TermError::program_missing());
             }
-            Ok(ResolvedProgram { argv: super::console::shell_argv(env), linked_session_id: None, handoff: None })
+            Ok(ResolvedProgram { argv: super::console::shell_argv(env), env: super::console::shell_env(env), linked_session_id: None, handoff: None })
         }
         PROGRAM_GENTLE_SHELL => {
             let script = gentle_shell_cmd(env).filter(|p| p.is_file()).ok_or_else(TermError::program_missing)?;
@@ -717,10 +832,14 @@ pub fn resolve_program_launch(
                 Some(LaunchHandoff { session_id: session.clone(), profile: options.profile.clone(), model: options.model.clone(), effort: options.effort.clone() })
             } else { None };
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(script, args, env), linked_session_id: Some(session), handoff })
+            Ok(ResolvedProgram { argv: launch(script, args, env), env: Vec::new(), linked_session_id: Some(session), handoff })
         }
         PROGRAM_TEST_SHELL => Ok(ResolvedProgram {
+            #[cfg(windows)]
             argv: vec![cmd_exe(env).into(), "/d".into(), "/q".into(), "/k".into()],
+            #[cfg(unix)]
+            argv: vec!["/bin/sh".into()],
+            env: Vec::new(),
             linked_session_id: None,
             handoff: None,
         }),
@@ -740,13 +859,28 @@ pub fn resolve_program_launch(
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
             args.extend(flags);
-            Ok(ResolvedProgram { argv: launch(target, args, env), linked_session_id: linked_resume.or(seeded), handoff: None })
+            Ok(ResolvedProgram { argv: launch(target, args, env), env: Vec::new(), linked_session_id: linked_resume.or(seeded), handoff: None })
         }
+    }
+}
+
+/// Accepts only an absolute `/...` path to an existing directory that `is_remote` does not place on a network file system.
+/// A relative path, a NUL, a name longer than 1024 bytes and a file are rejected; nothing is looked up for a spelling that is.
+#[cfg(unix)]
+pub fn validate_cwd(cwd: &str, is_remote: &dyn Fn(&Path) -> bool) -> Result<PathBuf, TermError> {
+    if !cwd.starts_with('/') || cwd.contains('\0') || cwd.len() > 1024 {
+        return Err(TermError::bad_cwd());
+    }
+    let path = PathBuf::from(cwd);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() && !is_remote(&path) => Ok(path),
+        _ => Err(TermError::bad_cwd()),
     }
 }
 
 /// Accepts only an absolute `X:\...` path to an existing directory on a local drive.
 /// UNC, `\\?\` and `\\.\` device paths, drive-relative paths and files are rejected.
+#[cfg(windows)]
 pub fn validate_cwd(cwd: &str, is_remote_drive: &dyn Fn(char) -> bool) -> Result<PathBuf, TermError> {
     let b = cwd.as_bytes();
     let drive_absolute = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
@@ -767,6 +901,8 @@ pub fn validate_cwd(cwd: &str, is_remote_drive: &dyn Fn(char) -> bool) -> Result
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -892,6 +1028,62 @@ mod tests {
         assert_eq!(tail.last().unwrap(), "l999");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_walk_is_reused_for_the_same_path_until_it_expires_and_never_for_another_path() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let cache = ListingCache::default();
+        let (walks, t0) = (Cell::new(0), Instant::now());
+        let ttl = Duration::from_secs(5);
+        let found = |name: &str| { walks.set(walks.get() + 1); Some(PathBuf::from(format!("/usr/bin/{name}"))) };
+        // First answer walks; the same PATH and names a moment later reuse it, whatever the walk would say now.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0, ttl, || found("claude")), Some(PathBuf::from("/usr/bin/claude")));
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(4), ttl, || None), Some(PathBuf::from("/usr/bin/claude")), "hit");
+        assert_eq!(walks.get(), 1);
+        // Expired: it walks again, and a program that vanished reads as absent.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(5), ttl, || { walks.set(walks.get() + 1); None }), None, "expiry");
+        assert_eq!(walks.get(), 2);
+        // The new answer is the one reused afterwards, absent ones included.
+        assert_eq!(cache.get("/usr/bin:/bin", &["claude"], t0 + Duration::from_secs(6), ttl, || found("claude")), None);
+        assert_eq!(walks.get(), 2);
+        // Another PATH or other names never share an answer.
+        assert_eq!(cache.get("/opt/bin", &["claude"], t0 + Duration::from_secs(6), ttl, || found("claude")), Some(PathBuf::from("/usr/bin/claude")), "changed PATH");
+        assert_eq!(cache.get("/usr/bin:/bin", &["codex"], t0 + Duration::from_secs(6), ttl, || found("codex")), Some(PathBuf::from("/usr/bin/codex")), "other names");
+        assert_eq!(walks.get(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_of_walks_never_grows_without_bound() {
+        use std::time::{Duration, Instant};
+        let cache = ListingCache::default();
+        let now = Instant::now();
+        for i in 0..200 { cache.get(&format!("/p{i}"), &["x"], now, Duration::from_secs(5), || None); }
+        assert!(cache.len() <= ListingCache::MAX_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_looks_at_the_disk_and_not_at_the_cached_program_list() {
+        let dir = std::env::temp_dir().join(format!("aether-programs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let env = |k: &str| (k == "PATH").then(|| path.clone());
+        let listed = |id: &str| programs(&env).into_iter().find(|p| p.id == id).unwrap().available;
+        let tool = dir.join("codex");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(listed("codex"));
+        assert!(!listed("claude"));
+        // `resolve_program` (a launch) never uses the cache: it sees a program added a moment ago.
+        let late = dir.join("claude");
+        std::fs::write(&late, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&late, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program("claude", &env).is_ok(), "a start looks at the disk, not at the list");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn remove_all_drops_every_occurrence() {
         assert_eq!(remove_all(b"\x1b[6nab\x1b[6n\x1b[6nc\x1b[6", b"\x1b[6n"), b"abc\x1b[6");
@@ -915,7 +1107,10 @@ mod tests {
             _ => None,
         };
         let shell = resolve_program(PROGRAM_TEST_SHELL, &flag).unwrap();
+        #[cfg(windows)]
         assert_eq!(shell.argv, vec![OsString::from("C:\\Windows\\System32\\cmd.exe"), "/d".into(), "/q".into(), "/k".into()]);
+        #[cfg(unix)]
+        assert_eq!(shell.argv, vec![OsString::from("/bin/sh")], "the test shell is the POSIX shell, with no cmd.exe");
         assert!(shell.linked_session_id.is_none());
         assert!(programs(&flag).iter().any(|p| p.id == PROGRAM_TEST_SHELL && p.available));
     }
@@ -923,30 +1118,55 @@ mod tests {
     #[test]
     fn gentle_shell_resolves_to_its_script_with_a_fresh_session_id() {
         let dir = std::env::temp_dir().join(format!("radar-term-prog-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("gentle-shell").join("bin");
-        let local = dir.to_string_lossy().to_string();
-        let env = move |k: &str| match k {
-            "LOCALAPPDATA" => Some(local.clone()),
-            "SystemRoot" => Some("C:\\Windows".to_string()),
-            _ => None,
-        };
+        let env = gentle_env(&dir);
         assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap_err().code, "program_missing");
         assert!(!programs(&env)[0].available);
 
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
+        let script = install_gentle(&dir);
         let a = resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap();
         let b = resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap();
         let id = a.linked_session_id.clone().unwrap();
         assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
         assert_ne!(a.linked_session_id, b.linked_session_id);
-        assert_eq!(&a.argv[1..3], &[OsString::from("/d"), OsString::from("/c")]);
-        assert_eq!(PathBuf::from(&a.argv[3]), bin.join("gentle-shell.cmd"));
-        assert_eq!(&a.argv[4..], &[OsString::from("--"), "--session-id".into(), id.into()]);
+        let mut want = cmd_prefix(&script);
+        want.extend([OsString::from("--"), "--session-id".into(), id.into()]);
+        assert_eq!(a.argv, want);
         assert!(programs(&env)[0].available);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gentle_shell_is_found_on_the_path_before_the_user_bin_folder_and_nowhere_else() {
+        let home = std::env::temp_dir().join(format!("radar-term-gs-{}", uuid::Uuid::new_v4()));
+        let on_path = FakePath::of(&["gentle-shell"]);
+        let with = |path: Option<String>, home: Option<&Path>| {
+            let home = home.map(|h| h.to_string_lossy().to_string());
+            move |k: &str| match k { "PATH" => path.clone(), "HOME" => home.clone(), _ => None }
+        };
+        // Nothing anywhere: not installed.
+        assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &with(None, Some(&home))).unwrap_err().code, "program_missing");
+        // ~/.local/bin/gentle-shell
+        let user_bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::write(user_bin.join("gentle-shell"), "#!/bin/sh\n").unwrap();
+        make_executable(&user_bin.join("gentle-shell"));
+        let r = resolve_program(PROGRAM_GENTLE_SHELL, &with(None, Some(&home))).unwrap();
+        assert_eq!(PathBuf::from(&r.argv[0]), user_bin.join("gentle-shell"));
+        assert!(programs(&with(None, Some(&home)))[0].available);
+        // The PATH wins when both exist.
+        let env = with(Some(on_path.dir.to_string_lossy().to_string()), Some(&home));
+        assert_eq!(PathBuf::from(&resolve_program(PROGRAM_GENTLE_SHELL, &env).unwrap().argv[0]), on_path.dir.join("gentle-shell"));
+        // A launcher with no execute bit is not a program; a HOME that is not absolute is not searched.
+        std::fs::set_permissions(user_bin.join("gentle-shell"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &with(None, Some(&home))).unwrap_err().code, "program_missing");
+        assert!(!programs(&with(None, Some(&home)))[0].available);
+        make_executable(&user_bin.join("gentle-shell"));
+        assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &with(None, Some(Path::new(".")))).unwrap_err().code, "program_missing");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cwd_must_be_an_existing_local_directory() {
         let local = |_: char| false;
@@ -976,6 +1196,89 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cwd_must_be_an_existing_local_directory() {
+        let local = |_: &Path| false;
+        let dir = std::env::temp_dir().join(format!("radar-term-cwd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        assert_eq!(validate_cwd(&dir_s, &local).unwrap(), dir);
+        assert_eq!(validate_cwd(&format!("{dir_s}/"), &local).unwrap(), PathBuf::from(format!("{dir_s}/")), "a trailing slash is the same folder");
+        for bad in [
+            file.to_string_lossy().to_string(),
+            dir.join("missing").to_string_lossy().to_string(),
+            "relative/path".to_string(),
+            "./relative".to_string(),
+            "~".to_string(),
+            "C:\\Windows".to_string(),
+            "\\\\server\\share\\x".to_string(),
+            "".to_string(),
+            format!("{dir_s}\0"),
+            format!("/{}", "a".repeat(1024)),
+        ] {
+            assert_eq!(validate_cwd(&bad, &local).unwrap_err().code, "bad_cwd", "{bad:?} must be rejected");
+        }
+        assert!(validate_cwd(&dir_s, &|_| true).is_err(), "network file systems are not local");
+        // The check is asked about the folder the caller named, and about nothing else.
+        let asked = std::cell::RefCell::new(Vec::new());
+        validate_cwd(&dir_s, &|p| { asked.borrow_mut().push(p.to_path_buf()); false }).unwrap();
+        assert_eq!(*asked.borrow(), vec![dir.clone()]);
+        asked.borrow_mut().clear();
+        let _ = validate_cwd("relative/path", &|p| { asked.borrow_mut().push(p.to_path_buf()); false });
+        assert!(asked.borrow().is_empty(), "a rejected spelling is never looked at on disk");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `target` (absolute) spelled relative to the current folder, with as many `..` as it takes to reach the root first.
+    #[cfg(unix)]
+    fn relative_to_cwd(target: &Path) -> PathBuf {
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let mut relative: PathBuf = std::iter::repeat("..").take(depth).collect();
+        relative.extend(target.components().skip(1));
+        relative
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_spelling_of_a_folder_that_exists_is_never_a_working_folder() {
+        let local = |_: &Path| false;
+        let dir = std::env::temp_dir().join(format!("radar-term-cwd-rel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let through_dots = relative_to_cwd(&dir);
+        // Each of these names a real folder from the current one; only the leading `/` makes a spelling acceptable.
+        for relative in [".", "./", "..", "src", "./src", "../", "~", through_dots.to_str().unwrap()] {
+            assert_eq!(validate_cwd(relative, &local).unwrap_err().code, "bad_cwd", "{relative:?} must be rejected");
+            if relative != "~" {
+                assert!(std::fs::metadata(relative).is_ok_and(|m| m.is_dir()), "{relative:?} is a real folder here, so only its spelling is refused");
+            }
+        }
+        assert_eq!(validate_cwd(&dir.to_string_lossy(), &local).unwrap(), dir, "the absolute spelling of the same folder is fine");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_home_is_never_searched_even_when_it_really_holds_a_launcher_from_the_current_folder() {
+        let home = std::env::temp_dir().join(format!("radar-term-gs-rel-{}", uuid::Uuid::new_v4()));
+        let user_bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::write(user_bin.join("gentle-shell"), "#!/bin/sh\n").unwrap();
+        make_executable(&user_bin.join("gentle-shell"));
+        let relative_home = relative_to_cwd(&home);
+        let launcher = relative_home.join(".local").join("bin").join("gentle-shell");
+        assert!(!launcher.is_absolute() && is_runnable(&launcher), "the relative spelling reaches a runnable launcher from here");
+        let with = |home: &Path| { let home = home.to_string_lossy().to_string(); move |k: &str| (k == "HOME").then(|| home.clone()) };
+        assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &with(&relative_home)).unwrap_err().code, "program_missing");
+        assert!(!programs(&with(&relative_home))[0].available);
+        // The control: the same folder spelled absolutely is searched.
+        assert_eq!(PathBuf::from(&resolve_program(PROGRAM_GENTLE_SHELL, &with(&home)).unwrap().argv[0]), user_bin.join("gentle-shell"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn host_info_is_written_atomically_and_read_back() {
         let dir = std::env::temp_dir().join(format!("radar-term-info-{}", uuid::Uuid::new_v4()));
@@ -998,22 +1301,64 @@ mod tests {
     }
 
     impl FakePath {
+        /// A folder holding exactly the files named (runnable ones on Unix).
         fn new(files: &[&str]) -> FakePath {
             let dir = std::env::temp_dir().join(format!("radar-term-path-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             for f in files {
-                std::fs::write(dir.join(f), "@echo off\r\n").unwrap();
+                std::fs::write(dir.join(f), if cfg!(windows) { "@echo off\r\n" } else { "#!/bin/sh\n" }).unwrap();
+                make_executable(&dir.join(f));
             }
             FakePath { dir }
         }
+        /// A folder holding these programs as this platform installs them (`shim`).
+        fn of(programs: &[&str]) -> FakePath {
+            let names: Vec<String> = programs.iter().map(|p| shim(p)).collect();
+            FakePath::new(&names.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+        fn all() -> FakePath {
+            FakePath::of(&["claude", "codex", "opencode", "agy"])
+        }
         fn env(&self) -> impl Fn(&str) -> Option<String> {
+            #[cfg(windows)]
             let path = format!("\"{}\";relative\\bin;;C:\\definitely\\missing", self.dir.to_string_lossy());
+            #[cfg(unix)]
+            let path = format!("{}:relative/bin::/definitely/missing", self.dir.to_string_lossy());
             move |k: &str| match k {
                 "PATH" => Some(path.clone()),
                 "SystemRoot" => Some("C:\\Windows".to_string()),
                 _ => None,
             }
         }
+    }
+
+    /// The file name of the program `name` as this platform installs it: `claude.exe` and `agy.exe`, an npm `.cmd` shim for
+    /// `codex` and `opencode` on Windows, the bare name elsewhere.
+    fn shim(name: &str) -> String {
+        match (cfg!(windows), name) {
+            (true, "claude" | "agy") => format!("{name}.exe"),
+            (true, "codex" | "opencode") => format!("{name}.cmd"),
+            _ => name.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    fn make_executable(_: &Path) {}
+
+    /// A Gentle Shell install rooted at `dir`, as `gentle_env` finds it; returns its launcher.
+    fn install_gentle(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let script = dir.join("gentle-shell").join("bin").join("gentle-shell.cmd");
+        #[cfg(unix)]
+        let script = dir.join(".local").join("bin").join("gentle-shell");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, if cfg!(windows) { "@echo off\r\n" } else { "#!/bin/sh\n" }).unwrap();
+        make_executable(&script);
+        script
     }
 
     impl Drop for FakePath {
@@ -1024,8 +1369,13 @@ mod tests {
 
     const RESUME_ID: &str = "0c9e8f3a-1b2d-4e5f-8a9b-123456789abc";
 
+    /// What starts `script`: a `.cmd` shim goes through `cmd.exe /d /c` on Windows; on Unix nothing is in front of it.
     fn cmd_prefix(script: &Path) -> Vec<OsString> {
-        vec![OsString::from("C:\\Windows\\System32\\cmd.exe"), "/d".into(), "/c".into(), script.into()]
+        if cfg!(windows) {
+            vec![OsString::from("C:\\Windows\\System32\\cmd.exe"), "/d".into(), "/c".into(), script.into()]
+        } else {
+            vec![script.into()]
+        }
     }
 
     #[test]
@@ -1054,7 +1404,7 @@ mod tests {
             list.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
             ["Gentle Shell", "Claude Code", "Codex", "OpenCode", "Antigravity CLI", "Consola"]
         );
-        // The console is Windows PowerShell, not something found on PATH.
+        // The console is the machine's own shell, not something found on PATH.
         assert!(list.iter().filter(|p| p.id != "shell").all(|p| !p.available), "{list:?}");
         assert_eq!(resolve_program("claude", &none.env()).unwrap_err().code, "program_missing");
         assert_eq!(resolve_program("codex", &none.env()).unwrap_err().code, "program_missing");
@@ -1062,7 +1412,7 @@ mod tests {
         assert_eq!(resolve_program("agy", &none.env()).unwrap_err().code, "program_missing");
         assert_eq!(resolve_program("claude", &no_env).unwrap_err().code, "program_missing", "no PATH at all");
 
-        let all = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let all = FakePath::all();
         let list = programs(&all.env());
         let state: Vec<(&str, bool, bool)> = list.iter().map(|p| (p.id.as_str(), p.available, p.can_resume)).collect();
         assert_eq!(
@@ -1073,6 +1423,33 @@ mod tests {
         // A name that is not the fixed executable name does not count.
         let wrong = FakePath::new(&["claude.cmd", "codex.ps1", "opencode.txt", "claude-code.exe", "agy.ps1"]);
         assert!(programs(&wrong.env()).iter().filter(|p| p.id != "shell").all(|p| !p.available));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_program_has_its_bare_name_and_needs_an_execute_bit() {
+        // The Windows spellings are not programs on Unix.
+        let windows = FakePath::new(&["claude.exe", "codex.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        assert!(programs(&windows.env()).iter().filter(|p| p.id != "shell").all(|p| !p.available), "{:?}", programs(&windows.env()));
+        assert_eq!(super::cli_executables("claude"), ["claude"]);
+        assert_eq!(super::cli_executables("codex"), ["codex"]);
+        assert_eq!(super::cli_executables("opencode"), ["opencode"]);
+        assert_eq!(super::cli_executables("agy"), ["agy"]);
+        // A file without the execute bit, a folder with the program's name and a missing PATH entry do not count.
+        let fake = FakePath::of(&["claude", "codex"]);
+        std::fs::set_permissions(fake.dir.join("claude"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir(fake.dir.join("opencode")).unwrap();
+        let state = |id: &str| programs(&fake.env()).into_iter().find(|p| p.id == id).unwrap().available;
+        assert!(!state("claude") && state("codex") && !state("opencode") && !state("agy"));
+        assert_eq!(resolve_program("claude", &fake.env()).unwrap_err().code, "program_missing");
+        assert_eq!(resolve_program("opencode", &fake.env()).unwrap_err().code, "program_missing");
+        // Any one of the three execute bits is enough, as it is for the shell.
+        std::fs::set_permissions(fake.dir.join("claude"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The program list reuses a walk of the same `PATH` for a few seconds, so the changed folder is asked with another spelling.
+        let changed = |k: &str| fake.env()(k).map(|value| if k == "PATH" { format!("{value}:/definitely/missing/too") } else { value });
+        assert!(programs(&changed).into_iter().find(|p| p.id == "claude").unwrap().available);
+        // No cmd.exe is ever in front of a program.
+        assert_eq!(resolve_program("codex", &fake.env()).unwrap().argv, vec![OsString::from(fake.dir.join("codex"))]);
     }
 
     #[test]
@@ -1086,47 +1463,47 @@ mod tests {
 
     #[test]
     fn new_claude_sessions_are_seeded_and_other_cli_launches_are_unchanged() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let fake = FakePath::all();
         let env = fake.env();
         let claude = resolve_program("claude", &env).unwrap();
         let session = claude.linked_session_id.as_deref().unwrap();
         assert_eq!(uuid::Uuid::parse_str(session).unwrap().get_version_num(), 4);
-        assert_eq!(claude.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), session.into()], ".exe runs directly with the advertised session");
+        assert_eq!(claude.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), session.into()], ".exe runs directly with the advertised session");
         assert_ne!(claude.linked_session_id, resolve_program("claude", &env).unwrap().linked_session_id);
         let codex = resolve_program("codex", &env).unwrap();
-        assert_eq!(codex.argv, cmd_prefix(&fake.dir.join("codex.cmd")), ".cmd runs through cmd.exe /d /c");
+        assert_eq!(codex.argv, cmd_prefix(&fake.dir.join(shim("codex"))), ".cmd runs through cmd.exe /d /c");
         assert!(codex.linked_session_id.is_none());
         let opencode = resolve_program("opencode", &env).unwrap();
-        assert_eq!(opencode.argv, cmd_prefix(&fake.dir.join("opencode.cmd")));
+        assert_eq!(opencode.argv, cmd_prefix(&fake.dir.join(shim("opencode"))));
         assert!(opencode.linked_session_id.is_none());
         let agy = resolve_program("agy", &env).unwrap();
-        assert_eq!(agy.argv, vec![OsString::from(fake.dir.join("agy.exe"))]);
+        assert_eq!(agy.argv, vec![OsString::from(fake.dir.join(shim("agy")))]);
         assert!(agy.linked_session_id.is_none());
     }
 
     #[test]
     fn cli_argv_with_resume_uses_each_programs_own_flag_and_links_the_session() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let fake = FakePath::all();
         let env = fake.env();
         let r = resolve_program_resume("claude", Some(RESUME_ID), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--resume".into(), RESUME_ID.into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--resume".into(), RESUME_ID.into()]);
         assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
 
         let r = resolve_program_resume("codex", Some(RESUME_ID), &env).unwrap();
-        let mut want = cmd_prefix(&fake.dir.join("codex.cmd"));
+        let mut want = cmd_prefix(&fake.dir.join(shim("codex")));
         want.extend([OsString::from("resume"), RESUME_ID.into()]);
         assert_eq!(r.argv, want);
         assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
 
         let r = resolve_program_resume("opencode", Some("ses_0123456789abcdef"), &env).unwrap();
-        let mut want = cmd_prefix(&fake.dir.join("opencode.cmd"));
+        let mut want = cmd_prefix(&fake.dir.join(shim("opencode")));
         want.extend([OsString::from("--session"), "ses_0123456789abcdef".into()]);
         assert_eq!(r.argv, want);
         assert_eq!(r.linked_session_id.as_deref(), Some("ses_0123456789abcdef"));
 
         let agy_sid = format!("agy:{RESUME_ID}");
         let r = resolve_program_resume("agy", Some(&agy_sid), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("agy.exe")), "--conversation".into(), RESUME_ID.into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("agy"))), "--conversation".into(), RESUME_ID.into()]);
         assert_eq!(r.linked_session_id.as_deref(), Some(agy_sid.as_str()));
 
         // `None` is exactly the plain resolver.
@@ -1136,27 +1513,23 @@ mod tests {
     #[test]
     fn gentle_shell_resume_reuses_the_session_id_flag_with_the_given_id() {
         let dir = std::env::temp_dir().join(format!("radar-term-prog-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("gentle-shell").join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
-        let local = dir.to_string_lossy().to_string();
-        let env = move |k: &str| match k {
-            "LOCALAPPDATA" => Some(local.clone()),
-            "SystemRoot" => Some("C:\\Windows".to_string()),
-            _ => None,
-        };
+        let script = install_gentle(&dir);
+        let env = gentle_env(&dir);
         let r = resolve_program_resume(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &env).unwrap();
-        let mut want = cmd_prefix(&bin.join("gentle-shell.cmd"));
+        let mut want = cmd_prefix(&script);
         want.extend([OsString::from("--"), "--session-id".into(), RESUME_ID.into()]);
         assert_eq!(r.argv, want);
         assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The environment of a machine whose Gentle Shell and AETHER folders are under `dir`: `%LOCALAPPDATA%` on Windows, the
+    /// home folder on Unix (no XDG variable, no `PATH`).
     fn gentle_env(dir: &std::path::Path) -> impl Fn(&str) -> Option<String> {
-        let local = dir.to_string_lossy().to_string();
+        let base = dir.to_string_lossy().to_string();
         move |k: &str| match k {
-            "LOCALAPPDATA" => Some(local.clone()),
+            "LOCALAPPDATA" if cfg!(windows) => Some(base.clone()),
+            "HOME" if cfg!(unix) => Some(base.clone()),
             "SystemRoot" => Some("C:\\Windows".to_string()),
             _ => None,
         }
@@ -1168,43 +1541,41 @@ mod tests {
 
     #[test]
     fn a_model_and_an_effort_reach_each_programs_own_flags() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let fake = FakePath::all();
         let env = fake.env();
         let r = resolve_program_launch("claude", None, &opts(Some("claude-opus-5-5"), Some("high")), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--model".into(), "claude-opus-5-5".into(), "--effort".into(), "high".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--model".into(), "claude-opus-5-5".into(), "--effort".into(), "high".into()]);
 
         let r = resolve_program_launch("codex", None, &opts(Some("gpt-6-astra"), Some("xhigh")), &env).unwrap();
-        let mut want = cmd_prefix(&fake.dir.join("codex.cmd"));
+        let mut want = cmd_prefix(&fake.dir.join(shim("codex")));
         want.extend(["-m", "gpt-6-astra", "-c", "model_reasoning_effort=xhigh"].map(OsString::from));
         assert_eq!(r.argv, want);
 
         // AGY carries its effort in the model id, so the model alone is what it takes.
         let r = resolve_program_launch("agy", None, &opts(Some("gemini-4-hydrogen-high"), None), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("agy.exe")), "--model".into(), "gemini-4-hydrogen-high".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("agy"))), "--model".into(), "gemini-4-hydrogen-high".into()]);
 
         let r = resolve_program_launch("opencode", None, &opts(Some("opencode/beam-free"), None), &env).unwrap();
-        let mut want = cmd_prefix(&fake.dir.join("opencode.cmd"));
+        let mut want = cmd_prefix(&fake.dir.join(shim("opencode")));
         want.extend(["--model", "opencode/beam-free"].map(OsString::from));
         assert_eq!(r.argv, want);
 
         // Only an effort is as valid as only a model.
         let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);
     }
 
     #[test]
     fn a_model_follows_the_resume_flags_and_gentle_shell_gets_pi_flags() {
-        let fake = FakePath::new(&["claude.exe"]);
+        let fake = FakePath::of(&["claude"]);
         let r = resolve_program_launch("claude", Some(RESUME_ID), &opts(Some("claude-sonnet-5-5"), None), &fake.env()).unwrap();
-        assert_eq!(r.argv, vec![OsString::from(fake.dir.join("claude.exe")), "--resume".into(), RESUME_ID.into(), "--model".into(), "claude-sonnet-5-5".into()]);
+        assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--resume".into(), RESUME_ID.into(), "--model".into(), "claude-sonnet-5-5".into()]);
         assert_eq!(r.linked_session_id.as_deref(), Some(RESUME_ID));
 
         let dir = std::env::temp_dir().join(format!("radar-term-prog-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("gentle-shell").join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
+        let script = install_gentle(&dir);
         let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &opts(Some("claude-bridge/claude-opus-5-5"), Some("medium")), &gentle_env(&dir)).unwrap();
-        let mut want = cmd_prefix(&bin.join("gentle-shell.cmd"));
+        let mut want = cmd_prefix(&script);
         // The extension goes before the model flags: it is what keeps the session on that model (see the handoff test below).
         want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
         want.extend([extension_of(&dir)]);
@@ -1226,7 +1597,7 @@ mod tests {
 
     #[test]
     fn no_options_is_exactly_the_plain_resolver() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd"]);
+        let fake = FakePath::of(&["claude", "codex"]);
         let env = fake.env();
         for program in ["claude", "codex"] {
             let mut explicit = resolve_program_launch(program, None, &LaunchOptions::default(), &env).unwrap();
@@ -1246,7 +1617,7 @@ mod tests {
 
     #[test]
     fn an_unsafe_model_or_effort_never_reaches_an_argv() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd"]);
+        let fake = FakePath::of(&["claude", "codex", "opencode"]);
         let env = fake.env();
         for program in ["claude", "codex", "opencode", PROGRAM_GENTLE_SHELL] {
             for bad in ["", "--dangerously-skip-permissions", "-m", ".hidden", "a b", "x&calc.exe", "x|whoami", "%COMSPEC%", "a^b", "q\"q", "m\r\nx", "../x", &"y".repeat(101)] {
@@ -1264,7 +1635,7 @@ mod tests {
 
     #[test]
     fn a_program_that_cannot_take_the_choice_says_so_instead_of_ignoring_it() {
-        let fake = FakePath::new(&["opencode.cmd", "agy.exe"]);
+        let fake = FakePath::of(&["opencode", "agy"]);
         let env = fake.env();
         assert_eq!(resolve_program_launch("opencode", None, &opts(None, Some("high")), &env).unwrap_err().code, "launch_unsupported");
         assert_eq!(resolve_program_launch("agy", None, &opts(None, Some("high")), &env).unwrap_err().code, "launch_unsupported");
@@ -1285,14 +1656,28 @@ mod tests {
     /// A Gentle Shell install whose `profiles.json` is `profiles`; returns the dir, the launcher path and the env.
     fn gentle_with_profiles(profiles: &str) -> (PathBuf, PathBuf, impl Fn(&str) -> Option<String>) {
         let dir = std::env::temp_dir().join(format!("radar-term-prof-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("gentle-shell").join("bin");
-        let cfg = dir.join("gentle-shell").join("config").join("gentle-ai");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
-        std::fs::write(cfg.join("profiles.json"), profiles).unwrap();
+        let script = install_gentle(&dir);
+        let file = profiles_file_of(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, profiles).unwrap();
         let env = gentle_env(&dir);
-        (dir, bin.join("gentle-shell.cmd"), env)
+        (dir, script, env)
+    }
+
+    /// Where Gentle Shell keeps `profiles.json` for an install rooted at `dir`.
+    fn profiles_file_of(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        return dir.join("gentle-shell").join("config").join("gentle-ai").join("profiles.json");
+        #[cfg(unix)]
+        return dir.join(".config").join("gentle-shell").join("gentle-ai").join("profiles.json");
+    }
+
+    /// The folder AETHER keeps its own Gentle Shell files in (the extension, the handoffs) for an install rooted at `dir`.
+    fn aether_dir_of(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        return dir.join("agent-radar");
+        #[cfg(unix)]
+        return dir.join(".local").join("state").join("aether");
     }
 
     const PROFILES: &str = r#"{"active":"x","profiles":{
@@ -1304,7 +1689,7 @@ mod tests {
 
     /// Where the resolver says AETHER's extension lives for an install rooted at `dir`.
     fn extension_of(dir: &Path) -> OsString {
-        dir.join("agent-radar").join("gentle-shell").join("aether-profile.ts").into()
+        aether_dir_of(dir).join("gentle-shell").join("aether-profile.ts").into()
     }
 
     #[test]
@@ -1326,7 +1711,7 @@ mod tests {
         want.extend(["--model", "opencode/beam-free"].map(OsString::from));
         assert_eq!(r.argv, want);
         // Resolving is pure: neither the extension nor a handoff is written.
-        assert!(!dir.join("agent-radar").exists());
+        assert!(!aether_dir_of(&dir).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1365,18 +1750,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_location_cmd_could_misparse_refuses_the_profile_launch_but_not_a_plain_one() {
         let dir = std::env::temp_dir().join(format!("radar-term&prof-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("gentle-shell").join("bin");
-        let cfg = dir.join("gentle-shell").join("config").join("gentle-ai");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(bin.join("gentle-shell.cmd"), "@echo off\r\n").unwrap();
-        std::fs::write(cfg.join("profiles.json"), PROFILES).unwrap();
+        install_gentle(&dir);
+        let file = profiles_file_of(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, PROFILES).unwrap();
         let env = gentle_env(&dir);
         let err = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &profile_opts("work", None, None), &env).unwrap_err();
         assert_eq!(err.code, "extension_unavailable");
+        assert!(resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &opts(None, None), &env).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_location_with_shell_characters_is_one_argv_element_and_launches_with_a_profile() {
+        // Nothing parses the line on Unix (no cmd.exe), so `&`, a space, a quote or a `$` in the folder are ordinary characters.
+        let dir = std::env::temp_dir().join(format!("radar-term&prof 'q' $HOME-{}", uuid::Uuid::new_v4()));
+        let script = install_gentle(&dir);
+        let file = profiles_file_of(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, PROFILES).unwrap();
+        let env = gentle_env(&dir);
+        let r = resolve_program_launch(PROGRAM_GENTLE_SHELL, Some(RESUME_ID), &profile_opts("work", None, None), &env).unwrap();
+        let mut want = cmd_prefix(&script);
+        want.extend(["--", "--session-id", RESUME_ID, "-e"].map(OsString::from));
+        want.extend([extension_of(&dir)]);
+        want.extend(["--model", "claude-bridge/claude-opus-5-5", "--thinking", "medium"].map(OsString::from));
+        assert_eq!(r.argv, want);
         assert!(resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &opts(None, None), &env).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1419,7 +1823,7 @@ mod tests {
 
     #[test]
     fn a_profile_is_refused_for_every_program_but_gentle_shell() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd", "agy.exe"]);
+        let fake = FakePath::all();
         let env = fake.env();
         for program in ["claude", "codex", "opencode", "agy"] {
             assert_eq!(resolve_program_launch(program, None, &profile_opts("work", None, None), &env).unwrap_err().code, "launch_unsupported", "{program}");
@@ -1438,7 +1842,7 @@ mod tests {
 
     #[test]
     fn a_bad_resume_id_never_reaches_an_argv_for_any_program() {
-        let fake = FakePath::new(&["claude.exe", "codex.cmd", "opencode.cmd"]);
+        let fake = FakePath::of(&["claude", "codex", "opencode"]);
         let env = fake.env();
         for program in ["claude", "codex", "opencode", PROGRAM_GENTLE_SHELL] {
             for bad in ["", "abc", "a b c d e f g h", "x&calc.exe&y12", "x|whoami|y12", "%COMSPEC%12345", "a^&b12345678", "id\r\nx12345678",
@@ -1465,6 +1869,22 @@ mod tests {
         assert_eq!(resolve_program_resume("C:\\Windows\\System32\\cmd.exe", None, &flag).unwrap_err().code, "unknown_program");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_absolute_path_entries_are_searched() {
+        let env = |k: &str| (k == "PATH").then(|| ".:bin::\"/quoted\":/usr/local/bin:~/bin:relative/x:/opt/my tools:/usr/local/bin:$HOME/bin".to_string());
+        assert_eq!(
+            path_dirs(&env),
+            vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/my tools"), PathBuf::from("/usr/local/bin")],
+            "the working directory, empty, relative, quoted and unexpanded entries are never searched; spaces are fine"
+        );
+        assert!(path_dirs(&no_env).is_empty());
+        // The Windows separator is an ordinary character on Unix, not a second list.
+        let semicolons = |k: &str| (k == "PATH").then(|| "/a;/b".to_string());
+        assert_eq!(path_dirs(&semicolons), vec![PathBuf::from("/a;/b")]);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn only_absolute_local_path_entries_are_searched() {
         let env = |k: &str| (k == "PATH").then(|| ".;bin;\"C:\\tools\";;  C:\\Users\\me\\bin  ;\\\\server\\share;D:rel;//x/y;C:\\tools".to_string());
@@ -1472,6 +1892,25 @@ mod tests {
         assert!(path_dirs(&no_env).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn directories_with_shell_characters_are_searched_like_any_other() {
+        // No cmd.exe is involved, so `&` is not special; the program is started by its path, never through a shell.
+        let base = std::env::temp_dir().join(format!("radar-term-amp-{}", uuid::Uuid::new_v4()));
+        for name in ["a&b", "Program Files", "it's $HOME"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("codex"), "#!/bin/sh\n").unwrap();
+            make_executable(&dir.join("codex"));
+            let path = dir.to_string_lossy().to_string();
+            let env = move |k: &str| (k == "PATH").then(|| path.clone());
+            assert_eq!(resolve_program("codex", &env).unwrap().argv, vec![OsString::from(dir.join("codex"))], "{name}");
+            assert!(programs(&env).iter().any(|p| p.id == "codex" && p.available));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn shim_directories_with_cmd_metacharacters_are_skipped_but_spaces_are_fine() {
         let base = std::env::temp_dir().join(format!("radar-term-amp-{}", uuid::Uuid::new_v4()));
@@ -1492,6 +1931,22 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_first_path_directory_with_a_runnable_program_wins() {
+        let first = FakePath::new(&["codex"]);
+        let second = FakePath::new(&["codex"]);
+        let both = format!("{}:{}", first.dir.to_string_lossy(), second.dir.to_string_lossy());
+        let env = move |k: &str| (k == "PATH").then(|| both.clone());
+        assert_eq!(resolve_program("codex", &env).unwrap().argv, vec![OsString::from(first.dir.join("codex"))]);
+        // A copy that cannot run does not hide the one behind it.
+        std::fs::set_permissions(first.dir.join("codex"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let both = format!("{}:{}", first.dir.to_string_lossy(), second.dir.to_string_lossy());
+        let env = move |k: &str| (k == "PATH").then(|| both.clone());
+        assert_eq!(resolve_program("codex", &env).unwrap().argv, vec![OsString::from(second.dir.join("codex"))]);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn the_first_path_directory_wins_and_exe_beats_cmd_inside_one_directory() {
         let first = FakePath::new(&["codex.cmd"]);

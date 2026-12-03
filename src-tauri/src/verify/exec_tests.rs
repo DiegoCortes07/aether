@@ -147,7 +147,14 @@ fn the_exit_code_is_reported_and_stdin_is_closed() {
 fn the_check_runs_at_below_normal_priority() {
     let (spec, _f) = fake("prio", "console.log('PRIO=' + require('node:os').getPriority());");
     let r = run(&spec, &*real_job(), &no_stop());
+    #[cfg(windows)]
     assert!(r.output.contains("PRIO=10"), "BELOW_NORMAL maps to 10 in node: {}", r.output);
+    #[cfg(unix)]
+    {
+        // Five nice levels below whoever runs the tests.
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert!(r.output.contains(&format!("PRIO={}", (own + 5).min(19))), "{} (own {own})", r.output);
+    }
 }
 
 #[test]
@@ -265,7 +272,10 @@ fn the_check_sees_only_the_environment_it_needs_and_none_of_the_apps_secrets() {
     }
     assert!(!line.contains("secret"), "no secret value anywhere in the environment");
     let get = |k: &str| env.as_object().unwrap().iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str().unwrap().to_string());
+    #[cfg(windows)]
     assert!(get("PATH").is_some() && get("SystemRoot").is_some(), "{names:?}");
+    #[cfg(unix)]
+    assert!(get("PATH").is_some() && get("HOME").is_some(), "{names:?}");
     let tmp = f.run_dir.join("tmp").to_string_lossy().to_lowercase();
     assert_eq!(get("TEMP").map(|t| t.to_lowercase()), Some(tmp.clone()));
     assert_eq!(get("TMP").map(|t| t.to_lowercase()), Some(tmp));
@@ -274,9 +284,37 @@ fn the_check_sees_only_the_environment_it_needs_and_none_of_the_apps_secrets() {
     assert_eq!(get("CI").as_deref(), Some("1"));
     assert_eq!(get("NO_COLOR").as_deref(), Some("1"));
     assert_eq!(get("CARGO_TERM_COLOR").as_deref(), Some("never"));
+    #[cfg(unix)]
+    assert_eq!(get("TMPDIR"), Some(f.run_dir.join("tmp").to_string_lossy().into_owned()), "the check's temporary files go to its own folder");
     let _ = std::fs::remove_dir_all(target);
 }
 
+#[cfg(unix)]
+#[test]
+fn build_env_on_unix_passes_the_listed_names_by_exact_name_and_the_fixed_ones_win() {
+    let (mut spec, _f) = fake("buildenv-unix", "");
+    spec.target_dir = None;
+    spec.host_env = [
+        ("PATH", "/does/not/exist"), ("HOME", "/home/me"), ("TMPDIR", "/real/tmp"), ("XDG_CONFIG_HOME", "/c"), ("XDG_DATA_HOME", "/d"), ("XDG_CACHE_HOME", "/k"),
+        ("LD_LIBRARY_PATH", "/l"), ("TERM", "xterm"), ("LANG", "C.UTF-8"), ("LC_ALL", "C"), ("RUSTUP_HOME", "/r"), ("CARGO_HOME", "/cargo"),
+        ("path", "/lower"), ("home", "/lower-home"), ("DEEPSEEK_API_KEY", "x"), ("GH_TOKEN", "y"), ("LD_PRELOAD", "evil.so"), ("SSH_AUTH_SOCK", "/s"), ("", "empty"),
+    ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let env = build_env(&spec);
+    let value = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    for (name, expected) in [("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/c"), ("XDG_DATA_HOME", "/d"), ("XDG_CACHE_HOME", "/k"), ("LD_LIBRARY_PATH", "/l"), ("LANG", "C.UTF-8"), ("LC_ALL", "C"), ("RUSTUP_HOME", "/r"), ("CARGO_HOME", "/cargo")] {
+        assert_eq!(value(name).as_deref(), Some(expected), "{name}");
+    }
+    assert_eq!(value("PATH").as_deref(), Some(""), "a PATH with no usable folder ends up empty");
+    assert_eq!(value("TERM").as_deref(), Some("dumb"), "the fixed value wins over the app's");
+    assert_eq!(value("TMPDIR"), Some(spec.scratch.join("tmp").to_string_lossy().into_owned()));
+    assert_eq!(value("TEMP"), value("TMPDIR"));
+    for hidden in ["path", "home", "DEEPSEEK_API_KEY", "GH_TOKEN", "LD_PRELOAD", "SSH_AUTH_SOCK", ""] {
+        assert!(value(hidden).is_none(), "{hidden} leaked");
+    }
+    assert_eq!(env.len(), env.iter().map(|(n, _)| n).collect::<std::collections::HashSet<_>>().len(), "no name twice");
+}
+
+#[cfg(windows)]
 #[test]
 fn build_env_passes_the_listed_names_only_and_adds_the_fixed_ones() {
     let (mut spec, _f) = fake("buildenv", "");
@@ -302,7 +340,7 @@ fn build_env_passes_the_listed_names_only_and_adds_the_fixed_ones() {
 
 struct Refuses;
 impl Containment for Refuses {
-    fn assign(&self, _: std::os::windows::io::RawHandle) -> io::Result<()> { Err(io::Error::new(io::ErrorKind::PermissionDenied, "already in a job")) }
+    fn assign(&self, _: crate::terminal::sys::ProcessRef) -> io::Result<()> { Err(io::Error::new(io::ErrorKind::PermissionDenied, "already in a job")) }
     fn terminate(&self) {}
 }
 
@@ -318,6 +356,21 @@ fn without_a_container_nothing_runs() {
     assert!(!f.folder.join("ran.txt").exists(), "the program never started");
 }
 
+#[cfg(unix)]
+#[test]
+fn if_the_process_cannot_be_put_in_the_container_it_is_killed_at_once() {
+    // There is no suspended start on Unix: the program is already running, so it is killed with its group before it gets far.
+    let (spec, f) = fake("assignfail-unix", "setTimeout(()=>require('node:fs').writeFileSync('ran.txt','x'),1500);setTimeout(()=>{},30000);");
+    let broken: Box<NewContainment> = Box::new(|| Ok(Box::new(Refuses) as Box<dyn Containment>));
+    let started = Instant::now();
+    let r = run(&spec, &*broken, &no_stop());
+    assert!(matches!(&r.outcome, Outcome::NotRun(why) if why.contains("no se ejecuta")), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "and it does not wait for the program");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!f.folder.join("ran.txt").exists(), "the program was killed before it did its work");
+}
+
+#[cfg(windows)]
 #[test]
 fn if_the_process_cannot_be_put_in_the_container_it_is_killed_before_it_runs() {
     let (spec, f) = fake("assignfail", "require('node:fs').writeFileSync('ran.txt','x');setTimeout(()=>{},30000);");
@@ -362,7 +415,12 @@ fn an_allowed_command_whose_program_is_not_installed_is_not_run_and_says_which()
 fn network_and_unc_places_are_refused_for_the_folder_the_scratch_and_the_shared_build_dir() {
     let (spec, _f) = fake("unc", "require('node:fs').writeFileSync('ran.txt','x');");
     let never = panics_if_called();
-    for bad in [r"\\server\share\x", r"\\?\UNC\server\share\x", "//server/share/x", r"\\.\pipe\x", r"\\?\GLOBALROOT\x", "relative/dir", "x", ""] {
+    #[cfg(windows)]
+    let bad_places = [r"\\server\share\x", r"\\?\UNC\server\share\x", "//server/share/x", r"\\.\pipe\x", r"\\?\GLOBALROOT\x", "relative/dir", "x", ""];
+    // On Unix //server/share/x is an ordinary absolute path, so only what is not absolute is refused up front.
+    #[cfg(unix)]
+    let bad_places = [r"\\server\share\x", "relative/dir", "x", ""];
+    for bad in bad_places {
         let mut s = spec.clone();
         s.cwd = PathBuf::from(bad);
         let r = run(&s, &*never, &no_stop());
@@ -378,13 +436,28 @@ fn network_and_unc_places_are_refused_for_the_folder_the_scratch_and_the_shared_
     missing.cwd = spec.cwd.join("not-there");
     assert!(matches!(run(&missing, &*never, &no_stop()).outcome, Outcome::NotRun(_)));
     let mut no_program = spec.clone();
-    no_program.program = spec.cwd.join("nothing.exe");
+    no_program.program = spec.cwd.join("nothing");
     assert!(matches!(run(&no_program, &*never, &no_stop()).outcome, Outcome::NotRun(_)));
     let mut relative = spec.clone();
     relative.program = PathBuf::from("node");
     assert!(matches!(run(&relative, &*never, &no_stop()).outcome, Outcome::NotRun(_)), "a program is always an absolute path");
 }
 
+#[cfg(unix)]
+#[test]
+fn location_problem_on_unix_wants_an_absolute_path_and_ignores_drive_letters() {
+    let local = |_: char| false;
+    let everything_remote = |_: char| true;
+    assert_eq!(location_problem(Path::new("/work/proj"), &local), None);
+    assert_eq!(location_problem(Path::new("/"), &local), None);
+    assert_eq!(location_problem(Path::new("/work/proj"), &everything_remote), None, "there are no drive letters to ask about");
+    assert_eq!(location_problem(&std::env::temp_dir(), &local), None);
+    for relative in ["relative", "./x", "../x", "", r"C:\work\proj", "C:/work/proj"] {
+        assert!(location_problem(Path::new(relative), &local).is_some_and(|w| w.contains("absoluta")), "{relative:?}");
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn location_problem_names_the_reason_for_each_kind_of_place() {
     let local = |_: char| false;
@@ -407,6 +480,39 @@ fn location_problem_names_the_reason_for_each_kind_of_place() {
 
 // ---- the program ------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
+#[test]
+fn on_unix_the_program_is_a_bare_name_with_an_execute_bit_in_a_trusted_folder_of_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let make = |dir: &Path, name: &str, mode: u32| {
+        std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (good, planted, other) = (scratch("upath-good"), scratch("upath-planted"), scratch("upath-other"));
+    make(&good, "cargo", 0o755);
+    make(&planted, "cargo", 0o755);
+    make(&other, "cargo", 0o755);
+    make(&other, "npm", 0o755);
+    make(&other, "pnpm", 0o644);
+    make(&other, "go.exe", 0o755);
+    let d = |p: &PathBuf| p.to_string_lossy().to_string();
+    let entries = [PathBuf::from("."), PathBuf::new(), PathBuf::from("relative"), planted.clone(), good.clone(), other.clone(), PathBuf::from("/does/not/exist")];
+    let path = std::env::join_paths(&entries).unwrap().to_string_lossy().into_owned();
+    assert_eq!(resolve_program(Program::Cargo, &path, &[planted.as_path()]).unwrap(), good.join("cargo"), "the planted copy and the relative entries are skipped");
+    assert_eq!(resolve_program(Program::Cargo, &path, &[planted.as_path(), good.as_path()]).unwrap(), other.join("cargo"));
+    assert_eq!(resolve_program(Program::Cargo, &path, &[planted.as_path(), good.as_path(), other.as_path()]), None);
+    assert_eq!(resolve_program(Program::Npm, &path, &[]).unwrap(), other.join("npm"), "npm is a plain executable here, not a .cmd shim");
+    assert_eq!(resolve_program(Program::Pnpm, &path, &[]), None, "a file without an execute bit is not a program");
+    assert_eq!(resolve_program(Program::Go, &path, &[]), None, "go.exe is not go");
+    assert_eq!(resolve_program(Program::Cargo, "", &[]), None);
+    let under = planted.join("sub");
+    std::fs::create_dir_all(&under).unwrap();
+    make(&under, "cargo", 0o755);
+    assert_eq!(resolve_program(Program::Cargo, &d(&under), &[planted.as_path()]), None, "a folder inside a forbidden one is forbidden too");
+    for p in [good, planted, other] { let _ = std::fs::remove_dir_all(p); }
+}
+
+#[cfg(windows)]
 #[test]
 fn the_program_is_found_only_in_absolute_existing_folders_of_the_path_outside_the_forbidden_ones() {
     let good = scratch("path-good");
@@ -436,6 +542,21 @@ fn the_program_is_found_only_in_absolute_existing_folders_of_the_path_outside_th
     for p in [good, planted, other] { let _ = std::fs::remove_dir_all(p); }
 }
 
+#[cfg(unix)]
+#[test]
+fn clean_path_on_unix_keeps_the_good_folders_in_order_and_drops_the_rest() {
+    let good = scratch("uclean-good");
+    let bad = scratch("uclean-bad");
+    let d = |p: &PathBuf| p.to_string_lossy().to_string();
+    let cleaned = clean_path(&format!("{}:relative::.:{}:{}:/no/such/dir", d(&bad), d(&good), d(&good)), &[bad.as_path()]);
+    assert_eq!(cleaned, d(&good), "one entry, once");
+    assert_eq!(clean_path("", &[]), "");
+    let upper = PathBuf::from(d(&good).to_uppercase());
+    if !upper.exists() { assert_eq!(clean_path(&d(&upper), &[]), "", "case tells folders apart on Unix"); }
+    for p in [good, bad] { let _ = std::fs::remove_dir_all(p); }
+}
+
+#[cfg(windows)]
 #[test]
 fn clean_path_keeps_the_good_folders_in_order_and_drops_the_rest() {
     let good = scratch("clean-good");
@@ -457,6 +578,26 @@ fn a_program_that_is_a_relative_path_is_refused_even_when_it_exists_from_where_t
     assert!(matches!(r.outcome, Outcome::NotRun(_)), "{r:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_path_of_the_check_has_no_forbidden_folder_on_unix_and_only_the_exact_name_counts() {
+    let good = scratch("uenvpath-good");
+    let bad = scratch("uenvpath-bad");
+    let (mut spec, _f) = fake("uenvpath", "");
+    spec.forbidden = vec![bad.clone()];
+    spec.host_env = vec![
+        ("PATH".into(), format!("{}:{}", bad.display(), good.display())), ("path".into(), "/other".into()), ("Path".into(), "/third".into()), ("CI".into(), "false".into()),
+    ];
+    let env = build_env(&spec);
+    let paths: Vec<&(String, String)> = env.iter().filter(|(n, _)| n.eq_ignore_ascii_case("path")).collect();
+    assert_eq!(paths.len(), 1, "{env:?}");
+    assert_eq!(paths[0], &("PATH".to_string(), good.to_string_lossy().into_owned()), "the forbidden folder is gone from the child's PATH");
+    assert_eq!(env.iter().filter(|(n, _)| n == "CI").count(), 1);
+    assert_eq!(env.iter().find(|(n, _)| n == "CI").map(|(_, v)| v.as_str()), Some("1"));
+    for p in [good, bad] { let _ = std::fs::remove_dir_all(p); }
+}
+
+#[cfg(windows)]
 #[test]
 fn the_path_of_the_check_has_no_forbidden_folder_and_duplicates_in_the_app_environment_count_once() {
     let good = scratch("envpath-good");
@@ -528,9 +669,12 @@ fn an_allowed_command_runs_end_to_end_with_the_real_path_whatever_the_case_of_it
     let mut shouting = ctx.clone();
     shouting.host_env = ctx.host_env.iter().map(|(k, v)| if k.eq_ignore_ascii_case("path") { ("PATH".to_string(), v.clone()) } else { (k.clone(), v.clone()) }).collect();
     assert_eq!(execute("node --test only.test.js", &shouting, &*real_job(), &no_stop()).outcome, Outcome::Exited(0));
+    #[cfg(windows)]
+    {
     let mut lower = ctx.clone();
     lower.host_env = ctx.host_env.iter().map(|(k, v)| if k.eq_ignore_ascii_case("path") { ("path".to_string(), v.clone()) } else { (k.clone(), v.clone()) }).collect();
     assert_eq!(execute("node --test only.test.js", &lower, &*real_job(), &no_stop()).outcome, Outcome::Exited(0));
+    }
 }
 
 #[test]
@@ -582,6 +726,20 @@ fn a_program_starts_without_the_current_folder_in_its_search_path() {
     assert!(r.output.contains("V=1"), "{}", r.output);
 }
 
+#[cfg(unix)]
+#[test]
+fn on_unix_locations_are_judged_on_their_real_form_and_a_missing_tail_by_what_exists() {
+    let dir = scratch("ucanon");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert_eq!(canonical_location_problem(&dir, &|_| false), None);
+    assert_eq!(canonical_location_problem(&link, &|_| false), None, "a link to a local folder is local");
+    assert_eq!(canonical_location_problem(&dir.join("not").join("there"), &|_| false), None, "a folder that does not exist yet is judged by the part that does");
+    assert!(canonical_location_problem(&PathBuf::from("relative"), &|_| false).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(windows)]
 #[test]
 fn locations_are_judged_on_their_real_form_too_so_a_link_to_a_network_place_does_not_pass() {
     let dir = scratch("canon");
@@ -603,6 +761,7 @@ fn locations_are_judged_on_their_real_form_too_so_a_link_to_a_network_place_does
     for p in [dir, target] { let _ = std::fs::remove_dir_all(p); }
 }
 
+#[cfg(windows)]
 fn loop_free_letter() -> Option<char> {
     ('R'..='Z').find(|c| !Path::new(&format!("{c}:\\")).exists())
 }
@@ -614,12 +773,13 @@ fn the_last_line_is_kept_even_without_a_final_new_line_and_even_when_the_program
     assert_eq!(r.output, "first\nno newline at the end", "{:?}", r.output);
     assert_eq!(r.total_bytes, 27);
     let (mut killed, _g) = fake("lastkilled", "process.stdout.write('started\\nhalf a li'); setTimeout(() => {}, 60000);");
-    killed.timeout = Duration::from_millis(2500);
+    killed.timeout = Duration::from_millis(if cfg!(windows) { 2500 } else { 10_000 }); // a loaded Linux box may take seconds to start node
     let r = run(&killed, &*real_job(), &no_stop());
     assert_eq!(r.outcome, Outcome::TimedOut);
     assert!(r.output.contains("started") && r.output.contains("half a li"), "{:?}", r.output);
 }
 
+#[cfg(windows)]
 #[test]
 fn a_drive_that_does_not_exist_cannot_be_judged_and_is_refused() {
     let Some(letter) = loop_free_letter() else { return };

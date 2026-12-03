@@ -12,27 +12,34 @@ pub(crate) mod capture;
 pub(crate) mod state;
 pub(crate) mod data_root;
 pub(crate) mod ownership;
+// The marked modules are compiled and tested on Unix, but their one consumer (the TUI's observer session, `tui::observer`)
+// is Windows-only until Phase 4 of the Linux port, so they are dead code there for now.
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod exe_copy;
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod startup;
 pub(crate) mod protocol;
 pub(crate) mod api;
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod feed_wire;
 pub mod build_id;
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod mirror;
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod status_view;
 #[cfg(windows)]
 pub(crate) mod windows_security;
 #[cfg(windows)]
 pub(crate) mod windows_pipe;
-#[cfg(windows)]
+#[cfg(unix)]
+pub(crate) mod unix_socket;
+pub(crate) mod ipc;
 pub(crate) mod server;
-#[cfg(windows)]
 pub(crate) mod cli;
-#[cfg(windows)]
 pub(crate) mod headless;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 mod launch;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
 pub(crate) mod control;
 
 use crate::collector::Sink;

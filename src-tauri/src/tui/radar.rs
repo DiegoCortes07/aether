@@ -354,7 +354,8 @@ mod hosted_correlation_tests {
         let mut radar = radar(&[event], now, Coverage::Live);
         reconcile_hosted(&mut radar, &[hosted.clone()], now);
         assert_eq!(radar.rows.len(), 1, "no phantom no-project duplicate");
-        assert_eq!(radar.rows[0].project.as_deref(), Some("c:/work/project"));
+        // Windows folds the case of a project path into its key; Linux keeps it.
+        assert_eq!(radar.rows[0].project.as_deref(), Some(if cfg!(windows) { "c:/work/project" } else { "C:/work/project" }));
         assert_eq!(host_row_id(&hosted), radar.rows[0].id, "selection resolves the exact attachable host");
         assert_eq!(crate::hosted_id_for(&[hosted], &radar.rows[0].id).as_deref(), Some("host-1"));
     }

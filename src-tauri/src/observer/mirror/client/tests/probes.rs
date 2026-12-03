@@ -2,7 +2,7 @@
 use super::*;
 use crate::observer::api::{Request, Response};
 use crate::observer::protocol::Session as ProbeSession;
-use crate::observer::windows_pipe::LocalPipeEndpoint;
+use crate::observer::ipc::LocalIpcEndpoint;
 use crate::store::{CursorGap, EventCursor, EventPage};
 
 fn contend(label: &str, dur: Duration) -> (u32, u32, Duration) {
@@ -100,13 +100,13 @@ fn probe_p6_report_matches_what_was_delivered() {
 #[test]
 fn probe_p8_hostile_observer_answering_reset_forever() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let stop = AtomicBool::new(false);
     scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 let Ok(stream) = endpoint.accept(Duration::from_millis(200)) else { let _ = endpoint.reset(); continue };
-                if let Ok(mut session) = ProbeSession::accept(stream, |p: &PipeStream| p.verify_peer_user()) {
+                if let Ok(mut session) = ProbeSession::accept(stream, |p: &IpcStream| p.verify_peer_user()) {
                     if session.read::<Request>().is_ok() {
                         let c = EventCursor { epoch: "hostile".into(), sequence: 0 };
                         let page = EventPage { events: vec![], next: c.clone(), highwater: c, gap: Some(CursorGap::EpochMismatch) };

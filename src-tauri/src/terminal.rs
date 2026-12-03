@@ -13,7 +13,7 @@ pub mod gentle_profiles;
 pub mod host;
 pub mod mirror;
 pub mod protocol;
-pub(crate) mod win;
+pub(crate) mod sys;
 pub(crate) mod worktree_target;
 pub(crate) mod launch_models;
 
@@ -25,7 +25,8 @@ pub const HOST_FLAG: &str = "--terminal-host";
 pub const ENV_DIR: &str = "AGENT_RADAR_TERMINAL_DIR";
 /// `1` enables the test-only `test-shell` program inside the host.
 pub const ENV_ALLOW_TEST_SHELL: &str = "AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL";
-/// `1` starts the console without the user's PowerShell profile. Used by tests, so a profile cannot change `PATH`.
+/// `1` starts the console without the user's own startup files: the PowerShell profile on Windows, `~/.bashrc` or the
+/// `.zshenv`/`.zshrc` of the user's `ZDOTDIR` on Linux. Used by tests, so a profile cannot change `PATH`.
 pub const ENV_SHELL_NO_PROFILE: &str = "AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE";
 /// Idle timeout of the host in milliseconds (default 60 000). Used by tests.
 pub const ENV_IDLE_MS: &str = "AGENT_RADAR_TERMINAL_IDLE_MS";
@@ -33,15 +34,13 @@ pub const ENV_IDLE_MS: &str = "AGENT_RADAR_TERMINAL_IDLE_MS";
 /// build replaces an idle host before a launch, so a profile and a model never go through an older extension.
 pub const HOST_BUILD_ID: &str = env!("AETHER_TERMINAL_BUILD_ID");
 
-/// `%LOCALAPPDATA%\agent-radar\terminal-host`, or the `AGENT_RADAR_TERMINAL_DIR` override.
+/// `%LOCALAPPDATA%\agent-radar\terminal-host`, or the `AGENT_RADAR_TERMINAL_DIR` override. On Linux the state folder is
+/// `$XDG_STATE_HOME/aether` (`platform_paths::local_state_dir`).
 pub fn base_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os(ENV_DIR).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    local.join("agent-radar").join("terminal-host")
+    crate::platform_paths::local_state_dir_or_temp().join("terminal-host")
 }
 
 /// Path of the state file that tells clients where the running host listens.

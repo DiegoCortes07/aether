@@ -58,6 +58,8 @@ impl FakeHost {
                         continue;
                     };
                     stream.set_nonblocking(false).unwrap();
+                    // As the real host does: with Nagle's delay a reply and the event behind it wait for the client's delayed ACK (40 ms on Linux).
+                    let _ = stream.set_nodelay(true);
                     let out = Arc::new(Mutex::new(stream.try_clone().unwrap()));
                     streams.lock().unwrap().push(out.clone());
                     let (ops, writes, refuse, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), refuse.clone(), sessions.clone(), snapshots.clone());

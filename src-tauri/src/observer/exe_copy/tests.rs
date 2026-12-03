@@ -24,15 +24,43 @@ fn name_is_stable_per_build_and_changes_with_it() {
     assert_eq!(a, copy_name(10, 20));
     assert_ne!(a, copy_name(11, 20));
     assert_ne!(a, copy_name(10, 21));
-    assert!(is_copy_name(&a) && a.starts_with("agent-radar-observer-") && a.ends_with(".exe"));
-    assert_eq!(a.len(), "agent-radar-observer-".len() + 12 + ".exe".len());
+    let ext = crate::platform_paths::exe("");
+    assert!(is_copy_name(&a) && a.starts_with("agent-radar-observer-") && a.ends_with(&ext));
+    assert_eq!(a.len(), "agent-radar-observer-".len() + 12 + ext.len());
 }
 
 #[test]
 fn only_observer_names_match() {
-    assert!(!is_copy_name("agent-radar-host-0123456789ab.exe"));
-    assert!(!is_copy_name("agent-radar-observer-0123456789ab.exe.1.tmp"));
-    assert!(!is_copy_name("agent-radar.exe"));
+    let ext = crate::platform_paths::exe("");
+    assert!(!is_copy_name(&format!("agent-radar-host-0123456789ab{ext}")));
+    assert!(!is_copy_name(&format!("agent-radar-observer-0123456789ab{ext}.1.tmp")));
+    assert!(!is_copy_name(&format!("agent-radar{ext}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_the_copy_has_no_exe_suffix_and_a_temp_file_is_not_a_copy() {
+    let name = copy_name(10, 20);
+    assert!(!name.contains('.'), "{name}");
+    assert!(is_copy_name(&name));
+    assert!(!is_copy_name(&format!("{name}.4242.0.tmp")), "a racing copy's temp file must survive the stale sweep");
+    assert!(!is_copy_name("agent-radar-observer-"));
+    assert!(!is_copy_name("agent-radar-observer-0123456789a"));
+    assert!(!is_copy_name("agent-radar-observer-0123456789abc"));
+    assert!(!is_copy_name("agent-radar-observer-0123456789zz"));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_the_copy_is_executable_0755() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new();
+    let root = dir.0.join("root");
+    let source = fake_exe(&dir, b"build");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let copy = ensure_copy(&source, &root).unwrap();
+    assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!copy.to_string_lossy().ends_with(".exe"));
 }
 
 #[test]
@@ -57,8 +85,9 @@ fn stale_observer_copies_go_and_other_files_stay() {
     let root = dir.0.join("root");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let stale = bin.join("agent-radar-observer-000000000000.exe");
-    let host = bin.join("agent-radar-host-000000000000.exe");
+    let ext = crate::platform_paths::exe("");
+    let stale = bin.join(format!("agent-radar-observer-000000000000{ext}"));
+    let host = bin.join(format!("agent-radar-host-000000000000{ext}"));
     let other = bin.join("notes.txt");
     for p in [&stale, &host, &other] { std::fs::write(p, b"x").unwrap(); }
     let copy = ensure_copy(&fake_exe(&dir, b"build"), &root).unwrap();

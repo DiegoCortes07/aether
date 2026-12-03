@@ -546,10 +546,12 @@ mod tests {
         };
         // Seen after every file of the project was written: none of them is one its agents changed.
         const T0: u64 = 4_000_000_000_000;
-        let folder = Path::new("C:\\Users\\u\\Aether");
+        // The same folder spelled two ways: Windows ignores the case and takes either slash; elsewhere only a trailing slash differs.
+        let (named, same, again) = if cfg!(windows) { (r"C:\Users\u\Aether", "C:/Users/u/Aether", r"c:\users\u\aether\") } else { ("/home/u/Aether", "/home/u/Aether", "/home/u/Aether/") };
+        let folder = Path::new(named);
         let events = vec![
-            event(Agent::Claude, None, "old", "C:/Users/u/Aether", T0 + 1),
-            event(Agent::Claude, Some("gentle-shell"), "gentle", "c:\\users\\u\\aether\\", T0 + 5),
+            event(Agent::Claude, None, "old", same, T0 + 1),
+            event(Agent::Claude, Some("gentle-shell"), "gentle", again, T0 + 5),
             event(Agent::Codex, None, "elsewhere", "C:/other", T0 + 9),
         ];
         let read = agent_session(&events, folder).unwrap();

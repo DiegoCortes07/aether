@@ -739,3 +739,27 @@ fn the_terminal_never_creates_the_database_to_read_the_hidden_flag() {
     assert!(!root.memory_path().exists());
     assert!(session.stop());
 }
+
+#[cfg(unix)]
+#[test]
+fn the_offset_helper_stays_inside_the_real_timezone_range_all_year() {
+    // Winter and summer of both hemispheres' DST rules, plus the epoch itself.
+    for secs in [0_i64, 1_704_067_200, 1_720_000_000, 1_735_689_600, 4_000_000_000] {
+        let offset = offset_min_at(secs);
+        assert!((-14 * 60..=14 * 60).contains(&offset), "{secs}: {offset}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_unix_offset_is_the_one_the_c_library_reports_for_the_same_instant() {
+    // An independent computation: broken-down local time minus broken-down UTC time of the same instant.
+    let secs = 1_720_000_000_i64;
+    let t = secs as libc::time_t;
+    let (mut local, mut utc) = (unsafe { std::mem::zeroed::<libc::tm>() }, unsafe { std::mem::zeroed::<libc::tm>() });
+    assert!(!unsafe { libc::localtime_r(&t, &mut local) }.is_null() && !unsafe { libc::gmtime_r(&t, &mut utc) }.is_null());
+    let minutes = |tm: &libc::tm| i64::from(tm.tm_yday) * 1440 + i64::from(tm.tm_hour) * 60 + i64::from(tm.tm_min);
+    let mut diff = minutes(&local) - minutes(&utc);
+    if diff > 720 * 2 { diff -= 365 * 1440 } else if diff < -720 * 2 { diff += 365 * 1440 }
+    assert_eq!(i64::from(offset_min_at(secs)), diff);
+}

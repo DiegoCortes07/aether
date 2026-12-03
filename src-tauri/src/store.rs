@@ -212,7 +212,8 @@ mod tests {
         assert!(events.iter().all(|e| e.project.as_deref() == Some("C:/work/project")));
         let rows = crate::assistant::session_rows(&events);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].project.as_deref(), Some("c:/work/project"));
+        // The row's key ignores the letter case on Windows only.
+        assert_eq!(rows[0].project.as_deref(), Some(if cfg!(windows) { "c:/work/project" } else { "C:/work/project" }));
         assert_eq!(store.read_page(None, 2).unwrap().events[0].event.project, events[0].project);
         store.clear();
         store.push(ev(800_000));

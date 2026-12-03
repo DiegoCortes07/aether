@@ -28,18 +28,51 @@ async function load() {
   return import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 }
 
-function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, hasUI = true} = {}) {
+// The environment the extension reads its folders from, for one test: a variable set to undefined is removed, and `platform`
+// replaces process.platform (the extension only falls back to XDG/HOME off Windows). Everything is put back after the test, most
+// recent change first, so changing the environment twice in one test is safe.
+const undo = new WeakMap();
+function environment(t, vars, platform) {
+  if (!undo.has(t)) {
+    const restores = [];
+    undo.set(t, restores);
+    t.after(() => { for (const restore of restores.reverse()) restore(); });
+  }
+  const restores = undo.get(t);
+  for (const [name, value] of Object.entries(vars)) {
+    const previous = process.env[name];
+    restores.push(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
+  if (platform) {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    restores.push(() => Object.defineProperty(process, 'platform', real));
+    Object.defineProperty(process, 'platform', {...real, value: platform});
+  }
+}
+
+// Where each layout keeps what the extension reads and writes. `windows`: %LOCALAPPDATA%\agent-radar and \gentle-shell\config.
+// `xdg`: $XDG_STATE_HOME/aether and $XDG_CONFIG_HOME/gentle-shell/gentle-ai. `home`: the same under ~/.local/state and ~/.config.
+// These are the folders gentle_extension.rs and gentle_profiles.rs resolve (their tests spell the same paths).
+function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, hasUI = true, layout = 'windows'} = {}) {
   const local = fs.mkdtempSync(path.join(SCRATCH, 'aether-profile-ext-'));
-  const previous = process.env.LOCALAPPDATA;
-  process.env.LOCALAPPDATA = local;
-  t.after(() => {
-    if (previous === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = previous;
-    fs.rmSync(local, {recursive: true, force: true});
-  });
-  const launch = path.join(local, 'agent-radar', 'launch');
+  t.after(() => fs.rmSync(local, {recursive: true, force: true}));
+  let launch, cfg;
+  if (layout === 'windows') {
+    environment(t, {LOCALAPPDATA: local});
+    launch = path.join(local, 'agent-radar', 'launch');
+    cfg = path.join(local, 'gentle-shell', 'config', 'gentle-ai');
+  } else if (layout === 'xdg') {
+    environment(t, {LOCALAPPDATA: undefined, HOME: path.join(local, 'unused-home'), XDG_STATE_HOME: path.join(local, 'state'), XDG_CONFIG_HOME: path.join(local, 'config')}, 'linux');
+    launch = path.join(local, 'state', 'aether', 'launch');
+    cfg = path.join(local, 'config', 'gentle-shell', 'gentle-ai');
+  } else {
+    environment(t, {LOCALAPPDATA: undefined, HOME: local, XDG_STATE_HOME: undefined, XDG_CONFIG_HOME: undefined}, 'linux');
+    launch = path.join(local, '.local', 'state', 'aether', 'launch');
+    cfg = path.join(local, '.config', 'gentle-shell', 'gentle-ai');
+  }
   fs.mkdirSync(launch, {recursive: true});
   if (profiles !== null) {
-    const cfg = path.join(local, 'gentle-shell', 'config', 'gentle-ai');
     fs.mkdirSync(cfg, {recursive: true});
     fs.writeFileSync(path.join(cfg, 'profiles.json'), profiles);
   }
@@ -56,9 +89,9 @@ function setup(t, {profiles = JSON.stringify(PROFILES), sessionId = SESSION, has
 const LAUNCH = 'bbbbbbbb-0000-4000-8000-000000000002';
 const ROUTING = {orchestrator: {model: 'openai-codex/gpt-6.1-sol'}, 'gentle-ai-worker': {model: 'openai-codex/gpt-6.1-terra'}};
 
-async function acknowledged(t, {mutate = () => {}, appendFails = false, claimedOnly = false, priorBinding = false} = {}) {
+async function acknowledged(t, {mutate = () => {}, appendFails = false, claimedOnly = false, priorBinding = false, layout} = {}) {
   const profiles = JSON.stringify({profiles: {'codex-only': ROUTING}});
-  const env = setup(t, {profiles});
+  const env = setup(t, {profiles, layout});
   const request = {profile: 'codex-only', sessionId: SESSION, launchId: LAUNCH, createdMs: Date.now(), modelProfiles: ROUTING};
   mutate(request);
   if (priorBinding) env.appended.push([TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]);
@@ -123,6 +156,58 @@ test('a fresh handoff binds the whole profile (orchestrator included, known fiel
   }]]);
   assert.equal(fs.existsSync(env.file(SESSION)), false, 'the handoff is deleted after it is read');
   assert.deepEqual(env.notices, []);
+});
+
+for (const layout of ['xdg', 'home']) {
+  test(`without LOCALAPPDATA (${layout} layout) the handoff, the profiles and the acknowledgement live in the Linux folders`, async t => {
+    // The routing only matches if profiles.json was read from the Linux config folder, and the host reads the acknowledgement
+    // from the same folder as the handoff.
+    const {env, ack} = await acknowledged(t, {layout});
+    assert.equal(ack.state, 'bound');
+    assert.deepEqual(env.appended, [[TYPE, {kind: 'bind', origin: 'user', name: 'codex-only', modelProfiles: ROUTING}]]);
+    assert.equal(fs.existsSync(env.file(SESSION)), false, 'the handoff is consumed');
+    assert.equal(fs.existsSync(path.join(env.launch, `${SESSION}.ack.json`)), true);
+  });
+}
+
+test('the Linux folders follow XDG: a relative or empty variable counts as unset', async t => {
+  const env = setup(t, {layout: 'home'});
+  environment(t, {XDG_STATE_HOME: 'relative/state', XDG_CONFIG_HOME: ''});
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'work', createdMs: Date.now()});
+  await env.start();
+  assert.equal(env.appended.length, 1, 'the folders under HOME were used');
+  assert.equal(fs.existsSync(env.file(SESSION)), false);
+});
+
+test('a set LOCALAPPDATA wins over the XDG folders, even on Linux', async t => {
+  const env = setup(t, {layout: 'windows'});
+  const elsewhere = fs.mkdtempSync(path.join(SCRATCH, 'aether-profile-xdg-'));
+  t.after(() => fs.rmSync(elsewhere, {recursive: true, force: true}));
+  environment(t, {HOME: elsewhere, XDG_STATE_HOME: path.join(elsewhere, 'state'), XDG_CONFIG_HOME: path.join(elsewhere, 'config')}, 'linux');
+  const other = path.join(elsewhere, 'state', 'aether', 'launch');
+  fs.mkdirSync(other, {recursive: true});
+  fs.writeFileSync(path.join(other, `${SESSION}.json`), JSON.stringify({profile: 'work', createdMs: Date.now()}));
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'work', createdMs: Date.now()});
+  await env.start();
+  assert.equal(env.appended.length, 1);
+  assert.equal(fs.existsSync(env.file(SESSION)), false, 'the LOCALAPPDATA handoff was the one consumed');
+  assert.equal(fs.existsSync(path.join(other, `${SESSION}.json`)), true, 'the XDG handoff was left alone');
+});
+
+test('on Windows without LOCALAPPDATA, and on Linux with no home and no XDG folder, nothing is read or written', async t => {
+  const env = setup(t, {layout: 'home'});
+  (await load()).default(env.pi);
+  env.handoff(SESSION, {profile: 'work', createdMs: Date.now()});
+  environment(t, {}, 'win32');
+  await env.start();
+  assert.equal(env.appended.length, 0, 'Windows has no XDG fallback');
+  assert.equal(fs.existsSync(env.file(SESSION)), true);
+  environment(t, {HOME: undefined}, 'linux');
+  await env.start();
+  assert.equal(env.appended.length, 0, 'no HOME and no XDG variable: nowhere to look');
+  assert.equal(fs.existsSync(env.file(SESSION)), true);
 });
 
 test('a handoff is one-shot: a second start of the same session binds nothing', async t => {

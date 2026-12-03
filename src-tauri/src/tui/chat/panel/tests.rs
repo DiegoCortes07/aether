@@ -3395,3 +3395,12 @@ fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not
     let (rows, _) = screen(110, 30, &panel);
     assert!(rows.iter().any(|r| text_of(r).contains("✔ Claude terminó su tarea")));
 }
+
+#[test]
+fn a_failed_save_shows_the_fixed_no_secret_service_sentence_and_nothing_else_from_the_store() {
+    let sentence = "No hay un servicio de secretos (Secret Service) en esta sesión; no se guardó nada. Exporta DEEPSEEK_API_KEY en tu shell y vuelve a abrir aether.";
+    assert_eq!(key_not_saved(sentence.to_owned()), sentence);
+    for raw in ["could not save the key", "credential store unavailable", "tests never use the OS credential store"] {
+        assert_eq!(key_not_saved(raw.to_owned()), KEY_NOT_SAVED, "{raw}");
+    }
+}

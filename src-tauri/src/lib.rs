@@ -40,6 +40,7 @@ pub mod model;
 pub mod monitor;
 pub mod notify;
 pub mod persistence;
+pub(crate) mod platform_paths;
 pub mod pi_live;
 pub mod pi_session;
 pub mod pi_watcher;
@@ -84,7 +85,6 @@ pub const OBSERVER_STOP_FLAG: &str = "--observer-stop";
 pub const SETUP_FLAG: &str = "--setup";
 
 /// Entry of the headless observer (`aether-observer` binary and `aether-tui --observer`); returns its process exit code.
-#[cfg(windows)]
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
     observer::cli::main(args)
 }
@@ -101,33 +101,15 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     }
     // So is the stop helper. Checked before `--observer`: it is a different flag, not a prefix match.
     if first == OBSERVER_STOP_FLAG {
-        #[cfg(windows)]
         return Some(tui::observer_stop(&args[2..]));
-        #[cfg(not(windows))]
-        {
-            eprintln!("aether-tui: unsupported platform (Windows only)");
-            return Some(1);
-        }
     }
     // The guided setup: reads and writes only what the user confirms, then may continue into the terminal UI.
     if first == SETUP_FLAG {
-        #[cfg(windows)]
         return Some(tui::setup(&args[2..]));
-        #[cfg(not(windows))]
-        {
-            eprintln!("aether-tui: unsupported platform (Windows only)");
-            return Some(1);
-        }
     }
     // So is the headless observer: `--observer --data-root <root>`.
     if first == OBSERVER_FLAG {
-        #[cfg(windows)]
         return Some(run_observer(&args[2..]));
-        #[cfg(not(windows))]
-        {
-            eprintln!("aether-observer: unsupported platform (Windows only)");
-            return Some(1);
-        }
     }
     None
 }

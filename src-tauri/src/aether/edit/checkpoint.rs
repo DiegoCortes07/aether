@@ -184,24 +184,7 @@ impl CheckpointStore {
     }
 
     pub(crate) fn default_system() -> Option<Self> {
-        let base = crate::verify::runtime::default_base().or_else(|| {
-            #[cfg(not(windows))]
-            {
-                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-                    let p = PathBuf::from(xdg);
-                    if p.is_absolute() {
-                        return Some(p.join("agent-radar"));
-                    }
-                }
-                if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                    let p = PathBuf::from(home);
-                    if p.is_absolute() {
-                        return Some(p.join(".local/share/agent-radar"));
-                    }
-                }
-            }
-            None
-        })?;
+        let base = crate::verify::runtime::default_base()?;
         Some(Self::new(base.join("aether").join("checkpoints")))
     }
 

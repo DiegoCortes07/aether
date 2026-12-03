@@ -595,7 +595,9 @@ fn closed_roots_carry_the_turns_and_modified_files_and_are_capped() {
     m.observe(&ev("s1", Some("C:/w/Alpha"), Kind::SessionEnd, 300));
     let got = m.closed_roots_between(0, 1_000);
     assert_eq!(got.len(), 1);
-    assert_eq!((got[0].turn_count, got[0].closed_at, got[0].project.as_deref()), (1, Some(300), Some("c:/w/alpha")));
+    // The stored project key ignores the letter case on Windows only.
+    let key = if cfg!(windows) { "c:/w/alpha" } else { "C:/w/Alpha" };
+    assert_eq!((got[0].turn_count, got[0].closed_at, got[0].project.as_deref()), (1, Some(300), Some(key)));
     assert_eq!(got[0].touched_files.iter().filter(|f| f.kind == "modified").count(), 1);
     for i in 0..80u64 {
         close_session(&m, &format!("many{i}"), None, 2_000 + i);

@@ -2,6 +2,7 @@
 
 use super::Reason;
 use crate::assistant::lookups::{denied_anywhere, secret_dir, secretish, too_broad};
+use crate::platform_paths::{is_aether_data_path, is_unix_system_path};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub(crate) fn relative_to_project<'a>(project: &Path, target: &'a Path) -> &'a P
 /// when authorizing the project root, matching `lookups::resolve` so Windows `AppData/Local/Temp` test
 /// fixtures work while any secret dir inside `project` is refused).
 pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
-    if too_broad(project) {
+    if too_broad(project) || is_unix_system_path(project) || is_aether_data_path(project) {
         return PathGuard::Refuse(Reason::Path);
     }
 
@@ -156,7 +157,7 @@ pub(crate) fn classify_write_path(project: &Path, target: &Path) -> PathGuard {
         return PathGuard::Refuse(Reason::Path);
     }
 
-    if denied_anywhere(rel) {
+    if denied_anywhere(rel) || is_aether_data_path(&project.join(rel)) {
         return PathGuard::Refuse(Reason::Secret);
     }
 
@@ -282,7 +283,7 @@ pub(crate) fn validate_existing_file_with_rel(
         return Err(r);
     }
     let canon_project = std::fs::canonicalize(project).map_err(|_| Reason::Path)?;
-    if too_broad(&canon_project) {
+    if too_broad(&canon_project) || is_unix_system_path(&canon_project) || is_aether_data_path(&canon_project) {
         return Err(Reason::Path);
     }
 
@@ -298,6 +299,9 @@ pub(crate) fn validate_existing_file_with_rel(
     }
 
     let inside = canon_file.strip_prefix(&canon_project).map_err(|_| Reason::Path)?;
+    if is_aether_data_path(&canon_file) {
+        return Err(Reason::Secret);
+    }
     if denied_anywhere(inside) {
         return Err(Reason::Secret);
     }

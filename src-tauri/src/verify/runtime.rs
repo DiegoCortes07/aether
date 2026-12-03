@@ -70,13 +70,13 @@ impl Pipeline for ProdPipeline {
 /// `%LOCALAPPDATA%\agent-radar`, only when the variable holds an absolute path.
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.
 pub fn base_from(local_app_data: Option<OsString>) -> Option<PathBuf> {
-    let value = local_app_data.filter(|v| !v.is_empty())?;
-    let path = PathBuf::from(value);
-    path.is_absolute().then(|| path.join("agent-radar"))
+    crate::platform_paths::windows_state_dir(local_app_data)
 }
 
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.
-pub fn default_base() -> Option<PathBuf> { base_from(std::env::var_os("LOCALAPPDATA")) }
+/// The state folder of this platform (`platform_paths::local_state_dir`): `agent-radar` under `%LOCALAPPDATA%` on
+/// Windows, `$XDG_STATE_HOME/aether` on Linux.
+pub fn default_base() -> Option<PathBuf> { crate::platform_paths::local_state_dir() }
 
 /// Where the pipeline keeps its files under `base`; creates nothing.
 #[allow(dead_code)] // No production caller until the wiring in lib.rs.

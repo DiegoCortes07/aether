@@ -23,9 +23,13 @@ use super::mirror::{query, Query};
 use super::ownership::Ownership;
 use crate::observer::api::Response;
 use crate::observer::cli::label;
-use crate::terminal::win::spawn_detached_with_handle;
-use std::ffi::{c_void, OsStr, OsString};
+use crate::terminal::sys::{retry_while_text_busy, spawn_detached_with_handle};
+#[cfg(windows)]
+use std::ffi::c_void;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::Path;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
@@ -143,23 +147,72 @@ impl Spawner for ProcessSpawner {
         // The root is passed as spelled: the pipe label depends on its exact spelling.
         let (flag, value): (OsString, OsString) = ("--observer".into(), "--data-root".into());
         let args: [&OsStr; 3] = [&flag, &value, root.as_path().as_os_str()];
-        let env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !k.starts_with('=')).collect();
-        let (_pid, handle) = spawn_detached_with_handle(&copy, &args, &env, root.as_path())?;
-        Ok(Box::new(ProcessChild(handle)))
+        let env: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| !k.starts_with('=')).collect();
+        start_copy(&copy, &args, &env, root.as_path())
     }
 }
 
+/// Starts the observer copy detached. A copy just written can be refused with `ETXTBSY` for a moment (see
+/// `retry_while_text_busy`: the same refusal the terminal host start retries), which the launcher must not report as a failed start.
+fn start_copy(copy: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<Box<dyn Child>> {
+    let (_pid, handle) = retry_while_text_busy(|| spawn_detached_with_handle(copy, args, env, cwd))?;
+    Ok(Box::new(ProcessChild::new(handle)))
+}
+
 /// The child's process handle from `CreateProcessW`; dropping it closes the handle, never the process.
+#[cfg(windows)]
 pub(crate) struct ProcessChild(pub(crate) OwnedHandle);
 
+#[cfg(windows)]
+impl ProcessChild {
+    pub(crate) fn new(handle: OwnedHandle) -> Self { Self(handle) }
+}
+
+#[cfg(windows)]
 const WAIT_OBJECT_0: u32 = 0;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
     fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
 }
 
+/// The detached observer's `std::process::Child`. Its exit is read with `try_wait`, which reaps it. A child still
+/// running when the launcher lets go of it is handed to a thread that waits for it, so the observer never becomes a
+/// zombie of the launcher while it lives under it; the launcher itself never waits, kills or signals it.
+#[cfg(unix)]
+pub(crate) struct ProcessChild(Option<std::process::Child>);
+
+#[cfg(unix)]
+impl ProcessChild {
+    pub(crate) fn new(child: std::process::Child) -> Self { Self(Some(child)) }
+}
+
+#[cfg(unix)]
+impl Child for ProcessChild {
+    /// The exit code, or `128 + signal` for a child a signal ended (the shell's convention, as `Child` has one number).
+    fn exit_code(&mut self) -> Option<u32> {
+        use std::os::unix::process::ExitStatusExt;
+        let status = self.0.as_mut()?.try_wait().ok()??;
+        self.0 = None; // reaped by `try_wait`
+        status.code().map(|code| code as u32).or_else(|| status.signal().map(|signal| 128 + signal as u32))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // If the thread cannot start, the child is dropped unreaped and init collects it when this process ends.
+            let _ = std::thread::Builder::new().name("observer-reaper".into()).spawn(move || { let _ = child.wait(); });
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Child for ProcessChild {
     fn exit_code(&mut self) -> Option<u32> {
         // Signaled only once the process has really exited, so a real exit code of 259 is not

@@ -54,12 +54,18 @@ fn bound_host(terminals: &mut Vec<SessionInfo>, programs: &mut Vec<ProgramInfo>)
     programs.retain(|p| p.id.len() <= 200 && p.label.len() <= 1024);
 }
 
-struct Shared { data: Mutex<Data>, control: Mutex<(bool, u64)>, wake: Condvar }
+struct Shared {
+    data: Mutex<Data>, control: Mutex<(bool, u64)>, wake: Condvar,
+    /// Newest refresh generation whose pass, started after that request, has published everything.
+    #[cfg(test)]
+    completed: std::sync::atomic::AtomicU64,
+}
 pub(super) struct Snapshot { shared: Arc<Shared>, thread: Option<JoinHandle<()>> }
 
 impl Snapshot {
     pub fn new(assistant: Arc<Assistant>, roots: Arc<Mutex<Option<Vec<PathBuf>>>>) -> Self {
-        let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new() });
+        let shared = Arc::new(Shared { data: Mutex::new(Data::default()), control: Mutex::new((false, 0)), wake: Condvar::new(),
+            #[cfg(test)] completed: Default::default() });
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
             loop {
@@ -103,6 +109,8 @@ impl Snapshot {
                         Err(_) => data.digests_failed = true,
                     }
                 }
+                #[cfg(test)]
+                state.completed.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
                 let control = state.control.lock().unwrap_or_else(|e| e.into_inner());
                 if control.0 { break; }
                 if control.1 == generation {
@@ -115,11 +123,32 @@ impl Snapshot {
     }
     #[cfg(test)]
     pub fn fixed_for_test(data: Data) -> Self {
-        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new() }), thread: None }
+        Self { shared: Arc::new(Shared { data: Mutex::new(data), control: Mutex::new((true, 0)), wake: Condvar::new(), completed: Default::default() }), thread: None }
     }
     pub fn get(&self) -> Data { self.shared.data.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     #[cfg(test)]
     pub fn set_for_test(&self, data: Data) { *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = data; }
+    /// Waits for a full pass (host, links and digests) that started after this call, and stops the refresher, so that what the
+    /// snapshot holds stays as it is: a fixture written before the call is in it, one written afterwards is read by the tools and
+    /// never by the world of the first turn, and no timed pass can overwrite what a test sets. `false` when no pass came in time.
+    #[cfg(test)]
+    pub fn settle_and_freeze_for_test(&self, timeout: Duration) -> bool {
+        let wanted = {
+            let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+            control.1 += 1;
+            self.shared.wake.notify_all();
+            control.1
+        };
+        let start = Instant::now();
+        while if self.thread.is_some() { self.shared.completed.load(std::sync::atomic::Ordering::SeqCst) < wanted } else { self.get().digests_observed.is_none() } {
+            if start.elapsed() >= timeout { return false; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());
+        control.0 = true;
+        self.shared.wake.notify_all();
+        true
+    }
     #[cfg(test)]
     pub fn refresh(&self) {
         let mut control = self.shared.control.lock().unwrap_or_else(|e| e.into_inner());

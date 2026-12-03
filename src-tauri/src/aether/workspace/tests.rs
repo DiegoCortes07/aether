@@ -319,11 +319,18 @@ fn a_working_root_must_be_absolute_local_and_not_the_system_or_the_whole_home() 
 
 #[test]
 fn a_root_is_picked_among_the_registered_ones_only() {
-    let roots = vec!["C:\\Users\\d\\Documents\\GitHub".to_owned(), "D:\\dev".to_owned()];
+    let (github, dev, spelled, other) = if cfg!(windows) {
+        (r"C:\Users\d\Documents\GitHub", r"D:\dev", "d:/dev/", r"C:\elsewhere")
+    } else {
+        ("/home/d/Documents/GitHub", "/opt/dev", "/opt/dev/", "/elsewhere")
+    };
+    let roots = vec![github.to_owned(), dev.to_owned()];
     assert_eq!(pick_root(&roots, "").unwrap(), roots[0]);
-    assert_eq!(pick_root(&roots, "d:/dev/").unwrap(), roots[1]);
-    assert!(pick_root(&roots, "C:\\elsewhere").is_err());
+    assert_eq!(pick_root(&roots, spelled).unwrap(), roots[1]);
+    assert!(pick_root(&roots, other).is_err());
     assert!(pick_root(&[], "").is_err());
+    #[cfg(unix)]
+    assert!(pick_root(&roots, "/OPT/DEV").is_err(), "letter case counts on Unix");
 }
 
 #[test]
@@ -477,7 +484,7 @@ fn windows_device_names_are_reserved_with_or_without_an_extension() {
 #[test]
 fn broad_or_sensitive_folders_are_never_a_working_root() {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap();
-    for sub in ["Documents", "Desktop", "Downloads", "Pictures", ".ssh", ".aws", ".config", ".claude", ".ssh\\keys"] {
+    for sub in ["Documents", "Desktop", "Downloads", "Pictures", ".ssh", ".aws", ".config", ".claude", &format!(".ssh{}keys", std::path::MAIN_SEPARATOR)] {
         let p = home.join(sub);
         if p.exists() || sub.starts_with('.') {
             assert!(root_is_acceptable(&p.to_string_lossy()).is_err(), "{sub} must not be a root");
@@ -485,7 +492,7 @@ fn broad_or_sensitive_folders_are_never_a_working_root() {
     }
     // A subfolder of a normal folder is fine, and what is stored is the real path.
     let ok = root_is_acceptable(&home.join("Documents").join("GitHub").to_string_lossy()).unwrap();
-    assert!(ok.to_string_lossy().to_lowercase().ends_with("documents\\github"), "{ok:?}");
+    assert!(ok.to_string_lossy().to_lowercase().ends_with(&format!("documents{}github", std::path::MAIN_SEPARATOR)), "{ok:?}");
     assert!(!ok.to_string_lossy().starts_with("\\\\?\\"), "no verbatim prefix");
 }
 
@@ -518,4 +525,92 @@ fn pin_git_env_sets_exactly_the_pinned_environment_the_runner_always_used() {
         ("GIT_CONFIG_KEY_2", "core.sshCommand"), ("GIT_CONFIG_VALUE_2", "ssh"),
     ] { expected.insert(k.into(), Some(v.into())); }
     assert_eq!(env, expected);
+}
+
+#[cfg(unix)]
+mod unix_system_dirs {
+    use super::*;
+    use crate::platform_paths::UNIX_SYSTEM_DIRS;
+
+    #[test]
+    fn each_system_directory_and_anything_below_it_is_never_a_working_root() {
+        for name in UNIX_SYSTEM_DIRS {
+            for root in [format!("/{name}"), format!("/{name}/"), format!("/{name}/child"), format!("/{name}/a/b"), format!("/tmp/../{name}/x")] {
+                assert!(root_is_acceptable(&root).is_err(), "{root}");
+            }
+        }
+        assert_eq!(root_is_acceptable("/etc/x").unwrap_err(), "esa carpeta es del sistema o una raíz de disco");
+    }
+
+    #[test]
+    fn the_filesystem_root_is_never_a_working_root() {
+        assert_eq!(root_is_acceptable("/").unwrap_err(), "esa carpeta es del sistema o una raíz de disco");
+    }
+
+    #[test]
+    fn a_name_that_only_starts_like_a_system_directory_or_differs_in_case_is_a_normal_folder() {
+        for root in ["/etcetera", "/Etc", "/ETC/x", "/usr2/x", "/binary", "/tmp/etc/x", "/tmp/usr"] {
+            let accepted = root_is_acceptable(root).unwrap_or_else(|e| panic!("{root}: {e}"));
+            assert_eq!(accepted, PathBuf::from(root), "{root}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_system_directory_is_refused_as_the_directory_it_leads_to_and_tmp_and_the_home_stay_allowed() {
+        let base = scratch();
+        std::os::unix::fs::symlink("/etc", base.join("etc-link")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin", base.join("bin-link")).unwrap();
+        for link in ["etc-link", "bin-link", "etc-link/child"] {
+            assert!(root_is_acceptable(&base.join(link).to_string_lossy()).is_err(), "{link}");
+        }
+        std::fs::create_dir_all(base.join("proyecto")).unwrap();
+        assert!(root_is_acceptable(&base.join("proyecto").to_string_lossy()).is_ok(), "a folder in /tmp");
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(root_is_acceptable(&home.join(format!("aether-probe-{}", uuid::Uuid::new_v4())).to_string_lossy()).is_ok(), "a folder in the home");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(unix)]
+mod aether_data_dirs {
+    use super::*;
+    use crate::platform_paths::fixture::{Fixture, Mode};
+    use crate::platform_paths::with_env_for_test;
+
+    #[test]
+    fn aether_s_own_folders_and_anything_under_them_are_never_a_working_root() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.protected(mode) {
+                    for root in [folder.clone(), folder.join("child"), folder.join("a/b"), folder.join("../aether")] {
+                        assert_eq!(root_is_acceptable(&root.to_string_lossy()).unwrap_err(), "esa carpeta guarda los datos de Aether; no puede ser una raíz", "{mode:?} {root:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_link_to_aether_s_folder_is_refused_as_the_folder_it_leads_to() {
+        let fx = Fixture::new();
+        std::os::unix::fs::symlink(fx.home.join(".local/share/aether"), fx.base.join("alias")).unwrap();
+        with_env_for_test(fx.env(Mode::Plain), || {
+            for root in ["alias", "alias/child"] {
+                assert!(root_is_acceptable(&fx.base.join(root).to_string_lossy()).is_err(), "{root}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_sibling_such_as_aether_notes_and_an_ordinary_project_stay_valid_roots() {
+        let fx = Fixture::new();
+        for mode in Fixture::modes() {
+            with_env_for_test(fx.env(mode), || {
+                for folder in fx.allowed(mode) {
+                    assert_eq!(root_is_acceptable(&folder.to_string_lossy()).unwrap_or_else(|e| panic!("{mode:?} {folder:?}: {e}")), folder, "{mode:?}");
+                }
+            });
+        }
+    }
 }

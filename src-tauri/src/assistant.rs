@@ -1489,9 +1489,7 @@ pub fn valid_model(model: &str) -> bool {
 pub(crate) fn provider_workspace(name: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
     let base = std::env::var_os("AGENT_RADAR_ASSISTANT_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-            .unwrap_or_else(std::env::temp_dir).join("agent-radar").join("assistant")
+        crate::platform_paths::local_state_dir_or_temp().join("assistant")
     });
     base.join(name)
 }

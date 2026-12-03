@@ -126,6 +126,11 @@ impl Fx {
 
 fn memory() -> Memory { Memory::open_in_memory().unwrap() }
 
+/// The command the environment step prints for `name` on this platform: PowerShell on Windows, Bash/Zsh elsewhere.
+fn env_command(name: &str) -> String {
+    if cfg!(windows) { format!("[Environment]::SetEnvironmentVariable(\"{name}\", \"<tu-clave>\", \"User\")") } else { format!("export {name}=\"<tu-clave>\"") }
+}
+
 fn kinds(m: &Memory) -> Vec<String> { m.audit_list(100).into_iter().map(|e| e.action_kind).collect() }
 
 // ---------------------------------------------------------------- diagnosis
@@ -384,13 +389,13 @@ fn a_store_that_fails_is_reported_and_audited_as_an_error() {
 }
 
 #[test]
-fn the_environment_option_prints_the_exact_powershell_command_and_writes_nothing() {
+fn the_environment_option_prints_the_exact_shell_command_and_writes_nothing() {
     let fx = Fx::new();
     let m = memory();
     for (engine, name) in [("deepseek", "DEEPSEEK_API_KEY"), ("anthropic-api", "ANTHROPIC_API_KEY"), ("openai-api", "OPENAI_API_KEY")] {
         let mut p = Script::new(vec![Reply::Choice(1)]);
         assert_eq!(auth::run(&m, &mut p, &fx.env(), engine), Ok(()));
-        assert!(p.out().contains(&format!("[Environment]::SetEnvironmentVariable(\"{name}\", \"<tu-clave>\", \"User\")")), "{}", p.out());
+        assert!(p.out().contains(&env_command(name)), "{}", p.out());
         assert!(p.out().contains(&format!("{name} no está definida")), "{}", p.out());
         assert_eq!(fx.store(engine), None);
     }
@@ -452,7 +457,11 @@ fn codex_login_runs_only_after_an_explicit_yes() {
     assert_eq!(auth::run(&m, &mut p, &fx.env(), "openai"), Ok(()));
     let calls = fx.logins.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
+    // Windows runs the launcher by its file name (`codex.cmd`); elsewhere the program is `codex` itself.
+    #[cfg(windows)]
     assert!(calls[0].starts_with("codex.") && calls[0].ends_with(" login"), "{calls:?}");
+    #[cfg(unix)]
+    assert_eq!(calls, ["codex login"]);
 }
 
 #[test]
@@ -592,7 +601,7 @@ fn a_foreign_status_line_is_asked_about_and_kept_by_default() {
     write_settings(&fx, "{\"statusLine\":{\"type\":\"command\",\"command\":\"mine.sh\"}}");
     let mut p = Script::new(vec![yes(), yes()]);
     assert_eq!(claude::run(&mut p, &fx.env()), Ok(()));
-    assert!(saved(&fx)["statusLine"]["command"].as_str().unwrap().starts_with("node \""));
+    assert!(saved(&fx)["statusLine"]["command"].as_str().unwrap().starts_with(if cfg!(windows) { "node \"" } else { "node '" }));
 }
 
 #[test]
@@ -694,7 +703,7 @@ fn each_step_has_a_header_with_progress_and_the_welcome_stays_within_72_columns(
 }
 
 #[test]
-fn messages_carry_their_tone_and_the_powershell_command_stands_alone() {
+fn messages_carry_their_tone_and_the_shell_command_stands_alone() {
     #[derive(Default)]
     struct Tones(Vec<(Tone, String)>);
     impl Prompter for Tones {
@@ -708,7 +717,7 @@ fn messages_carry_their_tone_and_the_powershell_command_stands_alone() {
     let mut p = Tones::default();
     auth::run(&memory(), &mut p, &fx.env(), "deepseek").unwrap();
     assert!(p.0.iter().any(|(t, s)| *t == Tone::Warn && s.contains("DEEPSEEK_API_KEY no está definida")), "{:?}", p.0);
-    assert!(p.0.iter().any(|(t, s)| *t == Tone::Command && s == "    [Environment]::SetEnvironmentVariable(\"DEEPSEEK_API_KEY\", \"<tu-clave>\", \"User\")"), "{:?}", p.0);
+    assert!(p.0.iter().any(|(t, s)| *t == Tone::Command && *s == format!("    {}", env_command("DEEPSEEK_API_KEY"))), "{:?}", p.0);
     assert!(p.0.iter().all(|(t, _)| *t != Tone::Ok), "nothing was saved: no success line");
 }
 
@@ -767,4 +776,85 @@ fn the_panel_guidance_lists_the_diagnosis_and_the_exact_commands() {
     let text = guidance(&fx.env());
     for needle in ["claude", "Engram", "/provider", "/key deepseek", "aether setup", "Paso 1 · Entorno", "Paso 2 · Proveedor", "Paso 3 · Clave o inicio de sesión", "Paso 4 · Claude Code"] { assert!(text.contains(needle), "{needle}\n{text}"); }
     for gone in ["/roots", "Raíces", "raíz"] { assert!(!text.contains(gone), "{gone}\n{text}"); }
+}
+
+// ---------------------------------------------------------------- platform wording (linux-port S18)
+
+#[test]
+fn the_environment_hint_is_powershell_on_windows_and_export_for_bash_and_zsh_elsewhere() {
+    let (intro, command) = auth::env_hint("DEEPSEEK_API_KEY", true);
+    assert_eq!(intro, "Defínela una vez en PowerShell y abre una terminal nueva (no se escribe ningún archivo):");
+    assert_eq!(command, "[Environment]::SetEnvironmentVariable(\"DEEPSEEK_API_KEY\", \"<tu-clave>\", \"User\")");
+    let (intro, command) = auth::env_hint("ANTHROPIC_API_KEY", false);
+    assert_eq!(command, "export ANTHROPIC_API_KEY=\"<tu-clave>\"");
+    assert!(intro.contains("~/.bashrc") && intro.contains("~/.zshrc") && intro.contains("no escribe ningún archivo"), "{intro}");
+    assert!(!intro.contains("PowerShell") && !command.contains("SetEnvironmentVariable"));
+}
+
+#[test]
+fn the_key_store_is_named_for_the_platform() {
+    let windows = auth::key_store_names(true);
+    assert_eq!(windows.save_option, "Guardar en el Administrador de credenciales de Windows (campo oculto)");
+    assert_eq!(windows.saved, "Clave guardada en el Administrador de credenciales de Windows.");
+    assert_eq!(windows.present, "almacén de Windows o variable de entorno");
+    assert_eq!(windows.failed, "La clave era válida, pero no se pudo guardar en el almacén de claves de Windows.");
+    let unix = auth::key_store_names(false);
+    assert_eq!(unix.save_option, "Guardar en el almacén de claves del sistema (campo oculto)");
+    assert_eq!(unix.saved, "Clave guardada en el almacén de claves del sistema.");
+    assert_eq!(unix.present, "almacén de claves del sistema o variable de entorno");
+    assert!(unix.failed.contains("Secret Service") && unix.failed.contains("variable de entorno"), "{}", unix.failed);
+    for text in [&unix.save_option, &unix.saved, &unix.present, &unix.failed] { assert!(!text.contains("Windows"), "{text}"); }
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_a_failed_store_points_at_the_environment_variable_and_never_names_windows() {
+    let fx = Fx::new();
+    fx.stores["deepseek"].fail_set.store(true, Ordering::SeqCst);
+    let mut p = Script::new(vec![Reply::Choice(0), hidden(KEY)]);
+    assert_eq!(auth::run(&memory(), &mut p, &fx.env(), "deepseek"), Ok(()));
+    assert!(p.out().contains("DEEPSEEK_API_KEY") && !p.out().contains("Windows") && !p.out().contains(KEY), "{}", p.out());
+    assert!(p.asked.iter().chain(&p.said).all(|t| !t.contains("PowerShell")));
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_the_whole_key_flow_speaks_in_unix_terms() {
+    let fx = Fx::new();
+    let mut p = Script::new(vec![Reply::Choice(0), hidden(KEY)]);
+    assert_eq!(auth::run(&memory(), &mut p, &fx.env(), "deepseek"), Ok(()));
+    assert!(p.out().contains("Clave guardada en el almacén de claves del sistema."), "{}", p.out());
+    assert!(!p.out().contains("Windows"), "{}", p.out());
+}
+
+#[test]
+fn a_status_line_path_with_a_space_is_merged_quoted_backed_up_and_idempotent() {
+    let mut fx = Fx::new();
+    let script = fx.root().join("my pkg").join("claude-statusline.mjs");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "// x").unwrap();
+    fx.script_file = Some(script.clone());
+    write_settings(&fx, "{\"model\":\"opus\",\"permissions\":{\"allow\":[\"Bash(ls)\"]}}");
+    assert_eq!(claude::run(&mut Script::new(vec![yes()]), &fx.env()), Ok(()));
+    let first = std::fs::read_to_string(fx.settings()).unwrap();
+    let value = saved(&fx);
+    assert_eq!((&value["model"], &value["permissions"]["allow"][0]), (&serde_json::json!("opus"), &serde_json::json!("Bash(ls)")), "the user's keys survive");
+    let command = value["statusLine"]["command"].as_str().unwrap();
+    assert_eq!(command, claude::status_line_command(&script, !cfg!(windows)));
+    if !cfg!(windows) { assert_eq!(command, format!("node '{}'", script.display())); }
+    assert!(command.contains("my pkg"));
+    assert_eq!(backups(&fx).len(), 1, "the original was copied before the write");
+    let mut p = Script::new(vec![]);
+    assert_eq!(claude::run(&mut p, &fx.env()), Ok(()));
+    assert!(p.asked.is_empty() && p.out().contains("ya está configurada"), "{}", p.out());
+    assert_eq!(std::fs::read_to_string(fx.settings()).unwrap(), first, "a second run changes nothing");
+    assert_eq!(backups(&fx).len(), 1, "and makes no second backup");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_unix_the_panel_guidance_names_the_system_key_store_not_the_windows_one() {
+    let fx = Fx::new();
+    let text = guidance(&fx.env());
+    assert!(text.contains("almacén de claves del sistema") && !text.contains("Administrador de credenciales"), "{text}");
 }

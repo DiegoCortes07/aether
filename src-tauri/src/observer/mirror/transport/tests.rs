@@ -3,11 +3,14 @@ use crate::model::{Agent, AgentEvent, Kind};
 use crate::observer::api::HostStatus;
 use crate::observer::mirror::Status;
 use crate::observer::server::serve;
-use crate::observer::windows_pipe::{CreateNamedPipeW, LocalPipeEndpoint, PipeStream};
+#[cfg(windows)]
+use crate::observer::windows_pipe::CreateNamedPipeW;
+use crate::observer::ipc::{IpcStream, LocalIpcEndpoint};
 use crate::observer::protocol::Session;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
 use std::io::{self, Read, Write};
+#[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{scope, sleep, ScopedJoinHandle};
@@ -109,14 +112,17 @@ fn a_busy_server_is_reported_within_the_timeout_and_survives() {
     let mut mirror = Mirror::new();
     f.run(|f, _| {
         f.first_poll(&mut mirror);
-        let holder = Session::connect(PipeStream::connect(&f.label, POLL).unwrap(), |s| s.verify_peer_user()).unwrap();
+        let holder = Session::connect(IpcStream::connect(&f.label, POLL).unwrap(), |s| s.verify_peer_user()).unwrap();
         let started = Instant::now();
         let kind = failed(poll_once(&f.label, &mut mirror, Duration::from_millis(300), 5));
         let waited = started.elapsed();
         println!("busy poll returned {kind:?} after {waited:?}");
-        assert_eq!(kind, TransportError::Busy);
+        // A pipe has one instance, so a held pipe is refused at connect (`Busy`). A socket queues the client, whose
+        // handshake then times out waiting for the server's hello answer: that reads as `Rejected` (see `unix_socket`).
+        let (expected_kind, expected_status) = if cfg!(windows) { (TransportError::Busy, Status::ObserverBusy) } else { (TransportError::Rejected, Status::Rejected) };
+        assert_eq!(kind, expected_kind);
         assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(2), "{waited:?}");
-        assert_eq!(mirror.status(), Status::ObserverBusy);
+        assert_eq!(mirror.status(), expected_status);
         drop(holder);
         f.events.push(event(1));
         let PollResult::Applied(outcome) = poll_once(&f.label, &mut mirror, POLL, 6) else { panic!("server harmed by busy poll") };
@@ -147,12 +153,12 @@ fn a_stopped_server_is_unavailable_on_the_next_poll() {
 #[test]
 fn a_server_that_vanishes_mid_exchange_is_broken() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let mut mirror = Mirror::new();
     let kind = scope(|s| {
         let server = s.spawn(|| {
             let stream = endpoint.accept(POLL).unwrap();
-            let mut session = Session::accept(stream, |s: &PipeStream| s.verify_peer_user()).unwrap();
+            let mut session = Session::accept(stream, |s: &IpcStream| s.verify_peer_user()).unwrap();
             let _request: Request = session.read().unwrap();
             // Dropped without a response.
         });
@@ -165,6 +171,22 @@ fn a_server_that_vanishes_mid_exchange_is_broken() {
     assert!(mirror.cursor().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_same_user_file_squatting_on_the_socket_path_is_rejected_and_nothing_is_applied() {
+    let name = label();
+    let path = crate::observer::unix_socket::prepared_path(&name);
+    std::fs::write(&path, b"squatter").unwrap();
+    let mut mirror = Mirror::new();
+    assert_eq!(failed(poll_once(&name, &mut mirror, POLL, 1)), TransportError::Rejected);
+    assert_eq!(mirror.status(), Status::Rejected);
+    assert_eq!(mirror.counters().events_applied, 0);
+    assert!(mirror.cursor().is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), b"squatter");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[cfg(windows)]
 #[test]
 fn a_same_user_squatter_with_a_default_descriptor_is_rejected_and_nothing_is_applied() {
     let name = label();
@@ -189,7 +211,7 @@ fn every_poll_releases_the_connection_for_another_client() {
         for round in 0..5 {
             assert!(matches!(poll_once(&f.label, &mut mirror, POLL, round), PollResult::Applied(_)));
             let started = Instant::now();
-            let other = Session::connect(PipeStream::connect(&f.label, POLL).unwrap(), |s| s.verify_peer_user());
+            let other = Session::connect(IpcStream::connect(&f.label, POLL).unwrap(), |s| s.verify_peer_user());
             assert!(other.is_ok(), "round {round}: connection still held");
             assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         }
@@ -197,19 +219,19 @@ fn every_poll_releases_the_connection_for_another_client() {
 }
 
 // The tests below up to the end of the file were designed by the independent verifier (U14a-2 round 2).
-fn raw_read(s: &mut PipeStream) -> Vec<u8> {
+fn raw_read(s: &mut IpcStream) -> Vec<u8> {
     let mut h = [0u8; 4]; s.read_exact(&mut h).unwrap();
     let mut b = vec![0u8; u32::from_le_bytes(h) as usize]; s.read_exact(&mut b).unwrap(); b
 }
-fn raw_write(s: &mut PipeStream, body: &[u8]) {
+fn raw_write(s: &mut IpcStream, body: &[u8]) {
     s.write_all(&(body.len() as u32).to_le_bytes()).unwrap(); s.write_all(body).unwrap();
 }
 const HELLO: &[u8] = br#"{"protocol":"aether-observer","version":1}"#;
 
 /// Same-user hostile server: valid hello, request read, then `after` runs on the stream.
-fn hostile(after: impl FnOnce(&mut PipeStream) + Send, timeout: Duration) -> (PollResult, Duration, Mirror) {
+fn hostile(after: impl FnOnce(&mut IpcStream) + Send, timeout: Duration) -> (PollResult, Duration, Mirror) {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     scope(|s| {
         let server = s.spawn(|| {
             let mut st = endpoint.accept(POLL).unwrap();
@@ -225,7 +247,7 @@ fn hostile(after: impl FnOnce(&mut PipeStream) + Send, timeout: Duration) -> (Po
     })
 }
 
-fn drip(st: &mut PipeStream) {
+fn drip(st: &mut IpcStream) {
     let begun = Instant::now();
     while begun.elapsed() < Duration::from_secs(4) { if st.write_all(b"x").is_err() { break; } sleep(Duration::from_millis(150)); }
 }
@@ -248,7 +270,7 @@ fn a_dripping_peer_cannot_hold_a_poll_beyond_a_few_timeouts() {
 fn a_peer_dripping_inside_the_hello_cannot_hold_a_poll_either() {
     let t = Duration::from_millis(300);
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let (kind, elapsed) = scope(|s| {
         let server = s.spawn(|| {
             let mut st = endpoint.accept(POLL).unwrap();
@@ -296,7 +318,7 @@ fn polling_never_stops_the_server() {
 #[test]
 fn a_peer_that_vanishes_during_the_hello_reads_rejected_and_after_it_broken() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let kind = scope(|s| {
         let server = s.spawn(|| { drop(endpoint.accept(POLL).unwrap()); });
         let kind = failed(poll_once(&name, &mut Mirror::new(), POLL, 1));
@@ -327,4 +349,27 @@ fn a_query_answers_status_and_usage_and_never_stops_the_server() {
         assert!(matches!(query(&f.label, Query::Usage, POLL), Ok(Response::Usage { .. })));
         assert!(!f.stop.load(Ordering::SeqCst) && !server.is_finished());
     });
+}
+
+/// Same for the mirror's exchange: a server that is "not us" is `Rejected` and receives no byte.
+#[cfg(unix)]
+#[test]
+fn a_server_the_check_refuses_is_rejected_by_a_query_before_any_byte_is_sent() {
+    use crate::observer::unix_socket::{another_uid, pretend_to_be};
+    let name = label();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
+    let (result, read) = scope(|s| {
+        let server = s.spawn(|| {
+            let mut stream = endpoint.accept(POLL).unwrap();
+            let mut buffer = [0u8; 64];
+            stream.read(&mut buffer).unwrap_or(0)
+        });
+        let result = {
+            let _me = pretend_to_be(another_uid);
+            query(&name, Query::Status, POLL)
+        };
+        (result, server.join().unwrap())
+    });
+    assert_eq!(result.err(), Some(TransportError::Rejected));
+    assert_eq!(read, 0, "the client wrote to a peer it refused");
 }

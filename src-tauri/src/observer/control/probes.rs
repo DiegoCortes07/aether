@@ -1,7 +1,7 @@
 //! Probes designed by the independent verifier (T6c5d): wire form, peer-check-first, total deadline and audit
 //! sequencing of `stop` / `run`, adopted as regression tests.
 use super::*;
-use crate::observer::windows_pipe::LocalPipeEndpoint;
+use crate::observer::ipc::LocalIpcEndpoint;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{scope, sleep};
 
@@ -17,23 +17,23 @@ fn frame(json: &str) -> Vec<u8> {
     out.extend_from_slice(json.as_bytes());
     out
 }
-fn read_frame_raw(stream: &mut PipeStream) -> Vec<u8> {
+fn read_frame_raw(stream: &mut IpcStream) -> Vec<u8> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).unwrap();
     let mut body = vec![0u8; u32::from_le_bytes(header) as usize];
     stream.read_exact(&mut body).unwrap();
     body
 }
-fn drain(stream: &mut PipeStream) -> Vec<u8> {
+fn drain(stream: &mut IpcStream) -> Vec<u8> {
     let (mut all, mut buf) = (Vec::new(), [0u8; 256]);
     loop { match stream.read(&mut buf) { Ok(0) | Err(_) => return all, Ok(n) => all.extend_from_slice(&buf[..n]) } }
 }
-fn serve_hello(stream: &mut PipeStream) { let _ = read_frame_raw(stream); stream.write_all(&frame(HELLO)).unwrap(); }
+fn serve_hello(stream: &mut IpcStream) { let _ = read_frame_raw(stream); stream.write_all(&frame(HELLO)).unwrap(); }
 
 #[test]
 fn the_stop_request_wire_form_is_pinned() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let request = scope(|s| {
         let server = s.spawn(|| {
             let mut stream = endpoint.accept(WAIT).unwrap();
@@ -52,7 +52,7 @@ fn the_stop_request_wire_form_is_pinned() {
 fn a_peer_that_fails_the_hello_never_receives_stop_bytes() {
     for bad in [r#"{"protocol":"other","version":1}"#, r#"{"protocol":"aether-observer","version":2}"#, "not json", r#"{"protocol":"aether-observer","version":1,"x":1}"#] {
         let name = label();
-        let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+        let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
         let (result, after) = scope(|s| {
             let server = s.spawn(|| {
                 let mut stream = endpoint.accept(WAIT).unwrap();
@@ -70,10 +70,10 @@ fn a_peer_that_fails_the_hello_never_receives_stop_bytes() {
 #[test]
 fn a_failing_peer_check_writes_no_bytes_at_all() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let (result, received) = scope(|s| {
         let server = s.spawn(|| match endpoint.accept(WAIT) { Ok(mut stream) => drain(&mut stream), Err(_) => Vec::new() });
-        let inner = PipeStream::connect(&name, WAIT).unwrap();
+        let inner = IpcStream::connect(&name, WAIT).unwrap();
         let stream = Bounded { inner, deadline: Instant::now() + WAIT };
         let result = Session::connect(stream, |_s| Err(io::Error::new(ErrorKind::PermissionDenied, "wrong user"))).map(|_| ()).map_err(handshake_error);
         (result, server.join().unwrap())
@@ -84,7 +84,7 @@ fn a_failing_peer_check_writes_no_bytes_at_all() {
 
 fn dripped(drip_hello: bool, t: Duration) -> (Result<(), StopError>, Duration) {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     scope(|s| {
         let server = s.spawn(|| {
             let mut stream = endpoint.accept(WAIT).unwrap();
@@ -113,7 +113,7 @@ fn a_dripping_peer_is_bounded_by_the_total_deadline() {
 #[test]
 fn a_silent_peer_after_the_hello_is_bounded_and_audited_failed_broken() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let memory = Memory::open_in_memory().unwrap();
     let t = Duration::from_millis(400);
     let (result, took) = scope(|s| {
@@ -160,7 +160,7 @@ fn a_missing_label_writes_nothing_and_attempts_nothing() {
 #[test]
 fn an_unexpected_answer_end_to_end_is_failed_unexpected_never_ok() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let memory = Memory::open_in_memory().unwrap();
     let result = scope(|s| {
         let server = s.spawn(|| { let mut stream = endpoint.accept(WAIT).unwrap(); serve_hello(&mut stream); let _ = read_frame_raw(&mut stream); stream.write_all(&frame(r#"{"type":"usage","usage":[]}"#)).unwrap(); });

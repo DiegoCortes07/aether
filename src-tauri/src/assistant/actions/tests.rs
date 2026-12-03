@@ -126,6 +126,18 @@ fn raw(action: &str, target: &str, payload: &str) -> RawProposal {
 
 fn memory() -> Memory { Memory::open_in_memory().unwrap() }
 
+/// The path separator of this platform: the fixtures spell paths with it, so they name the same folder on both.
+const SEP: char = std::path::MAIN_SEPARATOR;
+
+/// A folder that is not on this computer, spelled as an absolute local path of this platform.
+fn absent() -> String { if cfg!(windows) { r"C:\no\existe\nunca".to_owned() } else { "/no/existe/nunca".to_owned() } }
+
+/// A network share, spelled as this platform spells one.
+fn unc() -> String { if cfg!(windows) { r"\\server\share\x".to_owned() } else { "//server/share/x".to_owned() } }
+
+/// Another spelling of the same existing folder: Windows ignores letter case and takes either slash; elsewhere only a trailing slash is added.
+fn spelled_another_way(path: &str) -> String { if cfg!(windows) { path.to_uppercase().replace('\\', "/") } else { format!("{path}/") } }
+
 fn dir() -> String {
     let d = std::env::temp_dir().join(format!("agent-radar-actions-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&d).unwrap();
@@ -416,9 +428,9 @@ fn any_existing_local_folder_the_user_names_can_start_an_agent_but_only_after_th
     assert_eq!(mem.audit_list(5)[0].execution_status, "ok");
     // Only a folder this computer has, named by its whole path.
     for (folder, why) in [
-        ("", "Falta la carpeta"), ("proyecto", "ruta completa"), (&format!("{named}\\..\\{}", base_name(&root)), "ruta completa"),
+        ("", "Falta la carpeta"), ("proyecto", "ruta completa"), (&format!("{named}{SEP}..{SEP}{}", base_name(&root)), "ruta completa"),
         (&format!("{named}\u{202E}"), "ruta completa"),
-        ("C:\\no\\existe\\nunca", "no está disponible"), ("\\\\server\\share\\x", "no está disponible"),
+        (&absent(), "no está disponible"), (&unc(), "no está disponible"),
     ] {
         let err = reg.issue(&raw("term_spawn", folder, "claude"), &w, &[], NOW).unwrap_err();
         assert!(err.code == "action_invalid" && err.message.contains(why), "{folder}: {}", err.message);
@@ -910,4 +922,5 @@ mod launch_tests;
 // Approved launch folders outside the roots (`folders`).
 mod folder_tests;
 // The same against directory junctions and other spellings of a path.
+#[cfg(windows)] // junctions through `cmd` and 8.3 short names
 mod folder_spelling_tests;

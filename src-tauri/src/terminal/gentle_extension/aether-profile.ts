@@ -1,5 +1,6 @@
 // AETHER per-launch Gentle Shell extension (loaded with `-e`, never installed). When AETHER launches Gentle Shell with a saved
-// profile it writes a one-shot handoff `%LOCALAPPDATA%\agent-radar\launch\<session-id>.json` = {"profile":"<name>","createdMs":<n>}.
+// profile it writes a one-shot handoff `%LOCALAPPDATA%\agent-radar\launch\<session-id>.json` = {"profile":"<name>","createdMs":<n>}
+// (`$XDG_STATE_HOME/aether/launch/` on Linux, see `folders` below).
 // On that session's start (within 5 minutes of the handoff) this binds the WHOLE profile to the session by appending the documented `gentle-pi.session-profile/v1`
 // record (the same one "Use in this session" writes), so subagents follow it too. It reads profiles.json, never writes it, and
 // writes no global Gentle Shell file. Any mismatch binds nothing.
@@ -123,6 +124,24 @@ function readJson(file) {
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > MAX_FILE_BYTES) throw new Error('not a usable file');
   return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+// Where AETHER (`radar`: the handoffs) and Gentle Shell (`profiles`: profiles.json) keep their files. With LOCALAPPDATA set it is
+// the Windows layout. Without it (Linux) AETHER's state folder is $XDG_STATE_HOME/aether, else ~/.local/state/aether, and the
+// profiles are in $XDG_CONFIG_HOME/gentle-shell/gentle-ai, else ~/.config/gentle-shell/gentle-ai; an empty or relative variable
+// counts as unset. Keep in step with `radar_dir` (gentle_extension.rs) and `profiles_path` (gentle_profiles.rs): the Rust side
+// writes the handoff exactly where this reads it. `profiles` is undefined when its folder cannot be told.
+function folders() {
+  const local = process.env.LOCALAPPDATA;
+  if (local) return {radar: path.join(local, 'agent-radar'), profiles: path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json')};
+  if (process.platform === 'win32') return undefined;
+  const rooted = name => (process.env[name] && path.isAbsolute(process.env[name]) ? process.env[name] : undefined);
+  const home = rooted('HOME');
+  const base = (name, ...fallback) => rooted(name) ?? (home ? path.join(home, ...fallback) : undefined);
+  const state = base('XDG_STATE_HOME', '.local', 'state');
+  const config = base('XDG_CONFIG_HOME', '.config');
+  if (!state) return undefined;
+  return {radar: path.join(state, 'aether'), profiles: config ? path.join(config, 'gentle-shell', 'gentle-ai', 'profiles.json') : undefined};
 }
 
 // One routing entry reduced to the fields gentle-pi knows, or undefined when any of them is invalid.
@@ -298,9 +317,9 @@ async function orchestrate(pi, ctx, wanted) {
 async function start(pi, ctx) {
   const manager = ctx && ctx.sessionManager;
   const sessionId = manager && typeof manager.getSessionId === 'function' ? manager.getSessionId() : undefined;
-  const local = process.env.LOCALAPPDATA;
-  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !local) return;
-  const handoff = path.join(local, 'agent-radar', 'launch', `${sessionId}.json`);
+  const where = folders();
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !where) return;
+  const handoff = path.join(where.radar, 'launch', `${sessionId}.json`);
   let request;
   try {
     request = readJson(handoff);
@@ -329,7 +348,7 @@ async function start(pi, ctx) {
       if (typeof name !== 'string' || !PROFILE_NAME.test(name) || RESERVED.has(name)) { reason = 'bad_profile'; return; }
       let routing;
       try {
-        const document = readJson(path.join(local, 'gentle-shell', 'config', 'gentle-ai', 'profiles.json'));
+        const document = readJson(where.profiles);
         const profiles = isRecord(document) && isRecord(document.profiles) ? document.profiles : undefined;
         if (profiles && Object.hasOwn(profiles, name)) {
           routing = modelProfiles(profiles[name]);
@@ -374,7 +393,7 @@ async function start(pi, ctx) {
       const status = {version: 1, launchId: request.launchId, sessionId, profile: request.profile, createdMs: Date.now(),
         state: bound ? 'bound' : settled ? 'no_profile' : 'failed',
         ...(bound ? {modelProfiles: bound, published} : settled ? {} : {reason}), ...(orchestrator ? {orchestrator} : {})};
-      const target = path.join(local, 'agent-radar', 'launch', `${sessionId}.ack.json`);
+      const target = path.join(where.radar, 'launch', `${sessionId}.ack.json`);
       const tmp = `${target}.${randomUUID()}.tmp`;
       try {
         fs.writeFileSync(tmp, JSON.stringify(status), {flag: 'wx'});

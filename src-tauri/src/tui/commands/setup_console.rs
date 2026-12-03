@@ -169,7 +169,6 @@ impl<R: BufRead, W: Write> Prompter for Console<R, W> {
 
 /// `aether-tui --setup`: the guided setup over the real console and the database the TUI uses. Continues into the TUI when the
 /// user says yes at the end; otherwise 0. A cancelled run is 1 (what was confirmed before stays saved).
-#[cfg(windows)]
 pub(crate) fn main(_args: &[std::ffi::OsString]) -> i32 {
     use std::io::IsTerminal;
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {

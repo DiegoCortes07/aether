@@ -1,4 +1,4 @@
-//! Serial, authenticated observer server over the private local pipe. Windows only.
+//! Serial, authenticated observer server over the private local endpoint (named pipe on Windows, Unix socket elsewhere).
 //!
 //! One connection is served at a time. Every pipe operation (accept, handshake, each
 //! request read, each response write) is bounded by the same `timeout`, so an idle or
@@ -23,7 +23,8 @@
 //! | client disconnect | never sets stop |
 use super::api::{dispatch_with, HostFacts, Inputs, Request};
 use super::protocol::Session;
-use super::windows_pipe::{LocalPipeEndpoint, PipeStream};
+use super::ipc::{self, IpcStream, LocalIpcEndpoint};
+use super::ownership::Guard;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
 use std::io;
@@ -41,6 +42,8 @@ const RESET_ATTEMPTS: u32 = 3;
 /// within about one `timeout` (the pending operation's deadline), even with an active client.
 /// `host_status` is called per request so host facts (e.g. capture enabled, the latest Claude status)
 /// stay current; it returns a `HostFacts` or just a `HostStatus`.
+/// Without an owner guard: the tests' entry (production goes through `serve_as`).
+#[cfg(test)]
 pub(crate) fn serve<H: Into<HostFacts>>(
     label: &str,
     timeout: Duration,
@@ -49,11 +52,25 @@ pub(crate) fn serve<H: Into<HostFacts>>(
     host_status: impl Fn() -> H,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let mut endpoint = LocalPipeEndpoint::create(label)?;
+    serve_as(label, None, timeout, events, usage, host_status, stop)
+}
+
+/// `serve` for the process that holds the data root's ownership lock (`owner`): on Unix it alone may replace the socket
+/// file a dead observer left behind. The endpoint removes its own socket when `serve` returns.
+pub(crate) fn serve_as<H: Into<HostFacts>>(
+    label: &str,
+    owner: Option<&Guard>,
+    timeout: Duration,
+    events: &EventStore,
+    usage: &UsageStore,
+    host_status: impl Fn() -> H,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut endpoint = ipc::bind(label, owner)?;
     while !stop.load(Ordering::SeqCst) {
         match endpoint.accept(timeout) {
             Ok(stream) => {
-                if let Ok(session) = Session::accept(stream, |s: &PipeStream| s.verify_peer_user()) {
+                if let Ok(session) = Session::accept(stream, |s: &IpcStream| s.verify_peer_user()) {
                     if converse(session, events, usage, &host_status, stop) { stop.store(true, Ordering::SeqCst); }
                 }
                 reset(&mut endpoint)?; // the stream is gone by now
@@ -69,7 +86,7 @@ pub(crate) fn serve<H: Into<HostFacts>>(
 }
 
 /// Makes the instance listen again, retrying a failure a few times (paced) before giving up.
-fn reset(endpoint: &mut LocalPipeEndpoint) -> io::Result<()> {
+fn reset(endpoint: &mut LocalIpcEndpoint) -> io::Result<()> {
     let mut result = endpoint.reset();
     for _ in 1..RESET_ATTEMPTS {
         if result.is_ok() { break; }
@@ -81,7 +98,7 @@ fn reset(endpoint: &mut LocalPipeEndpoint) -> io::Result<()> {
 
 /// Returns true only when the client sent `Stop {}`.
 fn converse<H: Into<HostFacts>>(
-    mut session: Session<PipeStream>,
+    mut session: Session<IpcStream>,
     events: &EventStore,
     usage: &UsageStore,
     host_status: &impl Fn() -> H,

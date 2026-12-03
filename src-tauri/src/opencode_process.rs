@@ -1,4 +1,5 @@
 //! Bounded native CLI execution. No shell is used except the Windows npm command shim.
+//! Every child is contained: a job object on Windows, its own process group on Unix, killed whole on every way out.
 use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +20,11 @@ pub fn run(command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -
         let out = windows::execute(command, None, stop, timeout, cap)?;
         if out.success { Ok(out.bytes) } else { Err(Failure::Exit) }
     }
-    #[cfg(not(windows))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
+    #[cfg(unix)] {
+        let out = unix::execute(command, None, stop, timeout, cap)?;
+        if out.success { Ok(out.bytes) } else { Err(Failure::Exit) }
+    }
+    #[cfg(not(any(windows, unix)))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
 /// Runs the command feeding it `input` on stdin. The input is written by a short-lived thread so a
@@ -29,15 +34,18 @@ pub fn run_with_input(command: Command, input: &[u8], stop: &AtomicBool, timeout
     if input.len() > MAX_INPUT { return Err(Failure::Oversize); }
     if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Failure::Stopped); }
     #[cfg(windows)] { windows::execute(command, Some(input), stop, timeout, cap) }
-    #[cfg(not(windows))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
+    #[cfg(unix)] { unix::execute(command, Some(input), stop, timeout, cap) }
+    #[cfg(not(any(windows, unix)))] { let _ = (command, timeout, cap); Err(Failure::Unsupported) }
 }
 
 #[cfg(windows)]
 pub use windows::PersistentChild;
+#[cfg(unix)]
+pub use unix::PersistentChild;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub struct PersistentChild;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl PersistentChild {
     pub fn spawn(_command: Command) -> Result<Self, Failure> { Err(Failure::Unsupported) }
     pub fn write_line(&mut self, _line: &[u8]) -> Result<(), Failure> { Err(Failure::Unsupported) }
@@ -219,6 +227,142 @@ mod windows {
     }
 }
 
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use crate::terminal::sys::Job;
+    use std::{io::Read, os::unix::{io::AsRawFd, process::CommandExt}, process::Stdio, sync::atomic::Ordering, time::Instant};
+
+    /// The command leads a new process group, which the job kills whole (SIGKILL), so the child is contained from its first
+    /// instruction. A child that cannot be put in the job is killed at once.
+    fn start(command: &mut Command, job: &Job) -> Result<std::process::Child, Failure> {
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|_| Failure::Io)?;
+        if job.assign(child.id()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Failure::Io);
+        }
+        Ok(child)
+    }
+    /// Kills the job and the child itself (in case it left the group) and reaps it: no zombie is left.
+    fn finish(job: Job, child: &mut std::process::Child) {
+        drop(job);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // One synchronous owner, no reader thread. FIONREAD says how many bytes are waiting, so this read cannot block for
+    // more, including when a descendant inherits the write end of the pipe.
+    fn drain<R: Read + AsRawFd>(pipe: &mut R, out: &mut Vec<u8>, used: &mut usize, cap: usize) -> Result<bool, Failure> {
+        let mut available: libc::c_int = 0;
+        if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD as _, &mut available) } != 0 { return Err(Failure::Io); }
+        if available <= 0 { return Ok(false); }
+        if available as usize > cap.saturating_sub(*used) { return Err(Failure::Oversize); }
+        let mut buf = [0u8; 16384];
+        let size = buf.len().min(available as usize);
+        let n = pipe.read(&mut buf[..size]).map_err(|_| Failure::Io)?;
+        *used += n; out.extend_from_slice(&buf[..n]); Ok(n > 0)
+    }
+    pub fn execute(mut command: Command, input: Option<&[u8]>, stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Output, Failure> {
+        let job = Job::new().map_err(|_| Failure::Io)?;
+        if stop.load(Ordering::SeqCst) { return Err(Failure::Stopped); }
+        command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = start(&mut command, &job)?;
+        let result = (|| {
+            let mut stdout = child.stdout.take().ok_or(Failure::Io)?;
+            let mut stderr = child.stderr.take().ok_or(Failure::Io)?;
+            if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+                let data = data.to_vec();
+                // Detached on purpose: it ends by itself when the payload is written or the pipe breaks.
+                std::thread::spawn(move || { let _ = std::io::Write::write_all(&mut stdin, &data); });
+            }
+            let mut out = Vec::new(); let mut used = 0; let start = Instant::now();
+            loop {
+                if stop.load(Ordering::SeqCst) { break Err(Failure::Stopped); }
+                if start.elapsed() >= timeout { break Err(Failure::Timeout); }
+                let a = match drain(&mut stdout, &mut out, &mut used, cap) { Ok(a) => a, Err(e) => break Err(e) };
+                // Never return/log stderr, which may contain private CLI diagnostics.
+                let b = match drain(&mut stderr, &mut Vec::new(), &mut used, cap) { Ok(b) => b, Err(e) => break Err(e) };
+                match child.try_wait() {
+                    Ok(Some(status)) if !a && !b => break Ok(Output { bytes: out, success: status.success() }),
+                    Err(_) => break Err(Failure::Io), _ => {}
+                }
+                if !a && !b { std::thread::sleep(Duration::from_millis(10)); }
+            }
+        })();
+        finish(job, &mut child); // Kill descendants even when the direct child has already exited.
+        result
+    }
+
+    pub struct PersistentChild {
+        job: Option<Job>,
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+        lines: std::sync::mpsc::Receiver<Result<Vec<u8>, ()>>,
+    }
+
+    impl PersistentChild {
+        pub fn spawn(mut command: Command) -> Result<Self, Failure> {
+            use std::io::{BufRead, BufReader};
+            let job = Job::new().map_err(|_| Failure::Io)?;
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = start(&mut command, &job)?;
+            let (Some(stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+                finish(job, &mut child);
+                return Err(Failure::Io);
+            };
+            std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut buf = Vec::new();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) => { let _ = tx.send(Err(())); break; }
+                        Ok(_) => { if tx.send(Ok(buf)).is_err() { break; } }
+                        Err(_) => { let _ = tx.send(Err(())); break; }
+                    }
+                }
+            });
+            Ok(Self { job: Some(job), child, stdin, lines: rx })
+        }
+
+        pub fn write_line(&mut self, line: &[u8]) -> Result<(), Failure> {
+            use std::io::Write;
+            self.stdin.write_all(line).map_err(|_| Failure::Io)?;
+            self.stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
+            self.stdin.flush().map_err(|_| Failure::Io)
+        }
+
+        pub fn recv_line(&self, timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
+            match self.lines.recv_timeout(timeout) {
+                Ok(Ok(line)) => Ok(line),
+                Ok(Err(())) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Once the leader is seen to have exited (`try_wait` has reaped it), whatever it left in the group is killed and
+        /// the group forgotten right here, so a later `Drop` can never signal a group id the kernel has reused.
+        pub fn is_alive(&mut self) -> bool {
+            match self.child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    drop(self.job.take());
+                    false
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    impl Drop for PersistentChild {
+        fn drop(&mut self) {
+            if let Some(job) = self.job.take() { finish(job, &mut self.child); }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +396,105 @@ mod tests {
             unsafe { CloseHandle(handle); }
             assert_eq!(state, 0, "descendant must terminate with the job");
         }
+    }
+    /// True once the process no longer exists, or only as a zombie nobody has reaped yet.
+    #[cfg(unix)]
+    fn dead(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 { return true; }
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')))
+    }
+    #[cfg(unix)]
+    fn dead_soon(pid: i32) -> bool {
+        (0..150).any(|_| { if dead(pid) { return true; } std::thread::sleep(Duration::from_millis(20)); false })
+    }
+    /// A shell that leaves a sleeping grandchild behind; both pids are written to files.
+    #[cfg(unix)]
+    fn shell_with_grandchild(wait: &str) -> (Command, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aether-opencode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!("sleep 60 & echo $! > '{d}/child'; echo $$ > '{d}/leader'; {wait}", d = dir.display());
+        let mut c = Command::new("/bin/sh"); c.args(["-c", &script]); (c, dir)
+    }
+    #[cfg(unix)]
+    fn pid_in(dir: &std::path::Path, name: &str) -> i32 {
+        (0..100).find_map(|_| { std::thread::sleep(Duration::from_millis(20)); std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok() }).expect("pid file")
+    }
+    /// A reaped process has no /proc entry at all (a zombie keeps one).
+    #[cfg(target_os = "linux")]
+    fn reaped(pid: i32) -> bool { !std::path::Path::new(&format!("/proc/{pid}")).exists() }
+    #[cfg(unix)]
+    #[test]
+    fn unix_timeout_kills_the_whole_group_and_reaps_the_leader() {
+        let (command, dir) = shell_with_grandchild("wait");
+        assert_eq!(run(command, &AtomicBool::new(false), Duration::from_millis(600), 100), Err(Failure::Timeout));
+        let (leader, child) = (pid_in(&dir, "leader"), pid_in(&dir, "child"));
+        assert!(dead_soon(child), "the grandchild must die with the group");
+        #[cfg(target_os = "linux")]
+        assert!(reaped(leader), "the leader must be reaped, not left a zombie");
+        let _ = (leader, std::fs::remove_dir_all(dir));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_stop_kills_the_whole_group_and_reaps_the_leader() {
+        let (command, dir) = shell_with_grandchild("wait");
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = stop.clone();
+        let signal = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(600)); gate.store(true, Ordering::SeqCst); });
+        assert_eq!(run_with_input(command, b"x", &stop, Duration::from_secs(10), 100).err(), Some(Failure::Stopped));
+        signal.join().unwrap();
+        let (leader, child) = (pid_in(&dir, "leader"), pid_in(&dir, "child"));
+        assert!(dead_soon(child), "the grandchild must die with the group");
+        #[cfg(target_os = "linux")]
+        assert!(reaped(leader), "the leader must be reaped");
+        let _ = (leader, std::fs::remove_dir_all(dir));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_a_descendant_left_behind_by_an_exited_child_is_killed() {
+        let (command, dir) = shell_with_grandchild("sleep 0.3");
+        let out = run_with_input(command, b"", &AtomicBool::new(false), Duration::from_secs(5), 100).unwrap();
+        assert!(out.success);
+        assert!(dead_soon(pid_in(&dir, "child")), "descendant must terminate with the group");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_persistent_child_exchanges_lines_and_dies_with_its_group_on_drop() {
+        let (command, dir) = shell_with_grandchild("while read l; do echo \"got $l\"; done");
+        let mut child = PersistentChild::spawn(command).unwrap();
+        child.write_line(b"hello").unwrap();
+        assert_eq!(child.recv_line(Duration::from_secs(5)).unwrap(), b"got hello\n");
+        assert!(child.is_alive());
+        let (leader, grandchild) = (pid_in(&dir, "leader"), pid_in(&dir, "child"));
+        drop(child);
+        assert!(dead_soon(grandchild));
+        #[cfg(target_os = "linux")]
+        assert!(reaped(leader), "the leader must be reaped");
+        let _ = (leader, std::fs::remove_dir_all(dir));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_a_leader_that_exited_is_not_alive_and_what_it_left_in_the_group_dies_at_once() {
+        // The leader exits by itself after 0.3 s and leaves the sleeping grandchild; nobody drops the child meanwhile.
+        let (command, dir) = shell_with_grandchild("sleep 0.3");
+        let mut child = PersistentChild::spawn(command).unwrap();
+        let grandchild = pid_in(&dir, "child");
+        let started = Instant::now();
+        while child.is_alive() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the leader never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dead_soon(grandchild), "is_alive() saw the exit, so the group must be gone before the child is dropped");
+        assert!(!child.is_alive());
+        drop(child);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_never_reports_unsupported() {
+        let missing = || Command::new("agent-radar-nonexistent-synthetic-command");
+        assert_eq!(run(missing(), &AtomicBool::new(false), Duration::from_secs(1), 100), Err(Failure::Io));
+        assert!(PersistentChild::spawn(missing()).err() == Some(Failure::Io));
     }
     fn stdin_echo() -> Command {
         node("let b=[];process.stdin.on('data',d=>b.push(d));process.stdin.on('end',()=>process.stdout.write(Buffer.concat(b).toString().toUpperCase()))")

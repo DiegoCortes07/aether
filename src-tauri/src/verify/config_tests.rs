@@ -145,6 +145,18 @@ fn config_survives_a_panic_inside_another_lock_holder() {
 
 // ---- Gaps found by mutation ------------------------------------------------------------------------------
 
+#[cfg(unix)]
+#[test]
+fn config_apply_on_unix_files_the_row_under_the_trimmed_path_and_keeps_its_case() {
+    let c = Config::new();
+    c.apply(&VerifyConfig { project: "/Work/App/".into(), command: "cargo test".into(), enabled: true, confirmed_ms: NOW, updated_ms: NOW });
+    assert!(c.enabled("/Work/App"), "found without the trailing slash");
+    assert!(!c.enabled("/work/app"), "another spelling in case is another folder on Unix");
+    c.apply(&VerifyConfig { project: "/Work/App".into(), command: "cargo test".into(), enabled: false, confirmed_ms: NOW, updated_ms: NOW });
+    assert!(!c.enabled("/Work/App/"), "switched off through another spelling of the same folder");
+}
+
+#[cfg(windows)]
 #[test]
 fn config_apply_files_the_row_under_its_normalized_key_whatever_spelling_it_came_with() {
     let c = Config::new();

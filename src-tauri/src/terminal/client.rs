@@ -3,8 +3,8 @@
 //! Dropping or closing the client only disconnects: sessions and the host keep running.
 
 use super::base64;
+use super::sys::retry_while_text_busy;
 use super::protocol::{self, ExpectedOwner, HostInfo, ProgramInfo, SessionInfo, TermError, PROTOCOL_VERSION};
-use super::win;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -621,7 +621,7 @@ pub fn host_copy_name(size: u64, modified_nanos: u128) -> String {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("agent-radar-host-{:012x}.exe", hash & 0xffff_ffff_ffff)
+    format!("agent-radar-host-{:012x}{}", hash & 0xffff_ffff_ffff, crate::platform_paths::exe(""))
 }
 
 /// Copies the executable into `<base>\bin` (once per build) and starts the copy, so
@@ -636,6 +636,8 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
     if !target.is_file() {
         let tmp = bin.join(format!("{name}.{}.tmp", std::process::id()));
         std::fs::copy(&cfg.exe, &tmp)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         if std::fs::rename(&tmp, &target).is_err() {
             let _ = std::fs::remove_file(&tmp);
             if !target.is_file() {
@@ -645,7 +647,7 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
     }
     remove_stale_copies(&bin, &name);
     let env = detached_host_env(cfg, std::env::vars());
-    win::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir)
+    retry_while_text_busy(|| super::sys::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir))
 }
 
 fn detached_host_env(cfg: &ClientConfig, inherited: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -671,7 +673,8 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(bin) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(".exe") {
+        // Without an `.exe` suffix (Unix) the suffix test is empty, so a racing launch's `<copy>.<pid>.tmp` is excluded here.
+        if name != keep && name.starts_with("agent-radar-host-") && name.ends_with(crate::platform_paths::exe("").as_str()) && !name.ends_with(".tmp") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -680,6 +683,24 @@ fn remove_stale_copies(bin: &Path, keep: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_refused_as_text_file_busy_is_retried_and_any_other_failure_is_not() {
+        let mut calls = 0;
+        let started = retry_while_text_busy(|| {
+            calls += 1;
+            if calls < 4 { Err(std::io::Error::from_raw_os_error(26)) } else { Ok(4242) }
+        });
+        assert_eq!((started.unwrap(), calls), (4242, 4), "busy three times, then it starts");
+        let mut calls = 0;
+        let refused = retry_while_text_busy::<u32>(|| { calls += 1; Err(std::io::Error::from_raw_os_error(2)) });
+        assert_eq!((refused.unwrap_err().raw_os_error(), calls), (Some(2), 1), "a missing program is not retried");
+        let mut calls = 0;
+        let stuck = retry_while_text_busy::<u32>(|| { calls += 1; Err(std::io::Error::from_raw_os_error(26)) });
+        assert_eq!(stuck.unwrap_err().raw_os_error(), Some(26), "a file that stays busy is reported in the end");
+        assert!(calls > 4 && calls <= 41, "{calls}");
+    }
 
     #[test]
     fn detached_host_environment_excludes_direct_provider_keys() {
@@ -804,13 +825,28 @@ mod tests {
     }
 
     #[test]
+    fn the_stale_sweep_removes_old_host_copies_and_spares_a_racing_copy_and_other_files() {
+        let bin = std::env::temp_dir().join(format!("host-sweep-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&bin).unwrap();
+        let ext = crate::platform_paths::exe("");
+        let (keep, old) = (format!("agent-radar-host-aaaaaaaaaaaa{ext}"), format!("agent-radar-host-bbbbbbbbbbbb{ext}"));
+        let (temp, other) = (format!("{keep}.4242.tmp"), "notes.txt".to_owned());
+        for name in [&keep, &old, &temp, &other] { std::fs::write(bin.join(name), b"x").unwrap(); }
+        remove_stale_copies(&bin, &keep);
+        let left: std::collections::BTreeSet<_> = std::fs::read_dir(&bin).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [keep, temp, other].into_iter().collect(), "only the old copy goes; a racing launch's temp file stays");
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
     fn host_copy_name_changes_with_the_build() {
         let a = host_copy_name(100, 1);
         assert_eq!(a, host_copy_name(100, 1));
         assert_ne!(a, host_copy_name(101, 1));
         assert_ne!(a, host_copy_name(100, 2));
-        assert!(a.starts_with("agent-radar-host-") && a.ends_with(".exe"));
-        assert_eq!(a.len(), "agent-radar-host-".len() + 12 + ".exe".len());
+        let suffix = crate::platform_paths::exe("");
+        assert!(a.starts_with("agent-radar-host-") && a.ends_with(&suffix));
+        assert_eq!(a.len(), "agent-radar-host-".len() + 12 + suffix.len());
     }
 
     #[test]

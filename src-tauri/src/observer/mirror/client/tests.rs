@@ -4,7 +4,7 @@ use crate::observer::api::HostStatus;
 use crate::observer::mirror::transport::{query, Query};
 use crate::observer::protocol::Session;
 use crate::observer::server::serve;
-use crate::observer::windows_pipe::PipeStream;
+use crate::observer::ipc::IpcStream;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
 use std::io;
@@ -153,7 +153,7 @@ fn stop_and_join_return_within_the_bound_while_backing_off() {
 fn stop_and_join_return_within_the_bound_while_a_poll_is_in_flight() {
     let (f, probe) = (Fixture::new(), Arc::new(Probe::default()));
     f.run(|f, _| {
-        let holder = Session::connect(PipeStream::connect(&f.label, Duration::from_secs(2)).unwrap(), |s| s.verify_peer_user()).unwrap();
+        let holder = Session::connect(IpcStream::connect(&f.label, Duration::from_secs(2)).unwrap(), |s| s.verify_peer_user()).unwrap();
         let client = probe.start(&f.label); // its connect waits on the busy pipe
         sleep(Duration::from_millis(100));
         assert!(probe.last_report().is_none(), "the poll should still be in flight");

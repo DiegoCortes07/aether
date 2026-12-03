@@ -1,8 +1,10 @@
 //! Per-build copy of the running executable, so the observer never locks the installed exe.
 //!
 //! Same pattern as the terminal host (`terminal::client::launch_host`): `<root>\bin\agent-radar-observer-<hash>.exe`
+//! (`<root>/bin/agent-radar-observer-<hash>` on Unix, no suffix, mode `0755`)
 //! is created once per build and older observer copies are removed unless a process still runs from them (a
-//! running image stays locked, so the removal fails and is skipped). Host copies (`agent-radar-host-*`) are never
+//! running image stays locked on Windows, so the removal fails and is skipped; on Unix the unlink succeeds and the
+//! running process keeps its image). Host copies (`agent-radar-host-*`) are never
 //! touched. The build identity is the host's: FNV-1a over exe size and modified time (nanos since the epoch),
 //! except that the host also mixes in its protocol version, which does not apply here. Nothing launches the copy yet.
 
@@ -10,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const PREFIX: &str = "agent-radar-observer-";
-const SUFFIX: &str = ".exe";
 
 /// Name of the observer copy for an executable of this size and modification time.
 pub(crate) fn copy_name(size: u64, modified_nanos: u128) -> String {
@@ -19,12 +20,16 @@ pub(crate) fn copy_name(size: u64, modified_nanos: u128) -> String {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{PREFIX}{:012x}{SUFFIX}", hash & 0xffff_ffff_ffff)
+    format!("{PREFIX}{:012x}{}", hash & 0xffff_ffff_ffff, crate::platform_paths::exe(""))
 }
 
-/// True for names of observer copies, and only those.
+/// True for names of observer copies, and only those. Without a suffix (Unix) the name must be exactly the prefix and
+/// twelve hex digits, so the `<name>.<pid>.<n>.tmp` files of a concurrent copy are never taken for stale copies.
 pub(crate) fn is_copy_name(name: &str) -> bool {
-    name.starts_with(PREFIX) && name.ends_with(SUFFIX)
+    if cfg!(windows) {
+        return name.starts_with(PREFIX) && name.ends_with(crate::platform_paths::exe("").as_str());
+    }
+    name.strip_prefix(PREFIX).is_some_and(|hash| hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Copies `exe` into `<data_root>\bin` once per build and returns the copy's path.
@@ -38,6 +43,11 @@ pub(crate) fn ensure_copy(exe: &Path, data_root: &Path) -> std::io::Result<PathB
     if !is_complete(&target, meta.len()) {
         let tmp = tmp_path(&bin, &name);
         if let Err(e) = std::fs::copy(exe, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        if let Err(e) = std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }

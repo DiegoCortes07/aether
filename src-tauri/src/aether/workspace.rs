@@ -42,8 +42,10 @@ pub(crate) fn worktree_project(path: &Path) -> Option<WorktreeProject> {
         if !path.is_absolute() || path.to_string_lossy().replace('\\', "/").starts_with("//") { return None; }
         #[cfg(windows)] {
             let text = path.to_string_lossy();
-            if text.as_bytes().get(1) == Some(&b':') && crate::terminal::win::is_remote_drive(text.as_bytes()[0] as char) { return None; }
+            if text.as_bytes().get(1) == Some(&b':') && crate::terminal::sys::is_remote_drive(text.as_bytes()[0] as char) { return None; }
         }
+        #[cfg(unix)]
+        if crate::terminal::sys::is_remote_path(path) { return None; }
         let mut path = path.canonicalize().ok()?;
         // First Git boundary wins, including an ordinary repository or malformed pointer.
         // Never walk through a nested repository to claim its enclosing worktree.
@@ -208,7 +210,8 @@ pub fn root_is_acceptable(path: &str) -> Result<PathBuf, String> {
     let real = real_path(p)?;
     let lower = real.to_string_lossy().to_lowercase().replace('/', "\\");
     let bad = ["\\windows", "\\program files", "\\programdata", "\\appdata", "\\$recycle.bin", "\\system volume information"];
-    if real.parent().is_none() || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
+    if real.parent().is_none() || crate::platform_paths::is_unix_system_path(&real) || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
+    if crate::platform_paths::is_aether_data_path(&real) { return Err("esa carpeta guarda los datos de Aether; no puede ser una raíz".into()); }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).and_then(|h| real_path(Path::new(&h)).ok());
     if let Some(home) = home {
         if real == home || home.starts_with(&real) { return Err("tu carpeta personal (o una que la contiene) es demasiado amplia como raíz".into()); }

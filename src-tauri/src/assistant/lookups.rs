@@ -145,14 +145,16 @@ pub(crate) fn agent_data_path(path: &Path) -> bool {
     }).collect();
     names.iter().any(|name| matches!(name.as_str(), ".codex" | ".gentle-shell"))
         || names.windows(3).any(|parts| parts == [".local", "share", "opencode"])
+        || crate::platform_paths::is_aether_data_path(path)
 }
 
 /// Strict deny-list for a whole path: ANY component (case-insensitive, trailing dots and spaces ignored), including the
 /// folder itself and everything above it, must not be exactly a secret directory, and none may name an alternate data
 /// stream. Whole names only: ordinary project names such as `token-service` are fine (file-name substrings, `secretish`,
-/// stay for listings). Meant for paths chosen as a project or a root.
+/// stay for listings). On Unix an absolute path in a system directory (`platform_paths::UNIX_SYSTEM_DIRS`) is denied
+/// too. Meant for paths chosen as a project or a root.
 pub(crate) fn denied_anywhere(path: &Path) -> bool {
-    path.components().any(|part| matches!(part, Component::Normal(name) if {
+    crate::platform_paths::is_unix_system_path(path) || path.components().any(|part| matches!(part, Component::Normal(name) if {
         let name = name.to_string_lossy();
         secret_dir(name.trim_end_matches(['.', ' '])) || name.contains(':')
     })) || agent_data_path(path)
@@ -184,6 +186,7 @@ pub(crate) fn resolve(env: &LookupEnv, project: &str, rel: &str) -> Result<(Path
     if is_network_path(folder) { return Err("las rutas de red no se consultan".into()); }
     let root = Path::new(folder).canonicalize().map_err(|_| "la carpeta ya no existe".to_owned())?;
     if too_broad(&root) { return Err("esa carpeta es demasiado amplia (tu carpeta personal o la raíz de un disco): abre una terminal dentro de un proyecto".into()); }
+    if crate::platform_paths::is_unix_system_path(&root) { return Err("esa carpeta es del sistema: abre una terminal dentro de un proyecto".into()); }
     let rel_path = Path::new(rel);
     for c in rel_path.components() {
         match c {

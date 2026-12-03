@@ -6,11 +6,13 @@ viven en un proceso aparte y sin ventana, el **host de terminales**. Radar es so
 
 ```
 aether-tui (cliente Rust)  --TCP 127.0.0.1, token-->  terminal host  --ConPTY-->  cmd.exe / pwsh -> agente ...
- TerminalClient (RPC JSON)                             sessions, scrollback,
- eventos output/exit/list                               job objects
+ TerminalClient (RPC JSON)                             sessions, scrollback,       (Linux: pty --> bash / zsh -> agente ...)
+ eventos output/exit/list                               job objects (Linux: grupos de procesos)
 ```
 
-Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `console.rs`, `mirror.rs`, `gentle_extension.rs`, `gentle_profiles.rs`, `launch_models.rs`, `worktree_target.rs`, `win.rs`, `base64.rs`).
+Código: `src-tauri/src/terminal/` (`host.rs`, `client.rs`, `protocol.rs`, `console.rs`, `mirror.rs`, `gentle_extension.rs`, `gentle_profiles.rs`, `launch_models.rs`, `worktree_target.rs`, `sys/` con `win.rs` y `unix.rs`, `base64.rs`).
+
+Este documento describe Windows y Linux x64. Donde no se dice otra cosa, vale para ambos; las diferencias de Linux están en cada sección y reunidas en [Consolas en Linux](#consolas-en-linux-bash-y-zsh).
 
 ## Versión de protocolo y host antiguo
 
@@ -122,6 +124,21 @@ carpeta coincidente y relación uno-a-uno entre terminal y sesión. Ante ambigü
 no se enlaza. El host no permite que dos terminales reclamen la misma identidad;
 un `ExpectedOwner` anterior al enlace deja de autorizar escrituras.
 
+## Consolas en Linux (Bash y Zsh)
+
+En Linux la consola es tu propio shell, no PowerShell. Se toma de `$SHELL` cuando es una ruta absoluta y ejecutable de `bash` o `zsh`; con cualquier otra cosa (`fish`, `pwsh`, `dash`…) o sin `$SHELL`, se usa `/bin/bash` y, si no existe, `/bin/sh` **sin marcas** (los agentes se ejecutan, pero no se detectan). `fish` y `pwsh` no están soportados como consola alojada.
+
+Las marcas son las mismas que en Windows: unas funciones envolventes llamadas `claude`, `codex`, `opencode` y `agy` escriben el título de la ventana `ESC ] 0 ; radar|start|<agente>|<carpeta> BEL` (OSC 0), ejecutan el programa real con `command` y escriben `radar|end|<agente>` al terminar, sea cual sea el código de salida. El detector del host no tiene rama Unix. `gentle-shell` no se envuelve: su detección llega por sus propios archivos de sesión.
+
+Los archivos de arranque los escribe Aether en `<base>/shell` (la carpeta `terminal-host` del estado, o `AGENT_RADAR_TERMINAL_DIR`) con modo `0600` en una carpeta `0700`; solo se reescriben si su contenido cambia y no se interpola ninguna ruta ni variable en ellos:
+
+- **Bash** arranca como `bash --rcfile <base>/shell/bashrc -i`; ese archivo carga primero tu `~/.bashrc` y después define las funciones.
+- **Zsh** arranca como `zsh -i` con `ZDOTDIR=<base>/shell/zsh`. Su `.zshenv` lee el tuyo (desde tu propio `ZDOTDIR`, guardado en `AETHER_USER_ZDOTDIR`) y su `.zshrc` te devuelve `ZDOTDIR`, lee tu `.zshrc` y define las funciones.
+
+Ambos son shells interactivos **sin inicio de sesión**: no se leen `.bash_profile`, `.profile`, `.zprofile` ni `.zlogin`, como hace un emulador de terminal. `AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE=1` omite también tus archivos `.bashrc` y `.zshrc`, igual que omite el perfil de PowerShell en Windows.
+
+Un alias o la ruta directa a un ejecutable evitan las funciones y no producen marcas (también en Windows).
+
 ## Terminal dentro de Aether TUI
 
 Selecciona la fila alojada en Radar y pulsa **o** en modo navegación. Se usa el
@@ -169,7 +186,7 @@ posee stdout mientras está abierta; las llamadas al host ocurren en un worker.
 
 ## Ciclo de vida
 
-- El host es el mismo ejecutable iniciado como `aether-tui.exe --terminal-host`. `src-tauri/src/bin/aether-tui.rs`
+- El host es el mismo ejecutable iniciado como `aether-tui.exe --terminal-host` (`aether-tui --terminal-host` en Linux). `src-tauri/src/bin/aether-tui.rs`
   llama a `agent_radar_lib::dispatch_helper` antes de iniciar la TUI o cualquier vigilante, así que el host nunca abre una interfaz.
 - `aether-tui` inicia el host de forma perezosa al realizar la primera operación de terminal. Primero copia su propio
   ejecutable a `<base>\bin\agent-radar-host-<hash>.exe` (se reutiliza si ya existe)
@@ -179,20 +196,22 @@ posee stdout mientras está abierta; las llamadas al host ocurren en un worker.
   CREATE_BREAKAWAY_FROM_JOB` (se reintenta sin breakaway cuando el job en el que corre Radar lo
   prohíbe), sin handles heredados y sin consola.
 - Cerrar `aether-tui` solo desconecta al cliente (`TerminalClient::close`). Nunca mata las sesiones ni el host.
+- En Linux la copia (`agent-radar-host-<hash>`, sin `.exe`, modo `0755`) se inicia con `setsid`, sin entrada ni salida estándar y sin `breakaway`; si el sistema la rechaza por «text file busy» (`ETXTBSY`), el inicio se reintenta.
 - Una sola instancia por directorio base: un mutex con nombre (`Local\agent-radar-terminal-host-<hash>`)
-  hace que un segundo host salga de inmediato; los clientes usan entonces el que está en ejecución mediante `host.json`.
+  hace que un segundo host salga de inmediato; en Linux es un bloqueo de archivo (`<runtime_dir>/*.lock`, modo `0600`, que el kernel libera al terminar el proceso). Los clientes usan entonces el que está en ejecución mediante `host.json`.
 - El host sale tras **60 s** sin ninguna sesión en ejecución ni cliente conectado, o con
   `shutdown` (rechazado con `busy` mientras alguna sesión se ejecute). Elimina `host.json` al salir.
 - Una caída del host o un reinicio termina todas las sesiones (suposición A3).
 
 ## Archivos
 
-`<base>` es `%LOCALAPPDATA%\agent-radar\terminal-host` (se puede cambiar con `AGENT_RADAR_TERMINAL_DIR`).
+`<base>` es `%LOCALAPPDATA%\agent-radar\terminal-host` en Windows y `$XDG_STATE_HOME/aether/terminal-host` (por defecto `~/.local/state/aether/terminal-host`) en Linux; se puede cambiar con `AGENT_RADAR_TERMINAL_DIR`.
 
 | Archivo | Contenido |
 |---------|-----------|
 | `host.json` | `{pid, port, token, version}`; se escribe de forma atómica (archivo temporal + renombrado) |
-| `bin\agent-radar-host-*.exe` | la copia del ejecutable desde la que corre el host |
+| `bin\agent-radar-host-*.exe` | la copia del ejecutable desde la que corre el host (`bin/agent-radar-host-*` en Linux) |
+| `shell/` | solo en Linux: los archivos de arranque de Bash y Zsh |
 
 ## Protocolo (C1)
 
@@ -258,9 +277,10 @@ del proceso hijo.
   cualquier otra cosa (token incorrecto, otra op, JSON inválido, tamaño excesivo, 5 s sin un frame) cierra
   el socket sin respuesta.
 - Los frames de más de 1 MiB, o cualquier frame mal formado, cierran la conexión.
+- En Linux, el host es un proceso del usuario: la carpeta de estado y `host.json` son del usuario, y el token funciona igual que en Windows.
 - Los programas son una lista permitida que se resuelve dentro del host. La interfaz envía un id de programa, nunca una
   ruta ni argumentos:
-  - `shell` -> Windows PowerShell con PSReadLine y las funciones envolventes de los agentes; no admite `resume`.
+  - `shell` -> Windows PowerShell con PSReadLine y las funciones envolventes de los agentes (Bash o Zsh con las mismas funciones en Linux, ver [Consolas en Linux](#consolas-en-linux-bash-y-zsh)); no admite `resume`.
   - `gentle-shell` -> `%SystemRoot%\System32\cmd.exe /d /c "%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd" -- --session-id <uuid v4>`;
     el uuid lo genera el host y se devuelve como `linkedSessionId`.
   - `claude` -> `claude.exe`; `codex` -> `codex.exe` o `codex.cmd`; `opencode` -> `opencode.exe` u `opencode.cmd`. El host los busca él
@@ -278,10 +298,12 @@ del proceso hijo.
     `-` ni `.` (no puede leerse como opción) y sin `..`. Espacios, comillas, `& | % ^ < > ; ( ) $`, saltos de línea,
     NUL, barras y caracteres no ASCII se rechazan con `bad_resume`, de modo que `cmd.exe /c` no ve ningún metacarácter.
     Un `resume` que no sea una cadena se rechaza con `bad_request`.
+  - **Linux:** `claude`, `codex` y `opencode` se buscan por su nombre sin extensión (un archivo con algún bit de ejecución) en los directorios de `PATH` del host que sean rutas absolutas `/...` (nunca entradas vacías, relativas, entrecomilladas ni sin expandir como `~` o `$HOME`); no hay `cmd.exe` y no se interpreta ningún metacarácter, salvo que un NUL es inválido. `gentle-shell` es el primero que haya en `PATH` o, si no, `~/.local/bin/gentle-shell`; los perfiles de Gentle Shell se leen de `$XDG_CONFIG_HOME/gentle-shell/gentle-ai/profiles.json` (o `~/.config/...`).
   - `test-shell` -> `cmd.exe /d /q /k`, solo cuando el entorno **del host** tiene
     `AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL=1` (pruebas).
 - `cwd` debe ser una ruta absoluta `X:\...` a un directorio existente en una unidad local. Se rechazan UNC,
   `\\?\`, `\\.\`, `\??\`, rutas relativas a la unidad, archivos y unidades de red asignadas.
+  En Linux debe ser una ruta absoluta `/...` (de 1024 bytes como máximo, sin NUL) a un directorio existente que no esté en un sistema de archivos de red (NFS, CIFS o SMB); se rechazan las rutas relativas y los archivos.
 - Los procesos hijos heredan el entorno del host más `TERM=xterm-256color` y `COLORTERM=truecolor`.
 
 ## Sesiones y límites
@@ -298,6 +320,7 @@ del proceso hijo.
 - El árbol de procesos de cada sesión corre en su propio job object (`KILL_ON_JOB_CLOSE`), asignado
   justo después del spawn; `kill` termina el job (código de salida 1). Cuando el programa sale por
   su cuenta, también se termina todo lo que dejó en el job.
+- En Linux cada sesión es un líder de sesión (`setsid`) y un shell interactivo pone cada trabajo en su propio grupo: `kill` envía `SIGKILL` al grupo del líder y a los demás procesos de su sesión (que se leen de `/proc`), de modo que un trabajo en segundo plano (`cmd &`) no sobrevive a la consola ni mantiene abierta la pty. El propietario del hijo lo recoge (`wait`), así que no quedan zombis. Cuando el programa sale por su cuenta, también se termina lo que dejó en su grupo.
 - Consultas de posición del cursor (`ESC[6n`): ConPTY envía una al inicio y se bloquea hasta que se
   responde. El host siempre responde esa consulta de arranque (`ESC[1;1R`) y la quita del
   flujo, de modo que nunca se responde dos veces. Las consultas posteriores las responde el host solo
@@ -354,6 +377,8 @@ El lado de la interfaz (dock, vista de la terminal, acción de la tarjeta) se de
 | `AGENT_RADAR_TERMINAL_ALLOW_TEST_SHELL=1` | habilita `test-shell` en el host |
 | `PATH` (del host) | de dónde salen `claude`, `codex` y `opencode`; las pruebas lo fijan a una carpeta con shims falsos |
 | `AGENT_RADAR_TERMINAL_IDLE_MS` | tiempo de inactividad del host en ms (por defecto 60000) |
+| `AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE=1` | la consola no lee el perfil de PowerShell (Windows) ni tu `.bashrc` / `.zshrc` (Linux) |
+| `SHELL` (del host, solo Linux) | elige Bash o Zsh para la consola; cualquier otro valor cae en `/bin/bash` |
 
 ## Pruebas
 
@@ -361,6 +386,13 @@ El lado de la interfaz (dock, vista de la terminal, acción de la tarjeta) se de
 # En Windows usa scripts/verify.mjs para configurar TEMP fuera de AppData:
 node scripts/verify.mjs full -- --lib terminal
 node scripts/verify.mjs full -- --test terminal_host
+```
+
+En Linux no hace falta preparar `TEMP`; usa un `PATH` fijo en WSL2 y deja `zsh` instalado (las pruebas de la consola Zsh imprimen SKIP sin él):
+
+```sh
+cargo test --test terminal_host --test tui_process --test verify_fake_agent
+cargo test --lib -- terminal::
 ```
 
 Una prueba de integración pone un `codex.cmd` falso en el `PATH` del host (nunca se inicia un CLI real) y comprueba el argv
@@ -382,3 +414,12 @@ tocan el `%LOCALAPPDATA%\agent-radar\terminal-host` real.
 - Un host en ejecución sigue sirviendo su propia compilación después de actualizar Radar; la compilación nueva se usa
   cuando ese host sale (sin sesiones, por tiempo de inactividad).
 - Si Windows prohíbe salir del job de Radar, el host comparte el destino de ese job.
+
+Límites conocidos en Linux:
+
+- Un descendiente que abandona su grupo de procesos y su sesión a propósito (`setsid`, `setpgid`) escapa a `kill`; no hay un objeto del kernel equivalente al job de Windows ni terminación automática de las sesiones si el propio host muere (los procesos que reciben `SIGHUP` al cerrarse la pty terminan, pero no se garantiza).
+- `gentle-shell` no se envuelve con marcas OSC 0; el preludio y el detector conocen cuatro agentes: `claude`, `codex`, `opencode` y `agy`.
+- Un `compinit` del sistema puede escribir `.zcompdump` en la carpeta `ZDOTDIR` de Aether (`<base>/shell/zsh`).
+- Un observador terminado con `SIGKILL` deja su socket hasta que el siguiente propietario lo reemplaza; un observador ocupado se lee como `Rejected` en lugar de `Busy` porque un socket encola al segundo cliente (mismo reintento).
+- Cada host de prueba deja un archivo `*.lock` en la carpeta de runtime.
+- La ubicación de los perfiles de Gentle Shell en Linux (`$XDG_CONFIG_HOME/gentle-shell/gentle-ai/profiles.json`) es una suposición sin confirmar contra una instalación real de Gentle Shell en Linux.

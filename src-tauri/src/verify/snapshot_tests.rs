@@ -318,6 +318,7 @@ fn discarding_deletes_the_copy_and_only_the_copy() {
 }
 
 /// What a process that is exiting does to its working folder: an open handle that does not let it be deleted.
+#[cfg(windows)]
 fn hold_folder(dir: &Path) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ_WRITE: u32 = 0x3;
@@ -325,6 +326,7 @@ fn hold_folder(dir: &Path) -> std::fs::File {
     std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ_WRITE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir).unwrap()
 }
 
+#[cfg(windows)]
 #[test]
 fn discarding_waits_for_a_process_that_is_still_letting_go_of_the_copy() {
     // A killed check can hold its working folder for a moment after the job is terminated: the copy must still go.
@@ -343,6 +345,7 @@ fn discarding_waits_for_a_process_that_is_still_letting_go_of_the_copy() {
     let _ = std::fs::remove_dir_all(dest.parent().unwrap());
 }
 
+#[cfg(windows)]
 #[test]
 fn removing_a_tree_that_cannot_go_reports_it_after_a_bounded_wait() {
     let dir = scratch("remove-held");

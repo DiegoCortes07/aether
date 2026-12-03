@@ -82,6 +82,16 @@ impl Drop for Collector {
     }
 }
 
+/// Held for the whole of every test that starts a collector or binds a loopback port to hand to one. A released ephemeral port
+/// can be given to the next listener within microseconds, so a test that asserts its port is free again (or that a port it
+/// chose is still free) would otherwise see another test's listener on it. Tests in this crate that start a collector
+/// serialise through this one lock; it is poison-tolerant, so one failing test never fails the rest.
+#[cfg(test)]
+pub(crate) fn port_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Starts a detached compatibility listener and returns the bound address.
 /// Retains the legacy process-lifetime behavior; use `start_owned_with_origin`
 /// when stop/join ownership is required.
@@ -300,17 +310,30 @@ mod tests {
 
     #[test]
     fn owned_health_stop_join_releases_port() {
+        let _port = super::port_lock();
         let (owner, ended) = owned();
         let addr = owner.local_addr();
         assert_eq!(request(addr, "GET", "/health", ""), (200, "ok".into()));
         owner.stop();
         await_end(ended);
         owner.join().unwrap();
-        assert_eq!(std::net::TcpListener::bind(addr).unwrap().local_addr().unwrap(), addr);
+        // The port is an ephemeral one: once the collector lets go of it the kernel may hand it at once to any other test
+        // that binds port 0, so one refused bind proves nothing. A collector that kept its listener would never let the
+        // bind through, which is what this waits out.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let rebound = loop {
+            match std::net::TcpListener::bind(addr) {
+                Ok(listener) => break listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Err(error) => panic!("the collector's port was never free again: {error}"),
+            }
+        };
+        assert_eq!(rebound.local_addr().unwrap(), addr);
     }
 
     #[test]
     fn owned_idle_stop_is_repeatable() {
+        let _port = super::port_lock();
         let (owner, ended) = owned();
         owner.stop();
         owner.stop();
@@ -320,6 +343,7 @@ mod tests {
 
     #[test]
     fn owned_join_requests_stop_itself() {
+        let _port = super::port_lock();
         let (owner, ended) = owned();
         let (tx, rx) = std::sync::mpsc::channel();
         let helper = std::thread::spawn(move || { let _ = tx.send(owner.join()); });
@@ -330,6 +354,7 @@ mod tests {
 
     #[test]
     fn owned_drop_signals_idle_listener() {
+        let _port = super::port_lock();
         let (owner, ended) = owned();
         drop(owner);
         await_end(ended);
@@ -337,6 +362,7 @@ mod tests {
 
     #[test]
     fn owned_stop_and_drop_do_not_wait_for_inflight_callback() {
+        let _port = super::port_lock();
         let (entered_tx, entered) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
         let released = Mutex::new(released);
@@ -361,6 +387,7 @@ mod tests {
 
     #[test]
     fn owned_bind_failure_releases_sinks_without_starting_listener() {
+        let _port = super::port_lock();
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
         let (result, ended) = owned_at(&addr.to_string(), Arc::new(|_| panic!("no worker on failed bind")));
@@ -385,6 +412,7 @@ mod tests {
 
     #[test]
     fn claude_hook_post_is_guarded_like_the_live_route() {
+        let _port = super::port_lock();
         let (addr, seen) = collect();
         let valid = r#"{"session_id":"s","cwd":"/p","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"1","tool_input":{"command":"ls"}}"#;
         for (headers, body, code) in guard_rejections(addr, valid) {
@@ -397,6 +425,7 @@ mod tests {
 
     #[test]
     fn claude_usage_post_is_guarded_like_the_live_route() {
+        let _port = super::port_lock();
         let used = Arc::new(Mutex::new(Vec::new()));
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let (u2, s2) = (used.clone(), statuses.clone());
@@ -416,6 +445,7 @@ mod tests {
 
     #[test]
     fn health_stays_open_on_loopback_without_origin() {
+        let _port = super::port_lock();
         let (addr, _) = collect();
         assert_eq!(raw(addr, "GET", "/health", "Host: anything\r\n", ""), (200, "ok".into()));
     }
@@ -444,6 +474,7 @@ mod tests {
 
     #[test]
     fn live_route_validates_before_emitting() {
+        let _port = super::port_lock();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let copy = seen.clone();
         let sink: Sink = Arc::new(|_| {});
@@ -472,12 +503,14 @@ mod tests {
 
     #[test]
     fn health_endpoint_replies_ok() {
+        let _port = super::port_lock();
         let (addr, _) = collect();
         assert_eq!(request(addr, "GET", "/health", ""), (200, "ok".into()));
     }
 
     #[test]
     fn claude_hook_post_emits_event_and_returns_empty_2xx() {
+        let _port = super::port_lock();
         let (addr, seen) = collect();
         let body = r#"{"session_id":"s","cwd":"/p","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"1","tool_input":{"command":"ls"}}"#;
         let (code, resp) = request(addr, "POST", "/hooks/claude", body);
@@ -489,6 +522,7 @@ mod tests {
 
     #[test]
     fn invalid_json_is_rejected_without_emitting() {
+        let _port = super::port_lock();
         let (addr, seen) = collect();
         assert_eq!(request(addr, "POST", "/hooks/claude", "{nope").0, 400);
         assert!(seen.lock().unwrap().is_empty());
@@ -496,6 +530,7 @@ mod tests {
 
     #[test]
     fn ignored_hook_events_return_200_without_emitting() {
+        let _port = super::port_lock();
         let (addr, seen) = collect();
         let body = r#"{"session_id":"s","hook_event_name":"ConfigChange"}"#;
         assert_eq!(request(addr, "POST", "/hooks/claude", body).0, 200);
@@ -511,6 +546,7 @@ mod tests {
 
     #[test]
     fn hook_with_allowed_transcript_path_starts_following_it() {
+        let _port = super::port_lock();
         let (addr, seen, tailer, root) = collect_with_tailer();
         let file = root.join("s.jsonl");
         let body = transcript_hook_body(&file);
@@ -527,6 +563,7 @@ mod tests {
 
     #[test]
     fn hook_with_transcript_path_outside_the_allowed_root_is_not_followed() {
+        let _port = super::port_lock();
         let (addr, _, tailer, root) = collect_with_tailer();
         let outside = std::env::temp_dir().join("agent-radar-outside.jsonl");
         let body = transcript_hook_body(&outside);
@@ -571,6 +608,7 @@ mod tests {
 
     #[test]
     fn gentle_shell_sdk_session_is_dropped_including_events_held_before_the_entrypoint_existed() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
         let file = root.join("sdk.jsonl");
@@ -591,6 +629,7 @@ mod tests {
     /// live Gentle Shell is never also taken by the tailer's scan for hook-less sessions, so nothing is emitted twice.
     #[test]
     fn a_held_hooked_session_is_never_taken_by_the_scan_and_its_events_are_not_duplicated() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
         tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
@@ -614,6 +653,7 @@ mod tests {
 
     #[test]
     fn cli_session_releases_held_events_in_order_and_is_followed() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
         let file = root.join("cli.jsonl");
@@ -631,6 +671,7 @@ mod tests {
 
     #[test]
     fn sdk_session_without_a_gentle_shell_session_in_its_cwd_behaves_as_before() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 60_000);
         let file = root.join("other.jsonl");
@@ -644,6 +685,7 @@ mod tests {
 
     #[test]
     fn unresolved_session_is_released_in_order_after_the_bounded_wait() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
         let file = root.join("late.jsonl");
@@ -674,6 +716,7 @@ mod tests {
 
     #[test]
     fn an_interactive_entrypoint_after_the_release_stays_native_and_is_never_folded() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
         let file = root.join("late-cli.jsonl");
@@ -703,6 +746,7 @@ mod tests {
 
     #[test]
     fn an_sdk_session_first_seen_before_gentle_shell_is_live_is_untailed_once_it_is() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (addr, seen, tailer, root) = collect_gentle_toggle(live.clone(), 60_000);
@@ -725,6 +769,7 @@ mod tests {
 
     #[test]
     fn an_sdk_session_with_no_live_gentle_shell_is_never_closed() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (addr, seen, tailer, root) = collect_gentle_toggle(live, 60_000);
@@ -740,6 +785,7 @@ mod tests {
 
     #[test]
     fn an_interactive_session_first_seen_before_gentle_shell_is_live_is_never_untailed() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (addr, seen, tailer, root) = collect_gentle_toggle(live.clone(), 60_000);
@@ -755,6 +801,7 @@ mod tests {
 
     #[test]
     fn a_held_event_is_released_by_the_clock_without_any_further_request() {
+        let _port = super::port_lock();
         use crate::model::Kind;
         let (addr, seen, tailer, root) = collect_gentle("/gs", 200);
         let file = root.join("alone.jsonl");
@@ -772,6 +819,7 @@ mod tests {
 
     #[test]
     fn held_buffers_are_bounded_per_session_and_in_session_count() {
+        let _port = super::port_lock();
         use crate::claude_origin::{MAX_HELD_EVENTS, MAX_HELD_SESSIONS};
         let (addr, seen, _, root) = collect_gentle("/gs", 60_000);
         let file = root.join("flood.jsonl");
@@ -795,6 +843,7 @@ mod tests {
 
     #[test]
     fn claude_status_line_post_updates_plan_usage() {
+        let _port = super::port_lock();
         let used = Arc::new(Mutex::new(Vec::new()));
         let u2 = used.clone();
         let sink: Sink = Arc::new(|_| {});
@@ -813,6 +862,7 @@ mod tests {
 
     #[test]
     fn claude_connection_is_observed_without_fabricating_or_erasing_quota() {
+        let _port = super::port_lock();
         let used = Arc::new(crate::usage::UsageStore::new());
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let u2 = used.clone();
@@ -846,6 +896,7 @@ mod tests {
 
     #[test]
     fn unknown_route_is_404() {
+        let _port = super::port_lock();
         let (addr, _) = collect();
         assert_eq!(request(addr, "GET", "/nope", "").0, 404);
     }

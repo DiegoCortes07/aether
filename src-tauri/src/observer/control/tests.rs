@@ -2,9 +2,12 @@ use super::*;
 use crate::observer::api::HostStatus;
 use crate::observer::server::serve;
 use crate::observer::protocol::Session;
-use crate::observer::windows_pipe::{CreateNamedPipeW, LocalPipeEndpoint};
+#[cfg(windows)]
+use crate::observer::windows_pipe::CreateNamedPipeW;
+use crate::observer::ipc::LocalIpcEndpoint;
 use crate::store::EventStore;
 use crate::usage::UsageStore;
+#[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{scope, sleep};
@@ -73,7 +76,7 @@ fn a_held_instance_is_busy_within_the_timeout_and_the_server_is_not_stopped() {
     let (outcome, served) = with_server(&name, Duration::from_secs(3), |stop_flag| {
         let started = Instant::now();
         let holder = loop {
-            match PipeStream::connect(&name, WAIT) {
+            match IpcStream::connect(&name, WAIT) {
                 Ok(stream) => break Session::connect(stream, |s| s.verify_peer_user()).unwrap(),
                 Err(_) if started.elapsed() < Duration::from_secs(10) => sleep(Duration::from_millis(20)),
                 Err(e) => panic!("server never listened: {e}"),
@@ -86,12 +89,26 @@ fn a_held_instance_is_busy_within_the_timeout_and_the_server_is_not_stopped() {
         drop(holder);
         (busy, waited, flagged)
     });
-    assert_eq!(outcome.0, Err(StopError::Busy));
+    // A pipe has one instance, so a held pipe is refused at connect (`Busy`). A socket queues the client, which then
+    // waits in vain for the server's hello answer: the handshake deadline reads as `Rejected` (see `unix_socket`).
+    assert_eq!(outcome.0, Err(if cfg!(windows) { StopError::Busy } else { StopError::Rejected }));
     assert!(outcome.1 >= Duration::from_millis(250) && outcome.1 < Duration::from_secs(2), "{:?}", outcome.1);
     assert!(!outcome.2, "a busy attempt must not stop the observer");
     assert!(served.is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_same_user_file_squatting_on_the_socket_path_is_rejected_and_left_alone() {
+    let name = label();
+    let path = crate::observer::unix_socket::prepared_path(&name);
+    std::fs::write(&path, b"squatter").unwrap();
+    assert_eq!(stop(&name, WAIT), Err(StopError::Rejected));
+    assert_eq!(std::fs::read(&path).unwrap(), b"squatter");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[cfg(windows)]
 #[test]
 fn a_same_user_squatter_with_a_default_descriptor_is_rejected() {
     let name = label();
@@ -106,11 +123,11 @@ fn a_same_user_squatter_with_a_default_descriptor_is_rejected() {
 /// A server that answers the request with `answer` instead of `Stopping`.
 fn answered_with(answer: Response) -> Result<(), StopError> {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     scope(|s| {
         let server = s.spawn(|| {
             let stream = endpoint.accept(WAIT).unwrap();
-            let mut session = Session::accept(stream, |s: &PipeStream| s.verify_peer_user()).unwrap();
+            let mut session = Session::accept(stream, |s: &IpcStream| s.verify_peer_user()).unwrap();
             assert_eq!(session.read::<Request>().unwrap(), Request::Stop {});
             session.write(&answer).unwrap();
         });
@@ -130,11 +147,11 @@ fn any_answer_other_than_stopping_is_unexpected() {
 #[test]
 fn a_peer_that_hangs_up_without_answering_is_broken() {
     let name = label();
-    let mut endpoint = LocalPipeEndpoint::create(&name).unwrap();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
     let result = scope(|s| {
         let server = s.spawn(|| {
             let stream = endpoint.accept(WAIT).unwrap();
-            let mut session = Session::accept(stream, |s: &PipeStream| s.verify_peer_user()).unwrap();
+            let mut session = Session::accept(stream, |s: &IpcStream| s.verify_peer_user()).unwrap();
             let _ = session.read::<Request>();
         });
         let result = stop(&name, WAIT);
@@ -299,4 +316,29 @@ fn an_automatic_replacement_is_recorded_under_its_own_kind_and_never_as_a_user_a
     let theirs = Memory::open_in_memory().unwrap();
     run(Mode::Client, Some("v1-abc"), Some(&theirs), 80, WAIT, |_, _| Ok(())).unwrap();
     assert_eq!((theirs.audit_list(10)[0].action_kind.as_str(), theirs.audit_list(10)[0].approved_by_user), ("observer_stop", true));
+}
+
+/// The client's peer check really runs: with a server that is "not us" nothing is written, `stop` says `Rejected`, and the
+/// fake server read no byte at all. Mutation: with the check skipped the client sends its hello (bytes > 0).
+#[cfg(unix)]
+#[test]
+fn a_server_the_check_refuses_is_rejected_before_any_byte_is_sent() {
+    use crate::observer::unix_socket::{another_uid, pretend_to_be};
+    use std::io::Read;
+    let name = label();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
+    let (result, read) = scope(|s| {
+        let server = s.spawn(|| {
+            let mut stream = endpoint.accept(WAIT).unwrap();
+            let mut buffer = [0u8; 64];
+            stream.read(&mut buffer).unwrap_or(0) // EOF (or a deadline) is zero bytes
+        });
+        let result = {
+            let _me = pretend_to_be(another_uid);
+            stop(&name, WAIT)
+        };
+        (result, server.join().unwrap())
+    });
+    assert_eq!(result, Err(StopError::Rejected));
+    assert_eq!(read, 0, "the client wrote to a peer it refused");
 }
