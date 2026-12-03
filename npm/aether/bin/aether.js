@@ -23,6 +23,9 @@ Uso:
   aether --help, -h            Muestra esta ayuda
   aether --version, -v         Muestra la versión
 
+Al abrir Aether (o aether setup), una vez al día se comprueba si hay una versión nueva en npm y se pregunta
+si quieres actualizar (s/n). AETHER_NO_UPDATE_CHECK=1 o AETHER_OFFLINE=1 lo desactivan.
+
 Requiere Windows 64-bit (x64) o Linux 64-bit (x64).
 `;
 
@@ -141,6 +144,172 @@ function main(argv, deps = {}) {
   return exitCodeOf(result);
 }
 
-module.exports = { resolveCommand, isSupportedPlatform, missingBinaryMessage, findBinDir, assetEnv, ensureExecutable, exitCodeOf, main, HELP, TARGETS };
+// ---- Update prompt ----------------------------------------------------------------------------------------------------
+// Opening Aether (`aether`, `aether setup`) checks npm at most once a day. When a newer version exists it asks
+// «¿Actualizar a vX? (s/n)»; a yes stops the observer (its running executable could not be replaced on Windows), runs
+// `npm install -g @diegocortes07/aether@<that version>` and opens the new version. This runs here, before any Aether
+// executable starts, so none of the files npm replaces is in use. Nothing is ever installed without a yes.
 
-if (require.main === module) process.exitCode = main(process.argv.slice(2));
+const PACKAGE = '@diegocortes07/aether';
+const LATEST_URL = 'https://registry.npmjs.org/@diegocortes07%2Faether/latest';
+const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
+const CHECK_TIMEOUT_MS = 2000;
+const MANUAL_UPDATE = `npm install -g ${PACKAGE}@latest`;
+/** Set only on the relaunch right after an update, so the new version does not ask again; removed before Aether starts. */
+const JUST_UPDATED = 'AETHER_JUST_UPDATED';
+const OBSERVER_STOP_TIMEOUT_MS = 10_000;
+
+/** `x.y.z` as three numbers; null for anything else (a prerelease, a `v` prefix, junk), so only plain releases count. */
+function parseVersion(text) {
+  const m = typeof text === 'string' ? /^(\d+)\.(\d+)\.(\d+)$/.exec(text) : null;
+  return m ? m.slice(1).map(Number) : null;
+}
+
+/** True when `latest` is a plain release above `current`. */
+function isNewer(latest, current) {
+  const [a, b] = [parseVersion(latest), parseVersion(current)];
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+}
+
+/**
+ * The answers that accept the update (s, si, sí, y, yes); anything else, an empty line included, declines. A Windows
+ * console hands the line over in its own code page, so the `í` of `sí` can arrive as any other character: one letter
+ * outside printable ASCII is read as that `i`.
+ */
+function isYes(answer) {
+  if (typeof answer !== 'string') return false;
+  const plain = answer.trim().toLowerCase().replace(/[^\x20-\x7e]/g, 'i');
+  return ['s', 'si', 'y', 'yes'].includes(plain);
+}
+
+/** `update-check.json` in Aether's state folder: `%LOCALAPPDATA%\agent-radar` or `$XDG_STATE_HOME/aether` (`~/.local/state/aether`). */
+function updateStateFile(platform, env, home) {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (platform === 'win32') {
+    return env.LOCALAPPDATA && p.isAbsolute(env.LOCALAPPDATA) ? p.join(env.LOCALAPPDATA, 'agent-radar', 'update-check.json') : null;
+  }
+  const base = env.XDG_STATE_HOME && p.isAbsolute(env.XDG_STATE_HOME) ? env.XDG_STATE_HOME : home ? p.join(home, '.local', 'state') : null;
+  return base ? p.join(base, 'aether', 'update-check.json') : null;
+}
+
+/** Only opening Aether asks, only in a terminal someone can answer, and never when switched off. */
+function wantsUpdateCheck(argv, env, interactive) {
+  const opensAether = argv.length === 0 || (argv.length === 1 && argv[0] === 'setup');
+  return opensAether && interactive && env.AETHER_OFFLINE !== '1' && env.AETHER_NO_UPDATE_CHECK !== '1' && env[JUST_UPDATED] !== '1';
+}
+
+/** The version npm marks `latest`, or a rejection after `CHECK_TIMEOUT_MS`. */
+async function fetchLatest() {
+  const res = await fetch(LATEST_URL, { signal: AbortSignal.timeout(CHECK_TIMEOUT_MS), headers: { accept: 'application/json' } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()).version;
+}
+
+/** One line typed at the terminal, read synchronously from fd 0 so no stdin stream is left open for the TUI. */
+function askLine(question) {
+  process.stdout.write(question);
+  const buf = Buffer.alloc(256);
+  let line = '';
+  for (;;) {
+    let n;
+    try {
+      n = fs.readSync(0, buf, 0, buf.length, null);
+    } catch (e) {
+      if (e.code === 'EAGAIN') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); continue; }
+      return '';
+    }
+    if (n === 0) return line;
+    line += buf.toString('utf8', 0, n);
+    if (line.includes('\n')) return line.split('\n')[0];
+  }
+}
+
+function readUpdateCache(file) {
+  try { return file ? JSON.parse(fs.readFileSync(file, 'utf8')) : null; } catch { return null; }
+}
+
+function writeUpdateCache(file, value) {
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(value));
+  } catch {
+    // Without a cache the check simply runs again at the next launch.
+  }
+}
+
+/**
+ * Offers a newer version before Aether opens. Returns null to go on opening this version, or the exit code of the new
+ * version when it was installed and opened. Every side effect is injectable for tests.
+ */
+async function maybeUpdate(argv, deps = {}) {
+  const {
+    version = require('../package.json').version, platform = process.platform, arch = process.arch, env = process.env,
+    // `tty.isatty`, not `process.stdin.isTTY`: touching `process.stdin` would open a stream on the console the TUI needs.
+    interactive = require('node:tty').isatty(0) && require('node:tty').isatty(1), now = Date.now,
+    fetchLatest: latestOf = fetchLatest, ask = askLine, resolve = require.resolve, spawn = spawnSync,
+    execPath = process.execPath, script = __filename,
+    out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s),
+  } = deps;
+  if (!wantsUpdateCheck(argv, env, interactive)) return null;
+  const file = deps.readCache ? null : updateStateFile(platform, env, require('node:os').homedir());
+  const readCache = deps.readCache || (() => readUpdateCache(file));
+  const writeCache = deps.writeCache || ((value) => writeUpdateCache(file, value));
+  const cached = readCache();
+  if (cached && typeof cached.checkedAt === 'number' && now() - cached.checkedAt >= 0 && now() - cached.checkedAt < CHECK_EVERY_MS) return null;
+
+  let latest = null;
+  try { latest = await latestOf(); } catch { latest = null; }
+  writeCache({ checkedAt: now(), latest: parseVersion(latest) ? latest : null });
+  if (!isNewer(latest, version)) return null;
+
+  const answer = await ask(`Hay una versión nueva de Aether: v${latest} (tienes v${version}).\n¿Actualizar a v${latest}? (s/n) `);
+  if (!isYes(answer)) {
+    out(`Sigues con v${version}. Para actualizar más tarde: ${MANUAL_UPDATE}\n`);
+    return null;
+  }
+
+  // The observer runs from the installed package: stopped, its executable can be replaced.
+  const target = targetFor(platform, arch);
+  const found = target ? findBinDir(target.pkg, resolve) : { error: 'sin binarios' };
+  if (!found.error) spawn(path.join(found.dir, `aether-tui${target.suffix}`), ['--observer-stop'], { stdio: 'ignore', timeout: OBSERVER_STOP_TIMEOUT_MS });
+
+  // On Windows npm is `npm.cmd`, which needs a shell; the shell gets one string, since arguments next to `shell: true`
+  // are deprecated (DEP0190). `latest` passed parseVersion: digits and dots only, nothing the shell could read as syntax.
+  const npmArgs = ['install', '-g', `${PACKAGE}@${latest}`];
+  const installed = platform === 'win32'
+    ? spawn(`npm ${npmArgs.join(' ')}`, [], { stdio: 'inherit', shell: true })
+    : spawn('npm', npmArgs, { stdio: 'inherit' });
+  if (installed.error || installed.status !== 0) {
+    err(`No se pudo actualizar Aether. Ciérralo (aether stop) y ejecuta: ${MANUAL_UPDATE}\nSe abre la versión actual (v${version}).\n`);
+    return null;
+  }
+  out(`Aether se actualizó a v${latest}. Abriendo la nueva versión…\n`);
+  const relaunched = spawn(execPath, [script, ...argv], { stdio: 'inherit', env: { ...env, [JUST_UPDATED]: '1' } });
+  return exitCodeOf(relaunched);
+}
+
+/**
+ * The entry point: the update question first, then the requested command. Whatever goes wrong in the update step, this
+ * version still opens; the relaunch marker never reaches Aether or the consoles it starts.
+ */
+async function run(argv, deps = {}) {
+  const env = deps.env || process.env;
+  let relaunched = null;
+  try {
+    relaunched = await maybeUpdate(argv, { ...deps, env });
+  } catch {
+    relaunched = null;
+  }
+  delete env[JUST_UPDATED];
+  return relaunched === null ? main(argv, { ...deps, env }) : relaunched;
+}
+
+module.exports = {
+  resolveCommand, isSupportedPlatform, missingBinaryMessage, findBinDir, assetEnv, ensureExecutable, exitCodeOf, main, HELP, TARGETS,
+  parseVersion, isNewer, isYes, updateStateFile, wantsUpdateCheck, maybeUpdate, run,
+};
+
+if (require.main === module) run(process.argv.slice(2)).then((code) => { process.exitCode = code; });
