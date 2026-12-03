@@ -35,7 +35,14 @@ impl std::fmt::Debug for Binding {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Identity(u64, u128);
+struct Identity {
+    volume: u64,
+    file_id: u128,
+    // The filesystem's change time (not the user-settable modification time).
+    changed: i128,
+    modified: std::time::SystemTime,
+    length: u64,
+}
 
 #[cfg(test)]
 fn validate(path: &str, roots: &[String]) -> Result<PathBuf, String> {
@@ -289,7 +296,13 @@ fn file_identity(file: &File) -> Result<Identity, String> {
     if meta.nlink() != 1 {
         return Err(UNSAFE.into()); // Another name might be a credential or be outside the root.
     }
-    Ok(Identity(meta.dev(), meta.ino().into()))
+    Ok(Identity {
+        volume: meta.dev(),
+        file_id: meta.ino().into(),
+        changed: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        modified: meta.modified().map_err(|_| MISSING)?,
+        length: meta.len(),
+    })
 }
 
 #[cfg(windows)]
@@ -380,6 +393,15 @@ fn file_identity(file: &File) -> Result<Identity, String> {
         delete_pending: u8,
         directory: u8,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo {
+        creation: i64,
+        last_access: i64,
+        last_write: i64,
+        change: i64,
+        attributes: u32,
+    }
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetFileInformationByHandleEx(
@@ -402,13 +424,25 @@ fn file_identity(file: &File) -> Result<Identity, String> {
     }
     let mut id = FileIdInfo::default();
     let mut standard = FileStandardInfo::default();
-    if !query(file, 18, &mut id) || !query(file, 1, &mut standard) || id.file_id == [0; 16] {
+    let mut basic = FileBasicInfo::default();
+    if !query(file, 18, &mut id)
+        || !query(file, 1, &mut standard)
+        || !query(file, 0, &mut basic)
+        || id.file_id == [0; 16]
+    {
         return Err(MISSING.into());
     }
     if standard.number_of_links != 1 || standard.delete_pending != 0 {
         return Err(UNSAFE.into());
     }
-    Ok(Identity(id.volume, u128::from_le_bytes(id.file_id)))
+    let meta = file.metadata().map_err(|_| MISSING)?;
+    Ok(Identity {
+        volume: id.volume,
+        file_id: u128::from_le_bytes(id.file_id),
+        changed: basic.change.into(),
+        modified: meta.modified().map_err(|_| MISSING)?,
+        length: meta.len(),
+    })
 }
 
 #[cfg(windows)]
@@ -612,6 +646,33 @@ mod tests {
         ] {
             assert!(bind(&candidate, &root.roots()).is_err(), "{candidate:?}");
         }
+    }
+
+    #[test]
+    fn editing_approved_bytes_in_place_requires_a_new_document_proposal() {
+        let root = Workspace::new();
+        let path = root.file("report.md");
+        let binding = bind(path.to_str().unwrap(), &root.roots()).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        // An editor may preserve both byte length and modification time.
+        fs::write(&path, b"revised!!").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(binding.revalidate(&root.roots()).unwrap_err(), CHANGED);
+        assert_eq!(
+            binding
+                .open_with(&root.roots(), |_| panic!("stale approval"))
+                .unwrap_err(),
+            CHANGED
+        );
+        bind(path.to_str().unwrap(), &root.roots())
+            .unwrap()
+            .open_with(&root.roots(), |_| Ok(()))
+            .unwrap();
     }
 
     #[test]

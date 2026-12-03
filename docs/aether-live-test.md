@@ -24,7 +24,7 @@ Pide a AETHER una prueba, lee el plan y apruébalo por escrito. `/live` abre el 
 2. Aprueba el paso de disponibilidad y escribe `/live open`. Solo entonces se solicita abrir el archivo en la aplicación predeterminada. «Disponible» no significa que AETHER haya leído, renderizado o aprobado el contenido.
 3. Mientras lo miras, escribe `/live note Cambiar el título de la diapositiva 2`. También puedes decir **«Anota: falta el pie del gráfico»**. Puedes seguir añadiendo notas después de que termine el paso.
 
-Se admiten HTML, Markdown, PDF, PPTX, DOCX, PNG y JPEG. Se rechazan rutas protegidas y salidas de la raíz. Si reemplazas el archivo, retiras la raíz o reinicias Aether, vuelve a proponer el documento para abrirlo. El historial guarda evidencia, no permiso para abrir el archivo. Revisa solo archivos de confianza: la aplicación externa tiene sus propios permisos.
+Se admiten HTML, Markdown, PDF, PPTX, DOCX, PNG y JPEG. Se rechazan rutas protegidas y salidas de la raíz. Si editas o reemplazas el archivo, retiras la raíz o reinicias Aether, vuelve a proponer el documento para abrirlo. El historial guarda evidencia, no permiso para abrir el archivo. Revisa solo archivos de confianza: la aplicación externa tiene sus propios permisos.
 
 ## Revisar hallazgos y encargar la corrección
 
