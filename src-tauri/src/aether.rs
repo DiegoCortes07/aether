@@ -2384,10 +2384,14 @@ impl Aether {
             let live_test = live_test_tools::prompt_for(user);
             let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
             let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
-            let suffix = format!("{cut}{live_test}{plan}{autonomy}{progress}{nudge}{chain}{depth}{research_tool}");
-            let (prompt, base) = fit_prompt(
-                &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit, limit, &suffix, &digest,
+            let suffix = format!("{cut}{live_test}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let (mut prompt, base) = fit_prompt(
+                &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
+                limit.saturating_sub(research_tool.len()), &suffix, &digest,
             );
+            // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
+            if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
+            let base = base + research_tool.len();
             // A lone result still over the turn's budget is cut by the prompt builder itself.
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
