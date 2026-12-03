@@ -53,6 +53,22 @@ test('the embedded subprocess reports unavailable instead of loading a relative 
   assert.equal(stdout, 'unavailable\n');
 });
 
+test('the embedded loader accepts the OS canonical spelling of a trusted local package', async t => {
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'live-loader-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'playwright-core' }));
+  // A recognized diagnostic proves index.js ran. No browser or server is needed.
+  fs.writeFileSync(path.join(dir, 'index.js'), "throw new Error('text_missing')");
+  const body = fs.readFileSync(require.resolve('./live-browser.cjs'), 'utf8');
+  const child = spawn(process.execPath, ['--no-global-search-paths', '--input-type=commonjs', '-e', body]);
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stdin.end(JSON.stringify({ module: path.toNamespacedPath(dir), url: 'http://127.0.0.1:8/' }) + '\n');
+  assert.deepEqual(await once(child, 'close'), [0, null]);
+  assert.equal(output, 'text_missing\n');
+});
+
 test('the proxy allows same-origin HTTP and blocks cross-origin redirects, tunnels, and WebSockets', async t => {
   let seen = 0;
   let blocked = 0;

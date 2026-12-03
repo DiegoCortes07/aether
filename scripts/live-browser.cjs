@@ -267,9 +267,12 @@ async function main() {
       if (!run) {
         try {
           if (!path.isAbsolute(command.module)) failed('unavailable');
-          const pkg = JSON.parse(fs.readFileSync(path.join(command.module, 'package.json'), 'utf8'));
+          // Rust canonicalizes local paths before spawning us. Use Node's native spelling
+          // of that same directory: CommonJS cannot resolve all Windows namespace paths.
+          const directory = fs.realpathSync.native(command.module);
+          const pkg = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
           if (!['playwright', 'playwright-core'].includes(pkg.name)) failed('unavailable');
-          const { chromium } = require(path.join(command.module, 'index.js'));
+          const { chromium } = require(path.join(directory, 'index.js'));
           run = await session(chromium, command.url);
         } catch (error) { result = codes.has(error.message) ? error.message : 'unavailable'; }
       } else {
