@@ -350,3 +350,26 @@ fn a_query_answers_status_and_usage_and_never_stops_the_server() {
         assert!(!f.stop.load(Ordering::SeqCst) && !server.is_finished());
     });
 }
+
+/// Same for the mirror's exchange: a server that is "not us" is `Rejected` and receives no byte.
+#[cfg(unix)]
+#[test]
+fn a_server_the_check_refuses_is_rejected_by_a_query_before_any_byte_is_sent() {
+    use crate::observer::unix_socket::{another_uid, pretend_to_be};
+    let name = label();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
+    let (result, read) = scope(|s| {
+        let server = s.spawn(|| {
+            let mut stream = endpoint.accept(POLL).unwrap();
+            let mut buffer = [0u8; 64];
+            stream.read(&mut buffer).unwrap_or(0)
+        });
+        let result = {
+            let _me = pretend_to_be(another_uid);
+            query(&name, Query::Status, POLL)
+        };
+        (result, server.join().unwrap())
+    });
+    assert_eq!(result.err(), Some(TransportError::Rejected));
+    assert_eq!(read, 0, "the client wrote to a peer it refused");
+}

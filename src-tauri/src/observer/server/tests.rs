@@ -438,3 +438,41 @@ fn a_second_server_never_unlinks_a_live_socket_even_with_the_lock_and_a_dead_one
     });
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The server's peer check really runs: a connection whose peer is "not us" is closed before any protocol byte, and the
+/// same server (no restart) then serves a normal stop. Mutation: with the check skipped the client reads the hello ack.
+#[cfg(unix)]
+#[test]
+fn a_peer_the_check_refuses_gets_no_protocol_byte_and_never_stops_the_server() {
+    use crate::observer::unix_socket::{another_uid, pretend_to_be};
+    let f = Fixture::new();
+    let refuse = std::sync::Arc::new(AtomicBool::new(true));
+    let own = unsafe { libc::geteuid() };
+    scope(|s| {
+        let gate = refuse.clone();
+        let f = &f;
+        let server = s.spawn(move || {
+            let _me = pretend_to_be(move || if gate.load(Ordering::SeqCst) { another_uid() } else { own });
+            f.serve()
+        });
+        struct StopOnDrop<'a>(&'a AtomicBool); // a failing assertion must not leave the server running (the scope would wait for it)
+        impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
+        let _stop = StopOnDrop(&f.stop);
+        let started = Instant::now();
+        let mut raw = loop {
+            if let Ok(stream) = IpcStream::connect(&f.label, CLIENT) { break stream; }
+            assert!(started.elapsed() < Duration::from_secs(10), "server never listened");
+            sleep(Duration::from_millis(20));
+        };
+        // The refusal may close the connection before or after these bytes arrive; either way nothing comes back.
+        let _ = raw.write_all(&frame(HELLO));
+        let mut reply = [0u8; 64];
+        let got = raw.read(&mut reply);
+        assert!(matches!(got, Ok(0) | Err(_)), "a refused peer was answered: {got:?}");
+        drop(raw);
+        assert!(!server.is_finished() && !f.stop.load(Ordering::SeqCst), "a refused peer must not stop the server");
+        refuse.store(false, Ordering::SeqCst);
+        assert_eq!(f.ask(Request::Stop {}), Response::Stopping {});
+        assert!(server.join().unwrap().is_ok());
+    });
+}

@@ -22,7 +22,7 @@ use crate::platform_paths;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,47 @@ const BACKLOG_RETRY: Duration = Duration::from_millis(5);
 
 fn euid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+/// Who "we" are for the peer check: the effective user. Unit tests may pretend to be another user on their own thread (see
+/// `pretend_to_be`), so the refusal is exercised through the real code paths without a second account; the real
+/// `SO_PEERCRED` read still runs.
+fn own_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = test_uid::get() {
+        return uid;
+    }
+    euid()
+}
+
+#[cfg(test)]
+mod test_uid {
+    use std::cell::RefCell;
+    thread_local! { static SOURCE: RefCell<Option<Box<dyn Fn() -> u32>>> = const { RefCell::new(None) }; }
+    pub(super) fn get() -> Option<u32> {
+        SOURCE.with(|source| source.borrow().as_ref().map(|uid| uid()))
+    }
+    pub(super) fn set(source: Option<Box<dyn Fn() -> u32>>) {
+        SOURCE.with(|slot| *slot.borrow_mut() = source);
+    }
+}
+
+/// Test support: on this thread `verify_peer_user` compares the peer's uid with `uid()` instead of the effective user's,
+/// until the guard drops. `uid` is read at every check, so a test can change its answer while a server thread runs.
+#[cfg(test)]
+pub(crate) fn pretend_to_be(uid: impl Fn() -> u32 + 'static) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) { test_uid::set(None); }
+    }
+    test_uid::set(Some(Box::new(uid)));
+    Restore
+}
+
+/// Test support: a uid that is not ours.
+#[cfg(test)]
+pub(crate) fn another_uid() -> u32 {
+    euid().wrapping_add(1)
 }
 
 /// The peer's user may use the observer only when it is ours. Pure, so the refusal is testable without a second user.
@@ -128,6 +169,25 @@ pub(crate) fn folder_problem(is_dir: bool, is_symlink: bool, uid: u32, mode: u32
     }
 }
 
+/// Whether the serving side may `chmod 0700` an existing folder: only a real directory (not a symlink) of ours with bits to drop.
+fn may_tighten(is_dir: bool, is_symlink: bool, uid: u32, mode: u32, own_uid: u32) -> bool {
+    is_dir && !is_symlink && uid == own_uid && mode & 0o077 != 0
+}
+
+/// `chmod 0700` on the folder through a descriptor opened without following a link and only if it is a directory, then
+/// checks (on that descriptor) that it is ours, so the folder cannot be swapped for a link between the check and the chmod.
+fn tighten(dir: &Path) -> io::Result<()> {
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = folder.metadata()?;
+    if !may_tighten(meta.is_dir(), false, meta.uid(), meta.mode(), euid()) {
+        return Ok(()); // not ours (or nothing to do): `check_folder` decides
+    }
+    folder.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
 /// Checks the folder as it is now; `NotFound` when it does not exist.
 fn check_folder(dir: &Path) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(dir)?;
@@ -137,11 +197,18 @@ fn check_folder(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates the folder `0700` when missing (its own parents keep the default mode), then checks it. A folder that
-/// already exists is only checked.
+/// Creates the folder `0700` when missing (its own parents keep the default mode), then checks it. The folder is
+/// Aether's own (`.../aether`), which other parts of Aether may have made `0755`: one that already exists, is a real
+/// directory (not a symlink) and is ours is tightened to `0700` first. A symlink, a non-directory or another user's folder
+/// is refused and left untouched. Only the serving side calls this; a client (`connect_in`) only checks.
 fn prepare_folder(dir: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(_) => return check_folder(dir),
+        Ok(meta) => {
+            if may_tighten(meta.is_dir(), meta.file_type().is_symlink(), meta.uid(), meta.mode(), euid()) {
+                tighten(dir)?;
+            }
+            return check_folder(dir);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -256,7 +323,7 @@ impl SocketStream {
     pub(crate) fn verify_peer_user(&self) -> io::Result<()> {
         let rejected = || io::Error::new(io::ErrorKind::PermissionDenied, "observer peer rejected");
         match self.peer_uid() {
-            Ok(uid) if peer_allowed(uid, euid()) => Ok(()),
+            Ok(uid) if peer_allowed(uid, own_uid()) => Ok(()),
             _ => Err(rejected()),
         }
     }

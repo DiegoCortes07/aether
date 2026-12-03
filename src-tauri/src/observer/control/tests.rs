@@ -317,3 +317,28 @@ fn an_automatic_replacement_is_recorded_under_its_own_kind_and_never_as_a_user_a
     run(Mode::Client, Some("v1-abc"), Some(&theirs), 80, WAIT, |_, _| Ok(())).unwrap();
     assert_eq!((theirs.audit_list(10)[0].action_kind.as_str(), theirs.audit_list(10)[0].approved_by_user), ("observer_stop", true));
 }
+
+/// The client's peer check really runs: with a server that is "not us" nothing is written, `stop` says `Rejected`, and the
+/// fake server read no byte at all. Mutation: with the check skipped the client sends its hello (bytes > 0).
+#[cfg(unix)]
+#[test]
+fn a_server_the_check_refuses_is_rejected_before_any_byte_is_sent() {
+    use crate::observer::unix_socket::{another_uid, pretend_to_be};
+    use std::io::Read;
+    let name = label();
+    let mut endpoint = LocalIpcEndpoint::create(&name).unwrap();
+    let (result, read) = scope(|s| {
+        let server = s.spawn(|| {
+            let mut stream = endpoint.accept(WAIT).unwrap();
+            let mut buffer = [0u8; 64];
+            stream.read(&mut buffer).unwrap_or(0) // EOF (or a deadline) is zero bytes
+        });
+        let result = {
+            let _me = pretend_to_be(another_uid);
+            stop(&name, WAIT)
+        };
+        (result, server.join().unwrap())
+    });
+    assert_eq!(result, Err(StopError::Rejected));
+    assert_eq!(read, 0, "the client wrote to a peer it refused");
+}

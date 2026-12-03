@@ -4,6 +4,7 @@ use crate::observer::protocol::Session;
 use crate::observer::ipc::IpcStream;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -293,4 +294,15 @@ fn other_stop_failures_name_the_fixed_word() {
         let (code, message) = stop_with(&args(&["--data-root", &given]), || None, |_, _| Err(error));
         assert_eq!((code, message), (1, format!("no se pudo detener el observador ({word})")));
     }
+}
+
+#[test]
+fn a_server_failure_names_its_fixed_reason_on_unix_and_never_an_os_message() {
+    let ours = io::Error::new(io::ErrorKind::PermissionDenied, "observer socket folder is accessible to other users");
+    let os = io::Error::from_raw_os_error(13);
+    #[cfg(unix)]
+    assert_eq!(server_failure(&ours), "observer server failed: observer socket folder is accessible to other users");
+    #[cfg(windows)]
+    assert_eq!(server_failure(&ours), "observer server failed");
+    assert_eq!(server_failure(&os), "observer server failed", "an OS error text may carry more than a fixed sentence");
 }

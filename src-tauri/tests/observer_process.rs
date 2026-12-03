@@ -234,6 +234,50 @@ mod unix {
         }
     }
 
+    /// Without `XDG_RUNTIME_DIR` the socket lives in `<state>/aether`, a folder other parts of Aether make `0755`: the
+    /// observer tightens its own folder to `0700` and serves; a stop exits 0 and the socket is gone.
+    #[test]
+    #[ignore = "starts a capturing observer: binds 127.0.0.1:47821 (home, state and runtime folders are redirected to a temp folder)"]
+    fn without_a_runtime_folder_the_observer_tightens_its_own_state_folder_and_serves() {
+        let base = Base::new();
+        let root = base.0.join("data-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = base.0.join("state").join("aether");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = command(BIN, &base, false);
+        child.arg("--data-root").arg(&root).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut observer = Kill(child.spawn().unwrap());
+        let socket = wait_for("the socket", || socket_in(&folder));
+        assert_eq!(mode(&folder), 0o700, "the folder was 0755 before");
+        assert_eq!(mode(&socket), 0o600);
+        assert_eq!(stop(&base, false, &root), (0, "observador detenido
+".to_owned(), String::new()));
+        assert_eq!(wait_exit(&mut observer.0), 0);
+        assert!(socket_in(&folder).is_none(), "the socket file outlived a clean stop");
+        assert_eq!(mode(&folder), 0o700);
+    }
+
+    /// A folder that is a symlink is refused and the reason reaches the user, as a fixed sentence without a path.
+    #[test]
+    #[ignore = "starts a capturing observer: binds 127.0.0.1:47821 (home, state and runtime folders are redirected to a temp folder)"]
+    fn a_symlinked_socket_folder_is_refused_with_its_reason() {
+        let base = Base::new();
+        let root = base.0.join("data-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let real = base.0.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(base.0.join("state")).unwrap();
+        std::os::unix::fs::symlink(&real, base.0.join("state").join("aether")).unwrap();
+        let output = command(BIN, &base, false).arg("--data-root").arg(&root).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "aether-observer: observer server failed: observer socket folder is a symlink
+");
+        assert_eq!(mode(&real), 0o755, "the link's target is not touched");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+    }
+
     /// True once a stop request was answered (which also ends the observer it reached).
     fn stop_probe(base: &Base, runtime: bool, root: &Path) -> bool { stop(base, runtime, root).0 == 0 }
 }

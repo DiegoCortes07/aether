@@ -73,19 +73,55 @@ fn a_symlinked_folder_is_refused_by_server_and_client() {
     assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "nothing may be created behind the link");
 }
 
+/// The folder is Aether's own (`.../aether`, which other parts of Aether may have made `0755`): the serving side tightens it
+/// to `0700` and uses it. A client never loosens or tightens anything: it only refuses.
 #[test]
-fn a_folder_with_group_or_other_bits_is_refused_and_left_untouched() {
+fn a_folder_of_ours_with_group_or_other_bits_is_tightened_by_the_server_and_refused_by_a_client() {
     for bits in [0o750, 0o770, 0o705, 0o707, 0o755, 0o701] {
         let base = Base::new();
         std::fs::create_dir(base.dir()).unwrap();
         std::fs::set_permissions(base.dir(), std::fs::Permissions::from_mode(bits)).unwrap();
-        let error = LocalSocketEndpoint::create_in(&base.dir(), "t-bits", None).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{bits:o}");
         let error = SocketStream::connect_in(&base.dir(), "t-bits", SHORT).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{bits:o}");
-        assert_eq!(mode(&base.dir()), bits, "someone else's folder must not be chmod-ed");
-        assert_eq!(std::fs::read_dir(base.dir()).unwrap().count(), 0);
+        assert_eq!(mode(&base.dir()), bits, "a client must not chmod: {bits:o}");
+        let mut endpoint = LocalSocketEndpoint::create_in(&base.dir(), "t-bits", None).unwrap_or_else(|e| panic!("{bits:o}: {e}"));
+        assert_eq!(mode(&base.dir()), 0o700, "{bits:o}");
+        let _client = SocketStream::connect_in(&base.dir(), "t-bits", DEFAULT_TIMEOUT).unwrap();
+        assert!(endpoint.accept(DEFAULT_TIMEOUT).is_ok(), "the tightened folder is used");
     }
+}
+
+#[test]
+fn the_server_never_tightens_a_symlink_or_what_it_points_at() {
+    let base = Base::new();
+    let real = base.0.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&real, base.dir()).unwrap();
+    let error = LocalSocketEndpoint::create_in(&base.dir(), "t-lnk", None).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(mode(&real), 0o755, "the link's target is not ours to chmod");
+    assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+}
+
+#[test]
+fn the_server_refuses_a_file_in_place_of_the_folder_and_leaves_it_alone() {
+    let base = Base::new();
+    std::fs::write(base.dir(), b"x").unwrap();
+    std::fs::set_permissions(base.dir(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(LocalSocketEndpoint::create_in(&base.dir(), "t-file2", None).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(mode(&base.dir()), 0o644);
+}
+
+#[test]
+fn a_folder_of_another_user_is_never_tightened() {
+    // The decision is pure: only a real directory owned by us may be tightened (a test cannot own a folder as another user).
+    let own = 1000;
+    assert!(may_tighten(true, false, own, 0o40755, own));
+    assert!(!may_tighten(true, false, own + 1, 0o40755, own), "another user's folder");
+    assert!(!may_tighten(true, true, own, 0o40755, own), "a symlink");
+    assert!(!may_tighten(false, false, own, 0o100644, own), "not a directory");
+    assert!(!may_tighten(true, false, own, 0o40700, own), "nothing to tighten");
 }
 
 #[test]

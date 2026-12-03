@@ -29,6 +29,7 @@ use super::ownership::Ownership;
 use super::server::serve_as;
 use super::ipc::DEFAULT_TIMEOUT;
 use std::ffi::OsString;
+use std::io;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -98,8 +99,20 @@ pub(crate) fn execute_with(args: &[OsString], config: Config) -> (u8, String) {
     drop(guard);
     match result {
         Ok(()) => (0, String::new()),
-        Err(_) => fail(Failure(1, "observer server failed")),
+        Err(error) => (1, server_failure(&error)),
     }
+}
+
+/// The line for a server that could not run. On Unix an error of this crate's own (no OS code: a refused folder, a path that
+/// is too long, a taken socket) says why in its fixed sentence, which never holds a path, a user or a process id; an OS
+/// error stays "observer server failed", as on Windows.
+fn server_failure(error: &io::Error) -> String {
+    #[cfg(unix)]
+    if error.raw_os_error().is_none() {
+        return format!("observer server failed: {error}");
+    }
+    let _ = error;
+    "observer server failed".to_owned()
 }
 
 const STOP_USAGE: &str = "usage: aether-tui --observer-stop [--data-root <absolute path>]";
