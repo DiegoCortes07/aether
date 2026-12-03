@@ -483,7 +483,7 @@ impl Aether {
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.settings().effective(); s.auto_spawn && s.auto_message
         });
-        let routine = !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
+        let routine = call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
         if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {

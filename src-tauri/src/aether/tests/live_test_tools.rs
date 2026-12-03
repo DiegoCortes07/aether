@@ -151,6 +151,13 @@ fn live_test_written_approval_starts_once_and_chat_continues_while_http_is_pendi
         assert!(Instant::now() < deadline, "{finished}");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let persisted = memory.live_run(None).unwrap().unwrap();
+    assert_eq!(persisted.steps[0].outcome, "passed");
+    assert_eq!(persisted.notes[0].text, "Alinear el título");
+    assert_eq!(persisted.notes[0].step, Some(0));
+    let forgery = Call {tool:"live_test_note".into(), args:serde_json::json!({"text":"anotación inventada"})};
+    assert!(matches!(aether.dispatch_call(&forgery,"¿Qué falló?", None,None,8000,None), ToolOutcome::Result(s) if s.contains("refused")));
+    assert_eq!(memory.live_run(Some(persisted.header.id)).unwrap().unwrap().notes.len(), 1);
     let runs: Vec<_> = memory.audit_list(50).into_iter().filter(|row| row.action_kind == "aether_live_test").collect();
     assert_eq!(runs.len(), 1);
     assert!(runs[0].approved_by_user && runs[0].execution_status == "ok");

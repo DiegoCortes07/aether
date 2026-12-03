@@ -1423,6 +1423,36 @@ fn start_agent_asks_naming_the_model_effort_and_starts_through_spawn_launch() {
 }
 
 #[test]
+fn live_test_review_recommends_then_stages_the_frozen_journal_without_launching() {
+    let r = rig();
+    let id = r.memory.live_run_start("Revisar perfil", "browser", &[("Guardar nombre", "click")]).unwrap();
+    use crate::persistence::LiveStepOutcome::*;
+    r.memory.live_run_step(id, 0, Running).unwrap();
+    r.memory.live_run_step(id, 0, Failed("No apareció el aviso")).unwrap();
+    r.memory.live_run_finish(id).unwrap();
+    r.memory.live_run_note(id, "Alinear el título").unwrap();
+    let recommendation = outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id}));
+    assert!(recommendation.contains("recommendation"), "{recommendation}");
+    for tool in ["start_agent", "dispatch_mission"] {
+        let mut args = serde_json::json!({"live_run_id":id, "program":"claude", "task":"Corregir la confirmación"});
+        args[if tool == "start_agent" { "folder" } else { "repo" }] = r.repo().into();
+        let result = outcome(&r, tool, args);
+        let cards = r.events.lock().unwrap();
+        let card = cards.iter().rev().find_map(|event| match event {
+            AetherEvent::Confirm { parts, .. } => Some(parts.iter().map(|p|p.text.as_str()).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        }).unwrap_or_default();
+        for evidence in ["Revisar perfil","Guardar nombre","No apareció el aviso","Alinear el título"] {
+            assert!(card.contains(evidence) || result.contains(evidence), "{tool}: {result} / {card}");
+        }
+        drop(cards);
+        assert!(r.host.log.lock().unwrap().is_empty(), "recommendation or pending card launched");
+        assert!(r.aether.say("no").unwrap().reply.contains("Cancelado"));
+    }
+    assert!(outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id + 1})).contains("refused"));
+}
+
+#[test]
 fn start_agent_refuses_a_bad_choice_before_asking_and_names_the_valid_ones() {
     let r = rig();
     r.host.spawned.lock().unwrap().push(("seed".into(), r.repo()));

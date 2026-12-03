@@ -30,6 +30,7 @@ pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
 mod live_test_tools;
+mod live_test_handoff;
 mod deferred_integrate;
 pub mod protocol;
 mod first_task;
@@ -3152,6 +3153,11 @@ impl Aether {
     }
 
     fn run_tool_recorded(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>) -> ToolOutcome {
+        let bound;
+        let call = if matches!(call.tool.as_str(), "recommend_agent" | "dispatch_mission" | "start_agent") && call.args.get("live_run_id").is_some() {
+            bound = match self.bind_live_brief(call) { Ok(call) => call, Err(why) => return self.refuse(&call.tool, &why) };
+            &bound
+        } else { call };
         let mut observed_ok = None;
         let outcome = match call.tool.as_str() {
             "session_list" | "session_read" | "source_coverage" => {
@@ -3492,7 +3498,7 @@ impl Aether {
             };
         }
         match task {
-            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask),
+            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask || call.args.get("live_run_id").is_some()),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }
     }
