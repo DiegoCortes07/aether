@@ -3044,9 +3044,30 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
     }
-    // The quotas: the right column, or one line over the chat.
-    let lines = quota.lines(usize::from(p.quota.width), usize::from(p.quota.height));
-    frame.render_widget(Paragraph::new(lines), p.quota);
+    render_right(frame, p.quota, quota);
+}
+
+/// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.
+const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 2;
+/// Cells the quotas keep clear on each side of the right column.
+const RIGHT_INSET: u16 = 3;
+
+/// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, the row of its
+/// ornaments under it (`/planet`; blank by default) and the quotas as thin bars (`Quota::rail_lines`). On a screen
+/// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead.
+fn render_right(frame: &mut Frame, area: Rect, quota: &Quota) {
+    if area.height <= 1 {
+        frame.render_widget(Paragraph::new(quota.rail_line(usize::from(area.width))), area);
+        return;
+    }
+    let orbit = universe::orbit::lines(universe::ornaments());
+    let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
+    frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
+    if area.height > RIGHT_QUOTAS_AT {
+        let width = area.width.saturating_sub(2 * RIGHT_INSET);
+        let lines = quota.rail_lines(usize::from(width));
+        frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
+    }
 }
 
 /// The pixel letters of the wordmark, three pixels wide and five tall (`#` lit).

@@ -6746,6 +6746,10 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_o
     assert!(rows[39].contains('╭') && rows[41].contains('╰'), "the input box sits over the hints: {rail}");
     assert!(rows[1].starts_with("   ▀▀▀ ▀▀▀ ▀▀▀"), "AETHER in pixels over the rail: {rail}");
     assert!(!rail.contains(crate::version::VERSION), "no status bar: {rail}");
+    // The right column (S10): the planet in its orbit at the top, the quotas from row 16 on.
+    let right = |row: &str| row.chars().skip(111).collect::<String>();
+    assert!(rows[1..14].iter().filter(|row| right(row).contains('▀') || right(row).contains('▄')).count() >= 10, "{rail}");
+    assert!(rows[16..].iter().any(|row| right(row).contains("Claude")), "{rail}");
     assert!(rows[1].contains("Observador") && rows[1].contains("sin señal"), "the observer's state stays in sight: {rail}");
     assert!(rows[42].contains("i escribir"), "the key hints under the box: {:?}", rows[42]);
     for screen in [&classic, &narrow] {

@@ -865,3 +865,139 @@ fn oauth_hint(status: &ClaudeUsageStatus) -> Option<String> {
         OauthState::ParseError => "Respuesta de uso ilegible; se reintenta".to_string(),
     })
 }
+
+/// What is left of a window under which «Riel · Órbita» says it in amber, and under which in ruby (bandeja-riel-orbita
+/// S10: «cuotas como barras finas, ámbar < 25 %, rubí < 10 %»). The classic panel keeps its own marks (`Level`).
+pub(super) const RAIL_LOW: u8 = 25;
+pub(super) const RAIL_CRITICAL: u8 = 10;
+
+/// The colour a share left is said in on the rail: calm while it is enough, amber under `RAIL_LOW`, ruby under
+/// `RAIL_CRITICAL`.
+fn rail_colour(left: u8) -> Color {
+    if left < RAIL_CRITICAL {
+        theme::RUBY
+    } else if left < RAIL_LOW {
+        theme::AMBER
+    } else {
+        theme::CALM
+    }
+}
+
+/// A share left as the rail says it: `58%`, quiet while it is enough, in its colour and bold when it runs low.
+fn rail_percent(left: u8, width: usize) -> Span<'static> {
+    let style = if left >= RAIL_LOW { Style::new().fg(theme::NEUTRAL) } else { Style::new().fg(rail_colour(left)).add_modifier(Modifier::BOLD) };
+    Span::styled(format!("{:>width$}", format!("{left}%")), style)
+}
+
+/// Cells `spans` take.
+fn span_cells(spans: &[Span]) -> usize {
+    spans.iter().map(|span| cells(&span.content)).sum()
+}
+
+/// `left` and `right` as one row of `width` cells: the right part at the right edge.
+fn spread(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    left.push(Span::raw(" ".repeat(width.saturating_sub(span_cells(&left) + span_cells(&right)))));
+    left.extend(right);
+    Line::from(left)
+}
+
+/// A provider's name and what it says beside it, as one row of `width` cells, or as two (the name, then what it says
+/// at the right edge) when they do not fit together with a cell between them.
+fn named(name: Vec<Span<'static>>, said: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
+    if span_cells(&name) + 1 + span_cells(&said) <= width {
+        return vec![spread(name, said, width)];
+    }
+    vec![Line::from(name), spread(Vec::new(), said, width)]
+}
+
+impl Battery {
+    /// The share left, 0–100 (a window that has reset is whole); `None` when there is no number.
+    fn left(&self) -> Option<u8> {
+        match &self.reading {
+            Reading::Used { used, .. } => Some(100 - used),
+            Reading::Expired => Some(100),
+            Reading::Unreadable => None,
+        }
+    }
+
+    /// One row of the rail's right column: the label, a hairline bar of what is left (`━` in its colour over a faint
+    /// `─`; anything left shows at least one cell) and the percent; «sin lectura» without a number.
+    fn rail_row(&self, width: usize) -> Line<'static> {
+        let label = Span::styled(pad(&clip(&self.label, 3), 4), Style::new().fg(theme::MUTED));
+        let Some(left) = self.left() else {
+            return spread(vec![label], vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width);
+        };
+        let bar = width.saturating_sub(4 + 5);
+        let filled = ((usize::from(left) * bar + 50) / 100).max(usize::from(left > 0)).min(bar);
+        let colour = rail_colour(left);
+        Line::from(vec![
+            label,
+            Span::styled("━".repeat(filled), Style::new().fg(colour)),
+            Span::styled("─".repeat(bar - filled), Style::new().fg(theme::FAINT)),
+            rail_percent(left, 5),
+        ])
+    }
+}
+
+impl Quota {
+    /// The quotas of the rail's right column (bandeja-riel-orbita S10), `width` cells wide: each provider its icon and
+    /// name, then one row per window (`Battery::rail_row`), a blank row between providers. Money is a number at the
+    /// right of the name (a balance, or what a direct key spent today / this month); a provider with no reading says
+    /// «sin lectura» there. Nothing is invented: what has no number draws no bar.
+    pub(super) fn rail_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if !out.is_empty() {
+                out.push(Line::raw(""));
+            }
+            let who = theme::identity(entry.id);
+            let name = vec![Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)), Span::styled(entry.name, Style::new().fg(theme::NEUTRAL))];
+            match &entry.body {
+                Body::Windows(windows) => {
+                    out.push(Line::from(name));
+                    out.extend(windows.iter().map(|battery| battery.rail_row(width)));
+                }
+                Body::Balance(balance) => out.extend(named(name, vec![Span::styled(balance.text().to_owned(), balance.style())], width)),
+                Body::Spend(spend) => out.extend(named(name, spend.sums(false), width)),
+                Body::Missing { .. } => out.extend(named(name, vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width)),
+            }
+        }
+        out
+    }
+
+    /// The quotas as one line over the chat, for a rail screen without its right column (S14): each provider its icon
+    /// and what is left of each window (`58% · 22%`, the low ones in colour), or its money; providers with no reading
+    /// are left out. At the right of `width` cells, cut from the left when it does not fit.
+    pub(super) fn rail_line(&self, width: usize) -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for entry in &self.entries {
+            let mut said: Vec<Span<'static>> = Vec::new();
+            match &entry.body {
+                Body::Windows(windows) => {
+                    for battery in windows.iter().filter_map(Battery::left) {
+                        if !said.is_empty() {
+                            said.push(Span::styled(" · ", Style::new().fg(theme::FAINT)));
+                        }
+                        said.push(rail_percent(battery, 0));
+                    }
+                }
+                Body::Balance(balance) => said.push(Span::styled(balance.text().to_owned(), Style::new().fg(theme::NEUTRAL))),
+                Body::Spend(spend) => said.extend(spend.sums(false)),
+                Body::Missing { .. } => {}
+            }
+            if said.is_empty() {
+                continue;
+            }
+            if !spans.is_empty() {
+                spans.push(Span::raw("    "));
+            }
+            let who = theme::identity(entry.id);
+            spans.push(Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)));
+            spans.extend(said);
+        }
+        while span_cells(&spans) > width && !spans.is_empty() {
+            spans.remove(0);
+        }
+        Line::from(spans).right_aligned()
+    }
+}

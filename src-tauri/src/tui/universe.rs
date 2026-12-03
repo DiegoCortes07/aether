@@ -26,6 +26,7 @@
 //!
 //! `paint` draws the sky and then the figure, so a caller needs no separate figure step.
 mod figure;
+pub(super) mod orbit;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

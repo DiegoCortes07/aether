@@ -3868,8 +3868,7 @@ the status bar says that is needed to operate (`hud::essentials`): PLAN or EDITA
 (with the stale-build warning) and Engram's when it is not available. Nothing is drawn there while all is well. The
 counts the bar showed (sessions, alerts, unread) are not drawn: the Bandeja and the rail say them. The input box is
 lavender while it takes the text and faint otherwise; under it are the key hints, quiet (the key a little brighter than
-its word, no caps, not clickable, as before). For now the quotas are the quota panel's own rows in the right column, or
-its first row on the line over the chat (T6 draws them as thin bars).
+its word, no caps, not clickable, as before). The right column and the quota line are T6's (below).
 
 **Not yet (later tramos).** The pixel wordmark, the rail's own rows (status mark, brand icon, subagent dots), hover and
 the floating detail (T5). The planet in its orbit and the quotas as bars (T6). The full-screen terminal (T7). The
@@ -3911,3 +3910,26 @@ sheet is not there: the mouse code drops its rect, and its cells are the chat's.
   opens with `0`, as before.
 - «Al pasar» is standing on a row with the keys or a click: the mouse moving over a row does not show it, because the
   TUI does not track mouse movement today.
+
+## Riel · Órbita: the right column (`odd/tasks/bandeja-riel-orbita.md` T6; S10, S14)
+
+**The planet in its orbit (`universe::orbit`).** At the top of the column is a box 28 cells by 13 rows, in half-block
+pixels on the night. A faint ellipse (`orbit::TRACK`, centre 13,12 and half axes 12 and 11 pixels) clears the medium
+planet, which sits inside it without its sparkles. Under it is the row of the planet's ornaments, the same one the
+classic figure draws: `/planet nombre` and `/planet corazón`, both off by default, so the row is blank. Nothing in it
+moves; the agents' moons and their motion are T8's.
+
+**The quotas (`Quota::rail_lines`).** From row 16 of the column, three cells in on each side (22 cells wide):
+- **Providers.** Each provider is its icon and name, with a blank row between providers.
+- **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`)
+  and the percent. Anything left shows at least one cell.
+- **Colours.** What is left is calm, amber under 25 % and ruby under 10 % (`RAIL_LOW`, `RAIL_CRITICAL`, as the
+  prototype says). The percent is quiet while there is enough and bold in its colour when it runs low. The classic
+  quota panel keeps its own marks (amber up to 30 %).
+- **Money and missing readings.** Money (a DeepSeek balance, or what a direct key spent) is a number at the right of
+  the name. A provider without a reading says «sin lectura» there and draws no bar. When that does not fit beside the
+  name, it goes on the row under it.
+
+**Under 120 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
+icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
+left out of that line. It is cut from the left when it does not fit.

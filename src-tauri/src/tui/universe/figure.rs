@@ -151,7 +151,7 @@ pub(super) fn drawn(cols: u16, ornaments: Ornaments) -> Vec<Line<'static>> {
 
 /// The row of words, `cols` wide over the night: the name in the bold lavender of the body and the heart in the ring's
 /// pink, each when its ornament is on, one space between them, centred; blank with neither.
-fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
+pub(super) fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
     let night = Style::new().bg(NIGHT);
     let mut words = Vec::new();
     if ornaments.name {

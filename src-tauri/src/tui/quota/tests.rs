@@ -761,3 +761,43 @@ fn a_spend_row_wears_its_providers_brand_without_changing_how_the_engine_itself_
     assert_eq!(brand("✻ Anthropic API"), Some(theme::identity("claude").color));
     assert_eq!(brand("⬡ OpenAI API"), Some(theme::identity("codex").color));
 }
+
+fn line_text(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// bandeja-riel-orbita S10: «cuotas como barras finas (ámbar < 25 %, rubí < 10 %)». Each window is a row of 22 cells:
+/// its label, a hairline bar of what is left and the percent; a provider without a reading says so and draws no bar.
+#[test]
+fn the_rails_quotas_are_hairline_bars_of_what_is_left_amber_under_25_and_ruby_under_10() {
+    let q = model(
+        &[
+            plan(Agent::Claude, vec![window("5h", Some(300), 42.0, Some(3_600_000)), window("sem", Some(10_080), 78.0, None)]),
+            plan(Agent::Codex, vec![window("5h", Some(300), 95.0, None), window("sem", Some(10_080), 12.0, None)]),
+        ],
+        None,
+    );
+    let lines = q.rail_lines(22);
+    let rows: Vec<String> = lines.iter().map(line_text).collect();
+    assert!(rows.iter().all(|row| row.chars().count() <= 22), "{rows:#?}");
+    let claude = rows.iter().position(|row| row.ends_with("Claude")).expect("Claude's name");
+    assert_eq!(rows[claude + 1], format!("5h  {}{}  58%", "━".repeat(8), "─".repeat(5)), "{rows:#?}");
+    let bar = |row: usize| lines[row].spans.iter().find(|s| s.content.starts_with('━')).map(|s| s.style.fg);
+    let percent = |row: usize| lines[row].spans.last().map(|s| s.style);
+    assert_eq!(bar(claude + 1), Some(Some(theme::CALM)));
+    assert_eq!(bar(claude + 2), Some(Some(theme::AMBER)), "22 % left: amber");
+    assert!(percent(claude + 2).unwrap().add_modifier.contains(Modifier::BOLD));
+    let codex = rows.iter().position(|row| row.ends_with("Codex")).expect("Codex's name");
+    assert_eq!(bar(codex + 1), Some(Some(theme::RUBY)), "5 % left: ruby");
+    assert_eq!(bar(codex + 2), Some(Some(theme::CALM)), "88 % left: calm");
+    assert!(rows[codex + 1].ends_with("   5%") && rows[codex + 1].contains("━─"), "anything left shows a cell: {:?}", rows[codex + 1]);
+    let agy = rows.iter().position(|row| row.ends_with("Antigravity")).expect("Antigravity's name");
+    assert_eq!(rows[agy + 1], format!("{}sin lectura", " ".repeat(11)), "no reading, no bar; under the name when it does not fit beside it: {rows:#?}");
+    // Under 120 columns: one line of numbers, the low ones in colour; providers with nothing to say are left out.
+    let line = q.rail_line(79);
+    let text = line_text(&line);
+    assert!(text.contains("58% · 22%") && text.contains("5% · 88%") && !text.contains("Antigravity") && !text.contains("sin lectura"), "{text}");
+    assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
+    assert!(line.spans.iter().any(|s| s.content == "5%" && s.style.fg == Some(theme::RUBY)));
+    assert!(line_text(&q.rail_line(10)).chars().count() <= 10, "cut to its width");
+}
