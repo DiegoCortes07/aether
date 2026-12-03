@@ -100,9 +100,10 @@ fn every_spawn_error_says_the_cause_and_what_to_do() {
     assert!(say("claude", "bad_launch").contains("no es válido"));
     assert!(say("gentle-shell", "unknown_profile").contains("perfil"));
     let m = say("claude", "program_missing");
-    assert!(m.contains("claude.exe") && m.contains("PATH"), "names the executable it looked for: {m}");
-    assert!(say("agy", "program_missing").contains("agy.exe"));
-    assert!(say("gentle-shell", "program_missing").contains("gentle-shell.cmd"));
+    let (claude, agy, gentle) = if cfg!(windows) { ("claude.exe", "agy.exe", "gentle-shell.cmd") } else { ("claude", "agy", "~/.local/bin") };
+    assert!(m.contains(claude) && m.contains("PATH"), "names the executable it looked for: {m}");
+    assert!(say("agy", "program_missing").contains(agy));
+    assert!(say("gentle-shell", "program_missing").contains(gentle));
     assert!(say("claude", "unavailable").contains("host de terminales"));
     assert!(say("claude", "no_host").contains("host de terminales"));
     let other = say("claude", "spawn_failed");
@@ -130,18 +131,26 @@ fn an_unavailable_program_says_which_executable_was_missing_and_what_is_availabl
     let w = world();
     let reg = Registry::new();
     let err = reg.issue(&raw("term_spawn", "C:\\work\\alpha", "codex"), &w, &[], NOW).unwrap_err();
-    assert!(err.message.contains("Codex") && err.message.contains("codex.exe") && err.message.contains("PATH") && err.message.contains("Claude Code"), "{}", err.message);
+    let codex = if cfg!(windows) { "codex.exe" } else { "codex" };
+    assert!(err.message.contains("Codex") && err.message.contains(codex) && err.message.contains("PATH") && err.message.contains("Claude Code"), "{}", err.message);
     let err = reg.issue(&raw("term_spawn", "C:\\work\\alpha", "shell"), &w, &[], NOW).unwrap_err();
     assert!(err.message.contains("solo puede iniciar agentes"), "{}", err.message);
 }
 
 #[test]
 fn the_executables_named_in_a_refusal_are_the_ones_the_host_looks_for() {
-    for (program, words) in [("claude", "claude.exe"), ("codex", "codex.exe o codex.cmd"), ("opencode", "opencode.exe u opencode.cmd"), ("agy", "agy.exe o agy.cmd")] {
+    #[cfg(windows)]
+    let named = [("claude", "claude.exe"), ("codex", "codex.exe o codex.cmd"), ("opencode", "opencode.exe u opencode.cmd"), ("agy", "agy.exe o agy.cmd")];
+    #[cfg(unix)]
+    let named = [("claude", "claude"), ("codex", "codex"), ("opencode", "opencode"), ("agy", "agy")];
+    for (program, words) in named {
         assert_eq!(launch::executables(program), words);
         assert!(!crate::terminal::protocol::cli_executables(program).is_empty() && crate::terminal::protocol::cli_executables(program).iter().all(|n| words.contains(n)), "{program}");
     }
+    #[cfg(windows)]
     assert!(launch::executables("gentle-shell").starts_with("gentle-shell.cmd"));
+    #[cfg(unix)]
+    assert_eq!(launch::executables("gentle-shell"), "gentle-shell (en el PATH o en ~/.local/bin)");
     assert_eq!(launch::executables("nope"), "su ejecutable");
     assert!(crate::terminal::protocol::cli_executables("nope").is_empty());
 }

@@ -538,9 +538,8 @@ impl Host {
         let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
         #[cfg(windows)]
         let is_remote_drive: &dyn Fn(char) -> bool = &sys::is_remote_drive;
-        // Phase 5 gives Unix its own cwd rules (`protocol::validate_cwd` still expects a drive letter).
         #[cfg(unix)]
-        let is_remote_drive: &dyn Fn(char) -> bool = &|_| false;
+        let is_remote_drive: &dyn Fn(&Path) -> bool = &sys::is_remote_path;
         let cwd = protocol::validate_cwd(cwd_text, is_remote_drive)?;
         // A launch with a profile or a model needs its extension and one-shot handoff on disk before Gentle Shell starts; a
         // failure refuses the launch instead of starting a session that would ignore the profile or run on another model.
@@ -566,7 +565,14 @@ impl Host {
             .take(120)
             .collect();
 
+        // The console's startup files (Bash and Zsh) must exist before the shell reads them; a failure refuses the launch.
+        if program_id == console::PROGRAM_SHELL {
+            console::ensure_shell_files(&env_lookup).map_err(|_| TermError::spawn_failed())?;
+        }
         let mut cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
+        for (key, value) in &program.env {
+            cmd.env(key, value);
+        }
         apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
 
         // Serialize shutdown acceptance with the entire spawn transaction.

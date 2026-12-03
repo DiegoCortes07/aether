@@ -32,10 +32,14 @@ pub fn label(program: &str) -> &str {
 
 /// What the host looks for on this machine (read from `terminal::protocol`'s program table), for the words of a refusal.
 pub fn executables(program: &str) -> String {
+    #[cfg(windows)]
     if program == GENTLE_SHELL { return "gentle-shell.cmd (en %LOCALAPPDATA%\\gentle-shell\\bin)".into(); }
+    #[cfg(unix)]
+    if program == GENTLE_SHELL { return "gentle-shell (en el PATH o en ~/.local/bin)".into(); }
     let names = protocol::cli_executables(program);
     if names.is_empty() { return "su ejecutable".into(); }
-    // Spanish "o" becomes "u" before a word that starts with o ("codex.exe o codex.cmd", "opencode.exe u opencode.cmd").
+    // Spanish "o" becomes "u" before a word that starts with o ("codex.exe o codex.cmd", "opencode.exe u opencode.cmd"; a single
+    // name, as on Unix, needs neither).
     names.iter().enumerate().fold(String::new(), |mut out, (i, name)| {
         if i > 0 { out.push_str(if name.starts_with('o') { " u " } else { " o " }); }
         out.push_str(name);
