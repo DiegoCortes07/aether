@@ -5,6 +5,7 @@ pub(super) enum Outcome {
     Pending,
     Running,
     Passed,
+    Captured(String),
     KeySent,
     Failed(String),
 }
@@ -15,6 +16,7 @@ impl fmt::Display for Outcome {
             Self::Pending => f.write_str("Pending"),
             Self::Running => f.write_str("Running"),
             Self::Passed => f.write_str("Passed"),
+            Self::Captured(name) => write!(f, "Captura: {name}"),
             Self::KeySent => f.write_str("Key sent"),
             Self::Failed(reason) => write!(f, "Failed: {reason}"),
         }

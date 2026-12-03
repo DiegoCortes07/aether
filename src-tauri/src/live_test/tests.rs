@@ -6,6 +6,24 @@ fn tui(steps: serde_json::Value) -> Plan {
 }
 
 #[test]
+fn browser_plan_limits_actions_to_one_approved_origin_and_freezes_fill_selector() {
+    let plan = |action: &str, value: &str, selector: Option<&str>| {
+        let mut step = json!({"label":"Revisar formulario", "action":action, "value":value});
+        if let Some(s) = selector { step["selector"] = s.into(); }
+        serde_json::from_value::<Plan>(json!({"target":"browser","url":"http://localhost:5173/app","steps":[step]})).unwrap()
+    };
+    let fill = plan("fill", "Ana", Some("#nombre"));
+    assert!(fill.validate().is_ok());
+    assert!(fill.description().contains("#nombre") && fill.description().contains("Ana"));
+    assert!(plan("goto", "/perfil", None).validate().is_ok());
+    assert!(plan("goto", "http://127.0.0.1:5173/perfil", None).validate().is_err());
+    assert!(plan("fill", "Ana", None).validate().is_err());
+    assert!(plan("click", "text=Guardar", Some("#otro")).validate().is_err());
+    assert!(plan("screenshot", "../../outside", None).validate().is_err());
+    assert!(plan("html_contains", "Guardar", None).validate().is_err());
+}
+
+#[test]
 fn approval_shows_exact_order_and_values_but_status_does_not_echo_values() {
     let plan = tui(json!([
         {"label":"Observe base", "action":"expect", "value":"exact secret-free text"},

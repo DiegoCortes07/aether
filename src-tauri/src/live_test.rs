@@ -1,6 +1,7 @@
 //! One operator-approved local visual test at a time. The worker owns all input; spectators only read snapshots.
 
 mod engine;
+mod headed;
 mod pty;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,7 @@ const MAX_URL: usize = 512;
 enum Target {
     Tui,
     Web,
+    Browser,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -33,6 +35,12 @@ enum Action {
     Expect,
     Press,
     HtmlContains,
+    Goto,
+    Click,
+    Fill,
+    ExpectText,
+    Screenshot,
+    Interact,
 }
 
 impl Action {
@@ -41,6 +49,12 @@ impl Action {
             Self::Expect => "expect",
             Self::Press => "press",
             Self::HtmlContains => "html_contains",
+            Self::Goto => "goto",
+            Self::Click => "click",
+            Self::Fill => "fill",
+            Self::ExpectText => "expect_text",
+            Self::Screenshot => "screenshot",
+            Self::Interact => "interact",
         }
     }
 }
@@ -51,6 +65,12 @@ struct Step {
     label: String,
     action: Action,
     value: String,
+    #[serde(
+        default,
+        deserialize_with = "present_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    selector: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -97,13 +117,17 @@ impl Plan {
             Target::Tui if self.url.is_some() => {
                 return Err("A TUI test cannot specify a URL.".into())
             }
-            Target::Web => {
+            Target::Web | Target::Browser => {
                 let url = self
                     .url
                     .as_deref()
                     .filter(|url| valid_text(url, MAX_URL))
                     .ok_or("A web test needs a valid local URL.")?;
-                web::validate_url(url)?;
+                if matches!(self.target, Target::Browser) {
+                    headed::validate_goto(url, url)?;
+                } else {
+                    web::validate_url(url)?;
+                }
             }
             Target::Tui => {}
         }
@@ -112,7 +136,27 @@ impl Plan {
             if !valid_text(&step.label, MAX_LABEL) || !valid_text(&step.value, MAX_VALUE) {
                 return Err(format!("Live test step {n} needs a label and value within the text limits, with no control characters."));
             }
+            if step.selector.is_some() != matches!(step.action, Action::Fill)
+                || step
+                    .selector
+                    .as_ref()
+                    .is_some_and(|s| !valid_text(s, MAX_VALUE))
+            {
+                return Err(format!(
+                    "El paso {n} solo admite selector (obligatorio) para fill."
+                ));
+            }
             match (self.target, step.action) {
+                (Target::Browser, Action::Goto) => {
+                    headed::validate_goto(self.url.as_deref().unwrap_or_default(), &step.value)?
+                }
+                (Target::Browser, Action::Click | Action::Fill | Action::ExpectText) => {}
+                (Target::Browser, Action::Screenshot) if step.value == "local" => {}
+                (Target::Browser, Action::Interact)
+                    if step
+                        .value
+                        .parse::<u8>()
+                        .is_ok_and(|s| (1..=60).contains(&s) && s.to_string() == step.value) => {}
                 (Target::Tui, Action::Expect) | (Target::Web, Action::HtmlContains) => {}
                 (Target::Tui, Action::Press) if pty::key(&step.value).is_some() => {}
                 (Target::Tui, Action::Press) => {
@@ -131,12 +175,18 @@ impl Plan {
     pub(crate) fn description(&self) -> String {
         let mut text = match self.target {
             Target::Tui => "Isolated Aether TUI (tui)".into(),
+            Target::Browser => format!(
+                "Navegador visible (Playwright): abrir {}",
+                self.url.as_deref().unwrap_or_default()
+            ),
             Target::Web => format!(
                 "Local web (web): {}",
                 self.url.as_deref().unwrap_or_default()
             ),
         };
-        if let Some(objective) = &self.objective { let _ = write!(text, "\nObjetivo: {objective}"); }
+        if let Some(objective) = &self.objective {
+            let _ = write!(text, "\nObjetivo: {objective}");
+        }
         for (index, step) in self.steps.iter().enumerate() {
             let _ = write!(
                 text,
@@ -146,6 +196,9 @@ impl Plan {
                 step.action.name(),
                 step.value
             );
+            if let Some(selector) = &step.selector {
+                let _ = write!(text, " · selector {selector:?}");
+            }
         }
         text
     }
@@ -190,6 +243,7 @@ impl Run {
             match self.plan.target {
                 Target::Tui => "Isolated Aether TUI",
                 Target::Web => "Local web",
+                Target::Browser => "Navegador visible",
             }
         );
         if self.running {
@@ -205,7 +259,7 @@ impl Run {
                 "Finished: {} passed, {} keys sent, {} failed",
                 self.states
                     .iter()
-                    .filter(|state| **state == Outcome::Passed)
+                    .filter(|state| matches!(state, Outcome::Passed | Outcome::Captured(_)))
                     .count(),
                 self.states
                     .iter()
@@ -217,9 +271,15 @@ impl Run {
                     .count(),
             );
         }
-        if self.id > 0 { let _ = write!(text, " · #{}", self.id); }
-        if self.journal_error { text.push_str("\nAviso: no se pudo guardar toda la bitácora."); }
-        for note in self.notes.iter().rev() { let _ = write!(text, "\n{note}"); }
+        if self.id > 0 {
+            let _ = write!(text, " · #{}", self.id);
+        }
+        if self.journal_error {
+            text.push_str("\nAviso: no se pudo guardar toda la bitácora.");
+        }
+        for note in self.notes.iter().rev() {
+            let _ = write!(text, "\n{note}");
+        }
         for (index, (step, state)) in self.plan.steps.iter().zip(&self.states).enumerate() {
             let _ = write!(
                 text,
@@ -239,28 +299,45 @@ fn slot() -> MutexGuard<'static, Option<Run>> {
     RUN.lock().unwrap_or_else(|locked| locked.into_inner())
 }
 
-pub(crate) fn current_id() -> Option<i64> { slot().as_ref().map(|run| run.id) }
+pub(crate) fn current_id() -> Option<i64> {
+    slot().as_ref().map(|run| run.id)
+}
 
 /// Caller has already resolved an exact run; never redirect its note to a replacement run.
 pub(crate) fn record_note(memory: &Memory, id: i64, text: &str) -> Result<String, String> {
     let note = memory.live_run_note(id, text)?;
-    let step = note.step.map_or(String::new(), |i| format!(" · paso {}", i + 1));
+    let step = note
+        .step
+        .map_or(String::new(), |i| format!(" · paso {}", i + 1));
     let line = format!("Nota{step}: {}", note.text);
-    if let Some(run) = slot().as_mut().filter(|r| r.id == id && std::ptr::eq(r.owner.as_ptr(), memory)) {
+    if let Some(run) = slot()
+        .as_mut()
+        .filter(|r| r.id == id && std::ptr::eq(r.owner.as_ptr(), memory))
+    {
         run.notes.push(line);
     }
     Ok(format!("Nota guardada en la prueba #{id}{step}."))
 }
 
 pub(crate) fn active_summary(memory: &Memory, id: i64) -> Option<String> {
-    slot().as_ref().filter(|run| run.id == id && std::ptr::eq(run.owner.as_ptr(), memory)).map(Run::summary)
+    slot()
+        .as_ref()
+        .filter(|run| run.id == id && std::ptr::eq(run.owner.as_ptr(), memory))
+        .map(Run::summary)
 }
 
 pub(crate) fn snapshot() -> Option<Snapshot> {
     let (summary, screen, url) = {
         let slot = slot();
         let run = slot.as_ref()?;
-        (run.summary(), run.screen.clone(), run.plan.url.clone())
+        (
+            run.summary(),
+            run.screen.clone(),
+            run.plan
+                .url
+                .clone()
+                .filter(|_| matches!(run.plan.target, Target::Web)),
+        )
     };
     Some(Snapshot {
         summary,
@@ -277,9 +354,21 @@ pub(crate) fn start(plan: Plan, memory: Arc<Memory>) -> Result<(), String> {
     if slot().as_ref().is_some_and(|run| run.running) {
         return Err("A live test is already running.".into());
     }
-    let target = match plan.target { Target::Tui => "tui", Target::Web => "web" };
-    let labels = plan.steps.iter().map(|s| (s.label.as_str(), s.action.name())).collect::<Vec<_>>();
-    let id = memory.live_run_start(plan.objective.as_deref().unwrap_or(&plan.steps[0].label), target, &labels)?;
+    let target = match plan.target {
+        Target::Tui => "tui",
+        Target::Web => "web",
+        Target::Browser => "browser",
+    };
+    let labels = plan
+        .steps
+        .iter()
+        .map(|s| (s.label.as_str(), s.action.name()))
+        .collect::<Vec<_>>();
+    let id = memory.live_run_start(
+        plan.objective.as_deref().unwrap_or(&plan.steps[0].label),
+        target,
+        &labels,
+    )?;
     let mut run = Run::new(plan.clone());
     run.id = id;
     run.owner = Arc::downgrade(&memory);
@@ -291,7 +380,9 @@ pub(crate) fn start(plan: Plan, memory: Arc<Memory>) -> Result<(), String> {
         .spawn(move || {
             // A setup or adapter crash must not leave the process-wide run slot permanently busy.
             let db = worker_memory.clone();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || execute(plan, screen, &db, id)));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                execute(plan, screen, &db, id)
+            }));
             let finish_failed = worker_memory.live_run_finish(id).is_err();
             let mut slot = self::slot();
             if let Some(run) = slot.as_mut() {
@@ -315,11 +406,36 @@ pub(crate) fn start(plan: Plan, memory: Arc<Memory>) -> Result<(), String> {
 fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i64) {
     let mut tui = screen.map(|screen| pty::Target::open(screen).and_then(pty::Target::ready));
     let url = plan.url.as_deref();
+    let mut browser = matches!(plan.target, Target::Browser).then(|| {
+        let data = memory
+            .live_data_dir()
+            .ok_or("No se encontró la carpeta local de Aether. Ofrece el modo HTTP básico.")?;
+        headed::Browser::open(url.unwrap_or_default(), &data)
+    });
 
     engine::run(
         &plan.steps,
         |step| {
             let outcome = match step.action {
+                Action::Goto
+                | Action::Click
+                | Action::Fill
+                | Action::ExpectText
+                | Action::Screenshot
+                | Action::Interact => match browser.as_mut() {
+                    Some(Ok(b)) => b
+                        .step(step.action.name(), &step.value, step.selector.as_deref())
+                        .map(|()| {
+                            if matches!(step.action, Action::Screenshot) {
+                                if let Some(name) = b.last_capture_name() {
+                                    return Outcome::Captured(name.into());
+                                }
+                            }
+                            Outcome::Passed
+                        }),
+                    Some(Err(why)) => Err(why.clone()),
+                    None => Err("Navegador no disponible.".into()),
+                },
                 Action::HtmlContains => {
                     web::check_text(url.unwrap_or_default(), &step.value).map(|()| Outcome::Passed)
                 }
@@ -327,7 +443,7 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
                     Some(Ok(tui)) => match step.action {
                         Action::Expect => tui.expect(&step.value).map(|()| Outcome::Passed),
                         Action::Press => tui.press(&step.value).map(|()| Outcome::KeySent),
-                        Action::HtmlContains => unreachable!(),
+                        _ => unreachable!(),
                     }
                     .map_err(str::to_owned),
                     Some(Err(reason)) => Err((*reason).to_owned()),
@@ -336,7 +452,7 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
             };
             outcome.unwrap_or_else(|reason| {
                 // Adapters supply diagnostic reasons, not response or screen content.
-                let bounded = reason.chars().filter(|&c| safe_char(c)).take(100).collect();
+                let bounded = reason.chars().filter(|&c| safe_char(c)).take(256).collect();
                 Outcome::Failed(bounded)
             })
         },
@@ -344,6 +460,7 @@ fn execute(plan: Plan, screen: Option<Arc<pty::Screen>>, memory: &Memory, id: i6
             let outcome = match &state {
                 Outcome::Running => LiveStepOutcome::Running,
                 Outcome::Passed => LiveStepOutcome::Passed,
+                Outcome::Captured(name) => LiveStepOutcome::Captured(name),
                 Outcome::KeySent => LiveStepOutcome::KeySent,
                 Outcome::Failed(reason) => LiveStepOutcome::Failed(reason),
                 Outcome::Pending => return,
