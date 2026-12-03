@@ -6,7 +6,7 @@ pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call for requested public research; Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
 pub(super) const DESTINATION: &str = "https://api.tavily.com/search";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
-const INVALID_QUERY: &str = "Envía solo un tema público breve, sin URL, datos locales ni credenciales.";
+const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
 const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 const NO_SUMMARY: &str = "Tavily respondió, pero no pude resumir la evidencia.";
 
@@ -18,14 +18,9 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 pub(super) fn topic(user: &str) -> Option<&str> {
     let (verb, rest) = user.split_once(char::is_whitespace)?;
     let rest = rest.trim();
+    if local_or_mixed(rest) { return None; }
     let prefix = match verb.to_lowercase().as_str() {
-        "investiga" => {
-            let lower = rest.to_lowercase();
-            if ["este repositorio", "este proyecto", "mi proyecto", "la misión", "el agente", "mi archivo"]
-                .iter().any(|fragment| lower.contains(fragment))
-            { return None; }
-            Some("sobre ")
-        }
+        "investiga" => Some("sobre "),
         "research" => Some("about "),
         "busca" => {
             if rest.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("en internet ")) { Some("en internet ") }
@@ -44,8 +39,59 @@ pub(super) fn is_intent(call: &Call) -> bool {
 }
 
 pub(super) fn intent_topic(request: &str) -> &str {
-    // Keep a contiguous slice of the current request, never a generated paraphrase.
-    request.trim().trim_matches(['¿', '?', '¡', '!']).trim()
+    // Check the original before stripping anything: a wrapper cannot hide a second task.
+    if local_or_mixed(request) { return ""; }
+    let text = request.trim().trim_matches(['¿', '?', '¡', '!']).trim();
+    if let Some(query) = topic(text) { return query; }
+    // Keep a contiguous slice, never a generated paraphrase. Unrecognized wrappers or
+    // statements may contain unrelated context; ask for a standalone topic instead.
+    const WRAPPERS: &[&str] = &[
+        "por favor puedes averiguar ", "puedes averiguar ", "podrías averiguar ",
+        "puedes investigar ", "podrías investigar ", "puedes buscar ", "podrías buscar ",
+        "can you find out ", "could you find out ", "can you research ", "could you research ",
+        "please find out ", "please research ",
+    ];
+    for prefix in WRAPPERS {
+        if let Some(query) = strip_prefix_folded(text, prefix) {
+            return ["sobre ", "about "].iter().find_map(|prefix| strip_prefix_folded(query, prefix)).unwrap_or(query);
+        }
+    }
+    const QUESTIONS: &[&str] = &["qué ", "cuál ", "cuáles ", "cuándo ", "cómo ", "dónde ", "por qué ",
+        "what ", "which ", "when ", "how ", "where ", "why "];
+    if request.ends_with('?') && QUESTIONS.iter().any(|prefix| strip_prefix_folded(text, prefix).is_some()) {
+        text
+    } else {
+        ""
+    }
+}
+
+fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut end = 0;
+    for (a, b) in text.chars().zip(prefix.chars()) {
+        if !a.to_lowercase().eq(b.to_lowercase()) { return None; }
+        end += a.len_utf8();
+    }
+    if text[..end].chars().count() != prefix.chars().count() { return None; }
+    Some(text[end..].trim())
+}
+
+/// Conservative signals, not a confidentiality classifier. Do not split a mixed request and
+/// guess which clause was public; both routes must see a single standalone public topic.
+fn local_or_mixed(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    const PRIVATE: &[&str] = &["mi", "mis", "mío", "mía", "tu", "tus", "su", "sus", "nuestro", "nuestra", "nuestros", "nuestras",
+        "vuestro", "vuestra", "vuestros", "vuestras", "my", "mine", "our", "ours", "your", "yours", "his", "her", "their", "theirs", "its"];
+    const CLAUSE: &[&str] = &["y", "and", "luego", "después", "entonces", "también", "además", "pero", "aunque",
+        "then", "afterwards", "also", "but", "however", "separately"];
+    if words.iter().any(|word| PRIVATE.contains(word) || CLAUSE.contains(word)) { return true; }
+    let words = words.join(" ");
+    if ["este repositorio", "este proyecto", "la misión", "el agente", "this repository", "this project", "the local file"]
+        .iter().any(|fragment| words.contains(fragment)) { return true; }
+    let body = text.trim().trim_matches(['¿', '?', '¡', '!', '.']);
+    body.contains(['\n', '\r', ';', ',', '¿', '?', '¡', '!'])
+        || body.match_indices(':').any(|(at, _)| !body[at..].starts_with("://"))
+        || body.as_bytes().windows(2).any(|pair| pair[0] == b'.' && pair[1].is_ascii_whitespace())
 }
 
 pub(super) fn explicit_yes(user: &str) -> bool {
@@ -58,10 +104,7 @@ pub(super) fn validate_query(query: &str) -> Result<(), String> {
     let subject = lower.trim_end_matches(['.', '?', '!']).trim_end();
     let lacks_topic = ["esto", "eso", "aquello", "lo anterior", "this", "that", "the above", "it"]
         .iter().any(|&word| subject == word || subject.strip_suffix(word).is_some_and(|head| head.ends_with(' ')));
-    let local = ["este repositorio", "este proyecto", "mi proyecto", "la misión", "el agente", "mi archivo",
-        "nuestro repositorio", "nuestro proyecto", "our code", "my file", "the local file"]
-        .iter().any(|fragment| lower.contains(fragment));
-    if lacks_topic || local || crate::web_research::validate_query(query).is_err()
+    if lacks_topic || local_or_mixed(query) || crate::web_research::validate_query(query).is_err()
         || clean(query, query.len()) != query
         || query.contains(['«', '»', '[', ']', '*', '_', '~', '@', '#'])
     {
