@@ -1,4 +1,0 @@
-
-thread 'actual_default_footer_after_prompt_must_not_drop_task' (39076) panicked at readiness.rs:92:289:
-S1: default provider footer follows an input-ready editor; terminal last line is not the input prompt
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

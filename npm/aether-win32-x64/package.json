@@ -2,6 +2,7 @@
   "name": "@diegocortes07/aether-win32-x64",
   "version": "1.0.1",
   "description": "Binarios de Aether para Windows x64",
+  "author": "Diego Cortés (https://github.com/DiegoCortes07)",
   "os": [
     "win32"
   ],
