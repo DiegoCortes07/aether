@@ -1,6 +1,6 @@
 {
   "name": "@diegocortes07/aether-win32-x64",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Binarios de Aether para Windows x64",
   "os": [
     "win32"

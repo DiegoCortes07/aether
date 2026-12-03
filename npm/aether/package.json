@@ -1,6 +1,6 @@
 {
   "name": "@diegocortes07/aether",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Aether: centro de mando en terminal para agentes de programación con IA (Windows x64 y Linux x64)",
   "bin": {
     "aether": "bin/aether.js"
@@ -11,8 +11,8 @@
     "assets/claude-code-hooks.json"
   ],
   "optionalDependencies": {
-    "@diegocortes07/aether-linux-x64": "1.0.0",
-    "@diegocortes07/aether-win32-x64": "1.0.0"
+    "@diegocortes07/aether-linux-x64": "1.0.1",
+    "@diegocortes07/aether-win32-x64": "1.0.1"
   },
   "engines": {
     "node": ">=18"

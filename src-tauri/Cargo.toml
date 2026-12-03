@@ -1,6 +1,6 @@
 [package]
 name = "agent-radar"
-version = "1.0.0"
+version = "1.0.1"
 description = "Real-time terminal view of AI coding agent activity"
 edition = "2021"
 # More than one binary exists (aether-observer, agent-radar-history); `cargo run` starts the terminal client.

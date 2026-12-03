@@ -1,6 +1,6 @@
 {
   "name": "aether",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA (Claude Code, OpenAI Codex, OpenCode, Antigravity CLI y Gentle Shell)",
   "main": "index.js",
   "directories": {
