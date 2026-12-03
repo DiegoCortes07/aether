@@ -106,6 +106,24 @@ fn a_relative_or_empty_path_entry_never_supplies_a_tool() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_relative_path_entry_that_really_reaches_a_folder_with_the_tool_is_still_ignored() {
+    let dir = scratch("rel-real");
+    let tool = file(&dir, "xclip", 0o755);
+    // From the current folder, enough `..` to reach the root and then the scratch folder: it does exist and does hold the tool.
+    let depth = std::env::current_dir().unwrap().components().count() - 1;
+    let mut relative: PathBuf = std::iter::repeat("..").take(depth).collect();
+    relative.extend(dir.components().skip(1));
+    assert!(!relative.is_absolute());
+    assert!(std::fs::metadata(relative.join("xclip")).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0), "the relative entry reaches an executable xclip");
+    let path = std::env::join_paths([&relative]).unwrap();
+    assert_eq!(find_on_path("xclip", Some(&path)), None, "a relative entry never supplies a tool");
+    // The control: the same folder spelled absolutely supplies it.
+    let absolute = std::env::join_paths([&dir]).unwrap();
+    assert_eq!(find_on_path("xclip", Some(&absolute)), Some(tool));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // ---------- set: the tool, then OSC 52 ----------
 
 /// A runner that records every call and answers from a script.
@@ -315,7 +333,7 @@ fn the_real_write_kills_only_the_process_it_started_on_a_timeout() {
     // A tool that never reads and never exits, with a child of its own in the same group.
     let call = shell(format!("(sleep 30 & echo $! > {}; wait)", pid.display()));
     let started = Instant::now();
-    let error = System { timeout: Duration::from_millis(400) }.write(&call, b"x").unwrap_err();
+    let error = System { timeout: Duration::from_millis(400), ..System::default() }.write(&call, b"x").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     let child: u32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
@@ -338,5 +356,49 @@ fn the_real_read_returns_the_output_and_maps_a_failing_exit_and_a_timeout() {
     assert_eq!(system.read(&shell("printf 'abc'".to_owned()), 1024), Ok(b"abc".to_vec()));
     assert_eq!(system.read(&shell("exit 1".to_owned()), 1024), Err(Failure::Exit));
     assert_eq!(system.read(&shell("head -c 5000 /dev/zero".to_owned()), 100), Err(Failure::Oversize));
-    assert_eq!(System { timeout: Duration::from_millis(300) }.read(&shell("sleep 20".to_owned()), 100), Err(Failure::Timeout));
+    assert_eq!(System { timeout: Duration::from_millis(300), ..System::default() }.read(&shell("sleep 20".to_owned()), 100), Err(Failure::Timeout));
+}
+
+// ---------- the tools never see the API keys of the assistant ----------
+
+const KEYS: [&str; 3] = ["DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+const KEPT: [&str; 6] = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "HOME", "PATH"];
+
+/// A runner whose command starts with the keys and the session variables set, as if the process had them.
+fn with_secrets() -> System {
+    System {
+        inherited: vec![
+            ("DEEPSEEK_API_KEY", "sk-deepseek-fixture"), ("ANTHROPIC_API_KEY", "sk-ant-fixture"), ("OPENAI_API_KEY", "sk-openai-fixture"),
+            ("WAYLAND_DISPLAY", "wayland-fixture"), ("DISPLAY", ":99"), ("XDG_RUNTIME_DIR", "/run/user/fixture"),
+            ("XAUTHORITY", "/tmp/xauth-fixture"), ("HOME", "/home/fixture"), ("PATH", "/usr/bin:/bin"),
+        ],
+        ..System::default()
+    }
+}
+
+fn assert_session_kept_and_keys_gone(env: &str, who: &str) {
+    for key in KEYS {
+        assert!(!env.contains(key), "{who}: {key} reached the tool");
+    }
+    for name in KEPT {
+        assert!(env.lines().any(|line| line.starts_with(&format!("{name}="))), "{who}: {name} must still reach the tool: {env}");
+    }
+    for secret in ["sk-deepseek-fixture", "sk-ant-fixture", "sk-openai-fixture"] {
+        assert!(!env.contains(secret), "{who}: a key value reached the tool");
+    }
+}
+
+#[test]
+fn the_reader_runs_without_the_api_keys_and_keeps_the_session_variables() {
+    let out = with_secrets().read(&shell("env".to_owned()), 64 * 1024).unwrap();
+    assert_session_kept_and_keys_gone(&String::from_utf8(out).unwrap(), "reader");
+}
+
+#[test]
+fn the_writer_runs_without_the_api_keys_and_keeps_the_session_variables() {
+    let dir = scratch("env-write");
+    let seen = dir.join("env");
+    with_secrets().write(&shell(format!("cat >/dev/null; env > {}", seen.display())), b"x").unwrap();
+    assert_session_kept_and_keys_gone(&std::fs::read_to_string(&seen).unwrap(), "writer");
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -79,6 +79,9 @@ pub(super) fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> 
     })
 }
 
+/// The assistant's keys: a clipboard tool has no use for them, so no tool inherits them.
+const SECRET_ENV: [&str; 3] = ["DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+
 /// One run of a tool: its absolute path and its exact arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Call {
@@ -131,18 +134,40 @@ pub(super) trait Runner {
 
 pub(super) struct System {
     pub(super) timeout: Duration,
+    /// Variables a test puts on the tool's command before the secrets are taken out, so the process environment of the
+    /// parallel tests is never touched.
+    #[cfg(test)]
+    pub(super) inherited: Vec<(&'static str, &'static str)>,
 }
 
 impl Default for System {
     fn default() -> Self {
-        Self { timeout: TOOL_TIMEOUT }
+        Self {
+            timeout: TOOL_TIMEOUT,
+            #[cfg(test)]
+            inherited: Vec::new(),
+        }
+    }
+}
+
+impl System {
+    /// The command of one tool run: the environment of the process, so `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`,
+    /// `XAUTHORITY`, `HOME` and `PATH` reach it, without the assistant's keys.
+    fn command(&self, call: &Call) -> Command {
+        let mut command = Command::new(&call.program);
+        command.args(call.args);
+        #[cfg(test)]
+        command.envs(self.inherited.iter().copied());
+        for key in SECRET_ENV {
+            command.env_remove(key);
+        }
+        command
     }
 }
 
 impl Runner for System {
     fn read(&self, call: &Call, cap: usize) -> Result<Vec<u8>, Failure> {
-        let mut command = Command::new(&call.program);
-        command.args(call.args);
+        let command = self.command(call);
         crate::opencode_process::run(command, &AtomicBool::new(false), self.timeout, cap)
     }
 
@@ -150,8 +175,7 @@ impl Runner for System {
         use std::os::unix::process::CommandExt;
         // Its own group, so a terminal signal aimed at the TUI does not reach the process that owns the selection; the
         // group is never signalled. stdout and stderr are null: the background process must not hold a pipe of ours.
-        let mut child = Command::new(&call.program)
-            .args(call.args)
+        let mut child = self.command(call)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
