@@ -39,7 +39,9 @@ impl Aether {
             let item = note
                 .step
                 .map_or(String::new(), |i| format!(" del paso {}", i + 1));
-            fields.push(format!("Nota{item}: «{}».", note.text));
+            // Preserve the original in history, but never turn a note's line break into
+            // a second terminal submission or a new heading in a correction brief.
+            fields.push(format!("Nota{item}: «{}».", note.text.replace('\n', " ")));
         }
         if fields.len() == 1 {
             return Err("No hay pasos fallidos ni notas en esta prueba.".into());

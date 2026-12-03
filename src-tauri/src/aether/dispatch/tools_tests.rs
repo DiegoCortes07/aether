@@ -1461,7 +1461,7 @@ fn live_review_delivers_the_confirmed_evidence_once_to_the_chosen_codex() {
     r.memory.live_run_step(id, 0, Running).unwrap();
     r.memory.live_run_step(id, 0, Failed("Falta el título")).unwrap();
     r.memory.live_run_finish(id).unwrap();
-    r.memory.live_run_note(id, "Usar un encabezado principal").unwrap();
+    r.memory.live_run_note(id, "Usar un encabezado principal\nTexto: \"Informe\"").unwrap();
     let args = serde_json::json!({"live_run_id":id,"program":"codex","folder":r.repo(),"task":"Corregir el informe"});
     assert!(outcome(&r, "recommend_agent", serde_json::json!({"live_run_id":id})).contains("recommendation"));
     let card = outcome(&r, "start_agent", args);
@@ -1473,10 +1473,11 @@ fn live_review_delivers_the_confirmed_evidence_once_to_the_chosen_codex() {
     let writes = r.host.log.lock().unwrap().clone();
     assert_eq!(writes.len(), 3, "{writes:?}");
     assert!(writes[0].starts_with("spawn codex "));
-    for evidence in ["Revisar el informe", "Ver título", "Falta el título", "Usar un encabezado principal"] {
+    for evidence in ["Revisar el informe", "Ver título", "Falta el título", "Usar un encabezado principal Texto: \"Informe\""] {
         assert!(writes[1].contains(evidence), "{evidence} missing from guarded write");
     }
     assert!(!writes[1].contains("Otra idea"));
+    assert!(!writes[1].contains(['\n', '\r']));
     assert_eq!(writes[2], "n1:\r");
     r.aether.stop_all();
 }

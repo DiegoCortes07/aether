@@ -148,10 +148,11 @@ impl LiveRun {
         if !self.notes.is_empty() {
             out.push_str("\nUser notes:");
             for note in &self.notes {
+                let body = note.text.replace('\n', "\n  ");
                 if let Some(index) = note.step {
-                    let _ = write!(out, "\n- Step {}: {}", index + 1, note.text);
+                    let _ = write!(out, "\n- Step {}: {}", index + 1, body);
                 } else {
-                    let _ = write!(out, "\n- Run: {}", note.text);
+                    let _ = write!(out, "\n- Run: {}", body);
                 }
             }
         }
@@ -181,6 +182,10 @@ fn live_journal_error(_: rusqlite::Error) -> String {
 }
 
 fn live_journal_text(raw: &str, max: usize) -> String {
+    agent_digest::finish_redacted(&redact_journal_field(raw), max)
+}
+
+fn redact_journal_field(raw: &str) -> String {
     // URL queries and fragments are not necessary for identifying a checked page and can contain
     // opaque credentials without a recognizable key name. Do this before generic redaction and
     // before truncation, while the original URLs and any multiline private keys are still intact.
@@ -208,7 +213,24 @@ fn live_journal_text(raw: &str, max: usize) -> String {
         ],
         "",
     );
-    agent_digest::finish_redacted(&agent_digest::store_redact(&visible), max)
+    agent_digest::store_redact(&visible)
+}
+
+/// Notes are the user's words, not compact action labels. Redact the complete string first
+/// (including multiline secrets), then preserve printable text and ordinary line breaks.
+fn live_note_text(raw: &str) -> String {
+    let redacted = redact_journal_field(raw).replace("\r\n", "\n");
+    let mut text: String = redacted
+        .chars()
+        .map(|c| if c != '\n' && c.is_control() { ' ' } else { c })
+        .take(LIVE_NOTE_CHARS + 1)
+        .collect();
+    if text.chars().count() > LIVE_NOTE_CHARS {
+        text.pop();
+        text.pop();
+        text.push('…');
+    }
+    text
 }
 
 fn live_header_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<LiveRunHeader> {
@@ -401,8 +423,8 @@ impl Memory {
                 "Live test notes are limited to {LIVE_NOTE_CHARS} characters."
             ));
         }
-        let text = live_journal_text(raw, LIVE_NOTE_CHARS);
-        if text.is_empty() {
+        let text = live_note_text(raw);
+        if text.trim().is_empty() {
             return Err("Live test note is empty.".into());
         }
         self.live_journal_write(|tx| {

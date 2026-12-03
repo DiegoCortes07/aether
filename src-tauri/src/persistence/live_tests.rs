@@ -112,6 +112,28 @@ fn journals_independent_runs_with_ordered_outcomes_and_current_step_notes_after_
 }
 
 #[test]
+fn live_journal_preserves_user_punctuation_and_line_breaks_after_reopen() {
+    let path = std::env::temp_dir().join(format!("live-note-{}.db", uuid::Uuid::new_v4()));
+    let quoted = "🧪 Cambiar \"Buscar\" por 'Filtrar'.\nSegunda línea.";
+    let id = {
+        let memory = Memory::open(&path).unwrap();
+        let id = memory
+            .live_run_start("Revisar", "document", &[("Leer", "review")])
+            .unwrap();
+        let note = memory.live_run_note(id, quoted).unwrap();
+        assert_eq!(note.step, None);
+        id
+    };
+    let stored = Memory::open(&path)
+        .unwrap()
+        .live_run(Some(id))
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(stored.notes[0].text, quoted);
+}
+
+#[test]
 fn live_journal_redacts_before_storage_and_refuses_notes_past_the_bound() {
     let memory = Memory::open_in_memory().unwrap();
     assert!(memory.live_data_dir().is_none());
