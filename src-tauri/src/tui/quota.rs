@@ -791,7 +791,7 @@ fn js_round(x: f64) -> f64 {
 }
 
 /// Time left until a reset: minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
-fn fmt_in(ms: u64) -> String {
+pub(super) fn fmt_in(ms: u64) -> String {
     let m = js_round(ms as f64 / 60_000.0) as u64;
     if m < 60 {
         return format!("{m}m");
@@ -806,7 +806,7 @@ fn fmt_in(ms: u64) -> String {
 /// The short label of a window: "Sem" for the week, else its time after its cleaned group. The group
 /// clean-up is done word by word: drop a leading `Gemini <version> `, drop the
 /// words model/models, `and` becomes `+`, spaces around `+` go.
-fn window_label(w: &UsageWindow) -> String {
+pub(super) fn window_label(w: &UsageWindow) -> String {
     if w.window_mins == Some(10_080) {
         return "Sem".to_string();
     }

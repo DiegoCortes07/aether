@@ -14,7 +14,7 @@ use super::hud::hud_model;
 use super::keys::{Action, Focus, Modal, Pane, State, Win};
 use super::provider::Picker;
 use super::radar::Coverage;
-use super::{chatting, detail_size, render_board_chat, Board, Mirror};
+use super::{chatting, detail_size, inbox, render_board_chat, Board, Mirror};
 use crate::aether::AetherEvent;
 use crate::model::{Agent, AgentEvent, Kind, Status};
 use ratatui::layout::Rect;
@@ -313,6 +313,39 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: Panel, prepar
     html(terminal.backend().buffer())
 }
 
+/// The Bandeja (bandeja S1) open over the sample board, `moves` times `j` from its first item: the fleet's permission
+/// (Codex) and error (agy), an AETHER question, a mission's ready branch and the two quota windows that run low. With
+/// `empty`, nothing waits.
+fn inbox_scene(w: u16, h: u16, moves: usize, empty: bool) -> String {
+    use crate::aether::dispatch::tools::{MissionNote, MissionOutcome, Ready};
+    let mut board = Board::default();
+    let hud = hud_model("Observador conectado", &usage(), None, NOW);
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
+    let ready = Ready { base: "main".into(), ahead: 3, behind: 0, files: vec!["src/search.ts".into(), "src/search.test.ts".into(), "src/normalize.ts".into()] };
+    let missions = [MissionNote { id: "m1".into(), slug: "busqueda-sin-tildes".into(), label: "DeepSeek".into(), branch: "aether/busqueda-sin-tildes-3f2a1c".into(), folder: "C:/work/voybus-busqueda".into(), hosted: String::new(), settled_ms: NOW - 8 * MIN, outcome: MissionOutcome::Ready(ready) }];
+    let question = inbox::Asked { title: "Borrar la rama feat/old".into(), what: "git branch -D feat/old en C:/work/voybus".into(), danger: false, asked_at: NOW - MIN, expires_at: NOW + 45_000 };
+    let items = if empty {
+        Vec::new()
+    } else {
+        inbox::items(&inbox::Sources { rows: &board.rows, events: &board.events, hosted: &board.hosted, question: Some(question), missions: &missions, lows: hud.lows() })
+    };
+    board.inbox.open(items.clone());
+    for _ in 0..moves {
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.apply(inbox::Tray::Move(1), &entries);
+    }
+    let entries = board.inbox.entries(items);
+    let panel = chat();
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| {
+            render_board_chat(f, &State::default(), Some(&hud), board.content(), &Picker::default(), Some(&panel));
+            inbox::render(f, &board.inbox, &entries, None, NOW);
+        })
+        .unwrap();
+    html(terminal.backend().buffer())
+}
+
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
@@ -349,6 +382,14 @@ fn write_the_preview_page() {
         ("140×44 · detalle · Mensaje con formato", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Message)])),
         ("100×32 · detalle · compacto (escribiendo a AETHER)", detail_scene(100, 32, &typing, "g", &[])),
         ("140×44 · ayuda (? o F1)", scene(140, 44, &legend, true)),
+        // The Bandeja (`!`): one scene per kind of thing that waits, the empty one, and the whole screen when it does not fit.
+        ("140×44 · Bandeja (!) · permiso", inbox_scene(140, 44, 0, false)),
+        ("140×44 · Bandeja · se detuvo", inbox_scene(140, 44, 1, false)),
+        ("140×44 · Bandeja · pregunta de AETHER", inbox_scene(140, 44, 2, false)),
+        ("140×44 · Bandeja · rama lista", inbox_scene(140, 44, 3, false)),
+        ("140×44 · Bandeja · cuota", inbox_scene(140, 44, 4, false)),
+        ("140×44 · Bandeja · nada te espera", inbox_scene(140, 44, 0, true)),
+        ("88×30 · Bandeja a pantalla completa", inbox_scene(88, 30, 0, false)),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
     ];

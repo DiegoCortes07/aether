@@ -153,6 +153,16 @@ static HEART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 static NAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The ornaments `paint` draws.
+/// The medium planet without its sparkles, over whatever is under it: the Bandeja's «Nada te espera» (bandeja S1).
+pub(super) fn quiet_planet() -> Vec<ratatui::text::Line<'static>> {
+    figure::bare(&figure::MEDIUM)
+}
+
+/// The small planet without its sparkles, over whatever is under it: AETHER's face in the Bandeja's preview.
+pub(super) fn small_planet() -> Vec<ratatui::text::Line<'static>> {
+    figure::bare(&figure::SMALL)
+}
+
 pub(super) fn ornaments() -> Ornaments {
     #[cfg(test)]
     return ORNAMENTS.with(std::cell::Cell::get);

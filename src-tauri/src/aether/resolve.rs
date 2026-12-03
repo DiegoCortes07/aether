@@ -151,7 +151,7 @@ impl Aether {
                 let (phase, status, text) = match (accepted, outcome) {
                     (true, Ok((commit, diff, declarations))) => {
                         engine.integrators.completed.lock().unwrap().push(Resolution { original: req.original.clone(), source_slug: req.slug.clone(), id: req.mission.id.clone(), slug: req.mission.plan.slug.clone(), tip: commit });
-                        engine.missions.lock().unwrap().push(tools::Mission { request: req.mission.clone(), hosted: String::new(), started_ms: now_ms(), settled: Some("resolución comprobada por Aether".into()), failed: None, merged: None, discarded: false });
+                        engine.missions.lock().unwrap().push(tools::Mission { request: req.mission.clone(), hosted: String::new(), started_ms: now_ms(), settled: Some("resolución comprobada por Aether".into()), failed: None, merged: None, discarded: false, settled_ms: Some(now_ms()), ready: None });
                         ("listo", "ok", format!("Integrador «{}»: listo. Nada se integró en tu árbol; usa /merge {}.{declarations}\nDiff de los archivos en conflicto:\n{diff}", req.slug, req.mission.plan.slug))
                     }
                     (false, _) => ("detenido", "stopped", format!("Integrador «{}»: detenido. No integré nada ni toqué la base o la rama original. El trabajo aislado se conserva.", req.slug)),

@@ -1,0 +1,785 @@
+//! The Bandeja (bandeja S1–S3): one sheet over the interface that gathers everything that waits for the user, most
+//! urgent first, and shows what they would otherwise go and read in each terminal.
+//!
+//! `!` opens it with the first pending item selected; inside, `j`/`k` and the arrows move, `o` opens the item's
+//! terminal, `x` dismisses it, `u` takes the last dismissal back and Esc closes. The screen behind steps back
+//! (`dim_backdrop`, as the provider modal does). The sheet floats over the classic interface and over an attached
+//! terminal alike; when it does not fit as a sheet it takes the whole screen.
+//!
+//! What waits (S2), from what the board and the chat already hold, never from a guess:
+//!
+//! - a session waiting at a permission, and a root session that ended in an error (`tree::needs_user`, what the bar's
+//!   «avisos» pill counts), with the hook's tool and detail and the session's last event for why;
+//! - a mission of this run that failed, or whose branch could be integrated as it stood when it settled
+//!   (`Aether::inbox_missions`: the git facts `readiness` reads, not an agent's own claim);
+//! - AETHER's question that waits for the user's «sí» (`Panel::open_question`, only while its keys may answer it);
+//! - a quota window under `hud::LOW_SHARE` (`HudModel::lows`), ruby under `hud::CRITICAL_SHARE`.
+//!
+//! An item's id changes when its situation does (a new permission is a new item), so a dismissal only hides the item it
+//! was made on. Dismissed ids are kept in memory for this run, bounded (`KEPT`).
+//!
+//! The sheet is drawn and hit-tested through `Geometry`, so a click lands on what the last frame showed.
+
+#[cfg(test)]
+mod tests;
+
+use super::hud::{Low, CRITICAL_SHARE};
+use super::radar::{self, RadarRow};
+use super::{sprite, theme, tree, universe};
+use crate::aether::dispatch::tools::{MissionNote, MissionOutcome, Ready};
+use crate::model::{AgentEvent, Kind as EventKind};
+use crate::terminal::protocol::SessionInfo;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::Frame;
+use std::collections::VecDeque;
+
+/// Dismissed ids kept at most: the oldest leave first (an item that comes back after that is listed again).
+const KEPT: usize = 256;
+/// The sheet as the prototype draws it at 140×44, and the margins it keeps around it on a smaller screen.
+const SHEET_W: u16 = 116;
+const SHEET_H: u16 = 36;
+const MARGIN_X: u16 = 4;
+const MARGIN_Y: u16 = 2;
+/// Under this the sheet takes the whole screen (S1: «cuando no quepa como hoja, ocupa toda la pantalla»).
+const MIN_W: u16 = 90;
+const MIN_H: u16 = 22;
+/// The list's width beside the preview, and the rows one item takes (two, and one of air).
+const LIST_W: u16 = 44;
+const ITEM_ROWS: u16 = 3;
+/// The screen lines the preview shows of a hosted terminal at most.
+const SCREEN_LINES: usize = 6;
+
+/// AETHER's question that waits for the user's «sí», as the chat holds it (`Panel::open_question`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub(super) title: String,
+    pub(super) what: String,
+    /// It needs the danger phrase, not a plain «sí».
+    pub(super) danger: bool,
+    pub(super) asked_at: u64,
+    pub(super) expires_at: u64,
+}
+
+/// What an item needs from the user (S2), with the facts its preview says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Need {
+    /// A session waits at a permission: the tool and its detail (the command, the file) as the hook gave them.
+    Permission { tool: Option<String>, detail: Option<String> },
+    /// A session ended in an error, or a mission failed: why, when something says it.
+    Failed { why: Option<String> },
+    Question(Asked),
+    /// A mission's branch that could be integrated as it stood when the mission settled.
+    Ready { slug: String, branch: String, ready: Ready },
+    Quota(Low),
+}
+
+impl Need {
+    /// Urgency: what blocks an agent first, then what can still be answered, then news.
+    fn rank(&self) -> u8 {
+        match self {
+            Need::Permission { .. } => 0,
+            Need::Failed { .. } => 1,
+            Need::Question(_) => 2,
+            Need::Ready { .. } => 3,
+            Need::Quota(_) => 4,
+        }
+    }
+
+    /// The mark of the item and its colour: one glyph says what kind of thing waits.
+    fn mark(&self) -> (&'static str, Color) {
+        match self {
+            Need::Permission { .. } => ("◆", theme::AMBER),
+            Need::Failed { .. } => ("✕", theme::RUBY),
+            Need::Question(_) => ("?", theme::LAVENDER),
+            Need::Ready { .. } => ("↗", theme::EMERALD),
+            Need::Quota(low) => ("◔", if low.left < CRITICAL_SHARE { theme::RUBY } else { theme::AMBER }),
+        }
+    }
+
+    /// What it needs, in two or three words.
+    fn line(&self) -> String {
+        match self {
+            Need::Permission { .. } => "pide permiso".into(),
+            Need::Failed { .. } => "se detuvo".into(),
+            Need::Question(_) => "pregunta".into(),
+            Need::Ready { .. } => "rama lista".into(),
+            Need::Quota(low) => format!("cuota {}", low.window),
+        }
+    }
+
+    /// The one fact after the line: what it wants to run, why it stopped, what is asked, what is ready, what is left.
+    fn what(&self) -> String {
+        match self {
+            Need::Permission { tool, detail } => detail.clone().or_else(|| tool.clone()).unwrap_or_default(),
+            Need::Failed { why } => why.clone().unwrap_or_else(|| "con error".into()),
+            Need::Question(asked) => asked.what.clone(),
+            Need::Ready { ready, .. } => plural(ready.ahead, "commit", "commits"),
+            Need::Quota(low) => format!("queda {} %", low.left),
+        }
+    }
+}
+
+/// One thing that waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Item {
+    /// Stable while the situation is the same one; a new situation is a new id.
+    pub(super) id: String,
+    pub(super) need: Need,
+    /// Who it is about: an agent (its name and its event source, for the brand) or `None` for AETHER.
+    pub(super) agent: Option<(String, Option<String>)>,
+    pub(super) project: Option<String>,
+    pub(super) model: Option<String>,
+    /// Since when it waits (ms since the epoch), when known.
+    pub(super) since: Option<u64>,
+    /// The radar line whose terminal `o` opens: the root session of the row that waits.
+    pub(super) row: Option<String>,
+    /// The host id of that terminal when Aether hosts it: the preview reads its screen, and only then can it be opened.
+    pub(super) hosted: Option<String>,
+}
+
+/// What the items are read from: the board's radar rows (in the radar's depth-first order), its events and its hosted
+/// terminals, and what the chat and the HUD hold. Nothing here queries a process.
+pub(super) struct Sources<'a> {
+    pub(super) rows: &'a [RadarRow],
+    pub(super) events: &'a [AgentEvent],
+    pub(super) hosted: &'a [SessionInfo],
+    pub(super) question: Option<Asked>,
+    pub(super) missions: &'a [MissionNote],
+    pub(super) lows: &'a [Low],
+}
+
+/// Everything that waits, most urgent first; within one kind, the one that waits longest first.
+pub(super) fn items(s: &Sources) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut root: Option<&RadarRow> = None;
+    for row in s.rows {
+        if row.depth == 0 {
+            root = Some(row);
+        }
+        if !tree::needs_user(row) {
+            continue;
+        }
+        let owner = if row.depth == 0 { Some(row) } else { root };
+        let hosted = owner.and_then(|owner| s.hosted.iter().find(|h| radar::host_row_id(h) == owner.id)).map(|h| h.id.clone());
+        let last = s.events.iter().rev().find(|e| e.session_id == row.id);
+        let (need, prefix) = if row.state == "waiting-permission" {
+            let asked = s.events.iter().rev().find(|e| e.session_id == row.id && e.kind == EventKind::PermissionRequest);
+            (Need::Permission { tool: asked.and_then(|e| e.tool.clone()), detail: asked.and_then(|e| e.detail.as_deref()).map(|d| radar::clean(d, 120)) }, "perm")
+        } else {
+            let why = last.and_then(|e| e.detail.as_deref().or(e.text.as_deref())).map(|why| radar::clean(why, 160));
+            (Need::Failed { why }, "fail")
+        };
+        let since = last.map(|e| e.ts);
+        items.push(Item {
+            id: format!("{prefix}:{}:{}", row.id, since.unwrap_or_default()),
+            need,
+            agent: Some((row.agent.clone(), row.source.clone())),
+            project: row.project.clone(),
+            model: row.model.clone(),
+            since,
+            row: owner.map(|owner| owner.id.clone()),
+            hosted,
+        });
+    }
+    for mission in s.missions {
+        let host = s.hosted.iter().find(|h| !mission.hosted.is_empty() && h.id == mission.hosted);
+        let row_id = host.map(radar::host_row_id);
+        let row = row_id.as_ref().and_then(|id| s.rows.iter().find(|r| &r.id == id));
+        let need = match &mission.outcome {
+            MissionOutcome::Failed(why) => {
+                // Its session already listed as failed says it once, with the mission's reason.
+                if let Some(listed) = items.iter_mut().find(|i| matches!(i.need, Need::Failed { .. }) && i.row.is_some() && i.row == row_id) {
+                    listed.need = Need::Failed { why: Some(radar::clean(why, 160)) };
+                    continue;
+                }
+                Need::Failed { why: Some(radar::clean(why, 160)) }
+            }
+            MissionOutcome::Ready(ready) => Need::Ready { slug: mission.slug.clone(), branch: mission.branch.clone(), ready: ready.clone() },
+        };
+        items.push(Item {
+            id: format!("mission:{}", mission.id),
+            need,
+            agent: Some(row.map_or_else(|| (agent_key(&mission.label), None), |r| (r.agent.clone(), r.source.clone()))),
+            project: Some(crate::assistant::norm(&mission.folder)),
+            model: row.and_then(|r| r.model.clone()),
+            since: Some(mission.settled_ms),
+            row: row_id.filter(|_| host.is_some_and(|h| h.alive)),
+            hosted: host.filter(|h| h.alive).map(|h| h.id.clone()),
+        });
+    }
+    if let Some(asked) = &s.question {
+        items.push(Item { id: format!("ask:{}", asked.asked_at), since: Some(asked.asked_at), need: Need::Question(asked.clone()), agent: None, project: None, model: None, row: None, hosted: None });
+    }
+    for low in s.lows {
+        items.push(Item {
+            id: format!("quota:{}:{}:{}", low.agent, low.window, low.resets_at.unwrap_or_default()),
+            need: Need::Quota(low.clone()),
+            agent: Some((low.agent.to_owned(), None)),
+            project: None,
+            model: None,
+            since: None,
+            row: None,
+            hosted: None,
+        });
+    }
+    // Stable: a quota keeps the providers' order.
+    items.sort_by_key(|item| (item.need.rank(), item.since.unwrap_or(u64::MAX)));
+    items
+}
+
+/// The agent key a mission's launch label stands for, for its brand (`Claude Code` -> `claude`).
+fn agent_key(label: &str) -> String {
+    label.split_whitespace().next().unwrap_or(label).to_lowercase()
+}
+
+/// An item as the sheet lists it: still pending, or already dealt with on this opening (`done` says how).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub(super) item: Item,
+    pub(super) done: Option<String>,
+}
+
+/// What a key or a click does in the open sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tray {
+    /// One item down (1) or up (-1), wrapping.
+    Move(i32),
+    /// The item at this position of the list.
+    Select(usize),
+    /// `o`: open the selected item's terminal.
+    Open,
+    /// `x`: dismiss the selected item.
+    Dismiss,
+    /// `u`: take the last dismissal back.
+    Undo,
+    /// Esc, or a click outside the sheet.
+    Close,
+}
+
+/// The keys of the open sheet (S3). Anything else does nothing under it.
+pub(super) fn key(key: KeyEvent) -> Option<Tray> {
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Esc => Some(Tray::Close),
+        KeyCode::Down | KeyCode::Char('j') => Some(Tray::Move(1)),
+        KeyCode::Up | KeyCode::Char('k') => Some(Tray::Move(-1)),
+        KeyCode::Char('o') => Some(Tray::Open),
+        KeyCode::Char('x') => Some(Tray::Dismiss),
+        KeyCode::Char('u') => Some(Tray::Undo),
+        _ => None,
+    }
+}
+
+/// The open sheet: which item is selected and what was dealt with since it opened.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sheet {
+    selected: Option<String>,
+    /// Ids dealt with on this opening and what the list says of each.
+    done: Vec<(String, String)>,
+    /// The dismissals of this opening, newest last: what `u` takes back.
+    undo: Vec<String>,
+}
+
+/// The Bandeja: the sheet while it is open, and the dismissals of this run.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Inbox {
+    dismissed: VecDeque<String>,
+    sheet: Option<Sheet>,
+}
+
+impl Inbox {
+    pub(super) fn is_open(&self) -> bool {
+        self.sheet.is_some()
+    }
+
+    /// Opens the sheet with the first pending item selected (S3).
+    pub(super) fn open(&mut self, items: Vec<Item>) {
+        let mut sheet = Sheet::default();
+        sheet.selected = items.iter().find(|item| !self.dismissed.contains(&item.id)).map(|item| item.id.clone());
+        self.sheet = Some(sheet);
+    }
+
+    pub(super) fn close(&mut self) {
+        self.sheet = None;
+    }
+
+    /// The items as the open sheet lists them: the dismissed ones leave, except those dismissed on this opening, which
+    /// stay in place as done until it closes.
+    pub(super) fn entries(&self, items: Vec<Item>) -> Vec<Entry> {
+        let Some(sheet) = &self.sheet else { return Vec::new() };
+        items
+            .into_iter()
+            .filter_map(|item| {
+                let done = sheet.done.iter().find(|(id, _)| *id == item.id).map(|(_, said)| said.clone());
+                (done.is_some() || !self.dismissed.contains(&item.id)).then_some(Entry { item, done })
+            })
+            .collect()
+    }
+
+    /// The position of the selected entry: the one the sheet selected, or the first pending one once it left.
+    pub(super) fn selected(&self, entries: &[Entry]) -> Option<usize> {
+        let sheet = self.sheet.as_ref()?;
+        sheet
+            .selected
+            .as_ref()
+            .and_then(|id| entries.iter().position(|e| e.item.id == *id))
+            .or_else(|| entries.iter().position(|e| e.done.is_none()))
+            .or_else(|| (!entries.is_empty()).then_some(0))
+    }
+
+    /// Applies a move, a selection, a dismissal or an undo to `entries`; true when what the sheet shows changed.
+    /// `Open` and `Close` are the caller's.
+    pub(super) fn apply(&mut self, tray: Tray, entries: &[Entry]) -> bool {
+        let at = self.selected(entries);
+        let Some(sheet) = self.sheet.as_mut() else { return false };
+        match tray {
+            Tray::Move(step) => {
+                let (Some(at), Ok(len)) = (at, i32::try_from(entries.len())) else { return false };
+                if len < 2 {
+                    return false;
+                }
+                let next = (i32::try_from(at).unwrap_or(0) + step).rem_euclid(len) as usize;
+                sheet.selected = Some(entries[next].item.id.clone());
+                true
+            }
+            Tray::Select(i) => match entries.get(i) {
+                Some(entry) if Some(i) != at => {
+                    sheet.selected = Some(entry.item.id.clone());
+                    true
+                }
+                _ => false,
+            },
+            Tray::Dismiss => {
+                let Some(at) = at.filter(|&at| entries[at].done.is_none()) else { return false };
+                let id = entries[at].item.id.clone();
+                sheet.done.push((id.clone(), "descartado".into()));
+                sheet.undo.push(id.clone());
+                // On to the next pending item, after this one first (S4: «pasa sola al siguiente pendiente»).
+                let len = entries.len();
+                if let Some(next) = (1..len).map(|step| (at + step) % len).find(|&i| entries[i].done.is_none()) {
+                    sheet.selected = Some(entries[next].item.id.clone());
+                }
+                if self.dismissed.len() == KEPT {
+                    self.dismissed.pop_front();
+                }
+                self.dismissed.push_back(id);
+                true
+            }
+            Tray::Undo => {
+                let Some(id) = sheet.undo.pop() else { return false };
+                sheet.done.retain(|(done, _)| *done != id);
+                self.dismissed.retain(|dismissed| *dismissed != id);
+                sheet.selected = Some(id);
+                true
+            }
+            Tray::Open | Tray::Close => false,
+        }
+    }
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Where the sheet goes on a screen of `area`: centred, as wide and tall as the prototype at most, or the whole screen
+/// when that does not leave a sheet of `MIN_W`×`MIN_H` with its margins.
+pub(super) fn sheet_area(area: Rect) -> Rect {
+    let w = SHEET_W.min(area.width.saturating_sub(2 * MARGIN_X));
+    let h = SHEET_H.min(area.height.saturating_sub(2 * MARGIN_Y));
+    if w < MIN_W || h < MIN_H {
+        return area;
+    }
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+/// Where each part of the sheet is drawn, and where a click finds it.
+struct Geometry {
+    sheet: Rect,
+    /// The list's rectangle and the preview's, side by side or stacked on a narrow screen.
+    list: Rect,
+    preview: Rect,
+    /// The row of key hints at the bottom.
+    hints: Rect,
+}
+
+fn geometry(area: Rect) -> Geometry {
+    let sheet = sheet_area(area);
+    let inner = Rect::new(sheet.x + 2, sheet.y + 1, sheet.width.saturating_sub(4), sheet.height.saturating_sub(2));
+    // A heading row, a row of air, the body, a row of air, the hints.
+    let body = Rect::new(inner.x, inner.y + 3, inner.width, inner.height.saturating_sub(5));
+    let hints = Rect::new(inner.x + 1, inner.y + inner.height.saturating_sub(1), inner.width.saturating_sub(1), 1);
+    let (list, preview) = if body.width >= LIST_W + 30 {
+        (Rect::new(body.x, body.y, LIST_W, body.height), Rect::new(body.x + LIST_W + 4, body.y, body.width - LIST_W - 4, body.height))
+    } else {
+        // Narrow: the list on top (up to three items), the preview under it.
+        let list_h = (3 * ITEM_ROWS).min(body.height / 2);
+        (Rect::new(body.x, body.y, body.width, list_h), Rect::new(body.x + 1, body.y + list_h + 1, body.width.saturating_sub(1), body.height.saturating_sub(list_h + 1)))
+    };
+    Geometry { sheet, list, preview, hints }
+}
+
+/// The first entry the list shows, so the selected one is always in view.
+fn first_shown(list: Rect, selected: Option<usize>) -> usize {
+    let room = usize::from((list.height + 1) / ITEM_ROWS).max(1);
+    selected.map_or(0, |at| (at + 1).saturating_sub(room))
+}
+
+/// The hints drawn at the bottom and the action of each: the keys of S3, `u` only while there is something to undo.
+fn hints(pending: bool, undo: bool) -> Vec<(&'static str, &'static str, Option<Tray>)> {
+    let mut hints = Vec::new();
+    if pending {
+        hints.push(("j k", "moverte", None));
+        hints.push(("o", "abrir su terminal", Some(Tray::Open)));
+        hints.push(("x", "descartar", Some(Tray::Dismiss)));
+    }
+    if undo {
+        hints.push(("u", "deshacer", Some(Tray::Undo)));
+    }
+    hints
+}
+
+/// What a mouse event does on the open sheet, by the geometry the frame was drawn with: a click on a list item selects
+/// it, a click on a hint does what its key does, a click outside the sheet closes it, the wheel moves.
+pub(super) fn mouse(inbox: &Inbox, area: Rect, entries: &[Entry], event: MouseEvent) -> Option<Tray> {
+    let g = geometry(area);
+    let at = Position::new(event.column, event.row);
+    match event.kind {
+        MouseEventKind::ScrollDown => return Some(Tray::Move(1)),
+        MouseEventKind::ScrollUp => return Some(Tray::Move(-1)),
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {}
+        _ => return None,
+    }
+    if !g.sheet.contains(at) {
+        return Some(Tray::Close);
+    }
+    if g.list.contains(at) {
+        let first = first_shown(g.list, inbox.selected(entries));
+        let i = first + usize::from((at.y - g.list.y) / ITEM_ROWS);
+        return ((at.y - g.list.y) % ITEM_ROWS < 2 && i < entries.len()).then_some(Tray::Select(i));
+    }
+    if at.y == g.hints.y {
+        let pending = entries.iter().any(|e| e.done.is_none());
+        let undo = inbox.sheet.as_ref().is_some_and(|s| !s.undo.is_empty());
+        let mut x = g.hints.x;
+        for (key, word, tray) in hints(pending, undo) {
+            let w = (key.chars().count() + 1 + word.chars().count()) as u16;
+            if (x..x + w).contains(&at.x) {
+                return tray;
+            }
+            x += w + 4;
+        }
+    }
+    None
+}
+
+/// What the preview shows of a hosted terminal's screen: its last non-blank lines, at most `SCREEN_LINES`.
+pub(super) fn screen_tail(screen: &str) -> Vec<String> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |at| at + 1);
+    let start = end.saturating_sub(SCREEN_LINES);
+    lines[start..end].iter().map(|l| (*l).to_owned()).collect()
+}
+
+/// Draws the open sheet over everything already in `frame`: the screen steps back, the sheet takes the light.
+/// `screen` is the selected item's terminal as the host shows it now, when Aether hosts it and could read it.
+pub(super) fn render(frame: &mut Frame, inbox: &Inbox, entries: &[Entry], screen: Option<&[String]>, now: u64) {
+    let area = frame.area();
+    let g = geometry(area);
+    let buf = frame.buffer_mut();
+    super::provider::dim_backdrop(buf, area);
+    if g.sheet != area {
+        super::provider::cast_shadow(buf, area, g.sheet);
+    }
+    frame.render_widget(Clear, g.sheet);
+    let close = Line::from(vec![Span::raw(" "), Span::styled("Esc", Style::new().fg(theme::NEUTRAL)), Span::styled(" cerrar ", Style::new().fg(theme::MUTED))]).right_aligned();
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::FOCUS))
+        .title_top(close)
+        .style(Style::new().fg(theme::TEXT).bg(theme::SURFACE));
+    frame.render_widget(block, g.sheet);
+    let pending = entries.iter().filter(|e| e.done.is_none()).count();
+    let head = Rect::new(g.sheet.x + 3, g.sheet.y + 2, g.sheet.width.saturating_sub(6), 1);
+    let count = match pending {
+        0 => Span::styled("nada te espera", Style::new().fg(theme::MUTED)),
+        1 => Span::styled("1 te espera", Style::new().fg(theme::AMBER)),
+        n => Span::styled(format!("{n} te esperan"), Style::new().fg(theme::AMBER)),
+    };
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled("Bandeja", Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)), Span::raw("  "), count])), head);
+    let undo = inbox.sheet.as_ref().is_some_and(|s| !s.undo.is_empty());
+    if pending == 0 {
+        render_empty(frame.buffer_mut(), Rect::new(g.list.x, g.list.y, g.preview.right().saturating_sub(g.list.x), g.list.height.max(g.preview.bottom().saturating_sub(g.list.y))));
+    } else {
+        let selected = inbox.selected(entries);
+        render_list(frame.buffer_mut(), g.list, entries, selected, now);
+        if g.preview.x > g.list.right() {
+            let x = g.list.right() + 2;
+            for y in g.list.y..g.list.bottom().saturating_sub(1) {
+                frame.buffer_mut()[(x, y)].set_symbol("│").set_fg(theme::FAINT);
+            }
+        }
+        if let Some(entry) = selected.and_then(|at| entries.get(at)) {
+            render_preview(frame.buffer_mut(), g.preview, entry, screen, now);
+        }
+    }
+    let mut spans = Vec::new();
+    for (i, (key, word, _)) in hints(pending > 0, undo).into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("    "));
+        }
+        spans.push(Span::styled(key, Style::new().fg(theme::NEUTRAL)));
+        spans.push(Span::styled(format!(" {word}"), Style::new().fg(theme::FAINT)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), g.hints);
+}
+
+/// Writes `spans` from (`x`, `y`) on, clipped at `right`.
+fn put(buf: &mut Buffer, x: u16, y: u16, right: u16, spans: &[Span]) -> u16 {
+    if y >= buf.area.bottom() || x >= right {
+        return x;
+    }
+    let line = Line::from(spans.to_vec());
+    buf.set_line(x, y, &line, right - x).0
+}
+
+fn who(item: &Item) -> (String, String, Color) {
+    match (&item.agent, &item.need) {
+        (_, Need::Quota(low)) => {
+            let id = theme::identity(low.agent);
+            (id.icon.to_owned(), low.provider.to_owned(), id.color)
+        }
+        (Some((agent, source)), _) => {
+            let id = theme::identity_of(agent, source.as_deref());
+            (id.icon.to_owned(), theme::display_name(agent, source.as_deref()).to_owned(), id.color)
+        }
+        (None, _) => ("✦".into(), "AETHER".into(), theme::LAVENDER),
+    }
+}
+
+fn age(item: &Item, now: u64) -> Option<String> {
+    item.since.map(|since| radar::age_text(now.saturating_sub(since)))
+}
+
+/// Two rows an item: the mark, who and how long ago; then what it needs and its one fact. The selected one is lit.
+fn render_list(buf: &mut Buffer, list: Rect, entries: &[Entry], selected: Option<usize>, now: u64) {
+    let first = first_shown(list, selected);
+    for (i, entry) in entries.iter().enumerate().skip(first) {
+        let y = list.y + (i - first) as u16 * ITEM_ROWS;
+        if y + 1 >= list.bottom() {
+            break;
+        }
+        let right = list.right();
+        let (mark, colour) = entry.item.need.mark();
+        let (icon, name, brand) = who(&entry.item);
+        if selected == Some(i) {
+            buf.set_style(Rect::new(list.x, y, list.width, 2).intersection(list), Style::new().bg(theme::SELECTED_BG));
+            put(buf, list.x, y, right, &[Span::styled("❯", Style::new().fg(if entry.done.is_some() { theme::FAINT } else { colour }).add_modifier(Modifier::BOLD))]);
+        }
+        if let Some(said) = &entry.done {
+            let faint = Style::new().fg(theme::FAINT);
+            put(buf, list.x + 2, y, right, &[Span::styled("✓", faint)]);
+            put(buf, list.x + 4, y, right, &[Span::styled(format!("{icon} {name}"), faint)]);
+            put(buf, list.x + 4, y + 1, right, &[Span::styled(said.clone(), faint)]);
+            continue;
+        }
+        put(buf, list.x + 2, y, right, &[Span::styled(mark, Style::new().fg(colour).add_modifier(Modifier::BOLD))]);
+        put(buf, list.x + 4, y, right, &[Span::styled(icon, Style::new().fg(brand))]);
+        let age = age(&entry.item, now).unwrap_or_default();
+        let room = right.saturating_sub(list.x + 6 + age.chars().count() as u16 + 2);
+        put(buf, list.x + 6, y, list.x + 6 + room, &[Span::styled(name, Style::new().fg(brand).add_modifier(Modifier::BOLD))]);
+        if !age.is_empty() {
+            put(buf, right.saturating_sub(1 + age.chars().count() as u16), y, right, &[Span::styled(age, Style::new().fg(theme::MUTED))]);
+        }
+        let what = entry.item.need.what();
+        let mut second = vec![Span::styled(entry.item.need.line(), Style::new().fg(theme::NEUTRAL))];
+        if !what.is_empty() {
+            second.push(Span::styled(" · ", Style::new().fg(theme::FAINT)));
+            second.push(Span::styled(radar::clean(&what, usize::from(list.width)), Style::new().fg(theme::TEXT)));
+        }
+        put(buf, list.x + 6, y + 1, right.saturating_sub(1), &second);
+    }
+}
+
+/// Nothing waits: the planet and three words.
+fn render_empty(buf: &mut Buffer, body: Rect) {
+    let planet = universe::quiet_planet();
+    let w = planet.first().map_or(0, |l| l.width() as u16);
+    let x = body.x + body.width.saturating_sub(w) / 2;
+    let y = body.y + body.height.saturating_sub(planet.len() as u16 + 3) / 2;
+    for (dy, line) in planet.iter().enumerate() {
+        put(buf, x, y + dy as u16, body.right(), &line.spans);
+    }
+    let words = "Nada te espera.";
+    put(buf, body.x + body.width.saturating_sub(words.len() as u16) / 2, y + planet.len() as u16 + 1, body.right(), &[Span::styled(words, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))]);
+}
+
+/// What the user would open a terminal to see (S1): who, then the facts to decide with.
+fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[String]>, now: u64) {
+    let item = &entry.item;
+    let right = area.right();
+    let (icon, name, brand) = who(item);
+    let (_, colour) = item.need.mark();
+    let muted = Style::new().fg(theme::MUTED);
+    let mut y = area.y;
+    let when = age(item, now).map(|age| format!(" · hace {age}")).unwrap_or_default();
+    match (&item.agent, &item.need) {
+        (Some((agent, source)), need) if !matches!(need, Need::Quota(_)) => {
+            for (dy, line) in sprite::mascot(agent, source.as_deref()).iter().enumerate() {
+                put(buf, area.x, y + dy as u16, right, &line.spans);
+            }
+            let x = area.x + 14;
+            put(buf, x, y, right, &[Span::styled(format!("{icon} {name}"), Style::new().fg(brand).add_modifier(Modifier::BOLD))]);
+            let project = item.project.as_deref().map(crate::assistant::base_name).unwrap_or("sin proyecto");
+            let model = item.model.as_deref().map(|m| format!(" · {}", radar::clean(m, 28))).unwrap_or_default();
+            put(buf, x, y + 1, right, &[Span::styled(project.to_owned(), Style::new().fg(theme::NEUTRAL)), Span::styled(model, muted)]);
+            put(buf, x, y + 2, right, &[Span::styled(item.need.line(), Style::new().fg(colour)), Span::styled(when, muted)]);
+            y += 6;
+        }
+        (None, _) => {
+            for (dy, line) in universe::small_planet().iter().enumerate() {
+                put(buf, area.x, y + dy as u16, right, &line.spans);
+            }
+            let x = area.x + 14;
+            put(buf, x, y, right, &[Span::styled(format!("{icon} {name}"), Style::new().fg(brand).add_modifier(Modifier::BOLD))]);
+            put(buf, x, y + 1, right, &[Span::styled(item.need.line(), Style::new().fg(colour)), Span::styled(when, muted)]);
+            y += 5;
+        }
+        _ => {
+            put(buf, area.x, y, right, &[Span::styled(format!("{icon} {name}"), Style::new().fg(brand).add_modifier(Modifier::BOLD))]);
+            put(buf, area.x, y + 1, right, &[Span::styled(item.need.line(), muted)]);
+            y += 3;
+        }
+    }
+    if let Some(said) = &entry.done {
+        put(buf, area.x, y, right, &[Span::styled("✓ ", Style::new().fg(theme::EMERALD)), Span::styled(said.clone(), Style::new().fg(theme::TEXT))]);
+        return;
+    }
+    let chip = Style::new().fg(theme::CYAN).bg(theme::PILL_BG);
+    let width = usize::from(area.width);
+    match &item.need {
+        Need::Permission { tool, detail } => {
+            put(buf, area.x, y, right, &[Span::styled("Quiere ejecutar", muted)]);
+            y += 2;
+            let what = detail.clone().or_else(|| tool.clone()).unwrap_or_else(|| "una herramienta".into());
+            let place = item.project.as_deref().map(|p| format!("  en {}", radar::clean(p, 60))).unwrap_or_default();
+            put(buf, area.x, y, right, &[Span::styled(format!(" {} ", radar::clean(&what, width.saturating_sub(4))), chip), Span::styled(place, muted)]);
+            y += 2;
+            render_screen(buf, area, y, item, screen);
+        }
+        Need::Failed { why } => {
+            put(buf, area.x, y, right, &[Span::styled("Se detuvo", muted)]);
+            y += 1;
+            if let Some(why) = why {
+                for line in wrap(why, width) {
+                    put(buf, area.x, y, right, &[Span::styled(line, Style::new().fg(theme::TEXT))]);
+                    y += 1;
+                }
+            }
+            y += 1;
+            render_screen(buf, area, y, item, screen);
+        }
+        Need::Question(asked) => {
+            put(buf, area.x, y, right, &[Span::styled(radar::clean(&asked.title, width), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))]);
+            y += 2;
+            for line in wrap(&asked.what, width) {
+                put(buf, area.x, y, right, &[Span::styled(line, Style::new().fg(theme::NEUTRAL))]);
+                y += 1;
+            }
+            y += 1;
+            if asked.danger {
+                put(buf, area.x, y, right, &[Span::styled("pide la frase de peligro", Style::new().fg(theme::AMBER))]);
+                y += 1;
+            }
+            let left = asked.expires_at.saturating_sub(now).div_ceil(1000);
+            put(buf, area.x, y, right, &[Span::styled(format!("caduca en {left} s"), muted)]);
+        }
+        Need::Ready { slug, branch, ready } => {
+            put(buf, area.x, y, right, &[Span::styled("Terminó su misión", muted)]);
+            put(buf, area.x, y + 1, right, &[Span::styled(radar::clean(slug, width), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))]);
+            y += 3;
+            for file in &ready.files {
+                put(buf, area.x, y, right, &[Span::styled(radar::clean(file, width), Style::new().fg(theme::NEUTRAL))]);
+                y += 1;
+            }
+            y += 1;
+            put(buf, area.x, y, right, &[Span::styled(radar::clean(branch, 40), Style::new().fg(theme::TEXT)), Span::styled(format!(" · {} sobre {}", plural(ready.ahead, "commit", "commits"), ready.base), muted)]);
+            y += 1;
+            if ready.behind > 0 {
+                put(buf, area.x, y, right, &[Span::styled(format!("{} avanzó {}", ready.base, plural(ready.behind, "commit", "commits")), Style::new().fg(theme::AMBER))]);
+                y += 1;
+            }
+            put(buf, area.x, y, right, &[Span::styled("sus pruebas corren al integrar", muted)]);
+        }
+        Need::Quota(low) => {
+            const BAR: u16 = 30;
+            let filled = (u16::from(low.left) * BAR).div_ceil(100).min(BAR);
+            for i in 0..BAR {
+                let (symbol, fg) = if i < filled { ("━", colour) } else { ("─", theme::FAINT) };
+                put(buf, area.x + i, y, right, &[Span::styled(symbol, Style::new().fg(fg))]);
+            }
+            put(buf, area.x + BAR + 1, y, right, &[Span::styled(format!("{} %", low.left), Style::new().fg(colour).add_modifier(Modifier::BOLD))]);
+            y += 2;
+            if let Some(at) = low.resets_at.filter(|at| *at > now) {
+                put(buf, area.x, y, right, &[Span::styled("Se renueva en ", muted), Span::styled(super::quota::fmt_in(at - now), Style::new().fg(theme::TEXT))]);
+            }
+        }
+    }
+}
+
+/// The selected terminal's last lines in a well of the canvas, when Aether hosts it and could read it; otherwise one
+/// line saying why there is none. Returns the row after it.
+fn render_screen(buf: &mut Buffer, area: Rect, y: u16, item: &Item, screen: Option<&[String]>) -> u16 {
+    let muted = Style::new().fg(theme::MUTED);
+    let right = area.right();
+    match (&item.hosted, screen) {
+        (None, _) => {
+            put(buf, area.x, y, right, &[Span::styled("Aether solo observa esta sesión: respóndele en su ventana.", muted)]);
+            y + 1
+        }
+        (Some(_), None) => {
+            put(buf, area.x, y, right, &[Span::styled("Leyendo su pantalla…", muted)]);
+            y + 1
+        }
+        (Some(_), Some(lines)) => {
+            let rows = lines.len() as u16 + 2;
+            let well = Rect::new(area.x, y, area.width, rows).intersection(area);
+            buf.set_style(well, Style::new().bg(theme::CANVAS));
+            for (dy, line) in lines.iter().enumerate() {
+                put(buf, area.x + 2, y + 1 + dy as u16, right.saturating_sub(1), &[Span::styled(radar::clean(line, usize::from(area.width)), Style::new().fg(theme::NEUTRAL))]);
+            }
+            y + rows + 1
+        }
+    }
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces (a longer word is cut), three lines at most.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > 3 {
+        lines.truncate(3);
+        lines[2] = radar::clean(&format!("{}…", lines[2]), width);
+    }
+    lines.into_iter().map(|l| radar::clean(&l, width)).collect()
+}

@@ -1311,7 +1311,7 @@ fn search_line(step: &ModelStep, width: usize) -> Line<'static> {
 
 /// Dims what is under the modal (S26): every cell of `body` keeps its symbol and loses most of its colour, so the
 /// floating window is the one bright thing on screen.
-fn dim_backdrop(buf: &mut Buffer, body: Rect) {
+pub(super) fn dim_backdrop(buf: &mut Buffer, body: Rect) {
     let body = body.intersection(buf.area);
     for y in body.y..body.y + body.height {
         for x in body.x..body.x + body.width {
@@ -1325,7 +1325,7 @@ fn dim_backdrop(buf: &mut Buffer, body: Rect) {
 
 /// The shadow the window casts on the backdrop: two columns to its right and one row under it, shifted like a light
 /// from the upper left. Only cells inside `body` are touched.
-fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
+pub(super) fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
     let body = body.intersection(buf.area);
     let right = Rect::new(area.x + area.width, area.y + 1, 2, area.height);
     let under = Rect::new(area.x + 2, area.y + area.height, area.width.saturating_sub(2), 1);

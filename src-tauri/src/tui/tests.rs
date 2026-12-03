@@ -1128,10 +1128,10 @@ mod board_tests {
         assert!(text.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
     }
 
-    // ---------- tui-constelacion S8: `!` goes to the next line that needs the user ----------
+    // ---------- bandeja S1–S3: `!` opens the Bandeja (it replaced tui-constelacion S8's jump to the next alert) ----------
 
     /// Three projects, newest first: `one` (alpha, at work), `two` (beta, waiting for a permission) and `three` (gamma,
-    /// ended in an error, then delta, at work). Tree lines: 0 one, 1 alpha, 2 two, 3 beta, 4 three, 5 gamma, 6 delta.
+    /// ended in an error, then delta, at work).
     fn alerts_at(now: u64) -> Vec<AgentEvent> {
         let session = |id: &str, kind: Kind, age: u64, project: &str| {
             let mut e = ev(id, kind, now - age);
@@ -1146,112 +1146,73 @@ mod board_tests {
         ]
     }
 
-    fn with_alerts() -> Board {
-        let mut board = Board::default();
-        board.sync(Some(feed(alerts_at(NOW), 3, Coverage::Live)), NOW);
-        board
-    }
-
-    /// The first word of every tree line that is a project header: `▼ one`, `▶ two`…
-    fn headers_of(board: &Board) -> Vec<String> {
-        lines_of(board).iter().filter(|l| l.starts_with(['▼', '▶'])).map(|l| l.split(" (").next().unwrap().to_owned()).collect()
-    }
-
-    #[test]
-    fn bang_selects_the_next_line_that_needs_the_user_in_the_radars_order_and_wraps() {
-        let mut board = with_alerts();
-        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"]);
-        assert_eq!(board.content().unwrap().stats.alerts, 2, "the two lines the avisos pill counts");
-        assert_eq!(board.selected_session(), Some("alpha"));
-        // From a line that needs nothing: the first one after it, then the next, then round to the first again.
-        let mut stops = Vec::new();
-        for _ in 0..4 {
-            assert!(board.act(&Action::NextAlert, NOW), "the selection moved, so the screen changed");
-            stops.push(board.selected_session().unwrap().to_owned());
-        }
-        assert_eq!(stops, ["beta", "gamma", "beta", "gamma"]);
-        let content = board.content().unwrap();
-        assert_eq!(content.selected, Some(5), "the content follows the selection");
-        assert!(content.detail.iter().any(|l| l == "estado: con error") && content.session.is_some(), "and so does the detail panel: {:?}", content.detail);
-        // From the last line of the radar it wraps; from a project header it takes the next line under it.
-        board.act(&Action::Move(keys::Dir::Down), NOW); // delta
-        assert_eq!(board.selected_session(), Some("delta"));
-        assert!(board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("beta"));
-        board.act(&Action::Move(keys::Dir::Down), NOW); // the header of three
-        assert!(board.selection.selected_is_header());
-        assert!(board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("gamma"));
-        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"], "nothing was folded or unfolded on the way");
-        assert_eq!(lines_of(&board).len(), 7);
-    }
-
-    #[test]
-    fn bang_unfolds_the_project_of_the_line_it_goes_to_and_leaves_the_other_folded_ones_alone() {
-        let mut board = with_alerts();
-        // Fold `two` (from beta) and `three` (from its header): both lines that need the user are now hidden.
-        board.act(&Action::NextAlert, NOW);
-        board.act(&Action::ToggleGroup, NOW);
-        board.act(&Action::Move(keys::Dir::Down), NOW);
-        board.act(&Action::ToggleGroup, NOW);
-        assert_eq!(headers_of(&board), ["▼ one", "▶ two", "▶ three"]);
-        assert_eq!(lines_of(&board).len(), 4);
-        assert_eq!(board.content().unwrap().stats.alerts, 2, "the pill still counts what the folded projects hide");
-        // The header of `three` is selected: the next line that needs the user is gamma, inside it.
-        assert!(board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("gamma"));
-        assert_eq!(headers_of(&board), ["▼ one", "▶ two", "▼ three"], "three unfolded so gamma can be selected; two stays folded");
-        assert_eq!(selected_text(&board), lines_of(&board)[4], "gamma is the line right under its header");
-        // The next one wraps to beta, inside the folded `two`.
-        assert!(board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("beta"));
-        assert_eq!(headers_of(&board), ["▼ one", "▼ two", "▼ three"]);
-        assert!(board.collapsed.is_empty());
-        assert_eq!(board.content().unwrap().selected, Some(3));
-    }
-
-    #[test]
-    fn bang_with_nothing_that_needs_the_user_or_nowhere_else_to_go_changes_nothing() {
-        // Nothing needs the user: the selection, the folds and the content stay as they were.
-        let mut board = two_projects();
-        board.act(&Action::Move(keys::Dir::Down), NOW);
-        board.act(&Action::ToggleGroup, NOW);
-        let before = (lines_of(&board), board.content().unwrap().selected, board.collapsed.clone());
-        assert_eq!(board.content().unwrap().stats.alerts, 0);
-        assert!(!board.act(&Action::NextAlert, NOW));
-        assert_eq!((lines_of(&board), board.content().unwrap().selected, board.collapsed.clone()), before);
-        // An empty radar has nowhere to go either.
-        assert!(!Board::default().act(&Action::NextAlert, NOW));
-        // The one line that needs the user is already selected: wrapping comes back to it, which is no change.
-        let mut board = Board::default();
-        board.sync(Some(feed(alerts_at(NOW).into_iter().filter(|e| e.session_id != "gamma").collect(), 3, Coverage::Live)), NOW);
-        assert!(board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("beta"));
-        assert!(!board.act(&Action::NextAlert, NOW));
-        assert_eq!(board.selected_session(), Some("beta"));
-    }
-
     fn alert_board() -> VecDeque<Option<Mirror>> {
         let mut mirrors: VecDeque<Option<Mirror>> = VecDeque::new();
         mirrors.push_back(Some(feed(alerts_at(crate::collector::now_ms()), 3, Coverage::Live)));
         mirrors
     }
 
+    fn bang() -> Option<Event> {
+        Some(press(KeyCode::Char('!')))
+    }
+
     #[test]
-    fn bang_through_the_loop_moves_the_selection_and_draws_nothing_when_it_has_nowhere_to_go() {
-        let bang = || Some(press(KeyCode::Char('!')));
+    fn bang_opens_the_bandeja_over_the_board_with_the_permission_first_and_esc_closes_it() {
         let mut seen = Vec::new();
         let (draws, text) = run_with(vec![bang(), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2, "the first frame and the one of the key");
-        assert!(text.contains("esperando permiso · hace <1 min"), "the detail shows the session that waits\n{text}");
-        let (draws, text) = run_with(vec![bang(), bang(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("Bandeja  2 te esperan"), "{text}");
+        let permission = text.find("pide permiso").expect(&text);
+        let error = text.find("se detuvo · con error").expect(&text);
+        assert!(permission < error, "what blocks an agent first\n{text}");
+        assert!(text.contains("Quiere ejecutar"), "the first one is selected and previewed\n{text}");
+        assert!(text.contains("Aether solo observa esta sesión"), "an observed session is never answered from here\n{text}");
+        let (draws, text) = run_with(vec![bang(), Some(press(KeyCode::Esc)), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 3);
-        assert!(text.contains("con error · hace <1 min"), "then the one that ended in an error\n{text}");
-        // Nothing needs the user: the key does nothing and nothing is redrawn.
-        let (_, base) = run_with(vec![Some(ctrl_c())], one_board(), &mut seen);
-        let (draws, text) = run_with(vec![bang(), bang(), Some(ctrl_c())], one_board(), &mut seen);
-        assert_eq!(draws, 1, "only the first frame");
+        assert!(!text.contains("Bandeja"), "Esc closed it\n{text}");
+        assert!(text.contains("trabajando"), "and the selection stayed where it was: alpha at work\n{text}");
+    }
+
+    #[test]
+    fn the_bandeja_moves_dismisses_and_undoes_through_the_loop() {
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![bang(), Some(press(KeyCode::Char('j'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("Se detuvo") && !text.contains("Quiere ejecutar"), "j selected the error\n{text}");
+        let (_, text) = run_with(vec![bang(), Some(press(KeyCode::Char('x'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("1 te espera") && text.contains("descartado") && text.contains("u deshacer"), "{text}");
+        assert!(text.contains("Se detuvo"), "on to the next one by itself\n{text}");
+        let (_, text) = run_with(vec![bang(), Some(press(KeyCode::Char('x'))), Some(press(KeyCode::Char('u'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(text.contains("2 te esperan") && !text.contains("descartado"), "{text}");
+        let script = vec![bang(), Some(press(KeyCode::Char('x'))), Some(press(KeyCode::Esc)), bang(), Some(ctrl_c())];
+        let (_, text) = run_with(script, alert_board(), &mut seen);
+        assert!(text.contains("1 te espera") && !text.contains("descartado") && !text.contains("pide permiso"), "a dismissal outlives the sheet\n{text}");
+    }
+
+    #[test]
+    fn under_the_bandeja_the_radars_keys_do_nothing_and_a_click_outside_closes_it() {
+        let mut seen = Vec::new();
+        let (_, base) = run_with(vec![bang(), Some(ctrl_c())], alert_board(), &mut seen);
+        let (draws, text) = run_with(vec![bang(), Some(press(KeyCode::Char('i'))), Some(press(KeyCode::Char('q'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert_eq!(draws, 2, "i and q did nothing under the sheet");
         assert_eq!(text, base);
+        let (_, text) = run_with(vec![bang(), left_click((2, 2)), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(!text.contains("Bandeja"), "{text}");
+    }
+
+    #[test]
+    fn o_on_an_observed_session_closes_the_bandeja_and_selects_it_in_the_radar() {
+        let mut seen = Vec::new();
+        let (_, text) = run_with(vec![bang(), Some(press(KeyCode::Char('o'))), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(!text.contains("Bandeja"), "{text}");
+        assert!(text.contains("esperando permiso · hace <1 min"), "the detail shows the session that waits\n{text}");
+    }
+
+    #[test]
+    fn bang_with_nothing_waiting_shows_the_planet_and_nada_te_espera() {
+        let mut seen = Vec::new();
+        let (draws, text) = run_with(vec![bang(), Some(ctrl_c())], one_board(), &mut seen);
+        assert_eq!(draws, 2);
+        assert!(text.contains("Bandeja  nada te espera") && text.contains("Nada te espera."), "{text}");
     }
 
     #[test]
@@ -1316,7 +1277,8 @@ mod board_tests {
         }
         // The key after the one that closed it is an ordinary key again.
         let (_, text) = run_with(vec![open(), Some(press(KeyCode::Esc)), Some(press(KeyCode::Char('!'))), Some(ctrl_c())], alert_board(), &mut seen);
-        assert!(text.contains("esperando permiso · hace <1 min") && !text.contains("Ayuda"), "{text}");
+        assert!(text.contains("Bandeja  2 te esperan") && !text.contains("Ayuda"), "`!` opened the Bandeja
+{text}");
         // A click outside it closes it and reaches nothing under it: no session picked, no input focused. The window is
         // 104 cells wide in the middle of the 260 columns, rows 2 to 27.
         let on = |needle: &str, nth: usize| {

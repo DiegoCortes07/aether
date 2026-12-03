@@ -23,6 +23,7 @@ mod detail;
 mod finished;
 mod guard;
 mod help;
+mod inbox;
 mod hud;
 mod keybar;
 mod keys;
@@ -380,6 +381,11 @@ struct Board {
     watching: Option<String>,
     /// The window `n` opened over the radar (terminal-manager S8), while it is open: it takes every key.
     manage: Option<picker::Manage>,
+    /// The Bandeja (`tui::inbox`, bandeja S1–S3): its sheet while it is open, and what was dismissed in this run.
+    inbox: inbox::Inbox,
+    /// The selected Bandeja item's hosted terminal, read in solo-lectura (`live_terminal::Watch`), and the screen it
+    /// showed on the last frame.
+    inbox_screen: Option<(String, live_terminal::Watch, String)>,
     /// The programs `n` offers; `None` reads them from the environment the way the host does (`protocol::programs`).
     programs: Option<Vec<crate::terminal::protocol::ProgramInfo>>,
     /// The files `@` offers, listed per folder off the UI thread (terminal-manager S14; a test hands its own lister).
@@ -522,16 +528,12 @@ impl Board {
         dirty && self.rebuild(now)
     }
 
-    /// A selection key: Move/Select/ToggleGroup/NextAlert act (the key machine emits them in navigation focus alone).
+    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone).
     /// Space or Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on
-    /// a session changes nothing (the detail already follows the selection). `!` (NextAlert) is true only when it had
-    /// somewhere to go.
+    /// a session changes nothing (the detail already follows the selection).
     fn act(&mut self, action: &Action, now: u64) -> bool {
         if let Action::Pick { line, fold } = action {
             return self.pick(*line, *fold) && self.rebuild(now);
-        }
-        if *action == Action::NextAlert {
-            return self.next_alert() && self.rebuild(now);
         }
         if let Action::Jump(n) = action {
             return self.jump_target(*n).is_some_and(|id| self.reveal(&id)) && self.rebuild(now);
@@ -560,21 +562,6 @@ impl Board {
             return self.toggle_group();
         }
         moved
-    }
-
-    /// `!` (tui-constelacion S8): selects the next line that needs the user (`tree::needs_user`, what the avisos pill
-    /// counts), the first one after the selected line in the radar's order, wrapping to the first. The order is the
-    /// tree's with nothing folded, so a line inside a folded project is found too; its project is then unfolded, and
-    /// no other, so the line can be selected. False, and nothing changes, when no line needs the user or the only one
-    /// that does is already selected.
-    fn next_alert(&mut self) -> bool {
-        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
-        let needs_user = |line: &tree::TreeLine| matches!(line, tree::TreeLine::Session { row, .. } if tree::needs_user(row));
-        // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
-        let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
-        let Some(target) = (0..all.len()).map(|step| (after + step) % all.len()).find(|&at| needs_user(&all[at])) else { return false };
-        let id = all[target].id().to_owned();
-        self.reveal(&id)
     }
 
     /// Selects line `id` of the radar, unfolding its project first when it is folded (and no other project). False, and
@@ -1967,6 +1954,12 @@ where
                 if let (None, Some(manage), Screen::Panels(p)) = (body, board.manage.as_ref(), screen_for(frame.area(), state)) {
                     picker::render(frame, modal_body(&p), manage);
                 }
+                // The Bandeja floats over everything, the attached terminal included (bandeja S1).
+                if board.inbox.is_open() {
+                    let entries = board.inbox.entries(inbox_items(board, panel, hud));
+                    let screen = inbox_screen_of(board, &entries);
+                    inbox::render(frame, &board.inbox, &entries, screen.as_deref(), crate::collector::now_ms());
+                }
                 if let Some(selection) = selection {
                     if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
                         if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
@@ -2097,7 +2090,7 @@ where
         // frame, never bound to the chat's rows) and a right click pastes into the child. A modal, the command preview
         // drawn over the pane, and the drags and the release of a selection in progress stay the loop's.
         let pane_action = match (&event, attached.as_mut()) {
-            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() => {
+            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() && !board.inbox.is_open() => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let at = Position::new(m.column, m.row);
                 let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
@@ -2251,6 +2244,27 @@ where
                 }
                 continue;
             }
+            // The open Bandeja (bandeja S3) takes every key but Ctrl+C, which keeps arming the quit, and every click and
+            // wheel notch; a paste does nothing under it.
+            Some(Event::Key(key)) if board.inbox.is_open() && !(key.code == KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)) => {
+                if key.kind == KeyEventKind::Release {
+                    Action::None
+                } else {
+                    match inbox::key(key) {
+                        Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state),
+                        None => Action::None,
+                    }
+                }
+            }
+            Some(Event::Mouse(event)) if board.inbox.is_open() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let entries = board.inbox.entries(inbox_items(&board, panel.as_ref(), shown.as_ref()));
+                match inbox::mouse(&board.inbox, Rect::new(0, 0, size.width, size.height), &entries, event) {
+                    Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state),
+                    None => Action::None,
+                }
+            }
+            Some(Event::Paste(_)) if board.inbox.is_open() => Action::None,
             // The window `n` opened over the radar (terminal-manager S8) takes every key and paste while it is open; the
             // mouse does nothing under it. It is drawn over the radar only, so while a pane is attached (an `/open` that
             // arrived with the window open) it waits unseen and the keys go to the pane; it is back once the pane closes.
@@ -2387,7 +2401,7 @@ where
                     _ => false,
                 };
                 // `!`, Ctrl+N and `<`/`>` with nowhere to go change nothing, so nothing is redrawn (tui-constelacion S8).
-                let action = if matches!(action, Action::NextAlert | Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
+                let action = if matches!(action, Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
                 let action = if filtered && action == Action::None { Action::Redraw } else { action };
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
@@ -2539,6 +2553,12 @@ where
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             // The view uses this host identity, never a path or telemetry approximation.
+            // `!` (bandeja S3): the sheet opens over what is on screen, the first pending item selected.
+            Action::OpenInbox => {
+                let items = inbox_items(&board, panel.as_ref(), shown.as_ref());
+                board.inbox.open(items);
+                sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
+            }
             Action::OpenTerminal => match board.selected_terminal() {
                 // A pane of the screen (S9): the loop keeps running while it is attached.
                 Some(target) => {
@@ -2954,6 +2974,94 @@ fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, pane
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
     let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+}
+
+/// What the chat says when the Bandeja's `o` is about a session Aether only observes (bandeja S5).
+const ONLY_OBSERVED: &str = "Aether solo observa esa sesión: no tiene una terminal suya que abrir. La dejé seleccionada en Radar.";
+
+/// Everything that waits for the user, read from what the board, the chat and the HUD hold now (bandeja S2).
+fn inbox_items(board: &Board, panel: Option<&Panel>, hud: Option<&HudModel>) -> Vec<inbox::Item> {
+    let missions = panel.map(Panel::inbox_missions).unwrap_or_default();
+    inbox::items(&inbox::Sources {
+        rows: &board.rows,
+        events: &board.events,
+        hosted: &board.hosted,
+        question: panel.and_then(Panel::open_question),
+        missions: &missions,
+        lows: hud.map_or(&[], HudModel::lows),
+    })
+}
+
+/// The selected Bandeja item's terminal screen, when the watch is on that terminal and has read it.
+fn inbox_screen_of(board: &Board, entries: &[inbox::Entry]) -> Option<Vec<String>> {
+    let hosted = board.inbox.selected(entries).and_then(|at| entries.get(at)).and_then(|e| e.item.hosted.as_ref())?;
+    let (id, _, screen) = board.inbox_screen.as_ref().filter(|(id, _, _)| id == hosted)?;
+    let _ = id;
+    (!screen.trim().is_empty()).then(|| inbox::screen_tail(screen))
+}
+
+/// Keeps the Bandeja's read-only watch on the selected item's hosted terminal (bandeja S1): opened on the one now
+/// selected, dropped when the sheet closes or the item has none. True when the screen it shows changed.
+fn sync_inbox_screen(board: &mut Board, panel: Option<&Panel>, hud: Option<&HudModel>, host: &crate::terminal::client::ClientConfig) -> bool {
+    if !board.inbox.is_open() {
+        return board.inbox_screen.take().is_some();
+    }
+    let entries = board.inbox.entries(inbox_items(board, panel, hud));
+    let wanted = board.inbox.selected(&entries).and_then(|at| entries.get(at)).and_then(|e| e.item.hosted.clone());
+    if board.inbox_screen.as_ref().map(|(id, _, _)| id) != wanted.as_ref() {
+        let had = board.inbox_screen.take().is_some();
+        let target = wanted.as_ref().and_then(|id| board.hosted.iter().find(|s| s.id == *id));
+        let watch = match (target, panel.and_then(Panel::live_hidden)) {
+            (Some(target), Some(hidden)) => live_terminal::Watch::open(target, host.clone(), hidden).ok(),
+            _ => None,
+        };
+        board.inbox_screen = wanted.zip(watch).map(|(id, watch)| (id, watch, String::new()));
+        return had;
+    }
+    match board.inbox_screen.as_mut() {
+        Some((_, watch, seen)) => {
+            let now = watch.snapshot().screen;
+            if now == *seen { false } else { *seen = now; true }
+        }
+        None => false,
+    }
+}
+
+/// A key or a click on the open Bandeja (bandeja S3). `o` closes it and opens the item's terminal the way `o` on the
+/// radar does (its row selected first); on AETHER's question it gives the chat the keys, where the card waits; on a
+/// session Aether only observes it selects it in Radar and says why nothing opened.
+fn act_inbox(tray: inbox::Tray, board: &mut Board, panel: Option<&mut Panel>, hud: Option<&HudModel>, state: &mut State) -> Action {
+    let entries = board.inbox.entries(inbox_items(board, panel.as_deref(), hud));
+    match tray {
+        inbox::Tray::Close => {
+            board.inbox.close();
+            board.inbox_screen = None;
+            Action::Redraw
+        }
+        inbox::Tray::Open => {
+            let Some(item) = board.inbox.selected(&entries).and_then(|at| entries.get(at)).map(|e| e.item.clone()) else { return Action::None };
+            if matches!(item.need, inbox::Need::Question(_)) {
+                board.inbox.close();
+                board.inbox_screen = None;
+                state.focus = Focus::Input;
+                return Action::FocusInput;
+            }
+            let Some(row) = item.row else { return Action::None };
+            board.inbox.close();
+            board.inbox_screen = None;
+            let now = crate::collector::now_ms();
+            if board.reveal(&row) {
+                board.rebuild(now);
+            }
+            if item.hosted.is_some() {
+                Action::OpenTerminal
+            } else {
+                if let Some(panel) = panel { panel.tell(ONLY_OBSERVED.into()); }
+                Action::Redraw
+            }
+        }
+        other => if board.inbox.apply(other, &entries) { Action::Redraw } else { Action::None },
+    }
 }
 
 /// What the chat says when `o` or `O` finds no hosted terminal selected.

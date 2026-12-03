@@ -2821,8 +2821,8 @@ conversation has a message: tui-five-adjustments S1 restored the large planet wh
 tool chip is quiet text on the pill colour and says nothing when the tool went well; a failed one adds «falló». The
 danger confirmation keeps every word under one stripe row.
 
-**Keys (S8, `keys.rs`).** In navigation `!` selects the next line that needs the user (wrapping; a folded project that
-holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky. In the input both are
+**Keys (S8, `keys.rs`).** In navigation `!` opened the next line that needs the user until the Bandeja replaced it
+(«Bandeja», below: `!` now opens that sheet) and `?` opens the legend of the sky. In the input both are
 text. The input row's key bar names them. Since terminal-manager T6a the legend is the first section of the help window
 (below, «Help window and key bar»): Esc, `q`, `?` or F1 close it, and no other key does anything under it.
 
@@ -3200,7 +3200,7 @@ key the help does not describe:
 
 | Context | Bar |
 |---|---|
-| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
 | Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
 | Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
@@ -3239,7 +3239,7 @@ filter); Esc or Ctrl+C clear it. A kept filter stays until Esc in navigation cle
 query. The radar's top border says ` filtro «<query>» · N de M ` (sessions shown of the radar's) in cyan, its bottom
 border counts what is shown, and a filter that leaves nothing reads «sin coincidencias». The selection always stays on
 a row the filter shows (the nearest one, by the radar's selection rule). The telemetry bar keeps counting the whole
-radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
+radar: the filter hides, it does not forget. The jumps look only at what the filter shows; the Bandeja (`!`) lists what waits whatever the filter shows. The loop hands the
 key machine's query to the board after every key, and Esc, after the filter, leaves a pending confirmation alone (only Ctrl+X cancels it).
 
 **Quick jumps (`keys.rs` rule 17).** Ctrl+1 … Ctrl+9 select the n-th hosted terminal in the radar's order (the order
@@ -3264,7 +3264,7 @@ the last).
 (`tree::needs_user`: a permission wait or an error, what the amber «N avisos» pill already counted) wears its badge after
 its name, its state glyph bold in its colour: `⬡ codex ◆`, `✦ agy ✕`. A root session whose observed activity (its last
 event and its state) moved since the user last selected it wears the cyan «unread» dot `•` after that: `ϟ opencode •`.
-Selecting it (any way: keys, a click, `!`, a jump) reads it, and so does having its terminal attached in a pane. What is
+Selecting it (any way: keys, a click, the Bandeja's `o`, a jump) reads it, and so does having its terminal attached in a pane. What is
 on the radar when the TUI starts is read, a session seen for the first time is read, the age ticking alone is no
 activity, and a host that stops answering (its rows read «host sin observación actual») marks nothing. The telemetry
 bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
@@ -3474,7 +3474,7 @@ enviarla a AETHER»); the line stays in the input. Enter on a typed `!` line wit
 with a chip is refused the same way, with its own note. Only the user's own Enter runs a typed `!` line: the line break
 a keystroke paste ends with (a Ctrl+V the terminal types as keys, after a typed `!`) is the paste's, so the line waits in
 the input for the next Enter (`keys::State::burst_break`). On a `!` line, Enter right after a `\` sends (a path may end in
-one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` is still the next alert.
+one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` opens the Bandeja.
 
 **How it runs (`tui/shell.rs`, `chat/panel/bang.rs`).** Enter is `Action::Shell(<line>)`; the loop hands it to
 `Panel::run_shell` with the radar-selected session's project folder, else the selected hosted terminal's folder (the
@@ -3757,3 +3757,46 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
   `motion::tests::between_two_phases_only_the_animated_glyphs_are_redrawn`).
 - **Pruebas.** Las pruebas del bucle que no miran las animaciones corren con el reloj quieto (`Clock::Still`), y las de
   `motion/tests.rs` con uno falso cuya hora fijan ellas: nada duerme.
+
+## Bandeja (`odd/tasks/bandeja-riel-orbita.md` T1; S1–S3)
+
+One sheet over the interface that gathers everything that waits for the user (`src-tauri/src/tui/inbox.rs`). `!` in
+navigation opens it, with the first pending item selected; it replaced the jump to the next alert. It floats over the
+classic board and over an attached terminal alike, with the screen behind dimmed (`provider::dim_backdrop`, the
+provider modal's). At 140×44 it is the prototype's 116×36 box; when a 90×22 sheet with its margins does not fit, it
+takes the whole screen, and under 74 columns of body the preview goes under the list.
+
+**What waits, most urgent first** (within one kind, the one that waits longest first). Each source is something the TUI
+already holds; nothing is guessed:
+
+| Mark | Item | Source |
+|---|---|---|
+| `◆` amber | an agent asks for permission | a radar row in `waiting-permission` (`tree::needs_user`, what the «avisos» pill counts); tool and detail from its last `PermissionRequest` event |
+| `✕` ruby | an agent stopped | a root row in `error` (`tree::needs_user`), why from its last event; or a mission of this run that failed (`Mission::failed`), whose reason replaces the row's when both are the same terminal |
+| `?` lavender | AETHER asks | the chat's open `Confirm` while its keys may answer it (`Panel::open_question`: no turn runs, the engine still holds it) |
+| `↗` emerald | a branch is ready | a mission of this run that settled with a branch `readiness` found ready (ahead of its base, clean worktree, no git operation half done); neither merged nor discarded (`Aether::inbox_missions`) |
+| `◔` amber, ruby | a quota runs low | every window under `hud::LOW_SHARE` (30 %), ruby under `hud::CRITICAL_SHARE` (10 %) (`HudModel::lows`) |
+
+The «branch ready» item comes from git facts AETHER reads when the mission settles (the ones its final report says as
+«Lista para integrar en …»), not from the agent's own closing line «RAMA LISTA PARA INTEGRAR: sí» (`aether/edit/handoff.rs`):
+nothing parses that line, and the facts are what `/merge` relies on. The settle keeps them in `Mission::ready` and its
+time in `Mission::settled_ms`.
+
+**The sheet.** Left, two rows per item: its mark, who (brand icon and name, `✦ AETHER`, or the provider) and how long
+ago; then what it needs and its one fact (`pide permiso · npm test`, `se detuvo · 429 …`, `rama lista · 3 commits`,
+`cuota 5h · queda 3 %`). Right, what one would open the terminal to read: the agent's mascot (`sprite.rs`), project and
+model, then what it wants to run and where, why it stopped, the files and commits of a ready branch, the question with
+how long before it expires, or the quota's bar and when it renews. For a terminal Aether hosts, the preview shows the
+last lines of its screen, read in solo-lectura with the same watch `/live` uses (`live_terminal::Watch`, opened on the
+selected item only and dropped when the sheet closes). A session Aether only observes says so: it can only be answered
+in its own window. With nothing pending: the planet and «Nada te espera».
+
+**Keys.** `j`/`k` and the arrows move (wrapping); `o` closes the sheet and opens the item's terminal the way `o` on the
+radar does, its row selected first (a session Aether only observes is selected in Radar and the chat says why nothing
+opened; AETHER's question gives the chat the keys, where its card waits); `x` dismisses it and moves on to the next
+pending one; `u` takes the last dismissal of this opening back; Esc, or a click outside the sheet, closes it. A
+dismissed item stays in place, faint, until the sheet closes, and is gone after that; a new situation (a new permission
+request, a new question) is a new item. Ctrl+C keeps arming the quit; every other key does nothing under the sheet. A
+click selects an item or does what its hint says, and the wheel moves.
+
+**Not yet (later slices).** Answering from the sheet (T2) and the line of the day (T3).

@@ -424,6 +424,11 @@ impl Log {
         std::mem::replace(answered, button) != button
     }
 
+    /// The title and the words of the newest card (bandeja S2), whatever its state: the caller knows whether it waits.
+    pub(super) fn last_confirm(&self) -> Option<(&str, &str)> {
+        self.entries.iter().rev().find_map(|e| match e { Entry::Confirm { title, what, .. } => Some((title.as_str(), what.as_str())), _ => None })
+    }
+
     /// Whether a card of Radar's still waits for its answer: the newest one, asked with words or open with its keys.
     fn card_waits(&self) -> bool {
         matches!(self.card, Card::Ask | Card::Keys) && self.entries.iter().any(|e| matches!(e, Entry::Confirm { .. }))

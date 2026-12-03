@@ -45,7 +45,7 @@
 //!    is text, or nothing.
 //!
 //! 10. Alerts and help (tui-constelacion S8, terminal-manager S10), in navigation focus with no detail window on screen:
-//!    `!` asks the board for the next line of the radar that needs the user (`Action::NextAlert`) and `?` opens the help
+//!    `!` opens the Bandeja (`Action::OpenInbox`, `tui::inbox`), which then takes every key the loop gives it, and `?` opens the help
 //!    window (`Modal::Legend`, `Action::OpenHelp`): the legend of the radar and every shortcut (`tui::help`). F1 opens it
 //!    from any focus, the input, command mode, a detail window and the secret entry included, and never types anything;
 //!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
@@ -372,8 +372,9 @@ pub(crate) enum Action {
     PreviewPick(usize),
     /// A key or a click for the windows of the detail panel (rule 9).
     Window(Win),
-    /// `!` in navigation (rule 10): select the next line of the radar that needs the user. The board finds it.
-    NextAlert,
+    /// `!` in navigation (rule 10): open the Bandeja (`tui::inbox`, bandeja S3) with its first pending item selected. The
+    /// loop opens it on the board; while it is open the loop gives it the keys before this machine.
+    OpenInbox,
     /// `?` in navigation or F1 anywhere (rule 10): the help window is now open (`Modal::Legend`), at its top.
     OpenHelp,
     /// Esc, `q`, `?` or F1 with the help window open, or a click outside it: it closed, and nothing else happened.
@@ -1541,7 +1542,7 @@ impl State {
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => Action::CopyCode,
             KeyCode::Char('y') => Action::CopyReply,
             // `!` and `?` (rule 10) belong to the radar: with a detail window on screen they do nothing.
-            KeyCode::Char('!') if !self.window => Action::NextAlert,
+            KeyCode::Char('!') if !self.window => Action::OpenInbox,
             KeyCode::Char('?') if !self.window => self.open_help(),
             // The radar filter (rule 16): `f` types it, Esc clears a kept one.
             KeyCode::Char('f') if !self.window => {

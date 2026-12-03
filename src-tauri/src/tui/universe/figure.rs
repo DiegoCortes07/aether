@@ -171,6 +171,26 @@ fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
     Line::from(spans)
 }
 
+/// `sprite` without its sparkles (`y`, `*`), over whatever is under it: a transparent pixel keeps the cell's own
+/// background (the Bandeja draws it on its sheet, not on the night).
+pub(super) fn bare(sprite: &[&str]) -> Vec<Line<'static>> {
+    let pixel = |row: usize, col: usize| sprite.get(row).and_then(|r| r.chars().nth(col)).filter(|ch| !matches!(ch, 'y' | '*')).and_then(colour);
+    let cols = sprite.first().map_or(0, |r| r.chars().count());
+    (0..sprite.len() / 2)
+        .map(|line| {
+            let spans = (0..cols)
+                .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
+                    (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                    (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                    (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                    (None, None) => Span::raw(" "),
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
 pub(super) fn colour(ch: char) -> Option<Color> {
     PALETTE.iter().find(|(c, _)| *c == ch).map(|(_, colour)| *colour)
 }

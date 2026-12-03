@@ -50,6 +50,23 @@ pub(super) struct HudModel {
     /// What is left of each quota provider (S14): its name and the lowest share left among its windows, as the quota
     /// panel says it; a provider without a reading is absent, never 0.
     left: Vec<(&'static str, u8)>,
+    /// Every window under `LOW_SHARE`, for the Bandeja (bandeja S2), in the providers' order.
+    lows: Vec<Low>,
+}
+
+/// A quota window that runs low (under `LOW_SHARE`): what the Bandeja lists of it (bandeja S2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Low {
+    /// The agent whose brand it wears (`theme::identity`): `claude`, `codex`, `agy`.
+    pub(super) agent: &'static str,
+    /// The provider as the quota panel names it.
+    pub(super) provider: &'static str,
+    /// The window's short label, as the quota panel draws it (`5h`, `Sem`).
+    pub(super) window: String,
+    /// The share left, in percent.
+    pub(super) left: u8,
+    /// When it renews (ms since the epoch), when the reading says.
+    pub(super) resets_at: Option<u64>,
 }
 
 impl HudModel {
@@ -81,6 +98,9 @@ impl HudModel {
         self
     }
 
+    /// The quota windows under `LOW_SHARE` (bandeja S2).
+    pub(super) fn lows(&self) -> &[Low] { &self.lows }
+
     /// True when the row carries the stale-build warning, which the bar draws in amber.
     #[cfg(test)]
     pub(super) fn warns(&self) -> bool { self.stale_build }
@@ -97,9 +117,18 @@ impl HudModel {
 /// (`ClaudeUsageStatus::default()`, waiting for the status line).
 pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus>, now_ms: u64) -> HudModel {
     let quota = quota_model(usage, claude, now_ms);
-    let left = [(Agent::Claude, "Claude"), (Agent::Codex, "Codex"), (Agent::Agy, "Antigravity")]
+    const PROVIDERS: [(Agent, &str, &str); 3] = [(Agent::Claude, "Claude", "claude"), (Agent::Codex, "Codex", "codex"), (Agent::Agy, "Antigravity", "agy")];
+    let left = PROVIDERS
         .into_iter()
-        .filter_map(|(agent, name)| usage.iter().find(|u| u.agent == agent)?.windows.iter().filter_map(|w| left_of(w, now_ms)).min().map(|left| (name, left)))
+        .filter_map(|(agent, name, _)| usage.iter().find(|u| u.agent == agent)?.windows.iter().filter_map(|w| left_of(w, now_ms)).min().map(|left| (name, left)))
+        .collect();
+    let lows = PROVIDERS
+        .into_iter()
+        .filter_map(|(agent, provider, brand)| Some((usage.iter().find(|u| u.agent == agent)?, provider, brand)))
+        .flat_map(|(plan, provider, brand)| plan.windows.iter().filter_map(move |w| {
+            let left = left_of(w, now_ms).filter(|left| *left < LOW_SHARE)?;
+            Some(Low { agent: brand, provider, window: super::quota::window_label(w), left, resets_at: w.resets_at })
+        }))
         .collect();
     HudModel {
         word: word.to_string(),
@@ -108,6 +137,7 @@ pub(super) fn hud_model(word: &str, usage: &[PlanUsage], claude: Option<&ClaudeU
         quota,
         stale_build: false,
         left,
+        lows,
     }
 }
 
@@ -129,8 +159,8 @@ pub(super) struct Chat {
 
 /// The share left of a quota, in percent, from which the bar names its provider (tui-remodel S2), and under which it
 /// is said in ruby: the marks the bar always coloured its shares by.
-const LOW_SHARE: u8 = 30;
-const CRITICAL_SHARE: u8 = 10;
+pub(super) const LOW_SHARE: u8 = 30;
+pub(super) const CRITICAL_SHARE: u8 = 10;
 /// What the bar says before the shares that run low.
 const LOW_WORDS: &str = "cuota baja: ";
 
