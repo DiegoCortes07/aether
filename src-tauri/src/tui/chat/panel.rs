@@ -358,6 +358,8 @@ impl Engine for aether::Aether {
 pub(in crate::tui) enum Request {
     /// `/open <agente>`: show this host terminal (its exact id, without `t-`) in the terminal view. Nothing was written to it.
     OpenTerminal(String),
+    /// Observe only the visible host screen of this exact terminal id.
+    ObserveTerminal(String),
     OpenIntegratorPrompt(Box<crate::terminal::protocol::SessionInfo>),
     /// `/watch` (S13): a watched agent ended, started waiting for permission or went idle after working; its entry is
     /// already in the log. The loop rings the terminal bell. Nothing was written to any terminal.
@@ -453,6 +455,7 @@ pub(in crate::tui) struct Panel {
     rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, Vec<super::Spot>)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
+    live_hidden: Option<crate::persistence::Hidden>,
     engine: Option<Arc<dyn Engine>>,
     events: Option<ReadEvent>,
     tool_started: Option<(String, Instant)>,
@@ -530,9 +533,17 @@ impl Panel {
     }
 
     /// `observe_host` over any terminals (a test's fake host).
-    pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assistant::actions::Terminals>, hidden: crate::persistence::Hidden) -> Self {
+pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assistant::actions::Terminals>, hidden: crate::persistence::Hidden) -> Self {
+        self.live_hidden = Some(hidden.clone());
         self.host = Some(assistant::HostObservation::start(terminals, hidden));
         self
+    }
+
+    pub(in crate::tui) fn live_hidden(&self) -> Option<crate::persistence::Hidden> {
+        // A default radar observation can exist before the visibility database is loaded.
+        // Unlike the ordinary radar, this screen reader must refuse without that policy.
+        self._backend.as_ref()?;
+        self.live_hidden.clone()
     }
 
     pub(in crate::tui) fn hosted_snapshot(&self) -> Option<(Instant, Result<Vec<crate::terminal::protocol::SessionInfo>, ()>)> {
@@ -549,7 +560,7 @@ impl Panel {
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -615,9 +626,7 @@ impl Panel {
         match word {
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
-            "live" => {
-                self.note = Some(self.live_test.command(arg, crate::live_test::snapshot, crate::live_test::web::open));
-            }
+            "live" => self.live_command(arg),
             "login" => {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
@@ -650,6 +659,20 @@ impl Panel {
             },
         }
         self.refresh_engine_view();
+    }
+
+    fn live_command(&mut self, arg: &str) {
+        let arg = arg.trim();
+        let (verb, target) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+        if verb == "terminal" {
+            if let Some(id) = super::super::live_terminal::exact_id(target) {
+                self.requests.push(Request::ObserveTerminal(id.to_owned()));
+            } else {
+                self.note = Some("Uso: /live terminal <t-ID exacto>.".into());
+            }
+        } else {
+            self.note = Some(self.live_test.command(arg, crate::live_test::snapshot, crate::live_test::web::open));
+        }
     }
 
     fn pending_diff_command(&mut self, session: Option<&str>) {
@@ -1388,7 +1411,7 @@ impl Panel {
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer

@@ -30,6 +30,7 @@ mod keys;
 mod last;
 mod layout;
 mod live_test_view;
+mod live_terminal;
 mod legend;
 mod mouse;
 mod picker;
@@ -1501,6 +1502,21 @@ where
                         state.focus = Focus::Navigation;
                     }
                     None => panel.tell(format!("La terminal t-{id} ya no está en el radar; no se abrió nada.")),
+                }
+                changed = true;
+            }
+            chat::Request::ObserveTerminal(id) => {
+                board.sync_missions(Some(&*panel), crate::collector::now_ms());
+                let target = board.host_current.then(|| board.hosted.iter().find(|session| session.id == id)).flatten();
+                match (target, panel.live_hidden()) {
+                    (Some(target), Some(hidden)) => match live_terminal::Watch::open(target, host.clone(), hidden) {
+                        Ok(watch) => {
+                            panel.live_test.observe(watch);
+                            panel.tell("Pantalla alojada en solo lectura. /live close la oculta.".into());
+                        }
+                        Err(_) => panel.tell("No se pudo iniciar el visor de terminal.".into()),
+                    },
+                    _ => panel.tell("No hay una terminal visible con ese t-ID exacto.".into()),
                 }
                 changed = true;
             }

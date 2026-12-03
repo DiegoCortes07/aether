@@ -123,10 +123,10 @@ pub(crate) const COMMANDS: [Command; 62] = [
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
     Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
+    // After login so /l keeps its existing first completion.
+    Command { name: "live", usage: super::live_test_view::USAGE, about: "muestra pruebas o una terminal alojada en solo lectura; open abre la vista web local", takes_args: true },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
-    // After login so /l keeps its existing first completion.
-    Command { name: "live", usage: super::live_test_view::USAGE, about: "muestra las pruebas sin interrumpir el chat; open abre la vista web local", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 

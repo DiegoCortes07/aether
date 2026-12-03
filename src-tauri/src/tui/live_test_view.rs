@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 
-pub(super) const USAGE: &str = "/live [open|close]";
+pub(super) const USAGE: &str = "/live [open|close|terminal <t-ID>]";
 const TITLE: &str = "Pruebas en vivo";
 const READY: &str = "Aether live test";
 const ISOLATED: &str = "Datos de ejemplo. Chat, terminales, comandos y configuración desactivados.";
@@ -21,6 +21,7 @@ const ISOLATED: &str = "Datos de ejemplo. Chat, terminales, comandos y configura
 pub(super) struct Viewer {
     open: bool,
     snapshot: Option<Snapshot>,
+    hosted: Option<super::live_terminal::Watch>,
 }
 
 impl Viewer {
@@ -39,8 +40,10 @@ impl Viewer {
             "" | "close" => {
                 self.open = false;
                 self.snapshot = None;
+                self.hosted = None;
                 "Vista en vivo cerrada; las pruebas no se interrumpen.".into()
             }
+            "open" if self.hosted.is_some() => "La vista de terminal no es una página web.".into(),
             "open" => match snapshot().and_then(|frame| frame.url) {
                 Some(url) => match open(&url) {
                     Ok(()) => "Vista web local solicitada al navegador.".into(),
@@ -52,6 +55,12 @@ impl Viewer {
         }
     }
 
+    pub(super) fn observe(&mut self, watch: super::live_terminal::Watch) {
+        self.open = true;
+        self.snapshot = Some(watch.snapshot());
+        self.hosted = Some(watch);
+    }
+
     /// Called on the chat's existing idle tick. The spectator takes no snapshots while hidden.
     pub(super) fn poll(&mut self) -> bool {
         self.update(crate::live_test::snapshot)
@@ -61,7 +70,11 @@ impl Viewer {
         if !self.open {
             return false;
         }
-        let next = snapshot();
+        let next = self
+            .hosted
+            .as_ref()
+            .map(super::live_terminal::Watch::snapshot)
+            .or_else(snapshot);
         let changed = match (&self.snapshot, &next) {
             (None, None) => false,
             (Some(a), Some(b)) => a.summary != b.summary || a.screen != b.screen || a.url != b.url,
@@ -389,6 +402,7 @@ mod tests {
                 screen: "  ╭── Radar ──╮\n  │ actual row │".into(),
                 url: None,
             }),
+            ..Viewer::default()
         };
         for (width, height) in [(54, 18), (120, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

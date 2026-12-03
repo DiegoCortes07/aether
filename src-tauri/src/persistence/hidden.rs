@@ -57,6 +57,11 @@ impl Hidden {
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, bool>> { self.0.write().unwrap_or_else(|e| e.into_inner()) }
 
     pub fn contains(&self, session_id: &str) -> bool { self.read().contains_key(session_id) }
+
+    /// Includes both user visibility flags and protected session identities.
+    pub(crate) fn hides_session_identity(&self, session_id: &str) -> bool {
+        hides_session(&self.read(), session_id)
+    }
     pub fn is_deleted(&self, session_id: &str) -> bool { self.read().get(session_id).copied().unwrap_or(false) }
     pub fn ids(&self) -> HashSet<String> { self.read().keys().cloned().collect() }
     pub fn is_empty(&self) -> bool { self.read().is_empty() }

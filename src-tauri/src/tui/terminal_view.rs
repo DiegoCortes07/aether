@@ -12,7 +12,7 @@ mod attached;
 mod pane;
 pub(super) use attached::{is_prefix, Attached, Focus, Outcome, Pointer, TOO_SMALL};
 #[cfg(test)]
-pub(super) use pane::tests::FakeHost;
+pub(super) use pane::tests::{session as test_session, FakeHost};
 
 #[cfg(test)]
 mod tests;
