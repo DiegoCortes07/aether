@@ -3874,3 +3874,40 @@ its first row on the line over the chat (T6 draws them as thin bars).
 **Not yet (later tramos).** The pixel wordmark, the rail's own rows (status mark, brand icon, subagent dots), hover and
 the floating detail (T5). The planet in its orbit and the quotas as bars (T6). The full-screen terminal (T7). The
 orbit's motion (T8). Live tests in the rail (T9).
+
+## Riel · Órbita: the rail (`odd/tasks/bandeja-riel-orbita.md` T5; S9)
+
+**The wordmark.** «AETHER» in half-block pixels over the rail (`tui::wordmark`): letters three pixels wide and five
+tall, 23 cells by 3 rows, each column a step from `theme::LAVENDER` to the ring's pink (`universe::RING`).
+
+**The rows (`roster::rail`).** One list, never side by side. Each project is a quiet heading. Each root session is one
+row: the cursor, its state mark, its brand icon and its name, the «done» check and the «unread» dot as on the radar,
+and, while its sub-agents are not listed under it, one dot per sub-agent at the right of the row. A dot is ruby for one
+that failed, amber for one waiting for the user, cyan for one working, and quiet otherwise. The cursor `❯` takes the
+colour of the agent it stands on. The rail shows no model, no state word and no age. The tree lines are the radar's, each
+carried by exactly one row, so `j`/`k`, Space, Tab, the filter, the scroll and a click work as on the radar. Standing on
+a session or on one of its sub-agents lists the sub-agents under it (each its own line, as on the radar) and its dots go.
+
+**Standing on a session (`tui::render_peek`).** In navigation, with no window open, under the rows of the rail:
+- a rule that starts in the agent's colour;
+- its mascot;
+- who it is, the project and the model, what it does and since when;
+- its sub-agents (a failed one in ruby, the finished ones counted);
+- the last thing it said, in plain words and at most three rows broken between words;
+- `o terminal` and `0 detalle`.
+
+All of it comes from `detail::Model`, the same session the detail panel draws. While you type to AETHER it is not drawn.
+
+**The floating detail.** `layout::sheet` is the rail layout's `detail` rect: 100×30 at most, centred, two cells clear of
+every edge. While one of the detail's windows is open (`0` the session, `1`–`4` the others, as before), the screen steps
+back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet. The sheet takes the
+wheel and the clicks before the chat under it, and `Esc` goes back as in the classic panel. With no window open the
+sheet is not there: the mouse code drops its rect, and its cells are the chat's.
+
+**Deviations from the prototype.**
+- The projects stay as quiet headings. The radar's keys, its folding and its filter move through the project lines, and
+  dropping them would change how the rail is navigated.
+- The prototype's `Espacio` opens the detail; here Space and Tab still fold a project (existing keys win), and the detail
+  opens with `0`, as before.
+- «Al pasar» is standing on a row with the keys or a click: the mouse moving over a row does not show it, because the
+  TUI does not track mouse movement today.

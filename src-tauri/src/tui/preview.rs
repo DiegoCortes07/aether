@@ -457,6 +457,10 @@ fn write_the_preview_page() {
         ("110×40 · Riel · sin columna derecha: las cuotas en una línea sobre el chat", rail(|| scene(110, 40, &typing, true))),
         ("96×40 · Riel · bajo 100 columnas: el layout estrecho de hoy", rail(|| scene(96, 40, &typing, true))),
         ("140×44 · Riel · Bandeja", rail(|| inbox_scene(140, 44, 0, false))),
+        ("140×44 · Riel · de pie en un agente: lo esencial bajo el riel, cursor de su color", rail(|| detail_scene(140, 44, &State::default(), "c", &[]))),
+        ("140×44 · Riel · de pie en un subagente (la lista se abre)", rail(|| detail_scene(140, 44, &State::default(), "g", &[]))),
+        ("140×44 · Riel · detalle flotante (0)", rail(|| detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Session)]))),
+        ("140×44 · Riel · detalle flotante · Subagentes (1)", rail(|| detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents)]))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

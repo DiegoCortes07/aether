@@ -260,8 +260,8 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
 /// The chat and the rail are drawn without borders, but `aether` and `radar` are given one cell larger on every side
 /// than what is drawn, as if they had one: every hit-test that takes the inside of the panel's block (the chat's
 /// transcript, its buttons, the selection, a click on the radar) lands where the frame drew. `quota` is the right
-/// column, or the quota line, as drawn; `detail` is empty (the detail is a floating sheet); `input` is the text row(s)
-/// inside the box. No two rects overlap.
+/// column, or the quota line, as drawn; `detail` is the floating detail (`sheet`), over the chat; `input` is the
+/// text row(s) inside the box. No two of the others overlap.
 pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
     let Rect { x, y, width, height } = area;
     if width < RAIL_FROM || height < RAIL_MIN_HEIGHT {
@@ -290,11 +290,23 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
         hud: Rect::new(x, y, width, 0),
         radar: Rect::new(list.x - 1, list.y - 1, list.width + 2, list.height + 2),
         quota,
-        detail: Rect::default(),
+        detail: sheet(area),
         aether: Rect::new(chat.x - 1, chat.y - 1, chat.width + 2, chat.height + 2),
         input: Rect::new(chat_x + 2, box_y + 1, chat_w.saturating_sub(4), rows),
     })
 }
+
+/// The floating detail of the rail layout (S9): `SHEET_W`×`SHEET_H` at most, centred, two cells clear of every edge.
+/// It covers the chat, so it is only on screen, and only takes clicks, while one of the detail's windows is open.
+pub(crate) fn sheet(area: Rect) -> Rect {
+    let width = SHEET_W.min(area.width.saturating_sub(4));
+    let height = SHEET_H.min(area.height.saturating_sub(4));
+    Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height)
+}
+
+/// The largest floating detail: the prototype's sheet.
+pub(crate) const SHEET_W: u16 = 100;
+pub(crate) const SHEET_H: u16 = 30;
 
 /// The input box around the rail layout's `input` rows: a border and a cell of air on each side.
 pub(crate) fn input_box(input: Rect) -> Rect {

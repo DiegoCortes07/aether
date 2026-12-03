@@ -526,3 +526,89 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
     }
     out
 }
+
+/// A sub-agent as a dot of the rail (bandeja-riel-orbita S9): ruby when it failed, amber while it waits for the user,
+/// cyan while it works, quiet otherwise.
+fn dot(kid: &RadarRow) -> Span<'static> {
+    let colour = match kid.state {
+        "error" => theme::RUBY,
+        "waiting-permission" => theme::AMBER,
+        "working" | "running-tool" => theme::CYAN,
+        _ => theme::MUTED,
+    };
+    Span::styled(UNREAD, Style::new().fg(colour))
+}
+
+/// The cursor of the rail: `❯` in the colour of the agent it stands on (S9: «el cursor toma el color del agente»).
+fn rail_gutter(selected: bool, colour: Color) -> Span<'static> {
+    if selected { Span::styled(CURSOR, Style::new().fg(colour).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") }
+}
+
+/// The list of «Riel · Órbita» (bandeja-riel-orbita S9) for an inner width of `width`: one list, the projects as quiet
+/// headings and every root session as one row with its state mark, its brand icon, its name and, while its
+/// sub-agents are not listed under it, one dot per sub-agent at the right (ruby for one that failed). The same tree
+/// lines as `roster`, each carried by exactly one row, so the keys, the scroll and a click work on it the same way;
+/// the selected row has the cursor in its agent's colour and the band. No model, no state word, no age: standing on a
+/// session says them (`tui::render_peek`).
+pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> Roster {
+    let mut out = Roster::default();
+    let mut y = 0;
+    for group in projects(tree, selected) {
+        let mut rows: Vec<(Vec<Span<'static>>, usize, bool)> = Vec::new();
+        if let Some((at, TreeLine::Header { name, collapsed, sessions, .. })) = group.header {
+            let picked = selected == Some(at);
+            let style = Style::new().fg(if group.inside || picked { theme::NEUTRAL } else { theme::MUTED });
+            let mut spans = vec![gutter(picked), Span::styled(cut(name, width.saturating_sub(2)), style)];
+            if *collapsed {
+                spans.push(Span::styled(format!(" · {sessions}"), quiet(picked)));
+            }
+            rows.push((banded(spans, picked), at, false));
+        }
+        for family in &group.families {
+            let row = family.row;
+            let picked = selected == Some(family.at);
+            let who = theme::identity_of(&row.agent, row.source.as_deref());
+            let active = is_active(row.state);
+            let brand = Style::new().fg(if active { who.color } else { theme::MUTED });
+            let name = if active { Style::new().fg(who.color).add_modifier(Modifier::BOLD) } else { quiet(picked) };
+            let dots: Vec<Span<'static>> = if family.open { Vec::new() } else { family.kids.iter().map(|(_, kid, _)| dot(kid)).collect() };
+            let mut marks = Vec::new();
+            if row.done {
+                marks.extend([Span::raw(" "), done()]);
+            }
+            if row.unread {
+                marks.extend([Span::raw(" "), unread()]);
+            }
+            // The dots keep a cell free at the right and at least one between them and the name.
+            let dots_room = width.saturating_sub(LEFT + 2 + 4 + cells(&marks)).min(dots.len());
+            let right: Vec<Span<'static>> = dots.into_iter().take(dots_room).collect();
+            let room = width.saturating_sub(LEFT + 2 + cells(&marks) + cells(&right) + usize::from(!right.is_empty()) + END);
+            let mut left = vec![rail_gutter(picked, who.color), glyph(row.state, picked), Span::raw(" "), Span::styled(who.icon, brand), Span::styled(format!(" {}", cut(&family.label, room)), name)];
+            left.extend(marks);
+            let mut right = right;
+            right.push(blank(END));
+            rows.push((joined(left, right, width, picked), family.at, turns(row)));
+            if family.open {
+                for (at, kid, last) in &family.kids {
+                    let picked = selected == Some(*at);
+                    let branch = alert_colour(kid.state).map_or(quiet(picked), |colour| Style::new().fg(colour));
+                    let text = if kid.state == "idle" && !picked { quiet(picked) } else { Style::new().fg(if picked { theme::TEXT } else { theme::NEUTRAL }) };
+                    let indent = 2 * kid.depth;
+                    let room = width.saturating_sub(2 + indent + 2 + 2 + END);
+                    let left = vec![gutter(picked), blank(indent), Span::styled(if *last { "└ " } else { "├ " }, branch), Span::styled(cut(kid.role.as_deref().unwrap_or(NO_ROLE), room), text)];
+                    rows.push((joined(left, vec![dot(kid), blank(END)], width, picked), *at, false));
+                }
+            }
+        }
+        for (row, (spans, line, turning)) in rows.into_iter().enumerate() {
+            if selected == Some(line) {
+                out.selected = Some(y + row..y + row + 1);
+            }
+            out.marks.push(Mark { x: 0, y: y + row, spans, line: Some(line), turning });
+        }
+        let taken = out.marks.iter().filter(|mark| mark.y >= y).count();
+        out.height = y + taken;
+        y += taken + GAP_Y;
+    }
+    out
+}

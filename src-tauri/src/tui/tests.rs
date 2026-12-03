@@ -6744,7 +6744,7 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_o
     let rows: Vec<&str> = rail.lines().collect();
     assert_eq!(rail.matches('╭').count(), 1, "one box, the input's: {rail}");
     assert!(rows[39].contains('╭') && rows[41].contains('╰'), "the input box sits over the hints: {rail}");
-    assert!(rows[2].starts_with("  ✦ AETHER"), "the brand over the rail: {rail}");
+    assert!(rows[1].starts_with("   ▀▀▀ ▀▀▀ ▀▀▀"), "AETHER in pixels over the rail: {rail}");
     assert!(!rail.contains(crate::version::VERSION), "no status bar: {rail}");
     assert!(rows[1].contains("Observador") && rows[1].contains("sin señal"), "the observer's state stays in sight: {rail}");
     assert!(rows[42].contains("i escribir"), "the key hints under the box: {:?}", rows[42]);
@@ -6753,4 +6753,12 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_o
         assert!(hud.starts_with(" ✦ AETHER │  Observador"), "{screen}");
     }
     assert_eq!(classic, screen(&drawn(140, 44, &State::default())), "switching back draws today's screen again");
+}
+
+/// What a session last said, under the rail (bandeja-riel-orbita S9), breaks between words; a word longer than a row
+/// is cut.
+#[test]
+fn the_peek_wraps_between_words_and_cuts_only_a_word_longer_than_its_row() {
+    assert_eq!(peek_wrap("«Lancé dos subagentes: uno busca el cálculo»", 22), ["«Lancé dos subagentes:", "uno busca el cálculo»"]);
+    assert_eq!(peek_wrap("a abcdefghij", 4), ["a", "abcd", "efgh", "ij"]);
 }

@@ -2928,6 +2928,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 frame.render_widget(Block::new().style(Style::new().bg(universe::NIGHT)), area);
                 render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
                 render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                render_sheet(frame, area, p.detail, content);
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
@@ -2999,10 +3000,20 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
     let focus = state.focus == Focus::Input && state.modal.is_none();
     let quiet = Style::new().fg(theme::MUTED);
-    // The brand, over the rail.
-    let brand = Line::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD));
-    frame.render_widget(Paragraph::new(brand), Rect::new(list.x, p.hud.y + 2, list.width, 1));
+    // AETHER in pixels over the rail (S9), from the planet's lavender to the pink of its ring.
+    let mark = wordmark();
+    let mark_area = Rect::new(list.x + 1, p.hud.y + 1, WORDMARK_COLS.min(list.width.saturating_sub(1)), mark.len() as u16);
+    frame.render_widget(Paragraph::new(mark), mark_area);
     render_radar(frame, p.radar, content, theme::Halo::Idle, false);
+    // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
+    if let (Focus::Navigation, None, false, Some(session)) = (state.focus, state.modal, content.window_open(), content.session.as_ref()) {
+        let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
+        let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
+        let top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
+        if top < list.y + list.height {
+            render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
+        }
+    }
     // Over the chat: the engine at the left, what needs saying at the right.
     let top = Rect::new(chat_area.x, p.aether.y, chat_area.width, 1);
     if let Some(label) = label {
@@ -3036,6 +3047,144 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     // The quotas: the right column, or one line over the chat.
     let lines = quota.lines(usize::from(p.quota.width), usize::from(p.quota.height));
     frame.render_widget(Paragraph::new(lines), p.quota);
+}
+
+/// The pixel letters of the wordmark, three pixels wide and five tall (`#` lit).
+const LETTERS: [(char, [&str; 5]); 5] = [
+    ('A', ["###", "#.#", "###", "#.#", "#.#"]),
+    ('E', ["###", "#..", "##.", "#..", "###"]),
+    ('T', ["###", ".#.", ".#.", ".#.", ".#."]),
+    ('H', ["#.#", "#.#", "###", "#.#", "#.#"]),
+    ('R', ["##.", "#.#", "##.", "#.#", "#.#"]),
+];
+/// The wordmark's width: six letters of three columns and a column between each two.
+const WORDMARK_COLS: u16 = 23;
+
+/// «AETHER» in half-block pixels (bandeja-riel-orbita S9): 23 cells by 3 rows, each column a step from
+/// `theme::LAVENDER` to the ring's pink (`universe::RING`). Two pixel rows per row of cells: `▀` for a lit top pixel
+/// (over the lit bottom one's colour when both are), `▄` for a lit bottom one alone; an unlit pixel is the night.
+fn wordmark() -> Vec<Line<'static>> {
+    let width = usize::from(WORDMARK_COLS);
+    let lit = |row: usize, col: usize| -> bool {
+        let (letter, dx) = (col / 4, col % 4);
+        row < 5 && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
+    };
+    (0..3)
+        .map(|line| {
+            Line::from(
+                (0..width)
+                    .map(|col| {
+                        let colour = theme::mix(theme::LAVENDER, universe::RING, col as f32 / (width - 1) as f32);
+                        match (lit(2 * line, col), lit(2 * line + 1, col)) {
+                            (true, true) => Span::styled("▀", Style::new().fg(colour).bg(colour)),
+                            (true, false) => Span::styled("▀", Style::new().fg(colour)),
+                            (false, true) => Span::styled("▄", Style::new().fg(colour)),
+                            (false, false) => Span::raw(" "),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// What standing on a session of the rail shows under its rows (bandeja-riel-orbita S9, «al pasar se ve lo esencial»):
+/// a rule that starts in its agent's colour, its mascot, who it is, the project and the model, what it does and since
+/// when, its sub-agents (the failed ones in ruby), the last thing it said, and the keys that go further. All of it
+/// from `detail::Model`, the selected session the detail panel draws.
+fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
+    let width = usize::from(area.width);
+    let quiet = Style::new().fg(theme::MUTED);
+    let brand = session.who.color;
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![Span::styled("─".repeat(6.min(width)), Style::new().fg(brand)), Span::styled("─".repeat(width.saturating_sub(6)), Style::new().fg(theme::FAINT))]), Line::raw("")];
+    lines.extend(session.mascot.iter().cloned());
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("{} {}", session.who.icon, session.name), Style::new().fg(brand).add_modifier(Modifier::BOLD)));
+    let mut place = vec![Span::styled(session.project.clone(), Style::new().fg(theme::NEUTRAL))];
+    if let Some(model) = &session.model {
+        place.push(Span::styled(format!(" · {model}"), quiet));
+    }
+    lines.push(Line::from(place));
+    lines.push(Line::from(vec![Span::styled(radar::state_word(session.state), Style::new().fg(theme::state_glyph(session.state).1)), Span::styled(format!(" · {}", session.age), quiet)]));
+    if !session.subs.is_empty() {
+        lines.push(Line::raw(""));
+        let mut ended = 0;
+        for sub in &session.subs {
+            let (mark, colour) = match sub.state {
+                detail::SubState::Running => ("●", theme::CYAN),
+                detail::SubState::Failed => ("✕", theme::RUBY),
+                detail::SubState::Done => {
+                    ended += 1;
+                    continue;
+                }
+                _ => ("○", theme::MUTED),
+            };
+            let role = Span::styled(sub.role.clone(), Style::new().fg(if sub.state == detail::SubState::Failed { theme::RUBY } else { theme::NEUTRAL }));
+            let mut spans = vec![Span::styled(format!("{mark} "), Style::new().fg(colour)), role];
+            if sub.state == detail::SubState::Failed {
+                spans.push(Span::styled(" falló", Style::new().fg(theme::RUBY)));
+            }
+            lines.push(Line::from(spans));
+        }
+        if ended > 0 {
+            lines.push(Line::styled(format!("✓ {ended} {}", if ended == 1 { "terminado" } else { "terminados" }), Style::new().fg(theme::FAINT)));
+        }
+    }
+    if !session.message.placeholder && !session.message.body.trim().is_empty() {
+        lines.push(Line::raw(""));
+        // Plain words: the marks of its Markdown are not said here.
+        let plain = session.message.body.replace("**", "").replace('`', "");
+        let said = format!("«{}»", plain.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut rows = peek_wrap(&said, width.max(1));
+        if rows.len() > 3 {
+            rows.truncate(3);
+            if let Some(last) = rows.last_mut() {
+                while last.chars().count() + 1 > width {
+                    last.pop();
+                }
+                last.push('…');
+            }
+        }
+        lines.extend(rows.into_iter().map(|row| Line::styled(row, quiet)));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled("o", Style::new().fg(theme::NEUTRAL)), Span::styled(" terminal    ", Style::new().fg(theme::FAINT)), Span::styled("0", Style::new().fg(theme::NEUTRAL)), Span::styled(" detalle", Style::new().fg(theme::FAINT))]));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// `text` in rows of at most `width` characters, broken between words (a word longer than a row is cut).
+fn peek_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let last = rows.last().map_or(usize::MAX, |row| row.chars().count());
+            if last != usize::MAX && last + 1 + word.len() <= width {
+                let row = rows.last_mut().expect("a last row");
+                row.push(' ');
+                row.extend(word.iter());
+                break;
+            }
+            if word.len() <= width {
+                rows.push(word.iter().collect());
+                break;
+            }
+            rows.push(word[..width].iter().collect());
+            word.drain(..width);
+        }
+    }
+    rows
+}
+
+/// The floating detail of «Riel · Órbita» (bandeja-riel-orbita S9): while one of the detail's windows is open, the
+/// screen steps back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet
+/// `layout::sheet` gives, the same rect its clicks and its scroll are measured against.
+fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
+    let (true, Some(session)) = (content.window_open(), content.session.as_ref()) else { return };
+    provider::dim_backdrop(frame.buffer_mut(), area);
+    frame.render_widget(ratatui::widgets::Clear, sheet);
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), sheet);
+    detail::render(frame, sheet, session, &content.nav, theme::Halo::Cyan);
 }
 
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
@@ -3397,10 +3546,10 @@ struct RadarView {
     room: usize,
 }
 
-fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
+fn radar_view(content: &Content, width: usize, height: usize, rail: bool) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let list = roster::roster(&content.tree, content.selected, width);
+    let list = if rail { roster::rail(&content.tree, content.selected, width) } else { roster::roster(&content.tree, content.selected, width) };
     let scroll = roster::scroll(&list, room);
     RadarView { header_rows, list, scroll, room }
 }
@@ -3429,7 +3578,7 @@ fn radar_count(content: &Content) -> Option<String> {
 fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo, bordered: bool) {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
-    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
+    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height), !bordered);
     let quiet = Style::new().fg(theme::MUTED);
     if let Some(count) = radar_count(content) {
         block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));

@@ -71,8 +71,14 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         MouseEventKind::ScrollDown => Some(Dir::Down),
         _ => return Action::None,
     };
-    let Screen::Panels(p) = screen else { return Action::None };
+    let Screen::Panels(mut p) = screen else { return Action::None };
     let at = Position::new(event.column, event.row);
+    // «Riel · Órbita» (bandeja-riel-orbita S9): the detail is a sheet that floats over the chat while one of its windows
+    // is open, and takes the click and the wheel before what is under it; closed, it is not there.
+    let sheet = layout::is_rail(&p) && view.content.is_some_and(Content::window_open);
+    if layout::is_rail(&p) && !sheet {
+        p.detail = Rect::default();
+    }
     if view.help {
         // Nothing in the help window is picked and nothing under it is reached: the wheel scrolls it, a click outside closes it.
         return match wheel {
@@ -101,12 +107,14 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         }
     }
     match wheel {
+        Some(dir) if sheet && p.detail.contains(at) => Action::Window(Win::Wheel(dir)),
+        None if sheet && p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         Some(dir) if p.aether.contains(at) => Action::ChatWheel(if dir == Dir::Up { WHEEL_LINES } else { -WHEEL_LINES }),
         Some(dir) if p.radar.contains(at) => Action::Move(dir),
         Some(dir) if p.detail.contains(at) && view.content.is_some_and(Content::window_open) => Action::Window(Win::Wheel(dir)),
         Some(_) => Action::None,
         None if p.input.contains(at) || p.aether.contains(at) => Action::FocusInput,
-        None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at)).unwrap_or(Action::None),
+        None if p.radar.contains(at) => view.content.and_then(|c| radar_click(c, p.radar, at, layout::is_rail(&p))).unwrap_or(Action::None),
         None if p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         None => Action::None,
     }
@@ -133,12 +141,12 @@ fn detail_click(content: &Content, panel: Rect, at: Position) -> Option<Win> {
     detail::click(content.session.as_ref()?, &content.nav, panel, at)
 }
 
-fn radar_click(content: &Content, radar: Rect, at: Position) -> Option<Action> {
+fn radar_click(content: &Content, radar: Rect, at: Position, rail: bool) -> Option<Action> {
     let inner = theme::block("Radar").inner(radar);
     if !inner.contains(at) {
         return None;
     }
-    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
+    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height), rail);
     let row = usize::from(at.y - inner.y).checked_sub(view.header_rows).filter(|row| *row < view.room)?;
     let (x, y) = (usize::from(at.x - inner.x), view.scroll + row);
     let line = view.list.marks.iter().find(|mark| mark.y == y && (mark.x..mark.x + mark.width()).contains(&x))?.line?;

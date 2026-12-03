@@ -428,7 +428,7 @@ fn the_rail_at_140_columns_is_a_rail_of_24_a_chat_of_80_and_a_right_column_of_28
     assert_eq!(p.quota, Rect::new(111, 1, 28, 41), "the right column");
     assert_eq!(p.input, Rect::new(32, 40, 76, 1), "one row of text inside the box");
     assert_eq!(input_box(p.input), Rect::new(30, 39, 80, 3), "the box is as wide as the chat");
-    assert_eq!(p.detail, Rect::default(), "the detail is a floating sheet");
+    assert_eq!(p.detail, Rect::new(20, 7, 100, 30), "the detail is a sheet floating in the middle");
 }
 
 /// S14: «Bajo 120 columnas se va la columna derecha y las cuotas pasan a una línea sobre el chat; bajo 100, el layout

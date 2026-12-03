@@ -781,3 +781,74 @@ fn the_radar_is_as_tall_as_its_list_a_click_lands_on_it_and_a_long_list_stops_at
     assert_eq!(q.detail.height, 38 - 11 - q.quota.height);
     assert!(q.detail.height < p.detail.height && q.aether == p.aether, "the chat does not move");
 }
+
+/// «Riel · Órbita» on for this test thread, back to classic when dropped.
+struct Rail;
+impl Rail {
+    fn on() -> Self {
+        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+        Rail
+    }
+}
+impl Drop for Rail {
+    fn drop(&mut self) {
+        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    }
+}
+
+/// bandeja-riel-orbita S14: «Ratón, selección y scroll siguen como hoy; las zonas nuevas usan el mismo mecanismo». A
+/// click on a row of the rail picks the line it draws, through the rail's own list.
+#[test]
+fn a_click_on_a_row_of_the_rail_picks_the_line_it_draws() {
+    let _rail = Rail::on();
+    let b = board(0);
+    let rows = frame(&b, 140, 44, false);
+    let (x, y) = find(&rows, "two");
+    assert!(x < 26, "the projects are on the rail: {}", rows.join("\n"));
+    assert_eq!(act_on(&b, 140, 44, false, click(x, y)), Action::Pick { line: line_of(&b, "two"), fold: true });
+    let under: String = rows[usize::from(y) + 1].chars().take(26).collect();
+    let (dx, _) = find(std::slice::from_ref(&under), "claude");
+    assert_eq!(act_on(&b, 140, 44, false, click(dx, y + 1)), Action::Pick { line: line_of(&b, "two") + 1, fold: false });
+}
+
+/// The floating detail takes the wheel and the click while one of its windows is open, before the chat under it; closed,
+/// the same cells are the chat's.
+#[test]
+fn the_floating_detail_takes_the_wheel_while_a_window_is_open_and_is_not_there_when_it_is_closed() {
+    let _rail = Rail::on();
+    let mut b = board(0);
+    b.act(&Action::Pick { line: line_of(&b, "two") + 1, fold: false }, NOW);
+    let sheet = crate::tui::layout::sheet(area(140, 44));
+    let (x, y) = (sheet.x + sheet.width / 2, sheet.y + sheet.height / 2);
+    assert!(matches!(act_on(&b, 140, 44, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::ChatWheel(_)), "closed: the chat's");
+    assert_eq!(act_on(&b, 140, 44, false, click(x, y)), Action::FocusInput);
+    b.window(Win::Open(Pane::Session), (96, 26));
+    assert!(b.content().unwrap().window_open());
+    assert_eq!(act_on(&b, 140, 44, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::Window(Win::Wheel(Dir::Down)));
+    assert!(!matches!(act_on(&b, 140, 44, false, click(x, y)), Action::FocusInput), "the sheet's, not the chat's");
+    let rows = frame(&b, 140, 44, false);
+    assert!(rows[usize::from(sheet.y)].contains('╭'), "the sheet is drawn where it takes the clicks: {}", rows.join("\n"));
+}
+
+/// S9: «al pasar se ve lo esencial»: standing on a session of the rail draws, under its rows, a rule, its mascot, who it
+/// is and the keys that go further; typing to AETHER hides it, and the classic radar never draws it.
+#[test]
+fn standing_on_a_session_of_the_rail_shows_its_essentials_under_the_rows_and_typing_hides_them() {
+    let _rail = Rail::on();
+    let mut b = board(0);
+    b.act(&Action::Pick { line: line_of(&b, "two") + 1, fold: false }, NOW);
+    let rail = |rows: &[String]| rows.iter().map(|row| row.chars().take(27).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let rows = frame(&b, 140, 44, false);
+    let (_, y) = find(&rows, "o terminal    0 detalle");
+    let (_, rule) = find(&rows, "──────");
+    assert!(rule < y && rows[usize::from(rule) + 1..usize::from(y)].iter().any(|row| row.contains('▀') || row.contains('▄')), "the mascot under the rule: {}", rail(&rows));
+    let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    let mut state = State::default();
+    state.focus = crate::tui::keys::Focus::Input;
+    terminal.draw(|f| render_board_chat(f, &state, None, b.content(), &Picker::default(), None)).unwrap();
+    let buf = terminal.backend().buffer();
+    let typing: Vec<String> = (0..44).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+    assert!(!rail(&typing).contains("0 detalle"), "{}", rail(&typing));
+    drop(_rail);
+    assert!(!frame(&b, 140, 44, false).join("\n").contains("0 detalle"), "the classic radar has its detail panel instead");
+}
