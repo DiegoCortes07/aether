@@ -432,3 +432,125 @@ test('npm-stage and npm-e2e on a host that is neither target say which targets e
     assert.match(run.stderr, /--target/);
   }
 });
+
+// ---- update prompt: on opening Aether, a newer npm version is offered with a yes/no question ----
+
+test('versions compare as x.y.z numbers and only plain releases count', () => {
+  assert.deepEqual(w.parseVersion('1.10.2'), [1, 10, 2]);
+  for (const bad of ['1.2', 'v1.2.3', '1.2.3-beta.1', '1.2.3 ', '', undefined, '1.2.3; rm -rf /']) assert.equal(w.parseVersion(bad), null, String(bad));
+  assert.equal(w.isNewer('1.1.0', '1.0.0'), true);
+  assert.equal(w.isNewer('1.10.0', '1.9.9'), true, 'numeric, not alphabetical');
+  assert.equal(w.isNewer('1.0.0', '1.0.0'), false);
+  assert.equal(w.isNewer('0.9.0', '1.0.0'), false);
+  assert.equal(w.isNewer('2.0.0-rc.1', '1.0.0'), false, 'a prerelease is never offered');
+});
+
+test('only s, si, sí, y and yes accept the update; anything else, empty included, declines', () => {
+  for (const yes of ['s', 'S', 'si', 'Sí', ' sí \r', 'y', 'YES', 's�', 's¡']) assert.equal(w.isYes(yes), true, JSON.stringify(yes));
+  for (const no of ['', 'n', 'no', 'sip', 'ok', 'n�', null]) assert.equal(w.isYes(no), false, String(no));
+});
+
+test('the update state lives in the state folder Aether already uses', () => {
+  assert.equal(w.updateStateFile('win32', { LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' }, 'C:\\Users\\a'), path.win32.join('C:\\Users\\a\\AppData\\Local', 'agent-radar', 'update-check.json'));
+  assert.equal(w.updateStateFile('win32', {}, 'C:\\Users\\a'), null, 'no LOCALAPPDATA: no state file');
+  assert.equal(w.updateStateFile('linux', { XDG_STATE_HOME: '/x/state' }, '/home/a'), path.posix.join('/x/state', 'aether', 'update-check.json'));
+  assert.equal(w.updateStateFile('linux', { XDG_STATE_HOME: 'relative' }, '/home/a'), path.posix.join('/home/a', '.local', 'state', 'aether', 'update-check.json'));
+  assert.equal(w.updateStateFile('linux', {}, '/home/a'), path.posix.join('/home/a', '.local', 'state', 'aether', 'update-check.json'));
+});
+
+/** Every side effect of the update flow, recorded; `answer`/`latest` drive it. */
+function updateDeps({ answer = 'n', latest = '1.1.0', fetchFails = false, cache = null, npmStatus = 0, relaunchStatus = 7, ...over } = {}) {
+  const log = { asked: [], spawned: [], written: [], out: '', err: '', fetched: 0 };
+  const deps = {
+    version: '1.0.0', platform: 'linux', arch: 'x64', env: {}, interactive: true, now: () => 1_000_000_000_000,
+    fetchLatest: async () => { log.fetched++; if (fetchFails) throw new Error('offline'); return latest; },
+    ask: (q) => { log.asked.push(q); return answer; },
+    readCache: () => cache, writeCache: (c) => log.written.push(c),
+    resolve: () => path.join(path.sep, 'g', 'aether-linux-x64', 'package.json'),
+    spawn: (cmd, args, opts) => {
+      log.spawned.push({ cmd, args, opts });
+      if (cmd === 'npm') return { status: npmStatus };
+      if (cmd === '/usr/bin/node') return { status: relaunchStatus };
+      return { status: 0 };
+    },
+    execPath: '/usr/bin/node', script: '/g/aether/bin/aether.js',
+    out: (s) => { log.out += s; }, err: (s) => { log.err += s; },
+    ...over,
+  };
+  return { deps, log };
+}
+
+test('opening Aether with a newer version asks «¿Actualizar a vX?» and a no keeps the current version', async () => {
+  for (const argv of [[], ['setup']]) {
+    const { deps, log } = updateDeps({ answer: 'n' });
+    assert.equal(await w.maybeUpdate(argv, deps), null, 'null: go on and open this version');
+    assert.equal(log.asked.length, 1);
+    assert.match(log.asked[0], /v1\.1\.0/);
+    assert.match(log.asked[0], /tienes v1\.0\.0/);
+    assert.match(log.asked[0], /¿Actualizar a v1\.1\.0\? \(s\/n\) $/);
+    assert.deepEqual(log.spawned, [], 'nothing is installed or stopped');
+    assert.match(log.out, /npm install -g @diegocortes07\/aether@latest/, 'says how to update later');
+    assert.deepEqual(log.written, [{ checkedAt: 1_000_000_000_000, latest: '1.1.0' }], 'not asked again until the next check');
+  }
+});
+
+test('a yes stops the observer, installs exactly that version with npm and opens the new one without asking again', async () => {
+  for (const platform of ['linux', 'win32']) {
+    const { deps, log } = updateDeps({ answer: 'sí', platform, env: { KEEP: '1' } });
+    assert.equal(await w.maybeUpdate(['setup'], deps), 7, 'the exit code of the new version');
+    const [stop, npm, relaunch] = log.spawned;
+    assert.equal(log.spawned.length, 3);
+    assert.equal(path.basename(stop.cmd), platform === 'win32' ? 'aether-tui.exe' : 'aether-tui');
+    assert.deepEqual(stop.args, ['--observer-stop'], 'the running observer would keep its executable busy');
+    assert.equal(npm.cmd, 'npm');
+    assert.deepEqual(npm.args, ['install', '-g', '@diegocortes07/aether@1.1.0']);
+    assert.equal(npm.opts.stdio, 'inherit');
+    assert.equal(npm.opts.shell, platform === 'win32', 'npm is npm.cmd on Windows');
+    assert.equal(relaunch.cmd, '/usr/bin/node');
+    assert.deepEqual(relaunch.args, ['/g/aether/bin/aether.js', 'setup']);
+    assert.equal(relaunch.opts.env.AETHER_NO_UPDATE_CHECK, '1', 'the new version does not ask again');
+    assert.equal(relaunch.opts.env.KEEP, '1');
+    assert.match(log.out, /v1\.1\.0/);
+  }
+});
+
+test('a failed npm install says how to update by hand and opens the current version', async () => {
+  const { deps, log } = updateDeps({ answer: 's', npmStatus: 1 });
+  assert.equal(await w.maybeUpdate([], deps), null);
+  assert.equal(log.spawned.length, 2, 'observer stop and npm, no relaunch');
+  assert.match(log.err, /No se pudo actualizar/);
+  assert.match(log.err, /npm install -g @diegocortes07\/aether@latest/);
+});
+
+test('no question when it cannot or should not be asked, and at most one check a day', async () => {
+  const skipped = [
+    ['history'], ['worktrees', 'list'], ['stop'], ['--help'], ['-v'], ['nope'],
+  ].map((argv) => ({ argv, over: {} }));
+  skipped.push({ argv: [], over: { interactive: false } });
+  skipped.push({ argv: [], over: { env: { AETHER_OFFLINE: '1' } } });
+  skipped.push({ argv: [], over: { env: { AETHER_NO_UPDATE_CHECK: '1' } } });
+  skipped.push({ argv: [], over: { cache: { checkedAt: 1_000_000_000_000 - 60_000, latest: '1.1.0' } } });
+  for (const { argv, over } of skipped) {
+    const { deps, log } = updateDeps({ answer: 's', ...over });
+    assert.equal(await w.maybeUpdate(argv, deps), null, JSON.stringify({ argv, over }));
+    assert.equal(log.fetched, 0, JSON.stringify({ argv, over }));
+    assert.deepEqual([log.asked, log.spawned, log.written], [[], [], []], JSON.stringify({ argv, over }));
+  }
+  // A day later the registry is asked again.
+  const { deps, log } = updateDeps({ answer: 'n', cache: { checkedAt: 1_000_000_000_000 - 25 * 3600_000, latest: '1.0.0' } });
+  await w.maybeUpdate([], deps);
+  assert.equal(log.fetched, 1);
+});
+
+test('an unreachable registry, the same version or a bad answer from it never asks and never blocks the launch', async () => {
+  for (const over of [{ fetchFails: true }, { latest: '1.0.0' }, { latest: 'not-a-version' }, { latest: '0.9.0' }]) {
+    const { deps, log } = updateDeps({ answer: 's', ...over });
+    assert.equal(await w.maybeUpdate([], deps), null, JSON.stringify(over));
+    assert.deepEqual([log.asked, log.spawned, log.err], [[], [], ''], JSON.stringify(over));
+    assert.equal(log.written.length, 1, 'remembered, so an offline machine does not wait at every launch');
+  }
+});
+
+test('the help says how to turn the update question off', () => {
+  assert.match(w.HELP, /AETHER_NO_UPDATE_CHECK=1/);
+});

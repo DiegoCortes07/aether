@@ -45,6 +45,26 @@ En **Assets**, descarga `aether-tui`, `aether-observer`, `agent-radar-history` y
 | Windows (PowerShell) | `.\aether-tui.exe --setup` | `.\aether-tui.exe` |
 | Linux | Primero `chmod +x aether-tui aether-observer agent-radar-history aether-worktrees`, luego `./aether-tui --setup`. | `./aether-tui` |
 
+### Actualizar
+
+**Instalado con npm.** Al abrir Aether (`aether` o `aether setup`), una vez al día se comprueba en npm si hay una versión nueva. Si la hay, Aether pregunta antes de abrirse:
+
+```text
+Hay una versión nueva de Aether: v1.1.0 (tienes v1.0.0).
+¿Actualizar a v1.1.0? (s/n)
+```
+
+Con `s` (o `si`, `y`, `yes`), Aether detiene el observador en segundo plano, instala esa versión con `npm install -g` y abre la versión nueva. Con cualquier otra respuesta, o con solo Enter, se abre la versión que tienes y no vuelve a preguntar hasta el día siguiente. Nunca se instala nada sin tu respuesta. Si la instalación falla (por ejemplo, porque npm necesita permisos de administrador en Linux), Aether muestra el comando para hacerlo a mano y abre tu versión actual. También puedes actualizar cuando quieras:
+
+```sh
+aether stop
+npm install -g @diegocortes07/aether@latest
+```
+
+La pregunta solo aparece en una terminal interactiva. `AETHER_NO_UPDATE_CHECK=1` la desactiva, igual que `AETHER_OFFLINE=1`.
+
+**Ejecutables descargados.** No se actualizan solos. Cierra Aether, descarga los cuatro ejecutables de la [última versión](https://github.com/DiegoCortes07/aether/releases/latest) y reemplaza los anteriores en la misma carpeta.
+
 ### Linux: escritorio, SSH y WSL2
 
 - **Opcional en escritorio:** `wl-clipboard` (`wl-copy`/`wl-paste`, Wayland) o `xclip`/`xsel` (X11) para el portapapeles del sistema, y un servicio de secretos (Secret Service: GNOME Keyring, KeePassXC, KWallet) para guardar claves con `/key`. Ninguno es obligatorio.
