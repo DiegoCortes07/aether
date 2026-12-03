@@ -143,3 +143,22 @@ fn the_known_documents_folder_resolves_to_an_existing_absolute_folder_on_windows
     let documents = crate::aether::known_documents().expect("the Known Folder API answers");
     assert!(documents.is_absolute() && documents.is_dir(), "{documents:?}");
 }
+
+#[test]
+fn on_unix_the_default_root_is_the_first_existing_of_documents_github_and_projects() {
+    let home = profile();
+    let github = home.join("Documents").join("GitHub");
+    let projects = home.join("projects");
+    let has = |dirs: Vec<std::path::PathBuf>| move |p: &std::path::Path| dirs.iter().any(|d| d == p);
+    assert_eq!(crate::aether::unix_default_root_in(&home, has(vec![github.clone(), projects.clone()])), github, "Documents/GitHub wins when both exist");
+    assert_eq!(crate::aether::unix_default_root_in(&home, has(vec![projects.clone()])), projects, "projects is used when it is the only one");
+    assert_eq!(crate::aether::unix_default_root_in(&home, has(vec![github.clone()])), github);
+}
+
+#[test]
+fn on_unix_with_neither_folder_the_default_root_stays_documents_github_and_is_never_the_home_folder() {
+    let home = profile();
+    let root = crate::aether::unix_default_root_in(&home, |_| false);
+    assert_eq!(root, home.join("Documents").join("GitHub"), "shown as missing, as Windows shows its default");
+    assert_ne!(root, home, "the home folder is never a default root");
+}
