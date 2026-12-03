@@ -2,7 +2,9 @@
 
 Aether es un centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA desde un único panel en **Windows (x64)** y **Linux (x64)**. Supervisa sesiones, cuotas, terminales alojadas y *worktrees* de Git para **Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **Antigravity CLI (`agy`)** y **Gentle Shell**, e incluye un asistente integrado llamado **AETHER**.
 
-[Ver el vídeo de presentación de Aether](assets/aether-presentacion.mp4) · 1 min 12 s · MP4, 14,9 MB
+
+https://github.com/user-attachments/assets/5b6e4d8b-7919-4ce4-852f-79db60187d8c
+
 
 ## Instalación
 
