@@ -4,7 +4,7 @@ Rama local: `feat/live-test-view`. Base de la batería: `6223a18`. Código verif
 
 ## Resultados observados
 
-El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin contar las pruebas unitarias ni el lanzamiento del agente). SQLite registró **75 corridas**, **172 pasos** y **62 notas**: 13 corridas en Chrome, 19 HTTP, 17 TUI y 26 de documentos. El total incluye pruebas deliberadamente fallidas y dos interrupciones. Los planes rechazados antes de aprobar no generan corrida.
+El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin contar las pruebas unitarias ni el lanzamiento del agente). SQLite registró **76 corridas**, **181 pasos** y **62 notas**: 14 corridas en Chrome, 19 HTTP, 17 TUI y 26 de documentos. El total incluye pruebas deliberadamente fallidas y dos interrupciones. Los planes rechazados antes de aprobar no generan corrida.
 
 | Escenario | Evidencia |
 |---|---|
@@ -14,7 +14,7 @@ El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin co
 | Documentos | HTML y Markdown con notas de chat y comando; copias de contenido corregidas. PNG y PDF válidos: se rechazaron ediciones y reemplazos posteriores, y la nueva aprobación funcionó. Se ensayó hasta la llamada al abridor con un registrador, no se abrió una aplicación personal. Se rechazaron raíces ajenas, rutas no admitidas, enlaces y nombres sensibles de prueba. |
 | Terminal | ConPTY real: 16 pasos, dos fallos intermedios y ejecución hasta el final. El chat respondió y cerrar el panel no canceló la prueba. Terminal alojada real: lectura de pantalla; ID ausente y protegido rechazados. Un host instrumentado confirmó cero escritura y cero redimensionado. |
 | Persistencia | Dos series de 25 corridas. Tras el arreglo, las notas de la segunda conservaron comillas, emoji, salto de línea y 240 caracteres. La bitácora limitó la lista a 20 sin perder una corrida más antigua; tras salir en mitad de un paso no se registró éxito. |
-| Agente corrector | Cuatro denegaciones con host real: ningún agente ni cambio en los archivos. Con el doble de Codex se comprobó una sola entrega del encargo aprobado. El único lanzamiento de Codex autenticado se detuvo en el aviso de confianza; no produjo la corrección. |
+| Agente corrector | Cuatro denegaciones sin lanzamientos ni cambios. En las dos pruebas con Codex real, #73 quedó en el aviso de confianza; en #75 Radar sí escribió el encargo y envió Enter, pero Codex terminó sin editar el archivo. |
 
 ### Codex CLI autenticado: lanzamiento confirmado, corrección no ejecutada
 
@@ -25,13 +25,15 @@ El operador ejecutó **24 escenarios distintos** (nombres del supervisor, sin co
 
 Evidencia local: `evidence/native-codex-73.jsonl`, `evidence/review-73-True.log`, las dos huellas `evidence/dashboard-73-*.sha256` y las corridas #73–74 en la bitácora sintética.
 
-### Reintento con perfil temporal: dashboard verificado, agente pendiente de inicio de sesión
+### Reintento con perfil temporal: Radar entregó el encargo, Codex no corrigió el dashboard
 
 - **#75**, Chrome sobre el dashboard original: **6/9**. Volvieron a fallar el título (2), el filtro (4) y el alta (7). SQLite conservó dos notas: «Revisar título de métricas» (panel, paso 2) y «El contador debe mostrar solo activas» (chat, paso 4). El paso 9 guardó la captura y el supervisor cerró con cero hijos.
-- Se preparó un `CODEX_HOME` privado en `runtime/codex-home-trusted-75`. Se verificó que su TOML contiene **una sola** carpeta de confianza (`app/dashboard`), con sandbox `workspace-write` y aprobaciones `on-request`. La configuración personal no cambió (SHA-256 comparado). El entorno rechazó el comando de preparación y lanzamiento **antes de ejecutarlo**; no se transfirió ninguna credencial. El perfil se preparó por separado, sin sesión. En él, `codex login status` devolvió **1: no autenticado**.
-- **Cero lanzamientos de corrección para #75:** no hay tarjeta aprobada, entrega, edición ni re-prueba que atribuir a Codex. El SHA-256 de `index.html` sigue siendo `51FDE2587FC152353FD4574A73F3FFCF16BF5DF079B65532D7CACF869D6E7648`. Para continuar falta iniciar sesión mediante el CLI oficial en el perfil temporal. No se repitió Ubuntu ni se borró el laboratorio.
+- El perfil privado `runtime/codex-home-trusted-75` tenía **una sola** carpeta de confianza (`app/dashboard`), sandbox `workspace-write` y aprobaciones `on-request`. Tras el inicio de sesión del usuario mediante el CLI oficial, `codex login status` pasó de salida 1 a **0 (ChatGPT)**. La configuración personal mantuvo su SHA-256.
+- `recommend_agent` → `start_agent` → **«sí» en Radar**: la tarjeta contenía el objetivo, los tres fallos y las dos notas de #75. Se observó **un solo Codex** y ningún aviso de confianza ni de inicio de sesión. El host confirmó dos escrituras: el encargo y Enter. Esto prueba el envío a la terminal, no que el agente llegara a procesarlo.
+- Codex CLI `0.173.0` terminó sin editar el archivo. Su daemon registró `Error: path must be shorter than SUN_LEN` al arrancar el socket local. No apareció el marcador de corrección. Tras **361,85 s**, la prueba de entrega y corrección terminó con fallo (salida 1 del supervisor); el host confirmó el cierre. No se relanzó Codex.
+- **#76: 6/9, no 9/9.** Chrome abrió el dashboard original; volvieron a fallar los pasos 2, 4 y 7. Antes y después, SHA-256 de `index.html`: `51FDE2587FC152353FD4574A73F3FFCF16BF5DF079B65532D7CACF869D6E7648`. La re-prueba no dejó hijos y el inventario final encontró **0 procesos del laboratorio**. No se repitió Ubuntu ni se borró el laboratorio.
 
-Evidencia local: fila #75 en `runtime/night.sqlite3`, último registro de #75 en `evidence/runs.jsonl` y huellas de partida en `evidence/trusted-preflight.json`.
+Evidencia local: corridas #75 y #76 en `runtime/night.sqlite3` y `evidence/runs.jsonl`; `evidence/native-codex-75.jsonl` (envío y cierre), `evidence/review-75-True.log` (veredicto) y `evidence/trusted-75-result.json` (huellas y limpieza).
 
 ## Cuatro fallos de producto corregidos
 
