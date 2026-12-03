@@ -5,13 +5,13 @@
  Codex CLI ────rollouts JSONL───────┤
  OpenCode ─────CLI api polling──────┼──> aether-observer (colector + vigilantes) ──> SQLite (radar_memory.db)
  Antigravity ──transcripts──────────┤                     │
- Gentle Shell ─JSONL + /hooks/pi-live┘          named pipe local (espejo)
+ Gentle Shell ─JSONL + /hooks/pi-live┘          canal local (named pipe / socket Unix, espejo)
                                                           │
                                                           ▼
                                              aether-tui (TUI en Rust, ratatui)
                                              ├── Radar, Detalle y Cuotas
                                              ├── Chat de AETHER (proveedores + herramientas)
-                                             └── Cliente del host de terminales ConPTY
+                                             └── Cliente del host de terminales (ConPTY / pty)
 ```
 
 ## Modelo unificado de eventos
@@ -28,9 +28,9 @@ Definido en `src-tauri/src/model.rs` (`AgentEvent`):
 
 ## Componentes principales
 
-- **Observador compartido (`aether-observer` / `aether-tui --observer`)**: proceso sin ventana en Windows que posee el recolector HTTP (`127.0.0.1:47821`), los vigilantes nativos, los sondeos de cuota y el feed de digest (`src-tauri/src/observer/headless.rs`, `src-tauri/src/agent_feed/worker.rs`). Expone el estado en vivo a los clientes mediante un *named pipe* autenticado por usuario de Windows.
+- **Observador compartido (`aether-observer` / `aether-tui --observer`)**: proceso sin ventana (en Windows) o en segundo plano (en Linux) que posee el recolector HTTP (`127.0.0.1:47821`), los vigilantes nativos, los sondeos de cuota y el feed de digest (`src-tauri/src/observer/headless.rs`, `src-tauri/src/agent_feed/worker.rs`). Expone el estado en vivo a los clientes mediante un canal local autenticado por usuario: un *named pipe* en Windows y un socket de dominio Unix en Linux (ver «Capa de plataforma»).
 - **Cliente de terminal (`aether-tui`)**: único cliente de interfaz (la anterior aplicación de escritorio Tauri en `ui/` fue eliminada; ver `odd/tasks/eliminar-ui-escritorio.md`). Lanza o se une al observador al iniciar, replica los eventos en memoria local (`EventStore`, anillo de 5 000 eventos) y presenta el radar, el panel de detalle, cuotas, el chat de AETHER y terminales embebidas.
-- **Almacén y persistencia (`src-tauri/src/persistence.rs`)**: base de datos SQLite `radar_memory.db` en `%APPDATA%\dev.diegocortes.agentradar\` (memoria de proyectos, sesiones, `action_audit_log`, conversaciones `aether_turns`, misiones, gasto de API, raíces de trabajo y ajustes de autonomía). Los ajustes visuales y alias de la TUI viven en `tui-settings.json` en esa misma carpeta.
+- **Almacén y persistencia (`src-tauri/src/persistence.rs`)**: base de datos SQLite `radar_memory.db` en la carpeta de datos (`%APPDATA%\dev.diegocortes.agentradar\` en Windows, `$XDG_DATA_HOME/aether` en Linux; memoria de proyectos, sesiones, `action_audit_log`, conversaciones `aether_turns`, misiones, gasto de API, raíces de trabajo y ajustes de autonomía). Los ajustes visuales y alias de la TUI viven en `tui-settings.json` en esa misma carpeta.
 - **Utilidades CLI**: `agent-radar-history` (`src-tauri/src/bin/history.rs`) para lectura local sin iniciar la TUI y `aether-worktrees` (`crates/aether-worktrees/`) para estado, verificación e integración segura de ramas y worktrees git.
 
 ## Agentes observados
@@ -47,9 +47,27 @@ Los cinco entornos se conectan de forma pasiva desde `src-tauri/src/observer/hea
 
 Solo Claude dispone de un módulo dedicado bajo `src-tauri/src/adapters/`; el resto son vigilantes. Cobertura y límites detallados en [docs/adapters.md](adapters.md).
 
-## Terminales alojadas (ConPTY)
+## Terminales alojadas (ConPTY en Windows, pty en Linux)
 
-`aether-tui.exe --terminal-host` (`src-tauri/src/terminal/host.rs`) es un proceso sin ventana que posee las sesiones ConPTY para que sobrevivan al cierre de la TUI. Escucha en `127.0.0.1:<puerto aleatorio>` y exige el token guardado en `%LOCALAPPDATA%\agent-radar\terminal-host\host.json`. El cliente copia el ejecutable a `agent-radar-host-<hash>.exe` (`src-tauri/src/terminal/client.rs`) antes de iniciarlo para no bloquear recompilaciones. El inicio y fin de agentes dentro de una consola se detecta mediante marcas de título emitidas por un preludio de PowerShell (`src-tauri/src/terminal/console.rs`). Solo las terminales alojadas se pueden leer o escribir; las terminales externas del usuario no se tocan. Detalles en [docs/terminal-host.md](terminal-host.md).
+`aether-tui --terminal-host` (`aether-tui.exe` en Windows; `src-tauri/src/terminal/host.rs`) es un proceso sin ventana que posee las sesiones ConPTY (pseudoterminales Unix en Linux) para que sobrevivan al cierre de la TUI. Escucha en `127.0.0.1:<puerto aleatorio>` y exige el token guardado en `host.json` dentro de `terminal-host` (`%LOCALAPPDATA%\agent-radar\` en Windows, `$XDG_STATE_HOME/aether/` en Linux). El cliente copia el ejecutable a `agent-radar-host-<hash>[.exe]` (`src-tauri/src/terminal/client.rs`) antes de iniciarlo para no bloquear recompilaciones. El inicio y fin de agentes dentro de una consola se detecta mediante marcas de título (`ESC ] 0 ; radar|start|… BEL`) emitidas por un preludio de PowerShell en Windows o por funciones envolventes de Bash o Zsh en Linux (`src-tauri/src/terminal/console.rs`). Solo las terminales alojadas se pueden leer o escribir; las terminales externas del usuario no se tocan. Detalles en [docs/terminal-host.md](terminal-host.md).
+
+## Capa de plataforma
+
+Windows y Linux x64 comparten el código; lo que cambia vive en tres lugares pequeños, para que ningún módulo lea `LOCALAPPDATA` o una variable XDG por su cuenta:
+
+- **`src-tauri/src/platform_paths.rs`** decide dónde viven los archivos de Aether.
+
+  | Carpeta | Windows | Linux |
+  |---|---|---|
+  | `data_root()` | `%APPDATA%\dev.diegocortes.agentradar` | `$XDG_DATA_HOME/aether` (o `~/.local/share/aether`) |
+  | `local_state_dir()` | `%LOCALAPPDATA%\agent-radar` | `$XDG_STATE_HOME/aether` (o `~/.local/state/aether`) |
+  | `runtime_dir()` | `local_state_dir()` | `$XDG_RUNTIME_DIR/aether` (o `local_state_dir()` si falta o está vacía) |
+
+  Una variable ausente, vacía o no absoluta cuenta como ausente. En Linux también está la lista de directorios del sistema (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/var`, `/proc`, `/sys`, `/boot`, `/dev`, `/root`) que usan todos los guardias de rutas y raíces de trabajo.
+- **`src-tauri/src/terminal/sys/`** (`win.rs`, `unix.rs`) ofrece el mismo conjunto de nombres para lo que necesitan el host de terminales y las ejecuciones contenidas (`verify`, `opencode_process`, `aether/edit/run`): `Job`, `InstanceLock`, números aleatorios, unidades remotas y arranque desacoplado. En Windows un `Job` es un *job object*; en Linux es un grupo de procesos: el hijo arranca con `setsid` o `process_group(0)` y se termina con `kill(-pgid, SIGKILL)`, y para una pty también alcanza al resto de la sesión del líder (leída de `/proc`), de modo que un trabajo en segundo plano no sobrevive a la consola. Límite: un descendiente que abandona su grupo a propósito escapa a la terminación. `InstanceLock` es un mutex con nombre en Windows y un bloqueo de archivo (`try_lock`) en `runtime_dir()` en Linux.
+- **`src-tauri/src/observer/ipc.rs`** es la única interfaz que consumen el servidor, el espejo y el comando de parada del observador. En Windows delega en el *named pipe* privado (`windows_pipe.rs`, DACL del usuario); en Linux en un socket de dominio Unix `<runtime_dir>/observer-<etiqueta>.sock` (`unix_socket.rs`). Modelo de seguridad en Linux: la carpeta se crea `0700` y se rechaza si no es un directorio real (no un enlace) del usuario efectivo, el socket es `0600`, y ambos extremos comprueban con `SO_PEERCRED` que el proceso par tiene `uid == geteuid()` antes de intercambiar un solo byte del protocolo. Solo quien posee el bloqueo de propiedad del observador (`observer/ownership.rs`) puede reemplazar un socket que dejó un proceso muerto, y una ruta más larga que `sun_path` es un error claro, no un truncamiento. El protocolo encima es el mismo en ambas plataformas.
+
+El instalador tiene la misma forma: el paquete `@diegocortes07/aether` solo contiene el lanzador (`npm/aether/bin/aether.js`) y el asistente; el paquete opcional de la plataforma (`@diegocortes07/aether-win32-x64` o `@diegocortes07/aether-linux-x64`, con `os` y `cpu`) trae los cuatro binarios. No hay soporte para Linux arm64, macOS, `fish` ni `pwsh` en Linux.
 
 ## Asistente AETHER
 
