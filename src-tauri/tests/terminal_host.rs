@@ -1,8 +1,8 @@
 //! End-to-end checks of the persistent terminal host through the real launch path:
-//! the client copies the built `aether-tui.exe` into a temporary base directory and
-//! starts that copy with `--terminal-host`. Only the test-only `test-shell` program is
-//! used; nothing touches the user's real terminal-host directory.
-#![cfg(windows)]
+//! the client copies the built `aether-tui` (`aether-tui.exe` on Windows) into a temporary base directory and
+//! starts that copy with `--terminal-host`. The test-only `test-shell` program (`cmd.exe`, or `/bin/sh` on Unix)
+//! and fake agents are used; nothing touches the user's real terminal-host directory. On Linux the Bash and Zsh
+//! consoles run with a temporary `HOME` and a fixed `PATH`, so neither the machine's rc files nor its programs matter.
 
 use agent_radar_lib::terminal::base64;
 use agent_radar_lib::terminal::client::{ClientConfig, TermEvent, TerminalClient};
@@ -48,8 +48,19 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(windows)]
         if let Some(info) = self.host() {
             let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &info.pid.to_string()]).output();
+        }
+        // A killed host does not take the programs it started with it: end the sessions first, then the host.
+        #[cfg(unix)]
+        if let Some(info) = self.host() {
+            let sink: Arc<dyn Fn(TermEvent) + Send + Sync> = Arc::new(|_| {});
+            let view = TerminalClient::existing(self.config(2_000), sink);
+            for session in view.list().unwrap_or_default().iter().filter(|s| s.alive) {
+                let _ = view.kill(&session.id);
+            }
+            unsafe { libc::kill(info.pid as i32, libc::SIGKILL) };
         }
         for _ in 0..50 {
             if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
@@ -97,18 +108,65 @@ fn snapshot(events: &Events, id: &str) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
 fn pid_running(pid: u32) -> bool {
     let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
+/// Alive: a zombie only waits for its parent to read its status, so it does not count as running.
+#[cfg(unix)]
+fn pid_running(pid: u32) -> bool {
+    proc_state(pid).map_or(false, |(state, _)| state != 'Z')
+}
+
+/// The state letter and the parent of a process, from `/proc/<pid>/stat` (`pid (comm) state ppid ...`).
+#[cfg(unix)]
+fn proc_state(pid: u32) -> Option<(char, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+    Some((rest.next()?.chars().next()?, rest.next()?.parse().ok()?))
+}
+
+/// The processes of the machine, by pid.
+#[cfg(unix)]
+fn all_pids() -> Vec<u32> {
+    std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+}
+
+/// Zombies whose parent is `parent`: dead programs nobody reaped.
+#[cfg(unix)]
+fn zombies_of(parent: u32) -> usize {
+    all_pids().into_iter().filter(|&pid| proc_state(pid).map_or(false, |(state, ppid)| state == 'Z' && ppid == parent)).count()
+}
+
 /// Processes whose command line carries the marker (the query itself never matches it).
+#[cfg(windows)]
 fn marker_processes(marker: &str) -> usize {
     let script = format!(
         "@(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like ('*radar-gc' + '-{marker}*') }}).Count"
     );
     let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// Processes whose command line carries the marker (this test's own never does: the marker is joined at run time).
+#[cfg(unix)]
+fn marker_processes(marker: &str) -> usize {
+    let needle = format!("radar-gc{}{marker}", '-');
+    all_pids().into_iter().filter(|pid| {
+        std::fs::read(format!("/proc/{pid}/cmdline")).map_or(false, |bytes| String::from_utf8_lossy(&bytes).contains(&needle))
+    }).count()
+}
+
+/// What to type so the shell prints `{tag}-<something only a running shell can compute>`, and that text: an echoed command
+/// line alone can never satisfy the wait.
+fn compute(tag: &str) -> (String, String) {
+    if cfg!(windows) {
+        (format!("echo {tag}-%OS%\r"), format!("{tag}-Windows_NT"))
+    } else {
+        (format!("echo {tag}-$((6*7))\r"), format!("{tag}-42"))
+    }
 }
 
 #[test]
@@ -121,14 +179,14 @@ fn interactive_view_detach_reopen_keeps_id_output_and_allows_detached_control_th
     let sink = events.clone();
     let view = TerminalClient::existing(scratch.config(2_000), Arc::new(move |e| sink.lock().unwrap().push(e)));
     view.attach(&id).unwrap();
-    view.write_bytes(&id, b"echo first-view-%OS%\r").unwrap();
-    wait_until("interactive output", Duration::from_secs(15), || output(&events, &id).contains("first-view-Windows_NT"));
+    view.write_bytes(&id, compute("first-view").0.as_bytes()).unwrap();
+    wait_until("interactive output", Duration::from_secs(15), || output(&events, &id).contains(&compute("first-view").1));
     view.detach(&id).unwrap();
     drop(view);
     assert!(owner.list().unwrap().iter().any(|s| s.id == id && s.alive));
     // Independent controller remains usable while no view is attached.
-    owner.write_bytes(&id, b"echo detached-control-%OS%\r").unwrap();
-    wait_until("detached control", Duration::from_secs(10), || owner.tail(&id, 50).unwrap().iter().any(|l| l.contains("detached-control-Windows_NT")));
+    owner.write_bytes(&id, compute("detached-control").0.as_bytes()).unwrap();
+    wait_until("detached control", Duration::from_secs(10), || owner.tail(&id, 50).unwrap().iter().any(|l| l.contains(&compute("detached-control").1)));
     events.lock().unwrap().clear();
     let sink = events.clone();
     let reopened = TerminalClient::existing(scratch.config(2_000), Arc::new(move |e| sink.lock().unwrap().push(e)));
@@ -136,7 +194,7 @@ fn interactive_view_detach_reopen_keeps_id_output_and_allows_detached_control_th
     reopened.attach(&id).unwrap();
     wait_until("reopened scrollback", Duration::from_secs(5), || snapshot(&events, &id).is_some());
     let replay = snapshot(&events, &id).unwrap();
-    assert!(replay.contains("first-view-Windows_NT") && replay.contains("detached-control-Windows_NT"));
+    assert!(replay.contains(&compute("first-view").1) && replay.contains(&compute("detached-control").1));
     assert_eq!(scratch.host().unwrap().pid, pid);
     assert_eq!(owner.list().unwrap().len(), 1, "opening never spawns another session");
     reopened.write_bytes(&id, b"exit 7\r").unwrap();
@@ -157,7 +215,13 @@ fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     let programs = a.programs().unwrap();
     assert!(programs.iter().any(|p| p.id == "test-shell" && p.available), "{programs:?}");
     assert_eq!(a.spawn("powershell", &cwd, None, 80, 24).unwrap_err().code, "unknown_program");
+    #[cfg(windows)]
     assert_eq!(a.spawn("test-shell", "\\\\server\\share", None, 80, 24).unwrap_err().code, "bad_cwd");
+    // A folder that is not an absolute `/...` path (a Windows spelling, a relative or a missing one) is not a place to start in.
+    #[cfg(unix)]
+    for bad in ["server/share", "\\\\server\\share", "C:\\work", "", "/radar/definitely/missing"] {
+        assert_eq!(a.spawn("test-shell", bad, None, 80, 24).unwrap_err().code, "bad_cwd", "{bad:?}");
+    }
 
     let spawned = a.spawn("test-shell", &cwd, Some("radar test"), 100, 30).unwrap();
     assert!(spawned.linked_session_id.is_none());
@@ -172,11 +236,11 @@ fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     a.attach(&id).unwrap();
     wait_until("the first snapshot", Duration::from_secs(10), || snapshot(&a_events, &id).is_some());
     a.write_bytes(&id, b"echo radar-ping\r").unwrap();
-    a.write_bytes(&id, b"echo radar-%OS%\r").unwrap();
-    // %OS% only expands if the shell really ran the command.
+    a.write_bytes(&id, compute("radar").0.as_bytes()).unwrap();
+    // The computed text only appears if the shell really ran the command.
     // The client is attached and never answers cursor queries: the host must have
     // answered ConPTY's start-up query itself, or the console would stay blocked.
-    wait_until("shell output", Duration::from_secs(15), || output(&a_events, &id).contains("radar-Windows_NT"));
+    wait_until("shell output", Duration::from_secs(15), || output(&a_events, &id).contains(&compute("radar").1));
     assert!(output(&a_events, &id).contains("radar-ping"));
     assert!(!output(&a_events, &id).contains("\x1b[6n"), "the start-up query never reaches clients");
     a.resize(&id, 120, 40).unwrap();
@@ -197,16 +261,19 @@ fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     assert_eq!(scratch.host().unwrap().pid, host_pid, "same host process");
     b.attach(&id).unwrap();
     wait_until("the reattach snapshot", Duration::from_secs(5), || snapshot(&b_events, &id).is_some());
-    assert!(snapshot(&b_events, &id).unwrap().contains("radar-Windows_NT"), "scrollback kept across clients");
+    assert!(snapshot(&b_events, &id).unwrap().contains(&compute("radar").1), "scrollback kept across clients");
 
     let tail = b.tail(&id, 50).unwrap();
-    assert!(tail.iter().any(|l| l.contains("radar-Windows_NT")), "{tail:?}");
+    assert!(tail.iter().any(|l| l.contains(&compute("radar").1)), "{tail:?}");
     assert!(tail.iter().all(|l| !l.contains('\x1b')), "tail is plain text: {tail:?}");
     assert_eq!(b.shutdown_host().unwrap_err().code, "busy");
 
-    // A grandchild: the shell starts cmd, which starts ping.
+    // A grandchild: the shell starts cmd, which starts ping (on Unix: the shell starts another sh, which starts sleep).
     let marker = uuid::Uuid::new_v4().simple().to_string();
+    #[cfg(windows)]
     b.write_bytes(&id, format!("cmd /d /c \"ping -n 120 127.0.0.1 >nul & rem radar-gc-{marker}\"\r").as_bytes()).unwrap();
+    #[cfg(unix)]
+    b.write_bytes(&id, format!("sh -c 'sleep 120; : radar-gc-{marker}'\r").as_bytes()).unwrap();
     wait_until("the grandchild", Duration::from_secs(20), || marker_processes(&marker) >= 1);
 
     b.kill(&id).unwrap();
@@ -224,7 +291,7 @@ fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     assert!(!exited.alive);
     assert_eq!(exited.exit_code, Some(1));
     let after = b.tail(&id, 50).unwrap();
-    assert!(after.iter().any(|l| l.contains("radar-Windows_NT")), "scrollback kept after exit: {after:?}");
+    assert!(after.iter().any(|l| l.contains(&compute("radar").1)), "scrollback kept after exit: {after:?}");
     assert_eq!(b.write_bytes(&id, b"x").unwrap_err().code, "exited");
     assert_eq!(b.kill(&id).unwrap_err().code, "exited");
     b.forget(&id).unwrap();
@@ -251,6 +318,193 @@ fn list_reports_how_long_a_program_has_been_quiet() {
     a.kill(&id).unwrap();
 }
 
+/// A Linux console: the user's shell (`bash` or `zsh`) started with a temporary `HOME` whose rc file prints a marker and sets a
+/// recognisable prompt, a fixed `PATH` holding only a fake `claude`, and the host's own startup files for the wrappers.
+#[cfg(unix)]
+struct LinuxConsole {
+    scratch: Scratch,
+    cwd: String,
+    config: ClientConfig,
+}
+
+#[cfg(unix)]
+impl LinuxConsole {
+    /// `None` when the shell is not installed on this machine (the test then says so and does nothing).
+    fn new(shell: &str, no_profile: bool) -> Option<LinuxConsole> {
+        let exe = ["/bin", "/usr/bin"].iter().map(|d| PathBuf::from(d).join(shell)).find(|p| p.is_file())?;
+        let scratch = Scratch::new(&format!("console-{shell}"));
+        let dir = scratch.dir.canonicalize().unwrap();
+        let home = dir.join("home");
+        let shims = dir.join("shims");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+        // The user's own rc file: a marker, then a prompt nothing else prints.
+        let (rc, prompt) = if shell == "bash" { (".bashrc", "PS1") } else { (".zshrc", "PROMPT") };
+        std::fs::write(home.join(rc), format!("echo AETHER-USER-RC-LOADED-{shell}\n{prompt}='AETHER-READY> '\n")).unwrap();
+        // A fake Claude: no real CLI is ever started.
+        let claude = shims.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"FAKECLAUDE-ARGS[$*]\"\nsleep 4\nexit 3\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut host_env = vec![
+            (ENV_IDLE_MS.to_string(), "2000".to_string()),
+            ("PATH".to_string(), format!("{}:/usr/bin:/bin", shims.display())),
+            ("HOME".to_string(), home.to_string_lossy().to_string()),
+            ("SHELL".to_string(), exe.to_string_lossy().to_string()),
+        ];
+        if no_profile {
+            host_env.push(("AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE".to_string(), "1".to_string()));
+        }
+        let config = ClientConfig { exe: PathBuf::from(EXE), base_dir: scratch.dir.clone(), host_env };
+        Some(LinuxConsole { cwd: dir.to_string_lossy().to_string(), scratch, config })
+    }
+
+    fn client(&self) -> (TerminalClient, Events) {
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        (TerminalClient::new(self.config.clone(), Arc::new(move |e| sink.lock().unwrap().push(e))), events)
+    }
+}
+
+/// The console of `shell` starts, loads the user's rc (unless told not to), wraps `claude` so its run is marked and
+/// detected, and keeps the marks byte for byte as the PowerShell prelude writes them.
+#[cfg(unix)]
+fn a_linux_console_loads_the_users_rc_and_reports_the_agent_it_runs(shell: &str, no_profile: bool) {
+    let Some(console) = LinuxConsole::new(shell, no_profile) else {
+        eprintln!("SKIP: {shell} is not installed on this machine");
+        return;
+    };
+    let (client, events) = console.client();
+    let programs = client.programs().unwrap();
+    assert!(programs.iter().any(|p| p.id == "shell" && p.available && !p.can_resume), "{programs:?}");
+    let spawned = client.spawn("shell", &console.cwd, Some("consola"), 120, 30).unwrap();
+    assert!(spawned.linked_session_id.is_none());
+    let id = spawned.id.clone();
+    client.attach(&id).unwrap();
+    let info = |c: &TerminalClient| c.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+    let (ask, ready) = compute("shell-ready");
+    if no_profile {
+        // No rc is read, so the prompt is the shell's own: ask the shell for something only it can compute.
+        std::thread::sleep(Duration::from_millis(500));
+        client.write_bytes(&id, ask.as_bytes()).unwrap();
+        wait_until("the shell to answer", Duration::from_secs(30), || output(&events, &id).contains(&ready));
+        assert!(!output(&events, &id).contains("AETHER-USER-RC-LOADED"), "AGENT_RADAR_TERMINAL_SHELL_NO_PROFILE=1 skips the user's rc");
+        assert!(!output(&events, &id).contains("AETHER-READY> "));
+    } else {
+        wait_until("the user's rc to be loaded", Duration::from_secs(30), || {
+            let seen = output(&events, &id);
+            seen.contains(&format!("AETHER-USER-RC-LOADED-{shell}")) && seen.contains("AETHER-READY> ")
+        });
+    }
+    assert!(info(&client).agents.is_empty());
+    assert_eq!(client.link(&id, "too-early").unwrap_err().code, "not_found", "nothing runs yet");
+
+    // Typing the agent's name starts the wrapper, which marks the run: the host learns of it, and where.
+    client.write_bytes(&id, b"claude --one two\r").unwrap();
+    wait_until("the fake Claude output", Duration::from_secs(30), || output(&events, &id).contains("FAKECLAUDE-ARGS[--one two]"));
+    wait_until("the run to be reported", Duration::from_secs(15), || info(&client).agents.iter().any(|r| r.agent == "claude" && r.ended_ms.is_none()));
+    let run = info(&client).agents.into_iter().find(|r| r.agent == "claude").unwrap();
+    assert_eq!(run.cwd, console.cwd);
+    assert!(run.session_id.is_none());
+    assert!(info(&client).linked_session_id.is_none(), "not linked until Radar matches it");
+    client.link(&id, "radar-session-1").unwrap();
+    assert_eq!(info(&client).linked_session_id.as_deref(), Some("radar-session-1"));
+    assert_eq!(client.link(&id, "second").unwrap_err().code, "not_found", "one session per run");
+    let owner = ExpectedOwner { session_id: "radar-session-1".into(), run_id: run.run_id };
+    let wrong = ExpectedOwner { session_id: owner.session_id.clone(), run_id: Some("wrong-run".into()) };
+    assert_eq!(client.write_guarded(&id, &base64::encode(b"must-not-arrive"), &wrong).unwrap_err().code, "not_found");
+
+    // The run ends with the agent (its status 3 is kept by the wrapper, not shown to the host), and the link ends with it.
+    wait_until("the run to end", Duration::from_secs(30), || info(&client).agents.iter().all(|r| r.ended_ms.is_some()));
+    assert!(info(&client).linked_session_id.is_none());
+    assert_eq!(info(&client).agents[0].session_id.as_deref(), Some("radar-session-1"), "the history keeps who it was");
+    assert_eq!(client.write_guarded(&id, &base64::encode(b"stale-must-not-arrive\r"), &owner).unwrap_err().code, "not_found");
+    // The marks reached the stream exactly as the PowerShell prelude writes them: the detector has no Unix branch.
+    // The host learns of a mark when it reads it and sends the output a few milliseconds later: wait for the bytes.
+    let (start_mark, end_mark) = (format!("\x1b]0;radar|start|claude|{}\x07", console.cwd), "\x1b]0;radar|end|claude\x07");
+    wait_until("both marks to reach the client", Duration::from_secs(10), || output(&events, &id).contains(&start_mark) && output(&events, &id).contains(end_mark));
+    let (raw, shown) = compute("raw-write");
+    client.write_bytes(&id, raw.as_bytes()).unwrap();
+    wait_until("raw write after run", Duration::from_secs(15), || output(&events, &id).contains(&shown));
+    assert!(!output(&events, &id).contains("must-not-arrive"));
+    client.kill(&id).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bash_console_loads_the_users_bashrc_and_reports_the_agent_it_runs() {
+    a_linux_console_loads_the_users_rc_and_reports_the_agent_it_runs("bash", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_zsh_console_loads_the_users_zshrc_and_reports_the_agent_it_runs() {
+    a_linux_console_loads_the_users_rc_and_reports_the_agent_it_runs("zsh", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_no_profile_switch_skips_the_users_rc_in_bash_and_zsh_but_keeps_the_wrappers() {
+    for shell in ["bash", "zsh"] {
+        a_linux_console_loads_the_users_rc_and_reports_the_agent_it_runs(shell, true);
+    }
+}
+
+/// A console session outlives its client, comes back listed and with its scrollback, and killing it leaves no process of
+/// the session behind, whatever job control put it in a group of its own, and no zombie.
+#[cfg(unix)]
+fn a_linux_console_survives_the_client_and_a_kill_leaves_nothing(shell: &str) {
+    let Some(console) = LinuxConsole::new(shell, false) else {
+        eprintln!("SKIP: {shell} is not installed on this machine");
+        return;
+    };
+    let (a, a_events) = console.client();
+    let id = a.spawn("shell", &console.cwd, Some("larga"), 120, 30).unwrap().id;
+    let host_pid = console.scratch.host().unwrap().pid;
+    a.attach(&id).unwrap();
+    wait_until("the prompt", Duration::from_secs(30), || output(&a_events, &id).contains("AETHER-READY> "));
+    // A background job (its own process group under job control) and a foreground one.
+    let (background, foreground) = (uuid::Uuid::new_v4().simple().to_string(), uuid::Uuid::new_v4().simple().to_string());
+    a.write_bytes(&id, format!("sh -c 'sleep 301; : radar-gc-{background}' &\r").as_bytes()).unwrap();
+    a.write_bytes(&id, format!("sh -c 'sleep 300; : radar-gc-{foreground}'\r").as_bytes()).unwrap();
+    wait_until("both jobs", Duration::from_secs(20), || marker_processes(&background) >= 1 && marker_processes(&foreground) >= 1);
+
+    // Closing the TUI: the client goes away completely and the host keeps the session.
+    drop(a);
+    std::thread::sleep(Duration::from_millis(500));
+    let (b, b_events) = console.client();
+    let list = b.list().unwrap();
+    let session = list.iter().find(|s| s.id == id).expect("the session is listed again");
+    assert!(session.alive);
+    assert_eq!((session.title.as_str(), session.program.as_str()), ("larga", "shell"));
+    assert_eq!(console.scratch.host().unwrap().pid, host_pid, "the same host process");
+    b.attach(&id).unwrap();
+    wait_until("the reattach snapshot", Duration::from_secs(5), || snapshot(&b_events, &id).is_some());
+    assert!(snapshot(&b_events, &id).unwrap().contains("AETHER-READY> "), "the scrollback came back");
+    assert!(marker_processes(&foreground) >= 1 && marker_processes(&background) >= 1, "the jobs kept running while nobody watched");
+
+    b.kill(&id).unwrap();
+    wait_until("the exit event", Duration::from_secs(10), || b_events.lock().unwrap().iter().any(|e| matches!(e, TermEvent::Exit { id: eid, .. } if *eid == id)));
+    wait_until("every process of the session to be gone", Duration::from_secs(10), || marker_processes(&foreground) == 0 && marker_processes(&background) == 0);
+    assert_eq!(zombies_of(host_pid), 0, "no zombie of the host");
+    b.forget(&id).unwrap();
+    drop(b);
+    wait_until("the idle host to exit", Duration::from_secs(15), || !pid_running(host_pid));
+    assert_eq!(zombies_of(std::process::id()), 0, "no zombie of this test either");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bash_console_survives_the_client_and_a_kill_leaves_nothing() {
+    a_linux_console_survives_the_client_and_a_kill_leaves_nothing("bash");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_zsh_console_survives_the_client_and_a_kill_leaves_nothing() {
+    a_linux_console_survives_the_client_and_a_kill_leaves_nothing("zsh");
+}
+
+#[cfg(windows)]
 #[test]
 fn a_console_reports_the_agents_run_inside_it_and_links_them_to_a_radar_session() {
     let scratch = Scratch::new("console");
@@ -469,15 +723,23 @@ fn cli_programs_start_from_the_host_path_and_resume_passes_only_a_validated_id()
     // A fake Codex shim on a PATH that has nothing else: no real CLI is ever started.
     let shims = scratch.dir.join("shims");
     std::fs::create_dir_all(&shims).unwrap();
-    std::fs::write(shims.join("codex.cmd"), "@echo off\r\necho FAKECODEX-ARGS[%*]\r\nset /p msg=\r\necho FAKE-INPUT[%msg%]\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
-    let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("System32");
+    #[cfg(windows)]
+    let path = {
+        std::fs::write(shims.join("codex.cmd"), "@echo off\r\necho FAKECODEX-ARGS[%*]\r\nset /p msg=\r\necho FAKE-INPUT[%msg%]\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        let system32 = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("System32");
+        format!("{};{}", shims.to_string_lossy(), system32.to_string_lossy())
+    };
+    #[cfg(unix)]
+    let path = {
+        let codex = shims.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\necho \"FAKECODEX-ARGS[$*]\"\nread msg\necho \"FAKE-INPUT[$msg]\"\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        format!("{}:/usr/bin:/bin", shims.to_string_lossy())
+    };
     let cfg = ClientConfig {
         exe: PathBuf::from(EXE),
         base_dir: scratch.dir.clone(),
-        host_env: vec![
-            (ENV_IDLE_MS.to_string(), "2000".to_string()),
-            ("PATH".to_string(), format!("{};{}", shims.to_string_lossy(), system32.to_string_lossy())),
-        ],
+        host_env: vec![(ENV_IDLE_MS.to_string(), "2000".to_string()), ("PATH".to_string(), path)],
     };
     let events: Events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -567,7 +829,8 @@ fn screen_resized(events: &Events, id: &str, cols: u16, rows: u16, resize: Optio
     let side = |cells: u16| NonZeroU16::new(cells).unwrap();
     let (mut cols, mut rows) = (cols, rows);
     let mut parser = vt100::Parser::new(side(rows), side(cols), 5000);
-    for (i, e) in events.lock().unwrap().iter().enumerate() {
+    let events = events.lock().unwrap();
+    for (i, e) in events.iter().enumerate() {
         if let Some((_, c, r)) = resize.filter(|(after, ..)| *after == i) {
             (cols, rows) = (c, r);
             parser.screen_mut().set_size(side(rows), side(cols));
@@ -580,6 +843,10 @@ fn screen_resized(events: &Events, id: &str, cols: u16, rows: u16, resize: Optio
                 parser.process(&base64::decode(data).unwrap());
             }
         }
+    }
+    // ConPTY repaints on a resize, so an event follows it; a pty with nothing running does not: the resize then comes last.
+    if let Some((_, c, r)) = resize.filter(|(after, ..)| *after >= events.len()) {
+        parser.screen_mut().set_size(side(r), side(c));
     }
     parser
 }
@@ -617,9 +884,22 @@ fn differences(want: &vt100::Screen, got: &vt100::Screen) -> Vec<String> {
     out
 }
 
+/// A POSIX shell script that behaves like a full-screen program (see the PowerShell one): the same header, alternate screen,
+/// hidden cursor and modes, then 800 redraws of the interior, about 1.9 MiB, with no pacing (a pty does not merge them).
+#[cfg(unix)]
+fn full_screen_script() -> String {
+    [
+        r"printf '\033[?1049h\033[2J\033[H\033[36;1mLIVE MENU: STICKY HEADER\033[0m\033[2;1H\033[48;5;22mChoose 1 or 2.\033[0m Selected: TWO\033[?1h\033[?2004h\033[?1002h\033[?1006h\033[?25l'",
+        r#"awk 'BEGIN { srand(12345); for (k = 0; k < 800; k++) { for (r = 4; r < 29; r++) { line = ""; for (c = 0; c < 88; c++) line = line sprintf("%c", 65 + int(rand() * 26)); printf "\033[%d;1H%s", r, line } } }'"#,
+        r"printf '\033[30;1H\033[2KSTATUS=DONE\033[8;13H'",
+    ]
+    .join("\n")
+}
+
 /// A PowerShell script that behaves like a full-screen program: header, alternate screen, hidden cursor and the paste, cursor-key
 /// and mouse modes, then redraws of its interior (paced like a real program, or the pseudo console merges them) until the host
 /// has been sent about one and a half times what its replay buffer holds.
+#[cfg(windows)]
 fn full_screen_script() -> String {
     [
         "$e=[char]27",
@@ -638,9 +918,20 @@ fn long_session(scratch: &Scratch) -> (TerminalClient, String, Events) {
     let (owner, events) = client(scratch, 20_000);
     let id = owner.spawn("test-shell", &scratch.dir.to_string_lossy(), None, 100, 32).unwrap().id;
     owner.attach(&id).unwrap();
-    let file = scratch.dir.join("full-screen.ps1");
+    #[cfg(windows)]
+    let (file, command) = {
+        let file = scratch.dir.join("full-screen.ps1");
+        let command = format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r", file.display());
+        (file, command)
+    };
+    #[cfg(unix)]
+    let (file, command) = {
+        let file = scratch.dir.join("full-screen.sh");
+        let command = format!("sh '{}'\r", file.display());
+        (file, command)
+    };
     std::fs::write(&file, full_screen_script()).unwrap();
-    owner.write_bytes(&id, format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r", file.display()).as_bytes()).unwrap();
+    owner.write_bytes(&id, command.as_bytes()).unwrap();
     wait_until("the program's output", Duration::from_secs(90), || output(&events, &id).contains("STATUS=DONE"));
     // Settled: nothing more arrives.
     let mut seen = 0;
@@ -679,10 +970,11 @@ fn a_late_attach_after_the_replay_buffer_wrapped_shows_the_screen_a_continuous_c
     assert!(got.screen().contents().contains("LIVE MENU: STICKY HEADER"));
 
     // The next output is applied in order, nothing lost and nothing twice, on both screens.
-    owner.write_bytes(&id, b"echo next-%OS%\r").unwrap();
+    let (next, shown) = compute("next");
+    owner.write_bytes(&id, next.as_bytes()).unwrap();
     wait_until("the next output", Duration::from_secs(15), || {
-        screen_of(&late, &id, 100, 32).screen().contents().contains("next-Windows_NT")
-            && screen_of(&continuous, &id, 100, 32).screen().contents().contains("next-Windows_NT")
+        screen_of(&late, &id, 100, 32).screen().contents().contains(&shown)
+            && screen_of(&continuous, &id, 100, 32).screen().contents().contains(&shown)
     });
     std::thread::sleep(Duration::from_millis(500));
     let diff = differences(screen_of(&continuous, &id, 100, 32).screen(), screen_of(&late, &id, 100, 32).screen());

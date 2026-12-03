@@ -63,10 +63,8 @@ fn piped_stdin_also_refuses_and_prints_nothing_on_stdout() {
 }
 
 /// `aether-tui --observer ...` must be the observer entry, not the TUI: identical to the `aether-observer` binary.
-#[cfg(windows)]
 mod helper_dispatch {
     use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
     use std::process::{Command, Stdio};
 
     fn run(mut command: Command, args: &[OsString]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
@@ -94,9 +92,19 @@ mod helper_dispatch {
         assert_eq!(r.0, Some(2));
     }
 
+    /// A relative root that is not valid text: a lone UTF-16 surrogate on Windows, a byte that is not UTF-8 on Unix.
     #[test]
-    fn observer_lone_surrogate_relative_root_matches_the_observer_binary() {
-        let v = OsString::from_wide(&['r' as u16, 0xD800, 'x' as u16]);
+    fn observer_invalid_text_relative_root_matches_the_observer_binary() {
+        #[cfg(windows)]
+        let v = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&['r' as u16, 0xD800, 'x' as u16])
+        };
+        #[cfg(unix)]
+        let v = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'r', 0xFF, b'x'])
+        };
         let r = same_as_observer(vec!["--data-root".into(), v]);
         assert_eq!(r.0, Some(2));
     }
