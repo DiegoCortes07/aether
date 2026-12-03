@@ -207,12 +207,12 @@ Guías técnicas:
 - [TUI](docs/aether-tui.md), [comandos](docs/aether-tui-commands.md) y [configuración inicial](docs/aether-setup.md).
 - [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md) y [API OpenAI](docs/aether-openai-api.md).
 - [Despacho](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
-- [Arquitectura](docs/ARCHITECTURE.md), [host de terminal](docs/terminal-host.md) y [sistema de diseño](design/system.md).
+- [Arquitectura](docs/ARCHITECTURE.md) y [host de terminal](docs/terminal-host.md).
 
 Planes y registro históricos:
 
-- [Plan de diseño](docs/aether-design-plan.md), [plan de fixtures](docs/aether-provider-fixtures-plan.md) y [registro de tareas](odd/tasks/aether.md).
+- [Plan de diseño](docs/aether-design-plan.md) y [plan de fixtures](docs/aether-provider-fixtures-plan.md).
 
 ## Licencia
 
-Declarado bajo licencia **ISC** en [package.json](package.json).
+Creado por **Diego Cortés** ([@DiegoCortes07](https://github.com/DiegoCortes07)). Declarado bajo licencia **ISC** en [package.json](package.json).

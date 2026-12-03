@@ -2,6 +2,7 @@
   "name": "@diegocortes07/aether",
   "version": "1.0.0",
   "description": "Aether: centro de mando en terminal para agentes de programación con IA (Windows x64 y Linux x64)",
+  "author": "Diego Cortés (https://github.com/DiegoCortes07)",
   "bin": {
     "aether": "bin/aether.js"
   },

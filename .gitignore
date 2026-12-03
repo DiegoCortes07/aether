@@ -18,3 +18,13 @@ src-tauri/icons/ios/
 # Local AI runtime state
 .atl/
 src-tauri/.tmp/
+
+# Local planning, reports, and research notes
+/odd/
+/reports/
+/research_notes/
+/design/
+/docs/design-ideas/
+/scripts/aether-design-*.html
+/scripts/aether-backgrounds*.html
+/scripts/aether-ciudad-burlesca.html

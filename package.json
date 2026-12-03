@@ -1,11 +1,8 @@
 {
   "name": "aether",
   "version": "1.0.0",
+  "private": true,
   "description": "Centro de mando local en terminal (TUI) para observar, coordinar y ejecutar agentes de programación con IA (Claude Code, OpenAI Codex, OpenCode, Antigravity CLI y Gentle Shell)",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs"
-  },
   "scripts": {
     "test": "node --test scripts/aether-profile-extension.test.cjs scripts/verify.test.mjs scripts/aether-compare.test.mjs scripts/capture-fixtures.test.mjs scripts/live-browser.test.cjs scripts/npm-wrapper.test.mjs"
   },
@@ -25,7 +22,7 @@
     "tui",
     "rust"
   ],
-  "author": "",
+  "author": "Diego Cortés (https://github.com/DiegoCortes07)",
   "license": "ISC",
   "type": "commonjs",
   "bugs": {
