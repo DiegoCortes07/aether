@@ -489,7 +489,8 @@ fn a_linux_console_survives_the_client_and_a_kill_leaves_nothing(shell: &str) {
     b.forget(&id).unwrap();
     drop(b);
     wait_until("the idle host to exit", Duration::from_secs(15), || !pid_running(host_pid));
-    assert_eq!(zombies_of(std::process::id()), 0, "no zombie of this test either");
+    // The reaper threads of `spawn_detached` collect the exited hosts on their own schedule.
+    wait_until("the reaper threads to collect the exited hosts", Duration::from_secs(10), || zombies_of(std::process::id()) == 0);
 }
 
 #[cfg(unix)]

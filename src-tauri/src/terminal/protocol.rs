@@ -1233,6 +1233,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `target` (absolute) spelled relative to the current folder, with as many `..` as it takes to reach the root first.
+    #[cfg(unix)]
+    fn relative_to_cwd(target: &Path) -> PathBuf {
+        let depth = std::env::current_dir().unwrap().components().count() - 1;
+        let mut relative: PathBuf = std::iter::repeat("..").take(depth).collect();
+        relative.extend(target.components().skip(1));
+        relative
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_spelling_of_a_folder_that_exists_is_never_a_working_folder() {
+        let local = |_: &Path| false;
+        let dir = std::env::temp_dir().join(format!("radar-term-cwd-rel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let through_dots = relative_to_cwd(&dir);
+        // Each of these names a real folder from the current one; only the leading `/` makes a spelling acceptable.
+        for relative in [".", "./", "..", "src", "./src", "../", "~", through_dots.to_str().unwrap()] {
+            assert_eq!(validate_cwd(relative, &local).unwrap_err().code, "bad_cwd", "{relative:?} must be rejected");
+            if relative != "~" {
+                assert!(std::fs::metadata(relative).is_ok_and(|m| m.is_dir()), "{relative:?} is a real folder here, so only its spelling is refused");
+            }
+        }
+        assert_eq!(validate_cwd(&dir.to_string_lossy(), &local).unwrap(), dir, "the absolute spelling of the same folder is fine");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_home_is_never_searched_even_when_it_really_holds_a_launcher_from_the_current_folder() {
+        let home = std::env::temp_dir().join(format!("radar-term-gs-rel-{}", uuid::Uuid::new_v4()));
+        let user_bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::write(user_bin.join("gentle-shell"), "#!/bin/sh\n").unwrap();
+        make_executable(&user_bin.join("gentle-shell"));
+        let relative_home = relative_to_cwd(&home);
+        let launcher = relative_home.join(".local").join("bin").join("gentle-shell");
+        assert!(!launcher.is_absolute() && is_runnable(&launcher), "the relative spelling reaches a runnable launcher from here");
+        let with = |home: &Path| { let home = home.to_string_lossy().to_string(); move |k: &str| (k == "HOME").then(|| home.clone()) };
+        assert_eq!(resolve_program(PROGRAM_GENTLE_SHELL, &with(&relative_home)).unwrap_err().code, "program_missing");
+        assert!(!programs(&with(&relative_home))[0].available);
+        // The control: the same folder spelled absolutely is searched.
+        assert_eq!(PathBuf::from(&resolve_program(PROGRAM_GENTLE_SHELL, &with(&home)).unwrap().argv[0]), user_bin.join("gentle-shell"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn host_info_is_written_atomically_and_read_back() {
         let dir = std::env::temp_dir().join(format!("radar-term-info-{}", uuid::Uuid::new_v4()));
