@@ -342,8 +342,17 @@ mod unix {
             }
         }
 
+        /// Once the leader is seen to have exited (`try_wait` has reaped it), whatever it left in the group is killed and
+        /// the group forgotten right here, so a later `Drop` can never signal a group id the kernel has reused.
         pub fn is_alive(&mut self) -> bool {
-            matches!(self.child.try_wait(), Ok(None))
+            match self.child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    drop(self.job.take());
+                    false
+                }
+                Err(_) => false,
+            }
         }
     }
 
@@ -462,6 +471,23 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(reaped(leader), "the leader must be reaped");
         let _ = (leader, std::fs::remove_dir_all(dir));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_a_leader_that_exited_is_not_alive_and_what_it_left_in_the_group_dies_at_once() {
+        // The leader exits by itself after 0.3 s and leaves the sleeping grandchild; nobody drops the child meanwhile.
+        let (command, dir) = shell_with_grandchild("sleep 0.3");
+        let mut child = PersistentChild::spawn(command).unwrap();
+        let grandchild = pid_in(&dir, "child");
+        let started = Instant::now();
+        while child.is_alive() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the leader never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dead_soon(grandchild), "is_alive() saw the exit, so the group must be gone before the child is dropped");
+        assert!(!child.is_alive());
+        drop(child);
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[cfg(unix)]
     #[test]
