@@ -49,11 +49,11 @@ documentos), las notas y el envío a un agente corrector.
 - Commits pequeños y limpios con Conventional Commits en `feat/live-test-view`.
 
 ## Tasks
-- T1 (S1/S5) SQLite journal with immutable run/step IDs, bounded notes, reopen tests; delegated storage unit + inline runner and viewer integration. Pending.
-- T2 (S3/S5) Optional headed browser and loopback confinement, truthful HTTP fallback; delegated adapter and tests + inline shared plan integration. Pending.
-- T3 (S4/S5) Existing local documents only, eligibility/recheck and OS handoff; delegated adapter and tests + inline shared plan integration. Pending.
-- T4 (S2/S1/S5) Chat summary, notes, options and explicit guarded correction handoff; shared integration inline. Pending.
-- T5 (S5) Spanish usage, quick + affected suites and independent guard checks. Pending.
+- T1 (S1/S5) SQLite journal and note commands — delegated storage, inline runner/UI. Implemented: 9dc97f1, 4ff268f. SQLite 5/5; persistence 226/226.
+- T2 (S3/S5) Headed browser and HTTP fallback — delegated browser adapter/tests, inline plan. Implemented: ac0a16c, c8c7ed1. Node 10/10; Rust adapter 3/3; real headed Chrome SPA passed.
+- T3 (S4/S5) Approved documents — delegated eligibility/opener, inline plan/UI. Implemented: 8096f00. Windows eligibility/identity/fake-opener tests 5/5.
+- T4 (S2/S1/S5) Chat review to normal agent recommendation and confirmation — inline. Implemented: 4dfd342. Mock-host test confirms evidence in both cards, no launch on denial.
+- T5 (S5) Spanish usage + test commands. Quick passed (84 JS); final-source affected suites and independent guard checks pending.
 
 ## Log
 L1 (request, verbatim):
@@ -110,3 +110,6 @@ Trabaja sobre esta misma rama (`feat/live-test-view`, partiendo de `e88d0ee`) pa
     Al finalizar, entrégame un resumen corto en español con: qué quedó funcionando, cómo probar cada modo paso a paso y qué pruebas corrieron en verde.
 
 L2: “te autorizo todo!” authorizes gpt-6.2-sol high in place of the unavailable explorer/writer. Original local-only delivery constraints unchanged. Parallel leaf units own disjoint surfaces; shared files have one integration owner. RDD off by clone. Preserve pre-existing .atl changes.
+
+L3: Release-workflow fixture used LF-only job headings, failing on this CRLF checkout (9/10). bb7e9aa normalizes the fixture text without changing release behavior; 10/10 after fix.
+L4: Runtime keeps DB and browser/file opening off the viewer thread. Origin-pinned ephemeral Chromium uses both a loopback transport fence and context interception. Direct document opening uses a process-local checked file binding, never journal authority. Unknown/unfinished activity is not marked successful. RDD remains off at clone scope; an independent verifier is required for security (2) and ordering (4).
