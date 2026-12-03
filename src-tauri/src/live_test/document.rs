@@ -126,7 +126,7 @@ fn valid_local_path(text: &str) -> bool {
         return false;
     }
     #[cfg(windows)]
-    if crate::verify::exec::location_problem(path, &crate::terminal::win::is_remote_drive).is_some()
+    if crate::verify::exec::location_problem(path, &crate::terminal::sys::is_remote_drive).is_some()
     {
         return false;
     }
@@ -260,7 +260,7 @@ fn plain_chain(path: &Path) -> Result<Metadata, String> {
 fn shell_path(path: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        if crate::verify::exec::location_problem(path, &crate::terminal::win::is_remote_drive)
+        if crate::verify::exec::location_problem(path, &crate::terminal::sys::is_remote_drive)
             .is_some()
         {
             return Err(UNSAFE.into());
