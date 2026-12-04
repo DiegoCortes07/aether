@@ -169,6 +169,8 @@ struct SessionState {
     mirror: Mirror,
     /// Output read but not yet sent to attached clients.
     pending: Vec<u8>,
+    /// When output was last sent (or dropped, with no client): what follows a quiet moment goes out at once (`send_now`).
+    sent: Instant,
     attached: HashSet<u64>,
     /// Last bytes of the previous chunk, to spot a cursor query split across reads.
     dsr_carry: Vec<u8>,
@@ -663,6 +665,7 @@ impl Host {
                 ring: Ring::new(SCROLLBACK_BYTES),
                 mirror: Mirror::new(cols, rows, SCROLLBACK_BYTES),
                 pending: Vec::new(),
+                sent: Instant::now(),
                 attached: HashSet::new(),
                 dsr_carry: Vec::new(),
                 startup_done: false,
@@ -741,7 +744,7 @@ impl Host {
                 st.ring.push(&chunk);
                 st.mirror.feed(&chunk);
                 st.pending.extend_from_slice(&chunk);
-                if st.pending.len() >= OUTPUT_CHUNK {
+                if send_now(st.pending.len(), st.sent.elapsed()) {
                     self.flush_locked(&session.id, &mut st);
                 }
             }
@@ -760,6 +763,7 @@ impl Host {
             return;
         }
         let data = std::mem::take(&mut st.pending);
+        st.sent = Instant::now();
         if st.attached.is_empty() {
             return;
         }
@@ -814,6 +818,14 @@ pub fn accept_hello(reader: &mut impl std::io::BufRead, token: &str) -> Option<V
     ok.then_some(hello)
 }
 
+/// Whether output just read goes to the clients now rather than with the flusher's next pass (`OUTPUT_INTERVAL_MS`):
+/// after a quiet interval (a key's echo, a prompt) it is sent as it is read, so typing never waits for the flusher;
+/// while it keeps coming (a burst) it is gathered, at most one send per interval besides the flusher's, and a full
+/// `OUTPUT_CHUNK` goes at once.
+fn send_now(pending: usize, since_sent: Duration) -> bool {
+    pending >= OUTPUT_CHUNK || since_sent >= Duration::from_millis(OUTPUT_INTERVAL_MS)
+}
+
 fn size_of(request: &Value) -> Option<(u16, u16)> {
     let cols = request.get("cols")?.as_u64()?;
     let rows = request.get("rows")?.as_u64()?;
@@ -832,6 +844,10 @@ fn prune_exited(sessions: &mut Vec<Arc<Session>>) {
         true
     });
 }
+
+#[cfg(test)]
+#[path = "host/echo_measure.rs"]
+mod echo_measure;
 
 #[cfg(test)]
 mod tests {
@@ -964,5 +980,18 @@ mod tests {
         assert_eq!(size_of(&json!({"cols": 80, "rows": 70000})), None);
         assert_eq!(size_of(&json!({"cols": "80", "rows": 24})), None);
         assert_eq!(size_of(&json!({"rows": 24})), None);
+    }
+
+    #[test]
+    fn output_after_a_quiet_interval_is_sent_at_once_and_a_burst_waits_for_the_flusher_unless_a_chunk_is_full() {
+        let interval = Duration::from_millis(OUTPUT_INTERVAL_MS);
+        // A key's echo after the session was quiet: sent as it is read.
+        assert!(send_now(1, interval));
+        assert!(send_now(1, Duration::from_secs(5)));
+        // More output right after a send: gathered for the flusher's next pass.
+        assert!(!send_now(1, Duration::ZERO));
+        assert!(!send_now(OUTPUT_CHUNK - 1, interval - Duration::from_millis(1)));
+        // A full chunk never waits.
+        assert!(send_now(OUTPUT_CHUNK, Duration::ZERO));
     }
 }

@@ -10,9 +10,11 @@ use std::{io::{self, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{
 
 mod attached;
 mod pane;
-pub(super) use attached::{is_prefix, Attached, Focus, Outcome, Pointer, TOO_SMALL};
+pub(super) use attached::{is_prefix, Attached, Focus, Outcome, Pointer, ECHO_TICK, TOO_SMALL};
 #[cfg(test)]
 pub(super) use pane::tests::{session as test_session, FakeHost};
+#[cfg(test)]
+pub(super) use pane::{paint, Term};
 
 #[cfg(test)]
 mod tests;

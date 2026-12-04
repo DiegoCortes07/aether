@@ -3698,6 +3698,11 @@ reads of the input is time no key is taken. Four rules keep that time short whil
   goes first and the input waiting is read right after it. The deadline counts from the end of the work, never from its
   start: a frame slower than `PANE_TICK` (a slow console) would otherwise make the next look due before the input was
   read, and no key would be taken while the terminal printed.
+- **A typed key's echo is looked for sooner** (`Attached::awaiting_echo`). For `pane::ECHO_WINDOW` (500 ms) after
+  input reaches an attached terminal's child (a key, a paste, a wheel notch it takes), its output is looked at every
+  `ECHO_TICK` (4 ms) instead of `PANE_TICK`; a terminal at rest wakes the loop no more often than before. Measured with
+  `tui::perf::pane_echo` (fake host that echoes at once, debug build): key to echo on screen went from a median of 24 ms
+  (p95 36 ms) to 10 ms (p95 12 ms).
 - **The mirror is read at a pace** (`MirrorPace`). A reading that finds new events copies the store and rebuilds every
   panel; the loop then rests `MIRROR_REST` (4) times what that reading took before the next one, whatever asks for a
   frame (every key that changes the screen does). The readings take a fifth of the loop's time at most, and what is on

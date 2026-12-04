@@ -42,6 +42,9 @@ const NOTICE_FOR: Duration = Duration::from_secs(3);
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// The screen of a pane attached on a screen too small for it, until a frame gives it its size (`Pane::unfitted`).
 const UNFITTED: (u16, u16) = (80, 24);
+/// How long after input reaches the child its answer is expected (`Pane::awaiting_echo`): a shell's echo comes in a few
+/// milliseconds, an agent's input box redraws in tens of them.
+pub(crate) const ECHO_WINDOW: Duration = Duration::from_millis(500);
 
 /// Answers the child expects from a terminal, and the title it sets, collected while its output is parsed.
 #[derive(Default)]
@@ -294,6 +297,8 @@ pub(crate) struct Pane {
     /// Rows the history held at the last frame: output that grows it while the user reads back keeps the same rows in
     /// view instead of moving them (only a key or scrolling down returns to the live screen).
     pub(crate) seen: usize,
+    /// When input was last queued for the child: its answer is due (`awaiting_echo`).
+    sent: std::cell::Cell<Option<Instant>>,
 }
 
 impl Pane {
@@ -321,7 +326,7 @@ impl Pane {
         };
         Self {
             id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
-            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted, scroll: 0, seen: 0,
+            term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted, scroll: 0, seen: 0, sent: std::cell::Cell::new(None),
         }
     }
 
@@ -346,13 +351,22 @@ impl Pane {
         dirty || passed
     }
 
+    /// Input was queued for the child less than `ECHO_WINDOW` ago: what it answers (the echo of a key, the page a wheel
+    /// notch asked for) is due, and the loop looks for it more often than at rest (`Attached::awaiting_echo`).
+    pub(crate) fn awaiting_echo(&self) -> bool {
+        self.sent.get().is_some_and(|sent| sent.elapsed() < ECHO_WINDOW)
+    }
+
     /// Queues `bytes` for the child; what cannot be queued is said, never dropped silently.
     pub(crate) fn send(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         if bytes.len() > LIMIT {
             return Err(TOO_BIG);
         }
         match self.commands.as_ref().map(|commands| commands.try_send(Command::Input(bytes))) {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(())) => {
+                self.sent.set(Some(Instant::now()));
+                Ok(())
+            }
             Some(Err(TrySendError::Full(_))) => Err(QUEUE_FULL),
             _ => Err(GONE),
         }
@@ -395,6 +409,20 @@ fn colour(colour: vt100::Color, default: Color) -> Color {
     }
 }
 
+/// What decides a cell's style (`style`): its two colours and its attributes as bits, cheap to compare.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Attributes(vt100::Color, vt100::Color, u8);
+
+impl Attributes {
+    fn of(cell: &vt100::Cell) -> Self {
+        let bits = [cell.bold(), cell.dim(), cell.italic(), cell.underline(), cell.inverse()]
+            .iter()
+            .enumerate()
+            .fold(0u8, |bits, (i, on)| bits | (u8::from(*on) << i));
+        Self(cell.fgcolor(), cell.bgcolor(), bits)
+    }
+}
+
 /// The style of one cell of the child's screen: its colours (the terminal's default ones are the app's text and canvas)
 /// and its bold, dim, italic, underline and inverse attributes.
 fn style(cell: &vt100::Cell) -> Style {
@@ -415,16 +443,31 @@ pub(crate) fn paint(term: &mut Term, scroll: usize, buf: &mut Buffer, area: Rect
     let screen = term.parser.screen();
     let shown = screen.scrollback();
     let blank = Style::new().fg(super::super::theme::TEXT).bg(super::super::theme::CANVAS);
+    // Neighbouring cells mostly share their colours and attributes: the style of the last one is kept for the next.
+    let mut last: Option<(Attributes, Style)> = None;
     for row in 0..area.height {
         for col in 0..area.width {
             let Some(target) = buf.cell_mut((area.x + col, area.y + row)) else { continue };
+            // An empty cell is a space: only a cell with text needs a symbol of its own.
             target.reset();
-            match screen.cell(row, col) {
-                // The second cell of a wide character: the first one draws it, this one only keeps the colours.
-                Some(cell) if cell.is_wide_continuation() => { target.set_style(style(cell)); }
-                Some(cell) => { target.set_symbol(if cell.has_contents() { cell.contents() } else { " " }).set_style(style(cell)); }
-                None => { target.set_style(blank); }
+            let Some(cell) = screen.cell(row, col) else {
+                target.set_style(blank);
+                continue;
+            };
+            let attributes = Attributes::of(cell);
+            let style = match last {
+                Some((seen, style)) if seen == attributes => style,
+                _ => {
+                    let style = style(cell);
+                    last = Some((attributes, style));
+                    style
+                }
+            };
+            // The second cell of a wide character: the first one draws it, this one only keeps the colours.
+            if cell.has_contents() && !cell.is_wide_continuation() {
+                target.set_symbol(cell.contents());
             }
+            target.set_style(style);
         }
     }
     let cursor = (shown == 0 && !screen.hide_cursor())

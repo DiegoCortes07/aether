@@ -341,3 +341,183 @@ fn rail_frame() {
     }
     super::interface::set(super::interface::Interface::Classic);
 }
+
+// ---- a hosted terminal attached in a pane (mejorar-rendimiento-latencia-al-escribir) ---------------------------------
+
+/// The character the typing measurement types into the attached terminal: nothing else on screen draws it, so the frame
+/// that first shows it once more is the frame of that key's echo.
+const MARK: char = 'Ж';
+
+/// A `TestBackend` that notes when the frames it is sent show `MARK` once more: entry `n` is when the `n`-th typed mark
+/// was first on screen.
+struct Spy {
+    inner: TestBackend,
+    shown: std::rc::Rc<std::cell::RefCell<Vec<Instant>>>,
+}
+
+impl Backend for Spy {
+    type Error = <TestBackend as Backend>::Error;
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)?;
+        let marks = self.inner.buffer().content().iter().filter(|cell| cell.symbol().starts_with(MARK)).count();
+        let mut shown = self.shown.borrow_mut();
+        while shown.len() < marks {
+            shown.push(Instant::now());
+        }
+        Ok(())
+    }
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> { self.inner.hide_cursor() }
+    fn show_cursor(&mut self) -> Result<(), Self::Error> { self.inner.show_cursor() }
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> { self.inner.get_cursor_position() }
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> { self.inner.set_cursor_position(position) }
+    fn clear(&mut self) -> Result<(), Self::Error> { self.inner.clear() }
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> Result<(), Self::Error> { self.inner.clear_region(clear_type) }
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> { self.inner.size() }
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> { self.inner.window_size() }
+    fn flush(&mut self) -> Result<(), Self::Error> { self.inner.flush() }
+}
+
+impl Ring for Spy {
+    fn ring(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the loop did while a hosted terminal was attached in a pane: when each measured key was read, when each frame
+/// was drawn and when each typed `MARK` was first on screen.
+struct PaneRun {
+    keys: Vec<Instant>,
+    frames: Vec<Instant>,
+    shown: Vec<Instant>,
+}
+
+impl PaneRun {
+    /// For every measured key, how long until the first frame drawn after it.
+    fn to_frame(&self) -> Vec<Duration> {
+        self.keys.iter().filter_map(|key| self.frames.iter().find(|frame| *frame > key).map(|frame| *frame - *key)).collect()
+    }
+
+    /// For every typed mark, how long until its echo was on screen.
+    fn to_echo(&self) -> Vec<Duration> {
+        self.keys.iter().zip(&self.shown).map(|(key, shown)| shown.saturating_duration_since(*key)).collect()
+    }
+}
+
+/// The loop for `run` with terminal `host-0` of a fake host (whose attach replays `snapshot` and which echoes every
+/// write at once) attached in a pane: `opening` reveals and opens it (and whatever else comes before the measurement),
+/// then `key(n)` is read every `every`, each one measured. The chat keeps a long conversation beside the pane.
+fn pane_run(snapshot: &[u8], opening: Vec<Event>, key: impl Fn(usize) -> Event, every: Duration, run: Duration) -> PaneRun {
+    let now = crate::collector::now_ms();
+    let session = hosted("host-0");
+    let host = terminal_view::FakeHost::start(vec![session.clone()], &[("host-0", snapshot)]);
+    let mut board = Board::default();
+    board.sync_hosted(vec![session], now);
+    let (_tx, rx) = channel::<AetherEvent>();
+    let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
+    let hud = hud_model("observador conectado", &[], None, now);
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut terminal = Terminal::new(Spy { inner: TestBackend::new(SCREEN.0, SCREEN.1), shown: shown.clone() }).unwrap();
+    let frames = std::cell::RefCell::new(Vec::new());
+    let mut keys = Vec::new();
+    let started = Instant::now();
+    let mut opening: VecDeque<Event> = opening.into();
+    // The pane attaches on its worker: the measured keys start once it had time to.
+    let (mut n, mut next_key) = (0, Instant::now());
+    let measured_from = started + Duration::from_millis(150 * opening.len() as u64 + 600);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        if started.elapsed() >= run {
+            return Ok(Some(scripted_quit()));
+        }
+        if wait.is_zero() {
+            return Ok(None);
+        }
+        let key_in = next_key.saturating_duration_since(Instant::now());
+        std::thread::sleep(wait.min(key_in));
+        if Instant::now() < next_key {
+            return Ok(None);
+        }
+        Ok(Some(match opening.pop_front() {
+            Some(event) => {
+                next_key = if opening.is_empty() { measured_from } else { Instant::now() + Duration::from_millis(150) };
+                event
+            }
+            None => {
+                next_key = Instant::now() + every;
+                keys.push(Instant::now());
+                n += 1;
+                key(n - 1)
+            }
+        }))
+    };
+    run_loop_hosted(&mut terminal, source, || Some(hud.clone()), |_: Option<&FeedKey>| None, Some(panel), || {}, || frames.borrow_mut().push(Instant::now()), board, host.config()).unwrap();
+    let keys_read = keys;
+    let shown = shown.borrow().clone();
+    PaneRun { keys: keys_read, frames: frames.into_inner(), shown }
+}
+
+fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
+    Event::Key(KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press))
+}
+
+/// The keys that reveal terminal 1 on the radar and attach it in a pane.
+fn open_pane() -> Vec<Event> {
+    vec![press(KeyCode::Char('1'), KeyModifiers::CONTROL), press(KeyCode::Char('o'), KeyModifiers::NONE)]
+}
+
+/// Typing into an attached terminal: from the key read to the frame that shows the child's echo of it. The fake host
+/// echoes at once, so this is the TUI's own share (the loop's wait for the pane's output and the frame); the real
+/// host adds its output interval (`OUTPUT_INTERVAL_MS`) and the child's own time.
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn pane_echo() {
+    for every in [Duration::from_millis(40), Duration::from_millis(120)] {
+        let run = pane_run(b"listo\r\n", open_pane(), |_| press(KeyCode::Char(MARK), KeyModifiers::NONE), every, Duration::from_secs(4));
+        assert!(!run.shown.is_empty(), "the echo of the typed keys reaches the pane");
+        println!("[pane_echo] una tecla cada {:3} ms · tecla→eco en pantalla: {}", every.as_millis(), summary(run.to_echo()));
+    }
+}
+
+/// A history of `rows` coloured rows, as an agent's long output leaves it.
+fn long_output(rows: usize) -> Vec<u8> {
+    (0..rows).map(|row| format!("\x1b[3{}m● fila {row} \x1b[0m{}\r\n", 1 + row % 6, "salida del agente ".repeat(8))).collect::<String>().into_bytes()
+}
+
+/// Scrolling an attached terminal's own history: from the key read (`Ctrl+B [`, then ↑ and PageUp/PageDown) to the frame
+/// that shows the rows it moved to.
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn pane_scroll() {
+    let mut opening = open_pane();
+    opening.extend([press(KeyCode::Char('b'), KeyModifiers::CONTROL), press(KeyCode::Char('['), KeyModifiers::NONE)]);
+    let keys = [KeyCode::PageUp, KeyCode::Up, KeyCode::Up, KeyCode::PageUp, KeyCode::PageDown, KeyCode::Up];
+    let run = pane_run(&long_output(6_000), opening, |n| press(keys[n % keys.len()], KeyModifiers::NONE), Duration::from_millis(30), Duration::from_secs(4));
+    println!("[pane_scroll] tecla de historial→cuadro: {} · {} cuadros", summary(run.to_frame()), run.frames.len());
+}
+
+/// What painting an attached terminal costs: its screen (196×44, a maximized console's pane) with a full history, live
+/// and read back at several depths.
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn pane_paint() {
+    let area = Rect::new(2, 2, 196, 44);
+    let mut term = terminal_view::Term::new(area.width, area.height);
+    term.feed(&long_output(6_000), false);
+    let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, SCREEN.0, SCREEN.1));
+    for back in [0, 40, 2_500, 4_950] {
+        let times = timed(200, || { std::hint::black_box(terminal_view::paint(&mut term, back, &mut buffer, area)); });
+        println!("[pane_paint] historial −{back:<5}: {}", summary(times));
+    }
+    // Where a paint spends its time: reading the screen's cells alone.
+    let screen = term.parser.screen();
+    let read = timed(200, || {
+        for row in 0..area.height {
+            for col in 0..area.width {
+                std::hint::black_box(screen.cell(row, col));
+            }
+        }
+    });
+    println!("[pane_paint] solo leer las celdas   : {}", summary(read));
+}
