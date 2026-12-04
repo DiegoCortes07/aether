@@ -79,14 +79,15 @@ fn invisible(c: char) -> bool {
         | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
 }
 
-/// `owner/repo` of a validated GitHub origin address, or nothing when it is not exactly that (extra path, odd characters).
+/// `github.com/owner/repo` of a validated GitHub origin address, or nothing when it is not exactly that (extra path, odd
+/// characters). The host is spelled out so gh never resolves a bare `owner/repo` against another host it is signed in to.
 fn repo_slug(url: &str) -> Option<String> {
     let path = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"].iter().find_map(|p| url.strip_prefix(p))?;
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/')?;
     let ok = |part: &str| !part.is_empty() && part.len() <= 100 && !part.starts_with(['-', '.']) && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
+    (ok(owner) && ok(repo)).then(|| format!("github.com/{owner}/{repo}"))
 }
 
 fn answer(state: &str, message: &str) -> Value { json!({ "origin": "github:gh", "state": state, "message": message }) }

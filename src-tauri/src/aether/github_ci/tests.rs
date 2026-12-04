@@ -54,10 +54,10 @@ fn each_template_runs_exactly_its_closed_argument_vector() {
     ci.pr_status(&*fake, &dir(), None, Some("feat/x"));
     ci.failure_log(&*fake, &dir(), "98765");
     assert_eq!(fake.gh_calls(), vec![
-        format!("gh pr list -R acme/app --state open --json {FIELDS} --limit 30"),
-        format!("gh pr view 12 -R acme/app --json {VIEW_FIELDS}"),
-        format!("gh pr list -R acme/app --head feat/x --state all --json {FIELDS}"),
-        "gh run view 98765 -R acme/app --log-failed".to_owned(),
+        format!("gh pr list -R github.com/acme/app --state open --json {FIELDS} --limit 30"),
+        format!("gh pr view 12 -R github.com/acme/app --json {VIEW_FIELDS}"),
+        format!("gh pr list -R github.com/acme/app --head feat/x --state all --json {FIELDS}"),
+        "gh run view 98765 -R github.com/acme/app --log-failed".to_owned(),
     ]);
 }
 
@@ -264,8 +264,8 @@ fn lookalike_and_non_github_origins_never_reach_gh() {
 
 #[test]
 fn every_origin_form_selects_exactly_its_own_repository() {
-    for (url, slug) in [("https://github.com/acme/app.git", "acme/app"), ("https://github.com/acme/app", "acme/app"), ("git@github.com:o.w-n_1/r.e-p_o.git", "o.w-n_1/r.e-p_o"),
-                        ("ssh://git@github.com/acme/app.git", "acme/app"), ("https://github.com/acme/app/", "acme/app")] {
+    for (url, slug) in [("https://github.com/acme/app.git", "github.com/acme/app"), ("https://github.com/acme/app", "github.com/acme/app"), ("git@github.com:o.w-n_1/r.e-p_o.git", "github.com/o.w-n_1/r.e-p_o"),
+                        ("ssh://git@github.com/acme/app.git", "github.com/acme/app"), ("https://github.com/acme/app/", "github.com/acme/app")] {
         let ci = online(Arc::new(AtomicU64::new(0)));
         let fake = Fake::new();
         fake.answer("git remote get-url", Ok((0, format!("{url}\n"))));

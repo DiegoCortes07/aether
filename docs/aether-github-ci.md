@@ -15,12 +15,12 @@ AETHER can look at the open pull requests of a project and at why a CI check fai
 
 ## The four closed `gh` templates
 
-Run without a shell, as an argument vector built in Rust. The model supplies at most a number, a run id (digits only) or a branch name (validated: no leading `-` or Unicode dash lookalike, no whitespace, control or invisible/bidi characters, no `..`), never a flag. Every template also carries `-R <owner>/<repo>`, built in Rust from the validated `origin` address (owner and repo only `[A-Za-z0-9._-]`, `.git` stripped), so `gh` reads exactly the repository that was checked, never its own pick (`upstream`, `gh repo set-default`); `GH_REPO` and `GH_HOST` are removed from `gh`'s environment.
+Run without a shell, as an argument vector built in Rust. The model supplies at most a number, a run id (digits only) or a branch name (validated: no leading `-` or Unicode dash lookalike, no whitespace, control or invisible/bidi characters, no `..`), never a flag. Every template also carries `-R github.com/<owner>/<repo>` (host spelled out, so a session signed in only to another host is never used), built in Rust from the validated `origin` address (owner and repo only `[A-Za-z0-9._-]`, `.git` stripped), so `gh` reads exactly the repository that was checked, never its own pick (`upstream`, `gh repo set-default`); `GH_REPO` and `GH_HOST` are removed from `gh`'s environment.
 
-1. `gh pr list -R <owner>/<repo> --state open --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url --limit 30`
-2. `gh pr list -R <owner>/<repo> --head <branch> --state all --json <same fields>`
-3. `gh pr view <num> -R <owner>/<repo> --json <same fields>,reviews,comments`
-4. `gh run view <run_id> -R <owner>/<repo> --log-failed` (the runner keeps the last 256 KiB of this output instead of failing at 64 KiB; it is then redacted and cut to its last 12 KiB)
+1. `gh pr list -R github.com/<owner>/<repo> --state open --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url --limit 30`
+2. `gh pr list -R github.com/<owner>/<repo> --head <branch> --state all --json <same fields>`
+3. `gh pr view <num> -R github.com/<owner>/<repo> --json <same fields>,reviews,comments`
+4. `gh run view <run_id> -R github.com/<owner>/<repo> --log-failed` (the runner keeps the last 256 KiB of this output instead of failing at 64 KiB; it is then redacted and cut to its last 12 KiB)
 
 ## Offline, non-GitHub and failures
 

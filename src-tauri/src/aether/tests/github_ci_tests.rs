@@ -63,7 +63,7 @@ fn ci_failure_log_is_redacted_bounded_and_wrapped_as_untrusted_data() {
     let log = format!("{}token {FAKE_TOKEN}\nerror: boom\n", "relleno\n".repeat(5_000));
     let folder = arrange(&b, "gh run view", &log);
     let text = result(tool(&b, "ci_failure_log", serde_json::json!({"folder": folder, "run_id": "99"})));
-    assert_eq!(gh_calls(&b), vec!["gh run view 99 -R acme/app --log-failed".to_owned()]);
+    assert_eq!(gh_calls(&b), vec!["gh run view 99 -R github.com/acme/app --log-failed".to_owned()]);
     assert!(!text.contains(FAKE_TOKEN) && text.contains("error: boom"), "{text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!((v["untrusted"].as_bool(), v["truncated"].as_bool()), (Some(true), Some(true)));
