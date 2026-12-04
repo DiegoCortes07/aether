@@ -4,7 +4,7 @@
 //!
 //! Only a store built with `TranscriptStore::feed_scoped` has one. Aether's chat tools, its snapshot and the history
 //! CLI build their own stores and keep walking the tree and reading every header on each call.
-use super::{header, regular, network, Value};
+use super::{header_line, parse_header, regular, network, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
 
 /// How long one walk of the session tree answers listings and session lookups. Well below the feed's 60 s pass
@@ -83,9 +83,11 @@ impl FeedCache {
 }
 
 /// The header of one version of a file: the kept one, or read now and kept when the file did not change meanwhile.
+/// A read that failed (I/O) is not kept, so the next call tries again; a header that was read and is invalid is kept.
 pub(super) fn head_of(cache: &Mutex<FeedCache>, path: &Path, stamp: &Stamp) -> Option<Arc<Value>> {
     if let Some(kept) = lock(cache).head(stamp) { return kept; }
-    let read = header(path).ok();
+    let Ok(line) = header_line(path) else { return None };
+    let read = parse_header(&line).ok();
     let line = read.as_ref().map_or(0, |v| v.to_string().len());
     let value = read.map(Arc::new);
     if Stamp::now(path, stamp.canonical.clone()).as_ref() == Some(stamp) { lock(cache).keep_head(stamp, value.clone(), line); }
@@ -124,5 +126,30 @@ mod tests {
         assert!(cache.head(&stamp(0)).is_none(), "another version of a kept path replaces it");
         assert_eq!(cache.head(&Stamp { len: 99, ..stamp(0) }), Some(None));
         assert_eq!(cache.heads.len(), fits);
+    }
+
+    /// A header that could not be read (another process holds the file, an I/O error) is not kept as invalid: the
+    /// next call reads it again, as the plain store does. A header that was read and is invalid is kept.
+    #[cfg(windows)]
+    #[test]
+    fn a_header_that_could_not_be_read_is_read_again_and_an_invalid_one_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("pi-feed-head-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"abc\"}\n").unwrap();
+        let stamp = Stamp::now(&path, path.canonicalize().unwrap()).unwrap();
+        let cache = Mutex::new(FeedCache::default());
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(head_of(&cache, &path, &stamp), None, "a held file cannot be read");
+        drop(held);
+        assert_eq!(head_of(&cache, &path, &stamp).map(|v| v["id"].clone()), Some(Value::from("abc")), "read again once free");
+
+        let bad = dir.join("bad.jsonl");
+        std::fs::write(&bad, "not json\n").unwrap();
+        let bad_stamp = Stamp::now(&bad, bad.canonicalize().unwrap()).unwrap();
+        assert_eq!(head_of(&cache, &bad, &bad_stamp), None);
+        assert_eq!(lock(&cache).head(&bad_stamp), Some(None), "an invalid header that was read is kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

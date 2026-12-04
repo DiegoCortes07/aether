@@ -92,12 +92,18 @@ pub fn network(path: &Path) -> bool {
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
     p.starts_with("\\\\") || p.starts_with("//") || p.to_ascii_lowercase().starts_with("unc\\")
 }
-fn header(path: &Path) -> Result<Value, String> {
-    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+fn header(path: &Path) -> Result<Value, String> { parse_header(&header_line(path).map_err(|e| e.to_string())?) }
+/// The first line of a session file, at most 64 KiB + 1 bytes. An error here is an I/O failure (the file is held by
+/// another process, it vanished): worth reading again, unlike a header that was read and is invalid.
+fn header_line(path: &Path) -> std::io::Result<Vec<u8>> {
+    let f = fs::File::open(path)?;
     let mut line = Vec::new();
-    BufReader::new(f).take(65537).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    BufReader::new(f).take(65537).read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+fn parse_header(line: &[u8]) -> Result<Value, String> {
     if line.last() != Some(&b'\n') { return Err("incomplete or oversized header".into()); }
-    let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed header")?;
+    let v: Value = serde_json::from_slice(line).map_err(|_| "malformed header")?;
     if v["type"] != "session" || !v["id"].as_str().is_some_and(safe_id) { return Err("invalid session header".into()); }
     Ok(v)
 }
