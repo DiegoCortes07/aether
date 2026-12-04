@@ -30,8 +30,9 @@ pub const CAPABILITIES: [HarnessCapabilities; 5] = [
     HarnessCapabilities { harness: "codex", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::AppServer, subagent_lineage: true },
     // Evidence: opencode_session.rs (idle -> TurnEnd), opencode_watcher.rs (parentID; no PermissionRequest), opencode_usage.rs (local spend, no provider quota).
     HarnessCapabilities { harness: "opencode", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::None, subagent_lineage: true },
-    // Evidence: agy_session.rs (TurnEnd on a response without tools; no PermissionRequest), agy_watcher.rs (parent ids), agy_usage.rs (`agy usage`).
-    HarnessCapabilities { harness: "agy", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::UsageCmd, subagent_lineage: true },
+    // Evidence: agy_session.rs (TurnEnd on a response without tools; no PermissionRequest), agy_watcher.rs (parent ids), agy_usage.rs (`agy usage`, polled only while
+    // `agy_usage::ENABLED`; it is off because agy can open a terminal window of its own).
+    HarnessCapabilities { harness: "agy", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: if crate::agy_usage::ENABLED { QuotaSource::UsageCmd } else { QuotaSource::None }, subagent_lineage: true },
     // Evidence: pi_session.rs (stopReason stop/aborted -> TurnEnd; Lineage parents), pi_live.rs (permission frames -> PermissionRequest/Resolved),
     // scripts/aether-observer.ts `ui_prompt_start`/`ui_prompt_end` (prompts raised through pi's extension UI only),
     // aether/quota.rs gentle_shell_quota (agent_for_provider attributes the session to its provider's quota).
@@ -116,7 +117,8 @@ mod tests {
             ("claude", P::Hook, true, Q::Oauth, true),
             ("codex", P::None, true, Q::AppServer, true),
             ("opencode", P::None, true, Q::None, true),
-            ("agy", P::None, true, Q::UsageCmd, true),
+            // The AGY quota poll is off (agy_usage::ENABLED): no quota source is claimed while it is.
+            ("agy", P::None, true, Q::None, true),
             ("gentle-shell", P::Hook, true, Q::ProviderRollup, true),
         ]);
     }

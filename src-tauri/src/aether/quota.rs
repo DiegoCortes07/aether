@@ -27,6 +27,7 @@ pub fn brief(usage: &[PlanUsage], claude: &ClaudeUsageStatus, opencode: &Report,
     }
     match usage.iter().find(|u| u.agent == Agent::Agy) {
         Some(u) => push_reading(&mut out, "Antigravity", u, &[], now),
+        None if !crate::agy_usage::ENABLED => out.push_str("Antigravity: sin datos (consulta de cuota apagada: abría ventanas de terminal)\n"),
         None => out.push_str("Antigravity: sin datos (sin informe del proveedor todavía)\n"),
     }
     out.push_str(&format!("OpenCode: sin cuota del proveedor; sus cifras son gasto local (estado: {})\n", clean(opencode.state, 20)));
