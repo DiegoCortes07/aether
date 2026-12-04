@@ -18,6 +18,9 @@ const MAX_PAGES: usize = 20;
 const MAX_TOOLS: usize = 500;
 const MAX_TOOL_NAME: usize = 128;
 const MAX_DESCRIPTION: usize = 200;
+/// The handshake and every page of `tools/list` together may take this many timeouts, and never more than the cap.
+const STARTUP_TIMEOUTS: u32 = 2;
+const MAX_STARTUP: Duration = Duration::from_secs(120);
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 #[cfg(windows)]
@@ -53,6 +56,8 @@ pub struct Client {
     next_id: u64,
     timeout: Duration,
     failed: bool,
+    /// While starting: the moment the whole handshake and listing must be over, however many requests it takes.
+    startup_deadline: Option<Instant>,
     pub(super) tools: Vec<ToolInfo>,
 }
 
@@ -122,9 +127,11 @@ impl Client {
                 if stdin.write_all(&bytes).and_then(|_| stdin.flush()).is_err() { break; }
             }
         });
-        let mut client = Client { job, child, writer: Some(writer), frames, next_id: 1, timeout: config.timeout(), failed: false, tools: Vec::new() };
+        let mut client = Client { job, child, writer: Some(writer), frames, next_id: 1, timeout: config.timeout(), failed: false, startup_deadline: None, tools: Vec::new() };
+        client.startup_deadline = Some(Instant::now() + (client.timeout * STARTUP_TIMEOUTS).min(MAX_STARTUP));
         client.handshake()?;
         client.tools = client.list_tools()?;
+        client.startup_deadline = None;
         Ok(client)
     }
 
@@ -157,14 +164,18 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = Instant::now() + self.timeout;
+        let own = Instant::now() + self.timeout;
+        let (deadline, starting) = match self.startup_deadline { Some(startup) if startup < own => (startup, true), _ => (own, false) };
+        let expired = if starting { format!("el arranque excedió el tiempo límite (`{method}`)") } else { format!("`{method}` excedió el tiempo límite") };
         loop {
+            // Checked first: a server that never stops sending keeps `recv_timeout` returning frames, even with no time left.
             let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return self.fail(expired); }
             let line = match self.frames.recv_timeout(left) {
                 Ok(Frame::Line(line)) => line,
                 Ok(Frame::Oversize) => return self.fail("el servidor envió un mensaje demasiado grande"),
                 Ok(Frame::Closed) | Err(RecvTimeoutError::Disconnected) => return self.fail("el servidor terminó"),
-                Err(RecvTimeoutError::Timeout) => return self.fail(format!("`{method}` excedió el tiempo límite")),
+                Err(RecvTimeoutError::Timeout) => return self.fail(expired),
             };
             let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                 return self.fail("el servidor envió una línea que no es JSON");
@@ -209,13 +220,12 @@ impl Client {
             let Some(list) = page.get("tools").and_then(Value::as_array) else { return self.fail("`tools/list` sin `tools`") };
             for tool in list {
                 let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-                if name.is_empty() || name.len() > MAX_TOOL_NAME || name.contains(['\0', ':']) {
-                    return self.fail("el servidor listó una herramienta con nombre inválido");
-                }
+                // A name that cannot be shown or called safely is left out; the rest of the server still works.
+                if !super::valid_tool_name(name) || name.len() > MAX_TOOL_NAME { continue; }
                 if tools.len() >= MAX_TOOLS { return self.fail("el servidor listó demasiadas herramientas"); }
                 tools.push(ToolInfo {
                     name: name.to_string(),
-                    description: tool.get("description").and_then(Value::as_str).unwrap_or("").chars().take(MAX_DESCRIPTION).collect(),
+                    description: super::sanitize(tool.get("description").and_then(Value::as_str).unwrap_or(""), MAX_DESCRIPTION),
                     input_schema: tool.get("inputSchema").cloned().unwrap_or(Value::Null),
                     annotations: tool.get("annotations").cloned().unwrap_or(Value::Null),
                 });

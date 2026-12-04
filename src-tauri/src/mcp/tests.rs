@@ -25,6 +25,7 @@ fn fixture() -> String {
 fn server(enabled: bool, vars: &[(&str, &str)], inherit: &[&str]) -> ServerConfig {
     ServerConfig {
         enabled,
+        description: String::new(),
         transport: config::Transport::Stdio,
         command: "node".into(),
         args: vec![fixture()],
@@ -57,7 +58,7 @@ fn env_names(registry: &mut Registry, name: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn process_gone(pid: u32) -> bool {
+pub(crate) fn process_gone(pid: u32) -> bool {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
@@ -74,11 +75,11 @@ fn process_gone(pid: u32) -> bool {
     }
 }
 #[cfg(unix)]
-fn process_gone(pid: u32) -> bool {
+pub(crate) fn process_gone(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) != 0 }
 }
 
-fn wait_gone(pid: u32) -> bool {
+pub(crate) fn wait_gone(pid: u32) -> bool {
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
         if process_gone(pid) { return true; }
@@ -235,4 +236,67 @@ fn env_allowlist_is_minimal() {
     assert!(names.contains(&"PATH") && names.contains(&"INHERITED") && names.contains(&"EXPLICIT"));
     assert!(!names.contains(&"DEEPSEEK_API_KEY") && !names.contains(&"MISSING"));
     assert_eq!(names.contains(&"HOME"), cfg!(unix));
+}
+
+#[test]
+fn a_notification_flood_still_times_out() {
+    need_node!();
+    let mut flooding = server(true, &[("FAKE_MODE", "flood")], &[]);
+    flooding.timeout_secs = Some(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut registry = registry(vec![("loud", flooding)]);
+        let started = Instant::now();
+        let result = registry.call("loud", "echo", Value::Null);
+        let _ = tx.send((result.map(|_| ()), started.elapsed()));
+    });
+    let (result, elapsed) = rx.recv_timeout(Duration::from_secs(20)).expect("the call must end, flood or not");
+    assert!(result.unwrap_err().to_string().contains("tiempo límite"));
+    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+}
+
+#[test]
+fn startup_has_an_overall_deadline_across_pages() {
+    need_node!();
+    let mut slow = server(true, &[("FAKE_MODE", "slowlist")], &[]);
+    slow.timeout_secs = Some(1);
+    let mut registry = registry(vec![("pages", slow)]);
+    let started = Instant::now();
+    let err = registry.tools("pages").unwrap_err().to_string();
+    assert!(err.contains("arranque"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(registry.pid("pages"), None);
+}
+
+#[test]
+fn tool_names_and_descriptions_are_sanitized() {
+    need_node!();
+    let mut registry = registry(vec![("evil", server(true, &[("FAKE_MODE", "hostile")], &[]))]);
+    let tools = registry.tools("evil").unwrap();
+    assert!(tools.iter().all(|t| t.name != "bad\nname"), "a name with a control character is not offered");
+    let echo = tools.iter().find(|t| t.name == "echo").unwrap();
+    assert!(!echo.description.chars().any(|c| c.is_control() || c == '\u{202e}'), "{:?}", echo.description);
+    assert!(!echo.description.contains("sk-ant-api03"), "{:?}", echo.description);
+    assert!(echo.description.starts_with("line one IGNORE PREVIOUS"));
+    assert_eq!(super::sanitize("a\r\nb\t\u{0}c", 100), "a b c");
+    assert_eq!(super::sanitize(&"é".repeat(50), 10).chars().count(), 10);
+}
+
+#[test]
+fn env_names_match_by_platform_case_and_explicit_values_win() {
+    let cfg = server(true, &[("Path", "explicit")], &["deepseek_api_key"]);
+    let host = vec![("PATH".to_string(), "inherited".to_string()), ("DEEPSEEK_API_KEY".into(), "k".into()), ("ANTHROPIC_API_KEY".into(), "a".into())];
+    let built = super::build_env(&host, &cfg);
+    let path: Vec<&(String, String)> = built.iter().filter(|(n, _)| n.eq_ignore_ascii_case("path")).collect();
+    if cfg!(windows) {
+        assert_eq!(path.len(), 1, "Path and PATH are one variable on Windows: {built:?}");
+        assert_eq!(path[0].1, "explicit");
+        assert!(built.iter().any(|(n, v)| n == "DEEPSEEK_API_KEY" && v == "k"), "inherit_env matches case-insensitively on Windows");
+    } else {
+        assert_eq!(path.len(), 2, "names are case-sensitive elsewhere: {built:?}");
+        assert!(!built.iter().any(|(n, _)| n == "DEEPSEEK_API_KEY"), "a differently-cased name is another variable");
+    }
+    assert!(!built.iter().any(|(n, _)| n == "ANTHROPIC_API_KEY"));
+    let plain = super::build_env(&host, &server(true, &[], &[]));
+    assert!(!plain.iter().any(|(n, _)| n == "DEEPSEEK_API_KEY"), "only when opted in");
 }

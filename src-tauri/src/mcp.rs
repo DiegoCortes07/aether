@@ -2,9 +2,28 @@
 pub mod config;
 mod client;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use client::ToolInfo;
+
+/// Unicode format characters that hide what a text says (bidi controls, zero-width, soft hyphen, tags, BOM).
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// Text that came from a server, made safe to show or to put in a prompt: credentials redacted, controls and newlines
+/// turned into one space, invisible characters dropped, whitespace collapsed, and cut to `max` characters.
+pub fn sanitize(text: &str, max: usize) -> String {
+    let redacted = crate::assistant::redact(text);
+    let spaced: String = redacted.chars().filter(|c| !invisible(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+/// A tool name a server may list: printable, no whitespace or separator, so it is safe to show and to call by name.
+pub fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !name.chars().any(|c| c.is_control() || c.is_whitespace() || invisible(c) || c == ':')
+}
 pub use config::{Config, ServerConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +77,10 @@ fn build_env(host: &[(String, String)], config: &ServerConfig) -> Vec<(String, S
 }
 
 /// The environment of this process as a list, for `Registry::new`.
-pub fn process_env() -> Vec<(String, String)> { std::env::vars().collect() }
+/// Variables that are not valid Unicode are left out: they cannot be a name or a value the user listed.
+pub fn process_env() -> Vec<(String, String)> {
+    std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect()
+}
 
 /// Configured servers and the ones running. Dropping it terminates every child.
 pub struct Registry {

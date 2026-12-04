@@ -15,6 +15,7 @@ const MAX_VAR_VALUE: usize = 4096;
 const MAX_ALLOWLIST: usize = 256;
 const MAX_TOOL_NAME: usize = 128;
 const MAX_COMMAND_LEN: usize = 1024;
+const MAX_DESCRIPTION: usize = 200;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
 
@@ -30,6 +31,9 @@ pub struct ServerConfig {
     /// A server is off until the user turns it on.
     #[serde(default)]
     pub enabled: bool,
+    /// What the server is for, in the user's words: the only thing about it the prompt carries every turn.
+    #[serde(default)]
+    pub description: String,
     #[serde(default = "default_transport")]
     pub transport: Transport,
     pub command: String,
@@ -110,9 +114,12 @@ fn validate(config: &Config) -> Result<()> {
         return Err(McpError::new(format!("mcp-servers.json inválido: más de {MAX_SERVERS} servidores")));
     }
     for (name, server) in &config.servers {
-        let ServerConfig { command, args, cwd, env: values, inherit_env, read_only_allowlist, timeout_secs, .. } = server;
+        let ServerConfig { description, command, args, cwd, env: values, inherit_env, read_only_allowlist, timeout_secs, .. } = server;
         if !valid_server_name(name) {
             return Err(McpError::new(format!("mcp-servers.json inválido: el nombre `{}` no cumple [a-z0-9_-]{{1,32}}", name.chars().take(40).collect::<String>())));
+        }
+        if description.chars().count() > MAX_DESCRIPTION || description.contains('\0') {
+            return Err(invalid(name, "`description` demasiado larga"));
         }
         if command.trim().is_empty() || command.len() > MAX_COMMAND_LEN || command.contains('\0') {
             return Err(invalid(name, "`command` vacío o demasiado largo"));
