@@ -96,7 +96,14 @@ fn read_bridge_mirrors(maps: &[PathBuf]) -> HashSet<String> {
     }
     out
 }
+#[cfg(test)]
+thread_local! {
+    /// Every path `controlled_file` checked on this thread, so a test can see which files were checked.
+    static GUARDED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 fn controlled_file(path: &Path) -> bool {
+    #[cfg(test)]
+    GUARDED.with(|checked| checked.borrow_mut().push(path.to_path_buf()));
     path.ancestors().take(4).all(|p| std::fs::symlink_metadata(p)
         .is_ok_and(|m| !m.file_type().is_symlink())) && path.is_file()
 }
@@ -321,13 +328,16 @@ impl AgyWatcher {
                 if discovered.len() >= MAX_DISCOVERED { break; }
                 if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
                 let mut path = entry.path();
-                let mut valid = true;
+                // The last lookup is the transcript's own, and it is not a link: it already says what following it
+                // would (file or not, length, times), so no second lookup of the same file.
+                let mut last = None;
                 for part in [".system_generated", "logs", "transcript.jsonl"] {
                     path.push(part);
-                    if !std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) { valid = false; break; }
+                    last = std::fs::symlink_metadata(&path).ok().filter(|m| !m.file_type().is_symlink());
+                    if last.is_none() { break; }
                 }
-                if !valid || !present.insert(path.clone()) { continue; }
-                let Ok(meta) = std::fs::metadata(&path) else { continue; };
+                let Some(meta) = last else { continue; };
+                if !present.insert(path.clone()) { continue; }
                 if !meta.is_file() { continue; }
                 let created = meta.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64);
                 discovered.push((path, entry.file_name().to_string_lossy().into_owned(), meta.len(), created, meta.modified().unwrap_or(UNIX_EPOCH)));
@@ -393,7 +403,17 @@ impl AgyWatcher {
             files.get(p).is_some_and(|f| f.parser.is_subagent() || spawned.contains_key(&f.conversation))
         });
 
+        // A replay this file asked for and has not had yet (`replay_history`): it reads the file's history.
+        let replay_due = |f: &Followed| !f.replayed && f.history_until > 0 && !replay.is_empty()
+            && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()));
         for path in order {
+            // Nothing to read and nothing to emit: same length, everything read, no replay due and no subagent metadata
+            // to attach. Then the guard is skipped too (about five lookups per file, twice a second); it runs again
+            // before any read, on the first tick the file changes or has something else to do.
+            let Ok(meta) = std::fs::metadata(&path) else { continue; };
+            let idle = files.get(&path).is_some_and(|f| meta.len() == f.last_len && f.cursor.offset() == f.last_len
+                && !replay_due(f) && !spawned.contains_key(&f.conversation));
+            if idle { continue; }
             if !controlled_file(&path) { continue; }
             let Ok(meta) = std::fs::metadata(&path) else { continue; };
             let mut pending = Vec::new();
@@ -408,9 +428,7 @@ impl AgyWatcher {
                     f.replayed = true;
                 }
                 f.last_len = meta.len();
-                if !f.replayed && f.history_until > 0 && !replay.is_empty()
-                    && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()))
-                {
+                if replay_due(f) {
                     f.replayed = true;
                     if !f.parser.is_hidden() {
                         replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
@@ -499,7 +517,7 @@ impl AgyWatcher {
     pub fn spawn(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            // Finding new conversations stats every one of them (about 4 lookups each), so it runs every
+            // Finding new conversations stats every one of them (3 lookups each), so it runs every
             // SCAN_EVERY_TICKS ticks; following what the known ones append runs on every tick.
             let mut tick = 0u32;
             while !me.stop.load(Ordering::Relaxed) {
@@ -562,6 +580,75 @@ mod tests {
         assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/two"));
         assert!(w.mirrors().contains("mirror-b") && !w.mirrors().contains("mirror-a"));
         let _ = std::fs::remove_dir_all(&agy_dir);
+    }
+
+    /// The paths `controlled_file` checked on this thread since the last call.
+    fn guarded_since_last_call() -> Vec<PathBuf> {
+        GUARDED.with(|checked| std::mem::take(&mut *checked.borrow_mut()))
+    }
+
+    /// Every tick ran the guard (about five lookups) on every followed transcript, changed or not; an unchanged,
+    /// fully read one is now left alone, and a grown one still passes the guard before its new line is read.
+    #[test]
+    fn unchanged_followed_transcripts_are_not_checked_again_and_a_grown_one_is_checked_before_it_is_read() {
+        let root = std::env::temp_dir().join(format!("agy-idle-{}", uuid::Uuid::new_v4()));
+        let path = root.join("conv/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"synthetic"}"#;
+        std::fs::write(&path, format!("{user}\n")).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+        w.follow_once();
+        guarded_since_last_call();
+        w.follow_once();
+        w.follow_once();
+        assert!(!guarded_since_last_call().contains(&path), "an unchanged, fully read transcript is not checked again");
+        assert!(events.lock().unwrap().is_empty());
+
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", user.replace("\"step_index\":0", "\"step_index\":1")).unwrap();
+        w.follow_once();
+        assert_eq!(guarded_since_last_call().iter().filter(|p| **p == path).count(), 1, "a grown transcript is checked before it is read");
+        assert_eq!(events.lock().unwrap().len(), 1, "its new line is emitted on the same tick");
+        w.follow_once();
+        assert!(!guarded_since_last_call().contains(&path));
+        assert_eq!(events.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A child that already emitted and then stays unchanged still gets its role on the tick its parent names it:
+    /// the skip above never holds back the metadata a parent's new line attaches.
+    #[test]
+    fn an_unchanged_child_gets_its_role_on_the_tick_its_parent_names_it() {
+        let root = std::env::temp_dir().join(format!("agy-idle-child-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("parent-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::write(&parent, format!("{}\n", r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"investigate"}"#)).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+        std::thread::sleep(Duration::from_millis(30)); // the child is born after the watcher started, so it is live
+        let child = root.join("child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, format!("{}\n", serde_json::json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=short\n</SYSTEM_MESSAGE>"}))).unwrap();
+        w.scan(); w.follow_once(); w.follow_once();
+        assert!(events.lock().unwrap().iter().any(|e| e.session_id == "agy:child-1"), "the child emitted its first line");
+        assert!(events.lock().unwrap().iter().all(|e| e.actor.as_deref() != Some("Researcher")), "no role before the parent names it");
+
+        let invoke = serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Delegating",
+            "tool_calls": [{"name": "invoke_subagent", "args": {"Prompt": "\"Map codebase\"", "Role": "\"Researcher\""}}]}).to_string();
+        let created = serde_json::json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\"\n}\n"}).to_string();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&parent).unwrap();
+        writeln!(file, "{invoke}\n{created}").unwrap();
+        events.lock().unwrap().clear();
+        w.follow_once();
+        let seen = events.lock().unwrap();
+        assert!(seen.iter().any(|e| e.session_id == "agy:child-1" && e.id == "agy:child-1:meta" && e.actor.as_deref() == Some("Researcher")),
+            "the unchanged child's role goes out on the same tick: {:?}", seen.iter().map(|e| (e.session_id.clone(), e.kind, e.actor.clone())).collect::<Vec<_>>());
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
