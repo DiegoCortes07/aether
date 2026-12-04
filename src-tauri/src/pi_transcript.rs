@@ -1,7 +1,7 @@
 //! Read-only, bounded access to persisted Pi JSONL transcripts.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, time::UNIX_EPOCH};
+use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
 const MAX_FILES: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -40,11 +40,14 @@ pub struct Page {
     pub skipped_chars: Option<usize>,
 }
 
+mod feed;
 mod incremental;
 
 pub struct TranscriptStore {
     roots: Vec<PathBuf>,
     feed_cache: std::sync::Mutex<incremental::Cache>,
+    /// Only the agent feed's store has one (`feed_scoped`).
+    feed: Option<std::sync::Mutex<feed::FeedCache>>,
     #[cfg(test)]
     parsed_records: std::sync::atomic::AtomicUsize,
 }
@@ -89,12 +92,18 @@ pub fn network(path: &Path) -> bool {
     let p = p.strip_prefix("\\\\?\\").unwrap_or(&p);
     p.starts_with("\\\\") || p.starts_with("//") || p.to_ascii_lowercase().starts_with("unc\\")
 }
-fn header(path: &Path) -> Result<Value, String> {
-    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+fn header(path: &Path) -> Result<Value, String> { parse_header(&header_line(path).map_err(|e| e.to_string())?) }
+/// The first line of a session file, at most 64 KiB + 1 bytes. An error here is an I/O failure (the file is held by
+/// another process, it vanished): worth reading again, unlike a header that was read and is invalid.
+fn header_line(path: &Path) -> std::io::Result<Vec<u8>> {
+    let f = fs::File::open(path)?;
     let mut line = Vec::new();
-    BufReader::new(f).take(65537).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    BufReader::new(f).take(65537).read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+fn parse_header(line: &[u8]) -> Result<Value, String> {
     if line.last() != Some(&b'\n') { return Err("incomplete or oversized header".into()); }
-    let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed header")?;
+    let v: Value = serde_json::from_slice(line).map_err(|_| "malformed header")?;
     if v["type"] != "session" || !v["id"].as_str().is_some_and(safe_id) { return Err("invalid session header".into()); }
     Ok(v)
 }
@@ -110,8 +119,17 @@ pub fn lexical(path: &Path) -> PathBuf {
 
 impl TranscriptStore {
     pub fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots, feed_cache: std::sync::Mutex::new(incremental::Cache::default()),
+        Self { roots, feed_cache: std::sync::Mutex::new(incremental::Cache::default()), feed: None,
             #[cfg(test)] parsed_records: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    /// The agent feed's store (odd/tasks/observer-idle-load.md S2-S3): it reuses one walk of the session tree for a
+    /// few seconds (listing pages and finding a session's file, whose path is checked again before it is opened) and
+    /// keeps each header while its file keeps its canonical path, length and modification time. Listings, pages,
+    /// cursors and errors are the same as a plain store's. Only the feed builds one: every other caller needs each
+    /// call to see the tree as it is now.
+    pub fn feed_scoped(mut self) -> Self {
+        self.feed = Some(std::sync::Mutex::new(feed::FeedCache::default()));
+        self
     }
     /// Feed-specific entry point; the public UI reader remains independently usable.
     pub(crate) fn read_feed(&self, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
@@ -119,6 +137,10 @@ impl TranscriptStore {
     }
     pub fn default_roots() -> Self { Self::new(crate::pi_watcher::default_roots()) }
     fn files(&self) -> Result<Vec<PathBuf>, String> {
+        Ok(self.walk()?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// Every session file under the roots, with its canonical path.
+    fn walk(&self) -> Result<Vec<(PathBuf, PathBuf)>, String> {
         let mut result = Vec::new();
         let mut seen = 0usize;
         for root in &self.roots {
@@ -131,21 +153,36 @@ impl TranscriptStore {
                     seen += 1;
                     if seen > MAX_FILES { return Err("directory scan limit exceeded".into()); }
                     let p = entry.path();
-                    if !regular(&p) || !p.canonicalize().is_ok_and(|x| x.starts_with(&base)) { continue; }
+                    if !regular(&p) { continue; }
+                    let Some(canonical) = p.canonicalize().ok().filter(|x| x.starts_with(&base)) else { continue };
                     let typ = entry.file_type().map_err(|e| e.to_string())?;
                     if typ.is_dir() && depth < 3 { dirs.push((p, depth + 1)); }
-                    else if typ.is_file() && p.extension().is_some_and(|e| e == "jsonl") { result.push(p); }
+                    else if typ.is_file() && p.extension().is_some_and(|e| e == "jsonl") { result.push((p, canonical)); }
                 }
             }
         }
         Ok(result)
     }
     pub fn list(&self) -> Result<Vec<Session>, String> {
-        let mut sessions = Vec::new();
-        let mut paths = Vec::new();
+        if let Some(cache) = &self.feed {
+            let walk = self.walked(cache);
+            let seen = walk.as_ref().as_ref().map_err(Clone::clone)?;
+            let ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).ok().map_or(0, |t| t.as_millis() as u64);
+            return Ok(Self::sessions(seen.iter().filter_map(|s| Some((s.path.clone(), s.head.clone()?, ms(s.stamp.modified))))));
+        }
+        let mut found = Vec::new();
         for path in self.files()? {
             let Ok(v) = header(&path) else { continue };
             let updated_ms = fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0);
+            found.push((path, Arc::new(v), updated_ms));
+        }
+        Ok(Self::sessions(found))
+    }
+    /// Sessions from each file's path, valid header and modification time, in walk order.
+    fn sessions(found: impl IntoIterator<Item = (PathBuf, Arc<Value>, u64)>) -> Vec<Session> {
+        let mut sessions = Vec::new();
+        let mut paths = Vec::new();
+        for (path, v, updated_ms) in found {
             let id = v["id"].as_str().unwrap().to_owned();
             paths.push((Some(lexical(&path)), id.clone()));
             sessions.push(Session { id, cwd: optional(&v, "cwd"), parent: optional(&v, "parentSession"), parent_session_id: None, label: optional(&v, "name"), updated_ms });
@@ -161,7 +198,33 @@ impl TranscriptStore {
                 }
             }
         }
-        Ok(sessions)
+        sessions
+    }
+    /// Feed-scoped stores only: the last walk while it is recent (`feed::WALK_TTL`), else a new one, with each file's
+    /// version and header (a kept header is reused while its file is unchanged).
+    fn walked(&self, cache: &Mutex<feed::FeedCache>) -> feed::Walked {
+        if let Some(recent) = feed::lock(cache).recent_walk() { return recent; }
+        let walk = Arc::new(self.walk().map(|files| files.into_iter().filter_map(|(path, canonical)| {
+            let stamp = feed::Stamp::now(&path, canonical)?;
+            let head = feed::head_of(cache, &path, &stamp);
+            Some(feed::Seen { path, stamp, head })
+        }).collect()));
+        feed::lock(cache).keep_walk(walk.clone());
+        walk
+    }
+    /// Feed-scoped stores only: the canonical path of the one file a recent walk names `id` (exactly, as the feed's
+    /// reader matches it), when that file still passes the walk's checks and still carries that id right now. `None`
+    /// leaves the decision to the full lookup: a plain store, no or several matches, a walk error or a moved file.
+    fn walked_path(&self, id: &str) -> Option<PathBuf> {
+        let cache = self.feed.as_ref()?;
+        let walk = self.walked(cache);
+        let seen = walk.as_ref().as_ref().ok()?;
+        let mut named = seen.iter().filter(|s| s.head.as_ref().is_some_and(|v| v["id"].as_str() == Some(id)));
+        let (Some(found), None) = (named.next(), named.next()) else { return None };
+        let canonical = feed::still_confined(&self.roots, &found.path).filter(|c| *c == found.stamp.canonical)?;
+        let now = feed::Stamp::now(&found.path, canonical.clone())?;
+        let head = if now == found.stamp { found.head.clone() } else { feed::head_of(cache, &found.path, &now) };
+        head.is_some_and(|v| v["id"].as_str() == Some(id)).then_some(canonical)
     }
     pub fn read(&self, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
         if !safe_id(id) || page_chars == 0 || page_chars > MAX_PAGE { return Err("invalid session id or page size".into()); }

@@ -113,7 +113,7 @@ pub(crate) struct UsageWorkers {
     oauth: Option<claude_oauth_usage::Worker>,
 }
 
-/// Offline starts nothing. Online spawns AGY, then Codex, then OAuth.
+/// Offline starts nothing. Online spawns AGY (only while `agy_usage::ENABLED`), then Codex, then OAuth.
 pub(crate) fn start_usage(
     offline: bool, usage: UsageSink, oauth: Arc<dyn Fn(OauthStatus) + Send + Sync>,
 ) -> UsageWorkers {
@@ -122,7 +122,9 @@ pub(crate) fn start_usage(
         return workers;
     }
     // Built incrementally: if a later spawn panics, dropping `workers` stops what already started.
-    workers.agy = Some(agy_usage::spawn(usage.clone()));
+    if agy_usage::ENABLED {
+        workers.agy = Some(agy_usage::spawn(usage.clone()));
+    }
     workers.codex = Some(codex_usage::spawn_owned(usage.clone()));
     workers.oauth = Some(claude_oauth_usage::spawn_owned(usage, oauth));
     workers

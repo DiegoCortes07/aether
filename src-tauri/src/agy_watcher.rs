@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_REPLAY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
@@ -15,6 +15,8 @@ const MAX_HISTORY_TAIL_BYTES: u64 = 512 * 1024;
 const MAX_DISCOVERED: usize = 4096;
 const MAX_FOLLOWED: usize = 150;
 const MAX_PARKED: usize = 150;
+/// The 500 ms loop looks for new conversations once in this many ticks (about every two seconds).
+const SCAN_EVERY_TICKS: u32 = 4;
 const MAX_READ_PER_TICK: u64 = 4 * 1024 * 1024;
 const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
 
@@ -94,22 +96,67 @@ fn read_bridge_mirrors(maps: &[PathBuf]) -> HashSet<String> {
     }
     out
 }
+#[cfg(test)]
+thread_local! {
+    /// Every path `controlled_file` checked on this thread, so a test can see which files were checked.
+    static GUARDED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 fn controlled_file(path: &Path) -> bool {
+    #[cfg(test)]
+    GUARDED.with(|checked| checked.borrow_mut().push(path.to_path_buf()));
     path.ancestors().take(4).all(|p| std::fs::symlink_metadata(p)
         .is_ok_and(|m| !m.file_type().is_symlink())) && path.is_file()
 }
+/// What one file looked like when a reader last ran: its guard result, length and modification time.
+type FileStamp = (bool, Option<(u64, SystemTime)>);
+
+/// A reader's last answer and the stamps of the files it read.
+struct Memo<T> {
+    stamps: Vec<FileStamp>,
+    value: T,
+}
+
+/// The stamps of `paths`, or None when a file exists but has no modification time (then nothing is remembered).
+fn stamps(paths: &[PathBuf]) -> Option<Vec<FileStamp>> {
+    paths.iter().map(|path| {
+        let guarded = controlled_file(path);
+        match std::fs::metadata(path) {
+            Ok(meta) => Some((guarded, Some((meta.len(), meta.modified().ok()?)))),
+            Err(_) => Some((guarded, None)),
+        }
+    }).collect()
+}
+
+/// `read`'s answer, reused while every file in `inputs` keeps its guard result, length and modification time.
+fn remembered<T: Clone>(memo: &Mutex<Option<Memo<T>>>, inputs: &[PathBuf], read: impl FnOnce() -> T) -> T {
+    let Some(now) = stamps(inputs) else { return read(); };
+    let mut memo = memo.lock().unwrap();
+    if let Some(m) = memo.as_ref().filter(|m| m.stamps == now) { return m.value.clone(); }
+    let value = read();
+    *memo = Some(Memo { stamps: now, value: value.clone() });
+    value
+}
+
+/// The folders `read_agy_defaults` looks in: the parent of a `brain` root, then the root itself.
+fn agy_bases(root: &Path) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if root.file_name().and_then(|s| s.to_str()) == Some("brain") {
+        if let Some(p) = root.parent() { bases.push(p.to_path_buf()); }
+    }
+    bases.push(root.to_path_buf());
+    bases
+}
+
+/// Every file `read_agy_defaults` may read.
+fn defaults_inputs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().flat_map(|root| agy_bases(root)).flat_map(|base| [base.join("settings.json"), base.join("history.jsonl")]).collect()
+}
+
 fn read_agy_defaults(roots: &[PathBuf]) -> (Option<String>, HashMap<String, String>) {
     let mut default_model: Option<String> = None;
     let mut workspaces: HashMap<String, String> = HashMap::new();
     for root in roots {
-        let mut bases = Vec::new();
-        if root.file_name().and_then(|s| s.to_str()) == Some("brain") {
-            if let Some(p) = root.parent() {
-                bases.push(p.to_path_buf());
-            }
-        }
-        bases.push(root.clone());
-        for base in bases {
+        for base in agy_bases(root) {
             let settings_path = base.join("settings.json");
             if default_model.is_none() && controlled_file(&settings_path) {
                 if let Ok(meta) = std::fs::metadata(&settings_path) {
@@ -175,6 +222,8 @@ pub struct AgyWatcher {
     initialized: AtomicBool,
     started_ms: u64,
     stop: AtomicBool,
+    defaults_memo: Mutex<Option<Memo<(Option<String>, HashMap<String, String>)>>>,
+    mirrors_memo: Mutex<Option<Memo<HashSet<String>>>>,
 }
 impl AgyWatcher {
     pub fn new(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
@@ -182,12 +231,21 @@ impl AgyWatcher {
     }
     /// Like `new`, also reading the pi bridge's session maps (`bridge_maps`).
     pub fn with_bridge(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>, bridge: Vec<PathBuf>) -> Arc<Self> {
-        let me = Arc::new(Self { sink, capture, roots, bridge, files:Mutex::new(HashMap::new()), parked: Mutex::new(HashMap::new()), known: Mutex::new(HashSet::new()), replay: Mutex::new(HashSet::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false) });
+        let me = Arc::new(Self { sink, capture, roots, bridge, files:Mutex::new(HashMap::new()), parked: Mutex::new(HashMap::new()), known: Mutex::new(HashSet::new()), replay: Mutex::new(HashSet::new()), initialized: AtomicBool::new(false), started_ms: now_ms(), stop: AtomicBool::new(false), defaults_memo: Mutex::new(None), mirrors_memo: Mutex::new(None) });
         me.scan(); // Snapshot existing transcripts at EOF before returning to the caller.
         me
     }
     pub fn replay_history(&self, session_ids: impl IntoIterator<Item = String>) {
         self.replay.lock().unwrap().extend(session_ids);
+    }
+    /// agy's default model and the workspace of each conversation (`read_agy_defaults`), read again only when one of
+    /// its files changed: every tick asks, and the history tail alone is up to 512 KiB of JSON lines.
+    fn defaults(&self) -> (Option<String>, HashMap<String, String>) {
+        remembered(&self.defaults_memo, &defaults_inputs(&self.roots), || read_agy_defaults(&self.roots))
+    }
+    /// Conversations that mirror a pi session (`read_bridge_mirrors`), read again only when a map changed.
+    fn mirrors(&self) -> HashSet<String> {
+        remembered(&self.mirrors_memo, &self.bridge, || read_bridge_mirrors(&self.bridge))
     }
     fn emit_history(&self, path: &Path, conversation: &str, history_until: u64, meta: Option<&AgySubagentMeta>, project: Option<&str>, default_model: Option<&str>) {
         let mut bytes = Vec::new();
@@ -211,8 +269,8 @@ impl AgyWatcher {
     /// Headless startup only: replay timestamped recent evidence, never an undated record or
     /// evidence at/before a known session end.
     pub(crate) fn replay_recent_history(&self, memory: &crate::persistence::Memory) {
-        let (default_model, workspaces) = read_agy_defaults(&self.roots);
-        let mirrors = read_bridge_mirrors(&self.bridge);
+        let (default_model, workspaces) = self.defaults();
+        let mirrors = self.mirrors();
         let mut files = self.files.lock().unwrap();
         let spawned: HashMap<_, _> = files.values().flat_map(|f| f.parser.spawned().iter())
             .map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -258,7 +316,7 @@ impl AgyWatcher {
     }
     pub fn scan(&self) {
         let initial = !self.initialized.swap(true, Ordering::Relaxed);
-        let (default_model, workspaces) = read_agy_defaults(&self.roots);
+        let (default_model, workspaces) = self.defaults();
         let mut files = self.files.lock().unwrap();
         let mut parked = self.parked.lock().unwrap();
         let mut known = self.known.lock().unwrap();
@@ -270,13 +328,16 @@ impl AgyWatcher {
                 if discovered.len() >= MAX_DISCOVERED { break; }
                 if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
                 let mut path = entry.path();
-                let mut valid = true;
+                // The last lookup is the transcript's own, and it is not a link: it already says what following it
+                // would (file or not, length, times), so no second lookup of the same file.
+                let mut last = None;
                 for part in [".system_generated", "logs", "transcript.jsonl"] {
                     path.push(part);
-                    if !std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) { valid = false; break; }
+                    last = std::fs::symlink_metadata(&path).ok().filter(|m| !m.file_type().is_symlink());
+                    if last.is_none() { break; }
                 }
-                if !valid || !present.insert(path.clone()) { continue; }
-                let Ok(meta) = std::fs::metadata(&path) else { continue; };
+                let Some(meta) = last else { continue; };
+                if !present.insert(path.clone()) { continue; }
                 if !meta.is_file() { continue; }
                 let created = meta.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64);
                 discovered.push((path, entry.file_name().to_string_lossy().into_owned(), meta.len(), created, meta.modified().unwrap_or(UNIX_EPOCH)));
@@ -318,15 +379,15 @@ impl AgyWatcher {
             if let Some(path) = oldest { parked.remove(&path); } else { break; }
         }
         *known = discovered.into_iter().map(|d| d.0).collect();
-        let mirrors = read_bridge_mirrors(&self.bridge);
+        let mirrors = self.mirrors();
         for f in files.values_mut() {
             f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
             if mirrors.contains(&f.conversation) { f.parser.hide(); }
         }
     }
     pub fn follow_once(&self) {
-        let (default_model, workspaces) = read_agy_defaults(&self.roots);
-        let mirrors = read_bridge_mirrors(&self.bridge);
+        let (default_model, workspaces) = self.defaults();
+        let mirrors = self.mirrors();
         let replay = self.replay.lock().unwrap().clone();
         let mut files = self.files.lock().unwrap();
         let mut spawned: HashMap<String, AgySubagentMeta> = HashMap::new();
@@ -342,7 +403,17 @@ impl AgyWatcher {
             files.get(p).is_some_and(|f| f.parser.is_subagent() || spawned.contains_key(&f.conversation))
         });
 
+        // A replay this file asked for and has not had yet (`replay_history`): it reads the file's history.
+        let replay_due = |f: &Followed| !f.replayed && f.history_until > 0 && !replay.is_empty()
+            && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()));
         for path in order {
+            // Nothing to read and nothing to emit: same length, everything read, no replay due and no subagent metadata
+            // to attach. Then the guard is skipped too (about five lookups per file, twice a second); it runs again
+            // before any read, on the first tick the file changes or has something else to do.
+            let Ok(meta) = std::fs::metadata(&path) else { continue; };
+            let idle = files.get(&path).is_some_and(|f| meta.len() == f.last_len && f.cursor.offset() == f.last_len
+                && !replay_due(f) && !spawned.contains_key(&f.conversation));
+            if idle { continue; }
             if !controlled_file(&path) { continue; }
             let Ok(meta) = std::fs::metadata(&path) else { continue; };
             let mut pending = Vec::new();
@@ -357,9 +428,7 @@ impl AgyWatcher {
                     f.replayed = true;
                 }
                 f.last_len = meta.len();
-                if !f.replayed && f.history_until > 0 && !replay.is_empty()
-                    && (replay.contains(&f.conversation) || replay.contains(f.parser.session_id()))
-                {
+                if replay_due(f) {
                     f.replayed = true;
                     if !f.parser.is_hidden() {
                         replay_self = Some((path.clone(), f.conversation.clone(), f.history_until, spawned.get(&f.conversation).cloned()));
@@ -448,8 +517,13 @@ impl AgyWatcher {
     pub fn spawn(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
+            // Finding new conversations stats every one of them (3 lookups each), so it runs every
+            // SCAN_EVERY_TICKS ticks; following what the known ones append runs on every tick.
+            let mut tick = 0u32;
             while !me.stop.load(Ordering::Relaxed) {
-                me.scan(); me.follow_once();
+                if tick % SCAN_EVERY_TICKS == 0 { me.scan(); }
+                tick = tick.wrapping_add(1);
+                me.follow_once();
                 std::thread::sleep(Duration::from_millis(500));
             }
         })
@@ -462,6 +536,121 @@ mod tests {
     use super::*;
     use crate::model::{AgentEvent, Kind};
     use std::io::Write;
+
+    /// Every tick asked for the settings, the history tail (up to 512 KiB, parsed line by line) and the bridge map
+    /// again; an unchanged file is now answered from the last read, a new length or modification time reads it again.
+    #[test]
+    fn unchanged_agy_settings_history_and_bridge_map_are_not_read_again_and_changed_ones_are() {
+        let agy_dir = std::env::temp_dir().join(format!("agy-memo-{}", uuid::Uuid::new_v4()));
+        let root = agy_dir.join("brain");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = agy_dir.join("settings.json");
+        let history = agy_dir.join("history.jsonl");
+        let map = agy_dir.join("antigravity-bridge").join("sessions.json");
+        std::fs::create_dir_all(map.parent().unwrap()).unwrap();
+        let stamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let put = |path: &Path, text: &str, at: std::time::SystemTime| {
+            std::fs::write(path, text).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        put(&settings, r#"{"model":"model-a"}"#, stamp);
+        put(&history, "{\"conversationId\":\"conv-a\",\"workspace\":\"C:/one\"}\n", stamp);
+        put(&map, r#"{"sid:x@acp":{"conversationId":"mirror-a"}}"#, stamp);
+        let w = AgyWatcher::with_bridge(Arc::new(|_| {}), Arc::new(AtomicBool::new(false)), vec![root.clone()], vec![map.clone()]);
+        let (model, workspaces) = w.defaults();
+        assert_eq!(model.as_deref(), Some("model-a"));
+        assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/one"));
+        assert!(w.mirrors().contains("mirror-a"));
+
+        // Same lengths and times, new content: only a re-read could see it.
+        put(&settings, r#"{"model":"model-b"}"#, stamp);
+        put(&history, "{\"conversationId\":\"conv-a\",\"workspace\":\"C:/two\"}\n", stamp);
+        put(&map, r#"{"sid:x@acp":{"conversationId":"mirror-b"}}"#, stamp);
+        let (model, workspaces) = w.defaults();
+        assert_eq!(model.as_deref(), Some("model-a"), "unchanged settings are answered from the last read");
+        assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/one"));
+        assert!(w.mirrors().contains("mirror-a"));
+
+        let later = stamp + Duration::from_secs(1);
+        for path in [&settings, &history, &map] {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+        }
+        let (model, workspaces) = w.defaults();
+        assert_eq!(model.as_deref(), Some("model-b"), "a new modification time reads the settings again");
+        assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/two"));
+        assert!(w.mirrors().contains("mirror-b") && !w.mirrors().contains("mirror-a"));
+        let _ = std::fs::remove_dir_all(&agy_dir);
+    }
+
+    /// The paths `controlled_file` checked on this thread since the last call.
+    fn guarded_since_last_call() -> Vec<PathBuf> {
+        GUARDED.with(|checked| std::mem::take(&mut *checked.borrow_mut()))
+    }
+
+    /// Every tick ran the guard (about five lookups) on every followed transcript, changed or not; an unchanged,
+    /// fully read one is now left alone, and a grown one still passes the guard before its new line is read.
+    #[test]
+    fn unchanged_followed_transcripts_are_not_checked_again_and_a_grown_one_is_checked_before_it_is_read() {
+        let root = std::env::temp_dir().join(format!("agy-idle-{}", uuid::Uuid::new_v4()));
+        let path = root.join("conv/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"synthetic"}"#;
+        std::fs::write(&path, format!("{user}\n")).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+        w.follow_once();
+        guarded_since_last_call();
+        w.follow_once();
+        w.follow_once();
+        assert!(!guarded_since_last_call().contains(&path), "an unchanged, fully read transcript is not checked again");
+        assert!(events.lock().unwrap().is_empty());
+
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", user.replace("\"step_index\":0", "\"step_index\":1")).unwrap();
+        w.follow_once();
+        assert_eq!(guarded_since_last_call().iter().filter(|p| **p == path).count(), 1, "a grown transcript is checked before it is read");
+        assert_eq!(events.lock().unwrap().len(), 1, "its new line is emitted on the same tick");
+        w.follow_once();
+        assert!(!guarded_since_last_call().contains(&path));
+        assert_eq!(events.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A child that already emitted and then stays unchanged still gets its role on the tick its parent names it:
+    /// the skip above never holds back the metadata a parent's new line attaches.
+    #[test]
+    fn an_unchanged_child_gets_its_role_on_the_tick_its_parent_names_it() {
+        let root = std::env::temp_dir().join(format!("agy-idle-child-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("parent-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::write(&parent, format!("{}\n", r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"investigate"}"#)).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = AgyWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+        std::thread::sleep(Duration::from_millis(30)); // the child is born after the watcher started, so it is live
+        let child = root.join("child-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, format!("{}\n", serde_json::json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-03T02:49:37Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=short\n</SYSTEM_MESSAGE>"}))).unwrap();
+        w.scan(); w.follow_once(); w.follow_once();
+        assert!(events.lock().unwrap().iter().any(|e| e.session_id == "agy:child-1"), "the child emitted its first line");
+        assert!(events.lock().unwrap().iter().all(|e| e.actor.as_deref() != Some("Researcher")), "no role before the parent names it");
+
+        let invoke = serde_json::json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Delegating",
+            "tool_calls": [{"name": "invoke_subagent", "args": {"Prompt": "\"Map codebase\"", "Role": "\"Researcher\""}}]}).to_string();
+        let created = serde_json::json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\"\n}\n"}).to_string();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&parent).unwrap();
+        writeln!(file, "{invoke}\n{created}").unwrap();
+        events.lock().unwrap().clear();
+        w.follow_once();
+        let seen = events.lock().unwrap();
+        assert!(seen.iter().any(|e| e.session_id == "agy:child-1" && e.id == "agy:child-1:meta" && e.actor.as_deref() == Some("Researcher")),
+            "the unchanged child's role goes out on the same tick: {:?}", seen.iter().map(|e| (e.session_id.clone(), e.kind, e.actor.clone())).collect::<Vec<_>>());
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn agy_watcher_discovers_new_conversation_at_capacity() {
         let root = std::env::temp_dir().join(format!("agy-capacity-{}", uuid::Uuid::new_v4()));

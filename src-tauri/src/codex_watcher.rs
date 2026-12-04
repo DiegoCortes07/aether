@@ -1,7 +1,7 @@
 //! Passive, bounded follower for native Codex rollout JSONL files.
 use crate::{collector::{now_ms, Sink}, linefeed::Cursor, model::{Agent, AgentEvent, Kind}, timeutil::parse_iso_ms};
 use serde_json::Value;
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::{HashMap, HashSet}, ffi::OsString, fs::FileType, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 
 const MAX_ENTRIES: usize = 8192;
 const MAX_FILES: usize = 512;
@@ -166,43 +166,106 @@ fn patch_path(input: &str) -> Option<String> {
         .iter().find_map(|prefix| line.strip_prefix(prefix)).filter(|path| !path.is_empty()).map(bounded))
 }
 
+/// One folder entry as `read_dir` gives it: path, name and type (None when the type could not be read).
+type DirEntryCopy = (PathBuf, OsString, Option<FileType>);
+
+/// A complete listing of one folder and the folder's modification time when it was taken (`listing`).
+struct Listing { modified: SystemTime, listed: Instant, entries: Vec<DirEntryCopy> }
+
+/// A folder modified this close to the moment it was listed may change again within the same timestamp, so its
+/// listing is not kept.
+const SETTLED: Duration = Duration::from_secs(2);
+/// Every kept listing is taken again after this long, even when the folder's time says nothing changed (a file
+/// system that does not stamp a folder when an entry is added to it).
+const RELIST_EVERY: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    /// Every folder `listing` really listed on this thread, so a test can see which ones were read.
+    static LISTED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The entries of `dir` that `read_dir(dir).take(budget).flatten()` gives, or None when that folder is skipped: a link,
+/// a link above it, or not listable. The scan used to check every ancestor and list every folder every second, about
+/// ten lookups per folder for a tree of mostly old day folders. A folder that keeps the modification time of its last
+/// complete, settled listing is now answered from that listing: adding, removing or renaming an entry stamps the
+/// folder. Then nothing is read from it, so its full link check is skipped as well: the folder itself is still looked
+/// up without following a link, the folders above it were checked earlier in this same scan and the root's ancestors
+/// at its start, and the full check runs again before the next real listing.
+fn listing(listings: &mut HashMap<PathBuf, Listing>, dir: &Path, budget: usize) -> Option<Vec<DirEntryCopy>> {
+    let started = SystemTime::now();
+    let meta = std::fs::symlink_metadata(dir).ok().filter(|m| !m.file_type().is_symlink());
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    if let (Some(meta), Some(kept)) = (&meta, listings.get(dir)) {
+        if meta.is_dir() && modified == Some(kept.modified) && kept.listed.elapsed() < RELIST_EVERY {
+            return Some(kept.entries.iter().take(budget).cloned().collect());
+        }
+    }
+    listings.remove(dir);
+    meta?;
+    if !no_links(dir) { return None; }
+    #[cfg(test)]
+    LISTED.with(|listed| listed.borrow_mut().push(dir.to_path_buf()));
+    let mut read = std::fs::read_dir(dir).ok()?;
+    let (mut entries, mut taken, mut whole) = (Vec::new(), 0, true);
+    for item in read.by_ref().take(budget) {
+        taken += 1;
+        match item {
+            Ok(entry) => {
+                let kind = entry.file_type().ok();
+                whole &= kind.is_some();
+                entries.push((entry.path(), entry.file_name(), kind));
+            }
+            Err(_) => whole = false,
+        }
+    }
+    // Keep only a complete, error-free listing of a folder that has been quiet for a moment.
+    if whole && (taken < budget || read.next().is_none()) {
+        if let Some(modified) = modified.filter(|m| m.checked_add(SETTLED).is_some_and(|quiet| quiet <= started)) {
+            listings.insert(dir.to_path_buf(), Listing { modified, listed: Instant::now(), entries: entries.clone() });
+        }
+    }
+    Some(entries)
+}
+
 struct Followed { cursor: Cursor, session: Session, last_len: u64 }
 pub struct CodexWatcher {
     sink: Sink,
     capture_text: Arc<AtomicBool>,
     roots: Vec<PathBuf>,
     files: Mutex<HashMap<PathBuf, Followed>>,
+    /// Folder listings kept between scans (`listing`).
+    listings: Mutex<HashMap<PathBuf, Listing>>,
     stop: AtomicBool,
 }
 impl CodexWatcher {
     pub fn new(sink: Sink, capture_text: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
-        let watcher = Arc::new(Self { sink, capture_text, roots, files: Mutex::new(HashMap::new()), stop: AtomicBool::new(false) });
+        let watcher = Arc::new(Self { sink, capture_text, roots, files: Mutex::new(HashMap::new()), listings: Mutex::new(HashMap::new()), stop: AtomicBool::new(false) });
         watcher.scan_inventory(true);
         watcher
     }
     pub fn scan(&self) { self.scan_inventory(false); }
     fn scan_inventory(&self, initial: bool) {
         let mut files = self.files.lock().unwrap();
+        let mut listings = self.listings.lock().unwrap();
+        let mut visited = HashSet::new();
         let mut budget = MAX_ENTRIES;
         for root in &self.roots {
             if !no_links(root) { continue; }
             let mut dirs = vec![(root.clone(), 0)];
             while let Some((dir, depth)) = dirs.pop() {
                 if budget == 0 { break; }
-                if !no_links(&dir) { continue; }
-                let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
-                let mut entries: Vec<_> = entries.take(budget).flatten().collect();
+                let Some(mut entries) = listing(&mut listings, &dir, budget) else { continue; };
+                visited.insert(dir);
                 budget -= entries.len();
-                entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
-                for entry in entries {
-                    let path = entry.path();
-                    let Ok(kind) = entry.file_type() else { continue; };
+                entries.sort_by_key(|e| std::cmp::Reverse(e.1.clone()));
+                for (path, name, kind) in entries {
+                    let Some(kind) = kind else { continue; };
                     if kind.is_symlink() { continue; }
                     if kind.is_dir() && depth < MAX_DEPTH {
                         // Entries are newest-first; pop the newest directory first too.
                         dirs.insert(0, (path, depth + 1));
                     } else if kind.is_file() && !files.contains_key(&path) {
-                        let name = entry.file_name();
                         let name = name.to_string_lossy();
                         if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || !no_links(&path) { continue; }
                         let Ok(meta) = std::fs::metadata(&path) else { continue; };
@@ -226,14 +289,17 @@ impl CodexWatcher {
                 }
             }
         }
+        listings.retain(|dir, _| visited.contains(dir));
     }
     pub fn follow_once(&self) {
         let mut pending = Vec::new();
         {
             let mut files = self.files.lock().unwrap();
             for (path, followed) in files.iter_mut() {
-                if !no_links(path) { continue; }
                 let Ok(meta) = std::fs::metadata(path) else { continue; };
+                // Nothing new to read: skip the link check of every ancestor, which runs again before any read.
+                if meta.len() == followed.last_len && followed.cursor.offset() == meta.len() { continue; }
+                if !no_links(path) { continue; }
                 if meta.len() < followed.last_len {
                     // Replacement content is history, not new activity.
                     followed.cursor = Cursor::at_end(path);
@@ -265,5 +331,88 @@ impl CodexWatcher {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const META: &str = "{\"timestamp\":\"2026-12-04T11:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"ID\",\"cwd\":\"work\"}}\n";
+
+    /// The folders `listing` really listed on this thread since the last call.
+    fn listed_since_last_call() -> Vec<PathBuf> {
+        LISTED.with(|listed| std::mem::take(&mut *listed.borrow_mut()))
+    }
+
+    /// Sets a folder's modification time (it needs a handle opened for attribute writes on Windows).
+    fn set_folder_time(dir: &Path, at: SystemTime) {
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS opens a folder.
+            std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap()
+        };
+        #[cfg(not(windows))]
+        let folder = std::fs::File::open(dir).unwrap();
+        folder.set_modified(at).unwrap();
+    }
+
+    /// A rollout tree whose folders were last changed an hour ago: root, year, month and day.
+    fn quiet_tree() -> (PathBuf, PathBuf, Vec<PathBuf>) {
+        let root = std::env::temp_dir().join(format!("codex-listing-{}", uuid::Uuid::new_v4())).join("sessions");
+        let day = root.join("2026/12/04");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-12-04T10-00-00-a.jsonl"), META.replace("ID", "a")).unwrap();
+        let folders = vec![root.clone(), root.join("2026"), root.join("2026/12"), day.clone()];
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        for folder in &folders { set_folder_time(folder, hour_ago); }
+        (root, day, folders)
+    }
+
+    fn watcher(root: &Path) -> (Arc<CodexWatcher>, Arc<Mutex<Vec<AgentEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let copy = seen.clone();
+        (CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![root.to_path_buf()]), seen)
+    }
+
+    /// Every scan (once a second) checked every ancestor of every rollout folder and listed it again; a folder that
+    /// kept its modification time is now answered from its last listing, and a new rollout still shows at the next scan.
+    #[test]
+    fn unchanged_rollout_folders_are_not_listed_again_and_a_new_rollout_still_appears_at_the_next_scan() {
+        let (root, day, folders) = quiet_tree();
+        let (w, seen) = watcher(&root);
+        assert_eq!(listed_since_last_call(), folders, "the first scan lists every folder");
+        w.scan();
+        assert!(listed_since_last_call().is_empty(), "folders whose time did not change are not listed again");
+
+        let new = day.join("rollout-2026-12-04T11-00-00-b.jsonl");
+        let prompt = "{\"timestamp\":\"2026-12-04T11:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}}\n";
+        std::fs::write(&new, format!("{}{prompt}", META.replace("ID", "b"))).unwrap();
+        w.scan();
+        assert_eq!(listed_since_last_call(), vec![day.clone()], "only the folder that gained an entry is listed");
+        w.follow_once();
+        let kinds: Vec<_> = seen.lock().unwrap().iter().map(|e| (e.session_id.clone(), e.kind)).collect();
+        assert_eq!(kinds, vec![("b".to_owned(), Kind::SessionStart), ("b".to_owned(), Kind::Prompt), ("b".to_owned(), Kind::ModelCall)],
+            "the new rollout is read from its start");
+        w.scan();
+        assert_eq!(listed_since_last_call(), vec![day.clone()], "a folder changed a moment ago is listed again until it settles");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The kept listings are a shortcut, not a promise: each folder is listed again at least every RELIST_EVERY.
+    #[test]
+    fn a_kept_folder_listing_is_taken_again_after_the_relist_interval() {
+        let (root, _day, folders) = quiet_tree();
+        let (w, _seen) = watcher(&root);
+        listed_since_last_call();
+        for kept in w.listings.lock().unwrap().values_mut() {
+            kept.listed = Instant::now().checked_sub(RELIST_EVERY).unwrap();
+        }
+        w.scan();
+        assert_eq!(listed_since_last_call(), folders);
+        w.scan();
+        assert!(listed_since_last_call().is_empty());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

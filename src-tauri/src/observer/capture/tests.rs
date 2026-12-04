@@ -152,6 +152,20 @@ fn start_launches_usage_producers_only_through_start_usage() {
     assert_eq!(start_body.matches("start_usage(").count(), 1);
 }
 
+/// `agy usage` sometimes starts a child with a console of its own, and the default terminal shows it
+/// on the user's desktop; a hidden desktop or window station does not keep it off. So no host polls
+/// AGY's quota, and coverage does not claim it.
+#[test]
+fn no_host_polls_the_agy_quota_and_coverage_does_not_claim_it() {
+    assert!(!crate::agy_usage::ENABLED, "the AGY quota poll stays off");
+    let source = include_str!("../capture.rs");
+    let (_, usage_body) = source.split_once("pub(crate) fn start_usage").unwrap();
+    let gate = usage_body.find("if agy_usage::ENABLED").expect("the AGY spawn is gated like OpenCode's");
+    assert!(gate < usage_body.find("agy_usage::spawn(").unwrap(), "the gate comes before the spawn");
+    let agy = crate::notify::coverage().into_iter().find(|c| c.agent == "agy").unwrap();
+    assert!(!agy.quota, "AGY quota is not measured while the poll is off");
+}
+
 /// Designed by the independent verifier (adapted to the `take` form): every handle `start_usage`
 /// returns lands in the field `NativeWorkers::stop`/`join` already use, AGY stays last in `handles`,
 /// and a partial start is owned by a `UsageWorkers` whose `Drop` stops it.

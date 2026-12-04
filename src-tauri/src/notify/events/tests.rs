@@ -314,7 +314,8 @@ fn coverage_has_the_four_agents_in_order_with_what_is_really_wired() {
             ("claude", "Claude Code", true, true, Support::Yes, true),
             ("codex", "Codex", false, true, Support::Unmeasured, true),
             ("opencode", "OpenCode", false, true, Support::Unmeasured, false),
-            ("agy", "Antigravity", false, true, Support::Unmeasured, true),
+            // The AGY quota poll is off (agy_usage::ENABLED): its quota is not measured.
+            ("agy", "Antigravity", false, true, Support::Unmeasured, false),
         ]
     );
 }

@@ -347,3 +347,44 @@ fn a_session_that_stops_with_an_error_reaches_the_away_answer() {
     assert!(matches!(dispatch_with(&Request::Away { since }, &inputs, None, None, None, None), Response::Error { code: crate::observer::api::ErrorCode::Internal }));
     stop_bounded(headless);
 }
+
+/// odd/tasks/observer-idle-load.md S3: the observer's feed reads through a feed-scoped store, which answers an unchanged
+/// file (same length and modification time) from what it already filtered.
+#[test]
+fn feed_sources_keep_what_they_filtered_while_a_file_is_unchanged() {
+    use crate::agent_feed::schedule::{ReaderFactory, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = "11111111-2222-3333-4444-555555555555";
+    let project = cfg.roots.claude.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{session}.jsonl"));
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let write = |text: &str| {
+        std::fs::write(&path, format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+    };
+    write("hola");
+    let sources = feed_sources(&cfg.roots);
+    let first = sources.reader(Source::Claude).read(session, None, None, 16_384).unwrap();
+    assert!(first["content"].as_str().unwrap().contains("hola"), "{first}");
+    write("chau");
+    assert_eq!(sources.reader(Source::Claude).read(session, None, None, 16_384).unwrap(), first);
+}
+
+/// odd/tasks/observer-idle-load.md S2-S3: the observer's feed lists Pi through a feed-scoped store, which reuses one
+/// walk of the session tree for a few seconds instead of walking it and reading every header on each listing page.
+#[test]
+fn feed_sources_list_pi_from_a_recent_walk() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = |id: &str| std::fs::write(cfg.roots.pi[0].join(format!("{id}.jsonl")), format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+    session("first-session");
+    let sources = feed_sources(&cfg.roots);
+    let ids = || sources.list(Source::Pi, None, 50).unwrap()["sessions"].as_array().unwrap().iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(ids(), ["first-session"]);
+    session("second-session");
+    assert_eq!(ids(), ["first-session"], "the walk made for the first page still answers");
+}

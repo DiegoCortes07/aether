@@ -10,7 +10,7 @@
 //! with OpenCode stubbed, so it reads only those local roots and never starts a provider CLI.
 //! `capture::Inputs::offline = true` leaves out the OpenCode watcher (CLI poller). The AGY, Codex
 //! and Claude OAuth usage pollers (credentials/network) are started apart, through
-//! `capture::start_usage`, when `Config::usage_pollers` holds: the observer is what the TUI mirrors,
+//! `capture::start_usage` (AGY only while `agy_usage::ENABLED`, off by default), when `Config::usage_pollers` holds: the observer is what the TUI mirrors,
 //! so it reads the quotas (S21; `Config::standard` turns them on, tests leave them off). An OAuth
 //! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
 //! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
@@ -87,8 +87,8 @@ pub(crate) fn feed_sources(roots: &Roots) -> NativeSources {
     native.extend(roots.codex.iter().map(|p| (NativeSource::Codex, p.clone())));
     native.extend(roots.agy.iter().map(|p| (NativeSource::Agy, p.clone())));
     NativeSources::with_stores(
-        Arc::new(NativeTranscriptStore::new(native)),
-        PiSource::new(Arc::new(TranscriptStore::new(roots.pi.clone()))),
+        Arc::new(NativeTranscriptStore::new(native).feed_scoped()),
+        PiSource::new(Arc::new(TranscriptStore::new(roots.pi.clone()).feed_scoped())),
     )
 }
 

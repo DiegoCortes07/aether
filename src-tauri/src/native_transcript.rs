@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use crate::session_timeline::{Format, Timeline};
 use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 
+mod feed;
+
 const MAX_FILES: usize = 4096;
 /// Filtered retained text kept in memory per transcript (images and opaque blobs are stripped per line before counting).
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -38,9 +40,10 @@ struct ListCursor { source: String, kind: String, skip: usize }
 #[serde(deny_unknown_fields)]
 struct ReadCursor { source: String, kind: String, session_id: String, actor_id: Option<String>, offset: usize, prefix_hash: String }
 
-fn hash(s: &str) -> String {
-    format!("{:016x}", s.bytes().fold(14695981039346656037u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211)))
-}
+/// FNV-1a over a cursor's text prefix. `fnv` continues from a known state, so a prefix can be extended page by page.
+const FNV_START: u64 = 14695981039346656037;
+fn fnv(state: u64, bytes: &[u8]) -> u64 { bytes.iter().fold(state, |h, b| (h ^ u64::from(*b)).wrapping_mul(1099511628211)) }
+fn hash(s: &str) -> String { format!("{:016x}", fnv(FNV_START, s.as_bytes())) }
 fn unavailable(source: NativeSource, why: &str) -> Value {
     json!({"source":source.name(),"state":"unavailable","next":null,"warnings":[format!("sin datos: {why}")]})
 }
@@ -79,9 +82,20 @@ fn entry(id: &str, actor: Option<&str>, path: PathBuf) -> Option<Entry> {
     (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path })
 }
 
-pub struct NativeTranscriptStore { roots: Vec<(NativeSource, PathBuf)> }
+/// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
+type Walked = Arc<(Vec<Entry>, bool)>;
+
+pub struct NativeTranscriptStore { roots: Vec<(NativeSource, PathBuf)>, feed: Option<Mutex<feed::FeedCache>> }
 impl NativeTranscriptStore {
-    pub fn new(roots: Vec<(NativeSource, PathBuf)>) -> Self { Self { roots } }
+    pub fn new(roots: Vec<(NativeSource, PathBuf)>) -> Self { Self { roots, feed: None } }
+    /// The agent feed's store (odd/tasks/observer-idle-load.md S3): it keeps each file's filtered text while the file
+    /// keeps its canonical path, length and modification time, and reuses one walk of a source's tree for a few
+    /// seconds (listing pages and finding a session's file). Pages, cursors and warnings are the same as a plain
+    /// store's. Only the feed builds one: every other caller needs each read to see the file as it is now.
+    pub fn feed_scoped(mut self) -> Self {
+        self.feed = Some(Mutex::new(feed::FeedCache::default()));
+        self
+    }
     pub fn default_roots() -> Self {
         let mut roots = vec![(NativeSource::Claude, crate::tailer::claude_projects_dir())];
         roots.extend(crate::codex_watcher::default_roots().into_iter().map(|p| (NativeSource::Codex, p)));
@@ -161,6 +175,41 @@ impl NativeTranscriptStore {
         found
     }
 
+    /// `scan`, except that a feed-scoped store reuses a recent walk of the same source (`feed::WALK_TTL`).
+    fn walked(&self, source: NativeSource) -> Option<Walked> {
+        let Some(cache) = &self.feed else { return self.scan(source).map(Arc::new) };
+        if let Some(recent) = feed::lock(cache).recent_walk(source) { return recent; }
+        let walk = self.scan(source).map(Arc::new);
+        feed::lock(cache).keep_walk(source, walk.clone());
+        walk
+    }
+
+    /// Feed-scoped stores only: the one file a recent complete walk names for this selector (resolved as `open`
+    /// resolves it from a walk), with its canonical path, when that file still passes the walk's checks right now.
+    /// `None` leaves the decision to the usual lookup: no answer in the walk, an ambiguous one, or a file that moved.
+    fn walked_path(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+        self.feed.as_ref()?;
+        let walk = self.walked(source)?;
+        let (entries, limited) = &*walk;
+        if *limited { return None; }
+        let found = resolve_session(entries.iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id).ok()?;
+        let canonical = self.still_confined(source, &found.path)?;
+        Some((found.path.clone(), canonical))
+    }
+
+    /// The walk's own checks, repeated for one path it found: a local root of this source, every component below the
+    /// root a plain local entry (no link or reparse point), a file, and canonically inside the root. Its canonical path.
+    fn still_confined(&self, source: NativeSource, path: &Path) -> Option<PathBuf> {
+        if network(path) { return None; }
+        self.roots.iter().filter(|(s, _)| *s == source).find_map(|(_, root)| {
+            let depth = path.strip_prefix(root).ok()?.components().count();
+            if depth == 0 || network(root) || !root.is_dir() || !regular(root) { return None; }
+            let base = root.canonicalize().ok().filter(|base| !network(base))?;
+            if !path.ancestors().take(depth).all(regular) || !path.is_file() { return None; }
+            path.canonicalize().ok().filter(|canonical| canonical.starts_with(&base))
+        })
+    }
+
     pub fn list(&self, source: &str, cursor: Option<Value>, limit: usize) -> Result<Value, String> {
         let source = NativeSource::parse(source)?;
         if !(1..=50).contains(&limit) { return Err("invalid list limit".into()); }
@@ -172,7 +221,9 @@ impl NativeTranscriptStore {
                 c.skip
             }
         };
-        let Some((mut entries, limited)) = self.scan(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
+        let Some(walk) = self.walked(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
+        let limited = walk.1;
+        let mut entries: Vec<&Entry> = walk.0.iter().collect();
         entries.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)).then_with(|| a.actor.cmp(&b.actor)));
         if skip > entries.len() { return Err("invalid list cursor".into()); }
         let end = skip.saturating_add(limit).min(entries.len());
@@ -205,33 +256,46 @@ impl NativeTranscriptStore {
             if let Some(actor) = actor_id { v["actorId"] = json!(actor); }
             v
         };
-        let (text, malformed, incomplete) = match self.open(source, session_id, actor_id)? {
-            Opened::File(file, _) => match filtered_jsonl_stream(source, file)? {
-                Streamed::Ok(res) => res,
-                Streamed::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
-            },
+        let (streamed, kept) = match self.open(source, session_id, actor_id)? {
+            Opened::File(file, version, canonical) => self.filtered(source, file, &version.path, canonical)?,
             Opened::NoRoot => return Ok(unavailable(source, "no retained source directory for this agent")),
             Opened::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
         };
-        if offset > text.len() || !text.is_char_boundary(offset) || hash(&text[..offset]) != prefix { return Err("invalid or stale cursor".into()); }
+        let (text, malformed, incomplete) = match &*streamed {
+            Streamed::Ok((text, malformed, incomplete)) => (text.as_str(), *malformed, *incomplete),
+            Streamed::TooLarge => return Ok(session("limited", "", Value::Null, false, vec![TOO_LARGE.into()])),
+        };
+        if offset > text.len() || !text.is_char_boundary(offset) { return Err("invalid or stale cursor".into()); }
+        let at = self.prefix_state(kept.as_ref(), text, offset);
+        if format!("{at:016x}") != prefix { return Err("invalid or stale cursor".into()); }
         let end = text[offset..].char_indices().nth(page_chars).map_or(text.len(), |(i, _)| offset + i);
         let eof = end == text.len();
         let mut warnings = vec![FILTER_NOTE.to_owned()];
         if malformed > 0 { warnings.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
         if incomplete { warnings.push("incomplete final record (still being written) not shown".into()); }
         let next = if eof { Value::Null } else {
-            json!(ReadCursor { source: source.name().into(), kind: "read".into(), session_id: session_id.into(), actor_id: actor_id.map(str::to_owned), offset: end, prefix_hash: hash(&text[..end]) })
+            let state = fnv(at, &text.as_bytes()[offset..end]);
+            self.remember_hash(kept.as_ref(), end, state);
+            json!(ReadCursor { source: source.name().into(), kind: "read".into(), session_id: session_id.into(), actor_id: actor_id.map(str::to_owned), offset: end, prefix_hash: format!("{state:016x}") })
         };
         Ok(session(if text.is_empty() { "empty" } else { "available" }, &text[offset..end], next, eof, warnings))
     }
 
     /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
+    /// A feed-scoped store first tries the file its recent walk names (`walked_path`); anything else goes the usual way.
     fn open(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Opened, String> {
+        if let Some((path, canonical)) = self.walked_path(source, session_id, actor_id) {
+            if let Some((file, meta)) = fs::File::open(&path).ok().and_then(|f| f.metadata().ok().map(|m| (f, m))) {
+                if meta.len() > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
+                let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+                return Ok(Opened::File(file, Version { path, len: meta.len(), modified_ms }, Some(canonical)));
+            }
+        }
         if let Some(path) = self.claude_main_file(source, session_id, actor_id) {
             let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
             let len = file.metadata().map_err(|_| "source unreadable")?.len();
             if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-            return Ok(Opened::File(file, Version { modified_ms: modified(&path), path, len }));
+            return Ok(Opened::File(file, Version { modified_ms: modified(&path), path, len }, None));
         }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
@@ -239,7 +303,36 @@ impl NativeTranscriptStore {
         let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
         let len = file.metadata().map_err(|_| "source unreadable")?.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: found.updated_ms }))
+        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: found.updated_ms }, None))
+    }
+
+    /// The filtered text of an opened file. A feed-scoped store answers from what it kept for this exact version
+    /// (canonical path, length and modification time of the open handle) and keeps what it reads, unless the file
+    /// changed while it was being read. The key is returned only for a kept text, whose prefix hashes may be remembered.
+    fn filtered(&self, source: NativeSource, file: fs::File, path: &Path, canonical: Option<PathBuf>) -> Result<(Arc<Streamed>, Option<feed::Key>), String> {
+        let Some(cache) = &self.feed else { return Ok((Arc::new(filtered_jsonl_stream(source, &file)?), None)) };
+        let stamp = |f: &fs::File| f.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let (Some(path), Some((len, modified))) = (canonical.or_else(|| path.canonicalize().ok()), stamp(&file)) else {
+            return Ok((Arc::new(filtered_jsonl_stream(source, &file)?), None));
+        };
+        let key = feed::Key { path, len, modified };
+        if let Some(kept) = feed::lock(cache).text(&key) { return Ok((kept, Some(key))); }
+        let streamed = Arc::new(filtered_jsonl_stream(source, &file)?);
+        if stamp(&file) != Some((len, modified)) { return Ok((streamed, None)); }
+        feed::lock(cache).keep_text(&key, streamed.clone());
+        Ok((streamed, Some(key)))
+    }
+
+    /// The hash state of `text[..offset]`, continued from the nearest state remembered for this kept text.
+    fn prefix_state(&self, kept: Option<&feed::Key>, text: &str, offset: usize) -> u64 {
+        let nearest = self.feed.as_ref().zip(kept).and_then(|(cache, key)| feed::lock(cache).nearest_hash(key, offset));
+        let (from, state) = nearest.unwrap_or((0, FNV_START));
+        let at = fnv(state, &text.as_bytes()[from..offset]);
+        self.remember_hash(kept, offset, at);
+        at
+    }
+    fn remember_hash(&self, kept: Option<&feed::Key>, offset: usize, state: u64) {
+        if let (Some(cache), Some(key)) = (&self.feed, kept) { feed::lock(cache).remember_hash(key, offset, state); }
     }
 
     /// The session as a navigable timeline (`session_timeline`), built from the same filtered records `read` pages.
@@ -255,7 +348,7 @@ impl NativeTranscriptStore {
         if !safe_id(session_id) { return Err("invalid session id or page size".into()); }
         if let Some(actor) = actor_id { if source != NativeSource::Claude || !safe_id(actor) { return Err("invalid actor id".into()); } }
         let (file, version) = match self.open(source, session_id, actor_id)? {
-            Opened::File(file, version) => (file, version),
+            Opened::File(file, version, _) => (file, version),
             Opened::NoRoot => return Ok(Err(unavailable(source, "no retained source directory for this agent"))),
             Opened::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
@@ -314,7 +407,8 @@ impl NativeTranscriptStore {
     }
 }
 
-enum Opened { File(fs::File, Version), NoRoot, TooLarge }
+/// `File` carries the canonical path when the lookup already resolved it.
+enum Opened { File(fs::File, Version, Option<PathBuf>), NoRoot, TooLarge }
 enum Streamed { Ok((String, usize, bool)), TooLarge }
 /// One version of a retained file: a write changes its length or its modification time.
 #[derive(PartialEq, Eq)]
@@ -324,7 +418,7 @@ static TIMELINE: Mutex<Option<(Version, Arc<Timeline>, Vec<String>)>> = Mutex::n
 
 /// Streams one JSONL file line by line, filtering each record before counting against `MAX_BYTES`
 /// so large base64 screenshots are stripped without rejecting the session.
-fn filtered_jsonl_stream(source: NativeSource, file: fs::File) -> Result<Streamed, String> {
+fn filtered_jsonl_stream(source: NativeSource, file: impl Read) -> Result<Streamed, String> {
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1));
     let (mut text, mut malformed, mut incomplete, mut calls) = (String::new(), 0usize, false, HashSet::new());
     let mut buf = Vec::new();
@@ -455,6 +549,30 @@ mod fast_open_tests {
         assert_eq!(fast.iter().map(|v| v["actorId"].as_str().unwrap()).collect::<Vec<_>>(), ["b2", "a1"]);
         let walked = store.subagents("claude", &id[id.len() - 12..]);
         assert_eq!(walked, fast, "the walk (short id) lists the same");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// odd/tasks/observer-idle-load.md S3: a feed-scoped store reuses one walk for listings and lookups for a few
+    /// seconds; a session written after that walk is still read at once and listed once the walk is old.
+    #[test]
+    fn a_feed_scoped_store_reuses_a_recent_walk_and_still_finds_a_new_session() {
+        let root = std::env::temp_dir().join(format!("aether-native-walk-{}", uuid::Uuid::new_v4()));
+        let line = "{\"type\":\"user\",\"sessionId\":\"x\",\"message\":{\"role\":\"user\",\"content\":\"hola\"}}\n";
+        fs::create_dir_all(root.join("C--a")).unwrap();
+        let (old, new) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "7c9e6679-7425-40de-944b-e07fc1f90ae7");
+        fs::write(root.join("C--a").join(format!("{old}.jsonl")), line).unwrap();
+        let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]).feed_scoped();
+        let ids = |store: &NativeTranscriptStore| store.list("claude", None, 50).unwrap()["sessions"].as_array().unwrap()
+            .iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(ids(&store), [old]);
+        fs::write(root.join("C--a").join(format!("{new}.jsonl")), line).unwrap();
+        assert_eq!(ids(&store), [old], "a recent walk answers the listing");
+        assert_eq!(store.read("claude", new, None, None, 100).unwrap()["state"], "available", "a session the walk has not seen is read at once");
+        feed::lock(store.feed.as_ref().unwrap()).age_walks();
+        assert_eq!(ids(&store).len(), 2, "an old walk is done again");
+        // A file the walk found and that is gone since is not opened from the walk: the usual lookup answers.
+        fs::remove_file(root.join("C--a").join(format!("{old}.jsonl"))).unwrap();
+        assert_eq!(store.read("claude", old, None, None, 100).err().as_deref(), Some("session not found"));
         let _ = fs::remove_dir_all(root);
     }
 }
