@@ -135,7 +135,7 @@ pub(crate) fn run() -> i32 {
     theme::load_saved();
     // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
     universe::load_saved();
-    // The interface chosen last time (bandeja-riel-orbita S7): classic unless the settings file says «riel».
+    // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
     interface::load_saved();
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
     if let Ok(root) = root::data_root() {

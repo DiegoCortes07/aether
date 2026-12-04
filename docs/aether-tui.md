@@ -3847,8 +3847,9 @@ is not filled with estimates. How it could be recorded is a proposal waiting for
 change it and save the choice in `tui-settings.json` (`{"interface": "riel"}`, next to the theme, `tui/settings.rs`).
 Case, accents and blanks do not matter; an unknown word changes nothing and says which two there are. When the file
 cannot be written the change holds for this session and the chat says so. Without the key, or with a value that is not
-one of the two, the interface is the classic one. `tui/interface.rs` holds the choice (an atomic, per thread under
-test). The Bandeja (`!`) is the same in both.
+one of the two, the interface is «Riel · Órbita»: it is the default, and the classic one is drawn only for who saved
+`clásica` (until 2026-12-04 the default was the classic one). `tui/interface.rs` holds the choice (an atomic, per
+thread under test, where it starts classic). The Bandeja (`!`) is the same in both.
 
 **The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
 under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 4 of
