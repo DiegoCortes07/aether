@@ -32,6 +32,7 @@ mod worktree_tools;
 mod live_test_tools;
 mod github_ci;
 mod mcp_tools;
+pub use mcp_tools::{McpOverview, McpServerView};
 mod live_test_handoff;
 mod deferred_integrate;
 pub mod protocol;
@@ -2018,6 +2019,7 @@ impl Aether {
                 let delivery = matches!(&pending, Pending::Op { op: Op::DeliverMission(_), .. });
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
                 let pipeline = matches!(&pending, Pending::Op { op: Op::Pipeline(_), .. });
+                let mcp_call = matches!(&pending, Pending::Op { op: Op::McpCall(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -2030,6 +2032,8 @@ impl Aether {
                     "Por seguridad, editar archivos o ejecutar comprobaciones solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if pipeline {
                     "Por seguridad, iniciar, reanudar o cancelar un pipeline solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if mcp_call {
+                    "Por seguridad, llamar a una herramienta MCP (un programa externo) solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if live_test {
                     "Para iniciar la prueba local, confirma el plan con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if delivery {

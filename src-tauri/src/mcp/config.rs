@@ -88,6 +88,34 @@ pub fn load(path: &Path) -> Result<Config> {
     parse(&bytes)
 }
 
+/// The user's typed `/mcp enable|disable`: sets `enabled` of one server in the file and returns what it was. Every other
+/// field is kept as it is. A file that is invalid, or a server it does not have, is an error and nothing is written. The
+/// write is a temporary file next to the real one, renamed over it (a crash leaves the old file); an unchanged value
+/// writes nothing. Only the user's own command may call this: no tool of the model reaches it.
+pub fn set_enabled(path: &Path, server: &str, enabled: bool) -> Result<bool> {
+    let config = load(path)?;
+    let before = config.servers.get(server).ok_or_else(|| McpError::new(format!("el servidor `{server}` no está en mcp-servers.json")))?.enabled;
+    if before == enabled { return Ok(before); }
+    let io = |e: std::io::Error| McpError::new(format!("no se pudo escribir mcp-servers.json ({})", e.kind()));
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(io)?).map_err(|e| McpError::new(format!("mcp-servers.json inválido: {e}")))?;
+    let entry = document.get_mut("servers").and_then(|s| s.get_mut(server)).and_then(|s| s.as_object_mut())
+        .ok_or_else(|| McpError::new("mcp-servers.json inválido: forma inesperada"))?;
+    entry.insert("enabled".into(), serde_json::Value::Bool(enabled));
+    let text = serde_json::to_string_pretty(&document).map_err(|e| McpError::new(e.to_string()))?;
+    parse(text.as_bytes())?;
+    let temporary = path.with_extension("json.tmp");
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    };
+    write().map_err(|e| { let _ = std::fs::remove_file(&temporary); io(e) })?;
+    Ok(before)
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Config> {
     let config: Config = serde_json::from_slice(bytes).map_err(|e| McpError::new(format!("mcp-servers.json inválido: {e}")))?;
     validate(&config)?;

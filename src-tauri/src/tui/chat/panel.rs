@@ -86,12 +86,15 @@ mod conversation;
 mod direct;
 mod export;
 mod find;
+mod mcp;
 mod pipelines;
 mod prompt;
 #[cfg(test)]
 mod autonomy_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod pipelines_tests;
 #[cfg(test)]
@@ -275,6 +278,14 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn current_turn_tools(&self) -> Result<Vec<crate::persistence::autonomy_tools::TurnTool>, String> { Ok(Vec::new()) }
     fn pending_console_diff(&self, _session: &str, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Result<Option<String>, String> { Ok(None) }
     fn edits_enabled(&self) -> bool { false }
+    /// `/mcp`: the configured MCP servers and their state; `None` for engines without MCP. Starts nothing.
+    fn mcp_overview(&self) -> Option<aether::McpOverview> { None }
+    /// `/mcp enable|disable <nombre>`: the user's own command, persisted in `mcp-servers.json`.
+    fn mcp_set_enabled(&self, _server: &str, _on: bool) -> Result<String, String> { Err(NO_DIRECT.to_owned()) }
+    /// `/mcp restart <nombre>`: the tools it lists, or why it failed.
+    fn mcp_restart(&self, _server: &str) -> Result<Vec<String>, String> { Err(NO_DIRECT.to_owned()) }
+    /// The panel is closing: every MCP child ends now.
+    fn mcp_shutdown(&self) {}
     /// Enables or disables bounded micro-edits (`/edits on|off`).
     fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
     /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
@@ -353,6 +364,10 @@ impl Engine for aether::Aether {
     fn edits_enabled(&self) -> bool {
         aether::Aether::edits_enabled(self)
     }
+    fn mcp_overview(&self) -> Option<aether::McpOverview> { Some(aether::Aether::mcp_overview(self)) }
+    fn mcp_set_enabled(&self, server: &str, on: bool) -> Result<String, String> { aether::Aether::mcp_set_enabled(self, server, on) }
+    fn mcp_restart(&self, server: &str) -> Result<Vec<String>, String> { aether::Aether::mcp_restart(self, server) }
+    fn mcp_shutdown(&self) { aether::Aether::mcp_shutdown(self) }
     fn current_turn_tools(&self) -> Result<Vec<crate::persistence::autonomy_tools::TurnTool>, String> {
         aether::Aether::current_turn_tools(self)
     }
@@ -688,6 +703,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "autonomy" => self.autonomy_command(arg, session),
             "budget" => self.budget_command(arg, session),
             "pipelines" => self.pipelines_command(arg),
+            "mcp" => self.mcp_command(arg),
             "tools" => self.tools_command(arg),
             "diff" if arg.trim().is_empty() && self.engine.as_ref().is_some_and(|e| e.edits_enabled()) => self.pending_diff_command(session),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
@@ -2185,6 +2201,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// stopped first, its whole process tree with it, and waited for the same bounded time.
     pub(in crate::tui) fn shutdown(&mut self, wait: Duration) -> bool {
         self.stop_shell(wait);
+        // MCP servers are children of this process: they end here, whatever else still holds the engine (C6 S7).
+        if let Some(engine) = &self.engine { engine.mcp_shutdown(); }
         let Some(turn) = self.turn.take() else { return true };
         if let Some(engine) = &self.engine {
             engine.cancel();

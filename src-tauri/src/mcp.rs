@@ -7,7 +7,7 @@ pub(crate) mod tests;
 pub use client::ToolInfo;
 
 /// Unicode format characters that hide what a text says (bidi controls, zero-width, soft hyphen, tags, BOM).
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
         | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
 }
@@ -18,6 +18,16 @@ pub fn sanitize(text: &str, max: usize) -> String {
     let redacted = crate::assistant::redact(text);
     let spaced: String = redacted.chars().filter(|c| !invisible(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     spaced.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+/// Text exactly as it is, for a card the user decides on: nothing collapsed or cut, and every control, invisible or
+/// line-separator character written as `\u{XXXX}` so it can be seen instead of acting on the terminal.
+pub fn show_exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || invisible(c) || matches!(c, '\u{2028}' | '\u{2029}') { out.push_str(&format!("\\u{{{:X}}}", c as u32)); } else { out.push(c); }
+    }
+    out
 }
 
 /// A tool name a server may list: printable, no whitespace or separator, so it is safe to show and to call by name.
@@ -46,6 +56,8 @@ pub struct ServerInfo {
     pub name: String,
     pub enabled: bool,
     pub alive: bool,
+    /// It was running and its process ended on its own (until it is started, stopped or restarted again).
+    pub crashed: bool,
     pub tools: Vec<String>,
 }
 
@@ -87,11 +99,13 @@ pub struct Registry {
     config: Config,
     host_env: Vec<(String, String)>,
     running: std::collections::BTreeMap<String, client::Client>,
+    /// Servers whose process ended without being stopped.
+    crashed: std::collections::BTreeSet<String>,
 }
 
 impl Registry {
     pub fn new(config: Config, host_env: Vec<(String, String)>) -> Self {
-        Self { config, host_env, running: Default::default() }
+        Self { config, host_env, running: Default::default(), crashed: Default::default() }
     }
 
     /// An invalid file is an error and no registry exists, so no server can start.
@@ -110,13 +124,17 @@ impl Registry {
         let config = self.configured(server)?.clone();
         if self.running.get_mut(server).is_some_and(|c| c.is_alive()) { return Ok(()); }
         self.running.remove(server);
+        self.crashed.remove(server);
         let client = client::Client::start(&config, build_env(&self.host_env, &config))
             .map_err(|e| McpError::new(format!("servidor `{server}`: {e}")))?;
         self.running.insert(server.to_string(), client);
         Ok(())
     }
 
-    pub fn stop(&mut self, server: &str) { self.running.remove(server); }
+    pub fn stop(&mut self, server: &str) {
+        self.running.remove(server);
+        self.crashed.remove(server);
+    }
 
     pub fn restart(&mut self, server: &str) -> Result<()> {
         self.configured(server)?;
@@ -124,7 +142,22 @@ impl Registry {
         self.start(server)
     }
 
-    pub fn stop_all(&mut self) { self.running.clear(); }
+    pub fn stop_all(&mut self) {
+        self.running.clear();
+        self.crashed.clear();
+    }
+
+    /// Adopts a configuration read again from the file (C6 S6). A server that is gone, disabled or launched differently
+    /// stops; one that only changed its allowlist or description keeps running. Allowlists apply from here on.
+    pub fn reconfigure(&mut self, config: Config) {
+        let launch = |s: &ServerConfig| ServerConfig { description: String::new(), read_only_allowlist: Vec::new(), ..s.clone() };
+        let stale: Vec<String> = self.running.keys()
+            .filter(|name| !config.servers.get(*name).is_some_and(|new| new.enabled && self.config.servers.get(*name).is_some_and(|old| launch(old) == launch(new))))
+            .cloned().collect();
+        for name in stale { self.running.remove(&name); }
+        self.crashed.retain(|name| config.servers.get(name).is_some_and(|s| s.enabled));
+        self.config = config;
+    }
 
     /// Config side only; persisting it is the caller's job. Disabling stops the server.
     pub fn set_enabled(&mut self, server: &str, enabled: bool) -> Result<()> {
@@ -142,10 +175,12 @@ impl Registry {
         names
             .into_iter()
             .map(|name| {
+                let was_running = self.running.contains_key(&name);
                 let alive = self.running.get_mut(&name).is_some_and(|c| c.is_alive());
                 if !alive { self.running.remove(&name); }
+                if was_running && !alive { self.crashed.insert(name.clone()); }
                 let tools = self.running.get(&name).map(|c| c.tools.iter().map(|t| t.name.clone()).collect()).unwrap_or_default();
-                ServerInfo { enabled: self.config.servers[&name].enabled, name, alive, tools }
+                ServerInfo { enabled: self.config.servers[&name].enabled, crashed: self.crashed.contains(&name), name, alive, tools }
             })
             .collect()
     }
@@ -159,7 +194,10 @@ impl Registry {
         if tool.is_empty() || tool.len() > 128 { return Err(McpError::new("nombre de herramienta inválido")); }
         self.start(server)?;
         let result = self.running.get_mut(server).ok_or_else(|| McpError::new("el servidor no está en marcha"))?.call(tool, arguments);
-        if self.running.get_mut(server).is_some_and(|c| !c.is_alive()) { self.running.remove(server); }
+        if self.running.get_mut(server).is_some_and(|c| !c.is_alive()) {
+            self.running.remove(server);
+            self.crashed.insert(server.to_string());
+        }
         result
     }
 
