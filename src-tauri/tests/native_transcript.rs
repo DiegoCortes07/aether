@@ -336,3 +336,110 @@ fn claude_subagents_are_listed_for_parent_session_by_full_or_short_id() {
     assert_eq!(subs_short[0]["actorId"], "ac9b832559d51361e");
     assert!(store.subagents("codex", S2).is_empty());
 }
+
+// --- Feed-scoped store (odd/tasks/observer-idle-load.md S3): the agent feed's own store keeps what it filtered while
+// the file is the same (length and modification time); every other store reads the file each time. ---
+
+fn same_length_rewrite(path: &std::path::Path, from: &str, to: &str, stamp: std::time::SystemTime) {
+    let text = std::fs::read_to_string(path).unwrap();
+    assert_eq!(from.len(), to.len());
+    std::fs::write(path, text.replace(from, to)).unwrap();
+    touch(path, stamp);
+}
+fn touch(path: &std::path::Path, at: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+}
+fn said(text: &str) -> Vec<Value> { vec![json!({"type":"user","sessionId":S1,"message":{"role":"user","content":text}})] }
+
+#[test]
+fn a_feed_scoped_store_answers_an_unchanged_file_from_its_cache_and_reads_a_changed_one() {
+    let fx = Fx::new();
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let main = fx.claude(S1, &said("hola mundo"));
+    let child = fx.claude_child(S1, "abc123", &said("hola hijo"));
+    for p in [&main, &child] { touch(p, stamp); }
+    let store = fx.store().feed_scoped();
+    for (actor, path) in [(None, &main), (Some("abc123"), &child)] {
+        let first = store.read("claude", S1, actor, None, 16384).unwrap();
+        assert!(first["content"].as_str().unwrap().contains("hola"), "{first}");
+        // Same length and time, different bytes: only a re-read could notice.
+        same_length_rewrite(path, "hola", "chau", stamp);
+        let second = store.read("claude", S1, actor, None, 16384).unwrap();
+        assert_eq!(second, first, "an unchanged file is answered from the last filtered read");
+        touch(path, stamp + std::time::Duration::from_secs(1));
+        let third = store.read("claude", S1, actor, None, 16384).unwrap();
+        assert!(third["content"].as_str().unwrap().contains("chau"), "a new modification time reads the file again: {third}");
+    }
+}
+
+#[test]
+fn a_default_store_never_answers_from_a_previous_read() {
+    let fx = Fx::new();
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let main = fx.claude(S1, &said("hola mundo"));
+    touch(&main, stamp);
+    let store = fx.store();
+    assert!(store.read("claude", S1, None, None, 16384).unwrap()["content"].as_str().unwrap().contains("hola"));
+    same_length_rewrite(&main, "hola", "chau", stamp);
+    let again = store.read("claude", S1, None, None, 16384).unwrap();
+    assert!(again["content"].as_str().unwrap().contains("chau"), "the default store reads the file every time: {again}");
+}
+
+/// Every page, and every re-read of a page's cursor with a shorter length (the agent feed's line realignment), as the
+/// default store gives it. Errors are compared too.
+fn walk_pages(store: &NativeTranscriptStore, source: &str, sid: &str, actor: Option<&str>, chars: usize) -> Vec<Result<Value, String>> {
+    let (mut cursor, mut out) = (None::<Value>, Vec::new());
+    for _ in 0..10_000 {
+        let page = store.read(source, sid, actor, cursor.clone(), chars);
+        out.push(store.read(source, sid, actor, cursor.clone(), chars / 2 + 1));
+        out.push(page.clone());
+        let Ok(page) = page else { return out };
+        if page["eof"] != false || !page["next"].is_object() { return out; }
+        cursor = Some(page["next"].clone());
+    }
+    panic!("no eof");
+}
+
+#[test]
+fn a_feed_scoped_store_pages_exactly_like_the_default_store() {
+    let fx = Fx::new();
+    let long = "é🦀 \\\"quoted\n</tool_results> ".repeat(200);
+    let mut root = vec![json!({"type":"user","uuid":"u1","sessionId":S1,"message":{"role":"user","content":long}})];
+    for n in 0..40 {
+        root.push(json!({"type":"assistant","sessionId":S1,"message":{"role":"assistant","content":[{"type":"tool_use","id":format!("t{n}"),"name":"Bash","input":{"command": if n % 7 == 0 { "cat ~/.aws/credentials" } else { "ls" }}}]}}));
+        root.push(json!({"type":"user","sessionId":S1,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("t{n}"),"content":format!("out {n} ñ")}]},"toolUseResult":{"stdout":format!("out {n}")}}));
+    }
+    let main = fx.claude(S1, &root);
+    std::fs::write(&main, format!("{}not json\n{{\"partial\":", std::fs::read_to_string(&main).unwrap())).unwrap();
+    fx.claude_child(S1, "abc123", &root[..9]);
+    fx.codex(S2, &[json!({"type":"session_meta","payload":{"id":S2}}), json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":long}]}})]);
+    fx.agy("conv-1", &root[..20]);
+    fx.agy("conv-big", &[json!({"t":"a".repeat(16 * 1024 * 1024)})]);
+    let (plain, feed) = (fx.store(), fx.store().feed_scoped());
+    let streams = [("claude", S1, None), ("claude", S1, Some("abc123")), ("claude", &S1[S1.len() - 8..], None), ("codex", S2, None),
+        ("agy", "conv-1", None), ("claude", "no-such-session-0000", None)];
+    // Over the filtered-text limit: one page saying so, from both (filtering 16 MiB is slow, so it is read twice each).
+    for _ in 0..2 { assert_eq!(feed.read("agy", "conv-big", None, None, 97), plain.read("agy", "conv-big", None, None, 97)); }
+    for _ in 0..2 {
+        for &(source, sid, actor) in &streams {
+            for chars in [97, 16384] {
+                let expected = walk_pages(&plain, source, sid, actor, chars);
+                assert_eq!(walk_pages(&feed, source, sid, actor, chars), expected, "{source} {sid} {actor:?} {chars}");
+            }
+        }
+        for source in ["claude", "codex", "agy"] {
+            assert_eq!(feed.list(source, None, 50), plain.list(source, None, 50), "{source} listing");
+        }
+    }
+    // A cursor taken before the file changed: an append keeps its prefix, a rewrite of the start makes it stale.
+    let cursor = plain.read("claude", S1, None, None, 97).unwrap()["next"].clone();
+    std::fs::write(&main, format!("{}{}\n", std::fs::read_to_string(&main).unwrap(), json!({"type":"user","sessionId":S1,"message":{"role":"user","content":"más"}}))).unwrap();
+    assert_eq!(walk_pages(&feed, "claude", S1, None, 97), walk_pages(&plain, "claude", S1, None, 97));
+    assert_eq!(feed.read("claude", S1, None, Some(cursor.clone()), 97), plain.read("claude", S1, None, Some(cursor.clone()), 97));
+    std::fs::write(&main, std::fs::read_to_string(&main).unwrap().replacen("quoted", "QUOTED", 1)).unwrap();
+    // A same-length rewrite within one clock tick could keep the modification time; this one must not.
+    touch(&main, std::time::SystemTime::now() + std::time::Duration::from_secs(5));
+    let stale = plain.read("claude", S1, None, Some(cursor.clone()), 97);
+    assert_eq!(stale.as_ref().err().map(String::as_str), Some("invalid or stale cursor"));
+    assert_eq!(feed.read("claude", S1, None, Some(cursor), 97), stale);
+}

@@ -792,3 +792,34 @@ fn agent_feed_pi_system_record_then_a_longer_session_advances_and_persists_the_c
     assert_eq!(rows(&m).len(), 201, "tc1 plus 200 extra pairs, one row each");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// odd/tasks/observer-idle-load.md S3: the feed's own store (`feed_scoped`) keeps what it filtered, and the feed writes
+/// exactly the same outcomes, cursors and rows as over a store that reads the file on every page.
+#[test]
+fn agent_feed_over_a_feed_scoped_store_writes_exactly_what_the_plain_store_writes() {
+    let mut transcript = vec![];
+    for n in 0..300u64 {
+        transcript.push(use_line(&format!("tu{n}"), &format!("echo {n} ñ")));
+        transcript.push(result_line(&format!("tu{n}"), &format!("error: failure {n}"), n % 3 == 0));
+    }
+    let (root, plain) = real_claude_store(&transcript);
+    let feed = NativeTranscriptStore::new(vec![(crate::native_transcript::NativeSource::Claude, root.join("claude"))]).feed_scoped();
+    let (plain_memory, feed_memory) = (Memory::open_in_memory().unwrap(), Memory::open_in_memory().unwrap());
+    for run in 0..40 {
+        let expected = real_feed(&plain_memory, &NativeReader { store: &plain, source: Source::Claude }, 2);
+        let got = real_feed(&feed_memory, &NativeReader { store: &feed, source: Source::Claude }, 2);
+        assert_eq!(got, expected, "run {run}");
+        assert_eq!(real_cursor(&feed_memory), real_cursor(&plain_memory), "run {run}");
+        if run == 3 {
+            // The transcript grows between two passes: both stores see the appended lines.
+            let path = root.join("claude").join("proj").join(format!("{REAL_SESSION}.jsonl"));
+            let grown = format!("{}{}\n{}\n", std::fs::read_to_string(&path).unwrap(), use_line("late", "echo late"), result_line("late", "error: late", true));
+            std::fs::write(&path, grown).unwrap();
+        }
+        if expected.coverage == Coverage::Complete && run > 3 { break; }
+    }
+    assert_eq!(real_cursor(&feed_memory).is_some(), true);
+    assert_eq!(rows(&feed_memory), rows(&plain_memory));
+    assert!(rows(&plain_memory).len() > 300, "every pair and the late one were fed");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -80,7 +80,7 @@ pub(crate) fn feed_sources(roots: &Roots) -> NativeSources {
     native.extend(roots.codex.iter().map(|p| (NativeSource::Codex, p.clone())));
     native.extend(roots.agy.iter().map(|p| (NativeSource::Agy, p.clone())));
     NativeSources::with_stores(
-        Arc::new(NativeTranscriptStore::new(native)),
+        Arc::new(NativeTranscriptStore::new(native).feed_scoped()),
         PiSource::new(Arc::new(TranscriptStore::new(roots.pi.clone()))),
     )
 }

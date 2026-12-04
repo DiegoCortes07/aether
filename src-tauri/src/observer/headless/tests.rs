@@ -321,3 +321,27 @@ fn the_memory_write_failure_count_reaches_the_status_response_and_is_absent_with
     assert_eq!(headless.status().write_failures, None, "no database, no count (absent, not zero)");
     stop_bounded(headless);
 }
+
+/// odd/tasks/observer-idle-load.md S3: the observer's feed reads through a feed-scoped store, which answers an unchanged
+/// file (same length and modification time) from what it already filtered.
+#[test]
+fn feed_sources_keep_what_they_filtered_while_a_file_is_unchanged() {
+    use crate::agent_feed::schedule::{ReaderFactory, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = "11111111-2222-3333-4444-555555555555";
+    let project = cfg.roots.claude.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{session}.jsonl"));
+    let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let write = |text: &str| {
+        std::fs::write(&path, format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+    };
+    write("hola");
+    let sources = feed_sources(&cfg.roots);
+    let first = sources.reader(Source::Claude).read(session, None, None, 16_384).unwrap();
+    assert!(first["content"].as_str().unwrap().contains("hola"), "{first}");
+    write("chau");
+    assert_eq!(sources.reader(Source::Claude).read(session, None, None, 16_384).unwrap(), first);
+}
