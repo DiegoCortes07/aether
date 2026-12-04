@@ -1142,3 +1142,12 @@ fn global_overview_routes_gentle_shell_sessions_to_the_pi_source() {
     let native = agent_ev(Agent::Codex, "codex:ffff6666", Some("C:/w/gamma"), Kind::Prompt, NOW - 1_000);
     assert!(!global_overview(&[native], false, NOW).contains("Gentle Shell/Pi harness"), "the note appears only with a gentle-shell row");
 }
+
+#[test]
+fn a_gentle_shell_session_still_waits_when_its_tailed_tool_start_arrives_after_the_live_approval() {
+    let mut ask = agent_ev(Agent::Codex, "gs", Some("/w/p"), Kind::PermissionRequest, NOW);
+    ask.source = Some(crate::pi_session::SOURCE.into());
+    let mut tool = agent_ev(Agent::Codex, "gs", Some("/w/p"), Kind::ToolStart, NOW - 300);
+    tool.source = ask.source.clone();
+    assert_eq!(session_rows(&[ask, tool])[0].state, "waiting-permission");
+}

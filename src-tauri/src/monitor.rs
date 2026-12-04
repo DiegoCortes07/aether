@@ -214,7 +214,9 @@ impl Monitor {
         }
         // Any sign of life ends a stall; anything but a new permission request ends a block.
         st.resolve(out, &format!("stalled:{sid}"));
-        if e.kind != Kind::PermissionRequest {
+        // An event older than the pending request (a tailed transcript line delivered late) is not a sign the user answered.
+        let late = e.kind != Kind::PermissionResolved && st.sessions.get(&sid).and_then(|s| s.pending_permission).is_some_and(|t| e.ts < t);
+        if e.kind != Kind::PermissionRequest && !late {
             st.resolve(out, &format!("blocked:{sid}"));
             st.sessions.get_mut(&sid).unwrap().pending_permission = None;
         }

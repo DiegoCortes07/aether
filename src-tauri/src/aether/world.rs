@@ -236,16 +236,16 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     out
 }
 
-/// What is observed live per harness, one line each, generated from the capabilities table, then whose quota Gentle Shell uses.
+/// Whose quota Gentle Shell sessions use; empty when the window has none. The per-harness matrix lives in source_coverage.
 fn coverage_section(events: &[AgentEvent]) -> String {
-    let mut out = String::from("## Cobertura en vivo (lo que Aether observa; lo demás es inferido o sin datos)\n");
-    for c in crate::adapters::capabilities::CAPABILITIES { out.push_str(&format!("{}\n", c.line())); }
+    if !events.iter().any(|e| e.source.as_deref() == Some(crate::pi_session::SOURCE)) { return String::new(); }
     let agents: Vec<crate::model::Agent> = assistant::session_rows(events).iter()
         .filter(|r| r.source.as_deref() == Some(crate::pi_session::SOURCE))
         .filter_map(|r| serde_json::from_value(serde_json::Value::String(r.agent.clone())).ok())
         .collect();
-    out.push_str(&format!("{}\n\n", super::quota::gentle_shell_quota(&agents)));
-    out
+    format!("{}
+
+", super::quota::gentle_shell_quota(&agents))
 }
 
 /// The text put in front of the model at every turn.
@@ -266,7 +266,7 @@ pub fn world_text(w: &WorldInput) -> String {
     out.push_str(&if w.programs.is_empty() { "sin datos de programas disponibles en esta instantánea.\n\n".to_owned() }
         else if progs.is_empty() { "(none available)\n\n".to_owned() }
         else { format!("{}\n\n", progs.join(", ")) });
-    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
+    out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and per-harness live coverage, session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
     out.push_str(&coverage_section(w.events));
     out.push_str(w.quota);
     out.push('\n');

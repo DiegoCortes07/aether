@@ -3113,7 +3113,7 @@ impl Aether {
     }
 
     fn coverage_tool(&self, budget: usize) -> Result<String,String> {
-        let data=serde_json::json!({"digestCoverage":self.digest_coverage(),"scope":"capabilities_not_live_evidence","sources":[
+        let data=serde_json::json!({"digestCoverage":self.digest_coverage(),"scope":"capabilities_not_live_evidence","liveCoverage":crate::adapters::capabilities::CAPABILITIES.iter().map(|c|c.line()).collect::<Vec<_>>(),"sources":[
             {"source":"pi","reader":"retained filtered JSONL","fileLimitMiB":16,"availability":"not_queried","liveChildren":"unverified"},
             {"source":"claude","reader":"retained filtered JSONL","fileLimitMiB":16,"subagents":"sessionId plus actorId","availability":"not_queried"},
             {"source":"codex","reader":"retained filtered JSONL","fileLimitMiB":16,"availability":"not_queried"},

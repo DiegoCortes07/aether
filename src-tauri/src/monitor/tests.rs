@@ -339,3 +339,18 @@ fn a_native_block_keeps_its_plain_wording() {
     assert_eq!(a.subject, "");
     assert_eq!(a.detail(), None);
 }
+
+#[test]
+fn a_late_tailed_tool_start_older_than_the_gentle_shell_approval_does_not_cancel_it() {
+    let (m, seen) = monitor();
+    m.observe_at(&gentle_permission(crate::pi_live::Phase::Start, NOW), NOW);
+    for kind in [Kind::ModelCall, Kind::ToolStart] {
+        let mut tailed = ev(Agent::Codex, "gs", kind, NOW - 300);
+        tailed.source = Some(crate::pi_session::SOURCE.into());
+        tailed.tool = Some("bash".into());
+        tailed.call_id = Some("c1".into());
+        m.observe_at(&tailed, NOW + 400);
+    }
+    m.tick_at(NOW + BLOCK_MS + 1);
+    assert_eq!(kinds(&seen), vec![(AlertKind::UnattendedBlock, AlertState::Open)]);
+}

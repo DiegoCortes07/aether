@@ -236,4 +236,14 @@ mod tests {
         assert_eq!(normalize_agent_id("a97c72"), "a97c72");
         assert_eq!(normalize_agent_id(""), "");
     }
+
+    #[test]
+    fn legacy_event_json_without_confidence_reads_and_writes_back_identically() {
+        let legacy = r#"{"id":"x","agent":"claude","sessionId":"s","ts":1,"kind":"permission.request"}"#;
+        let e: AgentEvent = serde_json::from_str(legacy).unwrap();
+        assert_eq!(e.confidence, None);
+        assert_eq!(serde_json::to_string(&e).unwrap(), legacy);
+        let r: AgentEvent = serde_json::from_str(&legacy.replace("permission.request", "permission.resolved")).unwrap();
+        assert_eq!(r.kind, Kind::PermissionResolved);
+    }
 }

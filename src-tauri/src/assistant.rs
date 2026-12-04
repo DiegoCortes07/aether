@@ -655,7 +655,12 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     let projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
     let mut by: HashMap<&str, SessionRow> = HashMap::new();
+    let mut asked: HashMap<&str, u64> = HashMap::new();
     for e in events {
+        // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
+        let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
+            && by.get(e.session_id.as_str()).is_some_and(|r| r.state == "waiting-permission")
+            && asked.get(e.session_id.as_str()).is_some_and(|t| e.ts < *t);
         let row = by.entry(e.session_id.as_str()).or_insert_with(|| {
             order.push(e.session_id.as_str());
             SessionRow {
@@ -685,7 +690,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
                 row.ended = false;
                 row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" };
             }
-            Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; }
+            Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; asked.insert(e.session_id.as_str(), e.ts); }
             Kind::PermissionResolved => { row.ended = false; row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" }; }
             Kind::TurnEnd => { row.ended = false; row.state = "idle"; row.open_tools.clear(); }
             Kind::Error => { row.ended = false; row.state = "error"; }
@@ -696,6 +701,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
             }
             _ => { row.ended = false; if row.state != "running-tool" && row.state != "waiting-permission" { row.state = "working"; } }
         }
+        if late { row.state = "waiting-permission"; }
     }
     let mut rows: Vec<SessionRow> = order.into_iter().filter_map(|id| by.remove(id)).collect();
     rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));

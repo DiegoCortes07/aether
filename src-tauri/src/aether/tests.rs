@@ -1877,6 +1877,8 @@ fn coverage_distinguishes_capability_from_evidence_and_preserves_legacy_pi() {
     let data=match r.aether.run_tool(&c,12000) {ToolOutcome::Result(s)=>s,_=>panic!("coverage must not request an action")};
     let v:serde_json::Value=serde_json::from_str(&data).unwrap();assert_eq!(v["scope"],"capabilities_not_live_evidence");assert_eq!(v["sources"].as_array().unwrap().len(),5);
     assert!(data.contains("sin datos")&&data.contains("I1")&&data.contains("git")&&data.contains("unverified"));
+    for c in crate::adapters::capabilities::CAPABILITIES { assert!(v["liveCoverage"].as_array().unwrap().iter().any(|l| l.as_str()==Some(&c.line())), "{}",c.harness); }
+    assert_eq!(v["liveCoverage"].as_array().unwrap().len(),5);
     assert!(r.host.log.lock().unwrap().is_empty());
     for args in [serde_json::json!({"source":"shell"}),serde_json::json!({"source":7}),serde_json::json!({"source":"claude","path":"../auth.json"}),serde_json::json!({"source":"claude","skip":1})] {
         assert!(r.aether.session_tool(&Call{tool:"session_list".into(),args}).is_err());

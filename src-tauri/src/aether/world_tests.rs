@@ -261,26 +261,12 @@ fn a_forged_pulse_cannot_break_the_world_line() {
     assert!(!w.lines().any(|l| l.trim_start().starts_with("thinking:") && l.contains('\u{1b}')), "one clean line: {w}");
 }
 
-// odd/tasks/aether-c2-observability-parity.md S2/S7: the World says what is covered live, from the capabilities table.
+// odd/tasks/aether-c2-observability-parity.md S2/S7: the full matrix is on demand in source_coverage; the World carries only the Gentle Shell quota line.
 #[test]
-fn world_lists_the_coverage_of_every_harness_generated_from_the_table() {
-    use crate::adapters::capabilities::CAPABILITIES;
+fn world_without_gentle_shell_sessions_has_no_coverage_section() {
     let w = world_text(&input(&[]));
-    let section = &w[w.find("## Cobertura").expect("a coverage section")..];
-    for c in CAPABILITIES { assert!(section.contains(&c.line()), "{}:\n{section}", c.harness); }
-    assert!(section.contains("claude · permiso en vivo: hook · fin de turno: sí"), "{section}");
-    assert!(section.contains("codex · permiso en vivo: sin señal"), "{section}");
-    assert!(w.chars().count() <= WORLD_CHARS);
-}
-
-#[test]
-fn world_coverage_survives_the_budget_when_there_are_many_sessions() {
-    let mut events = scenario();
-    for i in 0..300 { events.push(prompt(&format!("sess{i:04}"), 5_000 + i, &"trabajo largo ".repeat(30))); }
-    let text = world_text(&input(&events));
-    assert!(text.chars().count() <= WORLD_CHARS);
-    let (cover, tree) = (text.find("## Cobertura").expect("coverage kept"), text.find("## Agents and sessions").unwrap());
-    assert!(cover < tree, "coverage sits before the session tree, which is what shrinks");
+    assert!(!w.contains("## Cobertura") && !w.contains("permiso en vivo") && !w.contains("Gentle Shell:"), "{w}");
+    assert!(w.contains("per-harness live coverage"), "{w}");
 }
 
 #[test]
@@ -288,8 +274,7 @@ fn world_says_whose_quota_gentle_shell_sessions_use() {
     let events = scenario();
     let w = world_text(&input(&events));
     assert!(w.contains("Gentle Shell: usa la cuota de Claude Code"), "{w}");
-    let none = world_text(&input(&[]));
-    assert!(none.contains("Gentle Shell: sin datos de cuota"), "{none}");
+    assert!(!w.contains("permiso en vivo"), "the matrix is not in the World: {w}");
 }
 
 #[test]
