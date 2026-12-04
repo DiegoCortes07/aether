@@ -1,4 +1,5 @@
 pub mod agent_digest;
+pub mod mcp;
 pub mod agent_feed;
 pub mod adapters;
 pub mod aether;
