@@ -140,6 +140,8 @@ pub struct PiWatcher {
     started_ms: u64,
     files: Mutex<HashMap<PathBuf, Followed>>,
     lineage: Mutex<LineageIndex>,
+    /// Task files already read, by path: `task_lineage` re-reads only those that changed.
+    task_reads: Mutex<HashMap<PathBuf, TaskRead>>,
     /// Sessions whose history should be shown although their files predate Radar (Radar-hosted terminals).
     replay: Mutex<HashSet<String>>,
 }
@@ -176,7 +178,9 @@ pub(crate) fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        // The listing already says what an entry is; only a link needs a lookup to see where it points.
+        let is_dir = match entry.file_type() { Ok(t) if !t.is_symlink() => t.is_dir(), _ => p.is_dir() };
+        if is_dir {
             if depth < MAX_DEPTH {
                 collect_jsonl(&p, depth + 1, out);
             }
@@ -205,10 +209,40 @@ fn safe_id(s: &str) -> bool {
 const MAX_TASK_METADATA_BYTES: u64 = 1024 * 1024;
 const TASK_METADATA_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 
-fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
+/// What one task file gave the last time it was read; it stands while the file keeps the same length and
+/// modification time.
+#[derive(Clone)]
+struct TaskRead {
+    len: u64,
+    modified: SystemTime,
+    /// Bytes the read consumed, charged to the scan budget again when the answer is reused.
+    read: u64,
+    /// False when the read was cut by a limit or the file grew while it was read.
+    complete: bool,
+    task: Option<Lineage>,
+}
+
+/// Reads a task file under the scan budget: only the allowlisted metadata is kept.
+fn read_task(path: &Path, remaining_bytes: u64) -> Option<(u64, bool, Option<Lineage>)> {
+    let file = std::fs::File::open(path).ok()?;
+    // Bound the underlying reader (before buffering), including a growth-detection byte
+    // when the shared budget permits it. Charge malformed inputs and read-ahead too.
+    let limit = (MAX_TASK_METADATA_BYTES + 1).min(remaining_bytes);
+    let mut reader = std::io::BufReader::new(std::io::Read::take(file, limit));
+    let parsed = serde_json::from_reader::<_, StoredMetadata>(&mut reader);
+    let read = limit - reader.get_ref().limit();
+    let complete = read <= MAX_TASK_METADATA_BYTES
+        && reader.get_ref().get_ref().metadata().map(|m| m.len() <= limit).unwrap_or(false);
+    Some((read, complete, parsed.ok().map(|stored| stored.task)))
+}
+
+/// `cache` keeps what each task file gave, so a scan only reads the files that changed since the last one. A reused
+/// answer is charged the bytes its read took, so the budget admits exactly the records a fresh read would.
+fn task_lineage(roots: &[PathBuf], cache: &mut HashMap<PathBuf, TaskRead>) -> LineageIndex {
     let mut remaining_bytes = TASK_METADATA_SCAN_BYTES;
     let mut out = HashMap::new();
     let mut conflicts = HashSet::new();
+    let mut kept = HashMap::new();
     for root in roots {
         // Only the exact Gentle Agents session root authorizes its sibling task directory.
         if root.file_name().and_then(|s| s.to_str()) != Some("sessions") { continue; }
@@ -225,20 +259,21 @@ fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
             let Ok(metadata) = entry.metadata() else { continue; };
             if metadata.len() > MAX_TASK_METADATA_BYTES { continue; }
             if metadata.len() > remaining_bytes || remaining_bytes == 0 { break; }
-            let Ok(file) = std::fs::File::open(&path) else { continue; };
-            // Bound the underlying reader (before buffering), including a growth-detection byte
-            // when the shared budget permits it. Charge malformed inputs and read-ahead too.
-            let limit = (MAX_TASK_METADATA_BYTES + 1).min(remaining_bytes);
-            let mut reader = std::io::BufReader::new(std::io::Read::take(file, limit));
-            let parsed = serde_json::from_reader::<_, StoredMetadata>(&mut reader);
-            let read = limit - reader.get_ref().limit();
-            remaining_bytes -= read;
-            if read > MAX_TASK_METADATA_BYTES
-                || reader.get_ref().get_ref().metadata().map(|m| m.len() > limit).unwrap_or(true) {
-                continue;
+            let modified = metadata.modified().ok();
+            let reused = cache.remove(&path).filter(|r| r.len == metadata.len() && Some(r.modified) == modified);
+            let (read, complete, task) = match reused {
+                Some(r) => (r.read, r.complete, r.task),
+                None => {
+                    let Some(fresh) = read_task(&path, remaining_bytes) else { continue; };
+                    fresh
+                }
+            };
+            remaining_bytes = remaining_bytes.saturating_sub(read);
+            if let Some(modified) = modified {
+                kept.insert(path.clone(), TaskRead { len: metadata.len(), modified, read, complete, task: task.clone() });
             }
-            let Ok(stored) = parsed else { continue; };
-            let task = stored.task;
+            if !complete { continue; }
+            let Some(task) = task else { continue; };
             let target = Path::new(&task.session_path);
             let canon_target = if target.is_absolute() { target.canonicalize().ok() } else { None };
             if !safe_id(&task.id) || !safe_id(&task.parent_session_id)
@@ -258,6 +293,8 @@ fn task_lineage(roots: &[PathBuf]) -> LineageIndex {
         }
     }
     for path in &conflicts { out.remove(path); }
+    // Files that left the 128 newest are forgotten; a later scan reads them again if they come back.
+    *cache = kept;
     LineageIndex { valid: out, rejected: conflicts }
 }
 
@@ -275,6 +312,7 @@ impl PiWatcher {
             started_ms,
             files: Mutex::new(HashMap::new()),
             lineage: Mutex::new(LineageIndex::default()),
+            task_reads: Mutex::new(HashMap::new()),
             replay: Mutex::new(HashSet::new()),
         })
     }
@@ -315,7 +353,8 @@ impl PiWatcher {
     /// Looks for session files that are new or recently active and starts following them.
     pub fn scan(&self) {
         let now = now_ms();
-        *self.lineage.lock().unwrap() = task_lineage(&self.roots);
+        let index = task_lineage(&self.roots, &mut self.task_reads.lock().unwrap());
+        *self.lineage.lock().unwrap() = index;
         let mut found = Vec::new();
         for root in &self.roots {
             collect_jsonl(root, 0, &mut found);
@@ -690,6 +729,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The scan runs every few seconds over up to 128 task files of up to 1 MiB: an unchanged file is answered from
+    /// what the last read found, so idle scans stop re-reading megabytes. A new length or modification time reads it again.
+    #[test]
+    fn unchanged_task_files_are_not_read_again_and_a_changed_one_is() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        let tasks = fx.root.join("gentle-agents/tasks");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+        let child = sub.join("child.jsonl");
+        std::fs::write(&child, format!("{SESSION}\n{MODEL}\n{USER}\n")).unwrap();
+        let task = tasks.join("task-a.json");
+        std::fs::write(&task, sized_task("task-a", &child, 2048)).unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let touch = |at: SystemTime| std::fs::File::options().write(true).open(&task).unwrap().set_modified(at).unwrap();
+        touch(stamp);
+        let roots = [sub.clone()];
+        let mut cache = HashMap::new();
+        let first = task_lineage(&roots, &mut cache);
+        assert_eq!(first.valid.values().map(|t| t.parent_session_id.as_str()).collect::<Vec<_>>(), ["parent"]);
+
+        // Same length and time but content no parse accepts: only a re-read could notice.
+        std::fs::write(&task, "x".repeat(2048)).unwrap();
+        touch(stamp);
+        let second = task_lineage(&roots, &mut cache);
+        assert_eq!(second.valid, first.valid, "an unchanged file is answered from the last read");
+
+        touch(stamp + Duration::from_secs(1));
+        let third = task_lineage(&roots, &mut cache);
+        assert!(third.valid.is_empty(), "a new modification time reads the file again: {:?}", third.valid);
     }
 
     #[test]
