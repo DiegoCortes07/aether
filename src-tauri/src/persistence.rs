@@ -49,6 +49,9 @@ pub(crate) mod spend;
 #[cfg(test)]
 mod spend_tests;
 pub use spend::{read_api_spend, ApiSpend};
+pub(crate) mod pipelines;
+#[cfg(test)]
+mod pipelines_tests;
 pub(crate) mod budgets;
 #[cfg(test)]
 mod budgets_tests;
@@ -461,6 +464,7 @@ impl Memory {
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
+        conn.execute_batch(pipelines::TABLE).map_err(|e| e.to_string())?;
         let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
