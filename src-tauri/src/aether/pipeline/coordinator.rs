@@ -169,7 +169,7 @@ impl Aether {
             if active >= MAX_ACTIVE { return; }
             let gate = self.budget_gate(Path::new(&p.repo), false);
             if let Some(why) = gate.exceeded {
-                if pl::pause(p, &why).is_ok() && self.save(memory, p) {
+                if pl::pause_for(p, &why, pl::PauseCause::Budget).is_ok() && self.save(memory, p) {
                     self.say_pipeline(format!("Pipeline {} en pausa: {}. No lancé el paso «{id}»; ajusta el tope o reanuda.", p.id, p.pause_reason.as_deref().unwrap_or("presupuesto agotado")));
                 }
                 return;

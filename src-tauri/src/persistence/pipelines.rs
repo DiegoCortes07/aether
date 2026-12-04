@@ -8,13 +8,15 @@
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::Memory;
-use crate::aether::pipeline::{self as pl, Gate, MissionPipeline, PipelineStatus, PipelineStep, StepStatus, WorktreeMode};
+use crate::aether::pipeline::{self as pl, Gate, MissionPipeline, PauseCause, PipelineStatus, PipelineStep, StepStatus, WorktreeMode};
 
 const UNAVAILABLE: &str = "los pipelines no están disponibles";
 pub const NOT_FOUND: &str = "el pipeline no existe";
 const EXISTS: &str = "ya existe un pipeline con ese id";
 const FINISHED: &str = "el pipeline ya terminó";
 const RESHAPED: &str = "los pasos del pipeline no coinciden con los guardados";
+const STEP_REGRESSION: &str = "un paso terminado no puede volver atrás";
+const COMPLETED_EARLY: &str = "un pipeline completado necesita todos sus pasos terminados";
 const MAX_ID_CHARS: usize = 64;
 /// Finished (completed, failed or cancelled) pipelines kept; the oldest beyond this are deleted.
 pub const KEEP_FINISHED: usize = 50;
@@ -46,6 +48,10 @@ CREATE TABLE IF NOT EXISTS pipeline_steps (
   mission_id TEXT,
   PRIMARY KEY (pipeline_id, step_id)
 );
+CREATE TABLE IF NOT EXISTS pipeline_pause_causes (
+  pipeline_id TEXT PRIMARY KEY REFERENCES pipelines(id) ON DELETE CASCADE,
+  cause TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS pipelines_by_status ON pipelines(status, created_ms);
 ";
 
@@ -67,6 +73,14 @@ fn load_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<MissionPipeli
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
     }).optional().map_err(unavailable)?;
     let Some((repo, base_branch, status, created, pause_reason)) = head else { return Ok(None) };
+    let status = PipelineStatus::parse(&status).ok_or_else(|| UNAVAILABLE.to_owned())?;
+    let cause: Option<String> = conn.query_row("SELECT cause FROM pipeline_pause_causes WHERE pipeline_id = ?1", [id], |r| r.get(0)).optional().map_err(unavailable)?;
+    // A paused pipeline stored without a cause (an older build) reads as not caused by a gate: it fails closed.
+    let pause_cause = match (status, cause) {
+        (PipelineStatus::Paused, Some(word)) => Some(PauseCause::decode(&word)),
+        (PipelineStatus::Paused, None) => Some(PauseCause::Unknown),
+        _ => None,
+    };
     let mut stmt = conn.prepare(
         "SELECT step_id, depends_on, program, model, effort, profile, objective, constraints, worktree_mode, gate, status, mission_id \
          FROM pipeline_steps WHERE pipeline_id = ?1 ORDER BY position",
@@ -87,8 +101,8 @@ fn load_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<MissionPipeli
         });
     }
     Ok(Some(MissionPipeline {
-        id: id.to_owned(), repo, base_branch, status: PipelineStatus::parse(&status).ok_or_else(|| UNAVAILABLE.to_owned())?,
-        created_ms: created as u64, pause_reason, steps,
+        id: id.to_owned(), repo, base_branch, status,
+        created_ms: created as u64, pause_reason, pause_cause, steps,
     }))
 }
 
@@ -104,6 +118,17 @@ fn insert_steps(tx: &Transaction, p: &MissionPipeline) -> Result<(), String> {
         ).map_err(unavailable)?;
     }
     Ok(())
+}
+
+/// The cause of a pause is kept beside the pipeline; none is kept for a pipeline that is not paused.
+fn store_cause(tx: &Transaction, p: &MissionPipeline) -> Result<(), String> {
+    match (&p.pause_cause, p.status) {
+        (Some(cause), PipelineStatus::Paused) => tx.execute(
+            "INSERT INTO pipeline_pause_causes (pipeline_id, cause) VALUES (?1, ?2) ON CONFLICT(pipeline_id) DO UPDATE SET cause = excluded.cause",
+            params![p.id, cause.encode()],
+        ),
+        _ => tx.execute("DELETE FROM pipeline_pause_causes WHERE pipeline_id = ?1", [&p.id]),
+    }.map(|_| ()).map_err(unavailable)
 }
 
 /// Deletes the finished pipelines beyond the newest `KEEP_FINISHED`, steps included.
@@ -129,6 +154,7 @@ impl Memory {
             params![p.id, p.repo, p.base_branch, p.status.as_str(), p.created_ms as i64, now_ms as i64, p.pause_reason],
         ).map_err(unavailable)?;
         insert_steps(&tx, p)?;
+        store_cause(&tx, p)?;
         prune(&tx)?;
         tx.commit().map_err(unavailable)
     }
@@ -191,8 +217,24 @@ fn save_state(tx: &Transaction, p: &MissionPipeline, kind: &str, origin: &str, n
     };
     let given: Vec<(String, String)> = p.steps.iter().map(|s| Ok((s.step_id.clone(), serde_json::to_string(&s.depends_on).map_err(unavailable)?))).collect::<Result<_, String>>()?;
     if stored != given { return Err(RESHAPED.to_owned()); }
+    let before_steps: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT step_id, status FROM pipeline_steps WHERE pipeline_id = ?1").map_err(unavailable)?;
+        let rows = stmt.query_map([&p.id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(unavailable)?;
+        rows.collect::<Result<_, _>>().map_err(unavailable)?
+    };
+    for s in &p.steps {
+        let was = before_steps.iter().find(|(id, _)| *id == s.step_id).and_then(|(_, st)| StepStatus::parse(st)).ok_or_else(|| UNAVAILABLE.to_owned())?;
+        let regressed = match was {
+            StepStatus::Done | StepStatus::Skipped => s.status != was,
+            StepStatus::Running | StepStatus::WaitingGate => s.status == StepStatus::Pending,
+            StepStatus::Pending | StepStatus::Failed => false,
+        };
+        if regressed { return Err(STEP_REGRESSION.to_owned()); }
+    }
+    if p.status == PipelineStatus::Completed && p.steps.iter().any(|s| s.status != StepStatus::Done) { return Err(COMPLETED_EARLY.to_owned()); }
     audit(tx, kind, p, origin, Some(before), now_ms)?;
     tx.execute("UPDATE pipelines SET status = ?2, pause_reason = ?3, updated_ms = ?4 WHERE id = ?1", params![p.id, p.status.as_str(), p.pause_reason, now_ms as i64]).map_err(unavailable)?;
+    store_cause(tx, p)?;
     for s in &p.steps {
         tx.execute("UPDATE pipeline_steps SET status = ?3, mission_id = ?4 WHERE pipeline_id = ?1 AND step_id = ?2", params![p.id, s.step_id, s.status.as_str(), s.mission_id]).map_err(unavailable)?;
     }

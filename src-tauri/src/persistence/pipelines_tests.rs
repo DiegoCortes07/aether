@@ -155,3 +155,56 @@ fn only_the_newest_finished_pipelines_are_kept_and_active_ones_never_pruned() {
     assert!(m.pipeline_load("f0").unwrap().is_none());
     assert!(m.pipeline_load(&format!("f{}", total - 1)).unwrap().is_some());
 }
+
+#[test]
+fn update_refuses_state_regressions_and_leaves_everything_unchanged() {
+    let m = Memory::open_in_memory().unwrap();
+    let mut p = sample("p1", NOW);
+    pl::approve(&mut p).unwrap();
+    m.pipeline_create(&p, "test", NOW).unwrap();
+    pl::mark_running(&mut p, "a", "m1").unwrap();
+    pl::mark_done(&mut p, "a").unwrap();
+    m.pipeline_update(&p, "test", NOW + 1).unwrap();
+    let stored = m.pipeline_load("p1").unwrap();
+    let audited = audits(&m);
+
+    let mut back = p.clone();
+    back.steps[0].status = StepStatus::Pending;
+    assert_eq!(m.pipeline_update(&back, "test", NOW + 2).unwrap_err(), "un paso terminado no puede volver atrás");
+    let mut done_early = p.clone();
+    done_early.status = PipelineStatus::Completed;
+    assert_eq!(m.pipeline_update(&done_early, "test", NOW + 2).unwrap_err(), "un pipeline completado necesita todos sus pasos terminados");
+    assert_eq!((m.pipeline_load("p1").unwrap(), audits(&m)), (stored, audited));
+}
+
+#[test]
+fn a_pause_not_caused_by_a_gate_survives_reloading_and_a_gate_pass_does_not_lift_it() {
+    let m = Memory::open_in_memory().unwrap();
+    let mut p = sample("p1", NOW);
+    pl::approve(&mut p).unwrap();
+    m.pipeline_create(&p, "test", NOW).unwrap();
+    pl::mark_running(&mut p, "a", "m1").unwrap();
+    pl::pause(&mut p, "presupuesto").unwrap();
+    m.pipeline_update(&p, "test", NOW + 1).unwrap();
+    let mut back = m.pipeline_load("p1").unwrap().unwrap();
+    assert_eq!(back, p);
+    pl::mark_waiting_gate(&mut back, "a").unwrap();
+    pl::mark_done(&mut back, "a").unwrap();
+    assert_eq!((back.status, back.pause_reason.as_deref()), (PipelineStatus::Paused, Some("presupuesto")));
+}
+
+#[test]
+fn a_gate_pause_stored_by_an_older_build_without_a_cause_fails_closed() {
+    let m = Memory::open_in_memory().unwrap();
+    let mut p = sample("p1", NOW);
+    pl::approve(&mut p).unwrap();
+    m.pipeline_create(&p, "test", NOW).unwrap();
+    pl::mark_running(&mut p, "a", "m1").unwrap();
+    pl::mark_waiting_gate(&mut p, "a").unwrap();
+    m.pipeline_update(&p, "test", NOW + 1).unwrap();
+    m.conn.lock().unwrap().execute_batch("UPDATE pipelines SET status = 'paused', pause_reason = 'el paso «a» espera tu confirmación'").unwrap();
+    m.conn.lock().unwrap().execute_batch("DELETE FROM pipeline_pause_causes").unwrap();
+    let mut old = m.pipeline_load("p1").unwrap().unwrap();
+    pl::mark_done(&mut old, "a").unwrap();
+    assert_eq!(old.status, PipelineStatus::Paused);
+}

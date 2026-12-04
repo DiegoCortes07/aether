@@ -62,6 +62,38 @@ impl PipelineStatus {
     pub fn is_final(self) -> bool { matches!(self, Self::Completed | Self::Failed | Self::Cancelled) }
 }
 
+/// Why a pipeline is `paused`. Only the pause a step's own gate caused is lifted when that gate is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    /// The `require_user_approval` gate of this step.
+    Gate(String),
+    Manual,
+    Restart,
+    Failure,
+    Budget,
+    /// Stored without a cause (an older build): treated as not caused by a gate.
+    Unknown,
+}
+
+impl PauseCause {
+    /// The stored word: `gate:<step_id>`, `manual`, `restart`, `failure`, `budget` or `unknown`.
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Gate(id) => format!("gate:{id}"),
+            Self::Manual => "manual".to_owned(), Self::Restart => "restart".to_owned(), Self::Failure => "failure".to_owned(),
+            Self::Budget => "budget".to_owned(), Self::Unknown => "unknown".to_owned(),
+        }
+    }
+    /// Anything not recognised is `Unknown`: it fails closed.
+    pub fn decode(word: &str) -> Self {
+        match word {
+            "manual" => Self::Manual, "restart" => Self::Restart, "failure" => Self::Failure, "budget" => Self::Budget,
+            w => w.strip_prefix("gate:").filter(|id| valid_step_id(id)).map_or(Self::Unknown, |id| Self::Gate(id.to_owned())),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineStep {
@@ -89,6 +121,8 @@ pub struct MissionPipeline {
     pub created_ms: u64,
     /// Why the pipeline is `paused`, when it is.
     pub pause_reason: Option<String>,
+    /// What caused the pause, when it is `paused`.
+    pub pause_cause: Option<PauseCause>,
     pub steps: Vec<PipelineStep>,
 }
 
@@ -124,11 +158,19 @@ fn enum_field<T: Copy>(step: &Value, key: &str, who: &str, default: T, parse: fn
     }
 }
 
+const STEP_KEYS: [&str; 10] = ["step_id", "depends_on", "program", "model", "effort", "profile", "objective", "constraints", "worktree_mode", "gate"];
+const PIPELINE_KEYS: [&str; 3] = ["repo", "base_branch", "steps"];
+
+fn unknown_key(object: &Value, allowed: &[&str]) -> Option<String> {
+    object.as_object()?.keys().find(|k| !allowed.contains(&k.as_str())).map(|k| k.chars().take(40).collect())
+}
+
 fn parse_step(raw: &Value, index: usize) -> Result<PipelineStep, String> {
     if !raw.is_object() { return Err(format!("el paso {} no es un objeto con step_id, program y objective", index + 1)); }
     let id = raw.get("step_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if !valid_step_id(id) { return Err(format!("el paso {}: step_id debe tener de 1 a 32 caracteres entre a-z, 0-9, «_» y «-»", index + 1)); }
     let who = format!("paso «{id}»");
+    if let Some(key) = unknown_key(raw, &STEP_KEYS) { return Err(format!("{who}: la clave «{key}» no existe; usa {}", STEP_KEYS.join(" | "))); }
     let depends_on = match raw.get("depends_on") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(|s| s.trim().to_owned())).collect::<Option<Vec<_>>>()
@@ -166,6 +208,7 @@ fn parse_step(raw: &Value, index: usize) -> Result<PipelineStep, String> {
 /// Parses and validates the model's arguments (`repo`, `base_branch`, `steps`) into a pipeline awaiting approval.
 /// Every refusal is a specific message naming the step; nothing is confirmed, stored or launched before this passes.
 pub fn parse_pipeline(args: &Value, id: &str, created_ms: u64) -> Result<MissionPipeline, String> {
+    if let Some(key) = unknown_key(args, &PIPELINE_KEYS) { return Err(format!("el pipeline no admite la clave «{key}»; usa {}", PIPELINE_KEYS.join(" | "))); }
     let repo = clean_text(args.get("repo"), MAX_REPO_CHARS).ok_or_else(|| format!("repo es obligatorio y admite hasta {MAX_REPO_CHARS} caracteres"))?;
     let base_branch = clean_text(args.get("base_branch"), MAX_BRANCH_CHARS).ok_or_else(|| format!("base_branch es obligatorio y admite hasta {MAX_BRANCH_CHARS} caracteres"))?;
     let raw = match args.get("steps") {
@@ -174,7 +217,7 @@ pub fn parse_pipeline(args: &Value, id: &str, created_ms: u64) -> Result<Mission
     };
     if raw.len() > MAX_STEPS { return Err(format!("el pipeline tiene {} pasos; el máximo es {MAX_STEPS}", raw.len())); }
     let steps = raw.iter().enumerate().map(|(i, s)| parse_step(s, i)).collect::<Result<Vec<_>, _>>()?;
-    let pipeline = MissionPipeline { id: id.to_owned(), repo, base_branch, status: PipelineStatus::PendingApproval, created_ms, pause_reason: None, steps };
+    let pipeline = MissionPipeline { id: id.to_owned(), repo, base_branch, status: PipelineStatus::PendingApproval, created_ms, pause_reason: None, pause_cause: None, steps };
     validate(&pipeline)?;
     Ok(pipeline)
 }
@@ -183,9 +226,22 @@ fn names(ids: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     ids.into_iter().map(|s| format!("«{}»", s.as_ref())).collect::<Vec<_>>().join(", ")
 }
 
+/// A branch name git accepts and that cannot be read as an option or a revision range.
+fn safe_branch(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= MAX_BRANCH_CHARS
+        && !name.starts_with(['-', '/', '.']) && !name.ends_with(['/', '.']) && !name.ends_with(".lock")
+        && !name.contains("..") && !name.contains("//") && !name.contains("/.") && !name.contains(".lock/") && !name.contains("@{")
+        && name != "@"
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c))
+}
+
 /// The graph rules: not empty, at most six steps, valid unique ids, no self-dependency, no repeated or unknown
 /// parent, `shared_branch` only with exactly one parent, and no cycle.
 pub fn validate(p: &MissionPipeline) -> Result<(), String> {
+    if p.repo.chars().any(|c| c == '\n' || c == '\r') { return Err("repo no puede contener saltos de línea".to_owned()); }
+    if !safe_branch(&p.base_branch) {
+        return Err(format!("base_branch «{}» no es un nombre de rama git válido (sin espacios, «..», «~^:?*[\\», ni empezar con «-»)", p.base_branch.chars().take(40).collect::<String>().escape_debug()));
+    }
     if p.steps.is_empty() { return Err("el pipeline no tiene pasos".to_owned()); }
     if p.steps.len() > MAX_STEPS { return Err(format!("el pipeline tiene {} pasos; el máximo es {MAX_STEPS}", p.steps.len())); }
     let mut seen = BTreeSet::new();
@@ -267,11 +323,15 @@ pub fn approve(p: &mut MissionPipeline) -> Result<(), String> {
     Ok(())
 }
 
-/// Pauses a running pipeline and says why.
-pub fn pause(p: &mut MissionPipeline, reason: &str) -> Result<(), String> {
+/// Pauses a running pipeline and says why (a pause of the caller's own, not a gate's).
+pub fn pause(p: &mut MissionPipeline, reason: &str) -> Result<(), String> { pause_for(p, reason, PauseCause::Manual) }
+
+/// Like `pause`, recording what caused it.
+pub fn pause_for(p: &mut MissionPipeline, reason: &str, cause: PauseCause) -> Result<(), String> {
     if p.status != PipelineStatus::Running { return Err("solo un pipeline en ejecución puede pausarse".to_owned()); }
     p.status = PipelineStatus::Paused;
     p.pause_reason = Some(cut(reason, 300));
+    p.pause_cause = Some(cause);
     Ok(())
 }
 
@@ -283,6 +343,7 @@ pub fn resume(p: &mut MissionPipeline) -> Result<(), String> {
     }
     p.status = PipelineStatus::Running;
     p.pause_reason = None;
+    p.pause_cause = None;
     Ok(())
 }
 
@@ -305,23 +366,29 @@ pub fn mark_waiting_gate(p: &mut MissionPipeline, step_id: &str) -> Result<(), S
     if s.gate == Gate::RequireUserApproval && p.status == PipelineStatus::Running {
         p.status = PipelineStatus::Paused;
         p.pause_reason = Some(format!("el paso «{step_id}» espera tu confirmación"));
+        p.pause_cause = Some(PauseCause::Gate(step_id.to_owned()));
     }
     Ok(())
 }
 
-/// `running` or `waiting_gate` → `done`. When the last step is done the pipeline is `completed`; confirming the gate
-/// of the step that paused the pipeline resumes it (unless another step failed).
+/// `running` or `waiting_gate` → `done`. When the last step is done the pipeline is `completed`; confirming the
+/// `require_user_approval` gate of the step that paused the pipeline resumes it (unless another step failed). A pause
+/// that gate did not cause is left alone, and a final pipeline keeps its status (the step is still recorded).
 pub fn mark_done(p: &mut MissionPipeline, step_id: &str) -> Result<(), String> {
+    let caused_by_gate = p.pause_cause == Some(PauseCause::Gate(step_id.to_owned()));
     let s = p.step_mut(step_id)?;
-    let was_waiting = s.status == StepStatus::WaitingGate;
     if !matches!(s.status, StepStatus::Running | StepStatus::WaitingGate) { return Err(format!("el paso «{step_id}» no está en ejecución")); }
+    let own_gate_pause = s.status == StepStatus::WaitingGate && s.gate == Gate::RequireUserApproval && caused_by_gate;
     s.status = StepStatus::Done;
+    if p.status.is_final() { return Ok(()); }
     if p.steps.iter().all(|s| s.status == StepStatus::Done) {
         p.status = PipelineStatus::Completed;
         p.pause_reason = None;
-    } else if was_waiting && p.status == PipelineStatus::Paused && !p.steps.iter().any(|s| s.status == StepStatus::Failed) {
+        p.pause_cause = None;
+    } else if own_gate_pause && p.status == PipelineStatus::Paused && !p.steps.iter().any(|s| s.status == StepStatus::Failed) {
         p.status = PipelineStatus::Running;
         p.pause_reason = None;
+        p.pause_cause = None;
     }
     Ok(())
 }
@@ -334,6 +401,7 @@ pub fn mark_failed(p: &mut MissionPipeline, step_id: &str, reason: &str) -> Resu
     if !p.status.is_final() {
         p.status = PipelineStatus::Paused;
         p.pause_reason = Some(format!("el paso «{step_id}» falló: {}", cut(reason, 200)));
+        p.pause_cause = Some(PauseCause::Failure);
     }
     Ok(())
 }
@@ -349,15 +417,18 @@ pub fn cancel(p: &mut MissionPipeline) -> Result<(), String> {
     for s in p.steps.iter_mut().filter(|s| s.status == StepStatus::Pending) { s.status = StepStatus::Skipped; }
     p.status = PipelineStatus::Cancelled;
     p.pause_reason = None;
+    p.pause_cause = None;
     Ok(())
 }
 
-/// Restart safety: a pipeline that was running with a step in flight becomes `paused` (the mission may have ended or
+/// Restart safety: a pipeline that was running with a step in flight (running or at its gate) becomes `paused` (the mission may have ended or
 /// not; a coordinator must look before anything else is launched). Returns whether it changed.
 pub fn pause_after_restart(p: &mut MissionPipeline) -> bool {
-    if p.status != PipelineStatus::Running || !p.steps.iter().any(|s| s.status == StepStatus::Running) { return false; }
+    if p.status != PipelineStatus::Running || needs_recheck(p).is_empty() { return false; }
+    let reason = format!("AETHER se reinició con {} en ejecución; revisa su estado antes de reanudar", names(needs_recheck(p)));
     p.status = PipelineStatus::Paused;
-    p.pause_reason = Some(format!("AETHER se reinició con {} en ejecución; revisa su estado antes de reanudar", names(needs_recheck(p))));
+    p.pause_reason = Some(reason);
+    p.pause_cause = Some(PauseCause::Restart);
     true
 }
 

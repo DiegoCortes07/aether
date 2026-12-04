@@ -325,3 +325,40 @@ fn reloading_after_a_restart_never_launches_anything_by_itself() {
     assert_eq!((p.status, spawns(&w)), (PipelineStatus::Paused, 0));
     assert_eq!((p.step("a").unwrap().status, p.step("b").unwrap().status, p.step("c").unwrap().status), (StepStatus::Running, StepStatus::Pending, StepStatus::Pending));
 }
+
+/// A gated step `a` is launched, the pipeline is paused for a reason that is not its gate, then `a` finishes clean and
+/// the user confirms its gate: that confirmation must not lift the other pause, so `b` never starts.
+fn confirming_a_gate_never_lifts_another_pause(pause_it: impl Fn(&World)) {
+    let w = world();
+    start(&w, vec![step("a", &[], "require_user_approval", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    pause_it(&w);
+    finish_clean(&w, "a", "trabajo de a");
+    tick(&w);
+    assert_eq!(status_of(&w, "a"), StepStatus::WaitingGate);
+    let reason = load(&w).pause_reason;
+    let mut p = load(&w);
+    pl::mark_done(&mut p, "a").unwrap();
+    w.r.memory.pipeline_update(&p, "test", 9).unwrap();
+    tick(&w);
+    tick(&w);
+    let p = load(&w);
+    assert_eq!((p.status, p.pause_reason), (PipelineStatus::Paused, reason));
+    assert_eq!((status_of(&w, "b"), spawns(&w)), (StepStatus::Pending, 1));
+}
+
+#[test]
+fn confirming_a_gate_does_not_resume_a_budget_paused_pipeline() {
+    confirming_a_gate_never_lifts_another_pause(|w| {
+        let mut p = load(w);
+        pl::pause(&mut p, "Presupuesto agotado").unwrap();
+        w.r.memory.pipeline_update(&p, "test", 5).unwrap();
+    });
+}
+
+#[test]
+fn confirming_a_gate_does_not_resume_a_restart_paused_pipeline() {
+    confirming_a_gate_never_lifts_another_pause(|w| {
+        assert_eq!(w.r.memory.pipelines_recover_after_restart("test", 5).unwrap()[0].status, PipelineStatus::Paused);
+    });
+}

@@ -256,3 +256,99 @@ fn render_shows_steps_agents_models_gates_and_edges_within_bounds() {
     let many: Vec<Value> = (0..6).map(|i| { let mut s = long.clone(); s["step_id"] = json!(format!("s{i}")); s }).collect();
     assert!(render_graph(&parse(many).unwrap()).chars().count() <= MAX_RENDER_CHARS);
 }
+
+#[test]
+fn a_gate_passing_never_lifts_a_pause_it_did_not_cause() {
+    let mut p = running(vec![step("a", &[]), step("b", &["a"])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    mark_waiting_gate(&mut p, "a").unwrap();
+    pause(&mut p, "descanso").unwrap();
+    mark_done(&mut p, "a").unwrap();
+    assert_eq!((p.status, p.pause_reason.as_deref()), (PipelineStatus::Paused, Some("descanso")));
+    assert!(ready_steps(&p).is_empty());
+}
+
+#[test]
+fn a_gate_passing_never_lifts_a_pause_even_for_a_user_approval_step() {
+    let mut a = step("a", &[]);
+    a["gate"] = json!("require_user_approval");
+    let mut p = running(vec![a, step("b", &["a"])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    pause(&mut p, "presupuesto").unwrap();
+    mark_waiting_gate(&mut p, "a").unwrap();
+    mark_done(&mut p, "a").unwrap();
+    assert_eq!((p.status, p.pause_reason.as_deref()), (PipelineStatus::Paused, Some("presupuesto")));
+    assert!(ready_steps(&p).is_empty());
+}
+
+#[test]
+fn a_step_settling_after_a_restart_keeps_the_pipeline_paused() {
+    let mut p = running(vec![step("a", &[]), step("b", &["a"])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    assert!(pause_after_restart(&mut p));
+    mark_waiting_gate(&mut p, "a").unwrap();
+    mark_done(&mut p, "a").unwrap();
+    assert_eq!(p.status, PipelineStatus::Paused);
+    assert!(ready_steps(&p).is_empty());
+}
+
+#[test]
+fn a_cancelled_pipeline_never_becomes_completed() {
+    let mut p = running(vec![step("a", &[])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    cancel(&mut p).unwrap();
+    let _ = mark_done(&mut p, "a");
+    assert_eq!(p.status, PipelineStatus::Cancelled);
+}
+
+#[test]
+fn a_final_pipeline_does_not_move_when_a_step_settles_or_fails() {
+    let mut p = running(vec![step("a", &[]), step("b", &[])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    mark_running(&mut p, "b", "m2").unwrap();
+    cancel(&mut p).unwrap();
+    mark_done(&mut p, "a").unwrap();
+    mark_failed(&mut p, "b", "x").unwrap();
+    assert_eq!((p.status, p.pause_reason.clone()), (PipelineStatus::Cancelled, None));
+    assert_eq!((p.step("a").unwrap().status, p.step("b").unwrap().status), (StepStatus::Done, StepStatus::Failed));
+}
+
+#[test]
+fn restart_pauses_a_pipeline_whose_step_was_at_its_gate() {
+    let mut p = running(vec![step("a", &[]), step("b", &[]), step("c", &["a"])]);
+    mark_running(&mut p, "a", "m1").unwrap();
+    mark_waiting_gate(&mut p, "a").unwrap();
+    assert!(pause_after_restart(&mut p));
+    assert!(ready_steps(&p).is_empty());
+}
+
+#[test]
+fn unknown_keys_are_rejected_naming_them() {
+    for key in ["dependsOn", "depend_on", "gates"] {
+        let mut s = step("b", &["a"]);
+        s[key] = json!(["a"]);
+        let err = parse(vec![step("a", &[]), s]).unwrap_err();
+        assert_eq!(err, format!("paso «b»: la clave «{key}» no existe; usa step_id | depends_on | program | model | effort | profile | objective | constraints | worktree_mode | gate"));
+    }
+    let mut a = args(vec![step("a", &[])]);
+    a["steps_extra"] = json!(1);
+    assert_eq!(parse_pipeline(&a, "p", 1).unwrap_err(), "el pipeline no admite la clave «steps_extra»; usa repo | base_branch | steps");
+}
+
+#[test]
+fn base_branch_must_be_a_safe_git_branch_name_and_repo_a_single_line() {
+    for bad in ["-x", "--upload-pack=x", "a..b", "a b", "a\nb", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b", "feat/", "x.lock", "a.lock", "/a", "a//b", "@{u}", ".hidden", "a/.b", "a."] {
+        let mut a = args(vec![step("a", &[])]);
+        a["base_branch"] = json!(bad);
+        let err = parse_pipeline(&a, "p", 1).unwrap_err();
+        assert!(err.starts_with("base_branch «") && err.contains("no es un nombre de rama git válido"), "{bad:?}: {err}");
+    }
+    for good in ["main", "feat/c4-pipelines", "release_1.2", "v1.0.0"] {
+        let mut a = args(vec![step("a", &[])]);
+        a["base_branch"] = json!(good);
+        assert!(parse_pipeline(&a, "p", 1).is_ok(), "{good}");
+    }
+    let mut a = args(vec![step("a", &[])]);
+    a["repo"] = json!("C:/repos/app\nx");
+    assert_eq!(parse_pipeline(&a, "p", 1).unwrap_err(), "repo no puede contener saltos de línea");
+}
