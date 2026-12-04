@@ -155,7 +155,7 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
 }
 
 /// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
-pub(super) fn with_finish(task: String) -> String {
+pub(in crate::aether) fn with_finish(task: String) -> String {
     use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE};
     if task.is_empty() || task.contains(FINISH_LINE) || task.contains(SHORT_FINISH_LINE) { return task; }
     let remaining = crate::aether::FIRST_TASK_CHARS.saturating_sub(task.chars().count() + 1);
@@ -234,7 +234,7 @@ fn short(id: &str) -> &str { &id[..id.len().min(7)] }
 fn now_ms() -> u64 { crate::collector::now_ms() }
 
 /// Six hex digits that tell missions with the same slug apart.
-fn new_shortid() -> String { uuid::Uuid::new_v4().simple().to_string()[..6].to_owned() }
+pub(in crate::aether) fn new_shortid() -> String { uuid::Uuid::new_v4().simple().to_string()[..6].to_owned() }
 
 /// A mission may use a repository that is itself a configured project root.
 /// This does not change ordinary start_agent or filesystem-tool authorization.

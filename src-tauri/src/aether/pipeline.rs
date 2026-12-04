@@ -361,5 +361,8 @@ pub fn pause_after_restart(p: &mut MissionPipeline) -> bool {
     true
 }
 
+mod coordinator;
+pub(in crate::aether) use coordinator::State;
+
 #[cfg(test)]
 mod tests;
