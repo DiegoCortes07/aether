@@ -56,6 +56,7 @@ mod setup;
 mod tui;
 pub mod usage;
 pub mod verify;
+mod web_research;
 
 // Preserve the existing entry point for callers sharing the live event path.
 pub use observer::event_sink;

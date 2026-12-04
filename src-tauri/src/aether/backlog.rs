@@ -270,7 +270,11 @@ fn call_label(call: &Call) -> String {
 }
 
 /// A queued call in a line: its tool and its arguments.
-fn call_text(call: &Call, max: usize) -> String { clean(&format!("{} {}", clean(&call.tool, 40), call.args), max) }
+fn call_text(call: &Call, max: usize) -> String {
+    // Unvalidated web proposals can be queued behind another question. Do not echo their arguments.
+    if matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT) { return clean(&call.tool, max); }
+    clean(&format!("{} {}", clean(&call.tool, 40), call.args), max)
+}
 
 /// One call the model never got a result for, as a line of the results it reads next.
 fn not_run_seed(what: &str, call: &Call) -> String {
@@ -455,7 +459,7 @@ impl Aether {
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
-        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None) {
+        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => reply,
         }

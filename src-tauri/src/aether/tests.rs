@@ -1,6 +1,8 @@
 use super::*;
 mod latency_tests;
 mod project_answers_tests;
+mod web_research_tests;
+mod web_research_intent_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -1606,15 +1608,20 @@ fn read_anywhere_rejects_junctions_short_secret_aliases_and_device_prefixes() {
     drop(links);
 }
 #[test]
-fn catalogue_never_combines_unconfined_reads_with_free_text_web() {
-    let catalogue:String=RULES.chars().filter(|c|!c.is_whitespace()).collect();
-    assert!(catalogue.contains("\"tool\":\"read_file\""));
-    for tool in ["web_fetch","web_search"] {
+fn web_research_catalogue_keeps_local_reads_but_offers_no_arbitrary_web_fetch() {
+    let catalogue: String = RULES.chars().filter(|c| !c.is_whitespace()).collect();
+    for tool in ["read_file", "search"] {
+        assert!(catalogue.contains(&format!("\"tool\":\"{tool}\"")));
+    }
+    for tool in ["web_fetch", "web_search"] {
         assert!(!catalogue.contains(&format!("\"tool\":\"{tool}\"")));
-        let r=rig(&[r#"{"say":"ok"}"#],none());
-        match r.aether.run_tool(&Call{tool:tool.into(),args:serde_json::json!({})},12000) {
-            ToolOutcome::Result(text)=>assert!(text.starts_with("refused: unknown tool")),_=>panic!("web must be absent"),
-        }
+    }
+    assert!(!RULES.contains(research::INTENT));
+    assert!(!RULES.contains("or web_search is available"));
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    match r.aether.run_tool(&Call { tool: "web_fetch".into(), args: serde_json::json!({}) }, 12000) {
+        ToolOutcome::Result(text) => assert!(text.starts_with("refused: unknown tool")),
+        _ => panic!("arbitrary fetch must remain absent"),
     }
 }
 #[test]

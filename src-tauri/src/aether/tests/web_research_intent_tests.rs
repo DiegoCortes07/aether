@@ -1,0 +1,99 @@
+use super::*;
+
+const ASK: &str = "¿Puedes averiguar qué cambió en Node.js?";
+const QUERY: &str = "qué cambió en Node.js";
+const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
+const EVIDENCE: &str = r#"{"evidence":[{"title":"Node.js releases","url":"https://nodejs.org/en/blog/release/","source_passage":"The Node.js 24.2.1 release.","publication_date":"2026-12-01T14:05:22+01:00","retrieval_date":"2027-01-02T09:00:00Z"}]}"#;
+
+#[test]
+fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_technical_prose() {
+    let r = rig(&[INTENT, r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
+    let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+    let proposed = r.aether.say(ASK).unwrap().reply;
+    assert!(proposed.contains(QUERY) && proposed.contains("https://api.tavily.com/search"), "{proposed}");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains(research::INTENT_CATALOGUE));
+    assert!(calls.lock().unwrap().is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Node.js 24.2.1 es la versión citada."), "{reply}");
+    assert!(reply.contains("publicación: 2026-12-01; consulta: 2027-01-02"), "{reply}");
+    assert!(reply.contains("https://nodejs.org/en/blog/release/"), "{reply}");
+    assert_eq!(calls.lock().unwrap().as_slice(), [QUERY]);
+}
+
+#[test]
+fn web_research_local_and_mixed_requests_never_open_an_egress_proposal() {
+    for request in [
+        "Investiga por qué fallan nuestras pruebas",
+        "Investiga sobre Node.js y luego revisa nuestras pruebas",
+        "Research why our tests fail",
+        "¿Puedes averiguar qué cambió en Node.js? Then check the tests.",
+        "¿Puedes averiguar qué cambió en Node.js y luego revisar las pruebas?",
+        "¿Puedes averiguar por qué fallan tus pruebas?",
+    ] {
+        for script in [r#"{"say":"Seguimos en el chat local."}"#, INTENT] {
+            let r = rig(&[script], none());
+            let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+            let before = r.memory.audit_list(100).len();
+            let reply = r.aether.say(request).unwrap().reply;
+            assert!(!r.prompts().is_empty(), "hijacked ordinary chat: {request}: {reply}");
+            assert!(r.aether.question_expires().is_none(), "{request}: {reply}");
+            assert!(reply.contains("chat local") || reply.contains("tema público"), "{request}: {reply}");
+            assert!(!r.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Confirm { .. })));
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(r.memory.audit_list(100).len(), before);
+        }
+    }
+}
+
+#[test]
+fn web_research_intent_for_a_clean_topic_can_be_denied_without_transport() {
+    let r = rig(&[INTENT], none());
+    let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+    let before = r.memory.audit_list(100).len();
+    assert!(r.aether.say(ASK).unwrap().reply.contains("«qué cambió en Node.js»"));
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert!(r.aether.question_expires().is_none());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(r.memory.audit_list(100).len(), before);
+}
+
+#[test]
+fn web_research_intent_cannot_carry_data_or_turn_voice_into_a_proposal() {
+    let invalid = r#"{"calls":[{"tool":"web_research_intent","args":{"query":"model-only-marker"}}]}"#;
+    for (intent, voice) in [(invalid, false), (INTENT, true)] {
+        let r = rig(&[intent, r#"{"say":"No se consultó."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let before = r.memory.audit_list(100).len();
+        let reply = r.aether.say_with(ASK, voice).unwrap().reply;
+        assert!(reply.contains("No se consultó."), "{reply}");
+        assert!(!reply.contains("model-only-marker"));
+        assert!(r.aether.question_expires().is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(r.memory.audit_list(100).len(), before);
+        let prompts = r.prompts();
+        assert!(prompts.iter().all(|p| !p.contains("model-only-marker")));
+        assert_eq!(prompts[0].contains(research::INTENT_CATALOGUE), !voice);
+        assert!(prompts[1..].iter().all(|p| !p.contains(research::INTENT_CATALOGUE)));
+    }
+}
+
+#[test]
+fn web_research_intent_will_not_resolve_a_deictic_topic_or_promote_local_results() {
+    for (request, script) in [
+        ("¿Puedes averiguar más sobre esto?", vec![INTENT]),
+        (ASK, vec![r#"{"calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#, INTENT, r#"{"say":"No se consultó."}"#]),
+    ] {
+        let r = rig(&script, none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let before = r.memory.audit_list(100).len();
+        let reply = r.aether.say(request).unwrap().reply;
+        if script.len() == 1 { assert!(reply.contains("tema público"), "{reply}"); }
+        else { assert!(reply.contains("No se consultó."), "{reply}"); }
+        assert!(r.aether.question_expires().is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(r.memory.audit_list(100).iter().filter(|a| a.action_kind == "web_search").count(), 0);
+        assert!(r.memory.audit_list(100).len() >= before);
+    }
+}
