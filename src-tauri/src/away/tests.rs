@@ -226,7 +226,7 @@ fn what_cannot_be_seen_is_listed_by_what_and_agent_in_a_fixed_order() {
         vec![
             NotObserved { what: "blocked", agents: vec!["Codex", "OpenCode", "Antigravity"] },
             NotObserved { what: "loops", agents: vec!["Codex", "OpenCode", "Antigravity"] },
-            NotObserved { what: "quota", agents: vec!["OpenCode"] },
+            NotObserved { what: "quota", agents: vec!["OpenCode", "Antigravity"] },
         ]
     );
     let mut all = coverage();

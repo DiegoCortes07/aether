@@ -111,7 +111,7 @@ pub fn coverage() -> Vec<Coverage> {
         Coverage { agent: "claude", label: "Claude Code", blocked: true, finished: true, loops: Support::Yes, quota: true },
         Coverage { agent: "codex", label: "Codex", blocked: false, finished: true, loops: Support::Unmeasured, quota: true },
         Coverage { agent: "opencode", label: "OpenCode", blocked: false, finished: true, loops: Support::Unmeasured, quota: false },
-        Coverage { agent: "agy", label: "Antigravity", blocked: false, finished: true, loops: Support::Unmeasured, quota: true },
+        Coverage { agent: "agy", label: "Antigravity", blocked: false, finished: true, loops: Support::Unmeasured, quota: crate::agy_usage::ENABLED },
     ]
 }
 

@@ -594,7 +594,9 @@ service, IPC or standalone TUI is implemented by this relocation.
 
 `observer::capture::start_usage(offline, usage, oauth)` is the single place that spawns the
 AGY usage poller, the Codex app-server poller and Claude OAuth (OpenCode usage stays disabled
-in `start`). It returns `UsageWorkers` with a nonblocking `stop()` and a consuming `join()`
+in `start`). The AGY poller is off too (`agy_usage::ENABLED` is false): `agy usage` sometimes starts a
+child with a console of its own, which Windows Terminal shows on the user's desktop even from a hidden
+desktop or window station, so the Antigravity quota block stays empty and coverage lists it as unmeasured. It returns `UsageWorkers` with a nonblocking `stop()` and a consuming `join()`
 (OAuth, Codex, then AGY, as `NativeWorkers` joins). `offline` starts nothing, and `stop()` then
 leaves AGY's process-global STOPPED flag alone. `capture::start` calls it and moves the handles
 into the unchanged `NativeWorkers` fields (`handles`, `codex_usage`, `oauth`), so owner stop,

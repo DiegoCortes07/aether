@@ -100,6 +100,11 @@ fn collect() -> Result<PlanUsage, Failure> {
     parse(&text, crate::collector::now_ms()).ok_or(Failure::Io)
 }
 
+/// AGY quota polling is off: `agy usage` sometimes starts a child with a console of its own, and the
+/// default terminal (Windows Terminal) shows it on the user's desktop, even when `agy` runs on a hidden
+/// desktop or window station. Flip this to bring the polling back; everything else stays wired.
+pub const ENABLED: bool = false;
+
 /// Polls every few minutes; quietly retries when `agy` is missing or logged out.
 pub fn spawn(sink: UsageSink) -> std::thread::JoinHandle<()> {
     STOPPED.store(false, Ordering::SeqCst);
