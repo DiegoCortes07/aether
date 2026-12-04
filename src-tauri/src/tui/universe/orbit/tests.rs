@@ -43,11 +43,11 @@ fn at(moons: &[Moon], index: usize, frame: Option<u64>) -> (usize, usize) {
 }
 
 /// bandeja-riel-orbita S12: «Lunas de la órbita según el estado». A working moon is its brand's colour and goes round
-/// in 120 ticks of 0.4 s with a trail behind it; a resting one is small, dim and drifts; one waiting is amber and beats
-/// (lit for two ticks, dim for two); one that failed is ruby and stays; the selected one wears a halo. With no frame
-/// (nothing works, the screen never wakes) every moon is at its place and a waiting one is lit.
+/// in 120 ticks of 0.4 s with a trail behind it; «la que descansa es un píxel apagado y quieto»; «la que me espera es
+/// ámbar con halo, quieta»; «la que falló es rubí, quieta»; the selected one wears a halo. With no frame (nothing works,
+/// the screen never wakes) every moon is at its place.
 #[test]
-fn each_moon_says_what_its_agent_does_and_only_working_and_resting_ones_move_with_the_frames() {
+fn each_moon_says_what_its_agent_does_and_only_a_working_one_moves_with_the_frames() {
     let moons = [moon(Doing::Working, false), moon(Doing::Idle, false), moon(Doing::Waiting, false), moon(Doing::Failed, true)];
     let still = pixels_at(&moons, None);
     let (wx, wy) = at(&moons, 0, None);
@@ -63,18 +63,21 @@ fn each_moon_says_what_its_agent_does_and_only_working_and_resting_ones_move_wit
     // The trail: the pixel of the ellipse right behind the working moon.
     let (tx, ty) = point(angle(Doing::Working, 0, 4, 0.0) - TRAIL[0]);
     assert_eq!(still[ty][tx], Some(theme::mix(BRAND, NIGHT, 0.5)), "its trail");
-    // A quarter of a turn later (30 ticks): the working moon went a quarter round, the resting one an eighth of that,
-    // the waiting and the failed ones stayed; the waiting one is dim on ticks 2 and 3 of every 4.
-    let frame = Some(30 * FRAMES_PER_TICK);
-    assert_eq!(at(&moons, 0, frame), point(angle(Doing::Working, 0, 4, 0.0) + std::f32::consts::FRAC_PI_2));
+    // An eighth of a turn later (15 ticks, so it does not land on the next moon): the working moon went an eighth
+    // round; the resting, the waiting and the failed ones stayed.
+    let frame = Some(15 * FRAMES_PER_TICK);
+    assert_eq!(at(&moons, 0, frame), point(angle(Doing::Working, 0, 4, 0.0) + std::f32::consts::FRAC_PI_4));
     assert_ne!(at(&moons, 0, frame), at(&moons, 0, None));
-    assert_eq!(at(&moons, 1, frame), point(angle(Doing::Idle, 1, 4, 0.0) + std::f32::consts::FRAC_PI_2 * DRIFT));
-    assert_eq!((at(&moons, 2, frame), at(&moons, 3, frame)), (at(&moons, 2, None), at(&moons, 3, None)));
+    assert_eq!((at(&moons, 1, frame), at(&moons, 2, frame), at(&moons, 3, frame)), (at(&moons, 1, None), at(&moons, 2, None), at(&moons, 3, None)), "only the working moon moves");
     let moved = pixels_at(&moons, frame);
     let (wx, wy) = at(&moons, 0, frame);
     assert_eq!(moved[wy][wx], Some(BRAND));
-    assert_eq!(pixels_at(&moons, Some(2 * FRAMES_PER_TICK))[ay][ax], Some(theme::mix(theme::AMBER, NIGHT, 0.4)), "the beat: dim");
-    assert_eq!(pixels_at(&moons, Some(4 * FRAMES_PER_TICK))[ay][ax], Some(theme::AMBER), "the beat: lit again");
+    let (sx, sy) = at(&moons, 1, None);
+    assert_eq!(moved[sy][sx], Some(theme::mix(BRAND, NIGHT, 0.55)), "the resting one did not move");
+    for frame in 0..8 {
+        let px = pixels_at(&moons, Some(frame * FRAMES_PER_TICK));
+        assert_eq!((px[ay][ax], px[ay][ax + 2]), (Some(theme::AMBER), Some(theme::mix(theme::AMBER, NIGHT, 0.62))), "waiting: amber with its halo, steady");
+    }
 }
 
 /// bandeja-riel-orbita S13: «el arco cian muestra los pasos hechos». While a live run goes on, the stretch of the orbit

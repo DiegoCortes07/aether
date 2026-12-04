@@ -3957,8 +3957,8 @@ evenly round it (`roster::moons`). A folded project lists no session, so its ses
 says what its agent does (`orbit::Doing`):
 - **Working** (`working`, `running-tool`). A moon of 2×2 pixels in its brand's colour. It goes round in 48 s
   (120 ticks of 0.4 s) with a trail of four fading pixels behind it.
-- **Resting.** One dim pixel of its brand's colour, drifting at an eighth of that speed.
-- **Waiting for the user** (`waiting-permission`). Amber, still. It beats: lit with a halo for two ticks, dim for two.
+- **Resting.** One dim pixel of its brand's colour, still.
+- **Waiting for the user** (`waiting-permission`). Amber with a halo, still.
 - **Failed** (`error`). Ruby, still.
 
 The moon the cursor stands on (or whose sub-agent it stands on) wears a halo and is drawn over the others. Where moons
@@ -3966,7 +3966,10 @@ cross, the one that needs the user stays on top.
 
 **When it moves.** The moons move only at the animations' frames (`motion.rs`). These run only while some session works,
 the same condition that turns a working session's dot (`Content::moving`). With nothing at work, every moon is at its
-place of rest, a waiting one lit, and the screen at rest never wakes for the orbit.
+place of rest, and the screen at rest never wakes for the orbit.
+
+**Deviation from the prototype.** The prototype makes a resting moon drift and a waiting one beat. The brief says
+«la que descansa es un píxel apagado y quieto» and «la que me espera es ámbar con halo, quieta», so both stay still.
 
 **Cost.** `cargo test --release --lib tui::perf -- --ignored --nocapture --test-threads=1` has a `rail_frame`
 measurement: one frame of the rail at rest, and one at every animation frame. Both are with 1 and 5 busy agents, on a
@@ -3987,6 +3990,18 @@ of all the steps of the run in course. A run that stopped is no progress, so the
 The chat's idle tick reads it once into the spectator (`Viewer::track`): drawing reads no lock. The TUI's tests never
 read the process's run.
 
-**What stays the same.** The row is not one of the rail's sessions: the keys and clicks do not reach it, and nothing
-opens from it. `/live` opens and closes the spectator as before, and its commands are unchanged. The row only shows
-when the rail has a row free under its sessions.
+**The run opened.** With «Riel · Órbita», `/live` opens the run over the whole screen except the input box
+(`Viewer::render_full`).
+- **The tabs.** One row of tabs on top: `▷ pruebas`, and at the right `/live close vuelve` and `✦ AETHER`.
+- **The steps, at the left** (36 cells). What the run tests, «Paso N de M · corriendo» (or «terminada»), a bar of the
+  steps done, and every step with its mark: `✓` done, `✕` failed, `●` the one running, `○` still to come.
+  The run's notes come after the steps.
+- **The screen under test, at the right**, in a quiet frame titled «pantalla en vivo». It shows the screen's rows as
+  text, never its control sequences. A web run says `/live open`.
+
+Nothing of the rail, the chat or the right column is drawn, and a click reaches only the input (`live_screen`). Under
+100 columns the classic layout keeps today's spectator inside the chat.
+
+**What stays the same.** `/live` and its subcommands are unchanged, and they are still typed in the input. The row is
+not one of the rail's sessions: the keys and clicks do not reach it, and nothing opens from it. The row only shows when
+the rail has a row free under its sessions.

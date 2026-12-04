@@ -2439,7 +2439,7 @@ where
                 // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
                 // The screen the last frame was drawn with: an attached terminal moves the chat (S9).
-                let screen = screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom));
+                let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
                 let transcript = if state.modal.is_none() {
                     match (screen, panel.as_ref()) {
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
@@ -2927,9 +2927,20 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             if layout::is_rail(&p) {
                 // One sheet of night, the chat's (S8): no panel has a colour of its own.
                 frame.render_widget(Block::new().style(Style::new().bg(universe::NIGHT)), area);
-                render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
-                render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
-                render_sheet(frame, area, p.detail, content);
+                match panel.filter(|panel| panel.live_test.is_open()) {
+                    // A live run opened (S13): the whole screen over the input box is the run.
+                    Some(live) => {
+                        let top = layout::input_box(p.input).y;
+                        live.live_test.render_full(frame, Rect::new(area.x, area.y, area.width, top.saturating_sub(area.y)));
+                        render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                    }
+                    None => {
+                        render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                        render_sheet(frame, area, p.detail, content);
+                    }
+                }
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
@@ -3035,10 +3046,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     if let Some(panel) = panel {
         chat::render(frame, chat_area, panel);
     }
-    // The input box, the only box on the screen: lavender while it takes the text.
-    let input_box = layout::input_box(p.input);
-    let border = if focus { theme::FOCUS } else { theme::FAINT };
-    frame.render_widget(Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(border)), input_box);
+    let input_box = render_input_box(frame, p.input, focus);
     // The key hints under it, quiet: the key a little brighter than its word, no caps.
     let hints_y = input_box.y + input_box.height;
     if hints_y < frame.area().y + frame.area().height {
@@ -3069,6 +3077,26 @@ fn live_row(progress: crate::live_test::Progress, width: usize, phase: Option<u6
     spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
     spans.push(Span::styled(count, Style::new().fg(theme::MUTED)));
     Line::from(spans)
+}
+
+/// The box around the input of «Riel · Órbita» (`input` being the text inside it), the only box on the screen: lavender
+/// while it takes the text (`focus`). Returns the box.
+fn render_input_box(frame: &mut Frame, input: Rect, focus: bool) -> Rect {
+    let input_box = layout::input_box(input);
+    let border = if focus { theme::FOCUS } else { theme::FAINT };
+    frame.render_widget(Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(border)), input_box);
+    input_box
+}
+
+/// What a click is tested against while «Riel · Órbita» shows a live run full screen (S13): only the input is on
+/// screen, so nothing hidden under the run (the rail, the chat, the right column) takes a click. Any other screen as it is.
+fn live_screen(screen: Screen, panel: Option<&Panel>) -> Screen {
+    match screen {
+        Screen::Panels(p) if layout::is_rail(&p) && panel.is_some_and(|panel| panel.live_test.is_open()) => {
+            Screen::Panels(layout::Panels { hud: Rect::default(), radar: Rect::default(), quota: Rect::default(), detail: Rect::default(), aether: Rect::default(), input: p.input })
+        }
+        other => other,
+    }
 }
 
 /// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.

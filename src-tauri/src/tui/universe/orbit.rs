@@ -3,8 +3,9 @@
 //! under it, the row of words of the planet's ornaments (`/planet`: the name and the heart, both off by default).
 //!
 //! Every root session of the rail is a moon on the ellipse, and how it looks says what its agent does (`Doing`): a
-//! working one is in its brand's colour and goes round, a trail behind it; a resting one is small and dim; one waiting
-//! for the user is amber and beats; one that failed is ruby. The one the cursor stands on wears a halo. They move only
+//! working one is in its brand's colour and goes round, a trail behind it; a resting one is one dim pixel, still; one
+//! waiting for the user is amber with a halo, still; one that failed is ruby, still. The one the cursor stands on wears
+//! a halo. The working ones move only
 //! at the animations' frames (`motion.rs`), which run only while some agent works: with no frame every moon is at its
 //! place of rest, and the screen at rest never wakes for the orbit.
 use super::figure;
@@ -34,19 +35,17 @@ pub(in crate::tui) const ARC: Color = Color::Rgb(56, 117, 144);
 const FRAMES_PER_TICK: u64 = 4;
 /// Ticks a working moon takes to go round: 48 s.
 const TURN_TICKS: f32 = 120.0;
-/// How much slower than a working moon a resting one drifts.
-const DRIFT: f32 = 0.12;
 /// Where the trail of a working moon falls behind it (radians), its nearest pixel first.
 const TRAIL: [f32; 4] = [0.12, 0.2, 0.28, 0.36];
 
 /// What a moon says its agent does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum Doing {
-    /// It rests: a small dim moon that drifts.
+    /// It rests: one dim pixel, still.
     Idle,
     /// It works: a moon in its brand's colour that goes round with a trail.
     Working,
-    /// It waits for the user: amber, it beats.
+    /// It waits for the user: amber with a halo, still.
     Waiting,
     /// It failed: ruby.
     Failed,
@@ -65,20 +64,19 @@ pub(in crate::tui) fn point(angle: f32) -> (usize, usize) {
     ((CX + A * angle.cos()).round() as usize, (CY + B * angle.sin()).round() as usize)
 }
 
-/// Where the moon `index` of `count` is at `tick` (fractional): a working one goes round, a resting one drifts, the
-/// others stay at their place, which spreads the moons evenly round the ellipse.
+/// Where the moon `index` of `count` is at `tick` (fractional): a working one goes round, the others stay at their
+/// place, which spreads the moons evenly round the ellipse.
 fn angle(doing: Doing, index: usize, count: usize, tick: f32) -> f32 {
     let home = index as f32 / count.max(1) as f32 * std::f32::consts::TAU + 0.6;
     let turn = std::f32::consts::TAU / TURN_TICKS;
     match doing {
         Doing::Working => home + tick * turn,
-        Doing::Idle => home + tick * turn * DRIFT,
-        Doing::Waiting | Doing::Failed => home,
+        Doing::Idle | Doing::Waiting | Doing::Failed => home,
     }
 }
 
 /// The box's pixels: the ellipse in `TRACK`, the planet over it (its sparkles left out), then the `moons` at the
-/// animation frame `frame` (`None`: every moon at its place of rest, a waiting one lit); `None` is the night. While a
+/// animation frame `frame` (`None`: every moon at its place of rest); `None` is the night. While a
 /// live run goes on, `steps` (finished, all) lights the stretch of the ellipse of its finished steps in cyan, from the
 /// top round to the right (bandeja-riel-orbita S13).
 pub(in crate::tui) fn pixels(moons: &[Moon], frame: Option<u64>, steps: Option<(usize, usize)>) -> Vec<Vec<Option<Color>>> {
@@ -107,14 +105,11 @@ pub(in crate::tui) fn pixels(moons: &[Moon], frame: Option<u64>, steps: Option<(
         }
     };
     let tick = frame.map_or(0.0, |frame| frame as f32 / FRAMES_PER_TICK as f32);
-    // The beat of a waiting moon: lit for two ticks, dim for two; lit when nothing moves.
-    let lit = frame.is_none_or(|frame| (frame / FRAMES_PER_TICK) % 4 < 2);
     let mut drawn: Vec<(u8, (usize, usize), Color, bool, bool)> = Vec::new();
     for (index, moon) in moons.iter().enumerate() {
         let at = angle(moon.doing, index, moons.len(), tick);
         let colour = match moon.doing {
-            Doing::Waiting if lit => theme::AMBER,
-            Doing::Waiting => theme::mix(theme::AMBER, NIGHT, 0.4),
+            Doing::Waiting => theme::AMBER,
             Doing::Failed => theme::RUBY,
             Doing::Idle => theme::mix(moon.colour, NIGHT, if moon.selected { 0.2 } else { 0.55 }),
             Doing::Working => moon.colour,
@@ -131,7 +126,7 @@ pub(in crate::tui) fn pixels(moons: &[Moon], frame: Option<u64>, steps: Option<(
             Doing::Waiting => 3,
         } + if moon.selected { 4 } else { 0 };
         let small = moon.doing == Doing::Idle && !moon.selected;
-        let halo = moon.selected || (moon.doing == Doing::Waiting && lit);
+        let halo = moon.selected || moon.doing == Doing::Waiting;
         drawn.push((rank, point(at), colour, small, halo));
     }
     // The moons go over the trails: two pixels by two, one for a resting one. Where two cross, the one that needs the

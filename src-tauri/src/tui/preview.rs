@@ -426,6 +426,41 @@ fn running(mut panel: Panel) -> Panel {
     panel
 }
 
+/// `panel` with `/live` open on a run at its fourth step of seven, testing Aether's own screen (bandeja-riel-orbita S13).
+fn live_open(mut panel: Panel) -> Panel {
+    let screen = [
+        " AETHER                                   observador en vivo",
+        "",
+        "  agent-radar",
+        "  ❯ ✻ claude          trabajando",
+        "    ○ codex           espera tu permiso",
+        "",
+        "  ╭──────────────────────────────────────────╮",
+        "  │ Bash  npm test                           │",
+        "  │ ❯ 1. Sí   2. Sí, y no volver a preguntar │",
+        "  ╰──────────────────────────────────────────╯",
+    ]
+    .join("\n");
+    let summary = [
+        "Isolated Aether TUI",
+        "Current: 4/7",
+        "1. [Passed] abrir Aether — launch",
+        "2. [Passed] preguntar «¿cómo va todo?» — type",
+        "3. [Key sent] ir al riel con Tab — key",
+        "4. [Running] abrir la terminal de codex — key",
+        "5. [Pending] responder el permiso — key",
+        "6. [Pending] volver con Ctrl+] — key",
+        "7. [Pending] revisar el resumen de AETHER — capture",
+    ]
+    .join("\n");
+    panel.live_test.show(crate::live_test::Snapshot {
+        summary,
+        screen,
+        url: None,
+    });
+    running(panel)
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -494,6 +529,7 @@ fn write_the_preview_page() {
         ("140×44 · Riel · detalle flotante · Subagentes (1)", rail(|| detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents)]))),
         ("140×44 · Riel · terminal a pantalla completa: una fila de pestañas", rail(|| terminal_scene(140, 44))),
         ("140×44 · Riel · pruebas en vivo: una fila del riel, el arco cian de los pasos hechos", rail(|| scene_with(140, 44, &State::default(), true, running(chat())))),
+        ("140×44 · Riel · /live abierta: los pasos a la izquierda, la pantalla que se prueba de protagonista", rail(|| scene_with(140, 44, &State::default(), true, live_open(chat())))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

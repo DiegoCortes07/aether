@@ -6839,3 +6839,37 @@ fn a_live_run_is_a_row_of_the_rail_with_the_step_it_is_on_and_a_cyan_arc_of_the_
     let idle = draw(false);
     assert!(!screen(&idle).contains("pruebas") && arc(&idle) == 0);
 }
+
+/// bandeja-riel-orbita S13: «al abrirla ocupa toda la pantalla, con los pasos a la izquierda y la pantalla que se prueba
+/// como protagonista. Los subcomandos de `/live` siguen igual». With «Riel · Órbita», `/live` open draws the run over
+/// the whole screen but the input: a row of tabs with the way back, the steps at the left with their marks and a bar of
+/// those done, the screen under test at the right; nothing of the rail or the chat, and a click reaches only the input.
+#[test]
+fn with_the_rail_an_open_live_run_takes_the_whole_screen_with_its_steps_at_the_left_and_its_screen_at_the_right() {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+    panel.live_test.show(crate::live_test::Snapshot {
+        summary: "Isolated Aether TUI\nCurrent: 3/4\n1. [Passed] abrir Aether — launch\n2. [Failed: no vino] preguntar — type\n3. [Running] ir al riel — key\n4. [Pending] volver — key".into(),
+        screen: "AETHER · pantalla de prueba\n> hola".into(),
+        url: None,
+    });
+    interface::set(interface::Interface::Rail);
+    let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    let state = State::default();
+    terminal.draw(|f| render_board_chat(f, &state, None, Board::default().content(), &Picker::default(), Some(&panel))).unwrap();
+    let screen_for_clicks = live_screen(screen_for(Rect::new(0, 0, 140, 44), &state), Some(&panel));
+    interface::set(interface::Interface::Classic);
+    let frame = screen(&terminal);
+    let rows: Vec<&str> = frame.lines().collect();
+    assert!(rows[0].contains("▷ pruebas") && rows[0].trim_end().ends_with("/live close vuelve   ✦ AETHER"), "{frame}");
+    assert!(rows[2].contains("▷ Pruebas en vivo") && rows[3].contains("Isolated Aether TUI") && rows[5].contains("Paso 3 de 4 · corriendo"), "{frame}");
+    assert!(rows[6].trim_start().starts_with(&"━".repeat(18)), "two of four steps done: half the bar: {}", rows[6]);
+    for (row, text) in [(8, "✓ abrir Aether"), (9, "✕ preguntar"), (10, "● ir al riel"), (11, "○ volver")] {
+        assert!(rows[row].trim_start().starts_with(text), "{row}: {}", rows[row]);
+    }
+    assert!(frame.contains("pantalla en vivo") && frame.contains("AETHER · pantalla de prueba"), "{frame}");
+    assert!(!frame.contains("▀▀▀") && !frame.contains("Claude"), "nothing of the rail or the right column: {frame}");
+    assert!(frame.contains('╭') && frame.contains("NORMAL"), "the input stays: {frame}");
+    let Screen::Panels(p) = screen_for_clicks else { panic!() };
+    assert!(p.radar.is_empty() && p.aether.is_empty() && p.quota.is_empty() && !p.input.is_empty(), "{p:?}");
+}
