@@ -6873,3 +6873,28 @@ fn with_the_rail_an_open_live_run_takes_the_whole_screen_with_its_steps_at_the_l
     let Screen::Panels(p) = screen_for_clicks else { panic!() };
     assert!(p.radar.is_empty() && p.aether.is_empty() && p.quota.is_empty() && !p.input.is_empty(), "{p:?}");
 }
+
+/// bandeja-riel-orbita S15, L18 («3, solo en riel»): Aether started thirty minutes after the last look is a return:
+/// with «Riel · Órbita» AETHER's chat says what happened meanwhile, titled «Mientras no estabas»; the classic interface
+/// says nothing.
+#[test]
+fn with_the_rail_a_return_after_ten_minutes_tells_what_happened_and_the_classic_interface_does_not() {
+    for (chosen, told) in [(interface::Interface::Rail, true), (interface::Interface::Classic, false)] {
+        let now = crate::collector::now_ms();
+        away::set_saved(Some(now - 30 * 60_000));
+        let row = crate::away::Row {
+            id: "error:s1".into(), kind: crate::away::RowKind::Red, ts: now - 5 * 60_000, agent: "claude".into(), folder: "web".into(),
+            subject: String::new(), count: None, files: None, turns: None, resolved: false, from_storage: false,
+        };
+        away::answer_next(crate::away::AwayReport { rows: vec![row], more: 0, partial: false });
+        interface::set(chosen);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+        let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+        let mut queue: std::collections::VecDeque<Option<Event>> = [None, None, Some(ctrl_c())].into();
+        run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front().flatten())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        interface::set(interface::Interface::Classic);
+        let frame = screen(&terminal);
+        assert_eq!(frame.contains("Mientras no estabas") && frame.contains("web se detuvo con un error"), told, "{chosen:?}: {frame}");
+    }
+}

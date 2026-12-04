@@ -15,6 +15,7 @@
 //! text, model.rs) is what every other line carries.
 
 mod assistant;
+mod away;
 mod balance;
 mod chat;
 mod clipboard;
@@ -136,6 +137,10 @@ pub(crate) fn run() -> i32 {
     universe::load_saved();
     // The interface chosen last time (bandeja-riel-orbita S7): classic unless the settings file says «riel».
     interface::load_saved();
+    // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
+    if let Ok(root) = root::data_root() {
+        away::install(crate::observer::cli::label(&root));
+    }
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {
@@ -201,6 +206,30 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
             panel.note_finished(who, &project, n.project.as_deref());
         }
     }
+}
+
+/// Tells the chat what happened while the user was away, once the observer answered (`tui::away`, bandeja-riel-orbita
+/// S15): only with «Riel · Órbita», and only when there is something to tell. Who waits now comes from the radar's root
+/// rows waiting for a permission. True when the chat got the message.
+fn say_away(panel: &mut Panel, watch: &mut away::Watch, board: &Board) -> bool {
+    let Some((_, report)) = watch.take() else { return false };
+    if !interface::rail() {
+        return false;
+    }
+    let now = crate::collector::now_ms();
+    let waiting: Vec<away::Waiting> = board
+        .rows
+        .iter()
+        .filter(|row| row.depth == 0 && row.state == "waiting-permission")
+        .map(|row| away::Waiting {
+            who: theme::display_name(&row.agent, row.source.as_deref()).to_owned(),
+            folder: row.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default(),
+            since: now.saturating_sub(row.age_ms),
+        })
+        .collect();
+    let Some(body) = away::message(&report, &waiting, now, |agent| theme::display_name(agent, None).to_owned()) else { return false };
+    panel.note_away(body);
+    true
 }
 
 /// The chat of the AETHER panel: the real assembly over the shared data root, or the fixed reason it is not there
@@ -1940,6 +1969,8 @@ where
     // their detach: Aether waits for them only when it quits.
     let mut attached: Option<terminal_view::Attached> = None;
     let mut leaving: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // The user's looks at the screen, for «Mientras no estabas» (bandeja-riel-orbita S15).
+    let mut watch = away::Watch::start(crate::collector::now_ms());
     // When the HUD and the radar were last brought up to date: an attached pane makes the loop wake more often than that.
     let mut last_tick = std::time::Instant::now();
     // When the user's own commands were last read for the `/` preview (terminal-manager S14).
@@ -2046,6 +2077,15 @@ where
                 }
             }
         };
+        // Every key, click, paste or focus regained is a look at the screen; the focus lost is the user leaving
+        // (bandeja-riel-orbita S15). A mouse that only moves is not a look.
+        match &event {
+            Some(Event::FocusLost) => watch.leave(crate::collector::now_ms()),
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Release => {}
+            Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
+            Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => watch.look(crate::collector::now_ms()),
+            _ => {}
+        }
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
         // from the pane anyway (`terminal_view::input` sends nothing for it).
@@ -2226,8 +2266,9 @@ where
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     say_finished(panel, board.take_finished());
+                    let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
-                    chat = panel.animate() || polled;
+                    chat = panel.animate() || polled || told;
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
@@ -2733,6 +2774,7 @@ where
         }
         match action {
             Action::Quit => {
+                watch.leave(crate::collector::now_ms());
                 if let Some(panel) = panel.as_mut() {
                     panel.shutdown(chat::QUIT_WAIT);
                 }

@@ -461,6 +461,31 @@ fn live_open(mut panel: Panel) -> Panel {
     running(panel)
 }
 
+/// `panel` with «Mientras no estabas» told (bandeja-riel-orbita S15): an error, a loop, who waits now, two finished turns.
+fn away_told(mut panel: Panel) -> Panel {
+    let now = crate::collector::now_ms();
+    let row = |id: &str, kind, agent: &str, folder: &str, count, files, turns| crate::away::Row {
+        id: id.into(), kind, ts: now, agent: agent.into(), folder: folder.into(), subject: String::new(), count, files, turns,
+        resolved: false, from_storage: false,
+    };
+    use crate::away::RowKind::{Finished, Red};
+    let report = crate::away::AwayReport {
+        rows: vec![
+            row("error:s1", Red, "codex", "api", None, None, None),
+            row("loop:s2", Red, "claude", "web", Some(4), None, None),
+            row("finished:s3:1", Finished, "claude", "agent-radar", None, Some(6), Some(3)),
+            row("finished:s4:1", Finished, "opencode", "docs", None, Some(1), Some(1)),
+        ],
+        more: 0,
+        partial: false,
+    };
+    let waiting = [super::away::Waiting { who: "claude".into(), folder: "agent-radar".into(), since: now - 3 * 60_000 }];
+    if let Some(body) = super::away::message(&report, &waiting, now, |agent| super::theme::display_name(agent, None).to_owned()) {
+        panel.note_away(body);
+    }
+    panel
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -530,6 +555,7 @@ fn write_the_preview_page() {
         ("140×44 · Riel · terminal a pantalla completa: una fila de pestañas", rail(|| terminal_scene(140, 44))),
         ("140×44 · Riel · pruebas en vivo: una fila del riel, el arco cian de los pasos hechos", rail(|| scene_with(140, 44, &State::default(), true, running(chat())))),
         ("140×44 · Riel · /live abierta: los pasos a la izquierda, la pantalla que se prueba de protagonista", rail(|| scene_with(140, 44, &State::default(), true, live_open(chat())))),
+        ("140×44 · Riel · «Mientras no estabas»: lo que falló, quién te espera y lo que terminó", rail(|| scene_with(140, 44, &State::default(), true, away_told(chat())))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

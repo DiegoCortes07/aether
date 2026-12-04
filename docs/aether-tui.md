@@ -4005,3 +4005,46 @@ Nothing of the rail, the chat or the right column is drawn, and a click reaches 
 **What stays the same.** `/live` and its subcommands are unchanged, and they are still typed in the input. The row is
 not one of the rail's sessions: the keys and clicks do not reach it, and nothing opens from it. The row only shows when
 the rail has a row free under its sessions.
+
+## Riel · Órbita: «Mientras no estabas» (`odd/tasks/bandeja-riel-orbita.md` T10; S15)
+
+When you come back after 10 minutes or more, AETHER's chat says what happened meanwhile. It is one message titled
+«Mientras no estabas», at the bottom of the chat. It is only shown with «Riel · Órbita», and only when there is
+something to tell: there is no greeting and no empty message. The message stays on screen: it is never sent to the
+model and never stored with the conversation.
+
+**Since when.** The last look is the last key, click or paste. When the terminal reports focus, the moment it lost the
+focus also counts as a last look. Mouse moves alone do not count.
+
+The last look is saved in `tui-settings.json` (`last_look`, epoch ms). It is saved at most once a minute while you work,
+and at once when the focus is lost and when Aether quits, so the time with Aether closed counts too. The TUI asks for
+the focus reports together with the mouse (`EnableFocusChange`) and turns them off with it.
+
+**When it is said.** You come back when the focus returns, on the first input after the gap, or when Aether starts. The
+very first start has no last look, so nothing is said.
+
+**What it says.** The worst comes first, and at most five rows come from the observer; past that, «y N más».
+- `✕ <agent> · <folder> se detuvo con un error`: a root session stopped with an error (an `error` event, such as Claude
+  Code's `StopFailure`).
+- `✕ <agent> · <folder> repitió N veces un comando que falla`: the monitor's loop of failures.
+- `✕ <agent> tiene la cuota casi agotada`: a quota window at 90 % or more.
+- `◆ <agent> · <folder> te espera hace N min`: who waits for your permission right now, from the radar's root rows.
+- `✓ <agent> · <folder> terminó · N archivos · N turnos`: a root turn that changed files or ran a minute or more, the
+  same rule as the finished-turn toast. The counts come from the stored session, and a count of zero is left out.
+
+**Where the data comes from.** The observer, the process that runs while the TUI is closed, now keeps the log of what
+happened (`away::AwayLog`). Its `Monitor` feeds the log the loops. The monitor runs without a ticker, so it reports no
+blocks and no stalls: who waits now is the radar's to say.
+
+The TUI asks with the read-only request `Away { since }` and gets back `Away { report }` (`away::report`: rows, how
+many more, and whether part of the time nobody watched). Sessions closed while no observer was running come back from
+the database, as `away::away_summary` already did. The request runs on a thread of its own, with 500 ms to answer.
+
+An older observer does not know the request, and an observer without the log answers an error. In both cases the TUI
+says nothing, never «nada pasó».
+
+**Not counted.** Blocks the observer remembered: they are either still waiting, and then the radar tells them, or no
+longer need you. Also left out is the old summary's line about what some agents cannot report: it is noise.
+
+**Deviation from the prototype.** The prototype's briefing colours its marks. Here the message is a chat output like
+`/help`'s, and its marks `✕ ◆ ✓` take no colour of their own.

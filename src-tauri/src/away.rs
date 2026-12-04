@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::model::AgentEvent;
+use crate::model::{AgentEvent, Kind};
 use crate::monitor::{Alert, AlertKind, AlertState};
-use crate::notify::{coverage, folder_name, quota_notices, Coverage, Support, TurnTracker};
+use crate::notify::{coverage, folder_name, quota_notices, Coverage, Support, TurnTracker, FRESH_MS};
 use crate::persistence::{Memory, SessionRecord};
 use crate::usage::PlanUsage;
 
@@ -18,7 +18,7 @@ pub const MAX_ROWS: usize = 5;
 pub const MAX_LOG: usize = 200;
 
 /// Worst first: the declaration order is the display order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RowKind { Red, Blocked, Finished }
 
@@ -36,7 +36,7 @@ pub struct Entry {
     pub resolved: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
     pub id: String,
@@ -180,8 +180,27 @@ pub fn away_summary(
 /// The summary for the window right now, composed from the last look, the log and what is stored.
 /// Without a database there is no last look to compare with, so there is nothing to summarise.
 pub fn current(memory: Option<&Memory>, log: &AwayLog, now: u64) -> AwaySummary {
+    since_look(memory, log, memory.and_then(Memory::last_seen), now)
+}
+
+/// What the observer answers a client that asks what happened since its user last looked (`since`): the rows of
+/// the summary, how many more there were, and whether part of that time nobody watched (`partial`). The words are
+/// the client's (bandeja-riel-orbita S15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwayReport {
+    pub rows: Vec<Row>,
+    pub more: usize,
+    pub partial: bool,
+}
+
+/// The report since `since`, from the log and what `memory` stored.
+pub fn report(memory: Option<&Memory>, log: &AwayLog, since: u64, now: u64) -> AwayReport {
+    let summary = since_look(memory, log, Some(since), now);
+    AwayReport { rows: summary.rows, more: summary.more, partial: summary.partial }
+}
+
+fn since_look(memory: Option<&Memory>, log: &AwayLog, since: Option<u64>, now: u64) -> AwaySummary {
     let observed_from = log.started_ms();
-    let since = memory.and_then(Memory::last_seen);
     let entries = log.entries();
     let (sessions, closed) = match memory {
         Some(m) => {
@@ -254,9 +273,33 @@ impl AwayLog {
         }
     }
 
-    /// A finished turn worth looking at, by the same rule as the toast.
+    /// A finished turn worth looking at, by the same rule as the toast; and a root session that stopped with an error
+    /// (`error:<session>`, its latest error as the subject).
     pub fn on_event(&self, e: &AgentEvent, now_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
+        let root = e.actor.is_none() && e.actor_id.is_none() && e.parent_session_id.is_none();
+        if e.kind == Kind::Error && root && now_ms.saturating_sub(e.ts) <= FRESH_MS {
+            let id = format!("error:{}", e.session_id);
+            let subject = e.detail.clone().unwrap_or_default();
+            match inner.entries.iter_mut().find(|entry| entry.id == id) {
+                Some(entry) => {
+                    entry.ts = e.ts;
+                    entry.subject = subject;
+                }
+                None => inner.push(Entry {
+                    id,
+                    kind: RowKind::Red,
+                    ts: e.ts,
+                    agent: crate::notify::agent_key(e.agent).into(),
+                    project: e.project.clone(),
+                    subject,
+                    count: None,
+                    session: Some(e.session_id.clone()),
+                    resolved: false,
+                }),
+            }
+            return;
+        }
         let Some(notice) = inner.tracker.observe(e, now_ms) else { return };
         inner.push(Entry {
             id: notice.id,

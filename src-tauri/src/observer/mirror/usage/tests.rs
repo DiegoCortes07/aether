@@ -43,7 +43,7 @@ impl Fixture {
         impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| serve(&self.label, Duration::from_secs(3), &self.events, &self.usage,
-                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap(), feed: self.feed.lock().unwrap().clone() }, &self.stop));
+                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap(), feed: self.feed.lock().unwrap().clone(), away: None }, &self.stop));
             let _stop = StopOnDrop(&self.stop);
             let started = Instant::now();
             while query(&self.label, Query::Status, Duration::from_secs(2)).is_err() {

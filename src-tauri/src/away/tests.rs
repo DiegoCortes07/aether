@@ -437,3 +437,44 @@ fn an_agent_that_cannot_detect_loops_is_listed_just_like_one_not_yet_measured() 
     let s = away_summary(Some(T0), T0 + MIN, 0, &[], &[], &[], &cov);
     assert_eq!(s.not_observed, vec![NotObserved { what: "loops", agents: vec![cov[0].label, cov[1].label] }]);
 }
+
+/// bandeja-riel-orbita S15, L18 («1, si»): a session that stopped with an error is told, worst first, once per session
+/// with its latest error; a sub-agent's error and replayed history are not.
+#[test]
+fn a_root_session_that_stops_with_an_error_is_one_red_row_with_its_latest_error() {
+    let log = AwayLog::new(T0);
+    let mut first = ev("s1", T0 + MIN, Kind::Error);
+    first.detail = Some("API Error: 529 overloaded".into());
+    log.on_event(&first, T0 + MIN);
+    let mut again = ev("s1", T0 + 2 * MIN, Kind::Error);
+    again.detail = Some("API Error: 500".into());
+    log.on_event(&again, T0 + 2 * MIN);
+    let got = log.entries();
+    assert_eq!(got.len(), 1, "one row per session: {got:?}");
+    let e = &got[0];
+    assert_eq!((e.id.as_str(), e.kind, e.ts, e.session.as_deref(), e.subject.as_str()), ("error:s1", RowKind::Red, T0 + 2 * MIN, Some("s1"), "API Error: 500"));
+
+    let mut sub = ev("s2", T0 + MIN, Kind::Error);
+    sub.parent_session_id = Some("s1".into());
+    log.on_event(&sub, T0 + MIN);
+    let mut agent = ev("s3", T0 + MIN, Kind::Error);
+    agent.actor_id = Some("a1".into());
+    log.on_event(&agent, T0 + MIN);
+    log.on_event(&ev("s4", 1_000, Kind::Error), T0 + 20 * MIN);
+    assert_eq!(log.entries().len(), 1, "a sub-agent's error and replayed history are not news");
+}
+
+/// bandeja-riel-orbita S15: what the observer answers a client that asks since when the user last looked: the rows of
+/// the summary, how many more and whether part of the time was not watched; nothing to say says nothing.
+#[test]
+fn the_report_for_a_client_is_the_summary_since_the_given_look() {
+    let log = AwayLog::new(T0);
+    log.on_event(&ev("s1", T0 + 2 * MIN, Kind::Error), T0 + 2 * MIN);
+    finish_a_turn(&log, "s2", T0 + 20 * MIN);
+    let r = report(None, &log, T0 + MIN, T0 + 30 * MIN);
+    assert_eq!(r.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["error:s1".to_string(), format!("finished:s2:{}", T0 + 20 * MIN)]);
+    assert_eq!((r.more, r.partial), (0, false));
+    assert!(report(None, &log, T0 + 25 * MIN, T0 + 30 * MIN).rows.is_empty(), "nothing after the look");
+    let wire = serde_json::to_string(&r).unwrap();
+    assert_eq!(serde_json::from_str::<AwayReport>(&wire).unwrap(), r, "it crosses the pipe whole");
+}

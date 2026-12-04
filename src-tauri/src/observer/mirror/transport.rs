@@ -4,7 +4,7 @@
 //! with `Mirror::retry_delay_ms`.
 //!
 //! Read-only by construction: the generic exchange is private and the only public entry points
-//! are `poll_once` (always `EventsAfter`) and `query` (`Query` has only Status and Usage), so
+//! are `poll_once` (always `EventsAfter`) and `query` (`Query` has only Status, Usage and Away), so
 //! nothing in this module can send `Stop`; the mirror must not stop the observer.
 //!
 //! Time bound, with `T` = `timeout`: connect waits at most `T` (busy pipe). After that the whole
@@ -55,11 +55,11 @@ pub(crate) enum PollResult {
 
 /// The read-only requests besides the mirror's own `EventsAfter`. Deliberately has no stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Query { Status, Usage }
+pub(crate) enum Query { Status, Usage, Away { since: u64 } }
 
 impl Query {
     fn request(self) -> Request {
-        match self { Query::Status => Request::Status {}, Query::Usage => Request::Usage {} }
+        match self { Query::Status => Request::Status {}, Query::Usage => Request::Usage {}, Query::Away { since } => Request::Away { since } }
     }
 }
 
@@ -107,7 +107,7 @@ fn exchange(label: &str, request: &Request, timeout: Duration) -> Result<Respons
     session.read().map_err(|_| TransportError::Broken)
 }
 
-/// One read-only query (Status or Usage) over a fresh connection; same bounds as `poll_once`.
+/// One read-only query (Status, Usage or Away) over a fresh connection; same bounds as `poll_once`.
 pub(crate) fn query(label: &str, query: Query, timeout: Duration) -> Result<Response, TransportError> {
     exchange(label, &query.request(), timeout)
 }

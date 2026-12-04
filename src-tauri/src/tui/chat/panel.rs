@@ -1785,6 +1785,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.take();
     }
 
+    /// What happened while the user was away (`tui::away`, bandeja-riel-orbita S15): one message at the bottom of the
+    /// log, titled «Mientras no estabas». Never sent to the model nor stored with the conversation.
+    pub(in crate::tui) fn note_away(&mut self, body: String) {
+        self.print(("Mientras no estabas".to_owned(), body));
+    }
+
     /// The queue waits for the answer to a question, not for a turn (S14).
     pub(in crate::tui) fn queue_paused(&self) -> bool {
         self.turn.is_none() && !self.queue.is_empty() && self.question_waits()

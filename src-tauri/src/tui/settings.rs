@@ -81,6 +81,24 @@ pub(super) fn save_interface(name: &str) -> io::Result<()> {
     .map(drop)
 }
 
+/// The key of the user's last look at the screen (`tui::away`, bandeja-riel-orbita S15): epoch ms, `{"last_look": 1800000000000}`.
+const LAST_LOOK: &str = "last_look";
+
+/// The last look saved; `None` when there is no file, no root, no such key, or it is not a whole number.
+pub(super) fn saved_last_look() -> Option<u64> {
+    let root = root()?;
+    read(&root.join(FILE)).get(LAST_LOOK).and_then(Value::as_u64)
+}
+
+/// Saves `ms` as the last look, keeping every other key of the file. Fails, changing nothing, when there is no data
+/// root or the file cannot be written.
+pub(super) fn save_last_look(ms: u64) -> io::Result<()> {
+    update(|settings| {
+        settings.insert(LAST_LOOK.to_owned(), Value::from(ms));
+    })
+    .map(drop)
+}
+
 /// The key of the planet's ornaments (planet-ornaments, `universe::Ornaments`): `{"planet": {"heart": true, "name": true}}`.
 const PLANET: &str = "planet";
 
