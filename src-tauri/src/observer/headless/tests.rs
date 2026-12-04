@@ -345,3 +345,20 @@ fn feed_sources_keep_what_they_filtered_while_a_file_is_unchanged() {
     write("chau");
     assert_eq!(sources.reader(Source::Claude).read(session, None, None, 16_384).unwrap(), first);
 }
+
+/// odd/tasks/observer-idle-load.md S2-S3: the observer's feed lists Pi through a feed-scoped store, which reuses one
+/// walk of the session tree for a few seconds instead of walking it and reading every header on each listing page.
+#[test]
+fn feed_sources_list_pi_from_a_recent_walk() {
+    use crate::agent_feed::schedule::{SessionLister, Source};
+    let base = temp();
+    let cfg = config(&base, true);
+    let session = |id: &str| std::fs::write(cfg.roots.pi[0].join(format!("{id}.jsonl")), format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+    session("first-session");
+    let sources = feed_sources(&cfg.roots);
+    let ids = || sources.list(Source::Pi, None, 50).unwrap()["sessions"].as_array().unwrap().iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(ids(), ["first-session"]);
+    session("second-session");
+    assert_eq!(ids(), ["first-session"], "the walk made for the first page still answers");
+}

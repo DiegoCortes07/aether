@@ -136,12 +136,15 @@ fn fill(store: &TranscriptStore, reader: &mut BufReader<fs::File>, size: u64,
 
 pub(super) fn read(store: &TranscriptStore, id: &str, cursor: Option<Cursor>, page_chars: usize) -> Result<Page, String> {
     if !safe_id(id) || page_chars == 0 || page_chars > MAX_PAGE { return Err("invalid session id or page size".into()); }
-    // Re-resolve the source every call: cache entries grant no path or duplicate-id authority.
-    let mut found = None;
-    for path in store.files()? {
-        if header(&path).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).as_deref() == Some(id) {
-            if found.is_some() { return Err("duplicate session id".into()); }
-            found = Some(path.canonicalize().map_err(|e| e.to_string())?);
+    // Re-resolve the source every call: cache entries grant no path or duplicate-id authority. A feed-scoped store
+    // resolves through its recent walk and checks that path again (`walked_path`); anything else walks the tree.
+    let mut found = store.walked_path(id);
+    if found.is_none() {
+        for path in store.files()? {
+            if header(&path).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).as_deref() == Some(id) {
+                if found.is_some() { return Err("duplicate session id".into()); }
+                found = Some(path.canonicalize().map_err(|e| e.to_string())?);
+            }
         }
     }
     let path = found.ok_or("session not found")?;

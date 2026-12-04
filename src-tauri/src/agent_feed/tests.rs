@@ -823,3 +823,35 @@ fn agent_feed_over_a_feed_scoped_store_writes_exactly_what_the_plain_store_write
     assert!(rows(&plain_memory).len() > 300, "every pair and the late one were fed");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// odd/tasks/observer-idle-load.md S2-S3: the feed's own Pi store (`feed_scoped`) reuses its walk and kept headers,
+/// and the feed writes exactly the same outcomes, cursors and rows as over a store that walks the tree on every call,
+/// including when the session grows between two passes.
+#[test]
+fn agent_feed_over_a_feed_scoped_pi_store_writes_exactly_what_the_plain_store_writes() {
+    let (root, plain) = pi_system_store(300);
+    let feed = std::sync::Arc::new(crate::pi_transcript::TranscriptStore::new(vec![root.join("sessions")]).feed_scoped());
+    let (plain_reader, feed_reader) = (pi::PiSource::new(plain), pi::PiSource::new(feed));
+    let (plain_memory, feed_memory) = (Memory::open_in_memory().unwrap(), Memory::open_in_memory().unwrap());
+    let path = root.join("sessions").join(format!("{PI_SYSTEM_SESSION}.jsonl"));
+    for run in 0..60 {
+        let expected = pi_feed(&plain_memory, &plain_reader, 2);
+        let got = pi_feed(&feed_memory, &feed_reader, 2);
+        assert_eq!(got, expected, "run {run}");
+        assert_eq!(pi_cursor(&feed_memory), pi_cursor(&plain_memory), "run {run}");
+        if run == 3 {
+            // The session grows between two passes: both stores see the appended lines.
+            let late = [
+                json!({"type":"message","id":"la","message":{"role":"assistant","content":[{"type":"toolCall","id":"late","name":"bash","arguments":{"command":"echo late"}}]}}),
+                json!({"type":"message","id":"lr","message":{"role":"toolResult","toolCallId":"late","toolName":"bash","isError":true,"content":[{"type":"text","text":"error: late"}]}}),
+            ];
+            let grown = format!("{}{}\n{}\n", std::fs::read_to_string(&path).unwrap(), late[0], late[1]);
+            std::fs::write(&path, grown).unwrap();
+        }
+        if expected.coverage == Coverage::Complete && run > 3 { break; }
+    }
+    assert_eq!(pi_feed(&plain_memory, &plain_reader, 2).coverage, Coverage::Complete, "the fixture was fed to the end");
+    assert_eq!(rows(&feed_memory), rows(&plain_memory));
+    assert_eq!(rows(&plain_memory).len(), 302, "tc1, 300 extra pairs and the late one, one row each");
+    std::fs::remove_dir_all(root).unwrap();
+}
