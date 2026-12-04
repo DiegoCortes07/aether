@@ -4,8 +4,8 @@ use crate::model::{Agent, Kind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const T0: u64 = 1_000_000;
-const PROJECT: &str = "C:\\Users\\diego\\secret\\proj";
-const PLAIN: &str = "C:\\Users\\diego\\secret\\plain";
+const PROJECT: &str = "C:\\Users\\dev\\secret\\proj";
+const PLAIN: &str = "C:\\Users\\dev\\secret\\plain";
 const PASSED_3: &str = "Terminó · la verificación pasó (3 tests).";
 const UNVERIFIED: &str = "Terminó · sin verificar.";
 
@@ -123,7 +123,7 @@ fn the_verdict_toast_keeps_the_title_rules_and_the_folded_suffix() {
     assert_eq!(toast.title, format!("Codex - {}", &long[..40]));
     let toast = toast_for(NoticeKind::Finished, "gemini", None, Some(passed()));
     assert_eq!((toast.title.as_str(), toast.body.as_str()), ("Agente", PASSED_3));
-    let toast = toast_for(NoticeKind::Finished, "claude", Some("C:\\Users\\diego\\secret\\proj\\"), Some(Verdict::TimedOut));
+    let toast = toast_for(NoticeKind::Finished, "claude", Some("C:\\Users\\dev\\secret\\proj\\"), Some(Verdict::TimedOut));
     assert_eq!(toast.title, "Claude Code - proj");
 
     // "(+N más)" still follows the verdict phrase

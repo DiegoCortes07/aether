@@ -7,7 +7,7 @@ use crate::usage::UsageWindow;
 
 const T0: u64 = 10_000_000;
 const MIN: u64 = 60_000;
-const PROJECT: &str = "C:\\Users\\diego\\secret\\proj";
+const PROJECT: &str = "C:\\Users\\dev\\secret\\proj";
 
 fn entry(id: &str, kind: RowKind, ts: u64) -> Entry {
     Entry { id: id.into(), kind, ts, agent: "claude".into(), project: Some(PROJECT.into()), subject: String::new(), count: None, session: None, resolved: false }

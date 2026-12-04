@@ -337,7 +337,7 @@ mod tests {
         "│                                            │",
         "│   /help for help, /status for your setup   │",
         "│                                            │",
-        "│   cwd: C:\\Users\\diego\\Aether-worktrees\\x   │",
+        "│   cwd: C:\\Users\\dev\\Aether-worktrees\\x   │",
         "╰────────────────────────────────────────────╯",
         "",
         "╭────────────────────────────────────────────╮",
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn a_dialog_at_the_top_of_a_mostly_blank_screen_is_still_a_question() {
         let pad = |rows: &[&str]| { let mut all = lines(rows); all.resize(30, String::new()); all };
-        let trust = pad(&["Do you trust the files in this folder?", "", "C:\\Users\\diego\\x", "", "Claude Code may read files in this folder.", "",
+        let trust = pad(&["Do you trust the files in this folder?", "", "C:\\Users\\dev\\x", "", "Claude Code may read files in this folder.", "",
             "❯ 1. Yes, proceed", "  2. No, exit", "", "Enter to confirm · Esc to exit"]);
         let codex = pad(&["✨ Update available! 0.169.1 -> 0.170.0", "", "› 1. Update now (runs `npm install -g @openai/codex`)", "  2. Skip", "  3. Skip until next version", "", "Press enter to continue"]);
         for (program, screen) in [("claude", &trust), ("codex", &codex)] {

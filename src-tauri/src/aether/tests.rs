@@ -5973,7 +5973,7 @@ fn mediation_accepts_empty_task_placeholder_with_instruction_and_rejects_non_emp
     let mut empty = Call {
         tool: "dispatch_mission".into(),
         args: serde_json::json!({
-            "repo": r"C:\Users\diego\Aether",
+            "repo": r"C:\Users\dev\Aether",
             "program": "gentle-shell",
             "task": "",
             "instruction": { "objective": "Implementar capacidad de merge en Aether." }
@@ -5985,7 +5985,7 @@ fn mediation_accepts_empty_task_placeholder_with_instruction_and_rejects_non_emp
     let mut conflict = Call {
         tool: "dispatch_mission".into(),
         args: serde_json::json!({
-            "repo": r"C:\Users\diego\Aether",
+            "repo": r"C:\Users\dev\Aether",
             "task": "otra tarea",
             "instruction": { "objective": "Implementar capacidad de merge en Aether." }
         }),

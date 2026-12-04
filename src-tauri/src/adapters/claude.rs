@@ -237,7 +237,7 @@ mod tests {
     fn base(event: &str) -> Value {
         json!({
             "session_id": "sess-1",
-            "cwd": "C:\\Users\\diego\\agent-radar",
+            "cwd": "C:\\Users\\dev\\agent-radar",
             "hook_event_name": event,
         })
     }
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(e.session_id, "sess-1");
         assert_eq!(e.tool.as_deref(), Some("Bash"));
         assert_eq!(e.detail.as_deref(), Some("cargo test"));
-        assert_eq!(e.project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+        assert_eq!(e.project.as_deref(), Some("C:\\Users\\dev\\agent-radar"));
         assert_eq!(e.ts, 1000);
         assert_eq!(e.status, Some(Status::Pending));
     }

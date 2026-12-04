@@ -1,7 +1,7 @@
 npm verbose cli C:\nvm4w\nodejs\node.exe C:\nvm4w\nodejs\node_modules\npm\bin\npm-cli.js
 npm info using npm@11.6.2
 npm info using node@v24.12.0
-npm silly config load:file:C:\Users\diego\AppData\Local\nvm\v24.12.0\node_modules\npm\npmrc
+npm silly config load:file:C:\Users\dev\AppData\Local\nvm\v24.12.0\node_modules\npm\npmrc
 npm silly config load:file:<SCRATCH>\npm-fixture\.npmrc
 npm silly config load:file:<SCRATCH>\user-npmrc
 npm silly config load:file:<SCRATCH>\global-npmrc

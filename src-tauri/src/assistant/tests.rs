@@ -101,7 +101,7 @@ fn credentials_are_masked_and_ordinary_text_survives() {
         }
     }
     assert!(redact("-----BEGIN RSA PRIVATE KEY-----\nxx\n-----END RSA PRIVATE KEY-----\nafter").ends_with("after"));
-    for plain in ["Fixed the parser in src/model.rs line 42", "https://example.com/docs/page", "running cargo test --lib", "C:\\Users\\diego\\agent-radar\\src", "a 2026-11-02T10:00:00Z event"] {
+    for plain in ["Fixed the parser in src/model.rs line 42", "https://example.com/docs/page", "running cargo test --lib", "C:\\Users\\dev\\agent-radar\\src", "a 2026-11-02T10:00:00Z event"] {
         assert_eq!(redact(plain), plain);
     }
 }

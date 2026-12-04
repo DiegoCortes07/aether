@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn a_reply_that_holds_two_envelopes_is_read_as_its_first_one() {
         let twice = concat!(
-            r#"{"calls":[{"args":{"fetch":false,"folder":"C:\\Users\\diego\\Aether"},"tool":"git_status"},{"args":{"folder":"C:\\Users\\diego\\Aether","pattern":"deepseek"},"tool":"search"}],"say":"Voy a revisar el estado del repositorio."}"#,
+            r#"{"calls":[{"args":{"fetch":false,"folder":"C:\\Users\\dev\\Aether"},"tool":"git_status"},{"args":{"folder":"C:\\Users\\dev\\Aether","pattern":"deepseek"},"tool":"search"}],"say":"Voy a revisar el estado del repositorio."}"#,
             "\n\n",
             r#"{"say":"Voy a revisar el estado del repositorio y localizar el código.","calls":[{"tool":"git_status","args":{"fetch":false}}]}"#,
         );

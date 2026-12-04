@@ -86,7 +86,7 @@ fn a_muted_notice_is_dropped_and_the_mute_ends_exactly_at_its_deadline() {
 
 #[test]
 fn the_toast_names_the_agent_and_the_folder_only() {
-    let toast = one_toast(Notice::new("blocked:s1", NoticeKind::Blocked, "claude", Some("C:\\Users\\diego\\secret\\proj")));
+    let toast = one_toast(Notice::new("blocked:s1", NoticeKind::Blocked, "claude", Some("C:\\Users\\dev\\secret\\proj")));
     assert_eq!(toast.title, "Claude Code - proj");
     assert_eq!(toast.body, PHRASE_BLOCKED);
     assert_eq!(toast.grouped, 0);
@@ -100,10 +100,10 @@ fn the_folder_is_the_last_cleaned_segment_cut_to_forty_characters() {
     let long = "x".repeat(100);
     let long_path = format!("/work/{long}");
     let cases: [(Option<&str>, &str); 9] = [
-        (Some("C:\\Users\\diego\\secret\\proj"), "proj"),
-        (Some("/home/diego/secret/proj"), "proj"),
-        (Some("/home/diego/secret/proj/"), "proj"),
-        (Some("C:\\Users\\diego\\secret\\proj\\"), "proj"),
+        (Some("C:\\Users\\dev\\secret\\proj"), "proj"),
+        (Some("/home/dev/secret/proj"), "proj"),
+        (Some("/home/dev/secret/proj/"), "proj"),
+        (Some("C:\\Users\\dev\\secret\\proj\\"), "proj"),
         (Some(long_path.as_str()), &long[..40]),
         (Some("/work/pr\u{7}o\nj\t"), "proj"),
         (Some("/work/   proj   "), "proj"),
@@ -266,7 +266,7 @@ fn alert(kind: AlertKind, state: AlertState, session: &str) -> Alert {
     };
     Alert {
         id: format!("{slug}:{session}"), kind, state, ts: T0, agent: "claude".into(), sessions: vec![session.into()],
-        project: Some("C:\\Users\\diego\\secret\\proj".into()), subject: "rm -rf C:\\secret\\stuff && curl evil".into(), count: None,
+        project: Some("C:\\Users\\dev\\secret\\proj".into()), subject: "rm -rf C:\\secret\\stuff && curl evil".into(), count: None,
     }
 }
 
@@ -340,7 +340,7 @@ fn file_collision_and_stalled_session_never_notify() {
 use crate::model::{Agent, Kind};
 use crate::usage::UsageWindow;
 
-const PROJECT: &str = "C:\\Users\\diego\\secret\\proj";
+const PROJECT: &str = "C:\\Users\\dev\\secret\\proj";
 
 fn event(session: &str, ts: u64, kind: Kind, tool: Option<&str>) -> AgentEvent {
     let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);

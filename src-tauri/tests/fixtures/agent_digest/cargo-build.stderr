@@ -261,7 +261,7 @@
    Compiling ureq v2.12.1
    Compiling tauri v2.12.5
    Compiling tauri-macros v2.7.4
-   Compiling agent-radar v0.1.0 (C:\Users\diego\agent-radar-worktrees\aether-superagent\src-tauri)
+   Compiling agent-radar v0.1.0 (C:\Users\dev\agent-radar-worktrees\aether-superagent\src-tauri)
    Compiling tao v0.37.2
    Compiling webview2-com v0.39.1
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 41s

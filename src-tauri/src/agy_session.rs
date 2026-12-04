@@ -744,7 +744,7 @@ mod tests {
             "source": "MODEL",
             "type": "GENERIC",
             "status": "DONE",
-            "content": "Created At: 2026-11-02T23:49:35-03:00\nCompleted At: 2026-11-02T23:49:37-03:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"child-uuid\",\n  \"logAbsoluteUri\":  \"file:///C:/Users/diego/.gemini/antigravity-cli/brain/child-uuid/.system_generated/logs/transcript.jsonl\",\n  \"workspaceUris\":  [\n    \"file:///C:/Users/diego/agent-radar\"\n  ]\n}\nThe subagent will send you a message when it has completed its task."
+            "content": "Created At: 2026-11-02T23:49:35-03:00\nCompleted At: 2026-11-02T23:49:37-03:00\nCreated the following subagent:\n{\n  \"conversationId\":  \"child-uuid\",\n  \"logAbsoluteUri\":  \"file:///C:/Users/dev/.gemini/antigravity-cli/brain/child-uuid/.system_generated/logs/transcript.jsonl\",\n  \"workspaceUris\":  [\n    \"file:///C:/Users/dev/agent-radar\"\n  ]\n}\nThe subagent will send you a message when it has completed its task."
         }).to_string();
         let creation = parent.parse_line(&created, 12, true);
         assert_eq!(creation.len(), 1);
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(meta.parent_session_id, "agy:parent-uuid");
         assert_eq!(meta.actor, "Codebase Researcher");
         assert_eq!(meta.model.as_deref(), Some("flash"));
-        assert_eq!(meta.project.as_deref(), Some("C:/Users/diego/agent-radar"));
+        assert_eq!(meta.project.as_deref(), Some("C:/Users/dev/agent-radar"));
 
         // Child starts with step_index 0 SYSTEM_MESSAGE carrying sender=parent-uuid.
         let mut child = AgyParser::new("child-uuid");
@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(update.actor.as_deref(), Some("Codebase Researcher"));
         assert_eq!(update.actor_id.as_deref(), Some("child-uuid"));
         assert_eq!(update.model.as_deref(), Some("flash"));
-        assert_eq!(update.project.as_deref(), Some("C:/Users/diego/agent-radar"));
+        assert_eq!(update.project.as_deref(), Some("C:/Users/dev/agent-radar"));
         assert_eq!(update.text.as_deref(), Some("Find files"), "the spawn brief rides on the metadata update (capture on)");
     }
 
@@ -820,7 +820,7 @@ mod tests {
     #[test]
     fn agy_parser_extracts_model_effort_from_user_settings_and_defaults() {
         let mut p = AgyParser::new("conv-model");
-        p.set_defaults(Some("C:\\Users\\diego\\agent-radar"), Some("Claude Sonnet 4.6 (Medium)"));
+        p.set_defaults(Some("C:\\Users\\dev\\agent-radar"), Some("Claude Sonnet 4.6 (Medium)"));
         let step0 = serde_json::json!({
             "step_index": 0,
             "source": "USER_EXPLICIT",
@@ -830,7 +830,7 @@ mod tests {
         }).to_string();
         let evs = p.parse_line(&step0, 10, true);
         assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+        assert_eq!(evs[0].project.as_deref(), Some("C:\\Users\\dev\\agent-radar"));
         assert_eq!(evs[0].model.as_deref(), Some("Gemini 4 Argon"));
         assert_eq!(evs[0].effort.as_deref(), Some("high"));
 
@@ -865,7 +865,7 @@ mod tests {
         let meta = p.spawned().get("child-inherit").expect("inherited subagent");
         assert_eq!(meta.model.as_deref(), Some("Gemini 4 Argon"));
         assert_eq!(meta.effort.as_deref(), Some("high"));
-        assert_eq!(meta.project.as_deref(), Some("C:\\Users\\diego\\agent-radar"));
+        assert_eq!(meta.project.as_deref(), Some("C:\\Users\\dev\\agent-radar"));
     }
 
     #[test]
@@ -880,12 +880,12 @@ mod tests {
             "tool_calls": [
                 {
                     "name": "read_file",
-                    "args": { "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\src-tauri\\\\src\\\\lib.rs\"" }
+                    "args": { "Path": "\"C:\\\\Users\\\\dev\\\\agent-radar\\\\src-tauri\\\\src\\\\lib.rs\"" }
                 },
                 {
                     "name": "edit_file",
                     "args": {
-                        "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\ui\\\\app.js\"",
+                        "Path": "\"C:\\\\Users\\\\dev\\\\agent-radar\\\\ui\\\\app.js\"",
                         "Target": "\"old1\\nold2\"",
                         "Replacement": "\"new1\\nnew2\\nnew3\""
                     }
@@ -893,7 +893,7 @@ mod tests {
                 {
                     "name": "write_file",
                     "args": {
-                        "Path": "\"C:\\\\Users\\\\diego\\\\agent-radar\\\\README.md\"",
+                        "Path": "\"C:\\\\Users\\\\dev\\\\agent-radar\\\\README.md\"",
                         "Content": "\"# Title\\nBody\\n\""
                     }
                 }
@@ -902,9 +902,9 @@ mod tests {
         let evs = p.parse_line(&resp, 10, true);
         let details: Vec<_> = evs.iter().filter(|e| e.tool.is_some()).map(|e| (e.tool.as_deref(), e.detail.as_deref())).collect();
         assert_eq!(details, vec![
-            (Some("read_file"), Some("C:\\Users\\diego\\agent-radar\\src-tauri\\src\\lib.rs")),
-            (Some("edit_file"), Some("C:\\Users\\diego\\agent-radar\\ui\\app.js (+3/-2)")),
-            (Some("write_file"), Some("C:\\Users\\diego\\agent-radar\\README.md (+2)")),
+            (Some("read_file"), Some("C:\\Users\\dev\\agent-radar\\src-tauri\\src\\lib.rs")),
+            (Some("edit_file"), Some("C:\\Users\\dev\\agent-radar\\ui\\app.js (+3/-2)")),
+            (Some("write_file"), Some("C:\\Users\\dev\\agent-radar\\README.md (+2)")),
         ]);
     }
 }

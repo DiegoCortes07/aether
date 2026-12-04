@@ -922,7 +922,7 @@ mod tests {
             "source": "MODEL",
             "type": "GENERIC",
             "status": "DONE",
-            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\",\n  \"workspaceUris\":  [\"file:///C:/Users/diego/agent-radar\"]\n}\n"
+            "content": "Created the following subagent:\n{\n  \"conversationId\":  \"child-1\",\n  \"workspaceUris\":  [\"file:///C:/Users/dev/agent-radar\"]\n}\n"
         }).to_string();
         std::fs::write(&parent_path, format!("{parent_user}\n{parent_invoke}\n{parent_created}\n")).unwrap();
 
@@ -1017,7 +1017,7 @@ mod tests {
         ).unwrap();
         std::fs::write(
             agy_dir.join("history.jsonl"),
-            "{\"display\":\"hello\",\"timestamp\":1,\"workspace\":\"C:\\\\Users\\\\diego\\\\agent-radar\",\"conversationId\":\"conv-1\"}\n",
+            "{\"display\":\"hello\",\"timestamp\":1,\"workspace\":\"C:\\\\Users\\\\dev\\\\agent-radar\",\"conversationId\":\"conv-1\"}\n",
         ).unwrap();
         let step0 = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hello"}"#;
         std::fs::write(&conv_path, format!("{step0}\n")).unwrap();
@@ -1037,7 +1037,7 @@ mod tests {
         assert!(!seen.is_empty(), "replay_history emits preexisting conversation history");
         assert!(seen.iter().all(|e| {
             e.session_id == "agy:conv-1"
-                && e.project.as_deref() == Some("C:\\Users\\diego\\agent-radar")
+                && e.project.as_deref() == Some("C:\\Users\\dev\\agent-radar")
                 && e.model.as_deref() == Some("Gemini 4 Argon")
                 && e.effort.as_deref() == Some("high")
         }));

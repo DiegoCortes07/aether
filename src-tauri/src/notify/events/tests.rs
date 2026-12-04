@@ -5,7 +5,7 @@ use crate::usage::UsageWindow;
 
 const T0: u64 = 10_000_000;
 const HOUR: u64 = 3_600_000;
-const PROJECT: &str = "C:\\Users\\diego\\secret\\proj";
+const PROJECT: &str = "C:\\Users\\dev\\secret\\proj";
 
 fn ev(session: &str, ts: u64, kind: Kind) -> AgentEvent {
     let mut e = AgentEvent::new(Agent::Claude, session, ts, kind);

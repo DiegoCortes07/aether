@@ -293,7 +293,7 @@ fn agent_feed_unavailable_reader_reports_fixed_text_and_keeps_cursor() {
     m.agent_feed_cursor_set(Source::Claude, SESSION, None, &cursor(7, 1)).unwrap();
     let page = lines(&[use_line("c1", "ls"), result_line("c1", "error: x", true)]);
 
-    let fake = Fake::new(&[page.clone()]).scripted(&[Some("C:/Users/diego/private/transcript.jsonl: permission denied")]);
+    let fake = Fake::new(&[page.clone()]).scripted(&[Some("C:/Users/dev/private/transcript.jsonl: permission denied")]);
     let outcome = feed(&m, &fake, 4);
     assert_eq!(outcome.coverage, Coverage::Unavailable(READER_UNAVAILABLE));
     assert!(!outcome.reached_eof);
