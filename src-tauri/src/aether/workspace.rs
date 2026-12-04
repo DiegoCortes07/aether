@@ -91,10 +91,16 @@ pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
 /// Runs a program in a folder and returns (exit code, stdout+stderr).
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
+
+    /// `gh` with its arguments, for the read-only GitHub client. `keep_tail` asks for the LAST bytes of a long output instead of
+    /// an error (a CI log). The default is plain `run`, so every other runner behaves as before.
+    fn run_gh(&self, args: &[String], cwd: &Path, _keep_tail: bool) -> Result<(i32, String), String> { self.run("gh", args, cwd) }
 }
 
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 const OUTPUT_LIMIT: usize = 64 * 1024;
+/// How much of a long output `run_gh(.., keep_tail = true)` holds on to; the caller cuts it further.
+const TAIL_KEEP: usize = 256 * 1024;
 
 fn null_device() -> &'static str { if cfg!(windows) { "NUL" } else { "/dev/null" } }
 
@@ -102,13 +108,24 @@ fn null_device() -> &'static str { if cfg!(windows) { "NUL" } else { "/dev/null"
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
-    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
+
+    fn run_gh(&self, args: &[String], cwd: &Path, keep_tail: bool) -> Result<(i32, String), String> {
+        self.exec("gh", args, cwd, true, keep_tail.then_some(TAIL_KEEP))
+    }
+}
+
+impl SystemRunner {
+    /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
+    /// instead of failing when the output is long.
+    pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Mutex};
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
+        if gh_env { cmd.env_remove("GH_REPO").env_remove("GH_HOST"); }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -131,7 +148,11 @@ impl Runner for SystemRunner {
                         Ok(0) => break,
                         Ok(n) => {
                             let mut v = sink.lock().unwrap();
-                            if v.0.len() + n > OUTPUT_LIMIT { v.1 = true; }
+                            if let Some(keep) = keep_tail {
+                                v.0.extend_from_slice(&buf[..n]);
+                                if v.0.len() > keep { let extra = v.0.len() - keep; v.0.drain(..extra); }
+                            }
+                            else if v.0.len() + n > OUTPUT_LIMIT { v.1 = true; }
                             else { v.0.extend_from_slice(&buf[..n]); }
                         }
                         Err(_) => { sink.lock().unwrap().1 = true; break; }
@@ -155,7 +176,8 @@ impl Runner for SystemRunner {
         for r in readers { if r.join().is_err() { return Err("no se pudo leer la salida completa".into()); } }
         let data = collected.lock().unwrap();
         if data.1 { return Err("la salida excedió el límite o no se pudo leer".into()); }
-        let text = String::from_utf8(data.0.clone()).map_err(|_| "la salida no es UTF-8 válido".to_owned())?;
+        let text = if keep_tail.is_some() { String::from_utf8_lossy(&data.0).into_owned() }
+            else { String::from_utf8(data.0.clone()).map_err(|_| "la salida no es UTF-8 válido".to_owned())? };
         Ok((code, text))
     }
 }

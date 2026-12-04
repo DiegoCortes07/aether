@@ -66,12 +66,39 @@ fn digits(value: &str, max: usize) -> bool { !value.is_empty() && value.len() <=
 
 /// A branch name that cannot be read as an option or a revision range: no leading `-`, no whitespace or control, no `..`.
 fn safe_branch(name: &str) -> bool {
-    !name.is_empty() && name.chars().count() <= 200 && !name.starts_with('-') && !name.contains("..") && !name.contains("@{") && !name.ends_with('/')
-        && !name.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\'))
+    !name.is_empty() && name.chars().count() <= 200 && !name.starts_with('-') && !name.starts_with(dash_lookalike) && !name.contains("..") && !name.contains("@{") && !name.ends_with('/')
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace() || invisible(c) || matches!(c, ':' | '~' | '^' | '?' | '*' | '[' | '\\'))
+}
+
+/// Unicode hyphens, dashes and minus signs that read as `-` to a person (or a lenient parser).
+fn dash_lookalike(c: char) -> bool { matches!(c, '\u{058A}' | '\u{05BE}' | '\u{2010}'..='\u{2015}' | '\u{2043}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}') }
+
+/// Unicode format and invisible characters (bidi controls, zero-width, soft hyphen, tags, BOM) that hide what a name says.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// `owner/repo` of a validated GitHub origin address, or nothing when it is not exactly that (extra path, odd characters).
+fn repo_slug(url: &str) -> Option<String> {
+    let path = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"].iter().find_map(|p| url.strip_prefix(p))?;
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    let ok = |part: &str| !part.is_empty() && part.len() <= 100 && !part.starts_with(['-', '.']) && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 fn answer(state: &str, message: &str) -> Value { json!({ "origin": "github:gh", "state": state, "message": message }) }
 fn refused(message: &str) -> Value { answer("refused", message) }
+
+/// A runner error, told apart by its own words: gh not found, too slow, too much output, or anything else.
+fn runner_failure(why: &str) -> Value {
+    if why.contains("no se pudo ejecutar") { answer("gh_missing", "gh no está disponible (¿está instalado y en el PATH?); no puedo consultar GitHub") }
+    else if why.contains("tardó demasiado") { answer("gh_timeout", "gh tardó demasiado y se detuvo; vuelve a intentarlo más tarde") }
+    else if why.contains("excedió el límite") { answer("gh_too_large", "la respuesta de gh fue demasiado grande para leerla; sin datos") }
+    else { answer("gh_error", &format!("gh falló: {}", clean(why, 160))) }
+}
 
 /// What `gh` said when it did not succeed: signed out, or any other failure in its own (cleaned) words.
 fn failure(code: i32, output: &str) -> Value {
@@ -173,11 +200,11 @@ impl GithubCi {
             (Some(_), Some(_)) => return refused("indica solo «pr» o solo «branch», no ambos"),
             (Some(n), None) if !digits(n, 10) => return refused("«pr» debe ser un número (solo dígitos)"),
             (None, Some(b)) if !safe_branch(b) => return refused("«branch» no es un nombre de rama válido"),
-            (Some(n), None) => (format!("view:{n}"), strings(&["pr", "view", n, "--json", VIEW_FIELDS])),
-            (None, Some(b)) => (format!("head:{b}"), strings(&["pr", "list", "--head", b, "--state", "all", "--json", LIST_FIELDS])),
-            (None, None) => ("list".to_owned(), strings(&["pr", "list", "--state", "open", "--json", LIST_FIELDS, "--limit", "30"])),
+            (Some(n), None) => (format!("view:{n}"), (3, strings(&["pr", "view", n, "--json", VIEW_FIELDS]))),
+            (None, Some(b)) => (format!("head:{b}"), (2, strings(&["pr", "list", "--head", b, "--state", "all", "--json", LIST_FIELDS]))),
+            (None, None) => ("list".to_owned(), (2, strings(&["pr", "list", "--state", "open", "--json", LIST_FIELDS, "--limit", "30"]))),
         };
-        self.query(runner, folder, query, args, |text| {
+        self.query(runner, folder, query, args, false, |text| {
             let value: Value = serde_json::from_str(text.trim()).map_err(|_| answer("gh_error", "gh respondió algo que no es JSON; sin datos"))?;
             let list = match value { Value::Array(list) => list, one => vec![one] };
             let prs: Vec<Value> = list.iter().take(MAX_PRS).map(compact).collect();
@@ -192,26 +219,29 @@ impl GithubCi {
     pub(super) fn failure_log(&self, runner: &dyn Runner, folder: &Path, run: &str) -> Value {
         if (self.offline)() { return answer("offline", OFFLINE); }
         if !digits(run, 20) { return refused("«run_id» debe ser un número (solo dígitos)"); }
-        let args = ["run", "view", run, "--log-failed"].iter().map(|s| (*s).to_owned()).collect();
-        self.query(runner, folder, format!("log:{run}"), args, |text| {
+        let args = (3, ["run", "view", run, "--log-failed"].iter().map(|s| (*s).to_owned()).collect());
+        self.query(runner, folder, format!("log:{run}"), args, true, |text| {
             // Redact the whole output first, then cut: a secret split by the cut would otherwise survive as a fragment.
             let (log, truncated) = tail(&redact(text), LOG_BYTES);
             Ok(json!({ "origin": "github:gh", "state": "available", "untrusted": true, "runId": run, "truncated": truncated, "log": log, "note": NOTE }))
         })
     }
 
-    /// The shared path: GitHub remote, then the cache, then `gh`. Only a successful answer is cached.
-    fn query(&self, runner: &dyn Runner, folder: &Path, query: String, args: Vec<String>, render: impl FnOnce(&str) -> Result<Value, Value>) -> Value {
+    /// The shared path: GitHub remote, then the cache, then `gh` on exactly that repository (`-R owner/repo` inserted at the
+    /// position given with the template). Only a successful answer is cached. `keep_tail`: a long log keeps its last bytes.
+    fn query(&self, runner: &dyn Runner, folder: &Path, query: String, (at, mut args): (usize, Vec<String>), keep_tail: bool, render: impl FnOnce(&str) -> Result<Value, Value>) -> Value {
         let url = match workspace::origin_url(runner, folder) {
             Ok(url) => url,
             Err(why) => { let mut v = answer("no_github_remote", NO_REMOTE); v["detail"] = json!(clean(&why, 160)); return v; }
         };
+        let Some(slug) = repo_slug(&url) else { return answer("no_github_remote", NO_REMOTE) };
+        args.splice(at..at, ["-R".to_owned(), slug]);
         let (key, now) = ((url, query), (self.clock)());
         if let Some((at, value)) = self.cache.lock().unwrap().get(&key) {
             if now.saturating_sub(*at) < TTL_MS { return value.clone(); }
         }
-        let value = match runner.run("gh", &args, folder) {
-            Err(_) => return answer("gh_missing", "gh no está disponible (¿está instalado y en el PATH?); no puedo consultar GitHub"),
+        let value = match runner.run_gh(&args, folder, keep_tail) {
+            Err(why) => return runner_failure(&why),
             Ok((0, out)) => match render(&out) { Ok(v) => v, Err(v) => return v },
             Ok((code, out)) => return failure(code, &out),
         };
