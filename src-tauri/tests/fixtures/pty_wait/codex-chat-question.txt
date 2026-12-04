@@ -1,0 +1,7 @@
+  Done. I changed three files and the tests pass.
+  Do you want me to also update the changelog?
+
+╭──────────────────────────────────────────╮
+│ › Ask Codex to do something              │
+╰──────────────────────────────────────────╯
+  ? for shortcuts

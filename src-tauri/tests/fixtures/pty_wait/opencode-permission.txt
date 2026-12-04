@@ -1,0 +1,8 @@
+┃  Edit src/main.rs
+┃
+┃  △ Permission required
+┃  ← Edit src/main.rs
+┃
+┃   Allow once    Allow always    Reject
+
+  ⇆ select   enter confirm

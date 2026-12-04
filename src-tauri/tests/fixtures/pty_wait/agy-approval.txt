@@ -1,0 +1,6 @@
+Antigravity CLI
+
+  Tool call: run_command
+  git push origin main
+
+  Allow this action? (y/n)

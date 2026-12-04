@@ -10,7 +10,7 @@
 //! An alert opens once, is announced through the sink, and is announced again as `resolved` when
 //! its condition clears. State is bounded: sessions are evicted when idle and touches are pruned.
 use crate::assistant::{classify_file_tool, clean, norm, split_detail_path, INFERENCE_MARKER};
-use crate::model::{AgentEvent, Kind, Status};
+use crate::model::{AgentEvent, Confidence, Kind, Status};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -19,6 +19,8 @@ pub const COLLISION_WINDOW_MS: u64 = 5 * 60_000;
 pub const LOOP_THRESHOLD: u32 = 3;
 pub const STALL_MS: u64 = 10 * 60_000;
 pub const BLOCK_MS: u64 = 3 * 60_000;
+/// The `subject` of an unattended block whose permission request was inferred from the terminal, not reported by the agent.
+pub const INFERRED_SUBJECT: &str = "inferido por la terminal";
 /// Events older than this when they arrive are replayed history.
 const FRESH_MS: u64 = 60_000;
 const IDLE_EVICT_MS: u64 = 6 * 60 * 60_000;
@@ -59,6 +61,9 @@ impl Alert {
     /// permission signal may be waiting on an approval Aether never sees. `None` when nothing needs adding.
     pub fn detail(&self) -> Option<String> {
         use crate::adapters::capabilities::{for_agent_name, PermissionSignal};
+        if self.kind == AlertKind::UnattendedBlock && self.subject == INFERRED_SUBJECT {
+            return Some("aprobación pendiente inferido por la terminal (heurística PTY): el agente no la reportó, puede ser un falso positivo".to_owned());
+        }
         let caps = for_agent_name(&self.agent, None)?;
         (self.kind == AlertKind::StalledSession && caps.live_permission_signal == PermissionSignal::None)
             .then(|| format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", caps.harness))
@@ -77,6 +82,8 @@ struct SessionState {
     last_ts: u64,
     open_tools: Vec<OpenTool>,
     pending_permission: Option<u64>,
+    /// The pending permission was guessed from the terminal text (`Confidence::InferredPty`), not reported by the agent.
+    pending_inferred: bool,
     /// Failure streak: (tool + command key, failures in a row).
     streak: Option<(String, u32)>,
     ignored: bool,
@@ -212,7 +219,11 @@ impl Monitor {
             st.sessions.get_mut(&sid).unwrap().pending_permission = None;
         }
         match e.kind {
-            Kind::PermissionRequest => { st.sessions.get_mut(&sid).unwrap().pending_permission = Some(e.ts); }
+            Kind::PermissionRequest => {
+                let s = st.sessions.get_mut(&sid).unwrap();
+                s.pending_permission = Some(e.ts);
+                s.pending_inferred = e.confidence == Some(Confidence::InferredPty);
+            }
             Kind::ToolStart => {
                 let tool = e.tool.clone().unwrap_or_else(|| "tool".into());
                 st.sessions.get_mut(&sid).unwrap().open_tools.push(OpenTool { call_id: e.call_id.clone(), tool: tool.clone(), detail: e.detail.clone() });
@@ -292,21 +303,23 @@ impl Monitor {
         let alerts = {
             let mut st = self.state.lock().unwrap();
             let mut out = Vec::new();
-            let due: Vec<(String, bool, bool, String, u64)> = st.sessions.iter().filter(|(_, s)| !s.ignored).map(|(id, s)| (
+            let due: Vec<(String, bool, bool, String, u64, bool)> = st.sessions.iter().filter(|(_, s)| !s.ignored).map(|(id, s)| (
                 id.clone(),
                 // A session waiting for an answer is blocked, not stalled.
                 !s.open_tools.is_empty() && s.pending_permission.is_none() && now.saturating_sub(s.last_ts) > STALL_MS,
                 s.pending_permission.is_some_and(|t| now.saturating_sub(t) > BLOCK_MS),
                 s.open_tools.first().map(|t| clean(&t.tool, 60)).unwrap_or_default(),
                 s.pending_permission.unwrap_or(0),
+                s.pending_inferred,
             )).collect();
-            for (id, stalled, blocked, tool, asked_at) in due {
+            for (id, stalled, blocked, tool, asked_at, inferred) in due {
                 if stalled {
                     let a = st.session_alert(&id, AlertKind::StalledSession, now, tool, None);
                     st.open_alert(&mut out, a);
                 }
                 if blocked {
-                    let a = st.session_alert(&id, AlertKind::UnattendedBlock, asked_at, String::new(), None);
+                    let subject = if inferred { INFERRED_SUBJECT.to_owned() } else { String::new() };
+                    let a = st.session_alert(&id, AlertKind::UnattendedBlock, asked_at, subject, None);
                     st.open_alert(&mut out, a);
                 }
             }

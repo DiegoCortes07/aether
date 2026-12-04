@@ -1,0 +1,6 @@
+warning: unused attribute `#[allow(dead_code)]` on this item
+  --> src/lib.rs:12:1
+error[E0599]: no method named `len` found; did you mean `lens`?
+test result: FAILED. 41 passed; 1 failed; 0 ignored
+note: this lint is allowed by default; allow it with --cap-lints
+Is the ordering stable? see docs for details?

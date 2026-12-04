@@ -110,6 +110,18 @@ pub struct AgentEvent {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
+    /// How sure Aether is that a permission signal is real; absent for every other event, so old wire shapes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+}
+
+/// Where a permission signal comes from: the agent's own hook or frame (`native`), or a guess over the text of the
+/// terminal that hosts the agent (`inferred_pty`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    Native,
+    InferredPty,
 }
 
 /// Claude Code names sub-agents "agent-<id>" in file names and sometimes in payloads: keep one form.
@@ -158,6 +170,7 @@ impl AgentEvent {
             status: None,
             duration_ms: None,
             tokens: None,
+            confidence: None,
         }
     }
 }
@@ -165,6 +178,16 @@ impl AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confidence_is_omitted_when_absent_and_named_on_the_wire_when_set() {
+        let mut e = AgentEvent::new(Agent::Codex, "s", 1, Kind::PermissionRequest);
+        assert!(serde_json::to_value(&e).unwrap().get("confidence").is_none());
+        e.confidence = Some(Confidence::InferredPty);
+        assert_eq!(serde_json::to_value(&e).unwrap()["confidence"], "inferred_pty");
+        e.confidence = Some(Confidence::Native);
+        assert_eq!(serde_json::to_value(&e).unwrap()["confidence"], "native");
+    }
 
     #[test]
     fn optional_parent_metadata_preserves_legacy_wire_events() {

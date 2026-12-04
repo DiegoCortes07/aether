@@ -83,6 +83,7 @@ pub fn to_event(frame: &Frame, agent: crate::model::Agent, now: u64) -> Option<c
     e.parent_session_id = frame.parent_session_id.clone();
     e.project = Some(frame.cwd.clone());
     if frame.kind == Kind::Permission {
+        e.confidence = Some(crate::model::Confidence::Native);
         e.tool = frame.tool_name.clone();
         e.call_id = frame.tool_call_id.clone();
         if frame.phase == Phase::Start { e.detail = detail_line(&frame.text); }

@@ -150,9 +150,11 @@ fn a_permission_start_becomes_a_permission_request_and_an_end_a_resolution() {
     assert_eq!((ask.tool.as_deref(), ask.call_id.as_deref(), ask.detail.as_deref()), (Some("bash"), Some("call/7"), Some("rm -rf build")));
     assert_eq!(ask.source.as_deref(), Some(crate::pi_session::SOURCE));
     assert!(ask.id.ends_with(":3") && ask.text.is_none());
+    assert_eq!(ask.confidence, Some(crate::model::Confidence::Native));
     let done = to_event(&frame("kid", None, Kind::Permission, Phase::End, Some(("bash", "call/7")), "approved"), Agent::Codex, 8).expect("resolution");
     assert_eq!((done.kind, done.call_id.as_deref()), (EventKind::PermissionResolved, Some("call/7")));
     assert!(done.detail.is_none() && done.text.is_none(), "a resolution says nothing about the outcome");
+    assert_eq!(done.confidence, Some(crate::model::Confidence::Native));
     assert!(to_event(&frame("kid", None, Kind::Permission, Phase::Update, Some(("bash", "c")), ""), Agent::Codex, 9).is_none());
 }
 

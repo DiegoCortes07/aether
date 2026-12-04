@@ -65,6 +65,7 @@ impl ClaudeAdapter {
             .filter(|l| !l.is_empty())
             .map(|l| l.chars().take(20).collect());
 
+        if kind == Kind::PermissionRequest { ev.confidence = Some(crate::model::Confidence::Native); }
         match kind {
             Kind::ToolStart | Kind::ToolEnd | Kind::PermissionRequest => {
                 ev.tool = str_field(payload, "tool_name");
@@ -463,6 +464,14 @@ mod tests {
             let e = a.normalize(&base(name), 1).unwrap_or_else(|| panic!("{name}"));
             assert_eq!(e.kind, kind, "{name}");
         }
+    }
+
+    #[test]
+    fn only_the_permission_hook_is_marked_native() {
+        let a = ClaudeAdapter::new();
+        let ask = a.normalize(&base("PermissionRequest"), 1).unwrap();
+        assert_eq!(ask.confidence, Some(crate::model::Confidence::Native));
+        assert_eq!(a.normalize(&base("Stop"), 1).unwrap().confidence, None);
     }
 
     #[test]

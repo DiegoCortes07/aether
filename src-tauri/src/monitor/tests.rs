@@ -310,3 +310,32 @@ fn a_gentle_shell_permission_resolved_before_the_limit_never_blocks() {
     m.tick_at(NOW + BLOCK_MS * 3);
     assert!(kinds(&seen).iter().all(|(k, _)| *k != AlertKind::UnattendedBlock), "{:?}", kinds(&seen));
 }
+
+#[test]
+fn an_inferred_terminal_block_is_worded_as_inferred_and_clears_on_its_resolution() {
+    let (m, seen) = monitor();
+    let mut ask = ev(Agent::Codex, "s", Kind::PermissionRequest, NOW - 1_000);
+    ask.confidence = Some(crate::model::Confidence::InferredPty);
+    m.observe_at(&ask, NOW - 1_000);
+    m.tick_at(NOW + BLOCK_MS + 1);
+    let a = seen.lock().unwrap()[0].clone();
+    assert_eq!(a.kind, AlertKind::UnattendedBlock);
+    assert!(a.subject.contains("inferido por la terminal"), "{}", a.subject);
+    assert!(a.detail().unwrap().contains("inferido por la terminal"));
+    let mut done = ev(Agent::Codex, "s", Kind::PermissionResolved, NOW + BLOCK_MS + 10);
+    done.confidence = Some(crate::model::Confidence::InferredPty);
+    m.observe_at(&done, NOW + BLOCK_MS + 10);
+    assert_eq!(kinds(&seen).last(), Some(&(AlertKind::UnattendedBlock, AlertState::Resolved)));
+}
+
+#[test]
+fn a_native_block_keeps_its_plain_wording() {
+    let (m, seen) = monitor();
+    let mut ask = ev(Agent::Claude, "s", Kind::PermissionRequest, NOW - 1_000);
+    ask.confidence = Some(crate::model::Confidence::Native);
+    m.observe_at(&ask, NOW - 1_000);
+    m.tick_at(NOW + BLOCK_MS + 1);
+    let a = seen.lock().unwrap()[0].clone();
+    assert_eq!(a.subject, "");
+    assert_eq!(a.detail(), None);
+}
