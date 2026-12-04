@@ -232,8 +232,10 @@ impl CodexWatcher {
         {
             let mut files = self.files.lock().unwrap();
             for (path, followed) in files.iter_mut() {
-                if !no_links(path) { continue; }
                 let Ok(meta) = std::fs::metadata(path) else { continue; };
+                // Nothing new to read: skip the link check of every ancestor, which runs again before any read.
+                if meta.len() == followed.last_len && followed.cursor.offset() == meta.len() { continue; }
+                if !no_links(path) { continue; }
                 if meta.len() < followed.last_len {
                     // Replacement content is history, not new activity.
                     followed.cursor = Cursor::at_end(path);
