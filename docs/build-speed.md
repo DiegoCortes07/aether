@@ -53,13 +53,21 @@ Otros hallazgos:
 Al abrir un agente con `dispatch_mission`, `resolve_worktree_conflicts` o `start_agent` en un worktree enlazado,
 Aether usa por defecto `<repositorio>.aether-target`, junto al checkout principal. Los worktrees del mismo
 repositorio reutilizan la carpeta. El host solo cambia el entorno del agente nuevo: conserva un
-`CARGO_TARGET_DIR` ya definido y no modifica `~/.cargo/config.toml`. Los arranques normales de Radar no cambian.
+`CARGO_TARGET_DIR` ya definido y no modifica `~/.cargo/config.toml`. Los arranques normales no reciben este `target`.
 La detección requiere un checkout principal con su directorio `.git` local. Si queda un host de terminales de una
 compilación anterior con sesiones abiertas, ciérralas antes de pedir un nuevo arranque con el `target` compartido.
 
 El encargo recuerda qué comprobaciones usar en este repositorio: `node scripts/verify.mjs quick` durante el trabajo
 y `node scripts/verify.mjs full` antes de integrar. Cargo puede hacer esperar a otro worktree mientras usa el
 `target` compartido; las ejecuciones manuales sin `CARGO_TARGET_DIR` conservan el flujo de `sccache` descrito abajo.
+
+Para priorizar `sccache`, configura `AETHER_CARGO_CACHE_MODE=sccache` antes de iniciar Aether. El host deja que Cargo elija su `target` por worktree sin inyectar `CARGO_TARGET_DIR`; no borra un valor explícito. Este modo no instala ni activa el compilador caché: configura `sccache` como se indica más abajo. Sin esa variable se mantiene el `target` compartido para misiones en worktrees enlazados.
+
+### Prioridad de las terminales y pruebas
+
+Las nuevas terminales de agentes arrancan con prioridad `BelowNormal` en Windows y `nice +10` (hasta 19) en Unix. En Linux también se solicita prioridad baja de E/S; su efecto depende del planificador del disco. La UI no cambia de prioridad. Para conservar la prioridad normal, inicia Aether con `AETHER_AGENT_NORMAL_PRIORITY=1`.
+
+Al ejecutar `cargo test` mediante el shim, las pruebas reciben `RUST_TEST_THREADS=2` si no se ha elegido un valor. El shim comprueba la configuración Cargo desde el directorio de invocación y `CARGO_HOME`; no cambia el entorno del shell. Respeta el valor del proyecto, la variable heredada y `--test-threads`. Si recibe `--config`, opciones que pueden cambiar el directorio, o encuentra configuración ambigua (por ejemplo `include`), deja la elección a Cargo. No es un límite de memoria ni controla los hilos internos de un compilador. Para que los cambios de entorno surtan efecto, cierra las sesiones y reinicia el host de terminales.
 
 ### Comparación: `sccache` y un `target` compartido
 

@@ -653,7 +653,18 @@ fn launch_host(cfg: &ClientConfig) -> std::io::Result<u32> {
         }
     }
     remove_stale_copies(&bin, &name);
-    let env = detached_host_env(cfg, std::env::vars());
+    let mut env = detached_host_env(cfg, std::env::vars());
+    // Discover the companion beside the original app, not beside its detached copy or on project PATH.
+    if let Some(original_bin) = std::fs::canonicalize(&cfg.exe).ok().as_deref().and_then(Path::parent) {
+        env.push((super::host::ORIGINAL_BIN_ENV.into(), original_bin.to_string_lossy().into_owned()));
+    }
+    #[cfg(unix)]
+    {
+        let low_priority = !env.iter().any(|(key, value)| key == super::host::NORMAL_PRIORITY_ENV && value == "1");
+        let args = [OsStr::new(super::HOST_FLAG), OsStr::new(super::host::DETACHED_PRIORITY_FLAG)];
+        retry_while_text_busy(|| super::sys::spawn_detached(&target, &args, &env, &cfg.base_dir, low_priority))
+    }
+    #[cfg(windows)]
     retry_while_text_busy(|| super::sys::spawn_detached(&target, &[OsStr::new(super::HOST_FLAG)], &env, &cfg.base_dir))
 }
 
@@ -671,6 +682,7 @@ fn detached_host_env(cfg: &ClientConfig, inherited: impl Iterator<Item = (String
     // from the environment block before CreateProcessW starts the detached host.
     env.retain(|(key, _)| {
         !key.eq_ignore_ascii_case("ANTHROPIC_API_KEY") && !key.eq_ignore_ascii_case("OPENAI_API_KEY")
+            && !key.eq_ignore_ascii_case(super::host::ORIGINAL_BIN_ENV)
     });
     env
 }
