@@ -158,7 +158,10 @@ Aether no mata el proceso. El chat sigue usando su ruta de mensajes confirmados 
 protegidos para escribir a agentes; la vista solo envía lo que tecleas tú.
 
 **O** (Shift+o) abre la misma terminal en el modo directo de antes, a pantalla
-completa, descrito a continuación.
+completa, descrito a continuación. Estas dos teclas son las de la interfaz
+clásica: con «Riel · Órbita», la predeterminada, **Enter** abre la terminal del
+agente seleccionado y `o` u `O` abren su detalle; el modo directo no tiene tecla
+allí.
 
 La vista directa sale de la pantalla alternativa de Aether sin borrar la pantalla principal
 ni su historial. Si el hijo no usa pantalla alternativa ni captura de ratón, el

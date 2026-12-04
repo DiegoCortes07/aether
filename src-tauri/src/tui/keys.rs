@@ -258,6 +258,9 @@ impl Pane {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Win {
     Open(Pane),
+    /// «Riel · Órbita», `o` or `O`: the overview of the detail (the header and the four windows) as the floating sheet,
+    /// held on screen until `Back` closes it; from an open window, back to it.
+    Overview,
     /// One level back: the sheet of a sub-agent, then its list, then the overview.
     Back,
     /// One row: the cursor of the Subagentes list, the scroll of every other window.
@@ -1521,6 +1524,9 @@ impl State {
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
+            // «Riel · Órbita»: `o` and `O` alike, with or without Shift, open the detail of the selected agent; its
+            // terminal is Enter's there (`Action::Select`, which the loop turns into `OpenTerminal` on an agent).
+            KeyCode::Char('o' | 'O') if super::interface::rail() => Action::Window(Win::Overview),
             KeyCode::Char('o') => Action::OpenTerminal,
             KeyCode::Char('O') => Action::OpenRawTerminal,
             KeyCode::Char('j') | KeyCode::Down => Action::Move(Dir::Down),
@@ -1554,6 +1560,8 @@ impl State {
                 self.filter = None;
                 Action::Redraw
             }
+            // «Riel · Órbita»: Esc closes the detail `o` left on its overview (nothing changes when it is not open).
+            KeyCode::Esc if super::interface::rail() => Action::Window(Win::Back),
             // Managing the selected terminal (rule 21): radar keys, like `f`; some hosts report Shift+r as `r` with Shift.
             KeyCode::Char('n') if !self.window => Action::Manage(Manage::New),
             KeyCode::Char('x') if !self.window => Action::Manage(Manage::Close),

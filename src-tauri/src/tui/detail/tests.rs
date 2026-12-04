@@ -1097,3 +1097,29 @@ fn the_session_sheet_says_what_the_harness_of_the_session_is_covered_for_from_th
     let (buf, panel) = drawn(&after(board_of(fleet()), &[Win::Open(Pane::Session)]), 160, 40, &State::default());
     assert!(rows(&buf, panel).iter().any(|row| row.starts_with("cobertura: permiso en vivo hook")), "the sheet draws the line (wrapped to the panel): {:#?}", rows(&buf, panel));
 }
+
+/// «Riel · Órbita», `o`: the overview is held on screen as the floating detail. A window opened from it goes back to
+/// it and Esc on it closes it; a window opened by its number alone closes on Esc, as before.
+#[test]
+fn the_held_overview_takes_its_windows_back_and_closes_on_the_last_back() {
+    let mut board = board_of(fleet());
+    assert!(!board.content().unwrap().sheet_open(), "closed until asked");
+    assert!(board.window(Win::Overview, size(120, 40)), "opening it is a change on screen");
+    assert!(nav(&board).overview && nav(&board).pane.is_none());
+    assert!(board.content().unwrap().sheet_open() && !board.window_open(), "the sheet is on screen and no window takes the radar's keys");
+    assert!(!board.window(Win::Overview, size(120, 40)), "again: nothing changes");
+    assert!(board.window(Win::Open(Pane::Subagents), size(120, 40)));
+    assert!(nav(&board).overview && board.window_open(), "a window keeps the overview behind it");
+    assert!(board.window(Win::Overview, size(120, 40)), "`o` on a window: back to the overview");
+    assert!(nav(&board).pane.is_none() && nav(&board).overview);
+    assert!(board.window(Win::Open(Pane::Message), size(120, 40)));
+    assert!(board.window(Win::Back, size(120, 40)));
+    assert!(nav(&board).pane.is_none() && nav(&board).overview, "Esc on a window: the overview");
+    assert!(board.window(Win::Back, size(120, 40)));
+    assert_eq!(nav(&board), &Nav::default(), "Esc on the overview closes it");
+    assert!(!board.content().unwrap().sheet_open());
+    assert!(board.window(Win::Open(Pane::Files), size(120, 40)));
+    assert!(board.content().unwrap().sheet_open());
+    assert!(board.window(Win::Back, size(120, 40)));
+    assert!(!board.content().unwrap().sheet_open(), "a window opened by its number alone closes on Esc");
+}

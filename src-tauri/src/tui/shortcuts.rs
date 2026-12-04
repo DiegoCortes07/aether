@@ -52,11 +52,11 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("F1", GLOBAL, "abrir o cerrar esta ayuda (también escribiendo y con una terminal abierta)"),
     row("Ctrl+1 – 9", GLOBAL, "seleccionar la terminal alojada N: las vivas que lista el radar, numeradas sin huecos como sus pestañas; con una terminal abierta, cambiar el panel a ella"),
     row("q", RADAR, "salir"),
-    row("o", RADAR, "abrir la terminal seleccionada en un panel"),
-    row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo)"),
+    row("o", RADAR, "abrir la terminal seleccionada en un panel; con Riel, abrir el detalle del agente seleccionado (Esc lo cierra)"),
+    row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo); con Riel, lo mismo que o: el detalle"),
     row("j / k", RADAR, "mover la selección"),
     row("↑ / ↓", RADAR, "mover la selección"),
-    row("Enter", RADAR, "seleccionar la línea"),
+    row("Enter", RADAR, "sobre un proyecto, plegarlo o desplegarlo; con Riel, sobre un agente, abrir su terminal"),
     row("Espacio / Tab", RADAR, "plegar o desplegar el proyecto"),
     row("i", RADAR, "escribir a AETHER"),
     row("/", RADAR, "escribir un comando"),
@@ -209,6 +209,17 @@ pub(crate) const BAR_RADAR: &[Hint] = &[
     hint(RADAR, "?", "?", "ayuda"),
     hint(RADAR, "q", "q", "salir"),
 ];
+/// Navigation with «Riel · Órbita»: Enter is the terminal of the selected agent and `o` its detail.
+pub(crate) const BAR_RIEL: &[Hint] = &[
+    hint(RADAR, "i", "i", "escribir"),
+    hint(RADAR, "Enter", "Enter", "terminal"),
+    hint(RADAR, "o", "o", "detalle"),
+    hint(RADAR, "n", "n", "nueva"),
+    hint(RADAR, "d", "d", "quitar"),
+    hint(RADAR, "f", "f", "filtrar"),
+    hint(RADAR, "?", "?", "ayuda"),
+    hint(RADAR, "q", "q", "salir"),
+];
 /// Navigation with a kept filter on the radar.
 pub(crate) const BAR_FILTRADO: &[Hint] = &[
     hint(RADAR, "Esc", "Esc", "quitar"),
@@ -286,4 +297,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

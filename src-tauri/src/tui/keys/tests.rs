@@ -3133,3 +3133,32 @@ fn held_keys_keep_typing_and_erasing_the_modal_query() {
     s.handle(erase);
     assert_eq!(s.modal_query(), Some(""));
 }
+
+/// «Riel · Órbita»: `o` and `O`, with or without Shift, open the detail of the selected agent (and bring an open window
+/// back to its overview); Enter stays the selection's key, with which the loop opens the agent's terminal; Esc closes
+/// the detail. Typing to AETHER the letter is text. The classic interface keeps `o` for the terminal, `O` for its raw
+/// fallback, and an Esc that does nothing.
+#[test]
+fn with_the_rail_o_in_either_case_opens_the_detail_enter_selects_and_esc_closes_it() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let mut s = State::default();
+    let opened: Vec<Action> = [ch('o'), ch('O'), kev(K::Char('O'), M::SHIFT), kev(K::Char('o'), M::SHIFT)].into_iter().map(|key| s.handle(key)).collect();
+    let enter = s.handle(key(K::Enter));
+    let esc = s.handle(key(K::Esc));
+    s.window = true;
+    let from_a_window = s.handle(ch('o'));
+    s.window = false;
+    s.focus = Focus::Input;
+    s.handle(ch('o'));
+    crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    assert!(opened.iter().all(|action| *action == Action::Window(Win::Overview)), "{opened:?}");
+    assert_eq!(enter, Action::Select);
+    assert_eq!(esc, Action::Window(Win::Back));
+    assert_eq!(from_a_window, Action::Window(Win::Overview));
+    assert_eq!(s.input, "o", "in the input the letter is typed");
+    let mut classic = State::default();
+    assert_eq!(classic.handle(ch('o')), Action::OpenTerminal);
+    assert_eq!(classic.handle(kev(K::Char('O'), M::SHIFT)), Action::OpenRawTerminal);
+    assert_eq!(classic.handle(key(K::Enter)), Action::Select);
+    assert_eq!(classic.handle(key(K::Esc)), Action::None);
+}

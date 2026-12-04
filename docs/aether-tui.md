@@ -51,7 +51,9 @@ successful observation clears the warning even when the process facts are unchan
 
 ### Open an existing hosted terminal (S2/S7, terminal-manager S9)
 
-In navigation mode select the hosted agent in Radar and press **o**. The
+In navigation mode select the hosted agent in Radar and press **o**; with
+«Riel · Órbita» (the default interface) the key is **Enter**, and `o` opens the
+agent's detail instead (see "Riel · Órbita: the rail"). The
 terminal opens in a pane inside the normal screen, where the radar and the
 detail were; AETHER's chat stays beside it (below it under 100 columns) and keeps
 answering, and the HUD and the radar keep updating. The view attaches to that
@@ -127,7 +129,10 @@ the host terminal keeps its size; the first frame with room gives it the pane's
 size. Pressing `o` on such a screen attaches without resizing.
 
 **O** (Shift+o) opens the same terminal in the raw full-screen passthrough
-instead, described below: ratatui is suspended while it is open.
+instead, described below: ratatui is suspended while it is open. That is the
+classic interface's key: with «Riel · Órbita» `O` opens the detail, exactly as
+`o` does, and the raw passthrough has no key there (the terminal already takes
+the whole screen).
 
 ### What a reattach replays
 
@@ -1480,7 +1485,10 @@ such a paste: it types a space and sends nothing. An Enter with nothing queued b
 | any | Ctrl+C | `Quit` |
 | navigation | `q` | `Quit` |
 | navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)` |
-| navigation | Enter | `Select` (on a project header it folds the group, S20) |
+| navigation | Enter | `Select` (on a project header it folds the group, S20). With «Riel · Órbita» the loop turns a `Select` on an agent into `OpenTerminal`: Enter opens its hosted terminal |
+| navigation, classic interface | `o`, `O` | `OpenTerminal` (the pane) and `OpenRawTerminal` (the raw full-screen passthrough) |
+| navigation, «Riel · Órbita» | `o` or `O`, with or without Shift | `Window(Overview)`: the detail of the selected agent as the floating sheet, on its overview; from an open window, back to the overview. Matched by the character, so Shift and Caps Lock change nothing |
+| navigation, «Riel · Órbita» | Esc | `Window(Back)`: closes the detail `o` left on its overview (nothing when it is not open) |
 | navigation | Space or Tab | `ToggleGroup`: fold or unfold the project group of the selected line (S20; Tab no longer focuses the input) |
 | navigation | `i` | `FocusInput` |
 | navigation | `:` | `FocusInput` in command mode, input empty |
@@ -3902,21 +3910,37 @@ a session or on one of its sub-agents lists the sub-agents under it (each its ow
 - who it is, the project and the model, what it does and since when;
 - its sub-agents (a failed one in ruby, the finished ones counted);
 - the last thing it said, in plain words and at most three rows broken between words;
-- `o terminal` and `0 detalle`.
+- `Enter terminal` and `o detalle`, the two keys of the agent it stands on.
 
 All of it comes from `detail::Model`, the same session the detail panel draws. While you type to AETHER it is not drawn.
 
 **The floating detail.** `layout::sheet` is the rail layout's `detail` rect: 100×30 at most, centred, two cells clear of
-every edge. While one of the detail's windows is open (`0` the session, `1`–`4` the others, as before), the screen steps
-back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet. The sheet takes the
-wheel and the clicks before the chat under it, and `Esc` goes back as in the classic panel. With no window open the
-sheet is not there: the mouse code drops its rect, and its cells are the chat's.
+every edge. `o` or `O` (with or without Shift: the key is matched by its character) opens it on the detail's overview,
+the header and the four windows Subagentes, Actividad, Archivos and Mensaje, exactly what the classic panel draws
+(`detail::render`; nothing is drawn twice and nothing is added to it). `1`–`4` and `0` open a window of it, with or
+without the overview behind. While it is open the screen steps back (`provider::dim_backdrop`). The sheet takes the
+wheel and the clicks before the chat under it: a click on a window of the overview opens it.
+
+- **It follows the selection.** On the overview the keys are still the rail's: `j`/`k` move the selection and the
+  sheet shows the agent it lands on. A project has no detail, so on a project line the sheet is not drawn and comes
+  back with the next agent. Inside a window `j`/`k`, PageUp/PageDown and Enter are the window's, as in the classic
+  panel.
+- **`Esc` goes back one level:** the sheet of a sub-agent, its list, the overview, and from the overview it closes the
+  detail (`Nav::overview` holds it open; `Win::Back` lets go of it). A window opened by its number with no overview
+  behind closes on `Esc`, as before. `o` on a window returns to the overview.
+- **Enter is the terminal.** On an agent, Enter opens its hosted terminal (the route `o` takes in the classic
+  interface; the loop turns the key's `Select` into `OpenTerminal`). On a project it folds or unfolds it, as before.
+  With no hosted terminal selected the chat says «Selecciona una terminal alojada en Radar para abrirla (Enter).».
+  The raw full-screen passthrough (`O` in the classic interface) has no key here.
+- It is read-only, like the panel: no key in it writes to an agent.
+
+With the detail closed the sheet is not there: the mouse code drops its rect, and its cells are the chat's.
 
 **Deviations from the prototype.**
 - The projects stay as quiet headings. The radar's keys, its folding and its filter move through the project lines, and
   dropping them would change how the rail is navigated.
 - The prototype's `Espacio` opens the detail; here Space and Tab still fold a project (existing keys win), and the detail
-  opens with `0`, as before.
+  opens with `o` (its windows with `0`–`4`, as before).
 - «Al pasar» is standing on a row with the keys or a click: the mouse moving over a row does not show it, because the
   TUI does not track mouse movement today.
 
@@ -3945,7 +3969,7 @@ left out of that line. It is cut from the left when it does not fit.
 
 ## Riel · Órbita: the terminal full screen (`odd/tasks/bandeja-riel-orbita.md` T7; S11)
 
-With «Riel · Órbita», `o` opens a hosted terminal zoomed (`Attached::bare`). It takes the whole screen: no status row of
+With «Riel · Órbita», Enter opens a hosted terminal zoomed (`Attached::bare`). It takes the whole screen: no status row of
 AETHER, no input row, no border around the child.
 - **The tabs.** The top row holds the tabs, numbered as `Ctrl+N` reaches them, the focused one lit.
 - **Right of the tabs.** Only what the terminal's status bar said that one needs: «finalizado (código N)» or

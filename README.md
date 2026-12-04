@@ -142,7 +142,8 @@ Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:743
 | `/` o `:` | Comandos; hay 59 integrados |
 | `m` | Proveedor y modelo |
 | `Shift+Tab` o `/plan` | Modo plan |
-| `o` o `O` | Abrir terminal alojada |
+| `Enter` | Abrir la terminal alojada del agente seleccionado (en la interfaz clásica: `o`, y `O` a pantalla completa) |
+| `o` o `O` | Abrir el detalle del agente seleccionado; `Esc` lo cierra |
 | `q` | Salir |
 
 AETHER recibe un resumen de contexto de hasta 9 000 caracteres, con hasta 5 000 para el árbol, y hasta 16 000 caracteres de evidencia en el primer turno. Puede realizar hasta 20 pasos por turno y 6 llamadas por paso.
