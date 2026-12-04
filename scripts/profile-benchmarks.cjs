@@ -1,12 +1,13 @@
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const GENTLE_SHELL_HOME = process.env.USERPROFILE
   ? path.join(process.env.USERPROFILE, ".gentle-shell")
-  : "C:/Users/diego/.gentle-shell";
+  : path.join(os.homedir(), ".gentle-shell");
 const CONFIG_DIR = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, "gentle-shell/config/gentle-ai")
-  : "C:/Users/diego/AppData/Local/gentle-shell/config/gentle-ai";
+  : path.join(os.homedir(), "AppData/Local/gentle-shell/config/gentle-ai");
 
 const PROFILES_PATH = path.join(CONFIG_DIR, "profiles.json");
 const TASKS_DIR = path.join(GENTLE_SHELL_HOME, "agent/gentle-agents/tasks");
