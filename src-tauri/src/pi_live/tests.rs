@@ -98,3 +98,71 @@ fn live_lifecycle_events_carry_no_text_at_all() {
     let e = to_event(&frame("kid", None, Kind::Session, Phase::Start, None, "secret text"), Agent::Codex, 1).unwrap();
     assert!(e.text.is_none() && e.detail.is_none() && e.tool.is_none() && e.call_id.is_none());
 }
+
+fn permission(phase: &str, extra: &str) -> String {
+    valid().replace("\"message\"", "\"permission\"").replace("\"update\"", &format!("\"{phase}\""))
+        .replace("\"truncated\":false", &format!("{extra}\"truncated\":false"))
+}
+
+const WAIT_FIELDS: &str = "\"toolName\":\"bash\",\"toolCallId\":\"call/7\",";
+
+#[test]
+fn permission_frames_parse_with_a_tool_and_a_call_and_are_masked() {
+    for phase in ["start", "end"] {
+        let frame = parse(&permission(phase, WAIT_FIELDS)).unwrap();
+        assert_eq!((frame.kind, frame.tool_name.as_deref(), frame.tool_call_id.as_deref()), (Kind::Permission, Some("bash"), Some("call/7")));
+    }
+    let secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    let masked = parse(&permission("start", WAIT_FIELDS).replace("hola", secret)).unwrap();
+    assert!(!masked.text.contains(secret));
+}
+
+#[test]
+fn malformed_permission_frames_are_rejected_like_malformed_tool_frames() {
+    for input in [
+        permission("start", ""),
+        permission("start", "\"toolName\":\"bash\","),
+        permission("end", "\"toolCallId\":\"call/7\","),
+        permission("start", "\"toolName\":\"../x\",\"toolCallId\":\"c\","),
+        permission("start", "\"toolName\":\"bash\",\"toolCallId\":\"a b\","),
+        permission("shutdown", WAIT_FIELDS),
+        permission("start", WAIT_FIELDS).replace("hola", &"x".repeat(65537)),
+        permission("start", &format!("{WAIT_FIELDS}\"action\":\"approve\",")),
+    ] { assert!(parse(&input).is_err(), "accepted {input}"); }
+}
+
+#[test]
+fn frames_that_predate_permission_parse_exactly_as_before() {
+    let tool = valid().replace("\"message\"", "\"tool\"").replace("\"update\"", "\"start\"")
+        .replace("\"truncated\":false", &format!("{WAIT_FIELDS}\"truncated\":false"));
+    let frame = parse(&tool).unwrap();
+    assert_eq!((frame.kind, frame.phase), (Kind::Tool, Phase::Start));
+    assert!(parse(&valid().replace("\"message\"", "\"permissions\"")).is_err());
+}
+
+#[test]
+fn a_permission_start_becomes_a_permission_request_and_an_end_a_resolution() {
+    use crate::model::{Agent, Kind as EventKind};
+    let mut start = frame("kid", None, Kind::Permission, Phase::Start, Some(("bash", "call/7")), "rm -rf build");
+    start.sequence = 3;
+    let ask = to_event(&start, Agent::Codex, 7).expect("request");
+    assert_eq!((ask.kind, ask.session_id.as_str(), ask.ts), (EventKind::PermissionRequest, "kid", 7));
+    assert_eq!((ask.tool.as_deref(), ask.call_id.as_deref(), ask.detail.as_deref()), (Some("bash"), Some("call/7"), Some("rm -rf build")));
+    assert_eq!(ask.source.as_deref(), Some(crate::pi_session::SOURCE));
+    assert!(ask.id.ends_with(":3") && ask.text.is_none());
+    let done = to_event(&frame("kid", None, Kind::Permission, Phase::End, Some(("bash", "call/7")), "approved"), Agent::Codex, 8).expect("resolution");
+    assert_eq!((done.kind, done.call_id.as_deref()), (EventKind::PermissionResolved, Some("call/7")));
+    assert!(done.detail.is_none() && done.text.is_none(), "a resolution says nothing about the outcome");
+    assert!(to_event(&frame("kid", None, Kind::Permission, Phase::Update, Some(("bash", "c")), ""), Agent::Codex, 9).is_none());
+}
+
+#[test]
+fn a_permission_request_detail_is_one_bounded_line() {
+    use crate::model::Agent;
+    let long = format!("first {}\nsecond line", "y".repeat(400));
+    let e = to_event(&frame("kid", None, Kind::Permission, Phase::Start, Some(("bash", "c")), &long), Agent::Codex, 1).unwrap();
+    let detail = e.detail.unwrap();
+    assert!(detail.chars().count() <= 160 && !detail.contains('\n'));
+    let empty = to_event(&frame("kid", None, Kind::Permission, Phase::Start, Some(("bash", "c")), ""), Agent::Codex, 1).unwrap();
+    assert!(empty.detail.is_none());
+}

@@ -499,6 +499,12 @@ mod tests {
         assert_eq!(send(&host, "application/json", "", &body.replace("aether.pi-live/v1", "unknown")), 400);
         assert_eq!(send(&host, "application/json", "", &"x".repeat(MAX_BODY as usize + 1)), 413);
         assert_eq!(seen.lock().unwrap().len(), 1);
+        let ask = body.replace("\"message\"", "\"permission\"").replace("\"update\"", "\"start\"")
+            .replace("\"truncated\":false", "\"toolName\":\"bash\",\"toolCallId\":\"c1\",\"truncated\":false");
+        assert_eq!(send(&host, "application/json", "", &ask), 200);
+        assert_eq!(seen.lock().unwrap()[1].kind, crate::pi_live::Kind::Permission);
+        assert_eq!(send(&host, "application/json", "", &ask.replace("\"toolCallId\":\"c1\",", "")), 400);
+        assert_eq!(seen.lock().unwrap().len(), 2, "a malformed permission frame emits nothing");
     }
 
     #[test]

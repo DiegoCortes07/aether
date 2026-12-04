@@ -278,3 +278,35 @@ fn only_stalled_alerts_carry_the_caveat() {
     a.kind = AlertKind::ExecutionLoop;
     assert_eq!(a.detail(), None);
 }
+
+/// odd/tasks/aether-c2-observability-parity.md S8: a Gentle Shell approval wait travels the collector's path (frame parse, then
+/// `to_event`) and blocks exactly as Claude's does.
+fn gentle_permission(phase: crate::pi_live::Phase, ts: u64) -> AgentEvent {
+    let frame = crate::pi_live::parse(&format!(
+        r#"{{"schema":"aether.pi-live/v1","observerId":"o","sessionId":"gs","cwd":"/w/p","streamId":"p","sequence":1,"kind":"permission","phase":"{}","text":"rm -rf build","toolName":"bash","toolCallId":"c1","truncated":false}}"#,
+        if phase == crate::pi_live::Phase::Start { "start" } else { "end" })).unwrap();
+    crate::pi_live::to_event(&frame, Agent::Codex, ts).unwrap()
+}
+
+#[test]
+fn a_gentle_shell_permission_wait_is_an_unattended_block_like_claudes() {
+    let (m, seen) = monitor();
+    m.observe_at(&gentle_permission(crate::pi_live::Phase::Start, NOW - 1_000), NOW - 1_000);
+    m.tick_at(NOW + BLOCK_MS - 2_000);
+    assert!(kinds(&seen).is_empty());
+    m.tick_at(NOW + BLOCK_MS + 1);
+    assert_eq!(kinds(&seen), vec![(AlertKind::UnattendedBlock, AlertState::Open)]);
+    let resolved = NOW + BLOCK_MS + 10;
+    m.observe_at(&gentle_permission(crate::pi_live::Phase::End, resolved), resolved);
+    assert_eq!(kinds(&seen).last(), Some(&(AlertKind::UnattendedBlock, AlertState::Resolved)));
+    assert!(m.open_alerts().is_empty());
+}
+
+#[test]
+fn a_gentle_shell_permission_resolved_before_the_limit_never_blocks() {
+    let (m, seen) = monitor();
+    m.observe_at(&gentle_permission(crate::pi_live::Phase::Start, NOW - 1_000), NOW - 1_000);
+    m.observe_at(&gentle_permission(crate::pi_live::Phase::End, NOW + 5_000), NOW + 5_000);
+    m.tick_at(NOW + BLOCK_MS * 3);
+    assert!(kinds(&seen).iter().all(|(k, _)| *k != AlertKind::UnattendedBlock), "{:?}", kinds(&seen));
+}

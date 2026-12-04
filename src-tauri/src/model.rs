@@ -39,6 +39,9 @@ pub enum Kind {
     SubagentEnd,
     #[serde(rename = "permission.request")]
     PermissionRequest,
+    /// The approval a `PermissionRequest` waited for was answered (Gentle Shell live frames); carries no outcome.
+    #[serde(rename = "permission.resolved")]
+    PermissionResolved,
     #[serde(rename = "turn.end")]
     TurnEnd,
     #[serde(rename = "error")]

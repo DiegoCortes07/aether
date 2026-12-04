@@ -686,6 +686,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
                 row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" };
             }
             Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; }
+            Kind::PermissionResolved => { row.ended = false; row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" }; }
             Kind::TurnEnd => { row.ended = false; row.state = "idle"; row.open_tools.clear(); }
             Kind::Error => { row.ended = false; row.state = "error"; }
             Kind::Prompt => {
