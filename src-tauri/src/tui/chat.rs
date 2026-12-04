@@ -1252,6 +1252,29 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
 /// is plain words. A prompt and the agent's data are quoted blocks: a blank row, the label, then every row behind a bar;
 /// the prompt on `PROMPT_BG`, so the text that leaves for an agent is the one block that looks like no other.
 fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
+    /// `line` as rows of at most `width` cells that, put end to end, read exactly as `line`: a break goes after the last
+    /// space that fits and keeps it, so a card never makes "ab cd" and "ab   cd" look the same.
+    fn wrap_keeping_spaces(line: &str, width: usize) -> Vec<String> {
+        let (mut rows, mut cur, mut used, mut space) = (Vec::new(), String::new(), 0, None);
+        for c in line.chars() {
+            let w = last::cells(c);
+            if w > width { continue; }
+            if used + w > width {
+                let (head, rest) = match space.take() {
+                    Some(at) => { let (h, r) = cur.split_at(at + 1); (h.to_owned(), r.to_owned()) }
+                    None => (std::mem::take(&mut cur), String::new()),
+                };
+                used = rest.chars().map(last::cells).sum();
+                cur = rest;
+                rows.push(head);
+            }
+            if c == ' ' { space = Some(cur.len()); }
+            cur.push(c);
+            used += w;
+        }
+        rows.push(cur);
+        rows
+    }
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     for part in parts {
         if part.kind == PartKind::Action {
@@ -1266,7 +1289,7 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
         rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label.add_modifier(Modifier::BOLD))]));
         let text_room = room.saturating_sub(bar.width()).max(1);
-        for row in part.text.split('\n').flat_map(|line| if line.is_empty() { vec![String::new()] } else { last::wrap(line, text_room) }) {
+        for row in part.text.split('\n').flat_map(|line| if line.is_empty() { vec![String::new()] } else { wrap_keeping_spaces(line, text_room) }) {
             let pad = " ".repeat(text_room.saturating_sub(cells(&row)));
             rows.push(vec![bar.clone(), Span::styled(row, ink), Span::styled(pad, ink)]);
         }

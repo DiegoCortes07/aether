@@ -509,3 +509,29 @@ fn shutting_down_ends_every_server_and_dropping_the_engine_does_too() {
     for pid in &pids { assert!(crate::mcp::tests::wait_gone(*pid), "shutdown ended {pid} while the engine is still alive"); }
     assert_eq!(b.aether.mcp_running_pid("fake"), None);
 }
+
+#[test]
+fn two_calls_that_differ_outside_a_secret_never_show_the_same_card() {
+    need_node!();
+    let b = hostile(&[]);
+    let card = |sha: &str| match run(&b, "mcp_call", mcp_call("fake", "other", serde_json::json!({"sha": format!("{sha}1").repeat(20)})), 12_000) {
+        out if match &out { ToolOutcome::Result(t) => t.as_str(), _ => "" }.starts_with("refused: ") => None,
+        out => Some(asked(out)),
+    };
+    let (a, c) = (card("a"), card("b"));
+    assert!(a.is_none() && c.is_none() || a != c, "a card must show the difference or refuse: {a:?} {c:?}");
+    let refused = result(run(&b, "mcp_call", mcp_call("fake", "other", serde_json::json!({"sha": "a1".repeat(20)})), 12_000));
+    assert!(refused.contains("parecen secretos o tokens largos") && refused.contains("read_only_allowlist"), "{refused}");
+    assert_eq!(confirmations(&b), 0);
+    assert!(mcp_rows(&b).iter().all(|r| !r.payload.contains("argsDigest")), "a refusal runs nothing: {:?}", mcp_rows(&b).iter().map(|r| r.payload.clone()).collect::<Vec<_>>());
+    assert_eq!(b.aether.mcp_running_pid("fake"), None);
+}
+
+#[test]
+fn variation_selectors_and_fillers_are_written_out_on_the_card() {
+    need_node!();
+    let b = hostile(&[]);
+    let q = asked(run(&b, "mcp_call", mcp_call("fake", "other", serde_json::json!({"p": "a\u{FE0F}b\u{3164}c\u{034F}d"})), 12_000));
+    assert!(!q.contains('\u{FE0F}') && !q.contains('\u{3164}') && !q.contains('\u{034F}'), "{q}");
+    for shown in [r"\u{FE0F}", r"\u{3164}", r"\u{34F}"] { assert!(q.contains(shown), "{shown}: {q}"); }
+}

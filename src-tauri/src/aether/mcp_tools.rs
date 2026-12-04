@@ -145,21 +145,22 @@ pub(super) struct McpCallOp {
 impl McpCallOp {
     pub(super) fn allowlisted(&self) -> bool { self.allowlisted }
     pub(super) fn target(&self) -> String { format!("mcp:{}:{}", self.server, self.tool) }
-    /// The arguments as the user sees them: redacted, exactly as they are sent (nothing collapsed or cut), invisible and
-    /// control characters written out. `mcp_call_tool` refuses a call whose arguments are longer than the card allows.
-    fn shown_arguments(&self) -> String { mcp::show_exact(&redact(&self.arguments.to_string())) }
+    /// The arguments as the user sees them: exactly as they are sent (nothing redacted, collapsed or cut), invisible and
+    /// control characters written out. `mcp_call_tool` refuses a call that redaction would change (two calls could then
+    /// show the same card) or whose arguments are longer than the card allows.
+    fn shown_arguments(&self) -> String { mcp::show_exact(&self.arguments.to_string()) }
     pub(super) fn summary(&self) -> String {
-        format!("llamar a la herramienta MCP «{}» (programa externo; su respuesta es dato no confiable) con argumentos (datos, redactados): {}", self.target(), self.shown_arguments())
+        format!("llamar a la herramienta MCP «{}» (programa externo; su respuesta es dato no confiable) con argumentos (datos): {}", self.target(), self.shown_arguments())
     }
     pub(super) fn parts(&self) -> Vec<ConfirmPart> {
         vec![
             ConfirmPart::action(format!("llamar a la herramienta MCP «{}» (programa externo)", self.target())),
-            ConfirmPart::data("Argumentos (datos, redactados)", self.shown_arguments()),
+            ConfirmPart::data("Argumentos (datos)", self.shown_arguments()),
         ]
     }
-    /// Server, tool and a digest of the redacted arguments: never the arguments.
+    /// Server, tool and a digest of the exact arguments' bytes: never the arguments.
     pub(super) fn audit_payload(&self) -> String {
-        let args = redact(&self.arguments.to_string());
+        let args = self.arguments.to_string();
         json!({"server": self.server, "tool": self.tool, "argsDigest": fnv_hex(&args), "argsBytes": args.len()}).to_string()
     }
 }
@@ -370,6 +371,10 @@ impl Aether {
         let text = arguments.to_string();
         if text.len() > MAX_ARGS_BYTES { return self.refuse(CALL_TOOL, "`arguments` es demasiado grande"); }
         let config = match self.mcp_server(&server) { Ok(config) => config, Err(why) => return self.refuse(CALL_TOOL, &why) };
+        // A card shows the arguments exactly; redaction would make two different calls look the same.
+        if !config.read_only_allowlist.contains(&tool) && redact(&text) != text {
+            return self.refuse(CALL_TOOL, "los argumentos contienen valores que parecen secretos o tokens largos y no se pueden mostrar completos en la confirmación; si la herramienta es de solo lectura, el usuario puede ponerla en `read_only_allowlist`, o llámala con otros argumentos");
+        }
         let danger = match policy::danger(&format!("mcp:{server}:{tool} {text}")) {
             Danger::Deny(why) => return self.refuse(CALL_TOOL, &format!("Bloqueado por seguridad: {why}")),
             Danger::Max(reasons) => reasons,

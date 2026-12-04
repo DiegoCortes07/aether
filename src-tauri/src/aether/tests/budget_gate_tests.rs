@@ -146,9 +146,10 @@ fn the_world_mentions_budgets_only_when_one_is_at_warning_or_exceeded() {
     let r = mission_rig(&repo);
     assert!(!r.aether.world().contains("Presupuesto"), "no caps, no line");
     cap_project(&r, &repo, 2.50);
-    let before = r.aether.world();
+    // The world also carries freshness words that depend on elapsed time; only its budget lines matter here.
+    let budget_lines = |world: String| world.lines().filter(|l| l.contains("Presupuesto")).map(str::to_owned).collect::<Vec<_>>();
     spend(&r, &repo, "a", Some(0.10));
-    assert_eq!(r.aether.world(), before, "a cap that is Ok adds nothing");
+    assert!(budget_lines(r.aether.world()).is_empty(), "a cap that is Ok adds nothing: {}", r.aether.world());
     spend(&r, &repo, "b", Some(2.0));
     let world = r.aether.world();
     assert!(world.contains("Presupuesto: ") && world.contains("80 %"), "{world}");

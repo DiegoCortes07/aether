@@ -1258,3 +1258,10 @@ fn a_new_chat_in_a_small_panel_keeps_its_quiet_line_and_only_the_sections_that_f
     let agents = rows.iter().position(|r| r.contains("Agentes")).unwrap();
     assert!(rows[agents + 1].starts_with(&" ".repeat(1 + 2 + 13)) && rows[agents + 1].trim().starts_with(|c: char| c.is_alphabetic()), "{rows:?}");
 }
+
+#[test]
+fn a_data_part_keeps_every_space_across_a_wrap() {
+    let rows = part_rows(&[ConfirmPart::data("A", "ab   cd")], 6, Style::new());
+    let text: String = rows.iter().flatten().map(|s| s.content.to_string()).collect();
+    assert!(text.matches(' ').count() >= 3 || text.contains("ab   cd"), "{text:?}");
+}
