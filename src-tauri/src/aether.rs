@@ -30,6 +30,7 @@ pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
 mod live_test_tools;
+mod github_ci;
 mod live_test_handoff;
 mod deferred_integrate;
 pub mod protocol;
@@ -408,6 +409,8 @@ pub struct Aether {
     monitor: Arc<Monitor>,
     sink: EventSink,
     runner: Arc<dyn Runner>,
+    /// Read-only `gh` client with its 60 s cache (C5).
+    github_ci: github_ci::GithubCi,
     /// How long to wait for a new agent to be ready for its first instruction.
     task_wait: Duration,
     binding_wait: Mutex<Duration>,
@@ -845,12 +848,13 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 34] = [
+const READ_ONLY_TOOLS: [&str; 36] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents",
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
     "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "pipeline_status", live_test_tools::STATUS_TOOL,
+    github_ci::PR_TOOL, github_ci::LOG_TOOL,
 ];
 
 /// What a call that is not read-only gets in plan mode, before any gate, question or audit row: the result the model
@@ -1474,7 +1478,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -2406,9 +2410,11 @@ impl Aether {
             let live_test = live_test_tools::prompt_for(user);
             // Only when the user speaks of a chain of missions or one is open: the tools cost no byte of the rules otherwise.
             let pipelines = self.pipeline_prompt(user);
+            // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
+            let github = github_ci::prompt_for(user);
             let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
             let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
-            let suffix = format!("{cut}{live_test}{pipelines}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let suffix = format!("{cut}{live_test}{pipelines}{github}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (mut prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
                 limit.saturating_sub(research_tool.len()), &suffix, &digest,
@@ -3334,6 +3340,8 @@ impl Aether {
             "dispatch_mission" => self.dispatch_mission(call),
             "dispatch_pipeline" => self.dispatch_pipeline_tool(call),
             "pipeline_status" => self.pipeline_status_tool(call, budget),
+            github_ci::PR_TOOL => self.pr_status_tool(call, budget),
+            github_ci::LOG_TOOL => self.ci_failure_log_tool(call, budget),
             "pipeline_resume" => self.pipeline_resume_tool(call),
             "pipeline_cancel" => self.pipeline_cancel_tool(call),
             "mission_status" => self.mission_status(call, budget),
