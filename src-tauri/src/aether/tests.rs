@@ -3,6 +3,7 @@ mod latency_tests;
 mod adhoc_folder_tests;
 mod autonomy_scope_tests;
 mod budget_gate_tests;
+mod folder_mission_tests;
 mod github_ci_tests;
 mod mcp_tools_tests;
 mod pipeline_tests;

@@ -504,6 +504,17 @@ The final report then says whether the branch can be integrated as it stands, re
 
 AETHER never claims a verification it did not run: the gate is `aether-worktrees integrate`, which runs the project's verification on each branch before integrating it and is the tool to integrate missions and any other worktree (`docs/aether-worktrees.md`). `/merge` and `/discard` keep working as before for a single mission.
 
+## A mission on a folder that is not a Git repository (`isolation: "folder"`)
+
+`dispatch_mission` normally plans a worktree and a branch. For a folder that is **not** a Git repository (scripts, notes, a prototype under a saved root) the call may carry `"isolation": "folder"`; leaving it out (or `"worktree"`) is the normal mode, unchanged.
+
+- **When to use it:** the folder is inside a registered working root, passes the same guarded-folder rules as the other local folder tools, and is neither a Git repository nor inside one (read from the file system: a `.git` entry in the folder or any parent). A Git repository with `isolation: "folder"` is refused with the way back: use the normal worktree mode. A folder outside the roots is refused as before.
+- **No git runs, at any point:** no `rev-parse`, no `worktree add`, no branch, no diff read.
+- **It always asks**, whatever the autonomy switches or a typed launch say, and the card says exactly «Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)» beside the program, the folder and the task. A handoff (`HandoffBrief`) works as for a normal mission. The task is typed without the closing line about leaving a branch ready to integrate (there is no branch).
+- **After the yes:** the launch is audited like any dispatch and the agent starts with the folder itself as its working directory. The mission is tracked in memory with the folder as its location, so the C3 usage attribution resolves it by folder (`mission_for_folder`) and `mission_status` shows its usage.
+- **`mission_status`** lists it with `"isolation": "folder"`, `branch`, `worktree` and `base` null, `folder` set and the sentence above in `isolationNote`; worktree missions say `"isolation": "worktree"`. Its settle notice says it worked directly on the folder.
+- **What it does not protect:** there is no isolated branch, so every edit the agent makes lands directly in the folder, with no diff to review and no way back; `/merge` and `/discard` refuse it («sin worktree Git ni rama: no hay nada que integrar ni descartar»). Make a copy first if the folder matters.
+
 ## Decisions and limits
 
 - **Interactive, not headless.** ADR-09 is open and recommends headless. This feature runs the interactive agent in the ConPTY host because that is what was asked for. As a result:

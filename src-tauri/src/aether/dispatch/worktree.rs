@@ -24,6 +24,23 @@ pub struct Plan {
     pub source_branch: Option<String>,
 }
 
+impl Plan {
+    /// A mission that works directly on an authorized folder that is not a Git repository (`isolation: "folder"`): the
+    /// folder is both `repo` and `path`, and there is no branch or base commit (both empty).
+    pub fn folder(path: PathBuf, slug: &str) -> Plan {
+        Plan { repo: path.clone(), path, branch: String::new(), slug: slug.to_owned(), commit_base: String::new(), source_branch: None }
+    }
+
+    /// Whether this is a folder mission: no worktree, no branch, nothing to merge or discard.
+    pub fn is_folder(&self) -> bool { self.branch.is_empty() }
+}
+
+/// The nearest folder at or above `folder` that holds a `.git` entry (a repository, or inside one), read from the
+/// file system: a folder mission never runs git.
+pub fn git_ancestor(folder: &Path) -> Option<PathBuf> {
+    folder.ancestors().find(|dir| exists_at_all(&dir.join(".git"))).map(Path::to_path_buf)
+}
+
 /// A slug from free text: lowercase ASCII words joined by dashes, whole words up to `SLUG_MAX`; "mision" when
 /// nothing usable is left.
 pub fn slugify(text: &str) -> String {

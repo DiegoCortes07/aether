@@ -247,8 +247,14 @@ fn stat(runner: &dyn Runner, repo: &Path, source: &str, branch: &str) -> Vec<Str
     shown
 }
 
+/// Why a folder mission (no worktree, no branch) has nothing to merge or discard.
+fn folder_refusal(plan: &Plan, action: &str) -> String {
+    format!("la misión «{}» trabajó directamente sobre la carpeta {} sin worktree Git ni rama: no hay nada que integrar ni descartar; sus cambios ya están en la carpeta; no {action}", plan.slug, plan.path.to_string_lossy())
+}
+
 /// Every precondition of a `/merge`, in the order a person fixes them; nothing is written.
 pub(crate) fn merge_facts(runner: &dyn Runner, plan: &Plan) -> Result<MergeFacts, String> {
+    if plan.is_folder() { return Err(folder_refusal(plan, "integro nada")); }
     let source = plan.source_branch.clone().ok_or_else(|| {
         "no sé de qué rama salió esta misión: tu repositorio no estaba en ninguna rama (HEAD suelto) cuando se despachó; intégrala tú con git".to_owned()
     })?;
@@ -353,6 +359,7 @@ fn undo(runner: &dyn Runner, plan: &Plan, facts: &MergeFacts, before: &[String],
 /// What a `/discard` would delete and lose. The folder must be the mission's own registered worktree on its own
 /// `aether/<slug>-…` branch, or nothing is offered.
 pub(crate) fn discard_facts(runner: &dyn Runner, plan: &Plan) -> Result<DiscardFacts, String> {
+    if plan.is_folder() { return Err(folder_refusal(plan, "borro nada")); }
     if !plan.branch.starts_with(&format!("aether/{}-", plan.slug)) {
         return Err(format!("{NOT_OWN}; no borro nada"));
     }
