@@ -17,6 +17,8 @@ pub(crate) const FINISH: &str = "Deja la rama lista para integrar antes de dar l
 - Si el repositorio incluye `scripts/verify.mjs`, usa `node scripts/verify.mjs quick` durante el trabajo y `node scripts/verify.mjs full` antes de integrar.\n\
 - No integres la rama ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.";
+/// The closing words of a mission that works directly on a folder with no Git: nothing to commit or integrate.
+pub(crate) const FOLDER_FINISH: &str = "Trabajas directamente sobre la carpeta, sin Git: no ejecutes git init ni hagas commits ni crees ramas. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos) y qué no pudiste hacer.";
 /// The same, short enough to follow a task typed straight into the agent (a mission with no handoff file).
 pub(crate) const SHORT_FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto (`.aether/project.json` si existe) y cierra con una línea: RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
 pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto (`.aether/project.json` si existe; si está `scripts/verify.mjs`, usa `node scripts/verify.mjs quick` durante el trabajo y `node scripts/verify.mjs full` antes de integrar) y cierra con una línea: RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
@@ -154,6 +156,21 @@ impl Handoff {
     }
 
     pub(crate) fn markdown(&self) -> &str { &self.0 }
+
+    /// The same handoff for a mission that works directly on a folder without Git: its finish section carries the folder
+    /// words instead of the branch, commit and integration ones.
+    fn for_folder(&self) -> Self {
+        let (branch, folder) = (format!("## finish
+
+{FINISH}
+
+"), format!("## finish
+
+{FOLDER_FINISH}
+
+"));
+        Self(self.0.replacen(&branch, &folder, 1))
+    }
 }
 
 #[derive(Clone)]
@@ -242,6 +259,8 @@ impl HandoffStore {
         let name = base.file_name().ok_or("base de handoff inválida")?;
         let mut dir = fs::canonicalize(parent).map_err(problem)?.join(name);
         let project = fs::canonicalize(project).map_err(problem)?;
+        // Decided here, where the folder is known: a project with no Git (no worktree, no branch) is a folder mission.
+        let handoff = &if crate::aether::dispatch::worktree::git_ancestor(&project).is_none() { handoff.for_folder() } else { handoff.clone() };
         let norm = |p: &Path| crate::assistant::norm(&p.to_string_lossy());
         let parent = norm(&dir);
         let project = norm(&project);

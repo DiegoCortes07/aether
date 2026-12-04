@@ -765,6 +765,12 @@ impl Aether {
                     ),
                 );
             }
+            if found.request.plan.is_folder() {
+                return self.refuse(
+                    TOOL,
+                    &format!("la misión «{}» ({}): {}", found.request.plan.slug, found.request.id, crate::aether::resolve::NO_WORKTREE),
+                );
+            }
             if found.discarded {
                 return self.refuse(
                     TOOL,

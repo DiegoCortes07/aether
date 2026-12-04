@@ -1629,3 +1629,29 @@ fn run_command_audit_redacts_secret_filenames_glued_to_shell_metacharacters() {
         );
     }
 }
+
+#[test]
+fn a_folder_mission_with_a_handoff_is_not_told_to_commit_on_a_branch() {
+    let root = std::env::temp_dir().join(format!("c7-folder-handoff-{}", uuid::Uuid::new_v4()));
+    let folder = root.join("notas");
+    std::fs::create_dir_all(&folder).unwrap();
+    let args = serde_json::json!({"repo": folder.to_string_lossy(), "program": "claude", "slug": "notas", "isolation": "folder", "task": "Ordena las notas",
+        "handoff": {"objective":"Ordena las notas","context":"Carpeta sin Git","constraints":"No borres nada","format":"Lista","plan":"Leer y ordenar","acceptance":"Notas ordenadas"}});
+    let reply = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":args}]}).to_string();
+    let runner = Arc::new(DelegationGit { root: root.clone(), mission: Mutex::new(None) });
+    let rig = rig_with_runner(root.clone(), folder.clone(), root.join("checkpoints"), &[&reply], true, runner);
+    rig.memory.aether_add_root(&root.to_string_lossy(), 1).unwrap();
+    rig.host.record_mission.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.aether.mock_mission_spawn.store(true, std::sync::atomic::Ordering::SeqCst);
+    let base = root.join("agent-radar");
+    *rig.aether.handoff_store.lock().unwrap() = Some(super::handoff::HandoffStore::new(base.clone()));
+    rig.aether.say("Ordena mis notas").unwrap();
+    assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("Sin worktree Git")), "{:?}", rig.confirms());
+    assert!(rig.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+    let md = std::fs::read_to_string(entry.path()).unwrap();
+    assert!(!md.contains("en esta rama") && !md.contains("RAMA LISTA PARA INTEGRAR"), "{md}");
+    assert!(md.contains("no ejecutes git init") && md.contains("resume qué archivos cambiaste"), "{md}");
+    assert!(!folder.join(".git").exists());
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -323,6 +323,7 @@ impl Op {
             Op::ResolveMission(r) => r.target(),
             Op::StopIntegrator(r) => r.target(),
             Op::ScheduleIntegration(s) => s.target(),
+            Op::Dispatch(m) if m.plan.is_folder() => format!("{} | isolation=folder | {}", m.plan.path.to_string_lossy(), m.program),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),

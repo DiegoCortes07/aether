@@ -22,6 +22,8 @@ pub(super) const STATUS: &str = live::STATUS;
 pub(super) const PROMPT: &str = live::PROMPT;
 
 pub(super) const TOOL: &str = "resolve_mission";
+/// Said by everything that needs a mission's branch when the mission worked directly on a folder.
+pub(super) const NO_WORKTREE: &str = "misión sin worktree Git: no hay rama que integrar";
 pub(super) const AUDIT: &str = "aether_resolve_mission";
 const TASK: &str = "Resuelve el merge en este worktree aislado: conserva la intención de ambos lados. Si no puedes combinarlos sin perder trabajo, no elijas un lado ni hagas el commit de merge: explica qué decisión necesita la persona. Si conservas el trabajo de otra forma, declara cada excepción con dos trailers del commit: Aether-Drop: lado ruta y Aether-Drop-Reason: lado ruta | explicación (lado: mision o base). No declares ambos lados de un archivo. Ejecuta verify.full de .aether/project.json (por ejemplo, con aether-worktrees verify) y solo si pasa haz el commit de merge. No hagas push ni cambies ninguna otra rama. Al terminar, deja la terminal en reposo.";
 
@@ -97,6 +99,7 @@ impl Aether {
         let m = self.mission_named(name)?;
         if m.discarded { return Err("la misión ya se descartó: su rama ya no existe".into()); }
         let p = &m.request.plan;
+        if p.is_folder() { return Err(NO_WORKTREE.into()); }
         let source = p.source_branch.clone().ok_or("no sé de qué rama salió esta misión; no puedo comprobar sus conflictos")?;
         self.mission_repo_allowed(&p.repo)?;
         self.background.available(&p.repo.to_string_lossy(), now_ms())?;

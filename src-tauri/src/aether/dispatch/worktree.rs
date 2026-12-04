@@ -35,10 +35,15 @@ impl Plan {
     pub fn is_folder(&self) -> bool { self.branch.is_empty() }
 }
 
-/// The nearest folder at or above `folder` that holds a `.git` entry (a repository, or inside one), read from the
-/// file system: a folder mission never runs git.
+/// The nearest folder at or above `folder` that holds a `.git` entry or is itself a bare repository (a repository, or
+/// inside one), read from the file system: a folder mission never runs git.
 pub fn git_ancestor(folder: &Path) -> Option<PathBuf> {
-    folder.ancestors().find(|dir| exists_at_all(&dir.join(".git"))).map(Path::to_path_buf)
+    folder.ancestors().find(|dir| exists_at_all(&dir.join(".git")) || looks_bare(dir)).map(Path::to_path_buf)
+}
+
+/// A bare repository has no `.git` entry: its own `HEAD` file with `objects/` and `refs/` beside it.
+fn looks_bare(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
 /// A slug from free text: lowercase ASCII words joined by dashes, whole words up to `SLUG_MAX`; "mision" when

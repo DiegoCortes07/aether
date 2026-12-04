@@ -164,3 +164,58 @@ fn the_default_dispatch_still_plans_a_worktree_and_does_not_mention_the_folder_m
         assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("spawn ")), "asking starts nothing");
     }
 }
+
+#[test]
+fn the_audit_row_of_a_folder_dispatch_says_it_is_a_folder_mission() {
+    let b = build(vec![], none());
+    let folder = b.project("notas");
+    b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &args(&folder, serde_json::json!({}))));
+    b.aether.say("lanza un agente en notas").unwrap();
+    b.aether.say("sí").unwrap();
+    let rows: Vec<_> = b.memory.audit_list(10).into_iter().filter(|e| e.action_kind == "aether_dispatch_mission").collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let target = rows[0].target_session.clone().unwrap();
+    assert!(target.contains("isolation=folder") && target.ends_with("| claude") && !target.contains(" |  | "), "{target}");
+}
+
+#[test]
+fn the_task_typed_into_a_folder_agent_has_no_commit_or_branch_instruction() {
+    let b = build(vec![], none());
+    let folder = b.project("notas");
+    b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &args(&folder, serde_json::json!({}))));
+    let q = b.aether.say("lanza un agente en notas").unwrap().reply;
+    b.aether.say("sí").unwrap();
+    let typed = b.host.log.lock().unwrap().iter().filter(|l| l.contains(TASK)).cloned().collect::<Vec<_>>().join("\n");
+    for text in [q.as_str(), typed.as_str()] {
+        assert!(!text.contains("en esta rama") && !text.contains("RAMA LISTA PARA INTEGRAR") && !text.contains("commit"), "{text}");
+    }
+}
+
+#[test]
+fn scheduling_an_integration_or_resolving_a_folder_mission_is_refused_before_any_git_command() {
+    let b = build(vec![], none());
+    let folder = b.project("notas");
+    b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &args(&folder, serde_json::json!({}))));
+    b.aether.say("lanza un agente en notas").unwrap();
+    b.aether.say("sí").unwrap();
+    let before = b.cmds.calls();
+    let out = b.aether.run_direct(&Call { tool: "resolve_mission".into(), args: serde_json::json!({"mission": "notas"}) }).unwrap();
+    let Direct::Refused(why) = &out else { panic!("{out:?}") };
+    assert!(why.contains("misión sin worktree Git: no hay rama que integrar") && !why.contains("no sé de qué rama"), "{why}");
+    let ToolOutcome::Result(res) = b.aether.run_tool(&Call { tool: "schedule_worktree_integration".into(), args: serde_json::json!({"missions": ["notas"]}) }, 16_000) else { panic!("expected a refusal") };
+    assert!(res.starts_with("refused:") && res.contains("misión sin worktree Git: no hay rama que integrar"), "{res}");
+    assert_eq!(b.cmds.calls(), before, "no git command");
+    assert!(!b.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { title, .. } if title == "aether_schedule_integration")));
+}
+
+#[test]
+fn a_bare_repository_folder_is_refused_like_any_other_repository() {
+    let b = build(vec![], none());
+    let bare = b.project("x.git");
+    let bare = std::path::Path::new(&bare);
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for dir in ["objects", "refs"] { std::fs::create_dir(bare.join(dir)).unwrap(); }
+    let p = refused(&b, &bare.to_string_lossy(), serde_json::json!({}));
+    assert!(p.contains("refused: esa carpeta es un repositorio Git o está dentro de uno"), "{p}");
+    assert!(spawned(&b).is_empty() && b.cmds.calls().is_empty());
+}
