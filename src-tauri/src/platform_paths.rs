@@ -19,6 +19,8 @@ pub(crate) const WINDOWS_DATA_IDENTIFIER: &str = "dev.diegocortes.agentradar";
 pub(crate) const WINDOWS_STATE_NAME: &str = "agent-radar";
 /// The folder under each XDG base directory.
 pub(crate) const UNIX_NAME: &str = "aether";
+/// `std::env::consts::OS` on macOS.
+const MACOS: &str = "macos";
 
 /// How a variable is read: the process environment in production, a closure in tests.
 pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -39,10 +41,22 @@ fn xdg(env: Lookup, variable: &str, fallback: &[&str]) -> Option<PathBuf> {
     Some(base.join(UNIX_NAME))
 }
 
-/// `$XDG_DATA_HOME/aether`, else `~/.local/share/aether`.
+/// `$XDG_DATA_HOME/aether`, else `~/.local/share/aether` (on macOS `~/Library/Application Support/aether`).
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn unix_data_root(env: Lookup) -> Option<PathBuf> {
-    xdg(env, "XDG_DATA_HOME", &[".local", "share"])
+    unix_data_root_for(std::env::consts::OS, env)
+}
+
+/// `unix_data_root` for the named OS (`std::env::consts::OS`): only `"macos"` differs, and only when `XDG_DATA_HOME` is
+/// unusable. The OS is a value, not a `cfg`, so every platform compiles and tests the macOS answer.
+pub(crate) fn unix_data_root_for(os: &str, env: Lookup) -> Option<PathBuf> {
+    if os == MACOS { xdg(env, "XDG_DATA_HOME", &["Library", "Application Support"]) } else { xdg(env, "XDG_DATA_HOME", &[".local", "share"]) }
+}
+
+/// `$XDG_CACHE_HOME/aether`, else `~/.cache/aether` (on macOS `~/Library/Caches/aether`) for the named OS.
+#[allow(dead_code)] // Nothing caches yet; the macOS layout is decided here so the first caller cannot pick another.
+pub(crate) fn unix_cache_dir_for(os: &str, env: Lookup) -> Option<PathBuf> {
+    if os == MACOS { xdg(env, "XDG_CACHE_HOME", &["Library", "Caches"]) } else { xdg(env, "XDG_CACHE_HOME", &[".cache"]) }
 }
 
 /// `$XDG_STATE_HOME/aether`, else `~/.local/state/aether`.
@@ -68,13 +82,16 @@ pub(crate) fn windows_state_dir(local_app_data: Option<OsString>) -> Option<Path
 /// `aether/edit/paths.rs`), so they cannot drift. The Windows guards keep their own lists.
 pub(crate) const UNIX_SYSTEM_DIRS: [&str; 12] = ["etc", "usr", "bin", "sbin", "lib", "lib64", "var", "proc", "sys", "boot", "dev", "root"];
 
-/// `true` on Unix when `path` is absolute and its first component, after resolving `.` and `..` by text, is one of
-/// `UNIX_SYSTEM_DIRS`. Whole components, case-sensitive (`/etcetera` and `/Etc` are not `/etc`). The bare root `/` is not
-/// answered here (every guard already refuses it as a drive root). Callers pass real paths wherever they have them, so a
-/// link into one of these folders is caught as the folder it leads to. Always `false` on Windows.
-pub(crate) fn is_unix_system_path(path: &Path) -> bool {
-    if cfg!(not(unix)) || !path.is_absolute() { return false; }
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+/// The macOS system directories, refused on every Unix: `/System`, `/Library` and `/Applications` hold the OS and its apps,
+/// `/private` is where `/etc` and `/var` really live (`/private/etc`, `/private/var`), `/cores` holds crash dumps and
+/// `/Volumes` is where network shares and external disks mount (a root there can be remote or removable, and is never
+/// a project the user owns). They do not exist on Linux, so refusing them there costs nothing and spares a run-time OS switch.
+/// Compared ASCII case-insensitively: the default macOS volume is case-insensitive, so `/system` is `/System`.
+pub(crate) const MACOS_SYSTEM_DIRS: [&str; 6] = ["System", "Library", "private", "Applications", "Volumes", "cores"];
+
+/// `path` with `.` and `..` resolved by text, as the components it names.
+fn clean_components(path: &Path) -> Vec<&std::ffi::OsStr> {
+    let mut parts = Vec::new();
     for part in path.components() {
         match part {
             Component::Normal(name) => parts.push(name),
@@ -82,7 +99,37 @@ pub(crate) fn is_unix_system_path(path: &Path) -> bool {
             _ => {}
         }
     }
-    parts.first().is_some_and(|first| UNIX_SYSTEM_DIRS.iter().any(|dir| first.to_str() == Some(dir)))
+    parts
+}
+
+/// The text rule behind `is_unix_system_path`, with no OS check so every platform can test it: `path` starts at a root and
+/// its first component, after resolving `.` and `..` by text, is one of `UNIX_SYSTEM_DIRS` (whole components, case-sensitive)
+/// or one of `MACOS_SYSTEM_DIRS` (case-insensitive).
+pub(crate) fn system_dir_path(path: &Path) -> bool {
+    if !path.has_root() { return false; }
+    let parts = clean_components(path);
+    let Some(first) = parts.first().and_then(|first| first.to_str()) else { return false };
+    UNIX_SYSTEM_DIRS.contains(&first) || MACOS_SYSTEM_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(first))
+}
+
+/// `true` on Unix when `path` is absolute and its first component, after resolving `.` and `..` by text, is one of
+/// `UNIX_SYSTEM_DIRS` or `MACOS_SYSTEM_DIRS`. Whole components (`/etcetera` is not `/etc`); the Linux names are
+/// case-sensitive (`/Etc` is not `/etc`). The bare root `/` is not answered here (every guard already refuses it as a
+/// drive root). Callers pass real paths wherever they have them, so a link into one of these folders is caught as the
+/// folder it leads to. Always `false` on Windows.
+pub(crate) fn is_unix_system_path(path: &Path) -> bool {
+    cfg!(unix) && system_dir_path(path)
+}
+
+/// `true` when `os` is macOS and `path` is the user's `~/Library` (from `HOME`) or anything under it: application data,
+/// preferences and the keychains live there, so it is no working root. Whole components, `Library` case-insensitive,
+/// `.` and `..` resolved by text. Off macOS `~/Library` is an ordinary folder.
+pub(crate) fn user_library_path(os: &str, path: &Path, env: Lookup) -> bool {
+    if os != MACOS || !path.has_root() { return false; }
+    let Some(home) = rooted(env, "HOME") else { return false };
+    let home = clean_components(&home);
+    let wanted = clean_components(path);
+    wanted.len() > home.len() && wanted.starts_with(&home) && wanted[home.len()].to_str().is_some_and(|name| name.eq_ignore_ascii_case("Library"))
 }
 
 /// The folder each of these resolves to, spelled and (when it exists) real: Aether's own data, state and runtime folders.
@@ -113,21 +160,7 @@ fn aether_folders(env: Lookup) -> Vec<PathBuf> {
     folders
 }
 
-/// `path` with `.` and `..` resolved by text, as the components it names.
-#[cfg(unix)]
-fn clean_components(path: &Path) -> Vec<&std::ffi::OsStr> {
-    let mut parts = Vec::new();
-    for part in path.components() {
-        match part {
-            Component::Normal(name) => parts.push(name),
-            Component::ParentDir => { parts.pop(); }
-            _ => {}
-        }
-    }
-    parts
-}
-
-/// `true` on Unix when `path` is absolute and is, or is under, a folder of Aether's own: `~/.local/share/aether` and
+/// `true` when `path` is the user's `~/Library` on macOS (`user_library_path`), or on Unix when it is absolute and is, or is under, a folder of Aether's own: `~/.local/share/aether` and
 /// `~/.local/state/aether`, and the data, state and runtime folders this process resolves to (an `XDG_DATA_HOME`,
 /// `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` override moves them). It is what the `appdata` component of the Windows guards does
 /// for `%APPDATA%`: the assistant's local reads, folder actions, working roots and edit targets stay out of the database
@@ -135,10 +168,11 @@ fn clean_components(path: &Path) -> Vec<&std::ffi::OsStr> {
 /// and as it really is on disk, so callers pass real paths wherever they have them. A sibling such as
 /// `~/.local/share/aether-notes` is not Aether's. Always `false` on Windows, whose guards keep their own rule.
 pub(crate) fn is_aether_data_path(path: &Path) -> bool {
+    if user_library_path(std::env::consts::OS, path, &process_env) { return true; }
     #[cfg(unix)]
     return is_aether_data_path_in(path, &process_env);
     #[cfg(not(unix))]
-    return { let _ = path; false };
+    return false;
 }
 
 /// `is_aether_data_path` over an injected environment.
@@ -175,9 +209,8 @@ pub(crate) fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }
 
-#[cfg(unix)]
 fn process_env(name: &str) -> Option<OsString> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(value) = TEST_ENV.with(|slot| slot.borrow().as_ref().map(|env| env(name))) {
         return value;
     }

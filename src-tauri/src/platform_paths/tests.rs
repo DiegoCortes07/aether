@@ -223,3 +223,105 @@ fn on_windows_nothing_is_an_aether_data_path_because_the_appdata_component_keeps
         assert!(!is_aether_data_path(Path::new(text)), "{text}");
     }
 }
+
+// macOS (S1): chosen at run time from the OS name, so these run on every platform.
+
+#[test]
+fn on_macos_the_data_and_cache_roots_are_xdg_when_absolute_else_under_library() {
+    let set = env(&[("XDG_DATA_HOME", "/data"), ("XDG_CACHE_HOME", "/cache"), ("HOME", "/Users/u")]);
+    assert_eq!(unix_data_root_for("macos", &set), Some(path(&["/data", "aether"])));
+    assert_eq!(unix_cache_dir_for("macos", &set), Some(path(&["/cache", "aether"])));
+    let home_only = env(&[("HOME", "/Users/u")]);
+    assert_eq!(unix_data_root_for("macos", &home_only), Some(path(&["/Users/u", "Library", "Application Support", "aether"])));
+    assert_eq!(unix_cache_dir_for("macos", &home_only), Some(path(&["/Users/u", "Library", "Caches", "aether"])));
+    let bad = env(&[("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", ""), ("HOME", "/Users/u")]);
+    assert_eq!(unix_data_root_for("macos", &bad), unix_data_root_for("macos", &home_only));
+    assert_eq!(unix_cache_dir_for("macos", &bad), unix_cache_dir_for("macos", &home_only));
+    assert_eq!(unix_data_root_for("macos", &env(&[])), None);
+    assert_eq!(unix_cache_dir_for("macos", &env(&[("HOME", "rel")])), None);
+}
+
+#[test]
+fn on_linux_and_other_systems_the_roots_are_exactly_the_xdg_ones() {
+    for os in ["linux", "freebsd", "windows", ""] {
+        let set = env(&[("XDG_DATA_HOME", "/data"), ("XDG_CACHE_HOME", "/cache"), ("HOME", "/home/u")]);
+        assert_eq!(unix_data_root_for(os, &set), unix_data_root(&set), "{os}");
+        assert_eq!(unix_data_root_for(os, &set), Some(path(&["/data", "aether"])), "{os}");
+        assert_eq!(unix_cache_dir_for(os, &set), Some(path(&["/cache", "aether"])), "{os}");
+        let home_only = env(&[("HOME", "/home/u")]);
+        assert_eq!(unix_data_root_for(os, &home_only), Some(path(&["/home/u", ".local", "share", "aether"])), "{os}");
+        assert_eq!(unix_cache_dir_for(os, &home_only), Some(path(&["/home/u", ".cache", "aether"])), "{os}");
+        assert_eq!(unix_data_root_for(os, &env(&[])), None, "{os}");
+        assert_eq!(unix_cache_dir_for(os, &env(&[])), None, "{os}");
+    }
+}
+
+#[test]
+fn the_macos_system_directories_are_these_six() {
+    assert_eq!(MACOS_SYSTEM_DIRS, ["System", "Library", "private", "Applications", "Volumes", "cores"]);
+}
+
+#[test]
+fn each_macos_system_directory_is_refused_as_a_root_and_for_everything_under_it() {
+    for dir in MACOS_SYSTEM_DIRS {
+        for text in [format!("/{dir}"), format!("/{dir}/"), format!("/{dir}/child"), format!("/./{dir}/x"), format!("/tmp/../{dir}/x")] {
+            assert!(system_dir_path(Path::new(&text)), "{text}");
+        }
+    }
+    for text in ["/private/etc/hosts", "/private/var/folders/x", "/Volumes/Disk/proj", "/System/Library/Fonts", "/Library/Fonts", "/Applications/App.app"] {
+        assert!(system_dir_path(Path::new(text)), "{text}");
+    }
+    // The default macOS volume is case-insensitive, so a different case must not slip through.
+    assert!(system_dir_path(Path::new("/system/x")) && system_dir_path(Path::new("/APPLICATIONS")));
+}
+
+#[test]
+fn user_folders_and_look_alikes_are_not_system_paths() {
+    for fine in ["/Users/x/Projects", "/Users/x", "/Users", "/home/x/Library", "/tmp", "/Systems", "/privately", "/cores2", "/Volumes2/x",
+        "/Users/x/Volumes", "/", "/tmp/..", "relative/System", "System", ""] {
+        assert!(!system_dir_path(Path::new(fine)), "{fine:?}");
+    }
+    // The twelve existing refusals are untouched.
+    for dir in UNIX_SYSTEM_DIRS {
+        assert!(system_dir_path(Path::new(&format!("/{dir}/x"))), "/{dir}/x");
+    }
+    assert!(!system_dir_path(Path::new("/Etc")), "the Linux names stay case-sensitive");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_public_unix_guard_refuses_the_macos_directories_on_every_unix() {
+    for text in ["/System", "/Library/x", "/private/etc", "/Applications", "/Volumes/x", "/cores"] {
+        assert!(is_unix_system_path(Path::new(text)), "{text}");
+    }
+    assert!(!is_unix_system_path(Path::new("/Users/x/Projects")));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_path_is_never_a_macos_system_path_for_the_public_guard() {
+    for text in ["/System", "/Library", r"C:\Library", r"C:\Applications"] {
+        assert!(!is_unix_system_path(Path::new(text)), "{text}");
+    }
+}
+
+#[test]
+fn on_macos_the_users_own_library_is_refused_as_a_root_and_nothing_else_of_theirs() {
+    let home = env(&[("HOME", "/Users/x")]);
+    for text in ["/Users/x/Library", "/Users/x/Library/", "/Users/x/Library/Preferences/a.plist", "/Users/x/./Library/x", "/Users/x/Projects/../Library/x", "/Users/x/library"] {
+        assert!(user_library_path("macos", Path::new(text), &home), "{text}");
+    }
+    for fine in ["/Users/x", "/Users/x/Projects", "/Users/x/Projects/Library", "/Users/y/Library", "/Users/xy/Library", "/Library", "relative/Library", ""] {
+        assert!(!user_library_path("macos", Path::new(fine), &home), "{fine:?}");
+    }
+    assert!(!user_library_path("macos", Path::new("/Users/x/Library"), &env(&[])), "no home, nothing to protect");
+    assert!(!user_library_path("macos", Path::new("/Users/x/Library"), &env(&[("HOME", "Users/x")])));
+}
+
+#[test]
+fn off_macos_a_folder_called_library_in_the_home_is_an_ordinary_folder() {
+    let home = env(&[("HOME", "/home/x")]);
+    for os in ["linux", "windows", "freebsd"] {
+        assert!(!user_library_path(os, Path::new("/home/x/Library/books"), &home), "{os}");
+    }
+}

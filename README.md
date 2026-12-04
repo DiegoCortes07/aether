@@ -180,6 +180,7 @@ El manifiesto de `src-tauri` produce `aether-tui`, `aether-observer` y `agent-ra
 | Socket del observador y bloqueos de instancia | tubería con nombre (*named pipe*) | `$XDG_RUNTIME_DIR/aether` (por defecto, la carpeta de estado) |
 
 - Las claves API se guardan en el Administrador de credenciales de Windows o en el Secret Service de Linux, no en esas carpetas; sin ese servicio solo se leen de las variables de entorno.
+- Las rutas de macOS (`~/Library/Application Support/aether`, `~/Library/Caches/aether` o `$XDG_*`) y su lista de directorios del sistema ya están resueltas en el código y probadas, pero todavía no se compilan binarios de macOS.
 - En Linux esas carpetas de runtime y estado se crean con modo `0700` y el socket del observador con `0600` (ver [arquitectura](docs/ARCHITECTURE.md)).
 
 ## Pruebas
