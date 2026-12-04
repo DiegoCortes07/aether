@@ -1,7 +1,10 @@
 //! The clock of the TUI's few small animations: the spinners of the chat's live rows (a running turn, its tool row, a
 //! running `!` line), the star of the pending task in course, which twinkles on the frames of that same running turn
-//! (`chat::constellation`), and the turning dot of a working session on the radar. Nothing else animates (the sky of
-//! `universe.rs` stays still).
+//! (`chat::constellation`), the turning dot of a working session on the radar, and, with «Riel · Órbita», the moons of
+//! the orbit (`universe::orbit`, bandeja-riel-orbita S12): a working agent's goes round in 48 s, every other one stays
+//! still. They move only at these frames, which run only while some session works (the radar's `moving`): with all
+//! resting or waiting the orbit asks for no frame, and the screen at rest never wakes for it. Nothing else
+//! animates (the sky of `universe.rs` stays still).
 //!
 //! The cap. One frame lasts `FRAME` (100 ms): the animations run at 10 fps at most, never above the 15 fps maximum
 //! (`MAX_FPS`) the TUI allows them. A frame's phase is a pure function of the time since the clock started

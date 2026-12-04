@@ -37,8 +37,15 @@ impl Term for Console {
     fn raw_on(&mut self) -> io::Result<()> { crossterm::terminal::enable_raw_mode() }
     fn alt_on(&mut self) -> io::Result<()> { Self::exec(crossterm::terminal::EnterAlternateScreen) }
     fn hide_cursor(&mut self) -> io::Result<()> { Self::exec(crossterm::cursor::Hide) }
-    fn mouse_on(&mut self) -> io::Result<()> { Self::exec(crossterm::event::EnableMouseCapture) }
-    fn mouse_off(&mut self) -> io::Result<()> { Self::exec(crossterm::event::DisableMouseCapture) }
+    // The focus reports go with the mouse: `tui::away` reads a focus lost as the user leaving (bandeja-riel-orbita S15).
+    fn mouse_on(&mut self) -> io::Result<()> {
+        Self::exec(crossterm::event::EnableMouseCapture)?;
+        Self::exec(crossterm::event::EnableFocusChange)
+    }
+    fn mouse_off(&mut self) -> io::Result<()> {
+        let focus = Self::exec(crossterm::event::DisableFocusChange);
+        Self::exec(crossterm::event::DisableMouseCapture).and(focus)
+    }
     fn show_cursor(&mut self) -> io::Result<()> { Self::exec(crossterm::cursor::Show) }
     fn alt_off(&mut self) -> io::Result<()> { Self::exec(crossterm::terminal::LeaveAlternateScreen) }
     fn raw_off(&mut self) -> io::Result<()> { crossterm::terminal::disable_raw_mode() }

@@ -245,7 +245,7 @@ fn claude_status() -> ClaudeUsageStatus {
 }
 
 fn run_with(request: &Request, events: &EventStore, usage: &UsageStore, claude: Option<ClaudeUsageStatus>) -> Response {
-    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude, None, None)
+    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude, None, None, None)
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn the_status_is_counted_in_the_budget_boundary() {
 
 fn status_with(write_failures: Option<u64>) -> Response {
     let events = EventStore::new(1);
-    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, write_failures, None)
+    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, write_failures, None, None)
 }
 
 
@@ -403,7 +403,7 @@ fn the_build_field_is_additive_on_the_wire() {
 
 fn status_feed(feed: Option<&CoverageSnapshot>) -> Response {
     let events = EventStore::new(1);
-    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, None, feed)
+    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, None, feed, None)
 }
 
 fn snapshot_of(n: usize) -> CoverageSnapshot {

@@ -235,6 +235,13 @@ impl TerminalClient {
         self.inner.request("write_guarded", json!({ "id": id, "data": data, "expectedOwner": owner }), REQUEST_TIMEOUT).map(|_| ())
     }
 
+    /// Writes `data` only while session `id`'s screen is exactly `screen` (rows as [`Self::screen`] returns them): the
+    /// host checks and writes under one lock (bandeja S5). A changed screen is refused with `screen_changed`; a host
+    /// built before this operation answers `bad_request`. Either way nothing reaches the program.
+    pub fn write_if_screen(&self, id: &str, data: &[u8], screen: &[String]) -> Result<(), TermError> {
+        self.inner.request("write_if_screen", json!({ "id": id, "data": base64::encode(data), "screen": screen }), REQUEST_TIMEOUT).map(|_| ())
+    }
+
     pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<(), TermError> {
         self.write(id, &base64::encode(data))
     }

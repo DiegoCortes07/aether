@@ -131,3 +131,13 @@ fn rejects_non_plan_payloads_and_steps_outside_the_target_allowlist() {
         .validate()
         .is_err());
 }
+
+/// bandeja-riel-orbita S13: the rail counts the steps a running run finished, whatever their outcome; a run that
+/// stopped, or has no step, is no progress.
+#[test]
+fn progress_counts_the_finished_steps_of_a_running_run_only() {
+    let states = [Outcome::Passed, Outcome::Failed("x".into()), Outcome::KeySent, Outcome::Running, Outcome::Pending];
+    assert_eq!(Progress::of(&states, true), Some(Progress { done: 3, total: 5 }));
+    assert_eq!(Progress::of(&states, false), None);
+    assert_eq!(Progress::of(&[], true), None);
+}

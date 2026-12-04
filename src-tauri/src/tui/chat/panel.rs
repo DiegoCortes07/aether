@@ -202,6 +202,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The commit a mission of this run is unchanged from, when `folder` is its worktree and it holds no commit and no
     /// diff since it was created; `None` for any other folder or a mission with changes. Runs git: brief, blocking.
     fn mission_unchanged(&self, _folder: &str) -> Option<String> { None }
+    /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
+    /// from memory; empty for engines without missions.
+    fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
     /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
     /// the turn thread. The default engine has none.
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
@@ -288,6 +291,7 @@ impl Engine for aether::Aether {
         aether::Aether::mission_project_groups(self)
     }
     fn mission_unchanged(&self, folder: &str) -> Option<String> { aether::Aether::mission_unchanged(self, folder) }
+    fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
     }
@@ -441,10 +445,12 @@ struct Queued {
     prompt_save: Option<Arc<OnceLock<bool>>>,
 }
 
-/// The newest question a `Confirm` announced (S14): whether it is dangerous and when it expires (ms since the epoch).
+/// The newest question a `Confirm` announced (S14): whether it is dangerous, when it was asked and when it expires (ms
+/// since the epoch).
 #[derive(Clone, Copy, Debug)]
 struct Asked {
     danger: bool,
+    asked_at: u64,
     expires_at: u64,
 }
 
@@ -560,6 +566,19 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.host.as_ref().and_then(assistant::HostObservation::take)
     }
 
+    /// The missions that wait for the user, for the Bandeja (bandeja S2): read from the engine's memory, no git.
+    pub(in crate::tui) fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> {
+        self.engine.as_ref().map_or_else(Vec::new, |engine| engine.inbox_missions())
+    }
+
+    /// AETHER's question that waits for the user's «sí», for the Bandeja (bandeja S2): only while its keys may answer
+    /// it (`question_keys`: no turn runs and the engine still holds it unexpired), with the newest card's words.
+    pub(in crate::tui) fn open_question(&self) -> Option<crate::tui::inbox::Asked> {
+        let asked = self.question.filter(|_| self.question_keys() != Question::None)?;
+        let (title, what) = self.log.last_confirm()?;
+        Some(crate::tui::inbox::Asked { title: title.to_owned(), what: what.to_owned(), danger: asked.danger, asked_at: asked.asked_at, expires_at: asked.expires_at })
+    }
+
     /// Read-only display metadata from the existing engine; no terminal or filesystem query.
     pub(in crate::tui) fn mission_project_groups(&self) -> Vec<(String, String)> {
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_project_groups())
@@ -647,6 +666,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "status" => self.status_command(arg, session),
             "theme" => self.note = Some(theme_note(arg)),
             "planet" => self.note = Some(planet_note(arg)),
+            "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "tools" => self.tools_command(arg),
@@ -1765,6 +1785,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.take();
     }
 
+    /// What happened while the user was away (`tui::away`, bandeja-riel-orbita S15): one message at the bottom of the
+    /// log, titled «Mientras no estabas». Never sent to the model nor stored with the conversation.
+    pub(in crate::tui) fn note_away(&mut self, body: String) {
+        self.print(("Mientras no estabas".to_owned(), body));
+    }
+
     /// The queue waits for the answer to a question, not for a turn (S14).
     pub(in crate::tui) fn queue_paused(&self) -> bool {
         self.turn.is_none() && !self.queue.is_empty() && self.question_waits()
@@ -1852,7 +1878,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             if let AetherEvent::Confirm { danger, expires_at, .. } = &approval.card {
                 self.scoped_approval = Some(approval.id);
                 self.asking = true;
-                self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
+                self.question = Some(Asked { danger: !danger.is_empty(), asked_at: crate::collector::now_ms(), expires_at: *expires_at });
                 return self.log.apply(&approval.card);
             }
         } else if self.scoped_approval.take().is_some() {
@@ -1962,6 +1988,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             changed = true;
         }
         self.live_test.refresh_archive(|| self.engine.as_ref().and_then(|e| e.live_memory()));
+        // What the rail shows of the run in course (bandeja-riel-orbita S13). The TUI's tests never read the process's
+        // run: another test of the same process may have one going.
+        let progress: fn() -> Option<crate::live_test::Progress> = if cfg!(test) { || None } else { crate::live_test::progress };
+        changed |= self.live_test.track(progress);
         changed |= self.live_test.poll();
         changed
     }
@@ -2037,7 +2067,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.scoped_approval = None;
                             self.asking = true;
-                            self.question = Some(Asked { danger: !danger.is_empty(), expires_at: *expires_at });
+                            self.question = Some(Asked { danger: !danger.is_empty(), asked_at: crate::collector::now_ms(), expires_at: *expires_at });
                         } else if matches!(event, AetherEvent::Cleared) {
                             header |= !self.pending_tasks.is_empty();
                             self.pending_tasks.clear();

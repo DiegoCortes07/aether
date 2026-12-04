@@ -44,6 +44,8 @@ fn mission(id: &str, slug: &str, branch: &str, repo: &Path, wt: &Path) -> Missio
         failed: None,
         merged: None,
         discarded: false,
+        settled_ms: None,
+        ready: None,
     }
 }
 

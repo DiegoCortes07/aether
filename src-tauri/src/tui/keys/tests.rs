@@ -1402,12 +1402,12 @@ fn key_state(s: &State) -> (Focus, String, bool, Option<Modal>) {
 }
 
 #[test]
-fn bang_in_navigation_asks_for_the_next_line_that_needs_the_user_and_moves_no_key_state() {
+fn bang_in_navigation_opens_the_bandeja_and_moves_no_key_state() {
     // `!` is Shift+1 on the layouts that have it there: Shift only changes the character (rule 4).
     for k in [ch('!'), ev(K::Char('!'), M::SHIFT, Kind::Press)] {
         let mut s = State::default();
-        assert_eq!(s.handle(k), Action::NextAlert, "{k:?}");
-        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "the board moves the selection; the key machine keeps nothing");
+        assert_eq!(s.handle(k), Action::OpenInbox, "{k:?}");
+        assert_eq!(key_state(&s), (Focus::Navigation, String::new(), false, None), "the board opens the sheet; the key machine keeps nothing");
     }
     // Any other modifier makes it a combination, which does nothing in navigation; a held `!` does not fire twice (rule 1).
     for k in [ev(K::Char('!'), M::ALT, Kind::Press), ev(K::Char('!'), M::CONTROL, Kind::Press), ev(K::Char('!'), M::NONE, Kind::Repeat), ev(K::Char('!'), M::NONE, Kind::Release)] {
@@ -1640,7 +1640,7 @@ fn the_navigation_keys_that_existed_keep_their_actions() {
     assert_eq!(s.handle(ch('k')), Action::Move(Dir::Up));
     assert_eq!(s.handle(ch('o')), Action::OpenTerminal);
     assert_eq!(s.handle(ch('O')), Action::OpenRawTerminal);
-    assert_eq!(s.handle(ch('!')), Action::NextAlert);
+    assert_eq!(s.handle(ch('!')), Action::OpenInbox);
     assert_eq!(s.handle(key(K::Enter)), Action::Select);
     assert_eq!(s.handle(ch('q')), Action::Quit);
 }
@@ -2530,7 +2530,7 @@ fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
         (ch('q'), Action::Quit), (ch('o'), Action::OpenTerminal), (ch('O'), Action::OpenRawTerminal), (ch('j'), Action::Move(Dir::Down)),
         (ch('k'), Action::Move(Dir::Up)), (key(K::Enter), Action::Select), (ch(' '), Action::ToggleGroup), (key(K::Tab), Action::ToggleGroup),
         (ch('1'), Action::Window(Win::Open(Pane::Subagents))), (ch('0'), Action::Window(Win::Open(Pane::Session))), (ch('i'), Action::FocusInput),
-        (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::NextAlert),
+        (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::OpenInbox),
         (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
         (ch('/'), Action::FocusInput), (ch(':'), Action::FocusInput),
     ];
@@ -2888,7 +2888,7 @@ fn a_bang_anywhere_else_is_text_as_before() {
     let mut s = typing();
     type_str(&mut s, " !no");
     assert_eq!(s.handle(key(K::Enter)), Action::Submit(" !no".to_owned()), "a blank first: a message");
-    assert_eq!(State::default().handle(ch('!')), Action::NextAlert, "in the radar `!` is still the next alert");
+    assert_eq!(State::default().handle(ch('!')), Action::OpenInbox, "in the radar `!` opens the Bandeja");
 }
 
 #[test]

@@ -151,7 +151,7 @@ pub(super) fn drawn(cols: u16, ornaments: Ornaments) -> Vec<Line<'static>> {
 
 /// The row of words, `cols` wide over the night: the name in the bold lavender of the body and the heart in the ring's
 /// pink, each when its ornament is on, one space between them, centred; blank with neither.
-fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
+pub(super) fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
     let night = Style::new().bg(NIGHT);
     let mut words = Vec::new();
     if ornaments.name {
@@ -169,6 +169,26 @@ fn words(cols: u16, ornaments: Ornaments) -> Line<'static> {
     spans.extend(words);
     spans.resize(width, Span::styled(" ", night));
     Line::from(spans)
+}
+
+/// `sprite` without its sparkles (`y`, `*`), over whatever is under it: a transparent pixel keeps the cell's own
+/// background (the Bandeja draws it on its sheet, not on the night).
+pub(super) fn bare(sprite: &[&str]) -> Vec<Line<'static>> {
+    let pixel = |row: usize, col: usize| sprite.get(row).and_then(|r| r.chars().nth(col)).filter(|ch| !matches!(ch, 'y' | '*')).and_then(colour);
+    let cols = sprite.first().map_or(0, |r| r.chars().count());
+    (0..sprite.len() / 2)
+        .map(|line| {
+            let spans = (0..cols)
+                .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
+                    (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                    (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                    (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                    (None, None) => Span::raw(" "),
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
 }
 
 pub(super) fn colour(ch: char) -> Option<Color> {

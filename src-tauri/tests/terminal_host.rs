@@ -207,6 +207,35 @@ fn interactive_view_detach_reopen_keeps_id_output_and_allows_detached_control_th
     drop(owner);
 }
 
+/// bandeja S5: `write_if_screen` writes only while the screen is exactly the rows the caller saw; a screen that changed
+/// is refused with `screen_changed` and nothing reaches the program.
+#[test]
+fn write_if_screen_writes_only_while_the_screen_is_the_one_seen() {
+    let scratch = Scratch::new("write-if-screen");
+    let (owner, events) = client(&scratch, 2_000);
+    let id = owner.spawn("test-shell", &scratch.dir.to_string_lossy(), None, 80, 24).unwrap().id;
+    owner.attach(&id).unwrap();
+    // A settled screen: the same rows twice, half a second apart.
+    let mut seen: Vec<String> = Vec::new();
+    wait_until("the screen to settle", Duration::from_secs(30), || {
+        let now = owner.screen(&id).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let settled = !now.is_empty() && now == seen;
+        seen = now;
+        settled
+    });
+    let mut changed = seen.clone();
+    changed.push("Do you want to proceed?".into());
+    let (refused, refused_shown) = compute("refused");
+    assert_eq!(owner.write_if_screen(&id, refused.as_bytes(), &changed).unwrap_err().code, "screen_changed");
+    let (sent, shown) = compute("sent");
+    owner.write_if_screen(&id, sent.as_bytes(), &seen).unwrap();
+    wait_until("the written line's output", Duration::from_secs(15), || output(&events, &id).contains(&shown));
+    assert!(!output(&events, &id).contains(&refused_shown), "the refused write never reached the shell");
+    assert_eq!(owner.write_if_screen(&id, refused.as_bytes(), &seen).unwrap_err().code, "screen_changed", "the echo moved the screen");
+    owner.kill(&id).unwrap();
+}
+
 #[test]
 fn sessions_survive_the_client_and_kill_ends_the_whole_tree() {
     let scratch = Scratch::new("life");

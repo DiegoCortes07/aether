@@ -14,7 +14,9 @@
 //! so it reads the quotas (S21; `Config::standard` turns them on, tests leave them off). An OAuth
 //! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
 //! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
-use super::api::{HostFacts, HostStatus};
+use super::api::{AwaySource, HostFacts, HostStatus};
+use crate::away::AwayLog;
+use crate::monitor::Monitor;
 use super::capture::{self, Callbacks, Capture, Inputs, Roots};
 use crate::agent_feed::{pi::PiSource, worker::NativeSources};
 use crate::native_transcript::{NativeSource, NativeTranscriptStore};
@@ -61,6 +63,11 @@ pub(crate) struct Headless {
     /// Latest status the collector produced from a Claude status line report (replaced, never merged).
     claude_status: Arc<Mutex<Option<ClaudeUsageStatus>>>,
     memory: Option<Arc<Memory>>,
+    /// What happened while nobody looked (bandeja-riel-orbita S15): loops (from `monitor`), errors, finished turns
+    /// and quotas nearly spent, since this observer started.
+    away: Arc<AwayLog>,
+    /// Feeds `away` its loops. No ticker: the timer rules (blocks, stalls) are not part of what it tells.
+    monitor: Arc<Monitor>,
     capture: Capture,
     usage_workers: capture::UsageWorkers,
 }
@@ -96,14 +103,20 @@ impl Headless {
         let claude_status: Arc<Mutex<Option<ClaudeUsageStatus>>> = Arc::default();
         let status_slot = claude_status.clone();
         let gentle = Arc::new(GentleSessions::new());
-        let (noted, persisted) = (gentle.clone(), memory.clone());
+        let away = Arc::new(AwayLog::new(collector::now_ms()));
+        let alerts = away.clone();
+        let monitor = Arc::new(Monitor::new(Arc::new(move |alert| alerts.on_alert(alert))));
+        let (noted, persisted, watched, logged) = (gentle.clone(), memory.clone(), monitor.clone(), away.clone());
         let sink = super::event_sink(events.clone(), Arc::new(move |event| {
             noted.note(&event);
+            watched.observe(&event);
+            logged.on_event(&event, collector::now_ms());
             if let Some(memory) = &persisted { memory.observe(&event); }
         }));
         let origin = ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle.is_live(cwd, collector::now_ms())), DEFAULT_HOLD_MS);
         let feed = feed_sources(&config.roots);
-        let usage_sink = super::usage_sink(usage.clone(), Arc::new(|_| {}));
+        let quotas = away.clone();
+        let usage_sink = super::usage_sink(usage.clone(), Arc::new(move |u| quotas.on_usage(&u, collector::now_ms())));
         let oauth = oauth_sink(claude_status.clone());
         let capture = capture::start_with_feed(
             Inputs {
@@ -120,7 +133,7 @@ impl Headless {
         )?;
         // After the bind: a bind error starts no poller either.
         let usage_workers = capture::start_usage(!config.usage_pollers, usage_sink, oauth);
-        Ok(Self { events, usage, capture_text, claude_status, memory, capture, usage_workers })
+        Ok(Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers })
     }
 
     pub fn events(&self) -> &EventStore { &self.events }
@@ -141,13 +154,14 @@ impl Headless {
             claude: self.claude_status.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             write_failures: self.memory.as_ref().map(|memory| memory.write_failures()),
             feed: self.capture.native.feed.as_ref().map(|feed| feed.coverage_snapshot()),
+            away: Some(AwaySource { log: self.away.clone(), memory: self.memory.clone() }),
         }
     }
 
     /// Exit order: signal collector, readers, native workers; then join them; then the
     /// stores and Memory are dropped. The caller drops the ownership guard afterwards.
     pub fn stop(self) {
-        let Self { events, usage, capture_text, claude_status, memory, capture, usage_workers } = self;
+        let Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers } = self;
         let Capture { collector, tailer, pi, mut native, readers } = capture;
         collector.stop();
         for reader in &readers { reader.stop(); }
@@ -157,7 +171,7 @@ impl Headless {
         for reader in readers { let _ = reader.join(); }
         native.join();
         usage_workers.join();
-        drop((tailer, pi, native, events, usage, capture_text, claude_status, memory));
+        drop((tailer, pi, native, events, usage, capture_text, claude_status, memory, away, monitor));
     }
 }
 

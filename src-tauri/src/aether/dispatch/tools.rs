@@ -188,6 +188,45 @@ pub(crate) struct Mission {
     pub merged: Option<String>,
     /// The user's typed `/discard` removed its worktree and its branch.
     pub discarded: bool,
+    /// When it settled (ms since the epoch), once it has.
+    pub settled_ms: Option<u64>,
+    /// What the settle read of its branch when the branch could be integrated as it stood (`readiness`): `None` for a
+    /// mission still running, one without changes, one already merged, or one whose branch was not ready.
+    pub ready: Option<Ready>,
+}
+
+/// A settled mission's branch that can be integrated as it stands, read with the generic tool's facts when it settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ready {
+    /// The branch it would be integrated into.
+    pub base: String,
+    pub ahead: u64,
+    pub behind: u64,
+    /// The files its commits and its worktree changed, as `diff` reads them (at most `SUMMARY_FILES`).
+    pub files: Vec<String>,
+}
+
+/// What the Bandeja lists of a mission of this run that waits for the user (bandeja S2): it settled, it was neither
+/// merged nor discarded, and it either failed or left a branch ready to integrate. Read from memory: no git, no terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissionNote {
+    pub id: String,
+    pub slug: String,
+    /// The agent it ran with, as its launch names it («Claude Code»).
+    pub label: String,
+    pub branch: String,
+    pub folder: String,
+    /// The host terminal its agent runs in (empty when none was started).
+    pub hosted: String,
+    pub settled_ms: u64,
+    pub outcome: MissionOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MissionOutcome {
+    /// Why it settled with an error, a timeout or an early stop.
+    Failed(String),
+    Ready(Ready),
 }
 
 fn short(id: &str) -> &str { &id[..id.len().min(7)] }
@@ -236,6 +275,23 @@ impl Aether {
         let (_, unchanged) = mission_changes(&plan);
         unchanged.then(|| short(&plan.commit_base).to_owned())
     }
+
+    /// The missions of this run that wait for the user (bandeja S2), newest first: settled, neither merged nor
+    /// discarded, and failed or left with a branch ready to integrate. Read from memory only: no git, no terminal.
+    pub(crate) fn inbox_missions(&self) -> Vec<MissionNote> {
+        self.missions.lock().unwrap().iter().rev().filter(|m| m.merged.is_none() && !m.discarded).filter_map(|m| {
+            let outcome = match (&m.failed, &m.ready) {
+                (Some(why), _) => MissionOutcome::Failed(why.clone()),
+                (None, Some(ready)) => MissionOutcome::Ready(ready.clone()),
+                (None, None) => return None,
+            };
+            Some(MissionNote {
+                id: m.request.id.clone(), slug: m.request.plan.slug.clone(), label: m.request.label.clone(),
+                branch: m.request.plan.branch.clone(), folder: m.request.plan.path.to_string_lossy().into_owned(), hosted: m.hosted.clone(),
+                settled_ms: m.settled_ms?, outcome,
+            })
+        }).collect()
+    }
 }
 
 /// The mission's changes now, read inside its worktree. Untracked files under a folder the project lists in
@@ -262,28 +318,46 @@ fn changes_said(plan: &worktree::Plan, read: &Result<diff::MissionDiff, String>)
 /// Whether the mission's branch can be integrated as it stands, read with the generic tool's own facts (the crate
 /// `aether-worktrees`: what `aether-worktrees status` shows), against the branch the mission started from. AETHER does
 /// not run the project's verification here: `aether-worktrees integrate` runs it before integrating.
-fn readiness(plan: &worktree::Plan) -> String {
+/// Whether a mission's branch can be integrated as it stands (`readiness_of`): ready, with its base and how far apart
+/// they are, or why not.
+enum Readiness {
+    Ready { base: String, ahead: u64, behind: u64 },
+    Not(String),
+}
+
+impl Readiness {
+    fn sentence(&self) -> String {
+        match self {
+            Readiness::Not(why) => why.clone(),
+            Readiness::Ready { base, ahead, behind } => {
+                let behind = if *behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(base, 60), behind, if *behind == 1 { "commit" } else { "commits" }) } else { String::new() };
+                format!(
+                    "Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md).",
+                    clean(base, 60), ahead, if *ahead == 1 { "commit" } else { "commits" },
+                )
+            }
+        }
+    }
+}
+
+fn readiness_of(plan: &worktree::Plan) -> Readiness {
     use aether_worktrees::{base, status};
     let facts = base::resolve(&plan.repo, plan.source_branch.as_deref(), None)
         .and_then(|base| status::of_branch(&plan.repo, &base, &plan.branch).map(|entry| (base, entry)));
     let (base, entry) = match facts {
         Ok((base, Some(entry))) => (base, entry),
-        Ok((_, None)) => return "No pude leer el estado de la rama: ya no existe.".to_owned(),
-        Err(why) => return format!("No pude leer si la rama está lista para integrar: {}.", clean(&why, 160)),
+        Ok((_, None)) => return Readiness::Not("No pude leer el estado de la rama: ya no existe.".to_owned()),
+        Err(why) => return Readiness::Not(format!("No pude leer si la rama está lista para integrar: {}.", clean(&why, 160))),
     };
     let pending = entry.uncommitted.unwrap_or(0);
     if entry.operation.is_some() {
-        "No está lista para integrar: tiene una operación de git a medias en su worktree.".to_owned()
+        Readiness::Not("No está lista para integrar: tiene una operación de git a medias en su worktree.".to_owned())
     } else if pending > 0 {
-        format!("No está lista para integrar: tiene {pending} {} sin commitear; falta hacer commit.", if pending == 1 { "cambio" } else { "cambios" })
+        Readiness::Not(format!("No está lista para integrar: tiene {pending} {} sin commitear; falta hacer commit.", if pending == 1 { "cambio" } else { "cambios" }))
     } else if entry.ahead == 0 {
-        format!("No hay nada que integrar: la rama no tiene commits que {} no tenga.", clean(&base.branch, 60))
+        Readiness::Not(format!("No hay nada que integrar: la rama no tiene commits que {} no tenga.", clean(&base.branch, 60)))
     } else {
-        let behind = if entry.behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(&base.branch, 60), entry.behind, if entry.behind == 1 { "commit" } else { "commits" }) } else { String::new() };
-        format!(
-            "Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md).",
-            clean(&base.branch, 60), entry.ahead, if entry.ahead == 1 { "commit" } else { "commits" },
-        )
+        Readiness::Ready { base: base.branch, ahead: entry.ahead, behind: entry.behind }
     }
 }
 
@@ -551,7 +625,7 @@ impl Aether {
         };
         self.emit(AetherEvent::Tool { tool: "term_spawn".into(), ok: true, summary: clean(&format!("{}{} · {}", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy()), 160) });
         let started_ms = now_ms();
-        let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false };
+        let mission = Mission { request: m.clone(), hosted: hosted.clone(), started_ms, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None };
         let delivery = (!m.task.is_empty()).then(|| Arc::new(crate::aether::direct::deliver::Track::new(&mission)));
         {
             let mut missions = self.missions.lock().unwrap();
@@ -623,6 +697,7 @@ impl Aether {
                 let why = if stopped { watch::describe_user_stop(verdict) } else { why };
                 if let Some(x) = missions.iter_mut().find(|x| x.request.id == m.id) {
                     x.settled = Some(why.clone());
+                    x.settled_ms = Some(now_ms());
                     if failed { x.failed = Some(why.clone()); }
                 }
                 why
@@ -692,9 +767,18 @@ impl Aether {
                 None => "nada se integró en tu árbol".to_owned(),
             };
             let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
-            let (changes, unchanged) = mission_changes(&m.plan);
+            let read = read_changes(&m.plan);
+            let (changes, unchanged) = changes_said(&m.plan, &read);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
-            let ready = if unchanged || merged_already { String::new() } else { format!(" {}", readiness(&m.plan)) };
+            let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan));
+            let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence()));
+            // The Bandeja lists a branch that is ready (bandeja S2): the facts this sentence was said from are kept.
+            if let Some(Readiness::Ready { base, ahead, behind }) = facts {
+                let files = read.as_ref().map(|d| d.committed.iter().map(|c| c.path.clone()).chain(d.uncommitted.iter().map(|(p, _)| p.clone())).take(SUMMARY_FILES).collect()).unwrap_or_default();
+                if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
+                    x.ready = Some(Ready { base, ahead, behind, files });
+                }
+            }
             say(format!(
                 "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),

@@ -14,7 +14,7 @@ use super::hud::hud_model;
 use super::keys::{Action, Focus, Modal, Pane, State, Win};
 use super::provider::Picker;
 use super::radar::Coverage;
-use super::{chatting, detail_size, render_board_chat, Board, Mirror};
+use super::{chatting, detail_size, inbox, render_board_chat, Board, Mirror};
 use crate::aether::AetherEvent;
 use crate::model::{Agent, AgentEvent, Kind, Status};
 use ratatui::layout::Rect;
@@ -313,6 +313,187 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: Panel, prepar
     html(terminal.backend().buffer())
 }
 
+/// The Bandeja (bandeja S1) open over the sample board, `moves` times `j` from its first item: the fleet's permission
+/// (Codex) and error (agy), an AETHER question, a mission's ready branch and the two quota windows that run low. With
+/// `empty`, nothing waits.
+fn inbox_scene(w: u16, h: u16, moves: usize, empty: bool) -> String {
+    use crate::aether::dispatch::tools::{MissionNote, MissionOutcome, Ready};
+    let mut board = Board::default();
+    let hud = hud_model("Observador conectado", &usage(), None, NOW);
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
+    let ready = Ready { base: "main".into(), ahead: 3, behind: 0, files: vec!["src/search.ts".into(), "src/search.test.ts".into(), "src/normalize.ts".into()] };
+    let missions = [MissionNote { id: "m1".into(), slug: "busqueda-sin-tildes".into(), label: "DeepSeek".into(), branch: "aether/busqueda-sin-tildes-3f2a1c".into(), folder: "C:/work/voybus-busqueda".into(), hosted: String::new(), settled_ms: NOW - 8 * MIN, outcome: MissionOutcome::Ready(ready) }];
+    let question = inbox::Asked { title: "Borrar la rama feat/old".into(), what: "git branch -D feat/old en C:/work/voybus".into(), danger: false, asked_at: NOW - MIN, expires_at: NOW + 45_000 };
+    let items = if empty {
+        Vec::new()
+    } else {
+        inbox::items(&inbox::Sources { rows: &board.rows, events: &board.events, hosted: &board.hosted, question: Some(question), missions: &missions, lows: hud.lows() })
+    };
+    board.inbox.open(items.clone());
+    for _ in 0..moves {
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.apply(inbox::Tray::Move(1), &entries);
+    }
+    let entries = board.inbox.entries(items);
+    sheet_html(w, h, &board, &hud, &entries, None)
+}
+
+/// The board and the chat with the open Bandeja over them, its selected terminal showing `screen`.
+fn sheet_html(w: u16, h: u16, board: &Board, hud: &super::hud::HudModel, entries: &[inbox::Entry], screen: Option<&[String]>) -> String {
+    let panel = chat();
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|f| {
+            render_board_chat(f, &State::default(), Some(hud), board.content(), &Picker::default(), Some(&panel));
+            inbox::render(f, &board.inbox, entries, screen, NOW);
+        })
+        .unwrap();
+    html(terminal.backend().buffer())
+}
+
+/// The Bandeja on a permission of a Claude Code terminal Aether hosts (bandeja S4–S5): its dialog on screen, so `1`
+/// and `3` answer it, the first one lit; with `answered`, after `1`, on to the next one with the first marked answered.
+fn inbox_answer_scene(answered: bool) -> String {
+    let mut board = Board::default();
+    let hud = hud_model("Observador conectado", &usage(), None, NOW);
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(fleet()) }), NOW);
+    let claude = inbox::Item {
+        id: "perm:h1".into(),
+        need: inbox::Need::Permission { tool: Some("Bash".into()), detail: Some("npm test".into()) },
+        agent: Some(("claude".into(), None)),
+        project: Some("c:/work/hackamine2026".into()),
+        model: Some("claude-opus-4-8".into()),
+        since: Some(NOW - 2 * MIN),
+        row: Some("c".into()),
+        hosted: Some("h1".into()),
+    };
+    let mut items = vec![claude];
+    items.extend(inbox::items(&inbox::Sources { rows: &board.rows, events: &board.events, hosted: &board.hosted, question: None, missions: &[], lows: hud.lows() }));
+    let screen: Vec<String> = [
+        "● Bash(npm test)",
+        "  ⎿  Running…",
+        "",
+        " Bash command",
+        "   npm test",
+        "   Run the test suite",
+        "",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. Yes, and don't ask again for npm test commands in C:\\work\\hackamine2026",
+        "   3. No, and tell Claude what to do differently (esc)",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    board.inbox.open(items.clone());
+    if answered {
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.answered(&entries, "respondiste: sí");
+        let entries = board.inbox.entries(items.clone());
+        board.inbox.apply(inbox::Tray::Select(0), &entries);
+    }
+    let entries = board.inbox.entries(items);
+    sheet_html(140, 44, &board, &hud, &entries, Some(&screen))
+}
+
+/// What the sample Claude Code terminal shows when it is opened.
+const CLAUDE_SCREEN: &[u8] = "\x1b[38;5;209m✻\x1b[0m \x1b[1mWelcome to Claude Code\x1b[0m\r\n\r\n\
+    \x1b[2m> \x1b[0mcorre los tests y arregla lo que falle\r\n\r\n\
+    \x1b[32m●\x1b[0m Bash(npm test)\r\n  \x1b[2m⎿  388 passing\x1b[0m\r\n\r\n\
+    \x1b[32m●\x1b[0m Todos los tests pasan; no hubo nada que arreglar.\r\n\r\n\
+    \x1b[2m╭───\x1b[0m\r\n\x1b[2m│\x1b[0m > "
+    .as_bytes();
+
+/// A hosted terminal opened with «Riel · Órbita» (bandeja-riel-orbita S11): full screen under one row of tabs.
+fn terminal_scene(w: u16, h: u16) -> String {
+    use super::terminal_view::{test_session, Attached, FakeHost};
+    let sessions = vec![test_session("t1", "claude", true), test_session("t2", "codex", true), test_session("t3", "opencode", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", CLAUDE_SCREEN)]);
+    let mut board = Board::default();
+    board.sync_hosted(sessions.clone(), NOW);
+    let mut view = Attached::open(&sessions[0], Rect::new(0, 0, w, h), host.config());
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("388 passing")), "{:?}", host.ops());
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| super::render_attached(f, &State::default(), None, &board, &Picker::default(), None, &mut view)).unwrap();
+    for worker in view.close() {
+        worker.join().unwrap();
+    }
+    html(terminal.backend().buffer())
+}
+
+/// `panel` while a live run is at its fourth step of seven (bandeja-riel-orbita S13).
+fn running(mut panel: Panel) -> Panel {
+    panel.live_test.track(|| Some(crate::live_test::Progress { done: 3, total: 7 }));
+    panel
+}
+
+/// `panel` with `/live` open on a run at its fourth step of seven, testing Aether's own screen (bandeja-riel-orbita S13).
+fn live_open(mut panel: Panel) -> Panel {
+    let screen = [
+        " AETHER                                   observador en vivo",
+        "",
+        "  agent-radar",
+        "  ❯ ✻ claude          trabajando",
+        "    ○ codex           espera tu permiso",
+        "",
+        "  ╭──────────────────────────────────────────╮",
+        "  │ Bash  npm test                           │",
+        "  │ ❯ 1. Sí   2. Sí, y no volver a preguntar │",
+        "  ╰──────────────────────────────────────────╯",
+    ]
+    .join("\n");
+    let summary = [
+        "Isolated Aether TUI",
+        "Current: 4/7",
+        "1. [Passed] abrir Aether — launch",
+        "2. [Passed] preguntar «¿cómo va todo?» — type",
+        "3. [Key sent] ir al riel con Tab — key",
+        "4. [Running] abrir la terminal de codex — key",
+        "5. [Pending] responder el permiso — key",
+        "6. [Pending] volver con Ctrl+] — key",
+        "7. [Pending] revisar el resumen de AETHER — capture",
+    ]
+    .join("\n");
+    panel.live_test.show(crate::live_test::Snapshot {
+        summary,
+        screen,
+        url: None,
+    });
+    running(panel)
+}
+
+/// `panel` with «Mientras no estabas» told (bandeja-riel-orbita S15): an error, a loop, who waits now, two finished turns.
+fn away_told(mut panel: Panel) -> Panel {
+    let now = crate::collector::now_ms();
+    let row = |id: &str, kind, agent: &str, folder: &str, count, files, turns| crate::away::Row {
+        id: id.into(), kind, ts: now, agent: agent.into(), folder: folder.into(), subject: String::new(), count, files, turns,
+        resolved: false, from_storage: false,
+    };
+    use crate::away::RowKind::{Finished, Red};
+    let report = crate::away::AwayReport {
+        rows: vec![
+            row("error:s1", Red, "codex", "api", None, None, None),
+            row("loop:s2", Red, "claude", "web", Some(4), None, None),
+            row("finished:s3:1", Finished, "claude", "agent-radar", None, Some(6), Some(3)),
+            row("finished:s4:1", Finished, "opencode", "docs", None, Some(1), Some(1)),
+        ],
+        more: 0,
+        partial: false,
+    };
+    let waiting = [super::away::Waiting { who: "claude".into(), folder: "agent-radar".into(), since: now - 3 * 60_000 }];
+    if let Some(body) = super::away::message(&report, &waiting, now, |agent| super::theme::display_name(agent, None).to_owned()) {
+        panel.note_away(body);
+    }
+    panel
+}
+
+/// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
+fn rail(scene: impl FnOnce() -> String) -> String {
+    super::interface::set(super::interface::Interface::Rail);
+    let page = scene();
+    super::interface::set(super::interface::Interface::Classic);
+    page
+}
+
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
@@ -349,8 +530,32 @@ fn write_the_preview_page() {
         ("140×44 · detalle · Mensaje con formato", detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Message)])),
         ("100×32 · detalle · compacto (escribiendo a AETHER)", detail_scene(100, 32, &typing, "g", &[])),
         ("140×44 · ayuda (? o F1)", scene(140, 44, &legend, true)),
+        // The Bandeja (`!`): one scene per kind of thing that waits, the empty one, and the whole screen when it does not fit.
+        ("140×44 · Bandeja (!) · permiso", inbox_scene(140, 44, 0, false)),
+        ("140×44 · Bandeja · se detuvo", inbox_scene(140, 44, 1, false)),
+        ("140×44 · Bandeja · pregunta de AETHER", inbox_scene(140, 44, 2, false)),
+        ("140×44 · Bandeja · rama lista", inbox_scene(140, 44, 3, false)),
+        ("140×44 · Bandeja · cuota", inbox_scene(140, 44, 4, false)),
+        ("140×44 · Bandeja · nada te espera", inbox_scene(140, 44, 0, true)),
+        ("140×44 · Bandeja · permiso de Claude Code con respuestas (1 · 3)", inbox_answer_scene(false)),
+        ("140×44 · Bandeja · permiso respondido", inbox_answer_scene(true)),
+        ("88×30 · Bandeja a pantalla completa", inbox_scene(88, 30, 0, false)),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
+        ("140×44 · Riel · navegación (/interfaz riel)", rail(|| scene(140, 44, &State::default(), true))),
+        ("140×44 · Riel · escribiendo", rail(|| scene(140, 44, &typing, true))),
+        ("140×44 · Riel · sin observador (lo imprescindible de la barra, sobre el chat)", rail(|| scene(140, 44, &typing, false))),
+        ("110×40 · Riel · sin columna derecha: las cuotas en una línea sobre el chat", rail(|| scene(110, 40, &typing, true))),
+        ("96×40 · Riel · bajo 100 columnas: el layout estrecho de hoy", rail(|| scene(96, 40, &typing, true))),
+        ("140×44 · Riel · Bandeja", rail(|| inbox_scene(140, 44, 0, false))),
+        ("140×44 · Riel · de pie en un agente: lo esencial bajo el riel, cursor de su color", rail(|| detail_scene(140, 44, &State::default(), "c", &[]))),
+        ("140×44 · Riel · de pie en un subagente (la lista se abre)", rail(|| detail_scene(140, 44, &State::default(), "g", &[]))),
+        ("140×44 · Riel · detalle flotante (0)", rail(|| detail_scene(140, 44, &State::default(), "g", &[Win::Open(Pane::Session)]))),
+        ("140×44 · Riel · detalle flotante · Subagentes (1)", rail(|| detail_scene(140, 44, &State::default(), "c", &[Win::Open(Pane::Subagents)]))),
+        ("140×44 · Riel · terminal a pantalla completa: una fila de pestañas", rail(|| terminal_scene(140, 44))),
+        ("140×44 · Riel · pruebas en vivo: una fila del riel, el arco cian de los pasos hechos", rail(|| scene_with(140, 44, &State::default(), true, running(chat())))),
+        ("140×44 · Riel · /live abierta: los pasos a la izquierda, la pantalla que se prueba de protagonista", rail(|| scene_with(140, 44, &State::default(), true, live_open(chat())))),
+        ("140×44 · Riel · «Mientras no estabas»: lo que falló, quién te espera y lo que terminó", rail(|| scene_with(140, 44, &State::default(), true, away_told(chat())))),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

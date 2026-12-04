@@ -177,7 +177,7 @@ impl Mirror {
                 self.status = Status::ObserverError;
                 self.fail(ErrorKind::Observer(code));
             }
-            Response::Status { .. } | Response::Usage { .. } | Response::Stopping {} => {
+            Response::Status { .. } | Response::Usage { .. } | Response::Away { .. } | Response::Stopping {} => {
                 self.status = Status::Rejected;
                 self.fail(ErrorKind::Unexpected);
             }

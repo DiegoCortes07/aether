@@ -394,3 +394,58 @@ fn a_root_session_that_just_finished_wears_a_gold_check_before_the_unread_dot() 
     assert_eq!(style_of(claude, DONE), Style::new().fg(theme::GOLD).add_modifier(Modifier::BOLD));
     assert!(!text(mark_of(&list, CODEX)).contains(DONE), "only the one that finished");
 }
+
+/// bandeja-riel-orbita S9: «filas con marca de estado, icono de marca, nombre y puntos de subagentes (rubí si falló)»,
+/// the cursor in the agent's colour; no model, no state word and no age. The same tree lines as the radar's list.
+#[test]
+fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cursor_in_the_agents_colour() {
+    let tree = lines();
+    let list = rail(&tree, Some(CODEX), 24);
+    let rows = drawn(&list, 24);
+    assert_eq!(list.height, 4 + 6 + 3, "four headings, six sessions, a row between projects: {rows:#?}");
+    assert!(list.marks.iter().all(|mark| mark.x == 0 && mark.width() <= 24), "{rows:#?}");
+    for gone in ["trabajando", "espera", "gpt", "opus", "3m", "50m"] {
+        assert!(rows.iter().all(|row| !row.contains(gone)), "{gone}: {rows:#?}");
+    }
+    // Closed, a session says its sub-agents as dots at the right; the failed one is ruby.
+    let claude = mark_of(&list, CLAUDE);
+    assert!(text(claude).trim_end().ends_with("••"), "{:?}", text(claude));
+    let dots: Vec<Style> = claude.spans.iter().filter(|s| s.content == "•").map(|s| s.style).collect();
+    assert_eq!(dots.iter().map(|s| s.fg).collect::<Vec<_>>(), [Some(theme::CYAN), Some(theme::RUBY)]);
+    assert!(text(mark_of(&list, GENTLE)).trim_end().ends_with("•••"));
+    // The selected row: the cursor in codex's colour, the band.
+    let codex = mark_of(&list, CODEX);
+    assert_eq!(style_of(codex, CURSOR).fg, Some(theme::identity_of("codex", None).color));
+    assert!(codex.spans.iter().all(|s| s.style.bg == Some(theme::SELECTED_BG)));
+    assert_eq!(list.selected, Some(mark_of(&list, CODEX).y..mark_of(&list, CODEX).y + 1));
+    assert!(mark_of(&list, AGY).spans.iter().any(|s| s.content == "✕" && s.style.fg == Some(theme::RUBY)));
+    assert!(mark_of(&list, OPENCODE).turning && !mark_of(&list, DEEPSEEK).turning);
+}
+
+/// Standing on a sub-agent, or on its session, lists the sub-agents under it as on the radar (each one its own line, so
+/// the keys and a click reach it) and the session's dots go away; every line in view is carried by one row.
+#[test]
+fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() {
+    let tree = lines();
+    let list = rail(&tree, Some(REVIEW), 24);
+    assert!(!text(mark_of(&list, GENTLE)).contains('•'), "{:?}", text(mark_of(&list, GENTLE)));
+    for line in 2..=4 {
+        assert_eq!(list.marks.iter().filter(|m| m.line == Some(line)).count(), 1);
+    }
+    assert!(text(mark_of(&list, REVIEW)).contains("├ review-risk"));
+    assert_eq!(list.height, 4 + 6 + 3 + 3);
+}
+
+/// bandeja-riel-orbita S12: one moon per root session of the rail, in its order, with what its agent does, its brand's
+/// colour, and the one the cursor stands on (or on one of its sub-agents) selected.
+#[test]
+fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_brands_colour() {
+    use crate::tui::universe::orbit::Doing::{Failed, Idle, Waiting, Working};
+    let tree = lines();
+    let orbit = moons(&tree, Some(REVIEW));
+    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Working, Working, Waiting, Failed, Idle, Working]);
+    assert_eq!(orbit.iter().map(|m| m.selected).collect::<Vec<_>>(), [true, false, false, false, false, false]);
+    assert_eq!(orbit[2].colour, theme::identity_of("codex", None).color);
+    assert_eq!(orbit[0].colour, theme::identity_of("claude", Some("gentle-shell")).color);
+    assert!(moons(&tree, None).iter().all(|m| !m.selected));
+}

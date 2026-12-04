@@ -255,6 +255,39 @@ fn deleting_an_internal_agent_that_already_ended_does_not_stop_anything() {
     assert!(r.memory.hidden_agents().iter().any(|h| h.deleted));
 }
 
+/// bandeja S2: the Bandeja lists a mission that settled and waits for the user (failed, or with a branch ready to
+/// integrate), newest first; a running one, a merged one, a discarded one and one settled with nothing to integrate stay out.
+#[test]
+fn the_bandeja_lists_settled_missions_that_failed_or_left_a_ready_branch_and_nothing_else() {
+    use crate::aether::dispatch::tools::{MissionOutcome, Ready};
+    let r = rig();
+    let mission = |id: &str, settled_ms: Option<u64>| Mission {
+        request: MissionRequest {
+            id: id.into(), plan: Plan { repo: "r".into(), path: format!("p-{id}").into(), branch: format!("aether/{id}"), slug: id.into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
+            program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), note: None, launch: Default::default(), recommended: None, in_words: false, motive: None,
+        },
+        hosted: format!("h-{id}"), started_ms: 1, settled: settled_ms.map(|_| "terminó".into()), failed: None, merged: None, discarded: false, settled_ms, ready: None,
+    };
+    let ready = Ready { base: "main".into(), ahead: 2, behind: 1, files: vec!["a.rs".into()] };
+    let mut failed = mission("fallida", Some(10));
+    failed.failed = Some("429 · sin cuota".into());
+    let mut lista = mission("lista", Some(20));
+    lista.ready = Some(ready.clone());
+    let mut merged = mission("integrada", Some(30));
+    merged.ready = Some(ready.clone());
+    merged.merged = Some("cafe123".into());
+    let mut discarded = mission("descartada", Some(40));
+    discarded.failed = Some("timeout".into());
+    discarded.discarded = true;
+    let running = mission("corriendo", None);
+    let quiet = mission("sin-nada", Some(50));
+    r.aether.missions.lock().unwrap().extend([failed, lista, merged, discarded, running, quiet]);
+    let notes = r.aether.inbox_missions();
+    let listed: Vec<(&str, &MissionOutcome)> = notes.iter().map(|n| (n.slug.as_str(), &n.outcome)).collect();
+    assert_eq!(listed, [("lista", &MissionOutcome::Ready(ready)), ("fallida", &MissionOutcome::Failed("429 · sin cuota".into()))]);
+    assert_eq!((notes[0].branch.as_str(), notes[0].hosted.as_str(), notes[0].settled_ms), ("aether/lista", "h-lista", 20));
+}
+
 #[test]
 fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused() {
     let r = rig();
@@ -265,7 +298,7 @@ fn an_agent_is_also_found_by_mission_slug_and_a_gone_mission_terminal_is_refused
             id: "abc123".into(), plan: Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) },
             program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: "t".into(), note: None, launch: Default::default(), recommended: None, in_words: false, motive: None,
         },
-        hosted: "h9".into(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false,
+        hosted: "h9".into(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None,
     });
     assert!(r.text("hide_agent", serde_json::json!({"mission": "arreglo"})).starts_with("Oculté "));
     assert!(r.memory.is_agent_hidden("s-mis"));

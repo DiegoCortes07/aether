@@ -9,7 +9,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 
@@ -24,6 +24,8 @@ pub(super) struct Viewer {
     snapshot: Option<Snapshot>,
     hosted: Option<super::live_terminal::Watch>,
     journal: journal::JournalView,
+    /// What the rail of «Riel · Órbita» shows of the run in course (bandeja-riel-orbita S13), read on the idle tick.
+    progress: Option<crate::live_test::Progress>,
 }
 
 impl Viewer {
@@ -63,6 +65,18 @@ impl Viewer {
         self.journal.forget();
         self.snapshot = Some(watch.snapshot());
         self.hosted = Some(watch);
+    }
+
+    /// Called on the chat's idle tick, open or not: how far the run in course has got (`progress`, bandeja-riel-orbita
+    /// S13), for the rail. True when that changed.
+    pub(super) fn track(&mut self, progress: impl FnOnce() -> Option<crate::live_test::Progress>) -> bool {
+        let next = progress();
+        std::mem::replace(&mut self.progress, next) != next
+    }
+
+    /// How far the run in course has got, as the last idle tick read it; `None` with none running.
+    pub(super) fn progress(&self) -> Option<crate::live_test::Progress> {
+        self.progress
     }
 
     /// Called on the chat's existing idle tick. The spectator takes no snapshots while hidden.
@@ -200,6 +214,118 @@ impl Viewer {
         }
         frame.render_widget(Paragraph::new(lines).style(style), body);
     }
+
+    /// Whether the spectator is open (`/live`), so «Riel · Órbita» draws the run full screen (`render_full`).
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// «Riel · Órbita» (bandeja-riel-orbita S13): the run opened takes the whole screen `area` (all of it over the input
+    /// box), «con los pasos a la izquierda y la pantalla que se prueba como protagonista». One row of tabs on top says
+    /// where one is and the way back (`/live close`, as always); under it, at the left, what the run tests, the step it
+    /// is on, a bar of the steps done and every step with its mark, then its notes; at the right, in a quiet frame, the
+    /// screen under test as text (never its control sequences). Too small a screen draws the classic spectator instead.
+    pub(super) fn render_full(&self, frame: &mut Frame, area: Rect) {
+        if area.width < 80 || area.height < 10 {
+            self.render(frame, area);
+            return;
+        }
+        let night = super::universe::NIGHT;
+        frame.render_widget(ratatui::widgets::Block::new().style(Style::new().bg(night)), area);
+        let strip = Rect::new(area.x, area.y, area.width, 1);
+        frame.render_widget(ratatui::widgets::Block::new().style(Style::new().bg(theme::SURFACE)), strip);
+        let tab = Span::styled(" ▷ pruebas ", Style::new().fg(theme::CYAN).bg(night).add_modifier(Modifier::BOLD));
+        frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), tab])), strip);
+        let back = Line::from(vec![
+            Span::styled("/live close", Style::new().fg(theme::NEUTRAL)),
+            Span::styled(" vuelve   ", Style::new().fg(theme::FAINT)),
+            Span::styled("✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+        ]);
+        frame.render_widget(Paragraph::new(back).right_aligned(), strip);
+
+        const LEFT: u16 = 36;
+        let left = Rect::new(area.x + 2, area.y + 2, LEFT, area.height.saturating_sub(3));
+        let mut lines = vec![Line::from(Span::styled("▷ Pruebas en vivo", Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)))];
+        let Some(snapshot) = &self.snapshot else {
+            lines.push(Line::from(Span::styled("Sin ejecución de pruebas en vivo.", Style::new().fg(theme::MUTED))));
+            frame.render_widget(Paragraph::new(lines), left);
+            return;
+        };
+        let mut rows = snapshot.summary.lines().map(text_row);
+        let target = rows.next().unwrap_or_default();
+        let status = rows.next().unwrap_or_default();
+        let (steps, notes): (Vec<String>, Vec<String>) = rows.partition(|line| step_of(line).is_some());
+        let steps: Vec<(&str, &str)> = steps.iter().filter_map(|line| step_of(line)).collect();
+        let total = steps.len();
+        let done = steps.iter().filter(|(state, _)| !matches!(*state, "Pending" | "Running")).count();
+        let running = status.starts_with("Current:");
+        let at = steps.iter().position(|(state, _)| matches!(*state, "Pending" | "Running")).map_or(total, |i| i + 1);
+        lines.push(Line::from(Span::styled(target, Style::new().fg(theme::MUTED))));
+        lines.push(Line::default());
+        let (word, colour) = if running { (" · corriendo", theme::CYAN) } else { (" · terminada", theme::EMERALD) };
+        lines.push(Line::from(vec![
+            Span::styled(format!("Paso {at} de {total}"), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(word, Style::new().fg(colour)),
+        ]));
+        let lit = (usize::from(LEFT) * done).checked_div(total).unwrap_or(0);
+        lines.push(Line::from(vec![
+            Span::styled("━".repeat(lit), Style::new().fg(theme::CYAN)),
+            Span::styled("─".repeat(usize::from(LEFT) - lit), Style::new().fg(theme::FAINT)),
+        ]));
+        lines.push(Line::default());
+        let room = usize::from(left.height).saturating_sub(lines.len());
+        let start = at.saturating_sub(room).min(total.saturating_sub(room));
+        for (state, label) in steps.iter().skip(start).take(room) {
+            let (mark, colour, text) = match *state {
+                "Running" => ("●", theme::CYAN, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+                "Pending" => ("○", theme::FAINT, Style::new().fg(theme::MUTED)),
+                failed if failed.starts_with("Failed") => ("✕", theme::RUBY, Style::new().fg(theme::NEUTRAL)),
+                _ => ("✓", theme::EMERALD, Style::new().fg(theme::NEUTRAL)),
+            };
+            let label: String = label.chars().take(usize::from(LEFT) - 2).collect();
+            lines.push(Line::from(vec![Span::styled(mark, Style::new().fg(colour)), Span::raw(" "), Span::styled(label, text)]));
+        }
+        if lines.len() + 1 < usize::from(left.height) && !notes.is_empty() {
+            lines.push(Line::default());
+            lines.extend(notes.into_iter().map(|note| Line::from(Span::styled(note, Style::new().fg(theme::MUTED)))));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), left);
+
+        // The screen under test, the protagonist: its rows and spaces as they are.
+        let screen = Rect::new(left.x + LEFT + 4, area.y + 2, area.width.saturating_sub(LEFT + 8), area.height.saturating_sub(3));
+        let block = ratatui::widgets::Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().fg(theme::FAINT))
+            .title(Span::styled(" pantalla en vivo ", Style::new().fg(theme::MUTED)));
+        let inner = block.inner(screen);
+        frame.render_widget(block, screen);
+        let body: Vec<Line> = if !snapshot.screen.is_empty() {
+            snapshot.screen.lines().take(usize::from(inner.height)).map(|line| Line::from(Span::styled(text_row(line), Style::new().fg(theme::NEUTRAL)))).collect()
+        } else if snapshot.url.is_some() {
+            vec![Line::from(theme::hint("/live open · abrir vista web local"))]
+        } else {
+            vec![Line::from(Span::styled("Esta prueba no tiene una pantalla que mostrar aquí.", Style::new().fg(theme::MUTED)))]
+        };
+        frame.render_widget(Paragraph::new(body), Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(1), inner.height));
+    }
+
+    /// Opens the spectator on `snapshot`, for the scenes and tests that draw a run.
+    #[cfg(test)]
+    pub(super) fn show(&mut self, snapshot: Snapshot) {
+        self.open = true;
+        self.snapshot = Some(snapshot);
+    }
+}
+
+/// A step line of a run's summary (`N. [State] label — action`) as its state and its label.
+fn step_of(line: &str) -> Option<(&str, &str)> {
+    let (number, rest) = line.split_once(". [")?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (state, rest) = rest.split_once("] ")?;
+    Some((state, rest.rsplit_once(" — ").map_or(rest, |(label, _)| label)))
 }
 
 fn text_row(text: &str) -> String {

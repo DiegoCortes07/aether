@@ -15,6 +15,7 @@
 //! text, model.rs) is what every other line carries.
 
 mod assistant;
+mod away;
 mod balance;
 mod chat;
 mod clipboard;
@@ -23,6 +24,8 @@ mod detail;
 mod finished;
 mod guard;
 mod help;
+mod inbox;
+mod interface;
 mod hud;
 mod keybar;
 mod keys;
@@ -132,6 +135,12 @@ pub(crate) fn run() -> i32 {
     theme::load_saved();
     // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
     universe::load_saved();
+    // The interface chosen last time (bandeja-riel-orbita S7): classic unless the settings file says «riel».
+    interface::load_saved();
+    // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
+    if let Ok(root) = root::data_root() {
+        away::install(crate::observer::cli::label(&root));
+    }
     let guard = match Guard::enter(Console) {
         Ok(g) => g,
         Err(e) => {
@@ -197,6 +206,30 @@ fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
             panel.note_finished(who, &project, n.project.as_deref());
         }
     }
+}
+
+/// Tells the chat what happened while the user was away, once the observer answered (`tui::away`, bandeja-riel-orbita
+/// S15): only with «Riel · Órbita», and only when there is something to tell. Who waits now comes from the radar's root
+/// rows waiting for a permission. True when the chat got the message.
+fn say_away(panel: &mut Panel, watch: &mut away::Watch, board: &Board) -> bool {
+    let Some((_, report)) = watch.take() else { return false };
+    if !interface::rail() {
+        return false;
+    }
+    let now = crate::collector::now_ms();
+    let waiting: Vec<away::Waiting> = board
+        .rows
+        .iter()
+        .filter(|row| row.depth == 0 && row.state == "waiting-permission")
+        .map(|row| away::Waiting {
+            who: theme::display_name(&row.agent, row.source.as_deref()).to_owned(),
+            folder: row.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default(),
+            since: now.saturating_sub(row.age_ms),
+        })
+        .collect();
+    let Some(body) = away::message(&report, &waiting, now, |agent| theme::display_name(agent, None).to_owned()) else { return false };
+    panel.note_away(body);
+    true
 }
 
 /// The chat of the AETHER panel: the real assembly over the shared data root, or the fixed reason it is not there
@@ -380,6 +413,11 @@ struct Board {
     watching: Option<String>,
     /// The window `n` opened over the radar (terminal-manager S8), while it is open: it takes every key.
     manage: Option<picker::Manage>,
+    /// The Bandeja (`tui::inbox`, bandeja S1–S3): its sheet while it is open, and what was dismissed in this run.
+    inbox: inbox::Inbox,
+    /// The selected Bandeja item's hosted terminal, read in solo-lectura (`live_terminal::Watch`), and the screen it
+    /// showed on the last frame.
+    inbox_screen: Option<(String, live_terminal::Watch, String)>,
     /// The programs `n` offers; `None` reads them from the environment the way the host does (`protocol::programs`).
     programs: Option<Vec<crate::terminal::protocol::ProgramInfo>>,
     /// The files `@` offers, listed per folder off the UI thread (terminal-manager S14; a test hands its own lister).
@@ -522,16 +560,12 @@ impl Board {
         dirty && self.rebuild(now)
     }
 
-    /// A selection key: Move/Select/ToggleGroup/NextAlert act (the key machine emits them in navigation focus alone).
+    /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone).
     /// Space or Tab (ToggleGroup) folds the group of the selected line, and so does Enter on a project header; Enter on
-    /// a session changes nothing (the detail already follows the selection). `!` (NextAlert) is true only when it had
-    /// somewhere to go.
+    /// a session changes nothing (the detail already follows the selection).
     fn act(&mut self, action: &Action, now: u64) -> bool {
         if let Action::Pick { line, fold } = action {
             return self.pick(*line, *fold) && self.rebuild(now);
-        }
-        if *action == Action::NextAlert {
-            return self.next_alert() && self.rebuild(now);
         }
         if let Action::Jump(n) = action {
             return self.jump_target(*n).is_some_and(|id| self.reveal(&id)) && self.rebuild(now);
@@ -560,21 +594,6 @@ impl Board {
             return self.toggle_group();
         }
         moved
-    }
-
-    /// `!` (tui-constelacion S8): selects the next line that needs the user (`tree::needs_user`, what the avisos pill
-    /// counts), the first one after the selected line in the radar's order, wrapping to the first. The order is the
-    /// tree's with nothing folded, so a line inside a folded project is found too; its project is then unfolded, and
-    /// no other, so the line can be selected. False, and nothing changes, when no line needs the user or the only one
-    /// that does is already selected.
-    fn next_alert(&mut self) -> bool {
-        let all = tree::tree_grouped(&self.rows, &HashSet::new(), &self.mission_groups);
-        let needs_user = |line: &tree::TreeLine| matches!(line, tree::TreeLine::Session { row, .. } if tree::needs_user(row));
-        // A selected line is always in the unfolded tree: a session of a folded project cannot be selected.
-        let after = self.selection.selected().and_then(|id| all.iter().position(|line| line.id() == id)).map_or(0, |at| at + 1);
-        let Some(target) = (0..all.len()).map(|step| (after + step) % all.len()).find(|&at| needs_user(&all[at])) else { return false };
-        let id = all[target].id().to_owned();
-        self.reveal(&id)
     }
 
     /// Selects line `id` of the radar, unfolding its project first when it is folded (and no other project). False, and
@@ -1449,7 +1468,8 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let size = terminal.size().map_err(io::Error::other)?;
-    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, false).map_or(Rect::default(), |l| l.pane);
+    // «Riel · Órbita» opens it zoomed, full screen (bandeja-riel-orbita S11): the pane it is first sized for.
+    let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, interface::rail()).map_or(Rect::default(), |l| l.pane);
     if let Some(old) = attached.replace(terminal_view::Attached::open(target, area, host.clone())) {
         leaving.extend(old.close());
     }
@@ -1949,6 +1969,8 @@ where
     // their detach: Aether waits for them only when it quits.
     let mut attached: Option<terminal_view::Attached> = None;
     let mut leaving: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // The user's looks at the screen, for «Mientras no estabas» (bandeja-riel-orbita S15).
+    let mut watch = away::Watch::start(crate::collector::now_ms());
     // When the HUD and the radar were last brought up to date: an attached pane makes the loop wake more often than that.
     let mut last_tick = std::time::Instant::now();
     // When the user's own commands were last read for the `/` preview (terminal-manager S14).
@@ -1966,6 +1988,12 @@ where
                 // The window `n` opened floats over the radar (terminal-manager S8).
                 if let (None, Some(manage), Screen::Panels(p)) = (body, board.manage.as_ref(), screen_for(frame.area(), state)) {
                     picker::render(frame, modal_body(&p), manage);
+                }
+                // The Bandeja floats over everything, the attached terminal included (bandeja S1).
+                if board.inbox.is_open() {
+                    let entries = board.inbox.entries(inbox_items(board, panel, hud));
+                    let screen = inbox_screen_of(board, &entries);
+                    inbox::render(frame, &board.inbox, &entries, screen.as_deref(), crate::collector::now_ms());
                 }
                 if let Some(selection) = selection {
                     if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
@@ -2049,6 +2077,15 @@ where
                 }
             }
         };
+        // Every key, click, paste or focus regained is a look at the screen; the focus lost is the user leaving
+        // (bandeja-riel-orbita S15). A mouse that only moves is not a look.
+        match &event {
+            Some(Event::FocusLost) => watch.leave(crate::collector::now_ms()),
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Release => {}
+            Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
+            Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => watch.look(crate::collector::now_ms()),
+            _ => {}
+        }
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
         // from the pane anyway (`terminal_view::input` sends nothing for it).
@@ -2097,7 +2134,7 @@ where
         // frame, never bound to the chat's rows) and a right click pastes into the child. A modal, the command preview
         // drawn over the pane, and the drags and the release of a selection in progress stay the loop's.
         let pane_action = match (&event, attached.as_mut()) {
-            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() => {
+            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() && !board.inbox.is_open() => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let at = Position::new(m.column, m.row);
                 let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
@@ -2175,6 +2212,8 @@ where
                 sync_model_names(&mut state, panel.as_ref());
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
+                // The Bandeja's watch follows the item now selected (bandeja S1).
+                sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
                 let size = terminal.size().map_err(io::Error::other)?;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
                 board.set_phase(board.motion.phase());
@@ -2227,8 +2266,9 @@ where
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     say_finished(panel, board.take_finished());
+                    let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
-                    chat = panel.animate() || polled;
+                    chat = panel.animate() || polled || told;
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
@@ -2237,12 +2277,14 @@ where
                 // The files of an `@` word that came in from their listing show on this frame (terminal-manager S14).
                 let mentioned = sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
+                // The open Bandeja's preview shows the selected hosted terminal's screen as it changes (bandeja S1).
+                let screened = sync_inbox_screen(&mut board, panel.as_ref(), now.as_ref(), &host);
                 // New sessions or quota readings resize the radar and the quota panel (chat-libre-segundo-plano S3).
                 let size = terminal.size().map_err(io::Error::other)?;
                 let fit = state.fit;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
                 let refit = state.fit != fit;
-                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit {
+                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     board.set_phase(board.motion.phase());
@@ -2251,6 +2293,27 @@ where
                 }
                 continue;
             }
+            // The open Bandeja (bandeja S3) takes every key but Ctrl+C, which keeps arming the quit, and every click and
+            // wheel notch; a paste does nothing under it.
+            Some(Event::Key(key)) if board.inbox.is_open() && !(key.code == KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)) => {
+                if key.kind == KeyEventKind::Release {
+                    Action::None
+                } else {
+                    match inbox::key(key) {
+                        Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state, &host),
+                        None => Action::None,
+                    }
+                }
+            }
+            Some(Event::Mouse(event)) if board.inbox.is_open() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let entries = board.inbox.entries(inbox_items(&board, panel.as_ref(), shown.as_ref()));
+                match inbox::mouse(&board.inbox, Rect::new(0, 0, size.width, size.height), &entries, event) {
+                    Some(tray) => act_inbox(tray, &mut board, panel.as_mut(), shown.as_ref(), &mut state, &host),
+                    None => Action::None,
+                }
+            }
+            Some(Event::Paste(_)) if board.inbox.is_open() => Action::None,
             // The window `n` opened over the radar (terminal-manager S8) takes every key and paste while it is open; the
             // mouse does nothing under it. It is drawn over the radar only, so while a pane is attached (an `/open` that
             // arrived with the window open) it waits unseen and the keys go to the pane; it is back once the pane closes.
@@ -2387,7 +2450,7 @@ where
                     _ => false,
                 };
                 // `!`, Ctrl+N and `<`/`>` with nowhere to go change nothing, so nothing is redrawn (tui-constelacion S8).
-                let action = if matches!(action, Action::NextAlert | Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
+                let action = if matches!(action, Action::Jump(_) | Action::CycleTerminal(_)) && !moved && !switched { Action::None } else { action };
                 let action = if filtered && action == Action::None { Action::Redraw } else { action };
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
@@ -2417,7 +2480,7 @@ where
                 // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
                 // The screen the last frame was drawn with: an attached terminal moves the chat (S9).
-                let screen = screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom));
+                let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
                 let transcript = if state.modal.is_none() {
                     match (screen, panel.as_ref()) {
                         (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
@@ -2539,6 +2602,12 @@ where
         // The picker modal: moving touches only the picker; Enter goes through `choose_in_picker` (T9: provider step, then model step; `Panel` saves).
         match &action {
             // The view uses this host identity, never a path or telemetry approximation.
+            // `!` (bandeja S3): the sheet opens over what is on screen, the first pending item selected.
+            Action::OpenInbox => {
+                let items = inbox_items(&board, panel.as_ref(), shown.as_ref());
+                board.inbox.open(items);
+                sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
+            }
             Action::OpenTerminal => match board.selected_terminal() {
                 // A pane of the screen (S9): the loop keeps running while it is attached.
                 Some(target) => {
@@ -2705,6 +2774,7 @@ where
         }
         match action {
             Action::Quit => {
+                watch.leave(crate::collector::now_ms());
                 if let Some(panel) = panel.as_mut() {
                     panel.shutdown(chat::QUIT_WAIT);
                 }
@@ -2882,7 +2952,6 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
         Screen::Panels(p) => {
             let empty = Content::default();
             let content = content.unwrap_or(&empty);
-            render_hud(frame, hud, content, panel, p.hud);
             // Without an observer connection every provider reads «sin lectura» (S13), never an invented bar.
             let no_quota;
             let quota = match hud {
@@ -2896,42 +2965,29 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             let label = panel.and_then(Panel::engine_label);
             // A detail window on screen takes the navigation keys, so it takes the radar's halo too.
             let window = content.window_open();
-            for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
-                let halo = halo(title, state, window);
-                if title == "Radar" {
-                    render_radar(frame, area, content, halo);
-                    continue;
+            let bar = bar_for(state, window, picker.in_models());
+            if layout::is_rail(&p) {
+                // One sheet of night, the chat's (S8): no panel has a colour of its own.
+                frame.render_widget(Block::new().style(Style::new().bg(universe::NIGHT)), area);
+                match panel.filter(|panel| panel.live_test.is_open()) {
+                    // A live run opened (S13): the whole screen over the input box is the run.
+                    Some(live) => {
+                        let top = layout::input_box(p.input).y;
+                        live.live_test.render_full(frame, Rect::new(area.x, area.y, area.width, top.saturating_sub(area.y)));
+                        render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                    }
+                    None => {
+                        render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                        render_sheet(frame, area, p.detail, content);
+                    }
                 }
-                // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle
-                // a click is tested against. A project header keeps the summary rows below.
-                if let ("Detalle", Some(session)) = (title, &content.session) {
-                    detail::render(frame, area, session, &content.nav, halo);
-                    continue;
-                }
-                let block = match (title, label.as_deref()) {
-                    (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
-                    _ => theme::panel(title, halo),
-                };
-                let inner = block.inner(area);
-                if title == quota::TITLE {
-                    let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
-                    frame.render_widget(Paragraph::new(lines).block(block), area);
-                    continue;
-                }
-                if let (AETHER_TITLE, Some(panel)) = (title, panel) {
-                    frame.render_widget(block, area);
-                    chat::render(frame, inner, panel);
-                    continue;
-                }
-                let rows = panel_rows(title, content, usize::from(inner.height));
-                let paragraph = if rows.is_empty() {
-                    Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
-                } else {
-                    Paragraph::new(rows)
-                };
-                frame.render_widget(paragraph.block(block), area);
+            } else {
+                render_hud(frame, hud, content, panel, p.hud);
+                render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
+                render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), theme::SURFACE);
             }
-            render_input(frame, state, p.input, bar_for(state, window, picker.in_models()), panel.and_then(Panel::find_status));
             // The command preview floats over the lower part of the panels, right above the input bar (T21b).
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
@@ -2947,6 +3003,309 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
     }
 }
 
+/// The classic screen's four panels (radar, quota panel, detail, AETHER), each in its rounded box.
+#[allow(clippy::too_many_arguments)]
+fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, window: bool) {
+    for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+        let halo = halo(title, state, window);
+        if title == "Radar" {
+            render_radar(frame, area, content, halo, true);
+            continue;
+        }
+        // A selected session: its header and its four windows, or the open one (`detail`), in the same rectangle a click
+        // is tested against. A project header keeps the summary rows below.
+        if let ("Detalle", Some(session)) = (title, &content.session) {
+            detail::render(frame, area, session, &content.nav, halo);
+            continue;
+        }
+        let block = match (title, label) {
+            (AETHER_TITLE, Some(label)) => aether_block(halo, label, area.width),
+            _ => theme::panel(title, halo),
+        };
+        let inner = block.inner(area);
+        if title == quota::TITLE {
+            let lines = quota.lines(usize::from(inner.width), usize::from(inner.height));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+            continue;
+        }
+        if let (AETHER_TITLE, Some(panel)) = (title, panel) {
+            frame.render_widget(block, area);
+            chat::render(frame, inner, panel);
+            continue;
+        }
+        let rows = panel_rows(title, content, usize::from(inner.height));
+        let paragraph = if rows.is_empty() {
+            Paragraph::new(SIN_LECTURA).style(Style::new().fg(theme::MUTED))
+        } else {
+            Paragraph::new(rows)
+        };
+        frame.render_widget(paragraph.block(block), area);
+    }
+}
+
+/// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the
+/// brand and the radar's rows, unboxed), the chat in the centre with the engine over it and what the bar would say that
+/// is needed to operate at the right of that row (`hud::essentials`: only when something is not well, or PLAN/EDITA),
+/// the input box and the quiet key hints under it, and the quotas at the right (or one line over the chat). Every part
+/// is drawn inside the rects `layout::rail` gives, which every click is tested against.
+#[allow(clippy::too_many_arguments)]
+fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
+    let list = theme::block("Radar").inner(p.radar);
+    let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
+    let focus = state.focus == Focus::Input && state.modal.is_none();
+    let quiet = Style::new().fg(theme::MUTED);
+    // AETHER in pixels over the rail (S9), from the planet's lavender to the pink of its ring.
+    let mark = wordmark();
+    let mark_area = Rect::new(list.x + 1, p.hud.y + 1, WORDMARK_COLS.min(list.width.saturating_sub(1)), mark.len() as u16);
+    frame.render_widget(Paragraph::new(mark), mark_area);
+    render_radar(frame, p.radar, content, theme::Halo::Idle, false);
+    // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
+    let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
+    let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
+    let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
+    // The live run in course, a row under the agents (S13), when there is room for it.
+    if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
+        if top < list.y + list.height {
+            frame.render_widget(Paragraph::new(live_row(progress, usize::from(list.width), content.phase.filter(|_| content.moving))), Rect::new(list.x, top, list.width, 1));
+            top += 2;
+        }
+    }
+    if let (Focus::Navigation, None, false, Some(session)) = (state.focus, state.modal, content.window_open(), content.session.as_ref()) {
+        if top < list.y + list.height {
+            render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
+        }
+    }
+    // Over the chat: the engine at the left, what needs saying at the right.
+    let top = Rect::new(chat_area.x, p.aether.y, chat_area.width, 1);
+    if let Some(label) = label {
+        frame.render_widget(Paragraph::new(Line::styled(label.to_owned(), quiet)), top);
+    }
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
+    let essentials = hud::essentials(hud, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode));
+    if !essentials.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(essentials).right_aligned()), top);
+    }
+    if let Some(panel) = panel {
+        chat::render(frame, chat_area, panel);
+    }
+    let input_box = render_input_box(frame, p.input, focus);
+    // The key hints under it, quiet: the key a little brighter than its word, no caps.
+    let hints_y = input_box.y + input_box.height;
+    if hints_y < frame.area().y + frame.area().height {
+        let mut spans = Vec::new();
+        for hint in bar {
+            if !spans.is_empty() {
+                spans.push(Span::raw("    "));
+            }
+            spans.push(Span::styled(hint.cap, Style::new().fg(theme::NEUTRAL)));
+            spans.push(Span::styled(format!(" {}", hint.word), Style::new().fg(theme::FAINT)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
+    }
+    render_right(frame, p.quota, quota, content, panel.and_then(|panel| panel.live_test.progress()));
+}
+
+/// The live run in course as a row of the rail (bandeja-riel-orbita S13), `width` cells wide: a cyan dot that beats
+/// with the animations' frame (`phase`, steady without one), `▷ pruebas`, and at the right the step it is on of all of
+/// them. It is not one of the rail's sessions: the keys and the clicks do not reach it, and `/live` opens the run.
+fn live_row(progress: crate::live_test::Progress, width: usize, phase: Option<u64>) -> Line<'static> {
+    let dim = phase.is_some_and(|phase| (phase / 4) % 4 >= 2);
+    let cyan = Style::new().fg(theme::CYAN);
+    let dot = if dim { theme::mix(theme::CYAN, universe::NIGHT, 0.5) } else { theme::CYAN };
+    let count = format!("{}/{}", (progress.done + 1).min(progress.total), progress.total);
+    let left = [Span::raw("  "), Span::styled("●", Style::new().fg(dot)), Span::raw(" "), Span::styled("▷", cyan), Span::styled(" pruebas", cyan.add_modifier(Modifier::BOLD))];
+    let used: usize = left.iter().map(Span::width).sum::<usize>() + count.chars().count() + 1;
+    let mut spans = left.to_vec();
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used).max(1))));
+    spans.push(Span::styled(count, Style::new().fg(theme::MUTED)));
+    Line::from(spans)
+}
+
+/// The box around the input of «Riel · Órbita» (`input` being the text inside it), the only box on the screen: lavender
+/// while it takes the text (`focus`). Returns the box.
+fn render_input_box(frame: &mut Frame, input: Rect, focus: bool) -> Rect {
+    let input_box = layout::input_box(input);
+    let border = if focus { theme::FOCUS } else { theme::FAINT };
+    frame.render_widget(Block::bordered().border_type(ratatui::widgets::BorderType::Rounded).border_style(Style::new().fg(border)), input_box);
+    input_box
+}
+
+/// What a click is tested against while «Riel · Órbita» shows a live run full screen (S13): only the input is on
+/// screen, so nothing hidden under the run (the rail, the chat, the right column) takes a click. Any other screen as it is.
+fn live_screen(screen: Screen, panel: Option<&Panel>) -> Screen {
+    match screen {
+        Screen::Panels(p) if layout::is_rail(&p) && panel.is_some_and(|panel| panel.live_test.is_open()) => {
+            Screen::Panels(layout::Panels { hud: Rect::default(), radar: Rect::default(), quota: Rect::default(), detail: Rect::default(), aether: Rect::default(), input: p.input })
+        }
+        other => other,
+    }
+}
+
+/// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.
+const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 2;
+/// Cells the quotas keep clear on each side of the right column.
+const RIGHT_INSET: u16 = 3;
+
+/// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, the row of its
+/// ornaments under it (`/planet`; blank by default) and the quotas as thin bars (`Quota::rail_lines`). On a screen
+/// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead. The moons
+/// of the orbit (S12) are the rail's sessions; they move with the animations' frame only while some agent works
+/// (`Content::moving`), and are at their place of rest otherwise.
+fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, live: Option<crate::live_test::Progress>) {
+    if area.height <= 1 {
+        frame.render_widget(Paragraph::new(quota.rail_line(usize::from(area.width))), area);
+        return;
+    }
+    let moons = roster::moons(&content.tree, content.selected);
+    let steps = live.map(|progress| (progress.done, progress.total));
+    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase.filter(|_| content.moving), steps);
+    let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
+    frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
+    if area.height > RIGHT_QUOTAS_AT {
+        let width = area.width.saturating_sub(2 * RIGHT_INSET);
+        let lines = quota.rail_lines(usize::from(width));
+        frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
+    }
+}
+
+/// The pixel letters of the wordmark, three pixels wide and five tall (`#` lit).
+const LETTERS: [(char, [&str; 5]); 5] = [
+    ('A', ["###", "#.#", "###", "#.#", "#.#"]),
+    ('E', ["###", "#..", "##.", "#..", "###"]),
+    ('T', ["###", ".#.", ".#.", ".#.", ".#."]),
+    ('H', ["#.#", "#.#", "###", "#.#", "#.#"]),
+    ('R', ["##.", "#.#", "##.", "#.#", "#.#"]),
+];
+/// The wordmark's width: six letters of three columns and a column between each two.
+const WORDMARK_COLS: u16 = 23;
+
+/// «AETHER» in half-block pixels (bandeja-riel-orbita S9): 23 cells by 3 rows, each column a step from
+/// `theme::LAVENDER` to the ring's pink (`universe::RING`). Two pixel rows per row of cells: `▀` for a lit top pixel
+/// (over the lit bottom one's colour when both are), `▄` for a lit bottom one alone; an unlit pixel is the night.
+fn wordmark() -> Vec<Line<'static>> {
+    let width = usize::from(WORDMARK_COLS);
+    let lit = |row: usize, col: usize| -> bool {
+        let (letter, dx) = (col / 4, col % 4);
+        row < 5 && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
+    };
+    (0..3)
+        .map(|line| {
+            Line::from(
+                (0..width)
+                    .map(|col| {
+                        let colour = theme::mix(theme::LAVENDER, universe::RING, col as f32 / (width - 1) as f32);
+                        match (lit(2 * line, col), lit(2 * line + 1, col)) {
+                            (true, true) => Span::styled("▀", Style::new().fg(colour).bg(colour)),
+                            (true, false) => Span::styled("▀", Style::new().fg(colour)),
+                            (false, true) => Span::styled("▄", Style::new().fg(colour)),
+                            (false, false) => Span::raw(" "),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+/// What standing on a session of the rail shows under its rows (bandeja-riel-orbita S9, «al pasar se ve lo esencial»):
+/// a rule that starts in its agent's colour, its mascot, who it is, the project and the model, what it does and since
+/// when, its sub-agents (the failed ones in ruby), the last thing it said, and the keys that go further. All of it
+/// from `detail::Model`, the selected session the detail panel draws.
+fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
+    let width = usize::from(area.width);
+    let quiet = Style::new().fg(theme::MUTED);
+    let brand = session.who.color;
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![Span::styled("─".repeat(6.min(width)), Style::new().fg(brand)), Span::styled("─".repeat(width.saturating_sub(6)), Style::new().fg(theme::FAINT))]), Line::raw("")];
+    lines.extend(session.mascot.iter().cloned());
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("{} {}", session.who.icon, session.name), Style::new().fg(brand).add_modifier(Modifier::BOLD)));
+    let mut place = vec![Span::styled(session.project.clone(), Style::new().fg(theme::NEUTRAL))];
+    if let Some(model) = &session.model {
+        place.push(Span::styled(format!(" · {model}"), quiet));
+    }
+    lines.push(Line::from(place));
+    lines.push(Line::from(vec![Span::styled(radar::state_word(session.state), Style::new().fg(theme::state_glyph(session.state).1)), Span::styled(format!(" · {}", session.age), quiet)]));
+    if !session.subs.is_empty() {
+        lines.push(Line::raw(""));
+        let mut ended = 0;
+        for sub in &session.subs {
+            let (mark, colour) = match sub.state {
+                detail::SubState::Running => ("●", theme::CYAN),
+                detail::SubState::Failed => ("✕", theme::RUBY),
+                detail::SubState::Done => {
+                    ended += 1;
+                    continue;
+                }
+                _ => ("○", theme::MUTED),
+            };
+            let role = Span::styled(sub.role.clone(), Style::new().fg(if sub.state == detail::SubState::Failed { theme::RUBY } else { theme::NEUTRAL }));
+            let mut spans = vec![Span::styled(format!("{mark} "), Style::new().fg(colour)), role];
+            if sub.state == detail::SubState::Failed {
+                spans.push(Span::styled(" falló", Style::new().fg(theme::RUBY)));
+            }
+            lines.push(Line::from(spans));
+        }
+        if ended > 0 {
+            lines.push(Line::styled(format!("✓ {ended} {}", if ended == 1 { "terminado" } else { "terminados" }), Style::new().fg(theme::FAINT)));
+        }
+    }
+    if !session.message.placeholder && !session.message.body.trim().is_empty() {
+        lines.push(Line::raw(""));
+        // Plain words: the marks of its Markdown are not said here.
+        let plain = session.message.body.replace("**", "").replace('`', "");
+        let said = format!("«{}»", plain.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut rows = peek_wrap(&said, width.max(1));
+        if rows.len() > 3 {
+            rows.truncate(3);
+            if let Some(last) = rows.last_mut() {
+                while last.chars().count() + 1 > width {
+                    last.pop();
+                }
+                last.push('…');
+            }
+        }
+        lines.extend(rows.into_iter().map(|row| Line::styled(row, quiet)));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![Span::styled("o", Style::new().fg(theme::NEUTRAL)), Span::styled(" terminal    ", Style::new().fg(theme::FAINT)), Span::styled("0", Style::new().fg(theme::NEUTRAL)), Span::styled(" detalle", Style::new().fg(theme::FAINT))]));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// `text` in rows of at most `width` characters, broken between words (a word longer than a row is cut).
+fn peek_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let last = rows.last().map_or(usize::MAX, |row| row.chars().count());
+            if last != usize::MAX && last + 1 + word.len() <= width {
+                let row = rows.last_mut().expect("a last row");
+                row.push(' ');
+                row.extend(word.iter());
+                break;
+            }
+            if word.len() <= width {
+                rows.push(word.iter().collect());
+                break;
+            }
+            rows.push(word[..width].iter().collect());
+            word.drain(..width);
+        }
+    }
+    rows
+}
+
+/// The floating detail of «Riel · Órbita» (bandeja-riel-orbita S9): while one of the detail's windows is open, the
+/// screen steps back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet
+/// `layout::sheet` gives, the same rect its clicks and its scroll are measured against.
+fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
+    let (true, Some(session)) = (content.window_open(), content.session.as_ref()) else { return };
+    provider::dim_backdrop(frame.buffer_mut(), area);
+    frame.render_widget(ratatui::widgets::Clear, sheet);
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), sheet);
+    detail::render(frame, sheet, session, &content.nav, theme::Halo::Cyan);
+}
+
 /// The telemetry bar: a stale observer (another build) adds its restart hint in amber, so it is noticed. Engram's chip is
 /// the chat's cached reading: no chat, no chip. Plan mode is the chat's too (tui-remodel S2: its provider · model · effort is
 /// the AETHER panel's title, not said twice).
@@ -2954,6 +3313,138 @@ fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, pane
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
     let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+}
+
+/// What the chat says when the Bandeja's `o` is about a session Aether only observes (bandeja S5).
+const ONLY_OBSERVED: &str = "Aether solo observa esa sesión: no tiene una terminal suya que abrir. La dejé seleccionada en Radar.";
+
+/// Everything that waits for the user, read from what the board, the chat and the HUD hold now (bandeja S2).
+fn inbox_items(board: &Board, panel: Option<&Panel>, hud: Option<&HudModel>) -> Vec<inbox::Item> {
+    let missions = panel.map(Panel::inbox_missions).unwrap_or_default();
+    inbox::items(&inbox::Sources {
+        rows: &board.rows,
+        events: &board.events,
+        hosted: &board.hosted,
+        question: panel.and_then(Panel::open_question),
+        missions: &missions,
+        lows: hud.map_or(&[], HudModel::lows),
+    })
+}
+
+/// The selected Bandeja item's terminal screen, the host's rows as the watch last read them (and the sheet drew them),
+/// when the watch is on that terminal and has read it.
+fn inbox_screen_of(board: &Board, entries: &[inbox::Entry]) -> Option<Vec<String>> {
+    let hosted = board.inbox.selected(entries).and_then(|at| entries.get(at)).and_then(|e| e.item.hosted.as_ref())?;
+    let (_, _, screen) = board.inbox_screen.as_ref().filter(|(id, _, _)| id == hosted)?;
+    (!screen.trim().is_empty()).then(|| screen.lines().map(str::to_owned).collect())
+}
+
+/// Keeps the Bandeja's read-only watch on the selected item's hosted terminal (bandeja S1): opened on the one now
+/// selected, dropped when the sheet closes or the item has none. True when the screen it shows changed.
+fn sync_inbox_screen(board: &mut Board, panel: Option<&Panel>, hud: Option<&HudModel>, host: &crate::terminal::client::ClientConfig) -> bool {
+    if !board.inbox.is_open() {
+        return board.inbox_screen.take().is_some();
+    }
+    let entries = board.inbox.entries(inbox_items(board, panel, hud));
+    let wanted = board.inbox.selected(&entries).and_then(|at| entries.get(at)).and_then(|e| e.item.hosted.clone());
+    if board.inbox_screen.as_ref().map(|(id, _, _)| id) != wanted.as_ref() {
+        let had = board.inbox_screen.take().is_some();
+        let target = wanted.as_ref().and_then(|id| board.hosted.iter().find(|s| s.id == *id));
+        let watch = match (target, panel.and_then(Panel::live_hidden)) {
+            (Some(target), Some(hidden)) => live_terminal::Watch::open(target, host.clone(), hidden).ok(),
+            _ => None,
+        };
+        board.inbox_screen = wanted.zip(watch).map(|(id, watch)| (id, watch, String::new()));
+        return had;
+    }
+    match board.inbox_screen.as_mut() {
+        Some((_, watch, seen)) => {
+            let now = watch.snapshot().screen;
+            if now == *seen { false } else { *seen = now; true }
+        }
+        None => false,
+    }
+}
+
+/// A key or a click on the open Bandeja (bandeja S3, S4). `o` closes it and opens the item's terminal the way `o` on
+/// the radar does (its row selected first); on AETHER's question it gives the chat the keys, where the card waits; on a
+/// session Aether only observes it selects it in Radar and says why nothing opened. An answer's key answers and moves
+/// on: a permission through `inbox::answer_permission` (S5: when nothing could be written the terminal opens instead),
+/// AETHER's question as its `y`/`n` do, a restart or an integration as `/restart` and `/merge` typed (AETHER asks).
+fn act_inbox(tray: inbox::Tray, board: &mut Board, mut panel: Option<&mut Panel>, hud: Option<&HudModel>, state: &mut State, host: &crate::terminal::client::ClientConfig) -> Action {
+    let entries = board.inbox.entries(inbox_items(board, panel.as_deref(), hud));
+    let selected = board.inbox.selected(&entries).and_then(|at| entries.get(at)).cloned();
+    match tray {
+        inbox::Tray::Close => {
+            board.inbox.close();
+            board.inbox_screen = None;
+            Action::Redraw
+        }
+        inbox::Tray::Open => match selected {
+            Some(entry) => open_inbox_item(&entry.item, board, panel, None, state),
+            None => Action::None,
+        },
+        inbox::Tray::Answer(key) => {
+            let Some(entry) = selected.filter(|e| e.done.is_none()) else { return Action::None };
+            let item = entry.item;
+            let seen = inbox_screen_of(board, &entries);
+            if matches!(item.need, inbox::Need::Permission { .. }) {
+                let client = crate::terminal::client::TerminalClient::existing(host.clone(), std::sync::Arc::new(|_| {}));
+                return match inbox::answer_permission(&client, &item, seen.as_deref(), key) {
+                    inbox::Sent::Answered(said) => {
+                        board.inbox.answered(&entries, said);
+                        Action::Redraw
+                    }
+                    inbox::Sent::Open(why) => open_inbox_item(&item, board, panel, Some(why), state),
+                };
+            }
+            let Some(choice) = inbox::choices(&item, seen.as_deref()).into_iter().find(|c| c.key == key) else { return Action::None };
+            match choice.answer {
+                inbox::Answer::Chat(word) => {
+                    board.inbox.answered(&entries, choice.said);
+                    Action::Submit(word.to_owned())
+                }
+                inbox::Answer::Command(command) => {
+                    let Some(panel) = panel.as_deref_mut() else { return Action::None };
+                    panel.run_command_scoped(&command, None);
+                    board.inbox.answered(&entries, choice.said);
+                    Action::Redraw
+                }
+                inbox::Answer::Keys(_) => Action::None,
+            }
+        }
+        other => if board.inbox.apply(other, &entries) { Action::Redraw } else { Action::None },
+    }
+}
+
+/// Closes the Bandeja and opens `item`'s terminal, its row selected first, as `o` on the radar does; `why`, when the
+/// key meant to answer, is what the chat says. A session Aether only observes stays selected in Radar and the chat
+/// says why nothing opened; AETHER's question gives the chat the keys.
+fn open_inbox_item(item: &inbox::Item, board: &mut Board, panel: Option<&mut Panel>, why: Option<&str>, state: &mut State) -> Action {
+    if matches!(item.need, inbox::Need::Question(_)) {
+        board.inbox.close();
+        board.inbox_screen = None;
+        state.focus = Focus::Input;
+        return Action::FocusInput;
+    }
+    let Some(row) = item.row.clone() else { return Action::None };
+    board.inbox.close();
+    board.inbox_screen = None;
+    let now = crate::collector::now_ms();
+    if board.reveal(&row) {
+        board.rebuild(now);
+    }
+    if item.hosted.is_some() {
+        if let (Some(panel), Some(why)) = (panel, why) {
+            panel.tell(why.to_owned());
+        }
+        Action::OpenTerminal
+    } else {
+        if let Some(panel) = panel {
+            panel.tell(ONLY_OBSERVED.into());
+        }
+        Action::Redraw
+    }
 }
 
 /// What the chat says when `o` or `O` finds no hosted terminal selected.
@@ -2993,7 +3484,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     if chat || state.modal.is_some() {
-        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status));
+        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status), theme::SURFACE);
     } else {
         // The terminal has the keys: the row is the badge and the terminal's key bar (S10).
         frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
@@ -3174,10 +3665,10 @@ struct RadarView {
     room: usize,
 }
 
-fn radar_view(content: &Content, width: usize, height: usize) -> RadarView {
+fn radar_view(content: &Content, width: usize, height: usize, rail: bool) -> RadarView {
     let header_rows = usize::from(content.header.is_some());
     let room = height.saturating_sub(header_rows);
-    let list = roster::roster(&content.tree, content.selected, width);
+    let list = if rail { roster::rail(&content.tree, content.selected, width) } else { roster::roster(&content.tree, content.selected, width) };
     let scroll = roster::scroll(&list, room);
     RadarView { header_rows, list, scroll, room }
 }
@@ -3201,10 +3692,12 @@ fn radar_count(content: &Content) -> Option<String> {
 /// list of `roster.rs`, on the canvas like the panels beside it. The bottom border counts what is on the radar and,
 /// when the list is taller than the panel, says that there is more above or below. With nothing to show it says so,
 /// quietly: «sin lectura» with no board behind it, «sin sesiones activas» when the board lists none (S5).
-fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo) {
+/// The radar in `area`: in its box (`bordered`), or, for the rail (bandeja-riel-orbita S8), its rows alone inside where
+/// the box would be, the filter on the row over them and «más» on the row under them, both at the right.
+fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo, bordered: bool) {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
-    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height));
+    let view = radar_view(content, usize::from(inner.width), usize::from(inner.height), !bordered);
     let quiet = Style::new().fg(theme::MUTED);
     if let Some(count) = radar_count(content) {
         block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
@@ -3224,7 +3717,18 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
         let words = format!(" {FILTER_WORD} «{}» · {} de {} ", radar::clean(&filter.query, 24), filter.shown, filter.total);
         block = block.title(Line::from(Span::styled(words, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD))).right_aligned());
     }
-    frame.render_widget(block, area);
+    if bordered {
+        frame.render_widget(block, area);
+    } else {
+        let quiet = Style::new().fg(theme::MUTED);
+        if let Some(filter) = &content.filter {
+            let words = format!("{FILTER_WORD} «{}» · {} de {}", radar::clean(&filter.query, 12), filter.shown, filter.total);
+            frame.render_widget(Paragraph::new(Line::styled(words, Style::new().fg(theme::CYAN)).right_aligned()), Rect::new(inner.x, area.y, inner.width, 1));
+        }
+        if let Some(more) = more {
+            frame.render_widget(Paragraph::new(Line::styled(more, quiet).right_aligned()), Rect::new(inner.x, area.y + area.height.saturating_sub(1), inner.width, 1));
+        }
+    }
     let buf = frame.buffer_mut();
     if let Some(header) = &content.header {
         buf.set_line(inner.x, inner.y, &Line::styled(header.clone(), Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), inner.width);
@@ -3354,8 +3858,8 @@ fn mode(state: &State) -> Span<'static> {
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
 /// The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal cursor is
 /// shown only while the input has focus, and the line scrolls so it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>) {
-    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, bg: ratatui::style::Color) {
+    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(bg)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));

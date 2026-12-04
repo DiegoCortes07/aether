@@ -395,3 +395,81 @@ fn reliability_wrapped_paste_renders_and_keeps_the_cursor_visible() {
     assert_eq!(cursor.y, p.input.y);
     assert_eq!(terminal.backend().buffer()[cursor].symbol(), "s");
 }
+
+/// «Riel · Órbita» on for this test thread (`interface` keeps it per thread under test); back to classic when dropped.
+struct Rail;
+impl Rail {
+    fn on() -> Self {
+        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+        Rail
+    }
+}
+impl Drop for Rail {
+    fn drop(&mut self) {
+        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    }
+}
+
+/// The inside of a rail rect, where it is drawn (the rects are one cell larger on every side: `layout::rail`).
+fn drawn_in(r: Rect) -> Rect {
+    Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2)
+}
+
+/// bandeja-riel-orbita S8: «A 140 columnas: riel 24, chat 80 (mismo comportamiento), columna derecha 28», no HUD row and
+/// no boxes but the input's.
+#[test]
+fn the_rail_at_140_columns_is_a_rail_of_24_a_chat_of_80_and_a_right_column_of_28_with_no_hud_row() {
+    let _rail = Rail::on();
+    let p = panels(140, 44);
+    assert!(is_rail(&p));
+    assert_eq!(p.hud, Rect::new(0, 0, 140, 0), "no HUD row");
+    assert_eq!(drawn_in(p.radar), Rect::new(2, 5, 24, 37), "the rail: under the brand, to the hints' row");
+    assert_eq!(drawn_in(p.aether), Rect::new(30, 2, 80, 36), "the chat: 80 wide, down to the input box");
+    assert_eq!(p.quota, Rect::new(111, 1, 28, 41), "the right column");
+    assert_eq!(p.input, Rect::new(32, 40, 76, 1), "one row of text inside the box");
+    assert_eq!(input_box(p.input), Rect::new(30, 39, 80, 3), "the box is as wide as the chat");
+    assert_eq!(p.detail, Rect::new(20, 7, 100, 30), "the detail is a sheet floating in the middle");
+}
+
+/// S14: «Bajo 120 columnas se va la columna derecha y las cuotas pasan a una línea sobre el chat; bajo 100, el layout
+/// estrecho de hoy; el chat nunca baja de 60».
+#[test]
+fn under_120_the_quotas_are_a_line_over_the_chat_under_100_the_classic_narrow_layout_and_the_chat_never_under_60() {
+    let _rail = Rail::on();
+    let p = panels(110, 40);
+    assert!(is_rail(&p));
+    assert_eq!(p.quota, Rect::new(30, 1, 79, 1), "one line over the chat");
+    assert_eq!(drawn_in(p.aether), Rect::new(30, 3, 79, 31), "the chat under it, every column but the rail's");
+    let p = panels(96, 40);
+    assert!(!is_rail(&p), "under 100 columns: the classic layout");
+    assert_eq!(p.hud.height, HUD_ROWS);
+    assert!(!is_rail(&panels(140, 15)), "too short for the rail: the classic layout");
+    for width in RAIL_FROM..=320 {
+        let p = panels(width, 40);
+        let chat = drawn_in(p.aether);
+        assert!((CHAT_MIN..=CHAT_MAX).contains(&chat.width), "{width}: {chat:?}");
+        assert_eq!(p.quota.width == RIGHT_W, width >= RIGHT_FROM, "{width}");
+        // Nothing overlaps and everything is on screen.
+        let parts = [p.radar, p.aether, input_box(p.input), p.quota];
+        for (i, a) in parts.iter().enumerate() {
+            assert!(a.x + a.width <= width && a.y + a.height <= 40, "{width}: {a:?}");
+            for b in &parts[i + 1..] {
+                assert!(a.intersection(*b).is_empty(), "{width}: {a:?} and {b:?}");
+            }
+        }
+    }
+}
+
+/// Past 140 columns the chat stays 80 and the room left is shared on both sides of it; a draft of several lines grows
+/// the box upwards and the chat gives the rows.
+#[test]
+fn a_wider_screen_centres_the_chat_and_a_draft_of_several_lines_grows_the_box_upwards() {
+    let _rail = Rail::on();
+    let p = panels(160, 44);
+    assert_eq!(drawn_in(p.aether), Rect::new(40, 2, 80, 36), "10 more columns on each side");
+    assert_eq!(p.quota.x, 131, "the right column keeps the right edge");
+    let Screen::Panels(p) = layout_with(area(140, 44), true, 3, Fit::default()) else { panic!() };
+    assert_eq!(p.input, Rect::new(32, 38, 76, 3));
+    assert_eq!(input_box(p.input), Rect::new(30, 37, 80, 5));
+    assert_eq!(drawn_in(p.aether).height, 34);
+}

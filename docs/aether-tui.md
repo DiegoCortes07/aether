@@ -2821,8 +2821,8 @@ conversation has a message: tui-five-adjustments S1 restored the large planet wh
 tool chip is quiet text on the pill colour and says nothing when the tool went well; a failed one adds «falló». The
 danger confirmation keeps every word under one stripe row.
 
-**Keys (S8, `keys.rs`).** In navigation `!` selects the next line that needs the user (wrapping; a folded project that
-holds it unfolds first; nothing happens when there is none) and `?` opens the legend of the sky. In the input both are
+**Keys (S8, `keys.rs`).** In navigation `!` opened the next line that needs the user until the Bandeja replaced it
+(«Bandeja», below: `!` now opens that sheet) and `?` opens the legend of the sky. In the input both are
 text. The input row's key bar names them. Since terminal-manager T6a the legend is the first section of the help window
 (below, «Help window and key bar»): Esc, `q`, `?` or F1 close it, and no other key does anything under it.
 
@@ -3200,7 +3200,7 @@ key the help does not describe:
 
 | Context | Bar |
 |---|---|
-| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `!` avisos · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
 | Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
 | Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |
@@ -3239,7 +3239,7 @@ filter); Esc or Ctrl+C clear it. A kept filter stays until Esc in navigation cle
 query. The radar's top border says ` filtro «<query>» · N de M ` (sessions shown of the radar's) in cyan, its bottom
 border counts what is shown, and a filter that leaves nothing reads «sin coincidencias». The selection always stays on
 a row the filter shows (the nearest one, by the radar's selection rule). The telemetry bar keeps counting the whole
-radar: the filter hides, it does not forget. `!` and the jumps look only at what the filter shows. The loop hands the
+radar: the filter hides, it does not forget. The jumps look only at what the filter shows; the Bandeja (`!`) lists what waits whatever the filter shows. The loop hands the
 key machine's query to the board after every key, and Esc, after the filter, leaves a pending confirmation alone (only Ctrl+X cancels it).
 
 **Quick jumps (`keys.rs` rule 17).** Ctrl+1 … Ctrl+9 select the n-th hosted terminal in the radar's order (the order
@@ -3264,7 +3264,7 @@ the last).
 (`tree::needs_user`: a permission wait or an error, what the amber «N avisos» pill already counted) wears its badge after
 its name, its state glyph bold in its colour: `⬡ codex ◆`, `✦ agy ✕`. A root session whose observed activity (its last
 event and its state) moved since the user last selected it wears the cyan «unread» dot `•` after that: `ϟ opencode •`.
-Selecting it (any way: keys, a click, `!`, a jump) reads it, and so does having its terminal attached in a pane. What is
+Selecting it (any way: keys, a click, the Bandeja's `o`, a jump) reads it, and so does having its terminal attached in a pane. What is
 on the radar when the TUI starts is read, a session seen for the first time is read, the age ticking alone is no
 activity, and a host that stops answering (its rows read «host sin observación actual») marks nothing. The telemetry
 bar adds a cyan pill ` • N sin leer ` after the amber one; like it, it never gives way on a narrow bar. The legend of the
@@ -3474,7 +3474,7 @@ enviarla a AETHER»); the line stays in the input. Enter on a typed `!` line wit
 with a chip is refused the same way, with its own note. Only the user's own Enter runs a typed `!` line: the line break
 a keystroke paste ends with (a Ctrl+V the terminal types as keys, after a typed `!`) is the paste's, so the line waits in
 the input for the next Enter (`keys::State::burst_break`). On a `!` line, Enter right after a `\` sends (a path may end in
-one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` is still the next alert.
+one) instead of breaking the line. A `!` anywhere else is text, and in the radar `!` opens the Bandeja.
 
 **How it runs (`tui/shell.rs`, `chat/panel/bang.rs`).** Enter is `Action::Shell(<line>)`; the loop hands it to
 `Panel::run_shell` with the radar-selected session's project folder, else the selected hosted terminal's folder (the
@@ -3757,3 +3757,294 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
   `motion::tests::between_two_phases_only_the_animated_glyphs_are_redrawn`).
 - **Pruebas.** Las pruebas del bucle que no miran las animaciones corren con el reloj quieto (`Clock::Still`), y las de
   `motion/tests.rs` con uno falso cuya hora fijan ellas: nada duerme.
+
+## Bandeja (`odd/tasks/bandeja-riel-orbita.md` T1; S1–S3)
+
+One sheet over the interface that gathers everything that waits for the user (`src-tauri/src/tui/inbox.rs`). `!` in
+navigation opens it, with the first pending item selected; it replaced the jump to the next alert. It floats over the
+classic board and over an attached terminal alike, with the screen behind dimmed (`provider::dim_backdrop`, the
+provider modal's). At 140×44 it is the prototype's 116×36 box; when a 90×22 sheet with its margins does not fit, it
+takes the whole screen, and under 74 columns of body the preview goes under the list.
+
+**What waits, most urgent first** (within one kind, the one that waits longest first). Each source is something the TUI
+already holds; nothing is guessed:
+
+| Mark | Item | Source |
+|---|---|---|
+| `◆` amber | an agent asks for permission | a radar row in `waiting-permission` (`tree::needs_user`, what the «avisos» pill counts); tool and detail from its last `PermissionRequest` event |
+| `✕` ruby | an agent stopped | a root row in `error` (`tree::needs_user`), why from its last event; or a mission of this run that failed (`Mission::failed`), whose reason replaces the row's when both are the same terminal |
+| `?` lavender | AETHER asks | the chat's open `Confirm` while its keys may answer it (`Panel::open_question`: no turn runs, the engine still holds it) |
+| `↗` emerald | a branch is ready | a mission of this run that settled with a branch `readiness` found ready (ahead of its base, clean worktree, no git operation half done); neither merged nor discarded (`Aether::inbox_missions`) |
+| `◔` amber, ruby | a quota runs low | every window under `hud::LOW_SHARE` (30 %), ruby under `hud::CRITICAL_SHARE` (10 %) (`HudModel::lows`) |
+
+The «branch ready» item comes from git facts AETHER reads when the mission settles (the ones its final report says as
+«Lista para integrar en …»), not from the agent's own closing line «RAMA LISTA PARA INTEGRAR: sí» (`aether/edit/handoff.rs`):
+nothing parses that line, and the facts are what `/merge` relies on. The settle keeps them in `Mission::ready` and its
+time in `Mission::settled_ms`.
+
+**The sheet.** Left, two rows per item: its mark, who (brand icon and name, `✦ AETHER`, or the provider) and how long
+ago; then what it needs and its one fact (`pide permiso · npm test`, `se detuvo · 429 …`, `rama lista · 3 commits`,
+`cuota 5h · queda 3 %`). Right, what one would open the terminal to read: the agent's mascot (`sprite.rs`), project and
+model, then what it wants to run and where, why it stopped, the files and commits of a ready branch, the question with
+how long before it expires, or the quota's bar and when it renews. For a terminal Aether hosts, the preview shows the
+last lines of its screen, read in solo-lectura with the same watch `/live` uses (`live_terminal::Watch`, opened on the
+selected item only and dropped when the sheet closes). A session Aether only observes says so: it can only be answered
+in its own window. With nothing pending: the planet and «Nada te espera».
+
+**Keys.** `j`/`k` and the arrows move (wrapping); `o` closes the sheet and opens the item's terminal the way `o` on the
+radar does, its row selected first (a session Aether only observes is selected in Radar and the chat says why nothing
+opened; AETHER's question gives the chat the keys, where its card waits); `x` dismisses it and moves on to the next
+pending one; `u` takes the last dismissal of this opening back; Esc, or a click outside the sheet, closes it. A
+dismissed item stays in place, faint, until the sheet closes, and is gone after that; a new situation (a new permission
+request, a new question) is a new item. Ctrl+C keeps arming the quit; every other key does nothing under the sheet. A
+click selects an item or does what its hint says, and the wheel moves.
+
+**Answers (T2; S4–S5).** Under the preview, each answer the selected item takes, one row each with its key in a cap,
+the first one lit (`inbox::choices`). Answering moves on to the next pending item by itself, and the answered one stays
+in place marked (`✓ respondiste: sí`, `✓ pedido a AETHER: integrar`) until the sheet closes; unlike a dismissal, `u`
+cannot take an answer back: it already left Aether.
+
+| Item | Keys | What they do |
+|---|---|---|
+| permission, Claude Code in a terminal Aether hosts, its dialog on screen | `1` Sí · `N` No | Enter (the cursor is on «1. Yes») or Esc (the «No» row says it takes it), written only while the screen is still the one read; `N` is the number the screen gives «No» |
+| AETHER's question | `s` sí · `n` no | the chat's own answer, as its `y`/`n` (keys rule 18); a dangerous one takes only `n`, its phrase is typed in the chat |
+| an agent that stopped, in a terminal Aether hosts | `R` reiniciar donde quedó | `/restart t-<id>` as if typed: AETHER asks its «sí» first |
+| a ready branch | `Enter` integrar en `<base>` | `/merge <misión>` as if typed: every precondition, then AETHER's «sí»; nothing is integrated before it |
+
+**Permission safety (S5).** Only one format is answered from the sheet, the one whose words say what each key does:
+Claude Code's own dialog at the end of its screen (`inbox::claude_dialog`): «Do you want to …?», the cursor `❯` on
+«1. Yes», and «N. No, and tell Claude what to do differently (esc)». The sheet's read of the hosted terminal (the same
+solo-lectura watch, the host's `screen` rows) is what the key is checked against: the bytes go to the host with those
+rows (`TerminalClient::write_if_screen`), and the host compares them with the screen it keeps and writes under the
+session's lock, the one its output reader takes to draw, so nothing the program prints can come between the check and
+the write. Then:
+
+- a screen that changed (`screen_changed`), a host built before the operation (`bad_request`), or no answer from it:
+  nothing is written, the sheet closes and the terminal opens, with a line in the chat saying why;
+- any other program or format (Gentle Shell, Codex, Antigravity, a `[y/n]`, «Yes, and don't ask again», a screen not
+  read yet): no answers are drawn («Este formato se responde en su terminal: o la abre.») and a key opens the terminal;
+- a session Aether only observes: never answered, only opened (`o` selects it in Radar).
+
+The host operation is `write_if_screen {id, data, screen}` (`terminal/host.rs`), tested against the real host in
+`tests/terminal_host.rs`; the sheet's side is tested with a fake terminal (`inbox/tests.rs`): the key writes exactly
+Enter or Esc while the dialog is still there, and writes nothing and opens the terminal when it changed.
+
+**The line of the day (T3; S6): not drawn.** The prototype ends the sheet with the day in one line (when some agent
+worked, when one waited for the user, and the minutes it waited). Aether does not keep that today: what the observer
+sees lives in an in-memory ring of the last 5000 events (`EventStore`, `observer/headless.rs` `EVENT_CAPACITY` and
+the TUI's copy, `tui/observer.rs` `RING_CAPACITY`), lost on every restart and too short for a day
+with several agents, and nothing writes when a session waited or for how long. The sheet is built without the line; it
+is not filled with estimates. How it could be recorded is a proposal waiting for the user's answer
+(`odd/tasks/bandeja-riel-orbita.md`, T3).
+
+**Not yet.** Clicking an answer (keys only for now).
+
+## Riel · Órbita: the switch and the skeleton (`odd/tasks/bandeja-riel-orbita.md` T4; S7, S8, S14)
+
+**The switch (S7).** `/interfaz` says which interface is in use; `/interfaz riel` (also `orbita`) and `/interfaz clásica`
+change it and save the choice in `tui-settings.json` (`{"interface": "riel"}`, next to the theme, `tui/settings.rs`).
+Case, accents and blanks do not matter; an unknown word changes nothing and says which two there are. When the file
+cannot be written the change holds for this session and the chat says so. Without the key, or with a value that is not
+one of the two, the interface is the classic one. `tui/interface.rs` holds the choice (an atomic, per thread under
+test). The Bandeja (`!`) is the same in both.
+
+**The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
+under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 4 of
+air, the chat (80), 1, the right column (28), 1. Wider screens keep the chat at 80 and share what is left on both sides
+of it; from 120 down to 100 the right column goes and the quotas are one line over the chat; the chat is never narrower
+than 60 (it is 60 at 120 columns and 69 at 100). From the bottom: a margin row, the row of key hints, the input box (its
+text rows and two borders: the only box on the screen) and a row of air; the chat takes the rest of its column.
+
+The chat and the rail are drawn without borders, but `Panels::aether` and `Panels::radar` are given one cell larger on
+every side than what is drawn, as if they had one. Every hit-test that takes the inside of a panel's block (the chat's
+transcript, its buttons, the selection, the scroll, a click on the radar) therefore lands where the frame drew, through
+the same code as in the classic layout. `Panels::detail` is empty: the detail becomes a floating sheet (T5). `hud` is
+an empty rect at the top, which is how `layout::is_rail` tells this layout apart.
+
+**What is drawn (T4).** One sheet of night (`universe::NIGHT`, the chat's own colour), with no stars and no planet in the
+chat; the planet moves to the right column (T6). On the rail, «✦ AETHER» and the radar's rows; the filter, when there is
+one, on the row over them and «más» on the row under them. Over the chat, the engine at the left and, at the right, what
+the status bar says that is needed to operate (`hud::essentials`): PLAN or EDITA, the observer's chip when it is not live
+(with the stale-build warning) and Engram's when it is not available. Nothing is drawn there while all is well. The
+counts the bar showed (sessions, alerts, unread) are not drawn: the Bandeja and the rail say them. The input box is
+lavender while it takes the text and faint otherwise; under it are the key hints, quiet (the key a little brighter than
+its word, no caps, not clickable, as before). The right column and the quota line are T6's (below).
+
+**Not yet (later tramos).** The pixel wordmark, the rail's own rows (status mark, brand icon, subagent dots), hover and
+the floating detail (T5). The planet in its orbit and the quotas as bars (T6). The full-screen terminal (T7). The
+orbit's motion (T8). Live tests in the rail (T9).
+
+## Riel · Órbita: the rail (`odd/tasks/bandeja-riel-orbita.md` T5; S9)
+
+**The wordmark.** «AETHER» in half-block pixels over the rail (`tui::wordmark`): letters three pixels wide and five
+tall, 23 cells by 3 rows, each column a step from `theme::LAVENDER` to the ring's pink (`universe::RING`).
+
+**The rows (`roster::rail`).** One list, never side by side. Each project is a quiet heading. Each root session is one
+row: the cursor, its state mark, its brand icon and its name, the «done» check and the «unread» dot as on the radar,
+and, while its sub-agents are not listed under it, one dot per sub-agent at the right of the row. A dot is ruby for one
+that failed, amber for one waiting for the user, cyan for one working, and quiet otherwise. The cursor `❯` takes the
+colour of the agent it stands on. The rail shows no model, no state word and no age. The tree lines are the radar's, each
+carried by exactly one row, so `j`/`k`, Space, Tab, the filter, the scroll and a click work as on the radar. Standing on
+a session or on one of its sub-agents lists the sub-agents under it (each its own line, as on the radar) and its dots go.
+
+**Standing on a session (`tui::render_peek`).** In navigation, with no window open, under the rows of the rail:
+- a rule that starts in the agent's colour;
+- its mascot;
+- who it is, the project and the model, what it does and since when;
+- its sub-agents (a failed one in ruby, the finished ones counted);
+- the last thing it said, in plain words and at most three rows broken between words;
+- `o terminal` and `0 detalle`.
+
+All of it comes from `detail::Model`, the same session the detail panel draws. While you type to AETHER it is not drawn.
+
+**The floating detail.** `layout::sheet` is the rail layout's `detail` rect: 100×30 at most, centred, two cells clear of
+every edge. While one of the detail's windows is open (`0` the session, `1`–`4` the others, as before), the screen steps
+back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet. The sheet takes the
+wheel and the clicks before the chat under it, and `Esc` goes back as in the classic panel. With no window open the
+sheet is not there: the mouse code drops its rect, and its cells are the chat's.
+
+**Deviations from the prototype.**
+- The projects stay as quiet headings. The radar's keys, its folding and its filter move through the project lines, and
+  dropping them would change how the rail is navigated.
+- The prototype's `Espacio` opens the detail; here Space and Tab still fold a project (existing keys win), and the detail
+  opens with `0`, as before.
+- «Al pasar» is standing on a row with the keys or a click: the mouse moving over a row does not show it, because the
+  TUI does not track mouse movement today.
+
+## Riel · Órbita: the right column (`odd/tasks/bandeja-riel-orbita.md` T6; S10, S14)
+
+**The planet in its orbit (`universe::orbit`).** At the top of the column is a box 28 cells by 13 rows, in half-block
+pixels on the night. A faint ellipse (`orbit::TRACK`, centre 13,12 and half axes 12 and 11 pixels) clears the medium
+planet, which sits inside it without its sparkles. Under it is the row of the planet's ornaments, the same one the
+classic figure draws: `/planet nombre` and `/planet corazón`, both off by default, so the row is blank. Nothing in it
+moves; the agents' moons and their motion are T8's.
+
+**The quotas (`Quota::rail_lines`).** From row 16 of the column, three cells in on each side (22 cells wide):
+- **Providers.** Each provider is its icon and name, with a blank row between providers.
+- **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`)
+  and the percent. Anything left shows at least one cell.
+- **Colours.** What is left is calm, amber under 25 % and ruby under 10 % (`RAIL_LOW`, `RAIL_CRITICAL`, as the
+  prototype says). The percent is quiet while there is enough and bold in its colour when it runs low. The classic
+  quota panel keeps its own marks (amber up to 30 %).
+- **Money and missing readings.** Money (a DeepSeek balance, or what a direct key spent) is a number at the right of
+  the name. A provider without a reading says «sin lectura» there and draws no bar. When that does not fit beside the
+  name, it goes on the row under it.
+
+**Under 120 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
+icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
+left out of that line. It is cut from the left when it does not fit.
+
+## Riel · Órbita: the terminal full screen (`odd/tasks/bandeja-riel-orbita.md` T7; S11)
+
+With «Riel · Órbita», `o` opens a hosted terminal zoomed (`Attached::bare`). It takes the whole screen: no status row of
+AETHER, no input row, no border around the child.
+- **The tabs.** The top row holds the tabs, numbered as `Ctrl+N` reaches them, the focused one lit.
+- **Right of the tabs.** Only what the terminal's status bar said that one needs: «finalizado (código N)» or
+  «desconectada» when it is not alive, the history being read back, the history mode, the armed `Ctrl+B` prefix, the
+  search being typed, a hint, or else the way out (`Ctrl+B prefijo · Ctrl+] volver`). Then `✦ AETHER`, the first to go
+  when the row is short. The name, `t-<id>` and «foco» are the tabs'.
+- **The child's size.** It is sized to every row under the tabs.
+- **Two panes.** `Ctrl+B %` puts the two side by side with a faint column between them.
+
+The keys are today's. `Ctrl+B z` unzooms: the classic attached view comes back, with the chat beside it, its frame and its
+status bar. `Ctrl+B c` (the chat) unzooms too, and the terminal is full screen again once it takes the keys back. Mouse selection, the wheel and the child's own mouse work over the bare
+pane as over the framed one: they use the pane's cells.
+
+## Riel · Órbita: the moons of the orbit (`odd/tasks/bandeja-riel-orbita.md` T8; S12)
+
+**One moon per session.** Every root session the rail lists is a moon on the ellipse, in the rail's order and spread
+evenly round it (`roster::moons`). A folded project lists no session, so its sessions have no moon. How a moon looks
+says what its agent does (`orbit::Doing`):
+- **Working** (`working`, `running-tool`). A moon of 2×2 pixels in its brand's colour. It goes round in 48 s
+  (120 ticks of 0.4 s) with a trail of four fading pixels behind it.
+- **Resting.** One dim pixel of its brand's colour, still.
+- **Waiting for the user** (`waiting-permission`). Amber with a halo, still.
+- **Failed** (`error`). Ruby, still.
+
+The moon the cursor stands on (or whose sub-agent it stands on) wears a halo and is drawn over the others. Where moons
+cross, the one that needs the user stays on top.
+
+**When it moves.** The moons move only at the animations' frames (`motion.rs`). These run only while some session works,
+the same condition that turns a working session's dot (`Content::moving`). With nothing at work, every moon is at its
+place of rest, and the screen at rest never wakes for the orbit.
+
+**Deviation from the prototype.** The prototype makes a resting moon drift and a waiting one beat. The brief says
+«la que descansa es un píxel apagado y quieto» and «la que me espera es ámbar con halo, quieta», so both stay still.
+
+**Cost.** `cargo test --release --lib tui::perf -- --ignored --nocapture --test-threads=1` has a `rail_frame`
+measurement: one frame of the rail at rest, and one at every animation frame. Both are with 1 and 5 busy agents, on a
+200×50 screen. Before the moons, on this machine, the medians were 0.44/0.44 ms (1 agent) and 0.45/0.45 ms (5 agents).
+With them, they were 0.44/0.44 ms and 0.46/0.46 ms. That is within the noise.
+
+## Riel · Órbita: live tests in the rail (`odd/tasks/bandeja-riel-orbita.md` T9; S13)
+
+While a live test runs, the rail has one more row under the agents (the row after the last session, with a row of air
+before what standing on a session shows): a cyan dot, `▷ pruebas` and, at its right, the step the run is on of all of
+them (`4/7`). The dot beats with the animations' frame while some agent works, and is steady otherwise.
+
+The orbit of the right column says the same: the stretch of its ellipse of the finished steps is cyan (`orbit::ARC`),
+from the top round to the right. With every step done, the whole orbit is cyan.
+
+**Where the numbers come from.** `live_test::progress` gives the finished steps (passed, captured, key sent or failed)
+of all the steps of the run in course. A run that stopped is no progress, so the row and the arc go away when it ends.
+The chat's idle tick reads it once into the spectator (`Viewer::track`): drawing reads no lock. The TUI's tests never
+read the process's run.
+
+**The run opened.** With «Riel · Órbita», `/live` opens the run over the whole screen except the input box
+(`Viewer::render_full`).
+- **The tabs.** One row of tabs on top: `▷ pruebas`, and at the right `/live close vuelve` and `✦ AETHER`.
+- **The steps, at the left** (36 cells). What the run tests, «Paso N de M · corriendo» (or «terminada»), a bar of the
+  steps done, and every step with its mark: `✓` done, `✕` failed, `●` the one running, `○` still to come.
+  The run's notes come after the steps.
+- **The screen under test, at the right**, in a quiet frame titled «pantalla en vivo». It shows the screen's rows as
+  text, never its control sequences. A web run says `/live open`.
+
+Nothing of the rail, the chat or the right column is drawn, and a click reaches only the input (`live_screen`). Under
+100 columns the classic layout keeps today's spectator inside the chat.
+
+**What stays the same.** `/live` and its subcommands are unchanged, and they are still typed in the input. The row is
+not one of the rail's sessions: the keys and clicks do not reach it, and nothing opens from it. The row only shows when
+the rail has a row free under its sessions.
+
+## Riel · Órbita: «Mientras no estabas» (`odd/tasks/bandeja-riel-orbita.md` T10; S15)
+
+When you come back after 10 minutes or more, AETHER's chat says what happened meanwhile. It is one message titled
+«Mientras no estabas», at the bottom of the chat. It is only shown with «Riel · Órbita», and only when there is
+something to tell: there is no greeting and no empty message. The message stays on screen: it is never sent to the
+model and never stored with the conversation.
+
+**Since when.** The last look is the last key, click or paste. When the terminal reports focus, the moment it lost the
+focus also counts as a last look. Mouse moves alone do not count.
+
+The last look is saved in `tui-settings.json` (`last_look`, epoch ms). It is saved at most once a minute while you work,
+and at once when the focus is lost and when Aether quits, so the time with Aether closed counts too. The TUI asks for
+the focus reports together with the mouse (`EnableFocusChange`) and turns them off with it.
+
+**When it is said.** You come back when the focus returns, on the first input after the gap, or when Aether starts. The
+very first start has no last look, so nothing is said.
+
+**What it says.** The worst comes first, and at most five rows come from the observer; past that, «y N más».
+- `✕ <agent> · <folder> se detuvo con un error`: a root session stopped with an error (an `error` event, such as Claude
+  Code's `StopFailure`).
+- `✕ <agent> · <folder> repitió N veces un comando que falla`: the monitor's loop of failures.
+- `✕ <agent> tiene la cuota casi agotada`: a quota window at 90 % or more.
+- `◆ <agent> · <folder> te espera hace N min`: who waits for your permission right now, from the radar's root rows.
+- `✓ <agent> · <folder> terminó · N archivos · N turnos`: a root turn that changed files or ran a minute or more, the
+  same rule as the finished-turn toast. The counts come from the stored session, and a count of zero is left out.
+
+**Where the data comes from.** The observer, the process that runs while the TUI is closed, now keeps the log of what
+happened (`away::AwayLog`). Its `Monitor` feeds the log the loops. The monitor runs without a ticker, so it reports no
+blocks and no stalls: who waits now is the radar's to say.
+
+The TUI asks with the read-only request `Away { since }` and gets back `Away { report }` (`away::report`: rows, how
+many more, and whether part of the time nobody watched). Sessions closed while no observer was running come back from
+the database, as `away::away_summary` already did. The request runs on a thread of its own, with 500 ms to answer.
+
+An older observer does not know the request, and an observer without the log answers an error. In both cases the TUI
+says nothing, never «nada pasó».
+
+**Not counted.** Blocks the observer remembered: they are either still waiting, and then the radar tells them, or no
+longer need you. Also left out is the old summary's line about what some agents cannot report: it is noise.
+
+**Deviation from the prototype.** The prototype's briefing colours its marks. Here the message is a chat output like
+`/help`'s, and its marks `✕ ◆ ✓` take no colour of their own.

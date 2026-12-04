@@ -19,6 +19,8 @@ pub(crate) enum Request {
     Status {},
     EventsAfter { cursor: Option<EventCursor>, limit: u32 },
     Usage {},
+    /// What happened since the client's user last looked (`since`, epoch ms): bandeja-riel-orbita S15.
+    Away { since: u64 },
     /// Ask the server loop to end; acknowledged with `Response::Stopping`. Dispatch itself stops nothing.
     Stop {},
 }
@@ -63,6 +65,9 @@ pub(crate) enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_status: Option<ClaudeUsageStatus>,
     },
+    /// Answers `Request::Away`: at most `away::MAX_ROWS` rows, worst first, how many more and whether part of the time
+    /// nobody watched. An observer without the log answers `Error { code: Internal }`.
+    Away { report: crate::away::AwayReport },
     /// Acknowledges `Request::Stop`; the transport owns the actual stop.
     Stopping {},
     Error { code: ErrorCode },
@@ -84,10 +89,23 @@ pub(crate) struct HostFacts {
     pub write_failures: Option<u64>,
     /// The feed worker's shared snapshot (a handle only; copied under its lock when `Status` is answered).
     pub feed: Option<CoverageSnapshot>,
+    /// What the host saw happen, for `Away` (a handle only).
+    pub away: Option<AwaySource>,
 }
 
 impl From<HostStatus> for HostFacts {
-    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None, feed: None } }
+    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None, feed: None, away: None } }
+}
+
+/// The host's log of what happened and its database, to answer `Away`.
+#[derive(Clone)]
+pub(crate) struct AwaySource {
+    pub log: std::sync::Arc<crate::away::AwayLog>,
+    pub memory: Option<std::sync::Arc<crate::persistence::Memory>>,
+}
+
+impl std::fmt::Debug for AwaySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AwaySource") }
 }
 
 pub(crate) struct Inputs<'a> {
@@ -103,12 +121,19 @@ fn fits(response: &Response) -> Result<bool, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None, None) }
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None, None, None) }
 
 /// `dispatch` plus the host's Claude status (only `Usage` carries it), write-failure count and feed coverage (only `Status` does).
-/// The feed lock is held only for the copy; a `Status` over budget with it is sent without it.
-pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>) -> Response {
+/// The feed lock is held only for the copy; a `Status` over budget with it is sent without it. `away` answers `Away`.
+pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> Response {
     match request {
+        Request::Away { since } => match away {
+            Some(source) => {
+                let now = crate::collector::now_ms();
+                Response::Away { report: crate::away::report(source.memory.as_deref(), &source.log, *since, now) }
+            }
+            None => error(ErrorCode::Internal),
+        },
         Request::Status {} => match inputs.events.read_page(None, 1) {
             Ok(page) => {
                 let mut response = Response::Status {

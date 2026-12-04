@@ -26,6 +26,7 @@
 //!
 //! `paint` draws the sky and then the figure, so a caller needs no separate figure step.
 mod figure;
+pub(super) mod orbit;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -153,6 +154,16 @@ static HEART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 static NAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The ornaments `paint` draws.
+/// The medium planet without its sparkles, over whatever is under it: the Bandeja's «Nada te espera» (bandeja S1).
+pub(super) fn quiet_planet() -> Vec<ratatui::text::Line<'static>> {
+    figure::bare(&figure::MEDIUM)
+}
+
+/// The small planet without its sparkles, over whatever is under it: AETHER's face in the Bandeja's preview.
+pub(super) fn small_planet() -> Vec<ratatui::text::Line<'static>> {
+    figure::bare(&figure::SMALL)
+}
+
 pub(super) fn ornaments() -> Ornaments {
     #[cfg(test)]
     return ORNAMENTS.with(std::cell::Cell::get);
@@ -214,6 +225,18 @@ pub(super) fn toggle(word: &str) -> Result<String, String> {
 
 /// The sky over `area` and, where `layout` gives one, the figure over the sky with the ornaments in use.
 pub(super) fn paint(buf: &mut Buffer, area: Rect) {
+    // «Riel · Órbita» has no stars (S8): the chat is the same night as the rest of the sheet.
+    if super::interface::rail() {
+        buf.set_style(area.intersection(buf.area), Style::new().bg(NIGHT));
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol(" ");
+                }
+            }
+        }
+        return;
+    }
     paint_sky(buf, area);
     let Some(rect) = layout(area).figure else { return };
     for (dy, line) in figure::drawn(rect.width, ornaments()).iter().enumerate() {
@@ -237,7 +260,10 @@ pub(super) struct Parts {
 }
 
 pub(super) fn layout(area: Rect) -> Parts {
-    let size = if area.width >= LARGE_MIN_WIDTH && area.height >= LARGE_MIN_HEIGHT {
+    // «Riel · Órbita» (bandeja-riel-orbita S8): the planet lives in the right column, not in the chat.
+    let size = if super::interface::rail() {
+        None
+    } else if area.width >= LARGE_MIN_WIDTH && area.height >= LARGE_MIN_HEIGHT {
         Some((figure::LARGE_COLS, figure::LARGE_ROWS))
     } else if area.width >= MEDIUM_MIN_WIDTH && area.height >= MEDIUM_MIN_HEIGHT {
         Some((figure::MEDIUM_COLS, figure::MEDIUM_ROWS))

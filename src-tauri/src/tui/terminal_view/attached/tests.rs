@@ -509,3 +509,53 @@ fn reliability_wheel_over_alt_screen_delegates_to_the_child_without_stealing_mou
     forwarded.push(b"\x1b[<64;5;3M".to_vec());
     assert!(host.wait(|h| h.writes() == forwarded), "native reporting takes priority: {:?}", host.writes());
 }
+
+/// «Riel · Órbita» on for this test thread, back to classic when dropped.
+struct Rail;
+impl Rail {
+    fn on() -> Self {
+        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+        Rail
+    }
+}
+impl Drop for Rail {
+    fn drop(&mut self) {
+        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    }
+}
+
+/// bandeja-riel-orbita S11: «Terminal: pantalla completa con una fila de pestañas». With «Riel · Órbita» a terminal
+/// opens zoomed; the view is its tabs on one row (with what the status bar says that one needs and the way back at the
+/// right) and the child's screen under it, with no border and no status bar; the terminal is sized to all of it. Out of
+/// the zoom it is the classic view again.
+#[test]
+fn with_the_rail_a_terminal_opens_full_screen_under_one_row_of_tabs_with_no_border_and_no_status_bar() {
+    let _rail = Rail::on();
+    let sessions = vec![session("t1", "test-shell", true), session("t2", "codex", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"$ hola")]);
+    let mut view = attached(&host, "t1", &sessions);
+    assert!(view.zoom && view.bare(), "it opens full screen");
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("hola")));
+    let (rows, cursor) = drawn(&mut view, &sessions, 80, 8);
+    assert!(rows[0].contains("1:test-shell") && rows[0].trim_end().ends_with("Ctrl+] volver   ✦ AETHER"), "{}", rows[0]);
+    assert!(rows[1].starts_with("$ hola"), "no border: {}", rows.join("\n"));
+    assert!(rows.iter().all(|row| !row.contains('╭') && !row.contains("vivo") && !row.contains("foco")), "{}", rows.join("\n"));
+    assert_eq!(cursor, ratatui::layout::Position::new(6, 1));
+    assert!(host.wait(|h| h.count("resize") == 2), "{:?}", host.ops());
+    assert_eq!(view.current().size, (80, 7), "every row but the tabs'");
+    // The prefix is said where the status bar said it.
+    view.key(ctrl_b(), &sessions);
+    let (rows, _) = drawn(&mut view, &sessions, 80, 8);
+    assert!(rows[0].contains("Ctrl+B…"), "{}", rows[0]);
+    // Narrow, the tabs stay whole and what is said at their right takes the room left.
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[0].contains(" 1:test-shell ") && rows[0].contains(" 2:codex ") && !rows[0].contains("AETHER"), "{}", rows[0]);
+    view.key(press(KeyCode::Char('z'), KeyModifiers::NONE), &sessions);
+    assert!(!view.bare());
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert!(rows[7].contains("vivo") && rows[1].contains('╭'), "unzoomed: the classic view: {}", rows.join("\n"));
+    // The chat takes the keys, then the terminal again: full screen again.
+    view.focus_chat();
+    view.focus_terminal();
+    assert!(view.bare());
+}
