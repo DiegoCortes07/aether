@@ -801,3 +801,15 @@ fn the_rails_quotas_are_hairline_bars_of_what_is_left_amber_under_25_and_ruby_un
     assert!(line.spans.iter().any(|s| s.content == "5%" && s.style.fg == Some(theme::RUBY)));
     assert!(line_text(&q.rail_line(10)).chars().count() <= 10, "cut to its width");
 }
+
+// odd/tasks/aether-c2-observability-parity.md S10: an agent without a reported quota is never drawn as 0 %.
+#[test]
+fn a_provider_without_a_reading_never_renders_zero_percent() {
+    let q = model(&[], None);
+    for width in [20, 40, 80] {
+        for row in text(&q, width, 12).iter().chain(q.segments().iter()) {
+            assert!(!row.contains("0 %") && !row.contains("0%"), "{row:?}");
+        }
+    }
+    assert!(q.segments().iter().all(|s| s.contains("sin lectura")), "{:?}", q.segments());
+}

@@ -54,6 +54,17 @@ pub struct Alert {
     pub count: Option<u32>,
 }
 
+impl Alert {
+    /// What the alert cannot say by itself, from the harness coverage table: a stalled session of a harness with no live
+    /// permission signal may be waiting on an approval Aether never sees. `None` when nothing needs adding.
+    pub fn detail(&self) -> Option<String> {
+        use crate::adapters::capabilities::{for_agent_name, PermissionSignal};
+        let caps = for_agent_name(&self.agent, None)?;
+        (self.kind == AlertKind::StalledSession && caps.live_permission_signal == PermissionSignal::None)
+            .then(|| format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", caps.harness))
+    }
+}
+
 pub type AlertSink = Arc<dyn Fn(&Alert) + Send + Sync>;
 
 struct OpenTool { call_id: Option<String>, tool: String, detail: Option<String> }

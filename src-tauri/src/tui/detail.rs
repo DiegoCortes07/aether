@@ -220,7 +220,8 @@ impl Model {
             age: radar::age_text(now.saturating_sub(row.last_ts)),
             live: coverage == Coverage::Live,
             telemetry: true,
-            facts: facts.into_iter().filter(|fact| !fact.starts_with("agente: ") && !fact.starts_with("modelo: ")).collect(),
+            facts: facts.into_iter().filter(|fact| !fact.starts_with("agente: ") && !fact.starts_with("modelo: "))
+                .chain(coverage_fact(&row.agent, row.source.as_deref())).collect(),
             subs: seen.subagents.iter().map(|s| Sub::of(s, now, offset_min)).collect(),
             open: seen.open.iter().map(tool).collect(),
             commands: commands(&seen.commands),
@@ -230,6 +231,11 @@ impl Model {
             prompt: Some(last::shown_prompt(last::find_prompt(events, id).as_ref(), now)),
         })
     }
+}
+
+/// What is observed live for the harness of the session, from the capabilities table; nothing for an agent without a row.
+fn coverage_fact(agent: &str, source: Option<&str>) -> Option<String> {
+    crate::adapters::capabilities::for_agent_name(agent, source).map(|c| c.short())
 }
 
 /// The 2×2 grid of windows needs at least this inner width and height: the two header rows, a blank one, and two rows of

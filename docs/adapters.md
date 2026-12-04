@@ -15,6 +15,20 @@
 | Fin de turno / proceso | Parcial: hooks instalados; entrega en vivo y salida real del proceso no comprobadas aquí. | Parcial: `task_complete` ya termina turno; también existe `turn_aborted`, pero ninguno demuestra salida del proceso. | Parcial: no equiparar fin de turno con salida de proceso. | Parcial: `idle` produce fin de turno; salida del proceso no inferida. | Parcial: respuesta sin herramientas ya emite `TurnEnd`; no demuestra salida del proceso. |
 | Terminal y control | Parcial: logs de agente no equivalen a captura de terminal externa; CLI ofrece `--print`. | Parcial: logs no equivalen a terminal externa; CLI ofrece `exec`. | Parcial: observador y JSONL no equivalen a terminal externa; control de worker externo no verificado. | Parcial: contexto no es terminal; CLI ofrece `run`. | Parcial: transcript no es terminal externa; CLI ofrece `--print`. |
 
+## Cobertura en vivo por arnés (fuente de verdad en el código)
+
+La tabla de código `CAPABILITIES` en `src-tauri/src/adapters/capabilities.rs` es la fuente de verdad: AETHER (sección «Cobertura» del World), el monitor (aviso de sesión detenida) y el detalle de sesión de la TUI se generan de ella, y una prueba falla si esta tabla y el código discrepan en cualquier columna. Describe lo que el código observa hoy, no lo que el agente pueda hacer.
+
+| Arnés | Permiso en vivo | Fin de turno | Cuota | Linaje de subagentes |
+|---|---|---|---|---|
+| claude | hook | sí | oauth | sí |
+| codex | sin señal | sí | app_server | sí |
+| opencode | sin señal | sí | sin datos | sí |
+| agy | sin señal | sí | usage_cmd | sí |
+| gentle-shell | sin señal | sí | cuota del proveedor subyacente | sí |
+
+«Sin señal» significa que una aprobación pendiente no llega a Aether en vivo; una sesión detenida de esos arnés no descarta una aprobación pendiente. OpenCode no tiene cuota de proveedor (solo gasto local). Una sesión de Gentle Shell usa la cuota del proveedor al que `agent_for_provider` la asigna; sin proveedor atribuible dice «sin datos».
+
 El host de terminal de Aether controla únicamente sus terminales alojadas y aplica guardia de dueño; el mapa aportado indica scrollback de 1 MiB, 8 terminales vivas y 16 salidas, cola limitada a 400 líneas (100 para asistente). Una terminal externa no entrega automáticamente su buffer ni un canal de entrada a Aether: logs propios del agente, una integración explícita del dueño o ejecutar bajo el host son alternativas, no captura universal ni autorización para controlar procesos ajenos. Su comportamiento real de extremo a extremo no se probó en esta unidad.
 
 ## Cuota y confianza (T8)

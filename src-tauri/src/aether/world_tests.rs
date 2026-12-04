@@ -260,3 +260,46 @@ fn a_forged_pulse_cannot_break_the_world_line() {
     assert!(w.contains("thinking: uno dos"), "{w}");
     assert!(!w.lines().any(|l| l.trim_start().starts_with("thinking:") && l.contains('\u{1b}')), "one clean line: {w}");
 }
+
+// odd/tasks/aether-c2-observability-parity.md S2/S7: the World says what is covered live, from the capabilities table.
+#[test]
+fn world_lists_the_coverage_of_every_harness_generated_from_the_table() {
+    use crate::adapters::capabilities::CAPABILITIES;
+    let w = world_text(&input(&[]));
+    let section = &w[w.find("## Cobertura").expect("a coverage section")..];
+    for c in CAPABILITIES { assert!(section.contains(&c.line()), "{}:\n{section}", c.harness); }
+    assert!(section.contains("claude · permiso en vivo: hook · fin de turno: sí"), "{section}");
+    assert!(section.contains("codex · permiso en vivo: sin señal"), "{section}");
+    assert!(w.chars().count() <= WORLD_CHARS);
+}
+
+#[test]
+fn world_coverage_survives_the_budget_when_there_are_many_sessions() {
+    let mut events = scenario();
+    for i in 0..300 { events.push(prompt(&format!("sess{i:04}"), 5_000 + i, &"trabajo largo ".repeat(30))); }
+    let text = world_text(&input(&events));
+    assert!(text.chars().count() <= WORLD_CHARS);
+    let (cover, tree) = (text.find("## Cobertura").expect("coverage kept"), text.find("## Agents and sessions").unwrap());
+    assert!(cover < tree, "coverage sits before the session tree, which is what shrinks");
+}
+
+#[test]
+fn world_says_whose_quota_gentle_shell_sessions_use() {
+    let events = scenario();
+    let w = world_text(&input(&events));
+    assert!(w.contains("Gentle Shell: usa la cuota de Claude Code"), "{w}");
+    let none = world_text(&input(&[]));
+    assert!(none.contains("Gentle Shell: sin datos de cuota"), "{none}");
+}
+
+#[test]
+fn world_open_alerts_carry_the_stalled_caveat_of_a_harness_without_permission_signal() {
+    use crate::monitor::{Alert, AlertKind, AlertState};
+    let alert = |agent: &str, kind| Alert { id: format!("{agent}:1"), kind, state: AlertState::Open, ts: NOW, agent: agent.into(), sessions: vec!["s1".into()], project: None, subject: "Bash".into(), count: None };
+    let alerts = [alert("codex", AlertKind::StalledSession), alert("claude", AlertKind::StalledSession)];
+    let mut w = input(&[]);
+    w.alerts = &alerts;
+    let text = world_text(&w);
+    let open = &text[text.find("## Open alerts").unwrap()..];
+    assert_eq!(open.matches("no se puede descartar una aprobación pendiente").count(), 1, "{open}");
+}

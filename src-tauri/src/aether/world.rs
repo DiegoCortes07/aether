@@ -236,6 +236,18 @@ fn session_tree(events: &[AgentEvent], now: u64) -> String {
     out
 }
 
+/// What is observed live per harness, one line each, generated from the capabilities table, then whose quota Gentle Shell uses.
+fn coverage_section(events: &[AgentEvent]) -> String {
+    let mut out = String::from("## Cobertura en vivo (lo que Aether observa; lo demás es inferido o sin datos)\n");
+    for c in crate::adapters::capabilities::CAPABILITIES { out.push_str(&format!("{}\n", c.line())); }
+    let agents: Vec<crate::model::Agent> = assistant::session_rows(events).iter()
+        .filter(|r| r.source.as_deref() == Some(crate::pi_session::SOURCE))
+        .filter_map(|r| serde_json::from_value(serde_json::Value::String(r.agent.clone())).ok())
+        .collect();
+    out.push_str(&format!("{}\n\n", super::quota::gentle_shell_quota(&agents)));
+    out
+}
+
 /// The text put in front of the model at every turn.
 pub fn world_text(w: &WorldInput) -> String {
     let mut out = format!("## Now\n{}\n\n", fmt_utc(w.now));
@@ -255,6 +267,7 @@ pub fn world_text(w: &WorldInput) -> String {
         else if progs.is_empty() { "(none available)\n\n".to_owned() }
         else { format!("{}\n\n", progs.join(", ")) });
     out.push_str("## Observation limits\nWorld/Hilo summarize the captured observation window, not lifetime history. Missing observations mean sin datos, not zero activity. Use source_coverage for capabilities and session_list/session_read for retained evidence; external terminal buffers are not attached.\n\n");
+    out.push_str(&coverage_section(w.events));
     out.push_str(w.quota);
     out.push('\n');
     out.push_str("## Agents and sessions\n");
@@ -282,7 +295,9 @@ pub fn world_text(w: &WorldInput) -> String {
     if w.alerts.is_empty() { out.push_str("(none)\n"); }
     for a in w.alerts.iter().take(8) {
         let sessions: Vec<String> = a.sessions.iter().map(|s| assistant::short_session(s)).collect();
-        out.push_str(&format!("- {:?} on {} (agent {})\n", a.kind, sessions.join(" + "), line(&a.agent, 20)));
+        out.push_str(&format!("- {:?} on {} (agent {})", a.kind, sessions.join(" + "), line(&a.agent, 20)));
+        if let Some(d) = a.detail() { out.push_str(&format!(": {d}")); }
+        out.push('\n');
     }
     out.push('\n');
     out.push_str("## What you did recently (audit)\n");

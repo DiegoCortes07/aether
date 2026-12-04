@@ -244,3 +244,37 @@ fn idle_sessions_are_forgotten_and_their_alerts_resolved() {
     assert_eq!(kinds(&seen).last(), Some(&(AlertKind::StalledSession, AlertState::Resolved)));
     assert!(m.state.lock().unwrap().sessions.is_empty());
 }
+
+// odd/tasks/aether-c2-observability-parity.md S7: a stalled session of a harness with no live permission signal says so.
+fn stalled_alert(agent: Agent, session: &str) -> Alert {
+    let (m, seen) = monitor();
+    let mut start = ev(agent, session, Kind::ToolStart, NOW - STALL_MS - 60_000);
+    start.tool = Some("Bash".into());
+    m.observe_at(&start, NOW - STALL_MS - 60_000);
+    m.tick_at(NOW);
+    let alerts = seen.lock().unwrap().clone();
+    alerts.into_iter().find(|a| a.kind == AlertKind::StalledSession).expect("a stalled alert")
+}
+
+#[test]
+fn a_stalled_alert_of_a_harness_without_permission_signal_cannot_rule_out_a_pending_approval() {
+    for agent in [Agent::Codex, Agent::Opencode, Agent::Agy] {
+        let a = stalled_alert(agent, "s");
+        let detail = a.detail().unwrap_or_else(|| panic!("{agent:?} has no live permission signal"));
+        assert_eq!(detail, format!("no se puede descartar una aprobación pendiente: {} no tiene señal de permiso en vivo", a.agent));
+    }
+}
+
+#[test]
+fn a_stalled_alert_of_claude_has_no_such_caveat_and_still_fires_the_same_way() {
+    let a = stalled_alert(Agent::Claude, "s");
+    assert_eq!((a.kind, a.state, a.subject.as_str(), a.agent.as_str()), (AlertKind::StalledSession, AlertState::Open, "Bash", "claude"));
+    assert_eq!(a.detail(), None, "Claude's PermissionRequest hook would have blocked it instead");
+}
+
+#[test]
+fn only_stalled_alerts_carry_the_caveat() {
+    let mut a = stalled_alert(Agent::Codex, "s");
+    a.kind = AlertKind::ExecutionLoop;
+    assert_eq!(a.detail(), None);
+}

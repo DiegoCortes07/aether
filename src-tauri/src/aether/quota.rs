@@ -36,6 +36,23 @@ pub fn brief(usage: &[PlanUsage], claude: &ClaudeUsageStatus, opencode: &Report,
     out
 }
 
+/// Whose quota a Gentle Shell session spends: Pi reports the provider family of each session (`pi_session::agent_for_provider`),
+/// and that family is the card that carries the reading. No attributable provider reads as `sin datos`, never a number.
+pub fn gentle_shell_quota(agents: &[Agent]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for agent in agents {
+        let name = match agent {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Agy => "Antigravity",
+            Agent::Deepseek => "DeepSeek",
+            Agent::Opencode => continue,
+        };
+        if !names.contains(&name) { names.push(name); }
+    }
+    if names.is_empty() { "Gentle Shell: sin datos de cuota".to_owned() } else { format!("Gentle Shell: usa la cuota de {}", names.join(", ")) }
+}
+
 fn missing_reason(agent: Agent, claude: &ClaudeUsageStatus) -> String {
     if agent != Agent::Claude {
         return "sin informe del proveedor todavía".to_owned();
@@ -306,5 +323,32 @@ mod tests {
         let rendered = brief(&usage, &ClaudeUsageStatus::default(), &Report::default(), 10_000);
         let parsed = remaining_from_brief(&rendered);
         assert_eq!(parsed, direct);
+    }
+
+    // odd/tasks/aether-c2-observability-parity.md S6/S10.
+    #[test]
+    fn no_agent_without_a_reported_quota_renders_zero_percent() {
+        let text = brief(&[], &ClaudeUsageStatus::default(), &Report::default(), 10_000);
+        assert!(!text.contains("0 %") && !text.contains("0%"), "{text}");
+        for label in ["Claude Code", "Codex", "Antigravity"] {
+            assert!(text.lines().any(|l| l.starts_with(label) && l.contains("sin datos")), "{label}: {text}");
+        }
+    }
+
+    #[test]
+    fn opencode_says_it_has_no_provider_quota_apart_from_its_local_spend() {
+        let text = brief(&[], &ClaudeUsageStatus::default(), &Report::default(), 10_000);
+        let line = text.lines().find(|l| l.starts_with("OpenCode")).expect("an OpenCode line");
+        assert!(line.contains("sin cuota del proveedor") && line.contains("gasto local"), "{line}");
+        assert!(!line.contains('%'), "{line}");
+    }
+
+    #[test]
+    fn gentle_shell_says_whose_quota_it_uses_or_sin_datos() {
+        assert_eq!(gentle_shell_quota(&[Agent::Codex]), "Gentle Shell: usa la cuota de Codex");
+        assert_eq!(gentle_shell_quota(&[Agent::Claude, Agent::Codex, Agent::Claude]), "Gentle Shell: usa la cuota de Claude Code, Codex");
+        assert_eq!(gentle_shell_quota(&[Agent::Agy]), "Gentle Shell: usa la cuota de Antigravity");
+        assert_eq!(gentle_shell_quota(&[]), "Gentle Shell: sin datos de cuota");
+        assert_eq!(gentle_shell_quota(&[Agent::Opencode]), "Gentle Shell: sin datos de cuota", "no provider quota to borrow");
     }
 }

@@ -178,7 +178,7 @@ fn the_selected_session_carries_its_header_its_subagents_of_both_shapes_its_acti
     assert_eq!((m.state, m.age.as_str(), m.live), ("running-tool", "<1 min", true));
     // The «Sesión» sheet keeps the facts the header does not say.
     let labels: Vec<&str> = m.facts.iter().map(|fact| fact.split(": ").next().unwrap()).collect();
-    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo"]);
+    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo", "cobertura"]);
     // Sub-agents: the one inside the session first, then the child session; each with its role, task and state.
     assert_eq!(m.subs.iter().map(|s| (s.id.as_str(), s.role.as_str(), s.state)).collect::<Vec<_>>(), [("ag1", "Explore", SubState::Running), ("kid", "review-risk", SubState::Done)]);
     let explore = &m.subs[0];
@@ -863,7 +863,7 @@ fn the_header_opens_the_session_sheet_with_the_facts_the_panel_listed() {
     // Its two rows, with no mascot (that is the overview's), and the state as the overview words it.
     assert_eq!(text[..3], ["✻ claude · claude-opus-5-5 · esfuerzo high", "ejecutando herramienta · hace <1 min", ""], "the header stays on top of its own sheet");
     let labels: Vec<&str> = text[3..].iter().filter(|row| !row.starts_with(' ') && !row.is_empty()).map(|row| row.split(": ").next().unwrap()).collect();
-    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo", "último prompt"]);
+    assert_eq!(labels, ["proyecto", "inicio", "última actividad", "estado", "terminada", "herramientas abiertas", "observación", "motivo", "cobertura", "último prompt"]);
     assert!(text.contains(&"proyecto: one".to_owned()) && text.contains(&"observación: en vivo".to_owned()) && text.contains(&"motivo: en curso".to_owned()), "{text:?}");
     assert!(all_fg(&cells(&buf, panel, "proyecto:"), theme::MUTED) && all_fg(&cells(&buf, panel, "one"), theme::TEXT) && all_fg(&cells(&buf, panel, "en vivo"), theme::EMERALD));
 }
@@ -1078,4 +1078,22 @@ fn enter_opens_the_subagent_under_the_cursor_even_when_the_engine_masks_their_id
         let title = top_border(&buf, panel);
         assert!(title.contains(&format!("Detalle › Subagentes › {}", roles[cursor])), "cursor {cursor} opens {}: {title}", roles[cursor]);
     }
+}
+
+// odd/tasks/aether-c2-observability-parity.md S2/S7: the session sheet says what is covered live for the session's harness.
+#[test]
+fn the_session_sheet_says_what_the_harness_of_the_session_is_covered_for_from_the_capabilities_table() {
+    use crate::adapters::capabilities::{for_agent, for_harness};
+    let board = board_of(fleet());
+    let want = for_agent(Agent::Claude, None).unwrap().short();
+    assert!(model(&board).facts.contains(&want), "{:?}", model(&board).facts);
+    for (agent, source, harness) in [(Agent::Codex, None, "codex"), (Agent::Agy, None, "agy"), (Agent::Opencode, None, "opencode"), (Agent::Claude, Some("gentle-shell"), "gentle-shell")] {
+        let mut events = quiet();
+        for e in &mut events { e.agent = agent; e.source = source.map(str::to_owned); }
+        let board = board_of(events);
+        let want = for_harness(harness).unwrap().short();
+        assert!(model(&board).facts.contains(&want), "{harness}: {:?}", model(&board).facts);
+    }
+    let (buf, panel) = drawn(&after(board_of(fleet()), &[Win::Open(Pane::Session)]), 160, 40, &State::default());
+    assert!(rows(&buf, panel).iter().any(|row| row.starts_with("cobertura: permiso en vivo hook")), "the sheet draws the line (wrapped to the panel): {:#?}", rows(&buf, panel));
 }
