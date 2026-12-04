@@ -72,9 +72,9 @@ impl Aether {
         let repo = Path::new(&pipeline.repo);
         if let Err(why) = self.mission_repo_allowed(repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
         if let Err(why) = workspace::is_repo_root(&*self.runner, repo) { return self.refuse(TOOL, &why); }
-        let base = format!("{}^{{commit}}", pipeline.base_branch);
+        let base = format!("refs/heads/{}", pipeline.base_branch);
         if !matches!(self.runner.run("git", &["rev-parse".into(), "--verify".into(), "--quiet".into(), base], repo), Ok((0, _))) {
-            return self.refuse(TOOL, &format!("la rama base «{}» no existe en ese repositorio", clean(&pipeline.base_branch, 60)));
+            return self.refuse(TOOL, &format!("la rama base «{}» no existe como rama local en ese repositorio (una etiqueta o una rama remota no sirve)", clean(&pipeline.base_branch, 60)));
         }
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, "no hay conexión con las terminales de Radar: abre Radar (o reinícialo) e inténtalo de nuevo") };
         if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo")); }
@@ -153,7 +153,8 @@ impl Aether {
         let missions = self.missions.lock().unwrap();
         let stuck = p.steps.iter().find(|s| match s.status {
             StepStatus::Running => !s.mission_id.as_deref().is_some_and(|id| missions.iter().any(|m| m.request.id == id)),
-            StepStatus::WaitingGate => gate.as_deref() != Some(s.step_id.as_str()),
+            // A step at its approval gate waits for the user, and a verification in flight ends by itself: neither is a restart.
+            StepStatus::WaitingGate => s.gate != pl::Gate::RequireUserApproval && !self.pipelines.is_verifying(&p.id, &s.step_id),
             _ => false,
         });
         if let Some(step) = stuck {

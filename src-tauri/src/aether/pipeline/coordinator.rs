@@ -6,9 +6,13 @@
 //! The launches were approved once by the pipeline's single confirmation; each is audited (`pipeline_step_launch`)
 //! and none ever pushes or merges. Every transition is stored before anything else happens.
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{self as pl, Gate, MissionPipeline, PipelineStatus, PipelineStep, StepStatus, WorktreeMode};
+use super::{self as pl, Gate, MissionPipeline, PipelineStatus, PipelineStep, StepStatus, WorktreeMode, TASK_CHARS};
 use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motive, MAX_ACTIVE};
 use crate::aether::dispatch::worktree::{self, Plan};
 use crate::aether::workspace::Runner;
@@ -22,8 +26,6 @@ pub(in crate::aether) type Verify = Arc<dyn Fn(&Path) -> Result<(), String> + Se
 
 const ORIGIN: &str = "coordinator";
 const LAUNCH_AUDIT: &str = "pipeline_step_launch";
-/// What a task typed into an agent may hold (leaves room for AETHER's closing line).
-const TASK_CHARS: usize = 1_700;
 /// What one parent step contributes to its dependents' handoff.
 const PARENT_CHARS: usize = 600;
 const COMMITS_SHOWN: usize = 5;
@@ -31,16 +33,33 @@ const FILES_SHOWN: usize = 6;
 const WHY_CHARS: usize = 200;
 
 pub(in crate::aether) struct State {
-    /// One tick at a time: two missions settling together never launch a step twice.
+    /// One tick at a time: two missions settling together never launch a step twice. Held only for the quick reads and
+    /// launches of a tick, never while a verification runs.
     tick_lock: Mutex<()>,
+    /// `(pipeline, step)` of the verifications running on their own threads: their step is already stored as
+    /// `waiting_gate` (claimed), so a tick leaves it alone until the outcome is stored.
+    verifying: Mutex<BTreeSet<(String, String)>>,
     verify: Mutex<Verify>,
 }
 
 impl Default for State {
-    fn default() -> Self { State { tick_lock: Mutex::new(()), verify: Mutex::new(Arc::new(quick_verify)) } }
+    fn default() -> Self { State { tick_lock: Mutex::new(()), verifying: Mutex::new(BTreeSet::new()), verify: Mutex::new(Arc::new(quick_verify)) } }
 }
 
 impl State {
+    /// Held by `stop_all` while it pauses the pipelines, so no tick launches between the stop and the pause.
+    pub(in crate::aether) fn hold(&self) -> MutexGuard<'_, ()> { self.tick_lock.lock().unwrap_or_else(PoisonError::into_inner) }
+    pub(in crate::aether) fn is_verifying(&self, pipeline: &str, step: &str) -> bool {
+        self.verifying.lock().unwrap_or_else(PoisonError::into_inner).contains(&(pipeline.to_owned(), step.to_owned()))
+    }
+    /// Waits until no verification is running (tests only: production never waits for one).
+    #[cfg(test)]
+    pub(in crate::aether) fn wait_idle(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !self.verifying.lock().unwrap_or_else(PoisonError::into_inner).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     #[cfg(test)]
     pub(in crate::aether) fn set_verify(&self, verify: Verify) { *self.verify.lock().unwrap_or_else(PoisonError::into_inner) = verify; }
     fn verify(&self) -> Verify { self.verify.lock().unwrap_or_else(PoisonError::into_inner).clone() }
@@ -78,18 +97,32 @@ enum Verdict {
 }
 
 impl Aether {
-    /// Advances every pipeline that is not waiting for its approval. Called from `scheduled_tick`, i.e. whenever a
-    /// mission settles; never while holding `self.turn`.
+    /// Advances every pipeline that is not waiting for its approval. Called from `scheduled_tick` whenever a mission
+    /// settles, and from the confirmed pipeline operations (which hold `self.turn`). It is quick: `tick_lock` covers
+    /// only git reads, stores and launches, and a verification gate runs on its own thread, so neither a settle tick
+    /// nor the chat confirmation ever waits for one (its completion stores the outcome and launches what became ready).
     pub(in crate::aether) fn pipeline_tick(&self) {
         let Some(memory) = self.assistant.memory() else { return };
-        let _guard = self.pipelines.tick_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.pipelines.hold();
+        // The stop epoch of this tick: a «parar todo» after this point launches nothing more from it.
+        let epoch = self.mission_epoch.load(Ordering::SeqCst);
         let Ok(active) = memory.pipelines_active() else { return };
         for mut p in active.into_iter().filter(|p| p.status != PipelineStatus::PendingApproval) {
-            self.advance_pipeline(&memory, &mut p);
+            self.advance_pipeline(&memory, &mut p, epoch);
         }
     }
 
-    fn advance_pipeline(&self, memory: &Memory, p: &mut MissionPipeline) {
+    /// «parar todo»: every running pipeline pauses (manual) and the pause is stored, so nothing is launched by it until
+    /// the user resumes. The caller holds `State::hold`.
+    pub(in crate::aether) fn pause_pipelines_for_stop(&self) {
+        let Some(memory) = self.assistant.memory() else { return };
+        let Ok(active) = memory.pipelines_active() else { return };
+        for mut p in active.into_iter().filter(|p| p.status == PipelineStatus::Running) {
+            if pl::pause_for(&mut p, "detenido por «parar todo»", pl::PauseCause::Manual).is_ok() { self.save(&memory, &p); }
+        }
+    }
+
+    fn advance_pipeline(&self, memory: &Memory, p: &mut MissionPipeline, epoch: u64) {
         let missions = self.missions.lock().unwrap().clone();
         let mission_of = |s: &PipelineStep| s.mission_id.as_deref().and_then(|id| missions.iter().find(|m| m.request.id == id));
         let in_flight: Vec<PipelineStep> = p.steps.iter().filter(|s| s.status == StepStatus::Running).cloned().collect();
@@ -98,43 +131,87 @@ impl Aether {
         if in_flight.iter().any(|s| mission_of(s).is_none()) { return; }
         for step in &in_flight {
             let Some(mission) = mission_of(step).filter(|m| m.settled.is_some()) else { continue };
-            if !self.settle_step(memory, p, step, mission) { return; }
+            if !self.settle_step(memory, p, step, mission, epoch) { return; }
         }
-        if p.status == PipelineStatus::Running { self.launch_ready(memory, p, &missions); }
+        if p.status == PipelineStatus::Running { self.launch_ready(memory, p, &missions, epoch); }
     }
 
     /// Reads the settled step's worktree and records the outcome. `false`: the outcome could not be stored.
-    fn settle_step(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission) -> bool {
+    fn settle_step(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission, epoch: u64) -> bool {
         let id = step.step_id.as_str();
         let verdict = self.verdict_of(step, mission);
         let applied = match &verdict {
             Verdict::Dirty => pl::mark_dirty(p, id),
             Verdict::Failed(why) => pl::mark_failed(p, id, why),
             Verdict::Waits => pl::mark_waiting_gate(p, id),
-            Verdict::Done if step.gate == Gate::OnVerifyPass => self.verify_gate(memory, p, step, mission),
+            Verdict::Done if step.gate == Gate::OnVerifyPass => return self.begin_verify(memory, p, step, mission, epoch),
             Verdict::Done => pl::mark_done(p, id),
         };
         if applied.is_err() || !self.save(memory, p) { return false; }
-        match verdict {
-            Verdict::Done if p.status == PipelineStatus::Completed => self.say_pipeline(format!("Pipeline {} completado: todos sus pasos terminaron con árbol limpio y commits. No hice push ni merge: eso sigue siendo una confirmación aparte.", p.id)),
-            Verdict::Done => {}
-            _ if p.status == PipelineStatus::Paused => self.say_pipeline(format!(
+        self.announce(p, matches!(verdict, Verdict::Done));
+        true
+    }
+
+    /// What a stored outcome says to the user: the pipeline completed, or paused and why.
+    fn announce(&self, p: &MissionPipeline, step_done: bool) {
+        match p.status {
+            PipelineStatus::Completed if step_done => self.say_pipeline(format!("Pipeline {} completado: todos sus pasos terminaron con árbol limpio y commits. No hice push ni merge: eso sigue siendo una confirmación aparte.", p.id)),
+            PipelineStatus::Paused if !step_done => self.say_pipeline(format!(
                 "Pipeline {} en pausa: {}. No lancé los pasos que dependen de él; no hice push ni merge.",
                 p.id, p.pause_reason.as_deref().unwrap_or("paso detenido"),
             )),
             _ => {}
         }
+    }
+
+    /// `on_verify_pass`: the step is claimed (stored as `waiting_gate`) and the quick verification runs on its own
+    /// thread, outside `tick_lock`. `false`: the claim could not be stored.
+    fn begin_verify(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission, epoch: u64) -> bool {
+        let id = step.step_id.as_str();
+        if pl::mark_waiting_gate(p, id).is_err() || !self.save(memory, p) { return false; }
+        let key = (p.id.clone(), id.to_owned());
+        let started = self.engine().ok_or_else(|| "el motor no puede verificar en segundo plano".to_owned()).and_then(|engine| {
+            let (worktree, verify) = (mission.request.plan.path.clone(), self.pipelines.verify());
+            self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone());
+            let thread_key = key.clone();
+            std::thread::Builder::new().name("pipeline-verify".into())
+                .spawn(move || engine.run_verify(thread_key, worktree, verify, epoch))
+                .map(|_| ()).map_err(|_| "no pude iniciar la verificación".to_owned())
+        });
+        if let Err(why) = started {
+            self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+            if pl::mark_failed(p, id, &why).is_err() || !self.save(memory, p) { return false; }
+            self.announce(p, false);
+        }
         true
     }
 
-    /// `on_verify_pass`: the step waits while the quick verification runs, then is done or failed.
-    fn verify_gate(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission) -> Result<(), String> {
-        let id = step.step_id.as_str();
-        pl::mark_waiting_gate(p, id)?;
-        if !self.save(memory, p) { return Err("no se pudo guardar el estado".to_owned()); }
-        match (self.pipelines.verify())(&mission.request.plan.path) {
-            Ok(()) => pl::mark_done(p, id),
-            Err(why) => pl::mark_failed(p, id, &format!("la verificación no pasó: {}", clean(&why, 160))),
+    /// The verification thread: runs the check with no lock held, then stores the outcome and launches what became ready.
+    fn run_verify(&self, key: (String, String), worktree: PathBuf, verify: Verify, epoch: u64) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| verify(&worktree))).unwrap_or_else(|_| Err("la verificación terminó de forma inesperada".to_owned()));
+        {
+            let _guard = self.pipelines.hold();
+            self.store_verify_outcome(&key, outcome, epoch);
+        }
+        self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+    }
+
+    /// Under `tick_lock`: the step is done or failed, and a pipeline that is still running launches what became ready,
+    /// unless a «parar todo» happened since the verification began.
+    fn store_verify_outcome(&self, key: &(String, String), outcome: Result<(), String>, epoch: u64) {
+        let Some(memory) = self.assistant.memory() else { return };
+        let Ok(Some(mut p)) = memory.pipeline_load(&key.0) else { return };
+        if p.step(&key.1).map(|s| s.status) != Some(StepStatus::WaitingGate) { return; }
+        let applied = match outcome {
+            Ok(()) => pl::mark_done(&mut p, &key.1),
+            Err(why) => pl::mark_failed(&mut p, &key.1, &format!("la verificación no pasó: {}", clean(&why, 160))),
+        };
+        if applied.is_err() || !self.save(&memory, &p) { return; }
+        let failed = p.step(&key.1).is_some_and(|s| s.status == StepStatus::Failed);
+        self.announce(&p, !failed);
+        if p.status == PipelineStatus::Running {
+            let missions = self.missions.lock().unwrap().clone();
+            self.launch_ready(&memory, &mut p, &missions, epoch);
         }
     }
 
@@ -161,13 +238,17 @@ impl Aether {
     }
 
     /// Launches the steps that became ready, in declared order, while there is room for missions and the budget allows.
-    fn launch_ready(&self, memory: &Memory, p: &mut MissionPipeline, missions: &[Mission]) {
+    fn launch_ready(&self, memory: &Memory, p: &mut MissionPipeline, missions: &[Mission], epoch: u64) {
         let ready: Vec<String> = pl::ready_steps(p).iter().map(|s| s.step_id.clone()).collect();
         for id in ready {
+            // «parar todo» since this tick began: nothing is claimed or launched (the stop also paused the pipeline).
+            if self.mission_epoch.load(Ordering::SeqCst) != epoch { return; }
             let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none()).count() + self.active_integrators();
             // Held back, not failed: the next settle ticks again.
             if active >= MAX_ACTIVE { return; }
-            let gate = self.budget_gate(Path::new(&p.repo), false);
+            // The caps of the project and, for a dependent, those of its parents' missions too.
+            let parents: Vec<String> = p.step(&id).map(|s| s.depends_on.iter().filter_map(|d| p.step(d)).filter_map(|d| d.mission_id.clone()).collect()).unwrap_or_default();
+            let gate = self.budget_gate_missions(Path::new(&p.repo), &parents, false);
             if let Some(why) = gate.exceeded {
                 if pl::pause_for(p, &why, pl::PauseCause::Budget).is_ok() && self.save(memory, p) {
                     self.say_pipeline(format!("Pipeline {} en pausa: {}. No lancé el paso «{id}»; ajusta el tope o reanuda.", p.id, p.pause_reason.as_deref().unwrap_or("presupuesto agotado")));

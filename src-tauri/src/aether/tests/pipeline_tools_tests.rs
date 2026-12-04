@@ -324,3 +324,77 @@ fn the_tool_schema_is_in_the_prompt_only_for_a_chain_of_missions_or_while_a_pipe
     quiet.r.aether.say("¿Cómo va todo?").unwrap();
     assert!(quiet.r.prompts().pop().unwrap().contains("pipeline_resume"), "an open pipeline can be managed from any turn");
 }
+
+#[test]
+fn a_second_approval_gate_reached_while_paused_is_still_confirmable() {
+    let w = world();
+    let p = started(&w, vec![step("a", &[], "require_user_approval"), step("b", &[], "require_user_approval"), plain("c", &["a", "b"])]);
+    finish_clean(&w, &p, "a");
+    w.r.aether.scheduled_tick();
+    finish_clean(&w, &p, "b");
+    w.r.aether.scheduled_tick();
+    asked(tool(&w, "pipeline_resume", json!({ "id": p.id })));
+    yes(&w);
+    let after = only_pipeline(&w);
+    assert_eq!(after.status, PipelineStatus::Paused, "B still waits for its own confirmation: {after:?}");
+    assert_eq!(after.pause_cause, Some(PauseCause::Gate("b".into())));
+    asked(tool(&w, "pipeline_resume", json!({ "id": p.id })));
+    yes(&w);
+    let done = only_pipeline(&w);
+    assert_eq!((status_of(&done, "b"), status_of(&done, "c")), (StepStatus::Done, StepStatus::Running));
+}
+
+#[test]
+fn resuming_a_budget_pause_with_a_gate_pending_pauses_on_that_gate_instead_of_claiming_a_restart() {
+    let w = world();
+    let p = started(&w, vec![step("a", &[], "require_user_approval"), plain("b", &["a"])]);
+    let mut paused = only_pipeline(&w);
+    pl::pause(&mut paused, "Presupuesto agotado").unwrap();
+    w.r.memory.pipeline_update(&paused, "test", 5).unwrap();
+    finish_clean(&w, &p, "a");
+    w.r.aether.scheduled_tick();
+    assert_eq!(status_of(&only_pipeline(&w), "a"), StepStatus::WaitingGate);
+    let q = asked(tool(&w, "pipeline_resume", json!({ "id": p.id })));
+    assert!(!q.contains("reinici"), "{q}");
+    yes(&w);
+    let after = only_pipeline(&w);
+    assert_eq!((after.status, after.pause_cause), (PipelineStatus::Paused, Some(PauseCause::Gate("a".into()))));
+    assert_eq!(spawns(&w), 1);
+}
+
+#[test]
+fn the_card_shows_each_full_objective_and_its_constraints() {
+    let w = world();
+    let tail = "FIN-DEL-OBJETIVO-LARGO";
+    let mut a = plain("a", &[]);
+    a["objective"] = json!(format!("{} {tail}", "detalle ".repeat(40)));
+    a["constraints"] = json!(["no tocar src/db", "sin dependencias nuevas"]);
+    asked(tool(&w, "dispatch_pipeline", args(&w, vec![a, plain("b", &["a"])])));
+    let card = confirms(&w).remove(0);
+    for needle in [tail, "no tocar src/db", "sin dependencias nuevas", "Objetivo del paso b"] {
+        assert!(card.contains(needle), "«{needle}» missing from the card:\n{card}");
+    }
+}
+
+#[test]
+fn a_tag_or_remote_ref_is_not_a_base_branch() {
+    let w = world();
+    git(&w.repo.repo, &["tag", "v1"]);
+    let mut bad = args(&w, vec![plain("a", &[])]);
+    bad["base_branch"] = json!("v1");
+    let why = refused(tool(&w, "dispatch_pipeline", bad));
+    assert!(why.contains("rama base «v1»"), "{why}");
+    assert!(confirms(&w).is_empty() && audit_kinds(&w, "aether_pipeline") == 0);
+    asked(tool(&w, "dispatch_pipeline", args(&w, vec![plain("a", &[])])));
+}
+
+#[test]
+fn an_unapproved_pipeline_op_is_refused_and_writes_no_audit_row() {
+    let w = world();
+    let mut p = pl::parse_pipeline(&args(&w, vec![plain("a", &[])]), "pipeU", 1).unwrap();
+    pl::approve(&mut p).unwrap();
+    let err = w.r.aether.run_op(&Op::Pipeline(Box::new(pl::PipelineOp::Start(p))), false).unwrap_err();
+    assert!(err.contains("confirmación"), "{err}");
+    assert_eq!(audit_kinds(&w, "aether_pipeline"), 0);
+    assert!(w.r.memory.pipelines_active().unwrap().is_empty());
+}

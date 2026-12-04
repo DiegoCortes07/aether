@@ -18,9 +18,10 @@ const MAX_OBJECTIVE_CHARS: usize = 4000;
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_CONSTRAINTS: usize = 10;
 const MAX_CONSTRAINT_CHARS: usize = 300;
-/// Size of the confirmation card text.
-pub const MAX_RENDER_CHARS: usize = 2400;
-const RENDER_OBJECTIVE_CHARS: usize = 90;
+/// What a task typed into an agent may hold (leaves room for AETHER's closing line): the card shows what the agent gets.
+pub const TASK_CHARS: usize = 1_700;
+/// Size of the confirmation card text: six steps, each with the objective and constraints its agent will receive.
+pub const MAX_RENDER_CHARS: usize = 13_000;
 
 /// The programs `dispatch_mission` can launch (the ids of the terminal host).
 pub const KNOWN_PROGRAMS: [&str; 5] = [
@@ -299,7 +300,7 @@ fn cut(text: &str, max: usize) -> String {
 }
 
 /// The graph as compact text for the single confirmation card: one line per step in execution order (agent, model,
-/// gate, worktree, what it waits for and its objective, shortened). Bounded in size.
+/// gate, worktree, what it waits for, its objective and its constraints, as far as the agent receives them). Bounded in size.
 pub fn render_graph(p: &MissionPipeline) -> String {
     let order = topological_order(p).unwrap_or_else(|_| p.steps.iter().map(|s| s.step_id.clone()).collect());
     let mut out = format!("Pipeline {} de {} pasos sobre {} (base {})", cut(&p.id, 40), p.steps.len(), cut(&p.repo, 120), cut(&p.base_branch, 60));
@@ -307,8 +308,13 @@ pub fn render_graph(p: &MissionPipeline) -> String {
         let Some(s) = p.step(id) else { continue };
         let model = [s.model.as_deref(), s.effort.as_deref(), s.profile.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("/");
         let after = if s.depends_on.is_empty() { "inicio".to_owned() } else { format!("tras {}", s.depends_on.join(", ")) };
-        out.push_str(&format!("\n{}. {} · {}{} · gate {} · {} · {} · {}",
-            n + 1, s.step_id, s.program, if model.is_empty() { String::new() } else { format!(" ({model})") }, s.gate.as_str(), s.worktree_mode.as_str(), after, cut(&s.objective, RENDER_OBJECTIVE_CHARS)));
+        let objective = cut(&s.objective, TASK_CHARS);
+        let constraints = if s.constraints.is_empty() { String::new() } else {
+            let room = TASK_CHARS.saturating_sub(objective.chars().count());
+            format!(" · restricciones: {}", cut(&s.constraints.join("; "), room.max(MAX_CONSTRAINT_CHARS)))
+        };
+        out.push_str(&format!("\n{}. {} · {}{} · gate {} · {} · {} · {}{constraints}",
+            n + 1, s.step_id, s.program, if model.is_empty() { String::new() } else { format!(" ({model})") }, s.gate.as_str(), s.worktree_mode.as_str(), after, objective));
     }
     if out.chars().count() > MAX_RENDER_CHARS { out = format!("{}…", out.chars().take(MAX_RENDER_CHARS - 1).collect::<String>()); }
     out
@@ -335,7 +341,24 @@ pub fn pause_for(p: &mut MissionPipeline, reason: &str, cause: PauseCause) -> Re
     Ok(())
 }
 
-/// `paused` → `running`. A failed step keeps the pipeline from being resumed: its dependents would never be ready.
+/// The first step (declared order) that reached its `require_user_approval` gate and still waits for the user.
+pub fn pending_gate(p: &MissionPipeline) -> Option<&str> {
+    p.steps.iter().find(|s| s.status == StepStatus::WaitingGate && s.gate == Gate::RequireUserApproval).map(|s| s.step_id.as_str())
+}
+
+/// A pipeline about to run while some step still waits at its approval gate pauses on that gate: one confirmation
+/// never confirms another step's gate.
+fn pause_on_pending_gate(p: &mut MissionPipeline) {
+    if p.status != PipelineStatus::Running { return; }
+    if let Some(step) = pending_gate(p).map(str::to_owned) {
+        p.status = PipelineStatus::Paused;
+        p.pause_reason = Some(format!("el paso «{step}» espera tu confirmación"));
+        p.pause_cause = Some(PauseCause::Gate(step));
+    }
+}
+
+/// `paused` → `running` (or paused again on the approval gate some step still waits at). A failed step keeps the
+/// pipeline from being resumed: its dependents would never be ready.
 pub fn resume(p: &mut MissionPipeline) -> Result<(), String> {
     if p.status != PipelineStatus::Paused { return Err("solo un pipeline pausado puede reanudarse".to_owned()); }
     if let Some(s) = p.steps.iter().find(|s| s.status == StepStatus::Failed) {
@@ -344,6 +367,7 @@ pub fn resume(p: &mut MissionPipeline) -> Result<(), String> {
     p.status = PipelineStatus::Running;
     p.pause_reason = None;
     p.pause_cause = None;
+    pause_on_pending_gate(p);
     Ok(())
 }
 
@@ -372,7 +396,7 @@ pub fn mark_waiting_gate(p: &mut MissionPipeline, step_id: &str) -> Result<(), S
 }
 
 /// `running` or `waiting_gate` → `done`. When the last step is done the pipeline is `completed`; confirming the
-/// `require_user_approval` gate of the step that paused the pipeline resumes it (unless another step failed). A pause
+/// `require_user_approval` gate of the step that paused the pipeline resumes it (unless another step failed, or another step still waits at its own approval gate: then it pauses on that one). A pause
 /// that gate did not cause is left alone, and a final pipeline keeps its status (the step is still recorded).
 pub fn mark_done(p: &mut MissionPipeline, step_id: &str) -> Result<(), String> {
     let caused_by_gate = p.pause_cause == Some(PauseCause::Gate(step_id.to_owned()));
@@ -389,6 +413,7 @@ pub fn mark_done(p: &mut MissionPipeline, step_id: &str) -> Result<(), String> {
         p.status = PipelineStatus::Running;
         p.pause_reason = None;
         p.pause_cause = None;
+        pause_on_pending_gate(p);
     }
     Ok(())
 }

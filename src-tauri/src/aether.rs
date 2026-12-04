@@ -1817,9 +1817,13 @@ impl Aether {
 
     /// Cuts what AETHER is doing and switches its autonomy off (audited). The user turns it back on.
     pub fn stop_all(&self) {
+        // A pipeline tick in progress finishes first, so none launches between the stop and the pause below.
+        let pipelines = self.pipelines.hold();
         self.stop.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
+        self.pause_pipelines_for_stop();
+        drop(pipelines);
         self.scheduled.cancel_all("detenido por «parar todo»");
         self.stop_integrators();
         self.drop_pending();
@@ -3861,12 +3865,24 @@ impl Aether {
     /// worktree, the mission's. Empty with no memory, no caps or an unreadable store: a gate never invents a block.
     /// `ask_again`: the launch is about to ask, so the reason also offers confirming once.
     pub(in crate::aether) fn budget_gate(&self, repo: &std::path::Path, ask_again: bool) -> crate::persistence::budgets::Gate {
+        self.budget_gate_missions(repo, &[], ask_again)
+    }
+
+    /// `budget_gate`, also against the caps of the given missions (a pipeline step's parents): a launch that depends on
+    /// a mission that spent its cap is held like one that reaches the project's.
+    pub(in crate::aether) fn budget_gate_missions(&self, repo: &std::path::Path, missions: &[String], ask_again: bool) -> crate::persistence::budgets::Gate {
         let Some(memory) = self.assistant.memory() else { return Default::default() };
         let folder = repo.to_string_lossy();
-        let mission = memory.mission_for_folder(&folder);
         let label = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone().into_owned());
-        memory.budget_status(Some(&folder), mission.as_deref(), crate::collector::now_ms())
-            .map(|checks| crate::persistence::budgets::gate(&checks, &label, ask_again)).unwrap_or_default()
+        let mut ids: Vec<Option<String>> = memory.mission_for_folder(&folder).into_iter().chain(missions.iter().cloned()).map(Some).collect();
+        if ids.is_empty() { ids.push(None); }
+        let mut checks: Vec<crate::persistence::budgets::BudgetCheck> = Vec::new();
+        for id in ids {
+            for check in memory.budget_status(Some(&folder), id.as_deref(), crate::collector::now_ms()).unwrap_or_default() {
+                if !checks.iter().any(|c| c.kind == check.kind && c.scope_key == check.scope_key) { checks.push(check); }
+            }
+        }
+        crate::persistence::budgets::gate(&checks, &label, ask_again)
     }
 
     /// `ask_op`, with `note` (a budget reason or warning) on the card and in the question.
@@ -4099,6 +4115,9 @@ impl Aether {
         }
         if matches!(op, Op::IntegrateWorktrees(_) | Op::ResolveConflicts(_)) && !approved {
             return Err("integrar worktrees o lanzar resolución de conflictos requiere tu confirmación explícita; no hice nada".into());
+        }
+        if matches!(op, Op::Pipeline(_)) && !approved {
+            return Err("iniciar, reanudar o cancelar un pipeline requiere tu confirmación explícita; no hice nada".into());
         }
         if matches!(op, Op::ScheduleIntegration(_)) && !approved {
             return Err("preautorizar una integración programada requiere tu confirmación explícita; no hice nada".into());

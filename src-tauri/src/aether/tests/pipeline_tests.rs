@@ -29,6 +29,7 @@ fn world() -> World {
     let r = rig_events_runner(seq.clone() as Arc<dyn Provider>, seq, AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..none() }, runner.clone(), |_, _| {});
     save_root(&r, &repo.root);
     r.aether.mock_mission_spawn.store(true, Ordering::SeqCst);
+    r.aether.attach();
     // The spawned terminal stays alive and never reports idle: only the test settles a mission.
     r.host.extra.lock().unwrap().push(SessionInfo { id: "n".into(), program: "claude".into(), title: "t".into(), cwd: String::new(), linked_session_id: None, started_ms: 1, alive: true, exit_code: None, idle_ms: None, agents: vec![] });
     let verified = Arc::new(Mutex::new(Vec::new()));
@@ -55,7 +56,7 @@ fn start(w: &World, steps: Vec<serde_json::Value>) -> String {
 fn load(w: &World) -> MissionPipeline { w.r.memory.pipeline_load("pipe1").unwrap().unwrap() }
 fn status_of(w: &World, step: &str) -> StepStatus { load(w).step(step).unwrap().status }
 fn spawns(w: &World) -> usize { w.r.host.log.lock().unwrap().iter().filter(|l| l.starts_with("spawn ")).count() }
-fn tick(w: &World) { w.r.aether.scheduled_tick(); }
+fn tick(w: &World) { w.r.aether.scheduled_tick(); w.r.aether.pipelines.wait_idle(); }
 
 fn mission_of(w: &World, step: &str) -> crate::aether::dispatch::tools::Mission {
     let id = load(w).step(step).unwrap().mission_id.clone().unwrap_or_else(|| panic!("el paso {step} no tiene misión"));
@@ -361,4 +362,91 @@ fn confirming_a_gate_does_not_resume_a_restart_paused_pipeline() {
     confirming_a_gate_never_lifts_another_pause(|w| {
         assert_eq!(w.r.memory.pipelines_recover_after_restart("test", 5).unwrap()[0].status, PipelineStatus::Paused);
     });
+}
+
+#[test]
+fn parar_todo_during_a_verify_gate_launches_nothing_afterwards() {
+    let w = world();
+    start(&w, vec![step("a", &[], "on_verify_pass", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    let engine = Arc::downgrade(&w.r.aether);
+    w.r.aether.pipelines.set_verify(Arc::new(move |_| { if let Some(e) = engine.upgrade() { e.stop_all(); } Ok(()) }));
+    finish_clean(&w, "a", "trabajo de a");
+    tick(&w);
+    assert_eq!(spawns(&w), 1, "«parar todo» stops the pipeline's automatic launches");
+    assert_ne!(status_of(&w, "b"), StepStatus::Running);
+}
+
+#[test]
+fn parar_todo_pauses_every_running_pipeline_manually_and_keeps_it_stored() {
+    let w = world();
+    start(&w, vec![plain("a", &[]), plain("b", &["a"])]);
+    tick(&w);
+    w.r.aether.stop_all();
+    // The mission's watch also ends with the stop and may settle the step as failed first (another pause cause), so the
+    // stop's own pause is read from its audited write.
+    let p = load(&w);
+    assert_eq!(p.status, PipelineStatus::Paused, "{p:?}");
+    let stop_pause = w.r.memory.audit_list(500).iter().any(|r| r.action_kind == "pipeline_update" && r.payload.contains("detenido por «parar todo»") && r.payload.contains("\"after\":\"paused\""));
+    assert!(stop_pause, "«parar todo» stores the pause it causes");
+    finish_clean(&w, "a", "trabajo de a");
+    tick(&w);
+    assert_eq!((spawns(&w), status_of(&w, "b")), (1, StepStatus::Pending), "a paused pipeline launches nothing");
+}
+
+/// Runs `f` on its own thread and says whether it returned within a few seconds.
+fn returns_soon(f: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { f(); let _ = tx.send(()); });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+}
+
+#[test]
+fn a_running_verify_blocks_neither_a_concurrent_tick_nor_a_status_call_and_the_dependent_launches_once() {
+    let w = world();
+    start(&w, vec![step("a", &[], "on_verify_pass", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    w.r.aether.pipelines.set_verify(Arc::new(move |_| {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+        Ok(())
+    }));
+    finish_clean(&w, "a", "trabajo de a");
+    let first = { let e = w.r.aether.clone(); std::thread::spawn(move || e.scheduled_tick()) };
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the verify started");
+    let tick_returned = { let e = w.r.aether.clone(); returns_soon(move || e.scheduled_tick()) };
+    let status_returned = { let e = w.r.aether.clone(); returns_soon(move || { e.run_tool(&Call { tool: "pipeline_status".into(), args: json!({}) }, 12_000); }) };
+    let _ = release_tx.send(());
+    let _ = release_tx.send(());
+    first.join().unwrap();
+    assert!(tick_returned, "a tick never waits for a running verify");
+    assert!(status_returned, "pipeline_status never waits for a running verify");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while status_of(&w, "b") != StepStatus::Running && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(20)); }
+    tick(&w);
+    tick(&w);
+    assert_eq!((status_of(&w, "a"), status_of(&w, "b")), (StepStatus::Done, StepStatus::Running));
+    assert_eq!((spawns(&w), audit_kinds(&w, "pipeline_step_launch")), (2, 2), "the dependent launches exactly once");
+}
+
+#[test]
+fn a_spent_mission_cap_of_the_parent_pauses_before_the_dependent_launches() {
+    let w = world();
+    start(&w, vec![plain("a", &[]), plain("b", &["a"])]);
+    tick(&w);
+    let a_mission = load(&w).step("a").unwrap().mission_id.clone().unwrap();
+    w.r.memory.budget_set(BudgetKind::MissionMaxUsd, Some(&a_mission), 1.0, "test", 10).unwrap();
+    w.r.memory.usage_record(&UsageRow {
+        ts_ms: crate::collector::now_ms() - 60_000, source: Source::AetherChat, project_key: None, mission_id: Some(a_mission.clone()), session_id: "s".into(),
+        provider: "p".into(), model: "m".into(), input_tokens: 1000, cached_input_tokens: 0, output_tokens: 100, estimated_usd: Some(1.2),
+        pricing_source: PricingSource::LocalTable, dedupe_key: "mk".into(),
+    }).unwrap();
+    finish_clean(&w, "a", "trabajo de a");
+    tick(&w);
+    assert_eq!(status_of(&w, "a"), StepStatus::Done);
+    assert_paused_without(&w, &["b"], "Presupuesto agotado");
+    assert_eq!(spawns(&w), 1);
 }
