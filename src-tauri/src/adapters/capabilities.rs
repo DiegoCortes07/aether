@@ -32,9 +32,10 @@ pub const CAPABILITIES: [HarnessCapabilities; 5] = [
     HarnessCapabilities { harness: "opencode", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::None, subagent_lineage: true },
     // Evidence: agy_session.rs (TurnEnd on a response without tools; no PermissionRequest), agy_watcher.rs (parent ids), agy_usage.rs (`agy usage`).
     HarnessCapabilities { harness: "agy", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::UsageCmd, subagent_lineage: true },
-    // Evidence: pi_session.rs (stopReason stop/aborted -> TurnEnd; Lineage parents), pi_live.rs (only SessionStart/End, no permission),
+    // Evidence: pi_session.rs (stopReason stop/aborted -> TurnEnd; Lineage parents), pi_live.rs (permission frames -> PermissionRequest/Resolved),
+    // scripts/aether-observer.ts `ui_prompt_start`/`ui_prompt_end` (prompts raised through pi's extension UI only),
     // aether/quota.rs gentle_shell_quota (agent_for_provider attributes the session to its provider's quota).
-    HarnessCapabilities { harness: "gentle-shell", live_permission_signal: PermissionSignal::None, turn_end_signal: true, provider_quota_source: QuotaSource::ProviderRollup, subagent_lineage: true },
+    HarnessCapabilities { harness: "gentle-shell", live_permission_signal: PermissionSignal::Hook, turn_end_signal: true, provider_quota_source: QuotaSource::ProviderRollup, subagent_lineage: true },
 ];
 
 /// The row of a harness by its id (`claude`, `codex`, `opencode`, `agy`, `gentle-shell`; `pi` is Gentle Shell).
@@ -116,7 +117,7 @@ mod tests {
             ("codex", P::None, true, Q::AppServer, true),
             ("opencode", P::None, true, Q::None, true),
             ("agy", P::None, true, Q::UsageCmd, true),
-            ("gentle-shell", P::None, true, Q::ProviderRollup, true),
+            ("gentle-shell", P::Hook, true, Q::ProviderRollup, true),
         ]);
     }
 

@@ -173,6 +173,24 @@ export function createObserver(pi, options = {}) {
       if (phase === 'end') s.tools.delete(event.toolCallId);
     });
   }
+  // pi's ui_prompt_* events are notification-only and already coalesced; keep one open span and ignore strays.
+  pi.on('ui_prompt_start', event => {
+    try {
+      const s = state; if (!s || s.closed || s.prompt) return;
+      const kind = typeof event?.kind === 'string' && /^[a-z]{1,32}$/.test(event.kind) ? event.kind : 'prompt';
+      s.prompt = {id:randomUUID(), toolName:`ui_${kind}`};
+      const title = typeof event?.title === 'string' ? readable(event.title) : {text:'', truncated:false};
+      emit(s, 'permission', 'start', s.prompt.id, title, {toolName:s.prompt.toolName, toolCallId:s.prompt.id});
+    } catch (_) {}
+  });
+  pi.on('ui_prompt_end', () => {
+    try {
+      const s = state; if (!s || s.closed || !s.prompt) return;
+      const {id, toolName} = s.prompt;
+      s.prompt = undefined;
+      emit(s, 'permission', 'end', id, {text:'', truncated:false}, {toolName, toolCallId:id});
+    } catch (_) {}
+  });
   pi.on('session_shutdown', () => { retire(state); state = undefined; });
 }
 export default function (pi) { createObserver(pi); }

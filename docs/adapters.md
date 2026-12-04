@@ -25,9 +25,9 @@ La tabla de código `CAPABILITIES` en `src-tauri/src/adapters/capabilities.rs` e
 | codex | sin señal | sí | app_server | sí |
 | opencode | sin señal | sí | sin datos | sí |
 | agy | sin señal | sí | usage_cmd | sí |
-| gentle-shell | sin señal | sí | cuota del proveedor subyacente | sí |
+| gentle-shell | hook | sí | cuota del proveedor subyacente | sí |
 
-«Sin señal» significa que una aprobación pendiente no llega a Aether en vivo; una sesión detenida de esos arnés no descarta una aprobación pendiente. OpenCode no tiene cuota de proveedor (solo gasto local). Una sesión de Gentle Shell usa la cuota del proveedor al que `agent_for_provider` la asigna; sin proveedor atribuible dice «sin datos».
+«Sin señal» significa que una aprobación pendiente no llega a Aether en vivo; una sesión detenida de esos arnés no descarta una aprobación pendiente. OpenCode no tiene cuota de proveedor (solo gasto local). Una sesión de Gentle Shell usa la cuota del proveedor al que `agent_for_provider` la asigna; sin proveedor atribuible dice «sin datos». La señal de permiso de Gentle Shell cubre los avisos que Pi lanza por la interfaz de extensiones (`ui_prompt_start`/`ui_prompt_end`, enviados por `scripts/aether-observer.ts`); no cubre aprobaciones que un arnés pida por otras vías.
 
 El host de terminal de Aether controla únicamente sus terminales alojadas y aplica guardia de dueño; el mapa aportado indica scrollback de 1 MiB, 8 terminales vivas y 16 salidas, cola limitada a 400 líneas (100 para asistente). Una terminal externa no entrega automáticamente su buffer ni un canal de entrada a Aether: logs propios del agente, una integración explícita del dueño o ejecutar bajo el host son alternativas, no captura universal ni autorización para controlar procesos ajenos. Su comportamiento real de extremo a extremo no se probó en esta unidad.
 

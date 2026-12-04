@@ -128,3 +128,79 @@ test('text limit has an explicit marker and masks obvious credentials', async ()
   assert.doesNotMatch(f.text,/sk-abcdefghijklmnopqrstuvwxyz123456/);
   hooks.session_shutdown({},ctx);
 });
+
+const idPattern = /^[A-Za-z0-9_.:/-]+$/;
+function permissionSetup(mod) {
+  const frames = [];
+  const env = setup(mod, (frame, done) => { frames.push(frame); done(true); return () => {}; });
+  env.hooks.session_start({}, env.ctx);
+  return {...env, frames, permission: () => frames.filter(f => f.kind === 'permission')};
+}
+
+test('ui prompt start/end posts exactly two permission frames with matching valid ids and the title as text', async () => {
+  const {hooks, ctx, frames, permission} = permissionSetup(await load());
+  hooks.ui_prompt_start({reason:'ui_prompt', kind:'confirm', title:'Allow write to notes.md?'}, ctx);
+  await sleep(60);
+  hooks.ui_prompt_end({reason:'ui_prompt'}, ctx);
+  await sleep(60);
+  const [start, end, ...rest] = permission();
+  assert.equal(rest.length, 0);
+  assert.equal(start.phase, 'start'); assert.equal(end.phase, 'end');
+  assert.equal(start.toolName, 'ui_confirm'); assert.equal(end.toolName, start.toolName);
+  assert.equal(end.toolCallId, start.toolCallId);
+  assert.ok(idPattern.test(start.toolCallId) && start.toolCallId.length <= 256);
+  assert.ok(idPattern.test(start.toolName) && start.toolName.length <= 256);
+  assert.equal(start.text, 'Allow write to notes.md?');
+  assert.equal(start.schema, 'aether.pi-live/v1');
+  assert.deepEqual(frames.map(f => f.sequence), frames.map((_, i) => i + 1));
+  assert.ok(end.sequence > start.sequence);
+  hooks.session_shutdown({}, ctx);
+});
+
+test('a later prompt gets a fresh toolCallId and an absent title sends empty text', async () => {
+  const {hooks, ctx, permission} = permissionSetup(await load());
+  hooks.ui_prompt_start({reason:'ui_prompt', kind:'weird kind!'}, ctx);
+  hooks.ui_prompt_end({reason:'ui_prompt'}, ctx);
+  hooks.ui_prompt_start({reason:'ui_prompt', kind:'select', title:'pick'}, ctx);
+  hooks.ui_prompt_end({reason:'ui_prompt'}, ctx);
+  await sleep(150);
+  const p = permission();
+  assert.equal(p.length, 4);
+  assert.equal(p[0].text, '');
+  assert.ok(idPattern.test(p[0].toolName));
+  assert.notEqual(p[0].toolCallId, p[2].toolCallId);
+  assert.equal(p[2].toolName, 'ui_select');
+  hooks.session_shutdown({}, ctx);
+});
+
+test('ui prompt end without an open span sends nothing', async () => {
+  const {hooks, ctx, permission} = permissionSetup(await load());
+  hooks.ui_prompt_end({reason:'ui_prompt'}, ctx);
+  await sleep(60);
+  assert.equal(permission().length, 0);
+  hooks.session_shutdown({}, ctx);
+});
+
+test('nested ui prompt start is coalesced into the first span', async () => {
+  const {hooks, ctx, permission} = permissionSetup(await load());
+  hooks.ui_prompt_start({reason:'ui_prompt', kind:'select', title:'outer'}, ctx);
+  hooks.ui_prompt_start({reason:'ui_prompt', kind:'input', title:'inner'}, ctx);
+  await sleep(60);
+  assert.equal(permission().length, 1);
+  hooks.ui_prompt_end({reason:'ui_prompt'}, ctx);
+  await sleep(60);
+  const p = permission();
+  assert.deepEqual(p.map(f => f.phase), ['start', 'end']);
+  assert.equal(p[0].text, 'outer'); assert.equal(p[1].toolName, 'ui_select');
+  assert.equal(p[1].toolCallId, p[0].toolCallId);
+  hooks.session_shutdown({}, ctx);
+});
+
+test('ui prompt handlers never throw, even with malformed events or no session', async () => {
+  const mod = await load();
+  const env = setup(mod, (frame, done) => { done(true); return () => {}; });
+  assert.doesNotThrow(() => { env.hooks.ui_prompt_start(undefined, env.ctx); env.hooks.ui_prompt_end(null, env.ctx); });
+  env.hooks.session_start({}, env.ctx);
+  assert.doesNotThrow(() => { env.hooks.ui_prompt_start({title: {x:1}, kind: 42}, env.ctx); env.hooks.ui_prompt_end({}, env.ctx); });
+  env.hooks.session_shutdown({}, env.ctx);
+});
