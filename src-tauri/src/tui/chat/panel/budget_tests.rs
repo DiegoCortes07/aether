@@ -113,7 +113,7 @@ fn budget_set_stores_audited_caps_for_the_selected_project_and_mission() {
             (BudgetKind::GlobalDailyUsd, String::new(), 10.0),
             (BudgetKind::MissionMaxTokens, "abc123".into(), 200000.0),
             (BudgetKind::MissionMaxUsd, "abc123".into(), 2.5),
-            (BudgetKind::ProjectDailyUsd, "c:/work/proj/sub".into(), 5.0),
+            (BudgetKind::ProjectDailyUsd, (if cfg!(windows) { "c:/work/proj/sub" } else { "C:/work/proj/sub" }).into(), 5.0),
         ],
     );
     assert_eq!(audits(&memory), 4);

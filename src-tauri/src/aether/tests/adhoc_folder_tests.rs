@@ -30,9 +30,9 @@ fn the_refusals_of_root_is_acceptable_are_pinned_exactly() {
         assert_eq!(workspace::root_is_acceptable(sys).unwrap_err(), "esa carpeta es del sistema o una raíz de disco", "{sys}");
     }
     assert_eq!(workspace::root_is_acceptable(&home.join("AppData").to_string_lossy()).unwrap_err(), "esa carpeta es del sistema o una raíz de disco");
-    for net in ["\\\\server\\share\\x", "//server/share/x"] {
-        assert_eq!(workspace::root_is_acceptable(net).unwrap_err(), "las rutas de red no se aceptan", "{net}");
-    }
+    #[cfg(windows)]
+    assert_eq!(workspace::root_is_acceptable("\\\\server\\share\\x").unwrap_err(), "las rutas de red no se aceptan");
+    assert_eq!(workspace::root_is_acceptable("//server/share/x").unwrap_err(), "las rutas de red no se aceptan");
     for relative in ["relative/dir", "", "Documents"] {
         assert_eq!(workspace::root_is_acceptable(relative).unwrap_err(), "la ruta debe ser absoluta", "{relative:?}");
     }

@@ -86,7 +86,8 @@ fn scopes_filter_by_normalized_project_by_mission_and_by_time() {
     other.mission_id = Some("abc123".into());
     other.ts_ms = T0 + 10;
     m.usage_record(&other).unwrap();
-    assert_eq!(m.usage_totals(&LedgerScope::Project("c:/work/proj/".into()), 0).unwrap().rows, 1, "spelling-insensitive on Windows keys");
+    let spelled = if cfg!(windows) { "c:/work/proj/" } else { "C:/Work/Proj/" };
+    assert_eq!(m.usage_totals(&LedgerScope::Project(spelled.into()), 0).unwrap().rows, 1, "spelling-insensitive on Windows keys");
     assert_eq!(m.usage_totals(&LedgerScope::Mission("abc123".into()), 0).unwrap().rows, 1);
     assert_eq!(m.usage_totals(&LedgerScope::Mission("zzzzzz".into()), 0).unwrap(), Totals::default());
     assert_eq!(m.usage_totals(&LedgerScope::Global, T0 + 5).unwrap().rows, 1, "since is inclusive and filters older rows");
@@ -173,14 +174,17 @@ fn the_source_follows_the_agent_or_gentle_shell_and_outside_a_mission_there_is_n
     let rows: Vec<(String, Option<String>, Option<String>)> = m.conn.lock().unwrap()
         .prepare("SELECT source, project_key, mission_id FROM usage_ledger ORDER BY session_id").unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect();
-    assert_eq!(rows, [("gentle_shell".to_owned(), Some("c:/elsewhere".to_owned()), None), ("agy".to_owned(), Some("c:/work/proj/sub".to_owned()), None)]);
+    // Keys use forward slashes everywhere and ignore case only on Windows.
+    let key = |k: &str| if cfg!(windows) { k.to_lowercase() } else { k.to_owned() };
+    assert_eq!(rows, [("gentle_shell".to_owned(), Some(key("C:/Elsewhere")), None), ("agy".to_owned(), Some(key("C:/Work/Proj/sub")), None)]);
 }
 
 #[test]
 fn a_session_folder_inside_a_mission_worktree_resolves_to_that_mission_only() {
     let m = Memory::open_in_memory().unwrap();
     m.mission_brief_save(&brief("abc123", r"C:\Work\Proj-worktrees\fix")).unwrap();
-    assert_eq!(m.mission_for_folder(r"c:/work/proj-worktrees/fix"), Some("abc123".into()));
+    let spelled = if cfg!(windows) { "c:/work/proj-worktrees/fix" } else { "C:/Work/Proj-worktrees/fix" };
+    assert_eq!(m.mission_for_folder(spelled), Some("abc123".into()));
     assert_eq!(m.mission_for_folder(r"C:\Work\Proj-worktrees\fix\src"), Some("abc123".into()));
     assert_eq!(m.mission_for_folder(r"C:\Work\Proj-worktrees\fix2"), None, "a sibling folder with the same prefix is not inside");
     assert_eq!(m.mission_for_folder(r"C:\Work\Proj"), None);

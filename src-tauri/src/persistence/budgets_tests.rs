@@ -109,10 +109,12 @@ fn status_covers_the_last_24_hours_for_daily_caps_and_all_time_for_a_mission() {
     m.budget_set(BudgetKind::MissionMaxUsd, Some("abc123"), 1.0, "t", NOW).unwrap();
     m.budget_set(BudgetKind::MissionMaxTokens, Some("abc123"), 1000.0, "t", NOW).unwrap();
     m.budget_set(BudgetKind::MissionMaxUsd, Some("other1"), 1.0, "t", NOW).unwrap();
+    // Another spelling of the cap's project: the same key on Windows, where keys ignore case; on Linux the same spelling.
+    let proj = if cfg!(windows) { "c:/work/proj" } else { "C:/Work/Proj" };
     // Older than a day: counts for the mission, not for the daily caps.
-    spend(&m, "old", NOW - DAY_MS - 1, "c:/work/proj", Some("abc123"), Some(0.4), (100, 100));
-    spend(&m, "new", NOW - 1000, "c:/work/proj", Some("abc123"), Some(0.85), (300, 100));
-    spend(&m, "unp", NOW - 500, "c:/work/proj", Some("abc123"), None, (0, 0));
+    spend(&m, "old", NOW - DAY_MS - 1, proj, Some("abc123"), Some(0.4), (100, 100));
+    spend(&m, "new", NOW - 1000, proj, Some("abc123"), Some(0.85), (300, 100));
+    spend(&m, "unp", NOW - 500, proj, Some("abc123"), None, (0, 0));
     let status = m.budget_status(Some(r"C:\Work\Proj\"), Some("abc123"), NOW).unwrap();
     let by = |k: BudgetKind| status.iter().find(|c| c.kind == k).unwrap_or_else(|| panic!("{k:?} in {status:?}"));
     assert_eq!(by(BudgetKind::GlobalDailyUsd).spent, Some(0.85));
