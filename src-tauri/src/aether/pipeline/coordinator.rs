@@ -87,6 +87,13 @@ fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), 
     runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), dir)
 }
 
+/// Removes a verification's marker when its thread ends, however it ends.
+struct VerifyMarker<'a> { state: &'a State, key: &'a (String, String) }
+
+impl Drop for VerifyMarker<'_> {
+    fn drop(&mut self) { self.state.verifying.lock().unwrap_or_else(PoisonError::into_inner).remove(self.key); }
+}
+
 /// What the settled step's worktree says now.
 enum Verdict {
     Done,
@@ -144,7 +151,7 @@ impl Aether {
             Verdict::Dirty => pl::mark_dirty(p, id),
             Verdict::Failed(why) => pl::mark_failed(p, id, why),
             Verdict::Waits => pl::mark_waiting_gate(p, id),
-            Verdict::Done if step.gate == Gate::OnVerifyPass => return self.begin_verify(memory, p, step, mission, epoch),
+            Verdict::Done if step.gate == Gate::OnVerifyPass => return self.begin_verify(memory, p, step, mission),
             Verdict::Done => pl::mark_done(p, id),
         };
         if applied.is_err() || !self.save(memory, p) { return false; }
@@ -166,7 +173,7 @@ impl Aether {
 
     /// `on_verify_pass`: the step is claimed (stored as `waiting_gate`) and the quick verification runs on its own
     /// thread, outside `tick_lock`. `false`: the claim could not be stored.
-    fn begin_verify(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission, epoch: u64) -> bool {
+    fn begin_verify(&self, memory: &Memory, p: &mut MissionPipeline, step: &PipelineStep, mission: &Mission) -> bool {
         let id = step.step_id.as_str();
         if pl::mark_waiting_gate(p, id).is_err() || !self.save(memory, p) { return false; }
         let key = (p.id.clone(), id.to_owned());
@@ -175,7 +182,7 @@ impl Aether {
             self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone());
             let thread_key = key.clone();
             std::thread::Builder::new().name("pipeline-verify".into())
-                .spawn(move || engine.run_verify(thread_key, worktree, verify, epoch))
+                .spawn(move || engine.run_verify(thread_key, worktree, verify))
                 .map(|_| ()).map_err(|_| "no pude iniciar la verificación".to_owned())
         });
         if let Err(why) = started {
@@ -187,31 +194,38 @@ impl Aether {
     }
 
     /// The verification thread: runs the check with no lock held, then stores the outcome and launches what became ready.
-    fn run_verify(&self, key: (String, String), worktree: PathBuf, verify: Verify, epoch: u64) {
+    /// The marker is removed however this ends, a panic while storing included.
+    fn run_verify(&self, key: (String, String), worktree: PathBuf, verify: Verify) {
+        let _marker = VerifyMarker { state: &self.pipelines, key: &key };
         let outcome = catch_unwind(AssertUnwindSafe(|| verify(&worktree))).unwrap_or_else(|_| Err("la verificación terminó de forma inesperada".to_owned()));
-        {
-            let _guard = self.pipelines.hold();
-            self.store_verify_outcome(&key, outcome, epoch);
-        }
-        self.pipelines.verifying.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+        let _guard = self.pipelines.hold();
+        self.store_verify_outcome(&key, outcome);
     }
 
-    /// Under `tick_lock`: the step is done or failed, and a pipeline that is still running launches what became ready,
-    /// unless a «parar todo» happened since the verification began.
-    fn store_verify_outcome(&self, key: &(String, String), outcome: Result<(), String>, epoch: u64) {
+    /// Under `tick_lock`: the step is done or failed, and a pipeline that is still running launches what became ready.
+    /// The stop epoch is read here, under the lock `stop_all` bumps it with: a stop that was not resumed left the pipeline
+    /// paused (nothing launches), and one the user resumed meanwhile no longer blocks the dependents. A save that fails
+    /// (another writer got in) is retried once on a fresh load; if it still fails the step is left failed, never stuck.
+    fn store_verify_outcome(&self, key: &(String, String), outcome: Result<(), String>) {
         let Some(memory) = self.assistant.memory() else { return };
-        let Ok(Some(mut p)) = memory.pipeline_load(&key.0) else { return };
-        if p.step(&key.1).map(|s| s.status) != Some(StepStatus::WaitingGate) { return; }
-        let applied = match outcome {
-            Ok(()) => pl::mark_done(&mut p, &key.1),
-            Err(why) => pl::mark_failed(&mut p, &key.1, &format!("la verificación no pasó: {}", clean(&why, 160))),
-        };
-        if applied.is_err() || !self.save(&memory, &p) { return; }
-        let failed = p.step(&key.1).is_some_and(|s| s.status == StepStatus::Failed);
-        self.announce(&p, !failed);
-        if p.status == PipelineStatus::Running {
-            let missions = self.missions.lock().unwrap().clone();
-            self.launch_ready(&memory, &mut p, &missions, epoch);
+        let epoch = self.mission_epoch.load(Ordering::SeqCst);
+        for attempt in 0..2 {
+            let Ok(Some(mut p)) = memory.pipeline_load(&key.0) else { return };
+            if p.step(&key.1).map(|s| s.status) != Some(StepStatus::WaitingGate) { return; }
+            let last = attempt == 1;
+            let applied = match &outcome {
+                Ok(()) if !last => pl::mark_done(&mut p, &key.1),
+                Ok(()) => pl::mark_failed(&mut p, &key.1, "la verificación pasó pero no pude guardar su resultado"),
+                Err(why) => pl::mark_failed(&mut p, &key.1, &format!("la verificación no pasó: {}", clean(why, 160))),
+            };
+            if applied.is_err() || !self.save(&memory, &p) { continue; }
+            let failed = p.step(&key.1).is_some_and(|s| s.status == StepStatus::Failed);
+            self.announce(&p, !failed);
+            if p.status == PipelineStatus::Running {
+                let missions = self.missions.lock().unwrap().clone();
+                self.launch_ready(&memory, &mut p, &missions, epoch);
+            }
+            return;
         }
     }
 

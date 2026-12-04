@@ -378,6 +378,74 @@ fn parar_todo_during_a_verify_gate_launches_nothing_afterwards() {
 }
 
 #[test]
+fn resuming_after_parar_todo_while_a_verify_runs_still_launches_the_dependent() {
+    let w = world();
+    start(&w, vec![step("a", &[], "on_verify_pass", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    w.r.aether.pipelines.set_verify(Arc::new(move |_| {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+        Ok(())
+    }));
+    finish_clean(&w, "a", "trabajo de a");
+    w.r.aether.scheduled_tick();
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the verify started");
+    w.r.aether.stop_all();
+    let mut p = load(&w);
+    crate::aether::pipeline::resume(&mut p).unwrap();
+    w.r.memory.pipeline_update(&p, "aether", crate::collector::now_ms()).unwrap();
+    w.r.aether.scheduled_tick();
+    let _ = release_tx.send(());
+    w.r.aether.pipelines.wait_idle();
+    assert_eq!((status_of(&w, "a"), status_of(&w, "b")), (StepStatus::Done, StepStatus::Running));
+}
+
+#[test]
+fn a_resume_operation_during_a_running_verify_does_not_leave_the_step_stuck() {
+    let w = world();
+    start(&w, vec![step("a", &[], "on_verify_pass", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    w.r.aether.pipelines.set_verify(Arc::new(move |_| {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+        Ok(())
+    }));
+    finish_clean(&w, "a", "trabajo de a");
+    w.r.aether.scheduled_tick();
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the verify started");
+    w.r.aether.stop_all();
+    let op = crate::aether::pipeline::PipelineOp::Resume { id: "pipe1".into(), gate: None };
+    w.r.aether.run_pipeline_op(&op, &w.r.memory).unwrap();
+    let _ = release_tx.send(());
+    w.r.aether.pipelines.wait_idle();
+    let p = load(&w);
+    assert_eq!((status_of(&w, "a"), status_of(&w, "b")), (StepStatus::Done, StepStatus::Running), "{p:?}");
+    assert_eq!(p.status, PipelineStatus::Running);
+}
+
+#[test]
+fn a_panic_while_storing_the_verify_outcome_still_clears_the_verifying_marker() {
+    let w = world();
+    start(&w, vec![step("a", &[], "on_verify_pass", "fresh_worktree"), plain("b", &["a"])]);
+    tick(&w);
+    w.r.aether.pipelines.set_verify(Arc::new(|_| Err("cargo test falló".to_owned())));
+    finish_clean(&w, "a", "trabajo de a");
+    // The sink panics from now on: announcing the pause inside the outcome store panics the verify thread.
+    let events = w.r.events.clone();
+    let _ = std::thread::spawn(move || { let _poison = events.lock().unwrap(); panic!("poison the sink"); }).join();
+    w.r.aether.scheduled_tick();
+    w.r.aether.pipelines.wait_idle();
+    assert!(!w.r.aether.pipelines.is_verifying("pipe1", "a"), "the marker never outlives its thread");
+    assert_eq!(status_of(&w, "a"), StepStatus::Failed);
+}
+
+#[test]
 fn parar_todo_pauses_every_running_pipeline_manually_and_keeps_it_stored() {
     let w = world();
     start(&w, vec![plain("a", &[]), plain("b", &["a"])]);

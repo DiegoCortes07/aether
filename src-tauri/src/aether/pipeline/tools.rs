@@ -179,17 +179,20 @@ impl Aether {
                 Ok(format!("Pipeline {} iniciado. {} {NO_PUSH}.", p.id, self.launched_text(memory, &p.id)))
             }
             PipelineOp::Resume { id, .. } => {
+                // Load-modify-save under the coordinator's lock: a verification storing its outcome never interleaves.
+                let held = self.pipelines.hold();
                 let mut p = memory.pipeline_load(id)?.ok_or_else(|| crate::persistence::pipelines::NOT_FOUND.to_owned())?;
                 match self.resume_plan(&p)? {
                     Some(step) => pl::mark_done(&mut p, &step)?,
                     None => pl::resume(&mut p)?,
                 }
                 memory.pipeline_update(&p, "aether", now)?;
+                drop(held);
                 self.pipeline_tick();
                 Ok(format!("Pipeline {id} reanudado. {} {NO_PUSH}.", self.launched_text(memory, id)))
             }
             PipelineOp::Cancel { id } => {
-                let p = memory.pipeline_cancel(id, "aether", now)?;
+                let p = { let _held = self.pipelines.hold(); memory.pipeline_cancel(id, "aether", now)? };
                 let running: Vec<String> = p.steps.iter().filter(|s| s.status == StepStatus::Running).map(|s| format!("«{}»", s.step_id)).collect();
                 Ok(if running.is_empty() { format!("Pipeline {id} cancelado: los pasos pendientes se omitieron.") } else {
                     format!("Pipeline {id} cancelado: los pasos pendientes se omitieron, pero no detuve las misiones de {} que ya corren; para pararlas usa stop_agent.", running.join(", "))
