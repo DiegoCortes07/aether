@@ -96,7 +96,27 @@ fn project_key(project: &str) -> Result<String, String> {
         || project.chars().count() > MAX_PROJECT_CHARS || project.chars().any(|c| c.is_control()) {
         return Err(INVALID_PROJECT.to_owned());
     }
-    Ok(crate::assistant::norm(project.trim()))
+    // Doubled slashes collapse, so `C:\work\\proj` and `C:\work\proj` are one project.
+    let prefix = if drive { &slashed[..2] } else { "" };
+    Ok(crate::assistant::norm(&format!("{prefix}/{}", segments.join("/"))))
+}
+
+/// A queried folder spelled the way keys are: slashes collapsed and `.`/`..` resolved lexically, so
+/// `C:\work\proj\..\other` is not beneath `C:\work\proj`. `None` when `..` climbs above the root.
+fn folder_spelling(folder: &str) -> Option<String> {
+    let slashed = folder.trim().replace('\\', "/");
+    let b = slashed.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let (prefix, rest) = if drive { slashed.split_at(2) } else { ("", &slashed[..]) };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => { parts.pop()?; }
+            s => parts.push(s),
+        }
+    }
+    Some(crate::assistant::norm(&format!("{prefix}/{}", parts.join("/"))))
 }
 
 /// Whether `folder` is `key` or lies beneath it (both `norm`-alized).
@@ -116,6 +136,14 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectAutonomy> {
 
 const COLUMNS: &str = "project_key, profile, flags_json, updated_ms";
 
+/// The global switches as `Memory::settings` reads them, inside an open transaction.
+fn global_in(conn: &rusqlite::Connection) -> AutonomySettings {
+    conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'autonomy'", [], |r| r.get::<_, String>(0))
+        .optional().ok().flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
+}
+
 impl Memory {
     /// The project's own autonomy, by exact folder (spelling-insensitive).
     pub fn autonomy_override(&self, project: &str) -> Result<Option<ProjectAutonomy>, String> {
@@ -127,7 +155,7 @@ impl Memory {
 
     /// The override that governs `folder`: the one of the folder itself or of its closest ancestor.
     pub fn autonomy_override_for(&self, folder: &str) -> Result<Option<ProjectAutonomy>, String> {
-        let folder = crate::assistant::norm(folder.trim());
+        let folder = folder_spelling(folder).ok_or_else(|| INVALID_PROJECT.to_owned())?;
         Ok(self.autonomy_overrides()?.into_iter().filter(|p| covers(&p.project, &folder)).max_by_key(|p| p.project.len()))
     }
 
@@ -156,9 +184,9 @@ impl Memory {
     pub fn set_autonomy(&self, scope: &Scope, after: AutonomySettings, origin: &str, now: u64) -> Result<(), String> {
         let key = match scope { Scope::Global => None, Scope::Project(p) => Some(project_key(p)?) };
         let unavailable = |_| UNAVAILABLE.to_owned();
-        let global_before = self.settings();
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
         let tx = conn.transaction().map_err(unavailable)?;
+        let global_before = global_in(&tx);
         let after_json = serde_json::to_string(&after).map_err(|e| e.to_string())?;
         let payload = match &key {
             None => serde_json::json!({ "scope": "global", "origin": origin, "before": global_before, "after": after }),
@@ -193,11 +221,12 @@ impl Memory {
     /// how many overrides were cleared.
     pub fn autonomy_emergency_stop(&self, now: u64) -> Result<usize, String> {
         let unavailable = |_| UNAVAILABLE.to_owned();
-        let before = self.settings();
-        let after = AutonomySettings { enabled: false, ..before };
-        let after_json = serde_json::to_string(&after).map_err(|e| e.to_string())?;
         let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
         let tx = conn.transaction().map_err(unavailable)?;
+        // Read inside the transaction, so a concurrent change is neither lost nor misreported as the before.
+        let before = global_in(&tx);
+        let after = AutonomySettings { enabled: false, ..before };
+        let after_json = serde_json::to_string(&after).map_err(|e| e.to_string())?;
         let cleared: i64 = tx.query_row("SELECT COUNT(*) FROM project_autonomy_overrides", [], |r| r.get(0)).map_err(unavailable)?;
         let payload = serde_json::json!({ "scope": "stop", "origin": "/autonomy stop", "before": before, "after": after, "overridesCleared": cleared });
         tx.execute(

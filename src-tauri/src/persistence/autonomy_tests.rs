@@ -130,6 +130,27 @@ fn a_damaged_override_reads_as_strict_and_auto_verify_defaults_off_in_older_valu
 }
 
 #[test]
+fn a_dotdot_or_doubled_slash_folder_is_read_by_where_it_really_is() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_autonomy(&Scope::Global, on(), "test", 1).unwrap();
+    m.set_autonomy(&Scope::Project(r"C:\work\\proj".into()), dev(), "test", 2).unwrap();
+    assert_eq!(m.autonomy_overrides().unwrap()[0].project, crate::assistant::norm(PROJ), "doubled slashes collapse in the key");
+    assert_eq!(m.effective_autonomy_for(Some(r"C:\work\proj\..\other")), on(), "`..` leaves the project");
+    assert_eq!(m.effective_autonomy_for(Some(r"C:\work\other\..\proj\.\src")), dev(), "`..` and `.` can also lead into it");
+    assert_eq!(m.effective_autonomy_for(Some(r"C:\work\\proj\src")), dev());
+    assert_eq!(m.effective_autonomy_for(Some(r"C:\..\..\x")), AutonomySettings::default(), "climbing above the root fails closed");
+}
+
+#[test]
+fn a_refused_change_leaves_the_global_value_and_the_log_as_they_were() {
+    let m = Memory::open_in_memory().unwrap();
+    m.set_autonomy(&Scope::Global, dev(), "test", 1).unwrap();
+    let (before, log) = (m.settings(), m.audit_list(10).len());
+    assert!(m.set_autonomy(&Scope::Project("relative".into()), on(), "test", 2).is_err());
+    assert_eq!((m.settings(), m.audit_list(10).len()), (before, log));
+}
+
+#[test]
 fn overrides_survive_a_memory_reset_and_are_listed_sorted() {
     let m = Memory::open_in_memory().unwrap();
     m.set_autonomy(&Scope::Project(r"C:\work\zeta".into()), dev(), "test", 1).unwrap();
