@@ -45,7 +45,7 @@ Los cinco entornos se conectan de forma pasiva desde `src-tauri/src/observer/hea
 | **Antigravity (`agy`)** | Sondeo de transcripciones bajo `~/.gemini/antigravity-cli` (`agy_watcher.rs`, override `AGENT_RADAR_AGY_DIR`); cuotas en `agy_usage.rs`. |
 | **Gentle Shell (Pi)** | Sondeo de archivos JSONL en `~/.gentle-shell/agent/sessions` y `gentle-agents/sessions` (`pi_watcher.rs`, `pi_session.rs`, override `AGENT_RADAR_GENTLE_SHELL_DIR`) más eventos en vivo por `POST /hooks/pi-live` (`pi_live.rs`). |
 
-Solo Claude dispone de un módulo dedicado bajo `src-tauri/src/adapters/`; el resto son vigilantes. Cobertura y límites detallados en [docs/adapters.md](adapters.md).
+Solo Claude dispone de un módulo dedicado bajo `src-tauri/src/adapters/`; el resto son vigilantes. La tabla declarativa `adapters/capabilities.rs` (`HarnessCapabilities`) es la fuente única de lo que se observa en vivo por arnés (señal de permiso, fin de turno, fuente de cuota, linaje); la usan el monitor, la hoja de sesión de la TUI y la herramienta `source_coverage`, y un test la mantiene igual a [docs/adapters.md](adapters.md). Gentle Shell informa sus esperas de aprobación por `POST /hooks/pi-live` (frames `permission`, desde los eventos `ui_prompt_*` de pi); cada `permission.request` lleva `confidence` (`native` o `inferred_pty`).
 
 ## Terminales alojadas (ConPTY en Windows, pty en Linux)
 
