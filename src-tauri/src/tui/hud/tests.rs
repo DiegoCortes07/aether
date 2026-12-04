@@ -350,7 +350,7 @@ fn with_quota() -> HudModel {
 }
 
 fn chat(plan: bool) -> Chat {
-    Chat { plan }
+    Chat { plan, auto: None }
 }
 
 #[test]

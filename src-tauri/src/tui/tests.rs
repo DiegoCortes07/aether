@@ -99,6 +99,45 @@ fn s4_edita_pill_obeys_plan_precedence() {
 }
 
 #[test]
+fn s8_auto_pill_shows_the_effective_profile_of_the_selected_project_and_is_absent_when_all_off() {
+    use crate::persistence::autonomy::{Preset, Scope};
+    use crate::persistence::{AutonomySettings, Memory};
+    struct Auto(std::sync::Arc<Memory>);
+    impl chat::Engine for Auto {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+        fn live_memory(&self) -> Option<std::sync::Arc<Memory>> { Some(self.0.clone()) }
+        fn session_folder(&self, row: &str) -> Option<String> { (row == "s1").then(|| "C:/work/proj/sub".to_owned()) }
+    }
+    let bar = |panel: &Panel| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| render_hud(f, None, &Content::default(), Some(panel), Rect::new(0, 0, 120, 1))).unwrap();
+        screen(&terminal)
+    };
+    let memory = std::sync::Arc::new(Memory::open_in_memory().unwrap());
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(std::sync::Arc::new(Auto(memory.clone())), rx);
+    assert!(!bar(&panel).contains("AUTO"), "all off: no badge");
+
+    memory.set_autonomy(&Scope::Global, Preset::Dev.flags(), "test", 1).unwrap();
+    panel.run_command_scoped("help", None);
+    assert!(bar(&panel).contains("AUTO: dev"), "{}", bar(&panel));
+
+    // The selected session's project has its own, all-off switches: its badge is gone while another selection keeps it.
+    memory.set_autonomy(&Scope::Project("C:/work/proj".into()), AutonomySettings { enabled: true, ..Default::default() }, "test", 2).unwrap();
+    panel.select_session(Some("s1"));
+    assert!(!bar(&panel).contains("AUTO"), "{}", bar(&panel));
+    memory.set_autonomy(&Scope::Project("C:/work/proj".into()), AutonomySettings { enabled: true, auto_kill: true, ..Default::default() }, "test", 3).unwrap();
+    panel.run_command_scoped("help", Some("s1"));
+    assert!(bar(&panel).contains("AUTO: custom"), "{}", bar(&panel));
+    panel.select_session(None);
+    assert!(bar(&panel).contains("AUTO: dev"), "{}", bar(&panel));
+
+    panel.run_command_scoped("autonomy stop", None);
+    assert!(!bar(&panel).contains("AUTO"), "after the emergency stop: {}", bar(&panel));
+}
+
+#[test]
 fn wide_frame_shows_hud_four_titled_panels_and_sin_lectura_in_each() {
     let text = screen(&drawn(120, 30, &State::default()));
     // The telemetry bar (S26): the brand, a neutral pill and «sin lectura», never a state nobody reported.

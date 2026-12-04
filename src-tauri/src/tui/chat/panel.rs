@@ -79,12 +79,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod autonomy;
 mod bang;
 mod conversation;
 mod direct;
 mod export;
 mod find;
 mod prompt;
+#[cfg(test)]
+mod autonomy_tests;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -527,6 +530,11 @@ pub(in crate::tui) struct Panel {
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
     plan: bool,
     edits: bool,
+    /// A `/autonomy preset` that waits for the user's «sí» (`autonomy`).
+    autonomy_pending: Option<autonomy::Pending>,
+    /// The Radar row the user has selected and the `AUTO: <perfil>` badge of its project (`autonomy`).
+    selected: Option<String>,
+    autonomy_badge: Option<String>,
     /// The open chat search (S14, `Ctrl+F`), as the key machine's query last said.
     find: Option<find::Find>,
     /// The `!` line running now (S14), never a turn of AETHER's.
@@ -589,7 +597,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -652,6 +660,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        // Another command withdraws a preset that waits for its «sí»; `/autonomy` itself decides what to do with it.
+        if word != "autonomy" { self.autonomy_pending = None; }
         match word {
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
@@ -669,6 +679,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
+            "autonomy" => self.autonomy_command(arg, session),
             "tools" => self.tools_command(arg),
             "diff" if arg.trim().is_empty() && self.engine.as_ref().is_some_and(|e| e.edits_enabled()) => self.pending_diff_command(session),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
@@ -1248,8 +1259,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             None => EngineView::empty(),
         };
         let edits = self.engine.as_ref().is_some_and(|engine| engine.edits_enabled());
-        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts || self.edits != edits;
+        let badge = self.autonomy_badge_now();
+        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts || self.edits != edits || self.autonomy_badge != badge;
         self.edits = edits;
+        self.autonomy_badge = badge;
         self.view_cache = fresh;
         changed
     }
@@ -1448,7 +1461,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1674,6 +1687,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let text = text.trim();
         if text.is_empty() {
             return Submit::Empty;
+        }
+        // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
+        if self.autonomy_pending.is_some() {
+            self.answer_autonomy(text);
+            return Submit::Sent;
         }
         if self.turn.is_some() {
             self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save });

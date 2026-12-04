@@ -2199,6 +2199,7 @@ where
                 pace.sync(&mut board, &mut mirror);
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
+                    panel.select_session(board.selected_session());
                     say_finished(panel, board.take_finished());
                     panel.poll();
                     sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
@@ -2265,6 +2266,7 @@ where
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
+                    panel.select_session(board.selected_session());
                     say_finished(panel, board.take_finished());
                     let told = say_away(panel, &mut watch, &board);
                     let polled = panel.poll();
@@ -3080,7 +3082,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     if let Some(label) = label {
         frame.render_widget(Paragraph::new(Line::styled(label.to_owned(), quiet)), top);
     }
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
     let essentials = hud::essentials(hud, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode));
     if !essentials.is_empty() {
         frame.render_widget(Paragraph::new(Line::from(essentials).right_aligned()), top);
@@ -3310,7 +3312,7 @@ fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
 /// the chat's cached reading: no chat, no chip. Plan mode is the chat's too (tui-remodel S2: its provider · model · effort is
 /// the AETHER panel's title, not said twice).
 fn render_hud(frame: &mut Frame, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, area: Rect) {
-    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode) };
+    let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
     let bar = hud::status_bar_with_edits(hud, content.stats, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode), usize::from(area.width));
     frame.render_widget(Paragraph::new(bar).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
 }

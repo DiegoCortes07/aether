@@ -946,3 +946,18 @@ fn a_projects_own_autonomy_decides_whether_a_start_there_runs_alone() {
     assert!(matches!(spawn(AutonomySettings { enabled: true, ..Default::default() }), Issued::Auto(_)));
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_strict_project_is_not_escaped_by_another_spelling_of_its_folder() {
+    use crate::persistence::autonomy::{Preset, Scope};
+    let (w, reg, mem, root) = (world(), Registry::new(), memory(), dir());
+    let project = format!(r"{root}\inner");
+    std::fs::create_dir_all(&project).unwrap();
+    mem.set_autonomy(&Scope::Project(project.clone()), Preset::Strict.flags(), "test", 1).unwrap();
+    let roots = [root.clone()];
+    let issued = reg.issue_with(&raw("term_spawn", &format!("{project}."), "claude"), &w, &[], &AutoContext { settings: all_on(), memory: Some(&mem), only_sessions: None, waiting: &[], roots: &roots, launch_folders: &[], confirm_only: false }, NOW);
+    assert!(!matches!(issued, Ok(Issued::Auto(_))), "a trailing dot names the same strict folder");
+    assert!(w.log().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}

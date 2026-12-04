@@ -90,6 +90,9 @@ pub(crate) fn user_chars(input_bytes: usize) -> usize {
 const QUESTION_MS: u64 = 60_000;
 /// The binding deadline extends the 60 s production task wait to match the 5 min launch window.
 const BINDING_WAIT_FACTOR: u32 = 5;
+/// `create_project` runs alone at most this many times in this window (`take_create_slot`); `/autonomy` shows both.
+pub const MAX_CREATES_PER_WINDOW: usize = 5;
+pub const CREATE_WINDOW_MS: u64 = 5 * 60_000;
 /// The 60-second readiness budget pauses on a question, but a delivery never waits forever (10 min in production).
 const DELIVERY_CAP_FACTOR: u32 = 10;
 /// What the card of a typed start with no task adds after what it does.
@@ -3867,8 +3870,8 @@ impl Aether {
     fn take_create_slot(&self) -> bool {
         let now = crate::collector::now_ms();
         let mut log = self.creates.lock().unwrap();
-        log.retain(|t| now.saturating_sub(*t) < 5 * 60_000);
-        if log.len() >= 5 { return false; }
+        log.retain(|t| now.saturating_sub(*t) < CREATE_WINDOW_MS);
+        if log.len() >= MAX_CREATES_PER_WINDOW { return false; }
         log.push(now);
         true
     }

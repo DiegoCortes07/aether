@@ -53,6 +53,17 @@ fn a_project_override_cannot_switch_on_what_the_global_master_switch_keeps_off()
 }
 
 #[test]
+fn an_all_on_project_override_cannot_dispatch_alone_while_the_master_switch_is_off() {
+    // Unlike dev, every switch the mission needs is on in the project: only the master switch can be what stops it.
+    let repo = dispatch::worktree_tests::temp_repo();
+    let r = mission_rig(&repo, AutonomySettings { enabled: false, auto_spawn: true, auto_message: true, ..none() });
+    set_project(&r.memory, &repo.repo.to_string_lossy(), all_on());
+    let reply = r.aether.say(ROUTINE).unwrap().reply;
+    assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+    assert_eq!(spawns(&r), 0);
+}
+
+#[test]
 fn a_project_override_decides_whether_a_project_is_created_alone() {
     let create = |name: &str| call("create_project", &format!(r#"{{"name":"{name}"}}"#));
     // Strict override beneath a global that would create alone: asks.

@@ -100,6 +100,18 @@ La función pura `aether::edit::check` es monotónica: nadie puede bajar de carr
 - Todo cambio queda registrado en `action_audit_log` con `action_kind = 'autonomy_settings'`.
 - Al iniciar cada turno en `Aether::say_scoped_with_origin`, `effective().edits` se congela una sola vez para ese turno (`turn_edits`), de modo que un cambio en la base de datos a mitad de turno no altera el permiso del turno en curso.
 
+## Perfiles y control con `/autonomy` (C1)
+
+- Perfiles: `strict` (por defecto) deja todo apagado; `dev` enciende `enabled`, `auto_create`, `auto_spawn` y `edits` y deja `auto_kill` apagado; `custom` es lo que resulta de mover interruptores sueltos con `/autonomy set` y no se aplica por nombre. El perfil mostrado es `Preset::of` de los interruptores efectivos.
+- Ámbito: el global vive en `jarvis_settings`; cada proyecto puede tener una anulación propia (tabla `project_autonomy_overrides`) que rige para su carpeta y sus subcarpetas, y la anulación de la carpeta más cercana gana. Un proyecto sin anulación hereda los interruptores globales.
+- Interruptor maestro: con `enabled` global apagado todo queda apagado, aunque un proyecto tenga anulación. `/autonomy preset` o `set` con `--project` avisa de ello.
+- `/autonomy preset <strict|dev>` pide confirmación (la siguiente línea `sí` lo aplica; cualquier otra lo cancela). `/autonomy set <bandera> <on|off>` se aplica al instante. `auto_verify` se guarda, pero todavía nada lo usa.
+- `/autonomy stop` (freno de emergencia, siempre sin confirmación) apaga `enabled` global, conserva los demás interruptores globales y borra todas las anulaciones de proyecto en un solo paso; cancela un preset pendiente.
+- Auditoría: cada cambio hecho con `/autonomy` (`preset`, `set` y `stop`) escribe una fila `action_kind = 'autonomy_settings'` en `action_audit_log`, con origen, antes y después, en la misma transacción que el cambio. Mostrar el estado no escribe nada.
+- Techo duro: las acciones que exigen `AUTORIZO PELIGRO` (push inicial, publicar ramas, repos públicos, borrar agentes, añadir raíces, borrados irreversibles) no son interruptores, así que ningún perfil ni bandera las automatiza.
+- Límites de tasa que muestra `/autonomy`: `create_project` solo, como máximo 5 cada 5 minutos; acciones automáticas, como máximo 6 cada 5 minutos (3 paradas).
+- La barra muestra `AUTO: <perfil>` cuando el proyecto de la sesión seleccionada tiene algún interruptor automático efectivo encendido (el maestro `enabled` solo no cuenta).
+
 ## Herramientas en el chat
 
 - La fila de herramienta muestra el argumento cuando hay metadatos seguros y la duración cuando el motor observó el inicio y el fin. Si faltan los tiempos, no se estima la duración.

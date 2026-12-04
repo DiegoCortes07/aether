@@ -155,6 +155,8 @@ fn left_of(w: &UsageWindow, now_ms: u64) -> Option<u8> {
 pub(super) struct Chat {
     /// Plan mode is on: AETHER may only read.
     pub(super) plan: bool,
+    /// The profile of the autonomy in force for the selected project, when an automatic switch is on (`AUTO: dev`).
+    pub(super) auto: Option<String>,
 }
 
 /// The share left of a quota, in percent, from which the bar names its provider (tui-remodel S2), and under which it
@@ -311,6 +313,10 @@ fn named(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: boo
     } else if edits {
         named.push(Span::raw(" "));
         named.push(theme::pill("EDITA", theme::LAVENDER));
+    }
+    if let Some(profile) = chat.auto.as_deref() {
+        named.push(Span::raw(" "));
+        named.push(theme::pill(format!("AUTO: {profile}"), theme::CYAN));
     }
     if !observer_well {
         let (reading, accent) = signal.reading();

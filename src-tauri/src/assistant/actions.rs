@@ -676,9 +676,12 @@ impl Registry {
 
     /// The switches that govern `plan`: a start follows the autonomy of the folder it starts in (its own project's, if it
     /// has one, never above the global master switch); every other plan keeps the global ones. Unreadable means all off.
+    /// The folder is looked up by where it really is, so another spelling of it (a trailing dot, a short name, a link)
+    /// cannot step around a strict project.
     fn settings_for(plan: &Plan, memory: &Memory, global: AutonomySettings) -> AutonomySettings {
         let Plan::Spawn { cwd, .. } = plan else { return global };
-        match memory.autonomy_override_for(cwd) {
+        let Ok(real) = crate::aether::workspace::real_path(std::path::Path::new(cwd)) else { return AutonomySettings::default() };
+        match memory.autonomy_override_for(&real.to_string_lossy()) {
             Ok(project) => crate::persistence::autonomy::effective_autonomy_for(global, project.as_ref()),
             Err(_) => AutonomySettings::default(),
         }

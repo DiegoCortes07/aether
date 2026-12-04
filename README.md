@@ -147,7 +147,7 @@ Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:743
 
 AETHER recibe un resumen de contexto de hasta 9 000 caracteres, con hasta 5 000 para el árbol, y hasta 16 000 caracteres de evidencia en el primer turno. Puede realizar hasta 20 pasos por turno y 6 llamadas por paso.
 
-Las confirmaciones sí/no se evalúan en Rust; las acciones críticas requieren `AUTORIZO PELIGRO`. Se bloquean rutas de credenciales como `.env`, `.git-credentials` y claves SSH, y las acciones se registran en `action_audit_log` en SQLite. Las microediciones están desactivadas por defecto y se controlan con `/edits on|off`. Existen otros interruptores granulares de autonomía en los valores predeterminados de SQLite, todos desactivados, sin control en la TUI por ahora.
+Las confirmaciones sí/no se evalúan en Rust; las acciones críticas requieren `AUTORIZO PELIGRO`. Se bloquean rutas de credenciales como `.env`, `.git-credentials` y claves SSH, y las acciones se registran en `action_audit_log` en SQLite. Las microediciones están desactivadas por defecto y se controlan con `/edits on|off`. La autonomía granular (`enabled`, `auto_spawn`, `auto_kill`, `auto_create`, `edits`, `auto_verify`) está desactivada por defecto y se controla desde la TUI con `/autonomy`: estado, presets `strict`/`dev` con confirmación, interruptores sueltos, anulaciones por proyecto y `/autonomy stop` como freno de emergencia; la barra muestra `AUTO: <perfil>` cuando algo automático está encendido. Las acciones con `AUTORIZO PELIGRO` nunca son automáticas.
 
 ## Compilación y utilidades
 
