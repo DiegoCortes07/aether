@@ -29,7 +29,7 @@ impl Aether {
     /// typed by the user, so the card is the plain one: a «sí» saves it, with no `AUTORIZO PELIGRO` phrase (that one guards
     /// against the model widening its own reach). Refused by the gate before any question: nothing is written.
     pub(super) fn add_root_typed(&self, call: &Call) -> ToolOutcome {
-        match workspace::root_is_acceptable(&call.text("path")) {
+        match workspace::root_refusal(&call.text("path")) {
             Ok(path) => self.ask_op(Op::AddRoot { path: path.to_string_lossy().into_owned() }, vec![]),
             Err(why) => self.refuse(ADD, &why),
         }

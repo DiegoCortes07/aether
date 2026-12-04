@@ -1,5 +1,6 @@
 use super::*;
 mod latency_tests;
+mod adhoc_folder_tests;
 mod autonomy_scope_tests;
 mod budget_gate_tests;
 mod github_ci_tests;

@@ -70,3 +70,8 @@ only on a terminal and never when `NO_COLOR` is set; piped output is plain text.
 | An environment variable | Windows: `[Environment]::SetEnvironmentVariable("NAME", $null, "User")` in PowerShell. Linux: delete the `export` line from your shell profile and open a new shell |
 | A root you added with `/roots add` | `/roots remove <ruta>` |
 | The first-run note | It is shown once; there is nothing to undo |
+
+## Folders outside Git and broad folders
+
+- `create_project` accepts `"git": false`: it creates the folder and its `README.md` inside a working root, with no `.gitignore` and no `git init`. The confirmation says «sin Git (no se ejecuta git init)». Without it (or with any other value) the project is created with git as before.
+- A whole Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive… folder (or your home, secrets and system folders) is still refused as a root. For the whole broad folders the refusal also proposes `<carpeta>\Aether-Proyectos` as a safe subfolder (`add_root` or `/roots add` with that path); it is text only, nothing is registered until you confirm. Secret, system, network and home refusals give no proposal.

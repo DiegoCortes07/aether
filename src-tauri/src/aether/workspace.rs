@@ -226,24 +226,39 @@ pub(crate) fn real_path(p: &Path) -> Result<PathBuf, String> {
 
 /// Folders that are never a working root. Returns the real path to store.
 pub fn root_is_acceptable(path: &str) -> Result<PathBuf, String> {
+    check_root(path).map_err(|(why, _)| why)
+}
+
+/// `root_is_acceptable` for what the user or the model reads: a refusal of a whole broad folder (Desktop, Documents...)
+/// also proposes `<folder>\Aether-Proyectos` as the safe subfolder. Text only: nothing is registered. Any other refusal is unchanged.
+pub fn root_refusal(path: &str) -> Result<PathBuf, String> {
+    check_root(path).map_err(|(why, broad)| match broad.map(|b| b.join("Aether-Proyectos")).filter(|p| root_is_acceptable(&p.to_string_lossy()).is_ok()) {
+        Some(proposal) => format!("{why}. Puedo registrar {} como raíz segura (una subcarpeta) con un solo paso de confirmación: add_root con esa ruta.", proposal.display()),
+        None => why,
+    })
+}
+
+/// The refusal and, when the folder was refused only for being a whole broad one, that folder.
+fn check_root(path: &str) -> Result<PathBuf, (String, Option<PathBuf>)> {
+    let dry = |why: &str| (why.to_owned(), None);
     let p = Path::new(path.trim());
-    if !p.is_absolute() { return Err("la ruta debe ser absoluta".into()); }
-    if path.trim_start().starts_with("\\\\") || path.trim_start().starts_with("//") { return Err("las rutas de red no se aceptan".into()); }
-    let real = real_path(p)?;
+    if !p.is_absolute() { return Err(dry("la ruta debe ser absoluta")); }
+    if path.trim_start().starts_with("\\\\") || path.trim_start().starts_with("//") { return Err(dry("las rutas de red no se aceptan")); }
+    let real = real_path(p).map_err(|e| (e, None))?;
     let lower = real.to_string_lossy().to_lowercase().replace('/', "\\");
     let bad = ["\\windows", "\\program files", "\\programdata", "\\appdata", "\\$recycle.bin", "\\system volume information"];
-    if real.parent().is_none() || crate::platform_paths::is_unix_system_path(&real) || bad.iter().any(|b| lower.contains(b)) { return Err("esa carpeta es del sistema o una raíz de disco".into()); }
-    if crate::platform_paths::is_aether_data_path(&real) { return Err("esa carpeta guarda los datos de Aether; no puede ser una raíz".into()); }
+    if real.parent().is_none() || crate::platform_paths::is_unix_system_path(&real) || bad.iter().any(|b| lower.contains(b)) { return Err(dry("esa carpeta es del sistema o una raíz de disco")); }
+    if crate::platform_paths::is_aether_data_path(&real) { return Err(dry("esa carpeta guarda los datos de Aether; no puede ser una raíz")); }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).and_then(|h| real_path(Path::new(&h)).ok());
     if let Some(home) = home {
-        if real == home || home.starts_with(&real) { return Err("tu carpeta personal (o una que la contiene) es demasiado amplia como raíz".into()); }
+        if real == home || home.starts_with(&real) { return Err(dry("tu carpeta personal (o una que la contiene) es demasiado amplia como raíz")); }
         if let Ok(rel) = real.strip_prefix(&home) {
             let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).unwrap_or_default();
             const SECRET: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud", ".config", ".claude", ".gemini", ".git", ".password-store"];
-            if SECRET.contains(&first.as_str()) { return Err("esa carpeta guarda configuración o claves; no puede ser una raíz".into()); }
+            if SECRET.contains(&first.as_str()) { return Err(dry("esa carpeta guarda configuración o claves; no puede ser una raíz")); }
             const WHOLE: &[&str] = &["documents", "desktop", "downloads", "pictures", "music", "videos", "contacts", "favorites", "links", "saved games"];
             if rel.components().count() == 1 && (WHOLE.contains(&first.as_str()) || first.starts_with("onedrive")) {
-                return Err("esa carpeta es demasiado amplia como raíz: elige una subcarpeta (por ejemplo Documents\\GitHub)".into());
+                return Err(("esa carpeta es demasiado amplia como raíz: elige una subcarpeta (por ejemplo Documents\\GitHub)".to_owned(), Some(real)));
             }
         }
     }
@@ -259,7 +274,7 @@ pub fn pick_root(roots: &[String], wanted: &str) -> Result<String, String> {
 }
 
 #[derive(Debug)]
-pub struct Created { pub path: PathBuf, pub committed: bool }
+pub struct Created { pub path: PathBuf, pub committed: bool, pub git: bool }
 
 // Pin each pathname component, including the reparse point itself and its target. On Windows,
 // omitting FILE_SHARE_DELETE prevents renaming or replacing it until the operation finishes.
@@ -305,6 +320,11 @@ fn protect_root(root: &Path) -> Result<Vec<std::fs::File>, String> {
 /// On failure Windows retains the created folder rather than unpinning it for an unsafe rollback.
 /// An existing folder is never entered.
 pub fn create_project(runner: &dyn Runner, root: &str, name: &str, description: &str) -> Result<Created, String> {
+    create_project_with(runner, root, name, description, true)
+}
+
+/// `create_project`, or with `git: false` just the folder and its README: no `.gitignore`, no git command.
+pub fn create_project_with(runner: &dyn Runner, root: &str, name: &str, description: &str, git: bool) -> Result<Created, String> {
     use std::io::Write;
     valid_name(name)?;
     let root_path = Path::new(root);
@@ -336,9 +356,10 @@ pub fn create_project(runner: &dyn Runner, root: &str, name: &str, description: 
     let desc: String = description.chars().filter(|c| !c.is_control() || *c == '\n').take(400).collect();
     let readme = if desc.trim().is_empty() { format!("# {name}\n") } else { format!("# {name}\n\n{}\n", desc.trim()) };
     let write_new = |file: &str, text: &str| std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(file)).and_then(|mut f| f.write_all(text.as_bytes()));
-    if write_new("README.md", &readme).is_err() || write_new(".gitignore", ".env\n.env.*\nnode_modules/\ntarget/\n.DS_Store\n*.log\n").is_err() {
+    if write_new("README.md", &readme).is_err() || (git && write_new(".gitignore", ".env\n.env.*\nnode_modules/\ntarget/\n.DS_Store\n*.log\n").is_err()) {
         return Err(undo("no se pudieron escribir los archivos iniciales".into()));
     }
+    if !git { return Ok(Created { path: dir, committed: false, git: false }); }
     let git = |args: &[&str]| runner.run("git", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &dir);
     for step in [&["init", "-b", "main"][..], &["add", "-A"][..]] {
         match git(step) {
@@ -353,7 +374,7 @@ pub fn create_project(runner: &dyn Runner, root: &str, name: &str, description: 
         Ok(_) => false,
         Err(e) => return Err(undo(e)),
     };
-    Ok(Created { path: dir, committed })
+    Ok(Created { path: dir, committed, git: true })
 }
 
 fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect() }

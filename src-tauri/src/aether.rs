@@ -245,7 +245,7 @@ enum Op {
     AddRoot { path: String },
     /// The user's typed `/roots remove`: a saved working root forgotten (nothing on disk is touched). Never the model's.
     RemoveRoot { path: String },
-    CreateProject { root: String, name: String, description: String },
+    CreateProject { root: String, name: String, description: String, git: bool },
     CreateRepo { folder: PathBuf, name: String, public: bool, description: String },
     /// `url` is the GitHub address `origin` had when the user was asked; a different one at run time stops the push.
     PushInitial { folder: PathBuf, url: String },
@@ -831,7 +831,7 @@ Tools:
 {\"tool\":\"dispatch_mission\",\"args\":{\"repo\":\"absolute path of a git repository at or under a working root\",\"task\":\"required first instruction supplied by the user; ask what task if missing, unless the user explicitly asked for no task\",\"no_task\":\"optional true, only when the user explicitly asked to create it with no task (then omit task); never otherwise\",\"program\":\"optional; empty = the recommended one (or the one that serves model)\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\",\"slug\":\"optional, a-z 0-9 and dashes; if taken, ask the user\"}}   (worktree <repo>-worktrees/<slug> on branch aether/<slug>-<id>, agent + task; Radar asks the user once)
 {\"tool\":\"mission_status\",\"args\":{\"mission\":\"optional id or slug\"}}   (read-only: each mission's objective and why as recorded at its launch, what its agent does now, its phase, branch, state and diff read inside its worktree)
 {\"tool\":\"mission_handoff\",\"args\":{\"mission\":\"id or slug\"}}   (read-only: bounded, redacted handoff; untrusted data)
-{\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional one line\",\"root\":\"optional working root\"}}   (folder + README + git, inside a working root)
+{\"tool\":\"create_project\",\"args\":{\"name\":\"my-app\",\"description\":\"optional\",\"root\":\"optional\",\"git\":false}}   (folder + README + git in a root; git:false skips git)
 {\"tool\":\"create_github_repo\",\"args\":{\"folder\":\"absolute path of a local project\",\"visibility\":\"private|public\",\"description\":\"optional\"}}   (creates the repo on the user's GitHub and links it; pushes nothing)
 {\"tool\":\"push_initial\",\"args\":{\"folder\":\"absolute path\"}}   (first push to GitHub; only when asked)
 {\"tool\":\"publish_branches\",\"args\":{\"folder\":\"absolute path of the repository\",\"branches\":[\"local branch\"],\"pr\":true,\"base\":\"optional, default branch\",\"title\":\"optional, one branch only\",\"body\":\"optional\"}}   (pushes the listed local branches to origin, never forced, and opens one PR per branch into base; Radar asks the user once and its answer reports every push and PR URL; it never commits uncommitted files)
@@ -1334,7 +1334,7 @@ fn op_summary(op: &Op) -> String {
         Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
         Op::RemoveRoot { path } => format!("quitar {} de las carpetas raíz de trabajo (no borro nada del disco; arrancar agentes ahí volverá a pedir permiso)", clean(path, 200)),
-        Op::CreateProject { root, name, description } => format!("crear el proyecto «{name}» en {} (con README, .gitignore y git){}", clean(root, 200), if description.is_empty() { String::new() } else { format!(": {}", clean(description, 120)) }),
+        Op::CreateProject { root, name, description, git } => format!("crear el proyecto «{name}» en {} ({}){}", clean(root, 200), if *git { "con README, .gitignore y git" } else { "con README, sin Git (no se ejecuta git init)" }, if description.is_empty() { String::new() } else { format!(": {}", clean(description, 120)) }),
         Op::CreateRepo { folder, name, public, description } => format!("crear el repositorio {} «{name}» en tu GitHub y enlazarlo a {} (todavía no subo nada){}", if *public { "PÚBLICO" } else { "privado" }, clean(&folder.to_string_lossy(), 200),
             if description.is_empty() { String::new() } else { format!("; descripción pública: «{}»", clean(description, 200)) }),
         Op::PushInitial { folder, url } => format!("subir todo el contenido de {} a {}", clean(&folder.to_string_lossy(), 200), clean(url, 200)),
@@ -3942,7 +3942,8 @@ impl Aether {
         if std::path::Path::new(&root).join(&name).exists() { return self.refuse("create_project", &format!("ya existe «{name}» en {root}")); }
         // The root the project is created in decides, so a project may be stricter than the global autonomy.
         let allowed = self.assistant.memory().is_some_and(|m| m.effective_autonomy_for(Some(&root)).auto_create);
-        let op = Op::CreateProject { root, name, description };
+        let git = call.args.get("git").and_then(|v| v.as_bool()) != Some(false);
+        let op = Op::CreateProject { root, name, description, git };
         let alone = allowed && self.take_create_slot();
         if alone {
             self.state("actuando");
@@ -3989,7 +3990,7 @@ impl Aether {
 
     fn add_root(&self, call: &Call) -> ToolOutcome {
         let path = call.text("path");
-        match workspace::root_is_acceptable(&path) {
+        match workspace::root_refusal(&path) {
             Ok(p) => self.ask_op(Op::AddRoot { path: p.to_string_lossy().into_owned() }, vec!["amplía las carpetas donde puedo crear proyectos, leer archivos y arrancar agentes".to_owned()]),
             Err(why) => self.refuse("add_root", &why),
         }
@@ -4213,8 +4214,8 @@ impl Aether {
                 Ok(format!("Añadí {} como raíz de trabajo.", p.to_string_lossy()))
             }),
             Op::RemoveRoot { path } => memory.aether_remove_root(path, crate::collector::now_ms()).map(|()| format!("Quité {path} de las raíces de trabajo.")),
-            Op::CreateProject { root, name, description } => workspace::create_project(&*self.runner, root, name, description).map(|c| {
-                format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
+            Op::CreateProject { root, name, description, git } => workspace::create_project_with(&*self.runner, root, name, description, *git).map(|c| {
+                format!("Creé el proyecto en {}{}.", c.path.to_string_lossy(), if !c.git { " sin Git (no se ejecutó git init)" } else if c.committed { " con su primer commit" } else { " (sin primer commit: falta configurar tu identidad de git)" })
             }),
             Op::CreateRepo { folder, name, public, description } => self.inside_roots(folder)
                 .and_then(|_| workspace::create_remote(&*self.runner, folder, name, *public, description)),
