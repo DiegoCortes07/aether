@@ -924,3 +924,25 @@ mod folder_tests;
 // The same against directory junctions and other spellings of a path.
 #[cfg(windows)] // junctions through `cmd` and 8.3 short names
 mod folder_spelling_tests;
+
+#[test]
+fn a_projects_own_autonomy_decides_whether_a_start_there_runs_alone() {
+    use crate::persistence::autonomy::{Preset, Scope};
+    let w = world();
+    let reg = Registry::new();
+    let mem = memory();
+    let project = dir();
+    w.sessions.lock().unwrap().push(session_in("mine", &project));
+    let spawn = |settings: AutonomySettings| reg.issue_with(&raw("term_spawn", &project, "claude"), &w, &[project.clone()], &AutoContext { settings, memory: Some(&mem), only_sessions: None, waiting: &[], roots: &[], launch_folders: &[], confirm_only: false }, NOW).unwrap();
+    // A strict override beneath a global that would start alone: the user is asked.
+    mem.set_autonomy(&Scope::Project(project.clone()), Preset::Strict.flags(), "test", 1).unwrap();
+    assert!(matches!(spawn(all_on()), Issued::Pending(_)));
+    assert!(w.log().is_empty(), "asking starts nothing");
+    // A dev override does not beat a global master switch that is off.
+    mem.set_autonomy(&Scope::Project(project.clone()), Preset::Dev.flags(), "test", 2).unwrap();
+    assert!(matches!(spawn(AutonomySettings { enabled: false, ..all_on() }), Issued::Pending(_)));
+    assert!(w.log().is_empty());
+    // With the master switch on, the dev override starts it alone even though the global switches are off.
+    assert!(matches!(spawn(AutonomySettings { enabled: true, ..Default::default() }), Issued::Auto(_)));
+    let _ = std::fs::remove_dir_all(project);
+}

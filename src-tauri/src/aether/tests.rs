@@ -1,5 +1,6 @@
 use super::*;
 mod latency_tests;
+mod autonomy_scope_tests;
 mod project_answers_tests;
 mod web_research_tests;
 mod web_research_intent_tests;

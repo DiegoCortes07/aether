@@ -554,8 +554,9 @@ impl Aether {
         let task = if brief.is_none() { with_finish(task) } else { task };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
+        // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
-            let s = m.settings().effective(); s.auto_spawn && s.auto_message
+            let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
         });
         let routine = call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))

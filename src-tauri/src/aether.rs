@@ -3849,8 +3849,10 @@ impl Aether {
         if let Danger::Deny(why) = policy::danger(&description) { return self.refuse("create_project", &format!("Bloqueado por seguridad: {why}")); }
         let root = match workspace::pick_root(&self.roots(), &call.text("root")) { Ok(r) => r, Err(why) => return self.refuse("create_project", &why) };
         if std::path::Path::new(&root).join(&name).exists() { return self.refuse("create_project", &format!("ya existe «{name}» en {root}")); }
+        // The root the project is created in decides, so a project may be stricter than the global autonomy.
+        let allowed = self.assistant.memory().is_some_and(|m| m.effective_autonomy_for(Some(&root)).auto_create);
         let op = Op::CreateProject { root, name, description };
-        let alone = self.assistant.memory().is_some_and(|m| m.settings().effective().auto_create) && self.take_create_slot();
+        let alone = allowed && self.take_create_slot();
         if alone {
             self.state("actuando");
             return match self.run_op(&op, false) {

@@ -617,7 +617,8 @@ impl Registry {
         // Level 3: some kinds may run without a click, when the user switched them on, the audit log can
         // take the entry first, and the automatic actions of the last few minutes are not already many.
         if let Some(memory) = auto.memory {
-            if !auto.confirm_only && !ask_first && self.auto_eligible(&plan, &danger, &auto.settings) && Self::within(&plan, auto.only_sessions, auto.waiting) && self.take_auto_slot(matches!(plan, Plan::Kill { .. }), now) {
+            let settings = Self::settings_for(&plan, memory, auto.settings);
+            if !auto.confirm_only && !ask_first && self.auto_eligible(&plan, &danger, &settings) && Self::within(&plan, auto.only_sessions, auto.waiting) && self.take_auto_slot(matches!(plan, Plan::Kill { .. }), now) {
                 let record = entry(&proposal, &audit_target, now, false, "pending");
                 if memory.audit_insert(&record).is_ok() {
                     let result = run(&plan, term, auto.waiting, echo::Pace::of_run());
@@ -670,6 +671,16 @@ impl Registry {
         match plan {
             Plan::Write { owner, .. } => only.contains(&owner.session_id),
             Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
+        }
+    }
+
+    /// The switches that govern `plan`: a start follows the autonomy of the folder it starts in (its own project's, if it
+    /// has one, never above the global master switch); every other plan keeps the global ones. Unreadable means all off.
+    fn settings_for(plan: &Plan, memory: &Memory, global: AutonomySettings) -> AutonomySettings {
+        let Plan::Spawn { cwd, .. } = plan else { return global };
+        match memory.autonomy_override_for(cwd) {
+            Ok(project) => crate::persistence::autonomy::effective_autonomy_for(global, project.as_ref()),
+            Err(_) => AutonomySettings::default(),
         }
     }
 
