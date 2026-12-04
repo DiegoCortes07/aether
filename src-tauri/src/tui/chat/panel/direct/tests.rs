@@ -422,3 +422,17 @@ fn the_card_of_a_real_question_offers_its_keys_and_y_answers_it_exactly_as_typin
     assert!(matches!(r.last(), Entry::Aether { text, .. } if text == "Cancelado. No hice nada."));
     assert_eq!(r.audit("term_kill"), ["rejected"]);
 }
+
+#[test]
+fn prs_without_a_selected_project_says_so_and_with_a_plain_folder_answers_without_the_model() {
+    let mut r = rig();
+    r.run("prs");
+    assert!(matches!(r.last(), Entry::Error(why) if why.starts_with("Sin proyecto seleccionado") && why.ends_with("Uso: /prs")), "{:?}", r.last());
+    assert_eq!(r.calls(), 0);
+    // A project that is no repository with a GitHub origin: answered by the client itself, gh never runs, no model call.
+    r.run_scoped("prs", Some("t-a1"));
+    let (title, body) = output(&r.last());
+    assert_eq!(title, "Pull requests");
+    assert!(body == "offline: consulta no disponible" || body.contains("no tiene un remoto de GitHub"), "{body}");
+    assert_eq!(r.calls(), 0);
+}

@@ -34,7 +34,7 @@ mod work;
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations in `work`, `mission`, `deliver`, and `resolve`. Those operations exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 30] = [
+const TOOLS: [&str; 31] = [
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
     "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
     // tui-remodel S4 (`/hide`, `/unhide`, `/hidden`): the model's own tools, with their own audit; a view flag, never asked.
@@ -43,6 +43,8 @@ const TOOLS: [&str; 30] = [
     work::FOLDERS, work::FORGET_FOLDER,
     // `/roots`: the list, the model's `add_root` as a typed command, and the typed-only removal.
     roots::LIST, roots::ADD, roots::REMOVE,
+    // `/prs`: the model's read-only `pr_status` (C5), through the same client, cache and offline rules.
+    super::github_ci::PR_TOOL,
     deliver::DELIVER, super::resolve::TOOL, super::resolve::STATUS, super::resolve::STOP, super::resolve::PROMPT,
 ];
 /// Characters a read tool may answer with (the model's per-result budget is about the same).

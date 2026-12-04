@@ -12,6 +12,9 @@ pub(super) const NO_FOLDER: &str = "no sé en qué carpeta iniciarlo: escribe un
 /// `/project` with no folder typed and no radar row whose folder is known.
 pub(super) const NO_PROJECT: &str = "no sé de qué proyecto: escribe su carpeta o selecciona en el radar una sesión de ese proyecto";
 
+/// `/prs` with no radar row whose folder is known.
+const NO_PRS_PROJECT: &str = "sin proyecto seleccionado: selecciona en el radar una sesión del proyecto cuyos PRs quieres ver";
+
 /// Runs `command`; `session` is the radar row selected when it was typed and `profile` the run's default Gentle Shell
 /// profile (`/profile`). `Err` is one refusal sentence with the usage. A write that now waits for the user's yes returns
 /// nothing more: its card and its question already went out as events.
@@ -43,6 +46,10 @@ pub(super) fn run(engine: &dyn Engine, command: Direct, session: Option<String>,
         }
         Direct::Project { folder: None } => {
             let folder = row_folder().ok_or_else(|| refusal(NO_PROJECT, name))?;
+            (command, Some(folder))
+        }
+        Direct::Prs => {
+            let folder = row_folder().ok_or_else(|| refusal(NO_PRS_PROJECT, name))?;
             (command, Some(folder))
         }
         Direct::Worktrees { repo: None } | Direct::Memory { .. } => {

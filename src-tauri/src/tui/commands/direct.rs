@@ -79,6 +79,8 @@ pub(crate) enum Direct {
     Roots,
     AddRoot { path: String },
     RemoveRoot { path: String },
+    /// C5 `/prs`: the open PRs of the radar's selected project with a CI traffic light (the read-only `pr_status` tool).
+    Prs,
 }
 
 /// What `/approve`, `/deny` and `/interrupt` press, by intent.
@@ -213,6 +215,7 @@ impl Direct {
             "alerts" => arg.trim().is_empty().then_some(Direct::Alerts),
             "worktrees" => optional_folder(arg).map(|repo| Direct::Worktrees { repo }),
             "project" => optional_folder(arg).map(|folder| Direct::Project { folder }),
+            "prs" => arg.trim().is_empty().then_some(Direct::Prs),
             "memory" => Some(Direct::Memory { query: rest(arg) }),
             "profile" => if arg.trim().is_empty() { Some(Direct::Profile { name: None }) } else { only_word(arg).map(|name| Direct::Profile { name: Some(name) }) },
             // The folder is the whole rest of the line (a path may hold blanks), quotes and a leading `@` dropped.
@@ -324,6 +327,7 @@ impl Direct {
             Direct::Profile { .. } => "profile",
             Direct::Folders | Direct::ForgetFolder { .. } => "folders",
             Direct::Roots | Direct::AddRoot { .. } | Direct::RemoveRoot { .. } => "roots",
+            Direct::Prs => "prs",
         }
     }
 
@@ -352,6 +356,7 @@ impl Direct {
             Direct::Profile { name } => ("gentle_profiles", match name { Some(name) => json!({ "name": name }), None => json!({}) }),
             Direct::Folders => ("launch_folders", json!({})),
             Direct::ForgetFolder { folder } => ("forget_launch_folder", json!({ "folder": folder })),
+            Direct::Prs => ("pr_status", json!({ "folder": folder? })),
             Direct::Roots => ("list_roots", json!({})),
             Direct::AddRoot { path } => ("add_root", json!({ "path": path })),
             Direct::RemoveRoot { path } => ("remove_root", json!({ "path": path })),
@@ -418,6 +423,7 @@ impl Direct {
             Direct::Hidden => Ok(hidden_text(&value)),
             Direct::Folders | Direct::ForgetFolder { .. } => Ok(folders_text(&value)),
             Direct::Roots => Ok(roots_text(&value)),
+            Direct::Prs => Ok(prs_text(&value)),
             _ => Ok((format!("/{}", self.name()), answer.trim().to_owned())),
         }
     }
@@ -523,6 +529,41 @@ fn roots_text(value: &Value) -> (String, String) {
     }
     lines.push("/roots add <ruta> añade una raíz y /roots remove <ruta> quita una guardada; las dos piden confirmación.".into());
     (format!("Raíces de trabajo ({})", rows.len()), lines.join("\n"))
+}
+
+/// Pull requests listed at once; the client already bounds its own answer.
+const PRS_SHOWN: usize = 20;
+
+/// `/prs`: one line per PR with its CI light and what GitHub says of the review, the failing checks under it. verde: every
+/// check passed; rojo: any failed; pendiente: any still running, or none reported (no checks is never green). What GitHub
+/// wrote (titles, branches, check names) arrives redacted and is bounded again here. Any state but `available` (offline, no
+/// GitHub origin, gh signed out) is the client's own sentence.
+fn prs_text(value: &Value) -> (String, String) {
+    if value["state"] != "available" {
+        return ("Pull requests".into(), value["message"].as_str().map(|m| text(m, 300)).unwrap_or_else(|| "sin datos".into()));
+    }
+    let prs = value["prs"].as_array().cloned().unwrap_or_default();
+    let total = value["count"].as_u64().unwrap_or(prs.len() as u64) as usize;
+    if prs.is_empty() { return ("Pull requests abiertos (0)".into(), "No hay PRs abiertos en este proyecto.".into()); }
+    let mut lines = Vec::new();
+    for p in prs.iter().take(PRS_SHOWN) {
+        let count = |key: &str| p["checks"][key].as_u64().unwrap_or(0);
+        let (fail, pending, pass) = (count("fail"), count("pending"), count("pass"));
+        let (light, detail) = if fail > 0 { ("rojo", format!("{fail} fallan")) }
+            else if pending > 0 { ("pendiente", format!("{pending} pendientes")) }
+            else if pass == 0 { ("pendiente", "sin checks".to_owned()) }
+            else { ("verde", format!("{pass} checks ok")) };
+        let review = match field(p, "reviewDecision").as_str() {
+            "APPROVED" => "aprobado", "CHANGES_REQUESTED" => "cambios solicitados", "REVIEW_REQUIRED" => "revisión pendiente", _ => "sin decisión de revisión",
+        };
+        lines.push(format!("[{light}] #{} {} · {review} · {detail} · {}", p["number"], text(&field(p, "head"), 60), text(&field(p, "title"), 80)));
+        let names: Vec<String> = p["checks"]["failing"].as_array().into_iter().flatten().map(|c| text(c["name"].as_str().unwrap_or("?"), 60)).collect();
+        if !names.is_empty() { lines.push(format!("    fallan: {}", names.join(", "))); }
+    }
+    let shown = prs.len().min(PRS_SHOWN);
+    if total > shown { lines.push(format!("… y {} más", total - shown)); }
+    (format!("Pull requests abiertos ({total})"), lines.join("
+"))
 }
 
 /// `/worktrees`: the missions' worktrees of this run and, for a repository, what git lists there. A discarded mission
