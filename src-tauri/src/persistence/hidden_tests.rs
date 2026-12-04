@@ -241,3 +241,27 @@ fn the_project_level_receipt_used_by_the_verify_gate_ignores_the_hidden_flag() {
     m.hide_agent("gone", 5).unwrap();
     assert!(m.verify_receipt_last_for_project("p").unwrap().is_some());
 }
+
+fn token_event(session: &str, ts: u64) -> AgentEvent {
+    let mut e = ev(session, ts, Kind::ModelCall);
+    e.tokens = Some(crate::model::Tokens { input: Some(10), output: Some(2), cached: Some(0) });
+    e
+}
+
+#[test]
+fn deleting_an_agent_forgets_its_usage_rows_written_or_buffered_and_clear_keeps_the_rest() {
+    let m = Memory::open_in_memory().unwrap();
+    for s in ["gone", "kept"] {
+        m.observe(&token_event(s, 1_000));
+        m.observe(&ev(s, 2_000, Kind::TurnEnd));
+    }
+    assert_eq!((rows(&m, "usage_ledger", "gone"), rows(&m, "usage_ledger", "kept")), (1, 1));
+    m.observe(&token_event("gone", 3_000));
+    assert_eq!(m.usage_buffered(), 1);
+    m.delete_agent("gone", 4_000).unwrap();
+    assert_eq!(m.usage_buffered(), 0, "buffered rows of the session go too");
+    m.observe(&ev("kept", 5_000, Kind::TurnEnd));
+    assert_eq!((rows(&m, "usage_ledger", "gone"), rows(&m, "usage_ledger", "kept")), (0, 1));
+    m.clear().unwrap();
+    assert_eq!(rows(&m, "usage_ledger", "kept"), 1, "a memory reset keeps the accounting");
+}

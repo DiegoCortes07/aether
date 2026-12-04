@@ -54,3 +54,10 @@ impl Memory {
         })).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 }
+
+/// `(mission_id, worktree)` of every recorded mission, newest first: the cheap read for resolving a folder to a mission
+/// (no objective or why text). An unreadable store is no rows.
+pub(super) fn mission_trees(conn: &Connection) -> Vec<(String, String)> {
+    let Ok(mut stmt) = conn.prepare("SELECT mission_id, worktree FROM aether_mission_briefs ORDER BY created_at DESC, mission_id DESC LIMIT ?1") else { return Vec::new() };
+    stmt.query_map(params![MAX_MISSIONS as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+}

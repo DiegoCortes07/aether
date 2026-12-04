@@ -152,20 +152,25 @@ impl Memory {
         Ok(removed > 0)
     }
 
-    /// Forgets what Radar stored about `session_id` and keeps it hidden. Files of other tools and processes are never touched.
+    /// Forgets what Radar stored about `session_id` (records, digests, receipts and its usage-ledger rows, written or still buffered; the deletes share one transaction) and keeps it hidden. Files of other tools and processes are never touched.
     pub fn delete_agent(&self, session_id: &str, now: u64) -> Result<DeleteReport, String> {
         let id = valid(session_id)?;
         // Flag first: from here a late event no longer re-creates the record.
         self.flag(id, now, true)?;
         self.acc.lock().unwrap().remove(id);
         self.pending.lock().unwrap().remove(id);
-        let conn = self.conn.lock().unwrap();
-        let gone = |sql: &str| conn.execute(sql, [id]).map_err(|e| e.to_string());
-        Ok(DeleteReport {
+        self.usage_forget_buffered(id);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let gone = |sql: &str| tx.execute(sql, [id]).map_err(|e| e.to_string());
+        let report = DeleteReport {
             records: gone("DELETE FROM session_records WHERE session_id = ?1")?,
             digests: gone("DELETE FROM agent_digest WHERE session_id = ?1")?,
             receipts: gone("DELETE FROM verify_receipts WHERE session_id = ?1")?,
-        })
+        };
+        gone("DELETE FROM usage_ledger WHERE session_id = ?1")?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(report)
     }
 
     /// Every hidden or deleted agent, oldest flag first.

@@ -414,6 +414,8 @@ pub struct Memory {
     /// Session writes that failed (status, closed_at, ts), retried at the next flush point; at most one per tracked session.
     pending: Mutex<HashMap<String, (&'static str, Option<u64>, u64)>>,
     failures: AtomicU64,
+    /// Token rows of agent events waiting for the next flush point (`usage_ledger.rs`).
+    usage: Mutex<usage_ledger::UsageBuf>,
     /// Hidden and deleted sessions (`hidden.rs`); shared with the event store once attached.
     hidden: Mutex<Hidden>,
 }
@@ -459,7 +461,7 @@ impl Memory {
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
-        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), hidden: Mutex::new(Hidden::default()) };
+        let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), usage: Mutex::new(Default::default()), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
         this.attach_hidden(&own);
@@ -470,8 +472,8 @@ impl Memory {
     pub fn observe(&self, e: &AgentEvent) {
         // A deleted agent is forgotten for good: its live events must not rebuild what was removed.
         if self.hidden.lock().unwrap().is_deleted(&e.session_id) { return; }
-        // Token counts go to the usage ledger (idempotent by call identity); a failure is counted and never stops the event path.
-        if !self.usage_from_event(e) { self.failures.fetch_add(1, Ordering::Relaxed); }
+        // Token counts are buffered for the usage ledger (idempotent by call identity); a failure is counted and never stops the event path.
+        let mut usage_ok = self.usage_from_event(e);
         let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {
@@ -529,6 +531,9 @@ impl Memory {
                 Err(_) => { self.failures.fetch_add(1, Ordering::Relaxed); break; }
             }
         }
+        // The same flush points write the buffered token rows, in one transaction.
+        if matches!(e.kind, Kind::TurnEnd | Kind::SessionEnd) { usage_ok &= self.usage_flush(); }
+        if !usage_ok { self.failures.fetch_add(1, Ordering::Relaxed); }
     }
 
     fn flush(&self, id: &str, acc: &Acc, status: &str, closed_at: Option<u64>, now: u64) -> rusqlite::Result<()> {
@@ -1048,7 +1053,9 @@ impl Memory {
 
     /// Wipes derived tool evidence, project/session memory, AETHER turns (the legacy `aether_turns` and every named conversation), the
     /// recorded missions, live counters, and live test runs and notes.
-    /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here.
+    /// The audit log of supervised actions is a record of what the user authorized: it is never wiped here. Neither are
+    /// `usage_ledger` and `budgets`: accounting and the user's caps survive a memory reset (like `api_spend`); one
+    /// agent's rows go only with `delete_agent`.
     pub fn clear(&self) -> Result<(), String> {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();

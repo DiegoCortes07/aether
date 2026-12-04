@@ -153,6 +153,7 @@ fn observing_events_with_tokens_writes_rows_and_reobserving_the_same_ones_adds_n
     let t = m.usage_totals(&LedgerScope::Mission("abc123".into()), 0).unwrap();
     assert_eq!((t.input, t.output, t.cached, t.usd_known, t.unpriced_rows), (30, 5, 4, None, 2));
     m.observe(&call("s1", T0 + 3000, tokens(1, 1, 0)));
+    m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 3500, Kind::TurnEnd));
     assert_eq!(count(&m), 3, "a different call is a new row");
     assert_eq!(m.write_failures(), 0);
 }
@@ -168,6 +169,7 @@ fn the_source_follows_the_agent_or_gentle_shell_and_outside_a_mission_there_is_n
     let mut deepseek = call("s4", T0, tokens(1, 1, 0));
     deepseek.agent = Agent::Deepseek;
     for e in [&shell, &agy, &deepseek] { m.observe(e); }
+    for s in ["s2", "s3", "s4"] { m.observe(&AgentEvent::new(Agent::Opencode, s, T0 + 1, Kind::TurnEnd)); }
     let rows: Vec<(String, Option<String>, Option<String>)> = m.conn.lock().unwrap()
         .prepare("SELECT source, project_key, mission_id FROM usage_ledger ORDER BY session_id").unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect();
@@ -191,4 +193,53 @@ fn a_deleted_agent_writes_no_usage() {
     m.delete_agent("s9", T0).unwrap();
     m.observe(&call("s9", T0, tokens(1, 1, 0)));
     assert_eq!(count(&m), 0);
+}
+
+#[test]
+fn rows_wait_in_memory_until_a_turn_end_and_a_burst_costs_at_most_ceil_n_over_batch_transactions() {
+    use super::usage_ledger::USAGE_BATCH;
+    let m = Memory::open_in_memory().unwrap();
+    m.observe(&call("s1", T0, tokens(1, 1, 0)));
+    assert_eq!((count(&m), m.usage_batches(), m.usage_buffered()), (0, 0, 1), "no database work on the hot path");
+    m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 1, Kind::TurnEnd));
+    assert_eq!((count(&m), m.usage_batches(), m.usage_buffered()), (1, 1, 0));
+    let n = USAGE_BATCH * 2 + 5;
+    for i in 0..n { m.observe(&call("s2", T0 + 10 + i as u64, tokens(1 + i as u64, 1, 0))); }
+    assert_eq!(m.usage_batches() - 1, 2, "full batches write by themselves");
+    assert_eq!(count(&m) as usize, 1 + USAGE_BATCH * 2);
+    m.observe(&AgentEvent::new(Agent::Opencode, "s2", T0 + 5000, Kind::SessionEnd));
+    assert_eq!(m.usage_batches() - 1, n.div_ceil(USAGE_BATCH) as u64);
+    assert_eq!(count(&m) as usize, 1 + n);
+    for i in 0..n { m.observe(&call("s2", T0 + 10 + i as u64, tokens(1 + i as u64, 1, 0))); }
+    m.observe(&AgentEvent::new(Agent::Opencode, "s2", T0 + 5001, Kind::TurnEnd));
+    assert_eq!(count(&m) as usize, 1 + n, "replaying the same events adds no row");
+    assert_eq!(m.write_failures(), 0);
+}
+
+#[test]
+fn a_mission_created_before_the_flush_is_resolved_at_the_flush_and_a_sibling_is_not() {
+    let m = Memory::open_in_memory().unwrap();
+    m.mission_brief_save(&brief("abc123", r"C:\Work\Proj")).unwrap();
+    m.mission_brief_save(&brief("def456", r"C:\Work\Pro")).unwrap();
+    let mut sibling = call("s2", T0, tokens(1, 1, 0));
+    sibling.project = Some(r"C:\Work\Proj2".into());
+    m.observe(&call("s1", T0, tokens(1, 1, 0)));
+    m.observe(&sibling);
+    m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 1, Kind::TurnEnd));
+    let got: Vec<(String, Option<String>)> = m.conn.lock().unwrap()
+        .prepare("SELECT session_id, mission_id FROM usage_ledger ORDER BY session_id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    assert_eq!(got, [("s1".to_owned(), Some("abc123".to_owned())), ("s2".to_owned(), None)]);
+}
+
+#[test]
+fn a_failed_batch_is_counted_kept_and_written_at_the_next_flush_point() {
+    let m = Memory::open_in_memory().unwrap();
+    m.observe(&call("s1", T0, tokens(1, 1, 0)));
+    m.conn.lock().unwrap().execute_batch("ALTER TABLE usage_ledger RENAME TO usage_ledger_off").unwrap();
+    m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 1, Kind::TurnEnd));
+    assert_eq!((m.write_failures(), m.usage_buffered()), (1, 1));
+    m.conn.lock().unwrap().execute_batch("ALTER TABLE usage_ledger_off RENAME TO usage_ledger").unwrap();
+    m.observe(&AgentEvent::new(Agent::Opencode, "s1", T0 + 2, Kind::TurnEnd));
+    assert_eq!((count(&m), m.write_failures(), m.usage_buffered()), (1, 1, 0));
 }
