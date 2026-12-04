@@ -3852,11 +3852,17 @@ one of the two, the interface is «Riel · Órbita»: it is the default, and the
 thread under test, where it starts classic). The Bandeja (`!`) is the same in both.
 
 **The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
-under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 4 of
-air, the chat (80), 1, the right column (28), 1. Wider screens keep the chat at 80 and share what is left on both sides
-of it; from 120 down to 100 the right column goes and the quotas are one line over the chat; the chat is never narrower
-than 60 (it is 60 at 120 columns and 69 at 100). From the bottom: a margin row, the row of key hints, the input box (its
-text rows and two borders: the only box on the screen) and a row of air; the chat takes the rest of its column.
+under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 2 of
+air, the chat (82), 1, the right column (28), 1. The chat is what the screen is for, so it takes every column the rail
+and the right column leave: it starts right after the rail, it is not capped and no air is shared at its sides, and a
+wider screen is a wider chat (102 at 160 columns, 182 at 240). The right column is on screen only where the chat keeps
+80 columns beside it, from 138; from 137 down to 100 it goes and the quotas are one line over the chat, which takes its
+columns (108 at 137, 71 at 100). The chat has more than half the screen at every width and is never narrower than 60.
+From the bottom: a margin row, the row of key hints, the input box (its text rows and two borders: the only box on the
+screen, as wide as the chat) and a row of air; the chat takes the rest of its column.
+
+Until 2026-12-04 the chat was 80 columns at most, centred in what the two columns left (4 of air after the rail, the
+right column from 120), which on a wide screen left it small between two bands of empty night.
 
 The chat and the rail are drawn without borders, but `Panels::aether` and `Panels::radar` are given one cell larger on
 every side than what is drawn, as if they had one. Every hit-test that takes the inside of a panel's block (the chat's
@@ -3933,7 +3939,7 @@ moves; the agents' moons and their motion are T8's.
   the name. A provider without a reading says «sin lectura» there and draws no bar. When that does not fit beside the
   name, it goes on the row under it.
 
-**Under 120 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
+**Under 138 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
 icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
 left out of that line. It is cut from the left when it does not fit.
 
