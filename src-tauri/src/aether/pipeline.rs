@@ -433,7 +433,9 @@ pub fn pause_after_restart(p: &mut MissionPipeline) -> bool {
 }
 
 mod coordinator;
+mod tools;
 pub(in crate::aether) use coordinator::State;
+pub(in crate::aether) use tools::PipelineOp;
 
 #[cfg(test)]
 mod tests;

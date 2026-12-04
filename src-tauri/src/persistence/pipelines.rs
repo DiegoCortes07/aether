@@ -197,6 +197,17 @@ impl Memory {
         ids.iter().filter_map(|id| load_in(&conn, id).transpose()).collect()
     }
 
+    /// The newest finished (completed, failed or cancelled) pipelines, newest first, at most `limit`.
+    pub fn pipelines_finished(&self, limit: usize) -> Result<Vec<MissionPipeline>, String> {
+        let conn = self.conn.lock().map_err(unavailable)?;
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM pipelines WHERE status IN ('completed','failed','cancelled') ORDER BY created_ms DESC, id DESC LIMIT ?1").map_err(unavailable)?;
+            let rows = stmt.query_map([limit as i64], |r| r.get(0)).map_err(unavailable)?;
+            rows.collect::<Result<_, _>>().map_err(unavailable)?
+        };
+        ids.iter().filter_map(|id| load_in(&conn, id).transpose()).collect()
+    }
+
     /// After a restart: every pipeline that was running with a step in flight becomes `paused` (saved and audited).
     /// Nothing is launched or resumed; the caller gets the active pipelines and re-checks `pl::needs_recheck`.
     pub fn pipelines_recover_after_restart(&self, origin: &str, now_ms: u64) -> Result<Vec<MissionPipeline>, String> {

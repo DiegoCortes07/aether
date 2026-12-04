@@ -86,11 +86,14 @@ mod conversation;
 mod direct;
 mod export;
 mod find;
+mod pipelines;
 mod prompt;
 #[cfg(test)]
 mod autonomy_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod pipelines_tests;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -684,6 +687,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "edits" => self.edits_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
             "budget" => self.budget_command(arg, session),
+            "pipelines" => self.pipelines_command(arg),
             "tools" => self.tools_command(arg),
             "diff" if arg.trim().is_empty() && self.engine.as_ref().is_some_and(|e| e.edits_enabled()) => self.pending_diff_command(session),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.
