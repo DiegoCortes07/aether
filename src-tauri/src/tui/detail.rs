@@ -785,6 +785,9 @@ pub(super) struct Nav {
     pub(super) sub: Option<String>,
     /// Rows scrolled: down from the top, except in Mensaje, which counts up from its end (0 is pinned to the newest words).
     pub(super) scroll: usize,
+    /// «Riel · Órbita»: the overview is held on screen as the floating detail (`Win::Overview`), whatever session is
+    /// selected, until `Win::Back` closes it. The classic panel is always on screen and does not read it.
+    pub(super) overview: bool,
 }
 
 /// Rows a wheel notch scrolls in a window of text (the chat's own step).
@@ -798,18 +801,24 @@ impl Nav {
 
     /// Applies `win` to the windows of `model`, drawn in `width`×`height` cells (the inside of the panel); true when what
     /// is drawn changed. Opening a window starts it from its beginning; going back leaves the sheet of a sub-agent for
-    /// its list (the cursor where it was) and any other window for the overview.
+    /// its list (the cursor where it was), any other window for the overview, and a held overview (`Win::Overview`) for
+    /// nothing on screen.
     pub(super) fn apply(&mut self, win: Win, model: &Model, width: usize, height: usize) -> bool {
         let before = self.clone();
         match win {
             Win::Open(pane) => {
                 if self.pane != Some(pane) || self.sub.is_some() {
-                    *self = Nav { pane: Some(pane), ..Nav::default() };
+                    *self = Nav { pane: Some(pane), overview: self.overview, ..Nav::default() };
                 }
             }
+            Win::Overview => *self = Nav { overview: true, ..Nav::default() },
+            // One level back: the sheet of a sub-agent, then its list, then the overview; from a held overview, out.
             Win::Back => {
                 if self.sub.take().is_none() {
-                    (self.pane, self.cursor) = (None, 0);
+                    if self.pane.take().is_none() {
+                        self.overview = false;
+                    }
+                    self.cursor = 0;
                 }
                 self.scroll = 0;
             }

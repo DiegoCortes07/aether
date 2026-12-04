@@ -839,7 +839,7 @@ fn standing_on_a_session_of_the_rail_shows_its_essentials_under_the_rows_and_typ
     b.act(&Action::Pick { line: line_of(&b, "two") + 1, fold: false }, NOW);
     let rail = |rows: &[String]| rows.iter().map(|row| row.chars().take(27).collect::<String>()).collect::<Vec<_>>().join("\n");
     let rows = frame(&b, 140, 44, false);
-    let (_, y) = find(&rows, "o terminal    0 detalle");
+    let (_, y) = find(&rows, "Enter terminal o detalle");
     let (_, rule) = find(&rows, "──────");
     assert!(rule < y && rows[usize::from(rule) + 1..usize::from(y)].iter().any(|row| row.contains('▀') || row.contains('▄')), "the mascot under the rule: {}", rail(&rows));
     let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
@@ -848,7 +848,7 @@ fn standing_on_a_session_of_the_rail_shows_its_essentials_under_the_rows_and_typ
     terminal.draw(|f| render_board_chat(f, &state, None, b.content(), &Picker::default(), None)).unwrap();
     let buf = terminal.backend().buffer();
     let typing: Vec<String> = (0..44).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
-    assert!(!rail(&typing).contains("0 detalle"), "{}", rail(&typing));
+    assert!(!rail(&typing).contains("o detalle"), "{}", rail(&typing));
     drop(_rail);
-    assert!(!frame(&b, 140, 44, false).join("\n").contains("0 detalle"), "the classic radar has its detail panel instead");
+    assert!(!frame(&b, 140, 44, false).join("\n").contains("o detalle"), "the classic radar has its detail panel instead");
 }

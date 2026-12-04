@@ -73,9 +73,10 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
     };
     let Screen::Panels(mut p) = screen else { return Action::None };
     let at = Position::new(event.column, event.row);
-    // «Riel · Órbita» (bandeja-riel-orbita S9): the detail is a sheet that floats over the chat while one of its windows
-    // is open, and takes the click and the wheel before what is under it; closed, it is not there.
-    let sheet = layout::is_rail(&p) && view.content.is_some_and(Content::window_open);
+    // «Riel · Órbita» (bandeja-riel-orbita S9): the detail is a sheet that floats over the chat while `o` holds its
+    // overview or one of its windows is open, and takes the click and the wheel before what is under it; closed, it is
+    // not there.
+    let sheet = layout::is_rail(&p) && view.content.is_some_and(Content::sheet_open);
     if layout::is_rail(&p) && !sheet {
         p.detail = Rect::default();
     }

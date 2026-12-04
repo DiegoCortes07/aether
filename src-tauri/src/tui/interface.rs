@@ -1,11 +1,11 @@
-//! Which interface the board draws (bandeja-riel-orbita S7): the classic one, the default, or «Riel · Órbita». The choice
+//! Which interface the board draws (bandeja-riel-orbita S7): «Riel · Órbita», the default, or the classic one. The choice
 //! is a saved setting, as the planet's ornaments are (`/planet`): `/interfaz riel` and `/interfaz clásica` switch it from
-//! the next frame on and keep it in the settings file (`{"interface": "riel"}`) for the next start. The Bandeja is not
-//! behind it: it opens over both.
+//! the next frame on and keep it in the settings file (`{"interface": "clásica"}`) for the next start; with no choice
+//! saved, the start draws «Riel · Órbita» (`load_saved`). The Bandeja is not behind it: it opens over both.
 //!
 //! The mode is one process-wide value read by everything that draws or hit-tests the board (`screen_of`), so a frame
-//! and the click on it always agree. Under `cfg(test)` it is per test thread and starts classic, so no test sees another
-//! test's choice.
+//! and the click on it always agree. Under `cfg(test)` it is per test thread and starts classic (a test that wants the
+//! rail turns it on, and `load_saved` is what gives the start its default), so no test sees another test's choice.
 
 #[cfg(test)]
 mod tests;
@@ -27,8 +27,11 @@ impl Interface {
     }
 }
 
+/// The interface of a start with no choice saved.
+const DEFAULT: Interface = Interface::Rail;
+
 #[cfg(not(test))]
-static RAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(matches!(DEFAULT, Interface::Rail));
 
 #[cfg(test)]
 thread_local! {
@@ -71,9 +74,10 @@ fn named(word: &str) -> Option<Interface> {
     }
 }
 
-/// At start: the interface the settings file names, classic when it names none or something else.
+/// At start: the interface the settings file names (a saved `clásica` stays classic), «Riel · Órbita» when it names
+/// none or something else.
 pub(super) fn load_saved() {
-    set(super::settings::saved_interface().as_deref().and_then(named).unwrap_or(Interface::Classic));
+    set(super::settings::saved_interface().as_deref().and_then(named).unwrap_or(DEFAULT));
 }
 
 /// `/interfaz` alone says which one is in use; `/interfaz riel` or `/interfaz clásica` switches to it and saves it. A

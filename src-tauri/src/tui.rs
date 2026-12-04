@@ -135,7 +135,7 @@ pub(crate) fn run() -> i32 {
     theme::load_saved();
     // The planet's heart and name, each only when the settings file turns it on (planet-ornaments).
     universe::load_saved();
-    // The interface chosen last time (bandeja-riel-orbita S7): classic unless the settings file says «riel».
+    // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
     interface::load_saved();
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
     if let Ok(root) = root::data_root() {
@@ -354,6 +354,12 @@ impl Content {
         self.session.is_some() && self.nav.pane.is_some()
     }
 
+    /// Whether the floating detail of «Riel · Órbita» is on screen: one of its windows is open, or `o` holds its
+    /// overview, and there is a session to show it for.
+    fn sheet_open(&self) -> bool {
+        self.session.is_some() && (self.nav.pane.is_some() || self.nav.overview)
+    }
+
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
@@ -533,10 +539,17 @@ impl Board {
 
     /// A key or a click for the windows of the detail panel (S2–S4), `size` being the inside of the panel as the last
     /// frame drew it (`detail_size`): opens one, goes back, moves its cursor or scrolls it. True when the screen
-    /// changed. Nothing opens while a project header is selected: there is no session to show.
+    /// changed. Nothing opens while a project header is selected: there is no session to show; going back there lets go
+    /// of the detail «Riel · Órbita» was holding, so it is not back on screen with the next session.
     fn window(&mut self, win: keys::Win, (width, height): (usize, usize)) -> bool {
         let Some(content) = self.content.as_mut() else { return false };
-        let Some(session) = content.session.as_ref() else { return false };
+        let Some(session) = content.session.as_ref() else {
+            if win == keys::Win::Back && self.nav.overview {
+                self.nav = detail::Nav::default();
+                content.nav = self.nav.clone();
+            }
+            return false;
+        };
         if !self.nav.apply(win, session, width, height) {
             return false;
         }
@@ -2400,6 +2413,9 @@ where
                     Action::PasteImage => paste_image_first(&mut state, panel.as_mut()),
                     other => other,
                 };
+                // «Riel · Órbita»: Enter on an agent opens its hosted terminal, by the route `o` takes in the classic
+                // interface (with none to open the chat says so, as it does for `o`); on a project it folds it, as before.
+                let action = if action == Action::Select && interface::rail() && !board.selection.selected_is_header() { Action::OpenTerminal } else { action };
                 // With a terminal attached the input never falls back to the radar (it is not on screen): leaving it
                 // gives the keys back to the terminal (S9).
                 if let (Some(view), Focus::Navigation) = (attached.as_mut(), state.focus) {
@@ -2617,7 +2633,7 @@ where
                     selection = None;
                 }
                 None => {
-                    if let Some(panel) = panel.as_mut() { panel.tell(NO_TERMINAL.into()); }
+                    if let Some(panel) = panel.as_mut() { panel.tell(no_terminal()); }
                 }
             },
             // The raw fallback (`O`): the native full-screen passthrough, which blocks the loop until Ctrl+].
@@ -2628,7 +2644,7 @@ where
                         terminal.clear().map_err(io::Error::other)?;
                         note
                     }
-                    None => NO_TERMINAL.into(),
+                    None => no_terminal(),
                 };
                 if let Some(panel) = panel.as_mut() { panel.tell(note); }
             }
@@ -3072,7 +3088,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
             top += 2;
         }
     }
-    if let (Focus::Navigation, None, false, Some(session)) = (state.focus, state.modal, content.window_open(), content.session.as_ref()) {
+    if let (Focus::Navigation, None, false, Some(session)) = (state.focus, state.modal, content.sheet_open(), content.session.as_ref()) {
         if top < list.y + list.height {
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
@@ -3269,7 +3285,7 @@ fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
         lines.extend(rows.into_iter().map(|row| Line::styled(row, quiet)));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::from(vec![Span::styled("o", Style::new().fg(theme::NEUTRAL)), Span::styled(" terminal    ", Style::new().fg(theme::FAINT)), Span::styled("0", Style::new().fg(theme::NEUTRAL)), Span::styled(" detalle", Style::new().fg(theme::FAINT))]));
+    lines.push(Line::from(vec![Span::styled("Enter", Style::new().fg(theme::NEUTRAL)), Span::styled(" terminal ", Style::new().fg(theme::FAINT)), Span::styled("o", Style::new().fg(theme::NEUTRAL)), Span::styled(" detalle", Style::new().fg(theme::FAINT))]));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -3297,11 +3313,12 @@ fn peek_wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The floating detail of «Riel · Órbita» (bandeja-riel-orbita S9): while one of the detail's windows is open, the
-/// screen steps back (`provider::dim_backdrop`) and the detail panel's own drawing (`detail::render`) fills the sheet
-/// `layout::sheet` gives, the same rect its clicks and its scroll are measured against.
+/// The floating detail of «Riel · Órbita» (bandeja-riel-orbita S9): while `o` holds the detail's overview or one of its
+/// windows is open, the screen steps back (`provider::dim_backdrop`) and the detail panel's own drawing
+/// (`detail::render`: the overview, or the open window) fills the sheet `layout::sheet` gives, the same rect its clicks
+/// and its scroll are measured against. It is the detail of the selected session, so it follows the selection.
 fn render_sheet(frame: &mut Frame, area: Rect, sheet: Rect, content: &Content) {
-    let (true, Some(session)) = (content.window_open(), content.session.as_ref()) else { return };
+    let (true, Some(session)) = (content.sheet_open(), content.session.as_ref()) else { return };
     provider::dim_backdrop(frame.buffer_mut(), area);
     frame.render_widget(ratatui::widgets::Clear, sheet);
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), sheet);
@@ -3449,8 +3466,11 @@ fn open_inbox_item(item: &inbox::Item, board: &mut Board, panel: Option<&mut Pan
     }
 }
 
-/// What the chat says when `o` or `O` finds no hosted terminal selected.
-const NO_TERMINAL: &str = "Selecciona una terminal alojada en Radar para abrirla (o).";
+/// What the chat says when the key that opens a terminal (`o` or `O`; Enter with «Riel · Órbita») finds no hosted
+/// terminal selected.
+fn no_terminal() -> String {
+    format!("Selecciona una terminal alojada en Radar para abrirla ({}).", if interface::rail() { "Enter" } else { "o" })
+}
 
 /// The screen with a hosted terminal attached (terminal-manager S9): the HUD, the view (`Attached::render`: tabs, panes,
 /// status bar) where the radar and the detail were, AETHER beside it, and the input bar, which says the keys go to the
@@ -3792,6 +3812,7 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         None if state.filter_typing() => shortcuts::BAR_FILTRO,
         None if window => shortcuts::BAR_VENTANA,
         None if state.filter_query().is_some() => shortcuts::BAR_FILTRADO,
+        None if interface::rail() => shortcuts::BAR_RIEL,
         None => shortcuts::BAR_RADAR,
     }
 }

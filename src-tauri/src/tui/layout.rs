@@ -231,15 +231,20 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> 
 
 /// From this width «Riel · Órbita» draws its own layout; under it, the classic narrow one (S14).
 pub(crate) const RAIL_FROM: u16 = 100;
-/// From this width the right column (the planet and the quotas) is on screen; under it the quotas are one line over
-/// the chat (S14).
-pub(crate) const RIGHT_FROM: u16 = 120;
 /// The rail's width, inside its margins (S8).
 pub(crate) const RAIL_W: u16 = 24;
 /// The right column's width (S8).
 pub(crate) const RIGHT_W: u16 = 28;
-/// The chat's width at most (S8); the layout never gives it fewer than `CHAT_MIN` (S14).
-pub(crate) const CHAT_MAX: u16 = 80;
+/// Cells at the left of the chat: a margin of 2, the rail and 2 of air.
+const RAIL_SIDE: u16 = 2 + RAIL_W + 2;
+/// Cells at the right of the chat while the right column is on screen: 1 of air, the column and a margin of 1.
+const RIGHT_SIDE: u16 = 1 + RIGHT_W + 1;
+/// The chat's width from which the right column is beside it: the planet and the quotas never leave it narrower.
+pub(crate) const CHAT_BESIDE: u16 = 80;
+/// From this width the right column (the planet and the quotas) is on screen; under it the quotas are one line over
+/// the chat (S14), which keeps their columns.
+pub(crate) const RIGHT_FROM: u16 = RAIL_SIDE + CHAT_BESIDE + RIGHT_SIDE;
+/// The layout never gives the chat fewer columns than this (S14).
 pub(crate) const CHAT_MIN: u16 = 60;
 /// The fewest rows the rail layout is drawn in; under it, the classic one.
 const RAIL_MIN_HEIGHT: u16 = 16;
@@ -254,9 +259,10 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8, S14) for `area`, `None` under `RAIL_FROM` columns or `RAIL_MIN_HEIGHT`
 /// rows. One sheet with no HUD row (`hud` is empty at the top, so `modal_body` starts at the top): left, the rail
-/// (`RAIL_W`); in the centre the chat, `CHAT_MAX` at most and never under `CHAT_MIN`, its input box under it (the only
-/// box on the screen) and a row of quiet hints under that; right, from `RIGHT_FROM`, a column of `RIGHT_W` (the planet
-/// and the quotas), and under it one line over the chat for the quotas instead.
+/// (`RAIL_W`); right, from `RIGHT_FROM`, a column of `RIGHT_W` (the planet and the quotas), and under that width one
+/// line over the chat for the quotas instead; between them the chat, which takes every column they leave (it grows
+/// with the screen and is never under `CHAT_MIN`), its input box under it (the only box on the screen) and a row of
+/// quiet hints under that.
 ///
 /// The chat and the rail are drawn without borders, but `aether` and `radar` are given one cell larger on every side
 /// than what is drawn, as if they had one: every hit-test that takes the inside of the panel's block (the chat's
@@ -269,12 +275,10 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
         return None;
     }
     let right = width >= RIGHT_FROM;
-    // Left margin 2, the rail, 4 of air, the chat, then 1, the right column and 1 (or 1 when there is none).
-    let fixed = 2 + RAIL_W + 4 + if right { 1 + RIGHT_W + 1 } else { 1 };
-    let chat_w = (width - fixed).min(CHAT_MAX);
+    // The chat is every column between the rail's side and the right column's (or the right margin, 1, without one).
+    let chat_x = x + RAIL_SIDE;
+    let chat_w = width - RAIL_SIDE - if right { RIGHT_SIDE } else { 1 };
     debug_assert!(chat_w >= CHAT_MIN, "{width} columns leave the chat {chat_w}");
-    let spare = width - fixed - chat_w;
-    let chat_x = x + 2 + RAIL_W + 4 + spare / 2;
     // From the bottom: a margin row, the hints, the input box (its text rows and two borders), a row of air.
     let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - RAIL_MIN_HEIGHT + 1);
     let hints_y = y + height - 2;

@@ -4999,7 +4999,9 @@ fn attached_terminal_with_idle(snapshot: &[u8], keys: Vec<Event>, panel: Panel, 
     board.sync_hosted(vec![hosted("exact-host-id")], crate::collector::now_ms());
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     let started = std::time::Instant::now();
-    let mut keys: VecDeque<Event> = [vec![press(KeyCode::Char('o'))], keys, vec![scripted_quit()]].concat().into();
+    // The key that opens the selected terminal: `o`, or Enter with «Riel · Órbita».
+    let open = press(if interface::rail() { KeyCode::Enter } else { KeyCode::Char('o') });
+    let mut keys: VecDeque<Event> = [vec![open.clone()], keys, vec![scripted_quit()]].concat().into();
     let mut last_key = started;
     let mut quiet = 0;
     let source = |wait: Duration| -> io::Result<Option<Event>> {
@@ -5011,7 +5013,7 @@ fn attached_terminal_with_idle(snapshot: &[u8], keys: Vec<Event>, panel: Panel, 
         // The first key is `o`; the others wait until the snapshot is on the pane's screen, and each for a few quiet
         // moments after the one before. The client hands the snapshot to the pane before the attach's reply, and the
         // worker lists again (its alive check) only after that reply: a second `list` proves the snapshot is there.
-        let first = keys.front() == Some(&press(KeyCode::Char('o')));
+        let first = keys.front() == Some(&open);
         quiet += 1;
         if (first || host.count("list") >= 2) && quiet > 4 {
             if keys.front() == Some(&scripted_quit()) && last_key.elapsed() < idle_before_quit {
@@ -6806,11 +6808,12 @@ fn the_peek_wraps_between_words_and_cuts_only_a_word_longer_than_its_row() {
     assert_eq!(peek_wrap("a abcdefghij", 4), ["a", "abcd", "efgh", "ij"]);
 }
 
-/// bandeja-riel-orbita S11: «Terminal: pantalla completa con una fila de pestañas». With «Riel · Órbita», `o` on a
-/// hosted terminal opens it over the whole screen: no HUD row and no input under it, one row of tabs (with the way back
-/// at its right), the child's screen under it with no border, and the host terminal sized to all of it.
+/// bandeja-riel-orbita S11: «Terminal: pantalla completa con una fila de pestañas». With «Riel · Órbita», Enter on a
+/// hosted terminal (`attached_run` presses it there) opens it over the whole screen: no HUD row and no input under it,
+/// one row of tabs (with the way back at its right), the child's screen under it with no border, and the host terminal
+/// sized to all of it.
 #[test]
-fn with_the_rail_o_opens_the_hosted_terminal_full_screen_under_one_row_of_tabs() {
+fn with_the_rail_enter_opens_the_hosted_terminal_full_screen_under_one_row_of_tabs() {
     interface::set(interface::Interface::Rail);
     let (frame, host) = attached_run(vec![]);
     interface::set(interface::Interface::Classic);
@@ -6936,4 +6939,78 @@ fn with_the_rail_a_return_after_ten_minutes_tells_what_happened_and_the_classic_
         let frame = screen(&terminal);
         assert_eq!(frame.contains("Mientras no estabas") && frame.contains("web se detuvo con un error"), told, "{chosen:?}: {frame}");
     }
+}
+
+/// The cells of the floating detail of a 140×44 «Riel · Órbita» frame, as rows of text.
+fn sheet_of(frame: &str) -> Vec<String> {
+    let sheet = layout::sheet(Rect::new(0, 0, 140, 44));
+    frame.lines().skip(usize::from(sheet.y)).take(usize::from(sheet.height)).map(|row| row.chars().skip(usize::from(sheet.x)).take(usize::from(sheet.width)).collect()).collect()
+}
+
+/// The last frame of the loop over `keys` with «Riel · Órbita» at 140×44, the sample fleet mirrored.
+fn rail_run(keys: Vec<Event>) -> String {
+    interface::set(interface::Interface::Rail);
+    let (_, frame) = run_with_fleet_at(140, 44, keys);
+    interface::set(interface::Interface::Classic);
+    frame
+}
+
+/// With «Riel · Órbita», `o` and `O` (with or without Shift) open the detail of the selected agent as the floating
+/// sheet, on its overview: the header and the four windows. It follows the selection, a number opens one of its windows,
+/// Esc goes back to the overview and then closes it; `o` attaches no terminal.
+#[test]
+fn with_the_rail_o_in_either_case_opens_the_detail_overview_which_follows_the_selection_and_esc_closes() {
+    let closed = rail_run(vec![]);
+    assert!(!closed.contains("╭ Detalle"), "not on screen until asked: {closed}");
+    let shifted = |c: char| Event::Key(key(KeyCode::Char(c), KeyModifiers::SHIFT, KeyEventKind::Press));
+    let open = rail_run(vec![press(KeyCode::Char('o'))]);
+    for same in [press(KeyCode::Char('O')), shifted('O'), shifted('o')] {
+        assert_eq!(rail_run(vec![same.clone()]), open, "{same:?}");
+    }
+    let sheet = sheet_of(&open);
+    assert!(sheet[0].starts_with("╭ Detalle ─") && !sheet[0].contains("Esc"), "the overview, in its box: {open}");
+    assert!(sheet.iter().any(|row| row.contains(" 1  Subagentes ─")) && sheet.iter().any(|row| row.contains(" 4  Mensaje")), "{open}");
+    assert!(sheet.iter().any(|row| row.contains("claude-opus-5-5")), "the selected agent's header: {open}");
+    assert!(!open.contains("snapshot") && !open.contains("Selecciona una terminal"), "no terminal was asked for: {open}");
+    // A number opens a window of it; Esc returns to the overview, and Esc again closes the detail.
+    let window = rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Char('4'))]);
+    assert!(sheet_of(&window)[0].starts_with("╭ Detalle › Mensaje ─"), "{window}");
+    assert_eq!(rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Char('4')), press(KeyCode::Esc)]), open, "Esc on a window: the overview");
+    assert_eq!(rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Esc)]), closed, "Esc on the overview closes it");
+    assert_eq!(rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Char('4')), press(KeyCode::Char('o'))]), open, "`o` on a window: the overview");
+    // The selection still moves under it: on the project there is no agent to show, and back on the agent it is its
+    // detail again; Esc on the project lets go of it.
+    let away = rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Up)]);
+    assert!(!away.contains("╭ Detalle"), "a project has no detail: {away}");
+    assert_eq!(rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Up), press(KeyCode::Down)]), open, "the detail follows the selection");
+    assert_eq!(rail_run(vec![press(KeyCode::Char('o')), press(KeyCode::Up), press(KeyCode::Esc), press(KeyCode::Down)]), closed, "Esc on the project closed it");
+}
+
+/// With «Riel · Órbita», Enter on a project still folds it (and unfolds it): only on an agent is it the terminal's
+/// key, and there, with no hosted terminal selected, the chat says which key opens one.
+#[test]
+fn with_the_rail_enter_on_a_project_still_folds_it_and_on_an_agent_asks_for_its_terminal() {
+    let rail = |keys: Vec<Event>| rail_run(keys).lines().map(|row| row.chars().take(27).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let open = rail(vec![press(KeyCode::Up)]);
+    let folded = rail(vec![press(KeyCode::Up), press(KeyCode::Enter)]);
+    assert_ne!(folded, open, "Enter folded the project: {folded}");
+    assert_eq!(rail(vec![press(KeyCode::Up), press(KeyCode::Enter), press(KeyCode::Enter)]), open, "and Enter again unfolds it");
+    assert_eq!(no_terminal(), "Selecciona una terminal alojada en Radar para abrirla (o).");
+    interface::set(interface::Interface::Rail);
+    let note = no_terminal();
+    interface::set(interface::Interface::Classic);
+    assert_eq!(note, "Selecciona una terminal alojada en Radar para abrirla (Enter).");
+}
+
+/// With «Riel · Órbita», Enter with no hosted terminal selected says so in the chat, naming Enter, and opens nothing.
+#[test]
+fn with_the_rail_enter_without_a_hosted_terminal_says_so() {
+    interface::set(interface::Interface::Rail);
+    let script = vec![Some(press(KeyCode::Enter)), None, Some(scripted_quit())];
+    let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    let result = run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(Panel::no_session()), || {}, || {});
+    interface::set(interface::Interface::Classic);
+    result.unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("Selecciona una terminal alojada") && frame.contains("(Enter)"), "{frame}");
 }

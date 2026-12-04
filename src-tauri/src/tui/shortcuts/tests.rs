@@ -95,6 +95,8 @@ fn every_hint_of_every_key_bar_is_a_row_of_the_table() {
     let words = |bar: &[Hint]| bar.iter().map(|h| format!("{} {}", h.cap, h.word)).collect::<Vec<_>>();
     assert_eq!(words(BAR_ENTRADA), ["Enter envía", "Esc radar", "F1 ayuda"]);
     assert_eq!(words(BAR_RADAR), ["i escribir", "o abrir", "n nueva", "d quitar", "f filtrar", "? ayuda", "q salir"]);
+    // «Riel · Órbita»: Enter is the terminal of the selected agent and `o` its detail.
+    assert_eq!(words(BAR_RIEL), ["i escribir", "Enter terminal", "o detalle", "n nueva", "d quitar", "f filtrar", "? ayuda", "q salir"]);
     assert!(words(BAR_TERMINAL).contains(&"Ctrl+] volver".to_owned()));
 }
 
