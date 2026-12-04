@@ -257,8 +257,19 @@ fn on_linux_and_other_systems_the_roots_are_exactly_the_xdg_ones() {
 }
 
 #[test]
-fn the_macos_system_directories_are_these_six() {
-    assert_eq!(MACOS_SYSTEM_DIRS, ["System", "Library", "private", "Applications", "Volumes", "cores"]);
+fn the_macos_system_directories_are_these_four_plus_the_system_part_of_private() {
+    assert_eq!(MACOS_SYSTEM_DIRS, ["System", "Library", "Applications", "cores"]);
+}
+
+#[test]
+fn private_is_refused_only_where_the_system_lives_and_temp_folders_and_external_disks_stay_usable() {
+    for refused in ["/private", "/private/etc", "/private/etc/hosts", "/Private/ETC", "/private/var", "/private/var/db/x", "/private/var/root"] {
+        assert!(system_dir_path(Path::new(refused)), "{refused}");
+    }
+    // /tmp and the per-user temp folders are /private/tmp and /private/var/folders on macOS; external disks mount in /Volumes.
+    for fine in ["/private/tmp/proj", "/private/var/folders/ab/T/proj", "/Volumes/Disk/proj", "/volumes/x"] {
+        assert!(!system_dir_path(Path::new(fine)), "{fine}");
+    }
 }
 
 #[test]
@@ -268,7 +279,7 @@ fn each_macos_system_directory_is_refused_as_a_root_and_for_everything_under_it(
             assert!(system_dir_path(Path::new(&text)), "{text}");
         }
     }
-    for text in ["/private/etc/hosts", "/private/var/folders/x", "/Volumes/Disk/proj", "/System/Library/Fonts", "/Library/Fonts", "/Applications/App.app"] {
+    for text in ["/private/etc/hosts", "/System/Library/Fonts", "/Library/Fonts", "/Applications/App.app"] {
         assert!(system_dir_path(Path::new(text)), "{text}");
     }
     // The default macOS volume is case-insensitive, so a different case must not slip through.
@@ -291,9 +302,10 @@ fn user_folders_and_look_alikes_are_not_system_paths() {
 #[cfg(unix)]
 #[test]
 fn the_public_unix_guard_refuses_the_macos_directories_on_every_unix() {
-    for text in ["/System", "/Library/x", "/private/etc", "/Applications", "/Volumes/x", "/cores"] {
+    for text in ["/System", "/Library/x", "/private/etc", "/Applications", "/cores"] {
         assert!(is_unix_system_path(Path::new(text)), "{text}");
     }
+    assert!(!is_unix_system_path(Path::new("/Volumes/x")) && !is_unix_system_path(Path::new("/private/tmp/x")));
     assert!(!is_unix_system_path(Path::new("/Users/x/Projects")));
 }
 
@@ -313,6 +325,13 @@ fn on_macos_the_users_own_library_is_refused_as_a_root_and_nothing_else_of_their
     }
     for fine in ["/Users/x", "/Users/x/Projects", "/Users/x/Projects/Library", "/Users/y/Library", "/Users/xy/Library", "/Library", "relative/Library", ""] {
         assert!(!user_library_path("macos", Path::new(fine), &home), "{fine:?}");
+    }
+    // Cloud-synced folders live under ~/Library on current macOS; they hold the user's projects, not app data.
+    for synced in ["/Users/x/Library/CloudStorage/Dropbox/proj", "/Users/x/Library/CloudStorage/OneDrive-Personal/p", "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/proj"] {
+        assert!(!user_library_path("macos", Path::new(synced), &home), "{synced}");
+    }
+    for still in ["/Users/x/Library/CloudStorage", "/Users/x/Library/Mobile Documents", "/Users/x/Library/Mobile Documents/com~apple~Notes/x"] {
+        assert!(user_library_path("macos", Path::new(still), &home), "{still}");
     }
     assert!(!user_library_path("macos", Path::new("/Users/x/Library"), &env(&[])), "no home, nothing to protect");
     assert!(!user_library_path("macos", Path::new("/Users/x/Library"), &env(&[("HOME", "Users/x")])));

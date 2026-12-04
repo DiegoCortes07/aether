@@ -82,12 +82,26 @@ pub(crate) fn windows_state_dir(local_app_data: Option<OsString>) -> Option<Path
 /// `aether/edit/paths.rs`), so they cannot drift. The Windows guards keep their own lists.
 pub(crate) const UNIX_SYSTEM_DIRS: [&str; 12] = ["etc", "usr", "bin", "sbin", "lib", "lib64", "var", "proc", "sys", "boot", "dev", "root"];
 
-/// The macOS system directories, refused on every Unix: `/System`, `/Library` and `/Applications` hold the OS and its apps,
-/// `/private` is where `/etc` and `/var` really live (`/private/etc`, `/private/var`), `/cores` holds crash dumps and
-/// `/Volumes` is where network shares and external disks mount (a root there can be remote or removable, and is never
-/// a project the user owns). They do not exist on Linux, so refusing them there costs nothing and spares a run-time OS switch.
+/// The macOS system directories, refused on every Unix: `/System`, `/Library` and `/Applications` hold the OS and its apps
+/// and `/cores` holds crash dumps. `/private` is handled apart (`private_system_path`): only where `/etc` and `/var` really
+/// live, so `/tmp` (`/private/tmp`) and the per-user temp folders (`/private/var/folders`) stay usable, as `/tmp` is on
+/// Linux. `/Volumes` is not refused: external disks mount there, like `/mnt` and `/media` on Linux. They do not exist on
+/// Linux, so refusing them there costs nothing and spares a run-time OS switch.
 /// Compared ASCII case-insensitively: the default macOS volume is case-insensitive, so `/system` is `/System`.
-pub(crate) const MACOS_SYSTEM_DIRS: [&str; 6] = ["System", "Library", "private", "Applications", "Volumes", "cores"];
+pub(crate) const MACOS_SYSTEM_DIRS: [&str; 4] = ["System", "Library", "Applications", "cores"];
+
+/// `/private` itself, `/private/etc` and `/private/var` with what is under them, except the temp folders `/private/var/folders`.
+fn private_system_path(parts: &[&std::ffi::OsStr]) -> bool {
+    let name = |at: usize| parts.get(at).and_then(|part| part.to_str());
+    let is = |at: usize, wanted: &str| name(at).is_some_and(|part| part.eq_ignore_ascii_case(wanted));
+    if !is(0, "private") { return false; }
+    match name(1) {
+        None => true,
+        Some(_) if is(1, "etc") => true,
+        Some(_) if is(1, "var") => !is(2, "folders"),
+        Some(_) => false,
+    }
+}
 
 /// `path` with `.` and `..` resolved by text, as the components it names.
 fn clean_components(path: &Path) -> Vec<&std::ffi::OsStr> {
@@ -109,7 +123,7 @@ pub(crate) fn system_dir_path(path: &Path) -> bool {
     if !path.has_root() { return false; }
     let parts = clean_components(path);
     let Some(first) = parts.first().and_then(|first| first.to_str()) else { return false };
-    UNIX_SYSTEM_DIRS.contains(&first) || MACOS_SYSTEM_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(first))
+    UNIX_SYSTEM_DIRS.contains(&first) || MACOS_SYSTEM_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(first)) || private_system_path(&parts)
 }
 
 /// `true` on Unix when `path` is absolute and its first component, after resolving `.` and `..` by text, is one of
@@ -121,7 +135,7 @@ pub(crate) fn is_unix_system_path(path: &Path) -> bool {
     cfg!(unix) && system_dir_path(path)
 }
 
-/// `true` when `os` is macOS and `path` is the user's `~/Library` (from `HOME`) or anything under it: application data,
+/// `true` when `os` is macOS and `path` is the user's `~/Library` (from `HOME`) or anything under it (except cloud-synced folders under `CloudStorage` and iCloud Drive): application data,
 /// preferences and the keychains live there, so it is no working root. Whole components, `Library` case-insensitive,
 /// `.` and `..` resolved by text. Off macOS `~/Library` is an ordinary folder.
 pub(crate) fn user_library_path(os: &str, path: &Path, env: Lookup) -> bool {
@@ -129,7 +143,12 @@ pub(crate) fn user_library_path(os: &str, path: &Path, env: Lookup) -> bool {
     let Some(home) = rooted(env, "HOME") else { return false };
     let home = clean_components(&home);
     let wanted = clean_components(path);
-    wanted.len() > home.len() && wanted.starts_with(&home) && wanted[home.len()].to_str().is_some_and(|name| name.eq_ignore_ascii_case("Library"))
+    let named = |at: usize, name: &str| wanted.get(at).and_then(|part| part.to_str()).is_some_and(|part| part.eq_ignore_ascii_case(name));
+    let library = wanted.len() > home.len() && wanted.starts_with(&home) && named(home.len(), "Library");
+    // Cloud-synced folders (Dropbox, OneDrive, Google Drive under CloudStorage; iCloud Drive) hold the user's projects.
+    let synced = (named(home.len() + 1, "CloudStorage") && wanted.len() > home.len() + 2)
+        || (named(home.len() + 1, "Mobile Documents") && named(home.len() + 2, "com~apple~CloudDocs"));
+    library && !synced
 }
 
 /// The folder each of these resolves to, spelled and (when it exists) real: Aether's own data, state and runtime folders.
