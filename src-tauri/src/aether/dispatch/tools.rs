@@ -564,14 +564,20 @@ impl Aether {
         if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
             return self.stage_launch(crate::aether::launch_selection::Request::Mission(Box::new(request)), danger, epoch);
         }
+        // C3: a cap reached stops the launches AETHER would make alone; the user's typed launch only carries the note.
+        let typed = authorization == crate::aether::LaunchAuthorization::Typed;
+        let budget = self.budget_gate(&request.plan.repo, !typed);
+        let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let notes = (!notes.is_empty()).then_some(notes);
         let op = Op::Dispatch(Box::new(request));
-        if routine && (authorization == crate::aether::LaunchAuthorization::Typed || settings_allow) {
+        if routine && (typed || (settings_allow && budget.exceeded.is_none())) {
             self.drop_pending();
-            return match self.run_op(&op, authorization == crate::aether::LaunchAuthorization::Typed) {
-                Ok(text) => ToolOutcome::Result(text), Err(why) => self.refuse(TOOL, &why),
+            return match self.run_op(&op, typed) {
+                Ok(text) => ToolOutcome::Result(match notes { Some(notes) => format!("{text}\n{notes}"), None => text }),
+                Err(why) => self.refuse(TOOL, &why),
             };
         }
-        self.ask_op(op, danger)
+        self.ask_op_noted(op, danger, notes)
     }
 
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.

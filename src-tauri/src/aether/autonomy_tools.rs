@@ -145,7 +145,11 @@ impl Aether {
             Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) => {
                 self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
             }
-            Ok(op) => self.ask_op(Op::Delegate(Box::new(op)), danger),
+            Ok(op) => {
+                let budget = self.budget_gate(&op.mission.plan.repo, true);
+                let notes = [budget.exceeded, budget.notes].into_iter().flatten().collect::<Vec<_>>().join("\n");
+                self.ask_op_noted(Op::Delegate(Box::new(op)), danger, (!notes.is_empty()).then_some(notes))
+            }
             Err(why) => self.refuse("dispatch_mission", &why),
         }
     }

@@ -179,3 +179,101 @@ impl Memory {
         Ok(out)
     }
 }
+
+/// What a launch has to know about the caps that apply to it: the sentence to show when one is reached, and the
+/// notes that never block (a warning, a cost that is unknown). Empty when no cap says anything.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gate {
+    /// `Some` when some cap is at 100 % or more: automatic launches ask instead, with this reason and how to adjust.
+    pub exceeded: Option<String>,
+    /// The 80 % warning and the «sin datos» note, ready to append to a reply or card.
+    pub notes: Option<String>,
+}
+
+fn usd(v: f64) -> String { format!("US${v:.2}") }
+
+/// A cap suggestion for the hint: twice the cap, without a useless decimal tail.
+fn doubled(cap: f64) -> String {
+    let v = format!("{:.2}", cap * 2.0);
+    v.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn scope_words(c: &BudgetCheck, project: &str) -> String {
+    match c.kind {
+        BudgetKind::GlobalDailyUsd => "global".to_owned(),
+        BudgetKind::ProjectDailyUsd => format!("proyecto {project}"),
+        BudgetKind::MissionMaxUsd | BudgetKind::MissionMaxTokens => format!("misión {}", c.scope_key),
+    }
+}
+
+/// «gastó US$2.51 de US$2.50 hoy (últimas 24 h)» / «usó 1200 de 1000 tokens en total».
+fn used_words(c: &BudgetCheck) -> String {
+    let spent = c.spent.unwrap_or(0.0);
+    match c.kind {
+        BudgetKind::GlobalDailyUsd | BudgetKind::ProjectDailyUsd =>
+            format!("gastó {}{} de {} hoy (últimas 24 h)", if c.lower_bound { "al menos " } else { "" }, usd(spent), usd(c.cap)),
+        BudgetKind::MissionMaxUsd => format!("gastó {}{} de {} en total", if c.lower_bound { "al menos " } else { "" }, usd(spent), usd(c.cap)),
+        BudgetKind::MissionMaxTokens => format!("usó {} de {} tokens en total", spent as u64, c.cap as u64),
+    }
+}
+
+fn hint(c: &BudgetCheck) -> String {
+    match c.kind {
+        BudgetKind::GlobalDailyUsd => format!("/budget set global {}", doubled(c.cap)),
+        BudgetKind::ProjectDailyUsd => format!("/budget set project {}", doubled(c.cap)),
+        BudgetKind::MissionMaxUsd => format!("/budget set mission {}", doubled(c.cap)),
+        BudgetKind::MissionMaxTokens => format!("/budget set mission-tokens {}", (c.cap * 2.0) as u64),
+    }
+}
+
+/// Pure: the gate for a launch given the checks that apply (`budget_status`). `project` names the project in words.
+/// `ask_again` adds «o confirma esta vez», for launches that are about to ask; a launch the user typed already decided.
+pub fn gate(checks: &[BudgetCheck], project: &str, ask_again: bool) -> Gate {
+    let over: Vec<&BudgetCheck> = checks.iter().filter(|c| c.level == Level::Exceeded).collect();
+    let exceeded = (!over.is_empty()).then(|| {
+        let what = over.iter().map(|c| format!("{} {}", scope_words(c, project), used_words(c))).collect::<Vec<_>>().join("; ");
+        let how = over.iter().map(|c| hint(c)).collect::<Vec<_>>().join(" o ");
+        format!("Presupuesto agotado: {what}. Ajusta con {how}{}.", if ask_again { " o confirma esta vez" } else { "" })
+    });
+    let mut notes = Vec::new();
+    let warned: Vec<String> = checks.iter().filter(|c| c.level == Level::Warning)
+        .map(|c| format!("{} {}", scope_words(c, project), used_words(c))).collect();
+    if !warned.is_empty() { notes.push(format!("Aviso de presupuesto (80 % o más): {}.", warned.join("; "))); }
+    let blind: Vec<String> = checks.iter().filter(|c| !c.kind.is_tokens() && c.spent.is_none() && c.lower_bound).map(|c| scope_words(c, project)).collect();
+    if !blind.is_empty() { notes.push(format!("Presupuesto en USD sin datos de costo ({}): el gasto real no se conoce; solo se cuentan los tokens.", blind.join(", "))); }
+    Gate { exceeded, notes: (!notes.is_empty()).then(|| notes.join(" ")) }
+}
+
+/// Pure: the one compact line AETHER's World carries, only when some cap is at Warning or Exceeded (`None` otherwise,
+/// so a World without caps, or with all of them Ok, stays byte for byte as it was).
+pub fn world_line(checks: &[BudgetCheck]) -> Option<String> {
+    let parts: Vec<String> = checks.iter().filter(|c| c.level != Level::Ok).map(|c| {
+        let scope = match c.kind {
+            BudgetKind::GlobalDailyUsd => "global".to_owned(),
+            BudgetKind::ProjectDailyUsd => format!("proyecto {}", c.scope_key.rsplit('/').next().unwrap_or(&c.scope_key)),
+            BudgetKind::MissionMaxUsd | BudgetKind::MissionMaxTokens => format!("misión {}", c.scope_key),
+        };
+        let spent = c.spent.unwrap_or(0.0);
+        let pct = if c.cap > 0.0 { (spent / c.cap * 100.0).floor() as u64 } else { 0 };
+        let what = if c.kind.is_tokens() { format!("{} de {} tokens", spent as u64, c.cap as u64) } else { format!("{} de {}", usd(spent), usd(c.cap)) };
+        format!("{scope} {} ({pct} %, {what})", if c.level == Level::Exceeded { "agotado" } else { "al 80 % o más" })
+    }).collect();
+    (!parts.is_empty()).then(|| format!("Presupuesto: {}. Lanzamientos automáticos se frenan al agotarse.\n", parts.join("; ")))
+}
+
+impl Memory {
+    /// Every cap, each against its own scope, now. For the World line: no launch target is needed.
+    pub fn budget_overview(&self, now_ms: u64) -> Result<Vec<BudgetCheck>, String> {
+        let day_start = now_ms.saturating_sub(DAY_MS);
+        let mut out = Vec::new();
+        for b in self.budget_list()? {
+            let (scope, since) = match b.kind {
+                BudgetKind::GlobalDailyUsd => (LedgerScope::Global, day_start),
+                BudgetKind::ProjectDailyUsd => (LedgerScope::Project(b.scope_key.clone()), day_start),
+                BudgetKind::MissionMaxUsd | BudgetKind::MissionMaxTokens => (LedgerScope::Mission(b.scope_key.clone()), 0),
+            };
+            out.push(evaluate(b.kind, &b.scope_key, b.cap, &self.usage_totals(&scope, since)?));
+        }
+        Ok(out)
+    }
+}

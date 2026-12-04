@@ -1050,7 +1050,11 @@ impl Aether {
                         }
                     };
 
-                    match item.mode {
+                    // C3: a preauthorized integration is an automatic launch; with a cap reached it asks like a confirmed one.
+                    let budget = self.budget_gate(&item.repo, true);
+                    let mode = if item.mode == Mode::Preauthorized && budget.exceeded.is_some() { Mode::ConfirmWhenReady } else { item.mode };
+                    let budget_note = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+                    match mode {
                         Mode::ConfirmWhenReady => {
                             let conflict_note = format_conflict_notice(&prepared.conflicts);
                             let summary = prepared.op.summary();
@@ -1061,9 +1065,10 @@ impl Aether {
                                 continue;
                             }
                             if !has_pending {
-                                let outcome = self.ask_op(
+                                let outcome = self.ask_op_noted(
                                     Op::IntegrateWorktrees(Box::new(prepared.op)),
                                     prepared.danger,
+                                    (item.mode == Mode::Preauthorized && !budget_note.is_empty()).then(|| budget_note.clone()),
                                 );
                                 let question = match outcome {
                                     ToolOutcome::Ask(q) => q,

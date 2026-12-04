@@ -2847,7 +2847,8 @@ impl Aether {
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
-        format!("{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), world::world_text(&world::WorldInput { events: &events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
+        format!("{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), budget, world::world_text(&world::WorldInput { events: &events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -3585,15 +3586,21 @@ impl Aether {
         let typed_safe = authorization == LaunchAuthorization::Typed && danger.is_empty() && !explicit
             && (without_task || policy::is_task_text(&call.text("task")))
             && (self.saved_local_folder(&folder) || self.assistant.approved_launch_folder(&folder).is_some());
+        // C3: a cap reached makes a launch AETHER would start alone ask instead; the typed one only carries the note.
+        let budget = self.budget_gate(std::path::Path::new(folder.trim()), !always_ask);
         if typed_safe {
             let out = self.act_authorized(raw, task.map(|task| Followup { task, automatic: false }));
+            let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
             return match out {
                 ToolOutcome::Result(text) if without_task && text.starts_with("done:") => ToolOutcome::Result(format!("{text} {NO_TASK}")),
+                ToolOutcome::Result(text) if !notes.is_empty() && text.starts_with("done:") => ToolOutcome::Result(format!("{text}\n{notes}")),
                 other => other,
             };
         }
+        let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
         match task {
-            Some(task) => self.act_with(raw, Some(Followup { task, automatic: false }), danger, confirm_only || always_ask || call.args.get("live_run_id").is_some()),
+            Some(task) => self.act_noted(raw, Some(Followup { task, automatic: false }), danger,
+                confirm_only || always_ask || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }
     }
@@ -3614,6 +3621,7 @@ impl Aether {
                 self.deliver_later(id, then.task, true);
                 text.push_str(" (the first instruction will be delivered when the agent is ready)");
             }
+            if let Some(note) = note { text.push('\n'); text.push_str(note); }
             return ToolOutcome::Result(text);
         }
         if let Some(p) = pending {
@@ -3826,14 +3834,30 @@ impl Aether {
         }
     }
 
-    fn ask_op(&self, op: Op, danger: Vec<String>) -> ToolOutcome {
+    fn ask_op(&self, op: Op, danger: Vec<String>) -> ToolOutcome { self.ask_op_noted(op, danger, None) }
+
+    /// The caps (C3) that apply to a launch in `repo`: the global one, the project's and, when `repo` is a mission's
+    /// worktree, the mission's. Empty with no memory, no caps or an unreadable store: a gate never invents a block.
+    /// `ask_again`: the launch is about to ask, so the reason also offers confirming once.
+    pub(in crate::aether) fn budget_gate(&self, repo: &std::path::Path, ask_again: bool) -> crate::persistence::budgets::Gate {
+        let Some(memory) = self.assistant.memory() else { return Default::default() };
+        let folder = repo.to_string_lossy();
+        let mission = memory.mission_for_folder(&folder);
+        let label = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone().into_owned());
+        memory.budget_status(Some(&folder), mission.as_deref(), crate::collector::now_ms())
+            .map(|checks| crate::persistence::budgets::gate(&checks, &label, ask_again)).unwrap_or_default()
+    }
+
+    /// `ask_op`, with `note` (a budget reason or warning) on the card and in the question.
+    pub(in crate::aether) fn ask_op_noted(&self, op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
         self.drop_pending();
         self.waiting_row(WAITING_CONFIRMATION);
         let mut what = op_summary(&op);
         if let Op::WebSearch { query } = &op { what.push_str(&format!(": «{query}»")); }
         let question = self.ask_text(&what, &danger);
+        let question = match &note { Some(note) => format!("{note}\n{question}"), None => question };
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
-        let what = format!("{what}{}", op_details(&op));
+        let what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts: op_parts(&op), question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at });
