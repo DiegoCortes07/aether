@@ -1,6 +1,6 @@
-//! Antigravity plan quota, read from the user's own `agy` through its `/usage` command.
+//! Antigravity plan quota, read from the user's own `agy` through its `usage` subcommand.
 //!
-//! `agy` answers `/usage` on standard input with one tab-separated row per limit:
+//! `agy usage` prints one tab-separated row per limit:
 //! `group<TAB>limit name<TAB>NN%<TAB>reset time (ISO 8601)`, where NN% is what REMAINS.
 //! No model is called and no credential is read: `agy` uses its own session. The rows are shown
 //! as meters like the other agents (used = 100 - remaining). Unknown rows are skipped, never guessed.
@@ -74,22 +74,28 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-fn collect() -> Result<PlanUsage, Failure> {
+/// `agy usage` prints the quota rows and exits. Feeding `/usage` to the interactive `agy` started the whole app,
+/// which opened a console window of its own on the user's desktop even under the hidden runner.
+fn command() -> Command {
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;
-        // The runner gives the child no stdin, so the pipe lives inside cmd: `echo /usage| agy`.
+        // Through cmd so an npm-style `agy.cmd` shim resolves too; raw_arg keeps cmd's /s /c quoting.
         let mut c = Command::new("cmd.exe");
-        c.args(["/d", "/s", "/c"]).raw_arg("\"echo /usage| agy\"");
+        c.args(["/d", "/s", "/c"]).raw_arg("\"agy usage\"");
         c
     };
     #[cfg(not(windows))]
     let cmd = {
-        let mut c = Command::new("sh");
-        c.args(["-c", "echo /usage | agy"]);
+        let mut c = Command::new("agy");
+        c.arg("usage");
         c
     };
-    let bytes = opencode_process::run(cmd, &STOPPED, TIMEOUT, LIMIT)?;
+    cmd
+}
+
+fn collect() -> Result<PlanUsage, Failure> {
+    let bytes = opencode_process::run(command(), &STOPPED, TIMEOUT, LIMIT)?;
     let text = String::from_utf8_lossy(&bytes);
     parse(&text, crate::collector::now_ms()).ok_or(Failure::Io)
 }
@@ -167,12 +173,29 @@ bad row\n\tFive Hour\t50%\t2026-11-02T17:10:28Z\nX\tWeekly\tNaN%\t2026-11-02T17:
     #[test]
     #[ignore]
     fn live_agy_usage_is_readable_through_the_bounded_runner() {
-        let u = collect().expect("agy /usage through cmd.exe and the job runner");
+        let u = collect().expect("`agy usage` through cmd.exe and the job runner");
         assert!(!u.windows.is_empty());
         for w in &u.windows {
             println!("{} -> {:.0}% used, resets {:?}", w.label, w.used_percent, w.resets_at);
             assert!((0.0..=100.0).contains(&w.used_percent));
         }
+    }
+
+    /// The interactive `agy` (fed `/usage` on stdin) starts its full app, which opens a console window of its own
+    /// even under a hidden parent; the `usage` subcommand prints the same rows and opens nothing.
+    #[test]
+    fn the_quota_is_asked_with_the_usage_subcommand_never_the_interactive_app() {
+        let cmd = command();
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        if cfg!(windows) {
+            assert_eq!(program, "cmd.exe");
+            assert_eq!(args, ["/d", "/s", "/c", "\"agy usage\""]);
+        } else {
+            assert_eq!(program, "agy");
+            assert_eq!(args, ["usage"]);
+        }
+        assert!(args.iter().all(|a| !a.contains("/usage") && !a.contains('|')), "no stdin pipe into the interactive app: {args:?}");
     }
 
     #[test]
