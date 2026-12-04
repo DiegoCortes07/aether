@@ -49,6 +49,12 @@ pub(crate) mod spend;
 #[cfg(test)]
 mod spend_tests;
 pub use spend::{read_api_spend, ApiSpend};
+pub(crate) mod budgets;
+#[cfg(test)]
+mod budgets_tests;
+pub(crate) mod usage_ledger;
+#[cfg(test)]
+mod usage_ledger_tests;
 pub(crate) mod verify_config;
 #[cfg(test)]
 mod verify_config_tests;
@@ -451,6 +457,8 @@ impl Memory {
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         live_journal::init(&conn)?;
+        usage_ledger::init(&conn)?;
+        conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
         let this = Self { conn: Mutex::new(conn), acc: Mutex::new(HashMap::new()), pending: Mutex::new(HashMap::new()), failures: AtomicU64::new(0), hidden: Mutex::new(Hidden::default()) };
         // Until a store is attached the memory keeps its own set, so the flags still work and persist.
         let own = Hidden::default();
@@ -462,6 +470,8 @@ impl Memory {
     pub fn observe(&self, e: &AgentEvent) {
         // A deleted agent is forgotten for good: its live events must not rebuild what was removed.
         if self.hidden.lock().unwrap().is_deleted(&e.session_id) { return; }
+        // Token counts go to the usage ledger (idempotent by call identity); a failure is counted and never stops the event path.
+        if !self.usage_from_event(e) { self.failures.fetch_add(1, Ordering::Relaxed); }
         let jobs: Vec<(String, Acc, &'static str, Option<u64>, u64)> = {
             let mut map = self.acc.lock().unwrap();
             if !map.contains_key(&e.session_id) && map.len() >= MAX_TRACKED {

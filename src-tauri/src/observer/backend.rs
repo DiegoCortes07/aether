@@ -56,6 +56,9 @@ impl Backend {
         let spend: Option<assistant::usage::CallSink> = input.memory.clone().map(|memory| {
             Arc::new(move |provider: &str, model: &str, ts: u64, usage: &assistant::usage::Usage| {
                 memory.record_api_spend(provider, model, ts, assistant::pricing::cost_micro_usd(provider, model, usage));
+                // One ledger row per call (fresh key); the call layer knows no project or mission, so both are NULL. A
+                // failed write loses the row only: the call already answered.
+                let _ = memory.usage_record(&crate::persistence::usage_ledger::UsageRow::from_api_call(provider, model, ts, usage));
             }) as assistant::usage::CallSink
         });
         let assistant = Arc::new(assistant::Assistant::new(
