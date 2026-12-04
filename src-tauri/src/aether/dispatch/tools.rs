@@ -361,6 +361,14 @@ fn readiness_of(plan: &worktree::Plan) -> Readiness {
     }
 }
 
+const NO_USAGE: &str = "sin datos de uso";
+
+/// The compact usage line of a mission from the ledger (tokens, cache hit, estimated cost). Unknown is said, never 0.
+fn mission_usage(memory: Option<&crate::persistence::Memory>, id: &str) -> Option<String> {
+    use crate::persistence::usage_ledger::LedgerScope;
+    Some(memory?.usage_totals(&LedgerScope::Mission(id.to_owned()), 0).map_or_else(|_| NO_USAGE.to_owned(), |t| t.mission_line()))
+}
+
 /// What the mission's final report opens with. A mission with no commit and no diff is never announced as finished
 /// work, however its terminal ended: it says «sin cambios» first, and what was observed after.
 fn settle_headline(why: &str, changes: &str, unchanged: bool) -> String {
@@ -786,8 +794,10 @@ impl Aether {
                     x.ready = Some(Ready { base, ahead, behind, files });
                 }
             }
+            // Only when the ledger has rows for it: a mission with no usage says nothing here (mission_status says «sin datos de uso»).
+            let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
             say(format!(
-                "Misión «{}» con {}: {}{ran}{ready} Rama {} en {}; {integrated}.",
+                "Misión «{}» con {}: {}{ran}{ready}{used} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
             tick();
@@ -818,6 +828,7 @@ impl Aether {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
             let (resolves, resolution) = self.integrators.links(&m.request.id);
+            let usage = mission_usage(self.assistant.memory().as_deref(), &m.request.id);
             serde_json::json!({
                 "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label,
                 "terminal": (!m.hosted.is_empty()).then(|| format!("t-{}", m.hosted)),
@@ -826,12 +837,12 @@ impl Aether {
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
                 "session": session.as_ref().map(|(id, _, _)| id), "now": session.as_ref().map_or(NO_SESSION, |(_, _, doing)| doing.as_str()),
                 "phase": phase(m, session.as_ref().map(|(_, state, _)| *state), &git),
-                "state": state, "diff": diff, "startedMs": m.started_ms,
+                "state": state, "diff": diff, "usage": usage, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
             })
         }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
-        let note = "diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
+        let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note }).to_string();

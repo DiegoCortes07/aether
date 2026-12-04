@@ -117,6 +117,34 @@ pub struct Totals {
     pub rows: u64,
 }
 
+impl Totals {
+    /// Input + output; cached input is already part of input and is never added twice.
+    pub fn tokens(&self) -> u64 { self.input + self.output }
+
+    /// Cached ÷ input in whole percent; `None` when no input was counted (there is no ratio, which is not 0 %).
+    pub fn cache_hit_pct(&self) -> Option<u64> {
+        (self.input > 0).then(|| (self.cached as u128 * 100 / self.input as u128) as u64)
+    }
+
+    /// The cost as words: an exact figure, «al menos …» when some rows have no price, or `None` when none has one
+    /// (the caller says «sin tarifa» or «sin datos»; an unknown cost is never written as US$0).
+    pub fn cost_words(&self) -> Option<String> {
+        let usd = self.usd_known?;
+        Some(match self.unpriced_rows {
+            0 => format!("US${usd:.2}"),
+            1 => format!("al menos US${usd:.2} (1 fila sin tarifa)"),
+            n => format!("al menos US${usd:.2} ({n} filas sin tarifa)"),
+        })
+    }
+
+    /// The one compact line of a mission (`mission_status`, its closing note): «sin datos de uso» without rows.
+    pub fn mission_line(&self) -> String {
+        if self.rows == 0 { return "sin datos de uso".to_owned(); }
+        let hit = self.cache_hit_pct().map_or("sin datos".to_owned(), |p| format!("{p} %"));
+        format!("tokens {} · cache hit {hit} · costo estimado: {}", self.tokens(), self.cost_words().unwrap_or_else(|| "sin tarifa".to_owned()))
+    }
+}
+
 fn clamp(n: u64) -> i64 { i64::try_from(n).unwrap_or(i64::MAX) }
 
 /// Buffered event rows that trigger a write by themselves.

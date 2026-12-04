@@ -80,6 +80,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod autonomy;
+mod budget;
 mod bang;
 mod conversation;
 mod direct;
@@ -88,6 +89,8 @@ mod find;
 mod prompt;
 #[cfg(test)]
 mod autonomy_tests;
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -680,6 +683,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
+            "budget" => self.budget_command(arg, session),
             "tools" => self.tools_command(arg),
             "diff" if arg.trim().is_empty() && self.engine.as_ref().is_some_and(|e| e.edits_enabled()) => self.pending_diff_command(session),
             // The loop hands the input's history over (`prompt_command`); typed here, there is no last message to save.

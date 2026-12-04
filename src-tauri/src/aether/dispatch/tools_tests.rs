@@ -3268,3 +3268,32 @@ fn turning_plan_mode_on_clears_pending_tasks_and_backlog() {
 }
 
 
+
+// C3 T3 (S4/S6): each mission row carries a compact usage line from the ledger, «sin datos de uso» without rows and never an
+// invented zero for a cost nobody priced.
+#[test]
+fn mission_status_carries_a_compact_usage_summary_from_the_ledger() {
+    use crate::persistence::usage_ledger::{PricingSource, Source, UsageRow};
+    let r = rig();
+    assert!(dispatch(&r, "menu").starts_with("Hecho."));
+    let id = r.aether.missions.lock().unwrap()[0].request.id.clone();
+    let usage = || {
+        let status: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+        status["rows"][0]["usage"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(usage(), "sin datos de uso");
+    let row = |key: &str, usd: Option<f64>, tokens: (u64, u64, u64)| UsageRow {
+        ts_ms: crate::collector::now_ms(), source: Source::Claude, project_key: Some("C:/x".into()), mission_id: Some(id.clone()), session_id: "s".into(),
+        provider: "p".into(), model: "m".into(), input_tokens: tokens.0, cached_input_tokens: tokens.1, output_tokens: tokens.2, estimated_usd: usd,
+        pricing_source: if usd.is_some() { PricingSource::LocalTable } else { PricingSource::Unknown }, dedupe_key: key.into(),
+    };
+    r.memory.usage_record(&row("u1", None, (1000, 250, 100))).unwrap();
+    let unpriced = usage();
+    assert_eq!(unpriced, "tokens 1100 · cache hit 25 % · costo estimado: sin tarifa");
+    r.memory.usage_record(&row("u2", Some(0.25), (1000, 750, 100))).unwrap();
+    let mixed = usage();
+    assert_eq!(mixed, "tokens 2200 · cache hit 50 % · costo estimado: al menos US$0.25 (1 fila sin tarifa)");
+    // More priced spend adds up; the unpriced row keeps it a lower bound.
+    r.memory.usage_record(&row("u3", Some(0.5), (0, 0, 0))).unwrap();
+    assert_eq!(usage(), "tokens 2200 · cache hit 50 % · costo estimado: al menos US$0.75 (1 fila sin tarifa)");
+}
