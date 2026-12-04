@@ -537,7 +537,7 @@ const MAX_PHRASE_FOR_TESTS: &str = super::super::policy::MAX_PHRASE;
 // --- level 3: actions that run without a click --------------------------------------------------------
 
 fn all_on() -> AutonomySettings {
-    AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, edits: true }
+    AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, edits: true, auto_verify: true }
 }
 
 fn issue_auto(reg: &Registry, w: &Fake, mem: &Memory, s: AutonomySettings, p: RawProposal, now: u64) -> Issued {

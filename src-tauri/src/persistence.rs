@@ -18,6 +18,9 @@ use std::sync::Mutex;
 pub mod agent_digest;
 #[cfg(test)]
 mod agent_digest_tests;
+pub mod autonomy;
+#[cfg(test)]
+mod autonomy_tests;
 pub(crate) mod conversations;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
@@ -202,6 +205,12 @@ CREATE TABLE IF NOT EXISTS verify_projects (
   confirmed_ms INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_autonomy_overrides (
+  project_key TEXT PRIMARY KEY,
+  profile TEXT NOT NULL,
+  flags_json TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hidden_agents (
   session_id TEXT PRIMARY KEY,
   hidden_at INTEGER NOT NULL,
@@ -343,6 +352,8 @@ pub struct AutonomySettings {
     pub auto_create: bool,
     /// Bounded micro edits in-place (Phase 0+; off by default, toggled via /edits).
     pub edits: bool,
+    /// Reserved for pipeline gates that run the project's checks on their own (C4); nothing reads it yet.
+    pub auto_verify: bool,
 }
 
 impl AutonomySettings {

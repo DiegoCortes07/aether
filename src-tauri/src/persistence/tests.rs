@@ -254,7 +254,7 @@ fn autonomy_is_off_by_default_survives_restarts_and_a_memory_reset_and_every_cha
 
 #[test]
 fn the_master_switch_turns_every_autonomy_off_and_a_damaged_value_reads_as_all_off() {
-    let all = AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, edits: true };
+    let all = AutonomySettings { enabled: true, investigate: true, proactive: true, auto_message: true, auto_spawn: true, auto_kill: true, auto_create: true, edits: true, auto_verify: true };
     assert_eq!(all.effective(), all);
     assert_eq!(AutonomySettings { enabled: false, ..all }.effective(), AutonomySettings::default());
     let m = Memory::open_in_memory().unwrap();

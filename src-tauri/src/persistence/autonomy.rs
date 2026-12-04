@@ -1,0 +1,212 @@
+//! Granular autonomy (C1): named presets, per-project overrides beneath the global master switch, and the emergency
+//! stop. Every effective change is audited in the same transaction as the write: no log, no change.
+//!
+//! Only the switches below can be automated. Actions that need «AUTORIZO PELIGRO» (pushes, publishing, public repos,
+//! deleting agents, adding roots, irreversible deletes) are not switches at all, so no preset or flag can reach them.
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+
+use super::{AutonomySettings, Memory};
+
+pub const INVALID_PROJECT: &str = "la carpeta del proyecto debe ser una ruta absoluta local (sin rutas de red ni «..»)";
+pub const UNKNOWN_FLAG: &str = "bandera desconocida: usa enabled, auto_spawn, auto_kill, auto_create, edits o auto_verify";
+pub const TOO_MANY: &str = "ya hay demasiados proyectos con autonomía propia; usa /autonomy stop para empezar de cero";
+const UNAVAILABLE: &str = "la memoria de Aether no está disponible para guardar la autonomía";
+/// Projects with their own autonomy at once; changing an existing one is always allowed.
+pub const MAX_OVERRIDES: usize = 200;
+const MAX_PROJECT_CHARS: usize = 512;
+
+/// The switches `/autonomy set` may move, in the order they are shown.
+pub const FLAGS: [&str; 6] = ["enabled", "auto_spawn", "auto_kill", "auto_create", "edits", "auto_verify"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset { Strict, Dev, Custom }
+
+impl Preset {
+    /// A preset the user can apply; `custom` is what individual switches make, never applied by name.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_lowercase().as_str() { "strict" => Some(Self::Strict), "dev" => Some(Self::Dev), _ => None }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Strict => "strict", Self::Dev => "dev", Self::Custom => "custom" }
+    }
+
+    /// The switches of a preset. `custom` has none of its own and reads as strict.
+    pub fn flags(self) -> AutonomySettings {
+        match self {
+            Self::Dev => AutonomySettings { enabled: true, auto_create: true, auto_spawn: true, edits: true, ..Default::default() },
+            Self::Strict | Self::Custom => AutonomySettings::default(),
+        }
+    }
+
+    /// Which preset a set of switches is: strict when nothing is effectively on, dev when exactly dev's, else custom.
+    pub fn of(s: AutonomySettings) -> Self {
+        let s = s.effective();
+        if s == AutonomySettings::default() { Self::Strict } else if s == Self::Dev.flags() { Self::Dev } else { Self::Custom }
+    }
+}
+
+/// Moves one named switch. Unknown words (including dangerous actions, which are never switches) change nothing.
+pub fn set_flag(s: &mut AutonomySettings, flag: &str, on: bool) -> Result<(), String> {
+    let slot = match flag.trim().to_lowercase().as_str() {
+        "enabled" => &mut s.enabled,
+        "auto_spawn" => &mut s.auto_spawn,
+        "auto_kill" => &mut s.auto_kill,
+        "auto_create" => &mut s.auto_create,
+        "edits" => &mut s.edits,
+        "auto_verify" => &mut s.auto_verify,
+        _ => return Err(UNKNOWN_FLAG.to_owned()),
+    };
+    *slot = on;
+    Ok(())
+}
+
+/// One project's own autonomy as stored; `project` is the `norm`-alized folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAutonomy {
+    pub project: String,
+    pub profile: Preset,
+    pub flags: AutonomySettings,
+    pub updated_ms: u64,
+}
+
+/// Where a change applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope { Global, Project(String) }
+
+/// What is really allowed for a project: nothing while the global master switch is off, whatever the project says;
+/// otherwise the project's own switches when it has them, else the global ones.
+pub fn effective_autonomy_for(global: AutonomySettings, project: Option<&ProjectAutonomy>) -> AutonomySettings {
+    if !global.enabled { return AutonomySettings::default(); }
+    match project { Some(p) => p.flags.effective(), None => global }
+}
+
+/// Absolute drive or rooted path, bounded and single-line; UNC, device, `..` and bare roots are refused.
+fn project_key(project: &str) -> Result<String, String> {
+    let slashed = project.trim().replace('\\', "/");
+    let b = slashed.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let absolute = if slashed.starts_with("//") { false } else if slashed.starts_with('/') { true } else { drive && b.get(2) == Some(&b'/') };
+    let rest = if drive { &slashed[2..] } else { &slashed[..] };
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    if !absolute || segments.is_empty() || segments.iter().any(|s| *s == "." || *s == "..")
+        || project.chars().count() > MAX_PROJECT_CHARS || project.chars().any(|c| c.is_control()) {
+        return Err(INVALID_PROJECT.to_owned());
+    }
+    Ok(crate::assistant::norm(project.trim()))
+}
+
+/// Whether `folder` is `key` or lies beneath it (both `norm`-alized).
+fn covers(key: &str, folder: &str) -> bool {
+    folder == key || folder.strip_prefix(key).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectAutonomy> {
+    let flags_json: String = r.get(2)?;
+    // A damaged value fails closed: the project reads as strict, never as whatever survived.
+    let (profile, flags) = match serde_json::from_str::<AutonomySettings>(&flags_json) {
+        Ok(flags) => (Preset::of(flags), flags),
+        Err(_) => (Preset::Strict, AutonomySettings::default()),
+    };
+    Ok(ProjectAutonomy { project: r.get(0)?, profile, flags, updated_ms: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0) })
+}
+
+const COLUMNS: &str = "project_key, profile, flags_json, updated_ms";
+
+impl Memory {
+    /// The project's own autonomy, by exact folder (spelling-insensitive).
+    pub fn autonomy_override(&self, project: &str) -> Result<Option<ProjectAutonomy>, String> {
+        let key = crate::assistant::norm(project.trim());
+        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        conn.query_row(&format!("SELECT {COLUMNS} FROM project_autonomy_overrides WHERE project_key = ?1"), params![key], row_from)
+            .optional().map_err(|_| UNAVAILABLE.to_owned())
+    }
+
+    /// The override that governs `folder`: the one of the folder itself or of its closest ancestor.
+    pub fn autonomy_override_for(&self, folder: &str) -> Result<Option<ProjectAutonomy>, String> {
+        let folder = crate::assistant::norm(folder.trim());
+        Ok(self.autonomy_overrides()?.into_iter().filter(|p| covers(&p.project, &folder)).max_by_key(|p| p.project.len()))
+    }
+
+    /// Every project with its own autonomy, sorted by folder.
+    pub fn autonomy_overrides(&self) -> Result<Vec<ProjectAutonomy>, String> {
+        let conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM project_autonomy_overrides ORDER BY project_key LIMIT ?1"))
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        let rows = stmt.query_map(params![MAX_OVERRIDES as i64], row_from).map_err(|_| UNAVAILABLE.to_owned())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| UNAVAILABLE.to_owned())
+    }
+
+    /// What is really allowed in `folder` (global when `None`). Fails closed: an unreadable override means all off.
+    pub fn effective_autonomy_for(&self, folder: Option<&str>) -> AutonomySettings {
+        let global = self.settings();
+        match folder {
+            None => effective_autonomy_for(global, None),
+            Some(folder) => match self.autonomy_override_for(folder) {
+                Ok(project) => effective_autonomy_for(global, project.as_ref()),
+                Err(_) => AutonomySettings::default(),
+            },
+        }
+    }
+
+    /// Saves the switches of `scope`, auditing where it came from and what it was before and after, in one step.
+    pub fn set_autonomy(&self, scope: &Scope, after: AutonomySettings, origin: &str, now: u64) -> Result<(), String> {
+        let key = match scope { Scope::Global => None, Scope::Project(p) => Some(project_key(p)?) };
+        let unavailable = |_| UNAVAILABLE.to_owned();
+        let global_before = self.settings();
+        let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let tx = conn.transaction().map_err(unavailable)?;
+        let after_json = serde_json::to_string(&after).map_err(|e| e.to_string())?;
+        let payload = match &key {
+            None => serde_json::json!({ "scope": "global", "origin": origin, "before": global_before, "after": after }),
+            Some(key) => {
+                let before = tx.query_row(&format!("SELECT {COLUMNS} FROM project_autonomy_overrides WHERE project_key = ?1"), params![key], row_from)
+                    .optional().map_err(unavailable)?;
+                if before.is_none() {
+                    let count: i64 = tx.query_row("SELECT COUNT(*) FROM project_autonomy_overrides", [], |r| r.get(0)).map_err(unavailable)?;
+                    if usize::try_from(count).map_or(true, |n| n >= MAX_OVERRIDES) { return Err(TOO_MANY.to_owned()); }
+                }
+                serde_json::json!({ "scope": "project", "project": key, "origin": origin, "before": before.map(|b| b.flags), "after": after })
+            }
+        };
+        // Audit first: if the log cannot be written the transaction is dropped and nothing changes.
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'autonomy_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, payload.to_string()],
+        ).map_err(unavailable)?;
+        match &key {
+            None => tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&after_json]).map_err(unavailable)?,
+            Some(key) => tx.execute(
+                "INSERT INTO project_autonomy_overrides (project_key, profile, flags_json, updated_ms) VALUES (?1,?2,?3,?4) \
+                 ON CONFLICT(project_key) DO UPDATE SET profile=excluded.profile, flags_json=excluded.flags_json, updated_ms=excluded.updated_ms",
+                params![key, Preset::of(after).name(), after_json, now as i64],
+            ).map_err(unavailable)?,
+        };
+        tx.commit().map_err(unavailable)
+    }
+
+    /// The emergency brake: closes the global master switch and drops every project override, in one audited step,
+    /// with no confirmation. The other global switches are kept so turning the master back on restores them. Returns
+    /// how many overrides were cleared.
+    pub fn autonomy_emergency_stop(&self, now: u64) -> Result<usize, String> {
+        let unavailable = |_| UNAVAILABLE.to_owned();
+        let before = self.settings();
+        let after = AutonomySettings { enabled: false, ..before };
+        let after_json = serde_json::to_string(&after).map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|_| UNAVAILABLE.to_owned())?;
+        let tx = conn.transaction().map_err(unavailable)?;
+        let cleared: i64 = tx.query_row("SELECT COUNT(*) FROM project_autonomy_overrides", [], |r| r.get(0)).map_err(unavailable)?;
+        let payload = serde_json::json!({ "scope": "stop", "origin": "/autonomy stop", "before": before, "after": after, "overridesCleared": cleared });
+        tx.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,'autonomy_settings',NULL,?3,1,'ok')",
+            params![uuid::Uuid::new_v4().to_string(), now as i64, payload.to_string()],
+        ).map_err(unavailable)?;
+        tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('autonomy', ?1)", [&after_json]).map_err(unavailable)?;
+        tx.execute("DELETE FROM project_autonomy_overrides", []).map_err(unavailable)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(usize::try_from(cleared).unwrap_or(0))
+    }
+}
