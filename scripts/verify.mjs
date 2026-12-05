@@ -12,10 +12,12 @@
 // repository, so a plain `cargo test` fails dozens of tests on Windows. This points TEMP at a folder next to the
 // checkout. `aether-worktrees verify` runs this script (`.aether/project.json`).
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withBuildAdmission } from './build-admission.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const [level, ...rest] = process.argv.slice(2);
@@ -111,13 +113,14 @@ export function isPidAlive(pid) {
   }
 }
 
-function writeSlotFile(slotPath, label) {
+function writeSlotFile(slotPath, label, lease) {
   const fd = fs.openSync(slotPath, 'wx');
   try {
     const payload = JSON.stringify({
       pid: process.pid,
       startedAt: Math.floor(Date.now() / 1000),
       label,
+      lease,
     });
     fs.writeFileSync(fd, payload, 'utf8');
   } finally {
@@ -130,7 +133,7 @@ function inspectSlot(slotPath, corruptGraceMs) {
   try {
     raw = fs.readFileSync(slotPath, 'utf8');
   } catch (err) {
-    if (err?.code === 'ENOENT') return { state: 'stale' };
+    if (err?.code === 'ENOENT') return { state: 'gone' };
     return { state: 'busy', holderPid: null, holderLabel: '' };
   }
 
@@ -153,16 +156,18 @@ function inspectSlot(slotPath, corruptGraceMs) {
   // Corrupt or half-written lock file: only unlink if older than corruptGraceMs.
   try {
     const stat = fs.statSync(slotPath);
-    if (Date.now() - stat.mtimeMs >= corruptGraceMs) return { state: 'stale' };
+    if (corruptGraceMs === 0 || Date.now() - stat.mtimeMs >= corruptGraceMs) return { state: 'stale' };
   } catch (err) {
-    if (err?.code === 'ENOENT') return { state: 'stale' };
+    if (err?.code === 'ENOENT') return { state: 'gone' };
   }
   return { state: 'busy', holderPid: null, holderLabel: '' };
 }
 
-function tryClaimSlot(slotPath, label, corruptGraceMs) {
+// Called only within the v2 admission gate. An ordinary release can still race
+// this inspection, so ENOENT permits a fresh create, never an unlink.
+function tryClaimSlot(slotPath, label, lease, corruptGraceMs) {
   try {
-    writeSlotFile(slotPath, label);
+    writeSlotFile(slotPath, label, lease);
     return { acquired: true };
   } catch (err) {
     if (err?.code !== 'EEXIST') throw err;
@@ -175,8 +180,10 @@ function tryClaimSlot(slotPath, label, corruptGraceMs) {
     } catch (err) {
       if (err?.code !== 'ENOENT') return { acquired: false, holderPid: null, holderLabel: '' };
     }
+  }
+  if (info.state === 'stale' || info.state === 'gone') {
     try {
-      writeSlotFile(slotPath, label);
+      writeSlotFile(slotPath, label, lease);
       return { acquired: true };
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
@@ -207,12 +214,35 @@ function defaultOnAcquired({ slot, waitedMs }) {
   console.error(`Turno de compilación obtenido (ranura ${slot}, espera ${(waitedMs / 1000).toFixed(1)}s).`);
 }
 
+function hasLiveLease(dir, held) {
+  if (typeof held !== 'string') return false;
+  try {
+    const marker = JSON.parse(held);
+    if (!Number.isSafeInteger(marker?.slot) || marker.slot < 0 ||
+        typeof marker.lease !== 'string' || !marker.lease || /[^\x21-\x7e]/.test(marker.lease)) return false;
+    const owner = JSON.parse(fs.readFileSync(path.join(dir, `slot-${marker.slot}.lock`), 'utf8'));
+    return owner?.lease === marker.lease && isPidAlive(owner.pid);
+  } catch {
+    return false;
+  }
+}
+
+function releaseSlot(slotPath) {
+  // A live initialized owner cannot be reclaimed by another contender.
+  try {
+    fs.unlinkSync(slotPath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+}
+
 // Acquires a cross-process build/verify slot, waiting visibly while all slots are busy.
-// Skips acquisition when AETHER_BUILD_SEMAPHORE_HELD is already set so nested invocations never self-deadlock.
+// A nested invocation can skip acquisition only if its inherited lease is still live.
 export function acquireBuildSlot(options = {}) {
   const env = options.env ?? process.env;
+  const dir = options.dir ?? semaphoreDir(env);
   const alreadyHeld = env[SEMAPHORE_HELD_ENV];
-  if (typeof alreadyHeld === 'string' && alreadyHeld.trim()) {
+  if (hasLiveLease(dir, alreadyHeld)) {
     return {
       slot: null,
       slotPath: null,
@@ -223,7 +253,6 @@ export function acquireBuildSlot(options = {}) {
     };
   }
 
-  const dir = options.dir ?? semaphoreDir(env);
   const slots = Math.max(1, options.slots ?? semaphoreSlots(env));
   const label = options.label ?? 'verify.mjs';
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
@@ -232,55 +261,61 @@ export function acquireBuildSlot(options = {}) {
   const onWait = options.onWait ?? defaultOnWait;
   const onAcquired = options.onAcquired ?? defaultOnAcquired;
 
-  fs.mkdirSync(dir, { recursive: true });
-
+  const lease = randomUUID();
   const startedAt = Date.now();
   let waitedOnce = false;
   let lastNotified = 0;
 
-  while (true) {
-    let firstHolder = null;
-    for (let slot = 0; slot < slots; slot += 1) {
-      const slotPath = path.join(dir, `slot-${slot}.lock`);
-      const claim = tryClaimSlot(slotPath, label, corruptGraceMs);
-      if (claim.acquired) {
+  return withBuildAdmission(dir, isPidAlive, () => sleepSync(pollMs), (attempt) => {
+    while (true) {
+      let firstHolder = null;
+      const acquired = attempt(() => {
+        for (let slot = 0; slot < slots; slot += 1) {
+          const slotPath = path.join(dir, `slot-${slot}.lock`);
+          const claim = tryClaimSlot(slotPath, label, lease, corruptGraceMs);
+          if (claim.acquired) return { slot, slotPath };
+          if (!firstHolder && claim.holderPid) firstHolder = claim;
+        }
+        return null;
+      }, ({ slotPath }) => releaseSlot(slotPath));
+      if (acquired) {
+        const { slot, slotPath } = acquired;
         const waitedMs = Date.now() - startedAt;
-        if (waitedOnce) onAcquired({ slot, waitedMs });
         let released = false;
-        return {
+        const guard = {
           slot,
           slotPath,
-          heldEnvValue: slotPath,
+          heldEnvValue: JSON.stringify({ slot, lease }),
           reentrant: false,
           waitedMs,
           release() {
             if (released) return;
+            releaseSlot(slotPath);
             released = true;
-            try {
-              fs.unlinkSync(slotPath);
-            } catch (err) {
-              if (err?.code !== 'ENOENT') throw err;
-            }
           },
         };
+        if (waitedOnce) {
+          try { onAcquired({ slot, waitedMs }); } catch (err) {
+            guard.release();
+            throw err;
+          }
+        }
+        return guard;
       }
-      if (!firstHolder && claim.holderPid) {
-        firstHolder = { holderPid: claim.holderPid, holderLabel: claim.holderLabel };
-      }
-    }
 
-    const now = Date.now();
-    if (!waitedOnce || now - lastNotified >= reminderMs) {
-      onWait({
-        holderPid: firstHolder?.holderPid ?? null,
-        holderLabel: firstHolder?.holderLabel ?? '',
-        waitedMs: now - startedAt,
-      });
-      waitedOnce = true;
-      lastNotified = now;
+      const now = Date.now();
+      if (!waitedOnce || now - lastNotified >= reminderMs) {
+        onWait({
+          holderPid: firstHolder?.holderPid ?? null,
+          holderLabel: firstHolder?.holderLabel ?? '',
+          waitedMs: now - startedAt,
+        });
+        waitedOnce = true;
+        lastNotified = now;
+      }
+      sleepSync(pollMs);
     }
-    sleepSync(pollMs);
-  }
+  });
 }
 
 function main() {

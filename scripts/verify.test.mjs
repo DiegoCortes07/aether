@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { acquireBuildSlot, environment, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir } from './verify.mjs';
 
 test('quick type-checks both crates and runs the script tests; full runs every test of both and npm test', () => {
@@ -76,10 +77,12 @@ test('build semaphore acquires a slot with JSON payload and releases it on relea
     assert.equal(guard.reentrant, false);
     assert.equal(guard.slot, 0);
     assert.equal(guard.slotPath, path.join(dir, 'slot-0.lock'));
-    assert.equal(guard.heldEnvValue, guard.slotPath);
     assert.equal(fs.existsSync(guard.slotPath), true);
 
+    const marker = JSON.parse(guard.heldEnvValue);
+    assert.match(marker.lease, /^[\x21-\x7e]+$/);
     const payload = JSON.parse(fs.readFileSync(guard.slotPath, 'utf8'));
+    assert.deepEqual(marker, { slot: 0, lease: payload.lease });
     assert.equal(payload.pid, process.pid);
     assert.equal(payload.label, 'verify.mjs quick');
     assert.equal(typeof payload.startedAt, 'number');
@@ -100,14 +103,15 @@ test('build semaphore recovers stale lock from a dead PID', () => {
     // Pick a PID that is guaranteed not alive.
     const deadPid = 99999999;
     assert.equal(isPidAlive(deadPid), false);
-    fs.writeFileSync(slotPath, JSON.stringify({ pid: deadPid, startedAt: 1, label: 'crashed-agent' }));
+    const lease = 'crashed-lease';
+    fs.writeFileSync(slotPath, JSON.stringify({ pid: deadPid, startedAt: 1, label: 'crashed-agent', lease }));
 
     const waits = [];
     const guard = acquireBuildSlot({
       dir,
       slots: 1,
       label: 'fresh-run',
-      env: {},
+      env: { AETHER_BUILD_SEMAPHORE_HELD: JSON.stringify({ slot: 0, lease }) },
       onWait: (info) => waits.push(info),
     });
     try {
@@ -124,11 +128,13 @@ test('build semaphore recovers stale lock from a dead PID', () => {
   }
 });
 
-test('build semaphore skips acquisition when AETHER_BUILD_SEMAPHORE_HELD is already set', () => {
+test('build semaphore preserves live nested acquisition even above the inner slot limit', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-reentrant-'));
   try {
-    const outer = acquireBuildSlot({ dir, slots: 1, label: 'outer', env: {} });
+    const first = acquireBuildSlot({ dir, slots: 2, label: 'first', env: {} });
+    const outer = acquireBuildSlot({ dir, slots: 2, label: 'outer', env: {} });
     try {
+      assert.equal(outer.slot, 1);
       const inner = acquireBuildSlot({
         dir,
         slots: 1,
@@ -143,6 +149,7 @@ test('build semaphore skips acquisition when AETHER_BUILD_SEMAPHORE_HELD is alre
       assert.equal(fs.existsSync(outer.slotPath), true);
     } finally {
       outer.release();
+      first.release();
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -189,6 +196,348 @@ test('build semaphore waits visibly while another live PID holds the slot until 
     assert.equal(waiterCodeExit, 0, stderr);
     assert.match(stderr, /Esperando turno de compilación \(ranura ocupada por PID \d+, live-holder\)\.\.\./);
     assert.match(stderr, /Turno de compilación obtenido \(ranura 0, espera \d+\.\ds\)\./);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [initial, label] of [[JSON.stringify({ pid: 99999999 }), 'dead owner'], ['{', 'zero-grace corrupt owner']]) {
+  test(`handoff cannot reclaim a replacement slot after observing a ${label}`, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-handoff-'));
+    const slotPath = path.join(dir, 'slot-0.lock');
+    fs.writeFileSync(slotPath, initial);
+    fs.utimesSync(slotPath, 1, 1);
+    const state = new Int32Array(new SharedArrayBuffer(4 * 4));
+    // Both contenders share a live PID (as Node workers can), but have independent synchronous call stacks.
+    // Signal at ticket publication on v2, or at actual acquisition on the old unguarded path.
+    const worker = new Worker(`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { acquireBuildSlot } from ${JSON.stringify(new URL('./verify.mjs', import.meta.url).href)};
+      const { dir, buffer } = workerData;
+      const state = new Int32Array(buffer);
+      const signal = (i) => { Atomics.store(state, i, 1); Atomics.notify(state, i); };
+      const mkdir = fs.mkdirSync;
+      fs.mkdirSync = (name, ...args) => {
+        const result = mkdir(name, ...args);
+        if (path.basename(path.dirname(path.dirname(name))) === '.admission-v2' && /^t-[0-9]+$/.test(path.basename(name))) signal(1);
+        return result;
+      };
+      if (Atomics.wait(state, 0, 0, 5000) === 'timed-out') throw new Error('first contender did not inspect stale slot');
+      const guard = acquireBuildSlot({ dir, env: {}, label: 'second', pollMs: 5, corruptGraceMs: 0, onWait() {}, onAcquired() {} });
+      try {
+        fs.utimesSync(guard.slotPath, 1, 1);
+        Atomics.store(state, 2, 1);
+        signal(1);
+        if (Atomics.wait(state, 3, 0, 5000) === 'timed-out') throw new Error('first contender did not finish');
+        parentPort.postMessage(JSON.parse(fs.readFileSync(guard.slotPath, 'utf8')).label);
+      } finally {
+        guard.release();
+      }
+    `, { eval: true, workerData: { dir, buffer: state.buffer } });
+    let owner;
+    let workerError;
+    worker.once('message', (message) => { owner = message; });
+    worker.once('error', (error) => { workerError = error; });
+    const workerDone = new Promise((resolve) => worker.once('exit', resolve));
+    const read = fs.readFileSync;
+    let snapshotTaken = false;
+    fs.readFileSync = (file, ...args) => {
+      const result = read(file, ...args);
+      if (file === slotPath && !snapshotTaken) {
+        snapshotTaken = true;
+        Atomics.store(state, 0, 1);
+        Atomics.notify(state, 0);
+        assert.notEqual(Atomics.wait(state, 1, 0, 5000), 'timed-out', 'second contender reached the handoff');
+      }
+      return result;
+    };
+    let first;
+    try {
+      first = acquireBuildSlot({ dir, env: {}, label: 'first', pollMs: 5, corruptGraceMs: 0,
+        onWait() { assert.fail('first contender must not wait for a live owner'); } });
+      assert.equal(snapshotTaken, true);
+      assert.equal(Atomics.load(state, 2), 0, 'second contender cannot own the slot while first holds it');
+      assert.equal(JSON.parse(read(first.slotPath, 'utf8')).label, 'first');
+    } finally {
+      fs.readFileSync = read;
+      first?.release();
+      Atomics.store(state, 3, 1);
+      Atomics.notify(state, 3);
+      const exitCode = await workerDone;
+      fs.rmSync(dir, { recursive: true, force: true });
+      // Don't mask the handoff assertion on RED when the old first owner deleted the worker's slot.
+      if (exitCode !== 0 && Atomics.load(state, 2) === 0) throw workerError ?? new Error(`worker exit ${exitCode}`);
+    }
+    assert.ifError(workerError);
+    assert.equal(owner, 'second');
+  });
+}
+
+for (const markerKind of ['stale lease', 'legacy path', 'different directory']) {
+  test(`build semaphore waits on the replacement owner with an inherited ${markerKind}`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-inherited-'));
+    try {
+      const otherDir = path.join(dir, 'other');
+      const prior = acquireBuildSlot({ dir: markerKind === 'different directory' ? otherDir : dir, env: {} });
+      if (markerKind !== 'different directory') prior.release();
+      const replacement = acquireBuildSlot({ dir, label: 'replacement', env: {} });
+      try {
+        const held = markerKind === 'legacy path' ? replacement.slotPath : prior.heldEnvValue;
+        const events = [];
+        const payload = fs.readFileSync(replacement.slotPath, 'utf8');
+        const entrant = acquireBuildSlot({
+          dir, env: { AETHER_BUILD_SEMAPHORE_HELD: held }, label: 'entrant', pollMs: 0,
+          onWait(info) {
+            events.push('wait');
+            assert.equal(info.holderPid, process.pid);
+            assert.equal(info.holderLabel, 'replacement');
+            assert.equal(fs.readFileSync(replacement.slotPath, 'utf8'), payload);
+            replacement.release();
+            // A callback can wait for a contender; bound the wait so a regression cannot hang the test.
+            const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+              import { acquireBuildSlot } from ${JSON.stringify(new URL('./verify.mjs', import.meta.url).href)};
+              acquireBuildSlot({ dir: process.argv[1], env: {} }).release();
+            `, dir], { encoding: 'utf8', timeout: 3000 });
+            assert.ifError(child.error);
+            assert.equal(child.status, 0);
+            assert.equal(child.stdout, '');
+            assert.equal(child.stderr, '');
+          },
+          onAcquired() { events.push('acquired'); },
+        });
+        try {
+          assert.equal(entrant.reentrant, false);
+          assert.equal(entrant.slot, 0);
+          assert.notEqual(entrant.heldEnvValue, replacement.heldEnvValue);
+          assert.deepEqual(events, ['wait', 'acquired']);
+        } finally {
+          entrant.release();
+        }
+      } finally {
+        replacement.release();
+        prior.release();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a slot that vanishes during inspection is created without an admission unlink', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-vanished-'));
+  const owner = acquireBuildSlot({ dir, env: {} });
+  const read = fs.readFileSync;
+  const unlink = fs.unlinkSync;
+  let vanished = false;
+  try {
+    fs.readFileSync = (file, ...args) => {
+      if (file === owner.slotPath && !vanished) {
+        owner.release();
+        vanished = true;
+      }
+      return read(file, ...args);
+    };
+    fs.unlinkSync = (file, ...args) => {
+      assert.ok(file !== owner.slotPath || !vanished, 'a gone slot must not be unlinked');
+      return unlink(file, ...args);
+    };
+    const next = acquireBuildSlot({ dir, env: {} });
+    fs.unlinkSync = unlink;
+    next.release();
+    assert.equal(vanished, true);
+    assert.equal(next.slot, 0);
+  } finally {
+    fs.readFileSync = read;
+    fs.unlinkSync = unlink;
+    owner.release();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('terminating a worker in Choosing unblocks a process without expiring a live registration', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-worker-'));
+  const verifyUrl = JSON.stringify(new URL('./verify.mjs', import.meta.url).href);
+  const worker = new Worker(`
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { acquireBuildSlot } from ${verifyUrl};
+    const mkdir = fs.mkdirSync;
+    fs.mkdirSync = (name, ...args) => {
+      const result = mkdir(name, ...args);
+      if (path.basename(path.dirname(name)) === '.admission-v2') {
+        parentPort.postMessage('choosing');
+        while (true) {} // Terminate at this exact boundary, before any ticket or slot exists.
+      }
+      return result;
+    };
+    acquireBuildSlot({ dir: workerData, env: {} }).release();
+  `, { eval: true, workerData: dir });
+  function attempt(timeout) {
+    return spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { acquireBuildSlot } from ${verifyUrl};
+      fs.writeSync(1, 'started\\n');
+      const guard = acquireBuildSlot({ dir: process.argv[1], env: {}, pollMs: 5 });
+      guard.release();
+      fs.writeSync(1, 'acquired\\n');
+    `, dir], { encoding: 'utf8', timeout });
+  }
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('worker did not enter Choosing')), 5000);
+      worker.once('message', resolve);
+      worker.once('error', reject);
+    });
+    const blocked = attempt(700);
+    assert.equal(blocked.error?.code, 'ETIMEDOUT');
+    assert.equal(blocked.stdout, 'started\n');
+    assert.equal(blocked.stderr, '');
+    assert.equal(fs.existsSync(path.join(dir, 'slot-0.lock')), false);
+    await worker.terminate();
+    const next = attempt(3000);
+    assert.ifError(next.error);
+    assert.equal(next.status, 0);
+    assert.equal(next.stdout, 'started\nacquired\n');
+    assert.equal(next.stderr, '');
+    assert.equal(fs.existsSync(path.join(dir, 'slot-0.lock')), false);
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const outcome of ['vanished', 'still live', 'persistent error']) {
+  test(`admission resolves sharing errors safely when a registration is ${outcome}`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-sharing-'));
+    const peer = path.join(dir, '.admission-v2', `${process.pid}-peer`);
+    fs.mkdirSync(path.join(peer, 't-9'), { recursive: true });
+    const readdir = fs.readdirSync;
+    const mkdir = fs.mkdirSync;
+    const errors = ['EPERM', 'EACCES', 'EBUSY'];
+    let reads = 0;
+    let ticket;
+    try {
+      fs.readdirSync = (name, ...args) => {
+        if (name === peer) {
+          const code = errors[reads++] ?? (outcome === 'persistent error' ? 'EPERM' : null);
+          if (code) throw Object.assign(new Error('registration sharing error'), { code });
+          if (outcome === 'vanished') fs.rmSync(peer, { recursive: true, force: true });
+        }
+        return readdir(name, ...args);
+      };
+      fs.mkdirSync = (name, ...args) => {
+        const result = mkdir(name, ...args);
+        if (/^t-[0-9]+$/.test(path.basename(name))) {
+          ticket = path.basename(name);
+          if (outcome === 'still live') fs.rmSync(peer, { recursive: true, force: true });
+        }
+        return result;
+      };
+      const acquire = () => acquireBuildSlot({ dir, env: {}, pollMs: 5 });
+      if (outcome === 'persistent error') {
+        assert.throws(acquire, { code: 'EPERM' });
+        assert.equal(ticket, undefined);
+        assert.equal(fs.existsSync(path.join(peer, 't-9')), true);
+      } else {
+        const guard = acquire();
+        guard.release();
+        assert.equal(ticket, outcome === 'vanished' ? 't-1' : 't-10');
+      }
+      assert.ok(reads >= 4, 'retry all three sharing errors before proceeding or failing');
+      assert.equal(fs.existsSync(path.join(dir, 'slot-0.lock')), false);
+    } finally {
+      fs.readdirSync = readdir;
+      fs.mkdirSync = mkdir;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a Worker starts one cleanup helper across repeated busy polls', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-worker-poll-'));
+  const worker = new Worker(`
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { parentPort, workerData } from 'node:worker_threads';
+    const { acquireBuildSlot } = await import(${JSON.stringify(new URL('./verify.mjs', import.meta.url).href)});
+    const owner = acquireBuildSlot({ dir: workerData, env: {} });
+    const spawn = childProcess.spawn;
+    let spawns = 0;
+    childProcess.spawn = (...args) => { spawns += 1; return spawn(...args); };
+    syncBuiltinESMExports();
+    let waits = 0;
+    try {
+      const guard = acquireBuildSlot({
+        dir: workerData, env: {}, reminderMs: 0, pollMs: 0,
+        onWait() { if (++waits === 3) owner.release(); }, onAcquired() {},
+      });
+      const { slot } = guard;
+      guard.release();
+      parentPort.postMessage({ spawns, waits, slot });
+    } finally {
+      owner.release();
+    }
+  `, { eval: true, workerData: dir });
+  let timer;
+  try {
+    let result;
+    const exit = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('worker or its cleanup helper did not exit')), 5000);
+      worker.on('message', (message) => { result = message; });
+      worker.once('error', reject);
+      worker.once('exit', resolve);
+    });
+    assert.equal(exit, 0);
+    assert.deepEqual(result, { spawns: 1, waits: 3, slot: 0 });
+    assert.deepEqual(fs.readdirSync(path.join(dir, '.admission-v2')), []);
+    assert.equal(fs.existsSync(path.join(dir, 'slot-0.lock')), false);
+  } finally {
+    clearTimeout(timer);
+    await worker.terminate();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a retirement error rolls back only the newly published slot', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-sem-retire-'));
+  const owner = acquireBuildSlot({ dir, env: {} });
+  const rm = fs.rmSync;
+  const nextSlot = path.join(dir, 'slot-1.lock');
+  const retireError = Object.assign(new Error('cannot retire admission registration'), { code: 'EPERM' });
+  try {
+    const ownerPayload = fs.readFileSync(owner.slotPath, 'utf8');
+    fs.rmSync = (name, ...args) => {
+      if (path.dirname(name) === path.join(dir, '.admission-v2')) {
+        assert.equal(JSON.parse(fs.readFileSync(nextSlot, 'utf8')).label, 'entrant');
+        throw retireError;
+      }
+      return rm(name, ...args);
+    };
+    assert.throws(() => acquireBuildSlot({ dir, env: {}, slots: 2, label: 'entrant' }), (err) => err === retireError);
+    assert.equal(fs.existsSync(nextSlot), false, 'the new owner never received a guard to release this slot');
+    assert.equal(fs.readFileSync(owner.slotPath, 'utf8'), ownerPayload);
+  } finally {
+    fs.rmSync = rm;
+    owner.release();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verify usage exits without acquiring a slot or running the plan', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-verify-help-'));
+  try {
+    const result = spawnSync(process.execPath, ['scripts/verify.mjs', '--help'], {
+      encoding: 'utf8', env: { ...process.env, AETHER_BUILD_SEMAPHORE_DIR: dir },
+    });
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]\n');
+    assert.deepEqual(fs.readdirSync(dir), []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

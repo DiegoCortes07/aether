@@ -144,6 +144,19 @@ process.exit(args[1] === 'successful-fixture' ? 0 : 23);
     }
 }
 
+fn check_marker(marker: &str) {
+    let value: serde_json::Value = serde_json::from_str(marker).unwrap();
+    assert_eq!(value["slot"], 0);
+    assert!(value["lease"].as_str().is_some_and(|lease| !lease.is_empty() && lease.is_ascii()));
+}
+
+fn check_claimed(output: Output, tool: &str, args: &[&str], code: i32) {
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let marker = value[2].as_str().expect("heavy tool received a lease marker");
+    check_marker(marker);
+    check_exit(output, tool, args, Some(marker), code);
+}
+
 fn check(output: Output, tool: &str, args: &[&str], held: Option<&str>) {
     check_exit(output, tool, args, held, 23);
 }
@@ -253,7 +266,10 @@ exit 23
         return;
     }
     assert_eq!(output.status.code(), Some(23), "{stderr}");
-    assert_eq!(stdout, format!("build\ntwo words\na&b|c;$(literal)<d>e^f!%PATH%\n{}\n", f.slot_value()));
+    let marker = stdout.strip_prefix("build\ntwo words\na&b|c;$(literal)<d>e^f!%PATH%\n")
+        .and_then(|rest| rest.strip_suffix('\n')).expect("arguments followed by a lease marker");
+    check_marker(marker);
+    assert!(!marker.contains('\n'));
     assert_eq!(stderr, "script stderr\n");
 }
 
@@ -358,7 +374,7 @@ fn linux_normal_exit_removes_slot_without_another_claim() {
         let args = ["build", fixture];
         let output = f.command("cargo", &args).output().unwrap();
         let slot = f.slot_value();
-        check_exit(output, "cargo", &args, Some(&slot), code);
+        check_claimed(output, "cargo", &args, code);
         assert!(!Path::new(&slot).exists(), "slot remains after payload exit {code}");
     }
 }
@@ -408,7 +424,8 @@ fn killing_a_heavy_shim_stops_its_payload_and_the_slot_can_be_reused() {
     #[cfg(all(unix, not(target_os = "linux")))]
     assert_eq!(pid, shim_pid);
     let next = f.holder();
-    assert_eq!(next.held_env_value(), f.slot_value());
+    assert_eq!(next.slot_path(), Some(Path::new(&f.slot_value())));
+    check_marker(next.held_env_value());
     drop(next);
     assert!(!Path::new(&f.slot_value()).exists());
 }
@@ -428,7 +445,7 @@ fn payload_is_running(pid: u32) -> bool {
 fn heavy_child_can_invoke_another_heavy_shim_by_name_on_path() {
     let f = Fixture::new();
     let output = f.command("cargo", &["run", "nested-fixture"]).output().unwrap();
-    check(output, "npm", &["test"], Some(&f.slot_value()));
+    check_claimed(output, "npm", &["test"], 23);
     f.assert_released_after_normal_exit();
 }
 
@@ -463,6 +480,6 @@ fn heavy_command_waits_reports_holder_and_releases_slot_after_child_failure() {
         "aether-worktrees: cargo is waiting for build slot held by PID {}\n", std::process::id(),
     ));
     assert_eq!(lock_while_waiting.unwrap(), original);
-    check(output, "cargo", &args, Some(&f.slot_value()));
+    check_claimed(output, "cargo", &args, 23);
     f.assert_released_after_normal_exit();
 }

@@ -472,7 +472,16 @@ fn verify_sets_aether_build_semaphore_held_for_child_steps() {
     // Run a nested `aether-worktrees verify` inside a step; without AETHER_BUILD_SEMAPHORE_HELD this would deadlock on 1 slot.
     let inner_repo = sandbox.init_repo("inner", "trunk");
     inner_repo.commit_file("a.txt", "1\n", "only commit");
-    inner_repo.config(r#"{ "verify": { "full": [ { "run": "git --version" } ] } }"#);
+    let check_lease = r#"
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const marker = JSON.parse(process.env.AETHER_BUILD_SEMAPHORE_HELD);
+        const owner = JSON.parse(fs.readFileSync(path.join(process.env.AETHER_BUILD_SEMAPHORE_DIR, `slot-${marker.slot}.lock`)));
+        if (marker.slot !== 0 || !marker.lease || marker.lease !== owner.lease) process.exit(1);
+    "#;
+    inner_repo.config(&serde_json::json!({"verify": {"full": [
+        {"run": "git --version"}, {"run": ["node", "-e", check_lease]}
+    ]}}).to_string());
 
     let bin = env!("CARGO_BIN_EXE_aether-worktrees").replace('\\', "/");
     let inner_path = path_arg(&inner_repo.dir).replace('\\', "/");
@@ -492,6 +501,7 @@ fn verify_sets_aether_build_semaphore_held_for_child_steps() {
     let run = common::run(&mut command);
     assert_eq!(run.code, 0, "nested verify should not deadlock:\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(!run.stderr.contains("Esperando turno"), "nested verify should reuse held slot:\n{}", run.stderr);
+    assert!(!sem_dir.join("slot-0.lock").exists());
 }
 
 #[test]

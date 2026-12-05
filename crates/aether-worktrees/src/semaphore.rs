@@ -7,16 +7,21 @@
 //!   `${XDG_CACHE_HOME:-$HOME/.cache}/aether/build-semaphore` on Unix (fallback
 //!   `/tmp/aether-build-semaphore`).
 //! - Slots: `AETHER_BUILD_SLOTS` (positive integer, default `1`), files `slot-0.lock` .. `slot-{N-1}.lock`.
-//! - Payload: `{"pid": <u32>, "startedAt": <unix_secs>, "label": "<string>"}`.
-//! - Re-entrancy: when `AETHER_BUILD_SEMAPHORE_HELD` is already set, acquisition is skipped so
-//!   nested invocations (e.g. `aether-worktrees verify` running `node scripts/verify.mjs`) never
-//!   self-deadlock.
+//! - Payload: `{"pid": <u32>, "startedAt": <unix_secs>, "label": "<string>", "lease": "<id>"}`.
+//! - Admission: `.admission-v2` serializes every slot claim and stale recovery on a local filesystem.
+//!   Drain older Rust and Node processes before upgrading; they bypass the gate.
+//! - Reentry: `AETHER_BUILD_SEMAPHORE_HELD` carries `{"slot": <index>, "lease": "<id>"}`.
+//!   Only a matching lease in the configured directory with a live owner grants reentry.
+mod admission;
+
+use admission::Admission;
 use serde_json::json;
 use std::{
     env,
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -38,7 +43,7 @@ pub struct Options {
     pub poll_interval: Duration,
     pub reminder_interval: Duration,
     pub corrupt_grace: Duration,
-    /// Value of `AETHER_BUILD_SEMAPHORE_HELD` if the process already holds a slot.
+    /// Candidate lease inherited from `AETHER_BUILD_SEMAPHORE_HELD`; validated on acquire.
     pub already_held: Option<String>,
 }
 
@@ -94,6 +99,8 @@ impl Drop for Guard {
     fn drop(&mut self) {
         if !self.reentrant {
             if let Some(path) = &self.slot_path {
+                // A v2 contender cannot replace our initialized slot while we
+                // are alive. After unlinking, we no longer touch the path.
                 let _ = fs::remove_file(path);
             }
         }
@@ -199,7 +206,7 @@ pub fn is_pid_alive(_pid: u32) -> bool {
 /// Acquires a cross-process build/verify slot, blocking while all slots are busy and emitting
 /// [`WaitEvent`] updates to `on_event`.
 pub fn acquire(options: &Options, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io::Result<Guard> {
-    if let Some(held) = options.already_held.as_deref().filter(|value| !value.trim().is_empty()) {
+    if let Some(held) = options.already_held.as_deref().filter(|value| has_live_lease(&options.dir, value)) {
         return Ok(Guard {
             slot: None,
             slot_path: None,
@@ -210,33 +217,38 @@ pub fn acquire(options: &Options, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io
 
     fs::create_dir_all(&options.dir)?;
     let slots = options.slots.max(1);
+    let lease = unique_id();
     let started = Instant::now();
     let mut waited_once = false;
     let mut last_notified = Instant::now();
 
     loop {
         let mut first_holder: Option<(u32, Option<String>)> = None;
-        for slot in 0..slots {
-            let slot_path = options.dir.join(format!("slot-{slot}.lock"));
-            match try_claim_slot(&slot_path, &options.label, options.corrupt_grace)? {
-                Claim::Acquired => {
-                    if waited_once {
-                        on_event(WaitEvent::Acquired { slot, waited: started.elapsed() });
-                    }
-                    let held_env_value = slot_path.to_string_lossy().into_owned();
-                    return Ok(Guard {
+        let admission = Admission::enter(&options.dir, options.poll_interval)?;
+        let claim = (|| {
+            for slot in 0..slots {
+                let slot_path = options.dir.join(format!("slot-{slot}.lock"));
+                match try_claim_slot(&slot_path, &options.label, &lease, options.corrupt_grace)? {
+                    Claim::Acquired => return Ok(Some(Guard {
                         slot: Some(slot),
                         slot_path: Some(slot_path),
-                        held_env_value,
+                        held_env_value: json!({ "slot": slot, "lease": lease }).to_string(),
                         reentrant: false,
-                    });
-                }
-                Claim::Busy(holder) => {
-                    if first_holder.is_none() {
-                        first_holder = holder;
+                    })),
+                    Claim::Busy(holder) => {
+                        if first_holder.is_none() {
+                            first_holder = holder;
+                        }
                     }
                 }
             }
+            Ok(None)
+        })();
+        if let Some(guard) = admission.finish(claim)? {
+            if waited_once {
+                on_event(WaitEvent::Acquired { slot: guard.slot.expect("claimed slot"), waited: started.elapsed() });
+            }
+            return Ok(guard);
         }
 
         if !waited_once || last_notified.elapsed() >= options.reminder_interval {
@@ -256,39 +268,65 @@ pub fn acquire(options: &Options, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io
     }
 }
 
+fn unique_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{now:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn has_live_lease(dir: &Path, held: &str) -> bool {
+    let Ok(marker) = serde_json::from_str::<serde_json::Value>(held) else { return false };
+    // Node uses safe integers. The outer slot need not be in our configured range.
+    let Some(slot) = marker["slot"].as_u64().filter(|n| *n <= 9_007_199_254_740_991) else { return false };
+    let Some(lease) = marker["lease"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())) else { return false };
+    let Ok(raw) = fs::read_to_string(dir.join(format!("slot-{slot}.lock"))) else { return false };
+    let Ok(owner) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
+    owner["lease"].as_str() == Some(lease) && owner_pid(&owner).is_some_and(is_pid_alive)
+}
+
+fn owner_pid(value: &serde_json::Value) -> Option<u32> {
+    value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0)
+}
+
 enum Claim {
     Acquired,
     Busy(Option<(u32, Option<String>)>),
 }
 
 enum LockState {
+    Missing,
     Stale,
     Busy(Option<(u32, Option<String>)>),
 }
 
-fn write_slot_file(slot_path: &Path, label: &str) -> io::Result<()> {
+fn write_slot_file(slot_path: &Path, label: &str, lease: &str) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(slot_path)?;
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
     let payload = json!({
         "pid": std::process::id(),
         "startedAt": started_at,
         "label": label,
+        "lease": lease,
     })
     .to_string();
-    file.write_all(payload.as_bytes())?;
-    file.flush()?;
-    Ok(())
+    let written = file.write_all(payload.as_bytes()).and_then(|()| file.flush());
+    if written.is_err() {
+        drop(file);
+        // We created it under admission, so the path still belongs to us.
+        let _ = fs::remove_file(slot_path);
+    }
+    written
 }
 
 fn inspect_slot(slot_path: &Path, corrupt_grace: Duration) -> LockState {
     let raw = match fs::read_to_string(slot_path) {
         Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::NotFound => return LockState::Stale,
+        Err(error) if error.kind() == ErrorKind::NotFound => return LockState::Missing,
         Err(_) => return LockState::Busy(None),
     };
 
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-        if let Some(pid) = value.get("pid").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).filter(|p| *p > 0) {
+        if let Some(pid) = owner_pid(&value) {
             if !is_pid_alive(pid) {
                 return LockState::Stale;
             }
@@ -307,34 +345,35 @@ fn inspect_slot(slot_path: &Path, corrupt_grace: Duration) -> LockState {
                 LockState::Busy(None)
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => LockState::Stale,
+        Err(error) if error.kind() == ErrorKind::NotFound => LockState::Missing,
         Err(_) => LockState::Busy(None),
     }
 }
 
-fn try_claim_slot(slot_path: &Path, label: &str, corrupt_grace: Duration) -> io::Result<Claim> {
-    match write_slot_file(slot_path, label) {
+// All claims run under admission, including the ordinary create before inspection.
+fn try_claim_slot(slot_path: &Path, label: &str, lease: &str, corrupt_grace: Duration) -> io::Result<Claim> {
+    match write_slot_file(slot_path, label, lease) {
         Ok(()) => return Ok(Claim::Acquired),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
 
     match inspect_slot(slot_path, corrupt_grace) {
-        LockState::Stale => {
-            match fs::remove_file(slot_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(_) => return Ok(Claim::Busy(None)),
-            }
-            match write_slot_file(slot_path, label) {
-                Ok(()) => Ok(Claim::Acquired),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => match inspect_slot(slot_path, corrupt_grace) {
-                    LockState::Busy(holder) => Ok(Claim::Busy(holder)),
-                    LockState::Stale => Ok(Claim::Busy(None)),
-                },
-                Err(error) => Err(error),
-            }
-        }
-        LockState::Busy(holder) => Ok(Claim::Busy(holder)),
+        LockState::Stale => match fs::remove_file(slot_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Ok(Claim::Busy(None)),
+        },
+        // The owner can release between create and inspect. Retry create, never unlink.
+        LockState::Missing => {}
+        LockState::Busy(holder) => return Ok(Claim::Busy(holder)),
+    }
+    match write_slot_file(slot_path, label, lease) {
+        Ok(()) => Ok(Claim::Acquired),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => match inspect_slot(slot_path, corrupt_grace) {
+            LockState::Busy(holder) => Ok(Claim::Busy(holder)),
+            LockState::Missing | LockState::Stale => Ok(Claim::Busy(None)),
+        },
+        Err(error) => Err(error),
     }
 }

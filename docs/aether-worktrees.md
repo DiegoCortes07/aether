@@ -622,9 +622,10 @@ varios agentes o worktrees compilen a la vez y saturen la memoria.
   (proceso caído), o si el archivo está corrupto/vacío con más de 5 s de antigüedad, el
   bloqueo se limpia y se reutiliza la ranura.
 - **Reentrada sin interbloqueo**: al adquirir una ranura se propaga
-  `AETHER_BUILD_SEMAPHORE_HELD=<ruta>` a los procesos hijos; una invocación anidada (por
+  un identificador opaco en `AETHER_BUILD_SEMAPHORE_HELD` a los hijos. Identifica **esa adquisición**, no solo el archivo de la ranura. Una invocación anidada (por
   ejemplo `aether-worktrees verify` ejecutando `node scripts/verify.mjs`) detecta esa
-  variable y reutiliza el turno sin bloquearse.
+  variable y reutiliza el turno solo si la adquisición sigue vigente y el dueño sigue vivo. Un proceso en segundo plano que arranque otro build después de la liberación debe pedir un turno nuevo, aunque otro agente ya esté usando esa misma ranura.
+- **Actualizaciones**: deja terminar los builds y cierra los hosts antiguos antes de cambiar de versión. Actualiza juntos `aether-worktrees` y `scripts/verify.mjs`: el protocolo v2 coordina la creación y recuperación de las ranuras mediante registros breves en `.admission-v2/`, dentro del directorio local del semáforo. No borres ese directorio mientras haya procesos activos ni configures manualmente `AETHER_BUILD_SEMAPHORE_HELD`.
 
 ### Comandos directos en una terminal de Aether
 

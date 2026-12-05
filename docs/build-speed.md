@@ -107,8 +107,8 @@ Tanto `scripts/verify.mjs` como `aether-worktrees verify` comparten un semáforo
   - `AETHER_BUILD_SEMAPHORE_DIR`: directorio de los bloqueos (por defecto `%LOCALAPPDATA%\aether\build-semaphore` en
     Windows —fuera de `TEMP`, ya que `verify.mjs` redirige `TEMP` por checkout— y
     `${XDG_CACHE_HOME:-$HOME/.cache}/aether/build-semaphore` en Unix).
-  - `AETHER_BUILD_SEMAPHORE_HELD`: propagada automáticamente a los procesos hijos para evitar interbloqueos cuando
-    `aether-worktrees verify` invoca a `node scripts/verify.mjs`.
+  - `AETHER_BUILD_SEMAPHORE_HELD`: identificador de la adquisición actual. Lo propaga el dueño: no lo exportes manualmente. Si el turno ya terminó, el hijo vuelve a hacer cola; si sigue vigente, la verificación anidada no espera por sí misma.
+- **Al actualizar:** deja terminar las compilaciones y reinicia los hosts con Rust y Node en la misma versión del protocolo. No mezcles verificadores antiguos con shims v2 en la misma máquina; consulta el [protocolo de turnos](aether-worktrees.md#semáforo-de-compilación-entre-procesos).
 - **Espera visible y recuperación**: si todas las ranuras están ocupadas, se muestra en `stderr` quién la ocupa
   (`Esperando turno de compilación (ranura ocupada por PID <pid>, <etiqueta>)...`) y el tiempo esperado al obtenerla.
   Si el PID dueño murió o el archivo quedó corrupto (>5 s), la ranura se recupera automáticamente. `RUSTC_WRAPPER=sccache`
