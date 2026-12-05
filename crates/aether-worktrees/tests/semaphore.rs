@@ -6,10 +6,11 @@ use aether_worktrees::semaphore::{self, Options, WaitEvent};
 use common::Sandbox;
 use std::{
     fs,
-    process::Command,
-    sync::{Arc, Barrier, Mutex},
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    sync::{mpsc, Arc, Barrier, Mutex},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn test_options(dir: std::path::PathBuf, label: &str) -> Options {
@@ -35,13 +36,17 @@ fn acquires_writes_json_payload_and_releases_on_drop() {
         assert!(!guard.is_reentrant());
         assert_eq!(guard.slot(), Some(0));
         let path = guard.slot_path().expect("non-reentrant guard has slot path").to_path_buf();
-        assert_eq!(guard.held_env_value(), path.to_string_lossy());
+        assert_eq!(path, dir.join("slot-0.lock"));
+        let marker: serde_json::Value = serde_json::from_str(guard.held_env_value()).unwrap();
+        assert_eq!(marker["slot"], 0);
+        assert!(marker["lease"].as_str().is_some_and(|lease| !lease.is_empty() && lease.is_ascii()));
         assert!(path.is_file());
 
         let raw = fs::read_to_string(&path).unwrap();
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(json["pid"].as_u64(), Some(u64::from(std::process::id())));
         assert_eq!(json["label"].as_str(), Some("rust-test"));
+        assert_eq!(json["lease"], marker["lease"]);
         assert!(json["startedAt"].as_u64().is_some());
         path
     };
@@ -153,6 +158,247 @@ fn reentrant_acquisition_skips_lock_and_preserves_outer_file() {
     assert!(outer_path.exists(), "dropping re-entrant guard must not remove outer lock");
     drop(outer);
     assert!(!outer_path.exists());
+}
+
+#[test]
+fn expired_and_legacy_markers_do_not_skip_acquisition() {
+    let sandbox = Sandbox::new();
+    let mut opts = test_options(sandbox.path("sem-expired"), "outer");
+    let outer = semaphore::acquire(&opts, &mut |_| panic!("unexpected wait")).unwrap();
+    let path = outer.slot_path().unwrap().to_owned();
+    let marker = outer.held_env_value().to_owned();
+    drop(outer);
+
+    for inherited in [&marker, &path.to_string_lossy().into_owned()] {
+        opts.already_held = Some(inherited.clone());
+        let actual = semaphore::acquire(&opts, &mut |_| panic!("unexpected wait")).unwrap();
+        assert!(!actual.is_reentrant(), "expired or legacy marker bypassed admission");
+        assert_eq!(actual.slot_path(), Some(path.as_path()));
+        assert_ne!(actual.held_env_value(), inherited);
+        drop(actual);
+        assert!(!path.exists());
+    }
+
+    // Even a matching lease in a leftover file cannot grant reentry after the owner dies.
+    let marker: serde_json::Value = serde_json::from_str(&marker).unwrap();
+    fs::write(&path, serde_json::json!({"pid": 99999999, "lease": marker["lease"]}).to_string()).unwrap();
+    opts.already_held = Some(marker.to_string());
+    let actual = semaphore::acquire(&opts, &mut |_| panic!("dead owner should be reclaimed immediately")).unwrap();
+    assert!(!actual.is_reentrant());
+    assert_eq!(actual.slot_path(), Some(path.as_path()));
+    drop(actual);
+    assert!(!path.exists());
+}
+
+#[test]
+fn old_lease_cannot_reenter_the_same_slot_reused_by_the_same_pid() {
+    let sandbox = Sandbox::new();
+    let mut opts = test_options(sandbox.path("sem-reused"), "first");
+    let first = semaphore::acquire(&opts, &mut |_| panic!("unexpected wait")).unwrap();
+    let marker = first.held_env_value().to_owned();
+    drop(first);
+
+    let mut next = Some(semaphore::acquire(&opts, &mut |_| panic!("unexpected wait")).unwrap());
+    let path = next.as_ref().unwrap().slot_path().unwrap().to_owned();
+    let original = fs::read(&path).unwrap();
+    opts.already_held = Some(marker);
+    opts.label = "third".into();
+    let mut events = Vec::new();
+    let actual = semaphore::acquire(&opts, &mut |event| match event {
+        WaitEvent::Waiting { holder_pid, holder_label, .. } => {
+            assert_eq!(holder_pid, Some(std::process::id()));
+            assert_eq!(holder_label, Some("first"));
+            assert_eq!(fs::read(&path).unwrap(), original);
+            drop(next.take().expect("only one wait before the owner releases"));
+            events.push("waiting");
+        }
+        WaitEvent::Acquired { slot, .. } => {
+            assert_eq!(slot, 0);
+            events.push("acquired");
+        }
+    }).unwrap();
+    assert!(!actual.is_reentrant());
+    assert_eq!(events, ["waiting", "acquired"]);
+    assert_eq!(actual.slot_path(), Some(path.as_path()));
+    drop(actual);
+    assert!(!path.exists());
+}
+
+#[test]
+fn admission_excludes_all_claims_until_reclaim_and_handoff_finish() {
+    for initial in [None, Some("{partial json"), Some(r#"{"pid":99999999,"label":"dead"}"#)] {
+        let sandbox = Sandbox::new();
+        let dir = sandbox.path("sem-gated");
+        let path = dir.join("slot-0.lock");
+        let gate = dir.join(".admission-v2");
+        let earlier = gate.join(format!("{}-earlier", std::process::id()));
+        fs::create_dir_all(earlier.join("t-1")).unwrap();
+        fs::create_dir_all(gate.join("99999999-dead")).unwrap();
+        if let Some(initial) = initial {
+            fs::write(&path, initial).unwrap();
+        }
+
+        // The fixture owns admission until it publishes a replacement. The contender must
+        // register and publish its ticket without touching even a missing/corrupt slot.
+        let contender_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let contender = thread::spawn(move || {
+            let mut opts = test_options(dir, "contender");
+            opts.corrupt_grace = Duration::ZERO;
+            let guard = semaphore::acquire(&opts, &mut |event| {
+                if let WaitEvent::Waiting { holder_pid, holder_label, .. } = event {
+                    assert_eq!(holder_pid, Some(std::process::id()));
+                    assert_eq!(holder_label, Some("handoff"));
+                    assert!(!fs::read_dir(opts.dir.join(".admission-v2")).unwrap().flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().starts_with(&format!("{}-", std::process::id()))
+                    }), "waiting callback ran with an active admission registration");
+                    fs::remove_file(&contender_path).unwrap();
+                }
+            }).unwrap();
+            tx.send(guard).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ticket_seen = loop {
+            if fs::read_dir(&gate).unwrap().flatten().any(|entry| {
+                entry.path() != earlier && entry.path().join("t-2").is_dir()
+            }) {
+                break true;
+            }
+            if contender.is_finished() || Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let before = fs::read_to_string(&path).ok();
+        if ticket_seen {
+            fs::write(&path, format!(r#"{{"pid":{},"lease":"handoff","label":"handoff"}}"#, std::process::id())).unwrap();
+        }
+        fs::remove_dir_all(&earlier).unwrap();
+        let guard = rx.recv_timeout(Duration::from_secs(5)).expect("contender did not complete after handoff");
+        contender.join().unwrap();
+        assert!(ticket_seen, "contender did not queue behind admission");
+        assert_eq!(before.as_deref(), initial);
+        assert_eq!(guard.slot_path(), Some(path.as_path()));
+        drop(guard);
+        assert!(!path.exists());
+        assert!(gate.is_dir(), "shared admission directory persists");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn admission_retirement_retries_a_busy_registration_then_surfaces_a_persistent_failure() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for unblock in [false, true] {
+        let sandbox = Sandbox::new();
+        let dir = sandbox.path("sem-retire");
+        let path = dir.join("slot-0.lock");
+        let gate = dir.join(".admission-v2");
+        let earlier = gate.join(format!("{}-earlier", std::process::id()));
+        fs::create_dir_all(earlier.join("t-1")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let contender = thread::spawn(move || {
+            let opts = test_options(dir, "contender");
+            tx.send(semaphore::acquire(&opts, &mut |_| panic!("slot is free"))).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let registration = loop {
+            let path = fs::read_dir(&gate).unwrap().flatten().map(|entry| entry.path())
+                .find(|path| path != &earlier && path.join("t-2").is_dir());
+            if path.is_some() || contender.is_finished() || Instant::now() >= deadline {
+                break path;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        // Open the directory with FILE_FLAG_BACKUP_SEMANTICS and omit FILE_SHARE_DELETE.
+        let pin = registration.as_ref().map(|registration| fs::OpenOptions::new().read(true)
+            .share_mode(3).custom_flags(0x02000000).open(registration).unwrap());
+        fs::remove_dir_all(&earlier).unwrap();
+        let registration = registration.expect("contender did not publish its ticket");
+        let result = if unblock {
+            let early = rx.recv_timeout(Duration::from_millis(80));
+            drop(pin);
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "claim returned before registration could retire");
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        } else {
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            drop(pin);
+            result.unwrap()
+        };
+        contender.join().unwrap();
+        if unblock {
+            let guard = result.unwrap();
+            assert_eq!(guard.slot_path(), Some(path.as_path()));
+            assert!(!registration.exists());
+            drop(guard);
+        } else {
+            assert!(result.is_err(), "permanent retirement failure must not return a usable guard");
+        }
+        assert!(!path.exists(), "claim must not leak the slot on retirement failure");
+        assert!(gate.is_dir());
+    }
+}
+
+#[test]
+fn live_leases_nest_across_rust_and_node_even_with_fewer_slots() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.path("sem-cross-nest");
+    let opts = test_options(dir.clone(), "rust-holder");
+    let outer = semaphore::acquire(&opts, &mut |_| panic!("unexpected wait")).unwrap();
+    let verify = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/verify.mjs");
+    let code = r#"
+        import { pathToFileURL } from 'node:url';
+        const { acquireBuildSlot } = await import(pathToFileURL(process.env.TEST_VERIFY));
+        const { TEST_DIR: dir, TEST_HELD: marker } = process.env;
+        const acquire = (env, slots) => acquireBuildSlot({ dir, env, slots, onWait() { throw Error('unexpected wait'); } });
+        const nested = acquire({ AETHER_BUILD_SEMAPHORE_HELD: marker }, 1);
+        if (!nested.reentrant || nested.heldEnvValue !== marker) throw Error('Rust lease rejected');
+        nested.release();
+        const owner = acquire({}, 2);
+        if (owner.slot !== 1) throw Error('expected slot 1');
+        console.log(owner.heldEnvValue);
+        const deadline = setTimeout(() => { owner.release(); process.exitCode = 1; process.stdin.destroy(); }, 10000);
+        process.stdin.resume();
+        process.stdin.on('end', () => { clearTimeout(deadline); owner.release(); });
+    "#;
+    let mut child = Command::new("node").args(["--input-type=module", "-e", code])
+        .env("TEST_VERIFY", verify).env("TEST_DIR", &dir).env("TEST_HELD", outer.held_env_value())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut marker = String::new();
+        stdout.read_line(&mut marker).unwrap();
+        tx.send(marker).unwrap();
+    });
+    let received = rx.recv_timeout(Duration::from_secs(5));
+    if received.is_err() {
+        let _ = child.kill();
+    }
+    reader.join().unwrap();
+    let marker = received.unwrap_or_default();
+    let marker = marker.trim();
+    let path = dir.join("slot-1.lock");
+    let original = fs::read(&path);
+    let mut nested_opts = opts;
+    nested_opts.already_held = Some(marker.to_owned());
+    // Catch an assertion from the waiting callback so we still stop/reap the fixture.
+    let nested = std::panic::catch_unwind(|| semaphore::acquire(&nested_opts, &mut |_| panic!("Node lease rejected")));
+    let unchanged = fs::read(&path);
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "Node nesting failed: {:?}", output);
+    assert!(output.stderr.is_empty());
+    let nested = nested.unwrap().unwrap();
+    assert!(nested.is_reentrant());
+    assert_eq!(nested.slot(), None);
+    assert_eq!(nested.slot_path(), None);
+    assert_eq!(nested.held_env_value(), marker);
+    assert!(!marker.is_empty());
+    assert_eq!(unchanged.unwrap(), original.unwrap());
+    assert!(!path.exists());
+    assert!(outer.slot_path().unwrap().exists());
 }
 
 #[test]

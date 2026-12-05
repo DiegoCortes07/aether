@@ -2551,6 +2551,11 @@ fn a_mission_is_typed_with_how_to_leave_its_branch_ready_and_its_report_says_whe
     // The closing line is part of the task the card shows: what is approved is what is typed.
     let closing = crate::aether::edit::handoff::FINISH_LINE;
     assert!(q.contains(&format!("«arregla el CSS del menú {closing}»")), "{q}");
+    assert!(q.contains("aether-worktrees verify --quick"), "{q}");
+    assert!(q.contains("aether-worktrees verify --full"), "{q}");
+    assert!(q.contains("con filtro cuando corresponda"), "{q}");
+    assert!(q.contains("deja la verificación en verde"), "{q}");
+    assert!(q.contains("ejecuta las pruebas del proyecto"), "{q}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Creé el worktree "));
     assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|l| l == &format!("n1:arregla el CSS del menú {closing}"))), "{:?}", r.host.log.lock().unwrap());
     let worktree = r.t.root.join("proj-worktrees").join("lista");

@@ -622,9 +622,24 @@ varios agentes o worktrees compilen a la vez y saturen la memoria.
   (proceso caído), o si el archivo está corrupto/vacío con más de 5 s de antigüedad, el
   bloqueo se limpia y se reutiliza la ranura.
 - **Reentrada sin interbloqueo**: al adquirir una ranura se propaga
-  `AETHER_BUILD_SEMAPHORE_HELD=<ruta>` a los procesos hijos; una invocación anidada (por
+  un identificador opaco en `AETHER_BUILD_SEMAPHORE_HELD` a los hijos. Identifica **esa adquisición**, no solo el archivo de la ranura. Una invocación anidada (por
   ejemplo `aether-worktrees verify` ejecutando `node scripts/verify.mjs`) detecta esa
-  variable y reutiliza el turno sin bloquearse.
+  variable y reutiliza el turno solo si la adquisición sigue vigente y el dueño sigue vivo. Un proceso en segundo plano que arranque otro build después de la liberación debe pedir un turno nuevo, aunque otro agente ya esté usando esa misma ranura.
+- **Actualizaciones**: deja terminar los builds y cierra los hosts antiguos antes de cambiar de versión. Actualiza juntos `aether-worktrees` y `scripts/verify.mjs`: el protocolo v2 coordina la creación y recuperación de las ranuras mediante registros breves en `.admission-v2/`, dentro del directorio local del semáforo. No borres ese directorio mientras haya procesos activos ni configures manualmente `AETHER_BUILD_SEMAPHORE_HELD`.
+
+### Comandos directos en una terminal de Aether
+
+No hace falta cambiar el proyecto. Al iniciar el host, Aether busca `aether-worktrees` junto al ejecutable original de la aplicación y antepone un directorio de intermediarios (*shims*) al `PATH` de la terminal. En desarrollo, coloca ambos ejecutables juntos; sin el compañero, la terminal sigue funcionando pero no intercepta comandos. El `PATH` global no cambia.
+
+| Ejemplo | Resultado |
+|---|---|
+| `cargo fmt`, `go version`, `npm --help` | Ejecutan la herramienta real sin esperar turno. |
+| `cargo check`, `npm run lint`, `pnpm test`, `yarn build`, `bun run verify`, `go test`, `pytest`, `dotnet build` | Toman una ranura; si deben esperar, informan en `stderr` del PID cuando se conoce. Conservan el turno hasta que termina la herramienta. |
+| `npm test` que llama a `cargo test` | El hijo hereda el turno; no espera por sí mismo. |
+
+Los comandos no reconocidos como ligeros también toman turno. La búsqueda de la herramienta real omite los directorios de shims de Aether. En Windows se prefieren lanzadores nativos de `PATHEXT`; si solo hay un `.ps1`, se usa Windows PowerShell sin modificar su política de ejecución. En Linux, el shim libera el turno al terminar el proceso y el núcleo termina al hijo directo si muere el shim. En otros Unix, el proceso pesado conserva el PID del turno y la próxima adquisición recupera su ranura al terminar. En Windows, si se termina el shim a la fuerza también se termina su árbol de procesos; al terminar normalmente se conservan los servicios en segundo plano, como `sccache`. Una ruta absoluta, un alias de shell que no use ese `PATH`, o una herramienta distinta de las ocho anteriores no pasa por el shim. Para desactivarlo sin desactivar `verify` ni `build`, define `AETHER_DISABLE_BUILD_SHIM=1` antes de iniciar el host. Las sesiones existentes no cambian.
+
+Usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si necesitas filtrar pruebas, pasa el filtro al ejecutor del proyecto; en Aether, por ejemplo, `node scripts/verify.mjs full -- --lib aether::dispatch`. Consulta [Velocidad de compilación y pruebas](build-speed.md) para elegir entre `sccache` y el `target` compartido, ajustar los hilos de pruebas o recuperar la prioridad normal.
 
 ## Herramientas en el chat de AETHER
 

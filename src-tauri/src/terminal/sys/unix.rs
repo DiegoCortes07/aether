@@ -179,8 +179,8 @@ pub fn is_remote_path(path: &Path) -> bool {
 
 /// Starts `exe args` in its own session with no stdio and `env` as its whole environment; returns the pid. A thread
 /// reaps the child when it ends, so it never stays a zombie of this process; if this process ends first, init adopts it.
-pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<u32> {
-    let (pid, mut child) = spawn_detached_with_handle(exe, args, env, cwd)?;
+pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path, low_priority: bool) -> io::Result<u32> {
+    let (pid, mut child) = spawn_detached_command(exe, args, env, cwd, low_priority)?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -189,16 +189,39 @@ pub fn spawn_detached(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd
 
 /// Like `spawn_detached`, but hands back the `Child` so the caller can wait on it and read its exit status; whoever
 /// holds it reaps it (`wait` / `try_wait`). Dropping it neither kills nor reaps the process.
-#[allow(dead_code)] // Its caller, observer/launch.rs, is Windows-only until the observer is ported.
+#[allow(dead_code)] // The production observer spawner is currently Windows-only.
 pub(crate) fn spawn_detached_with_handle(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path) -> io::Result<(u32, Child)> {
+    spawn_detached_command(exe, args, env, cwd, false)
+}
+
+fn spawn_detached_command(exe: &Path, args: &[&OsStr], env: &[(String, String)], cwd: &Path, low_priority: bool) -> io::Result<(u32, Child)> {
     let mut command = Command::new(exe);
     command.args(args).current_dir(cwd).env_clear();
     command.envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe {
-        command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if low_priority {
+                lower_pty_host_priority();
+            }
+            Ok(())
+        });
     }
     let child = command.spawn()?;
     Ok((child.id(), child))
+}
+
+/// Safe in `pre_exec`: no allocation or locks. The host's PTY subprocesses inherit the priorities.
+pub(crate) fn lower_pty_host_priority() {
+    unsafe {
+        let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, (nice + 10).min(19));
+        // Linux best-effort class (2), lowest priority (7). Unsupported schedulers may ignore it.
+        #[cfg(target_os = "linux")]
+        let _ = libc::syscall(libc::SYS_ioprio_set, 1, 0, (2 << 13) | 7);
+    }
 }
 
 #[cfg(test)]

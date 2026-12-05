@@ -35,7 +35,7 @@ fn echo_measure() {
     std::fs::create_dir_all(&base).unwrap();
     std::env::set_var(crate::terminal::ENV_SHELL_NO_PROFILE, "1");
     let served = base.clone();
-    std::thread::spawn(move || serve(&served, Duration::from_secs(3600)));
+    std::thread::spawn(move || serve(&served, Duration::from_secs(3600), None));
     let (tx, output) = mpsc::channel();
     let sink = Arc::new(move |event: TermEvent| {
         if let TermEvent::Output { data, snapshot: false, .. } = event {

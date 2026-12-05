@@ -34,6 +34,11 @@ const DSR_REQUEST: &[u8] = b"\x1b[6n";
 const DSR_REPLY: &[u8] = b"\x1b[1;1R";
 /// Bytes of output within which ConPTY's start-up cursor query is expected.
 const STARTUP_WINDOW: usize = 4096;
+pub(crate) const NORMAL_PRIORITY_ENV: &str = "AETHER_AGENT_NORMAL_PRIORITY";
+const DISABLE_SHIM_ENV: &str = "AETHER_DISABLE_BUILD_SHIM";
+pub(crate) const ORIGINAL_BIN_ENV: &str = "AETHER_TERMINAL_ORIGINAL_BIN";
+#[cfg(unix)]
+pub(crate) const DETACHED_PRIORITY_FLAG: &str = "--priority-set-by-launcher";
 
 /// What `hello` answers: who the host is, its protocol, and the build of what it runs (`HOST_BUILD_ID`).
 fn hello_result() -> Value {
@@ -56,7 +61,21 @@ pub fn main() -> i32 {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_millis(DEFAULT_IDLE_MS));
-    let code = match serve(&base, idle) {
+    #[cfg(windows)]
+    if env_lookup(NORMAL_PRIORITY_ENV).as_deref() != Some("1") {
+        if let Err(error) = sys::lower_pty_host_priority() {
+            eprintln!("Could not lower terminal host priority: {error}");
+        }
+    }
+    // A directly invoked host has no detached-launch pre_exec hook. Apply the same policy here, once.
+    #[cfg(unix)]
+    if env_lookup(NORMAL_PRIORITY_ENV).as_deref() != Some("1")
+        && !std::env::args_os().nth(2).is_some_and(|arg| arg == DETACHED_PRIORITY_FLAG)
+    {
+        sys::lower_pty_host_priority();
+    }
+    let shim_path = install_build_shims(&base);
+    let code = match serve(&base, idle, shim_path) {
         Ok(()) => 0,
         Err(_) => 2,
     };
@@ -95,20 +114,52 @@ fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path) -> CommandBuilder 
     // A host started with credentials in its environment must not pass them to PTY children.
     cmd.env_remove("ANTHROPIC_API_KEY");
     cmd.env_remove("OPENAI_API_KEY");
+    cmd.env_remove(ORIGINAL_BIN_ENV);
     cmd
 }
 
 fn apply_shared_cargo_target(cmd: &mut CommandBuilder, cwd: &Path, enabled: bool) {
     const KEY: &str = "CARGO_TARGET_DIR";
     // Check the actual child environment, including a value inherited by the persistent host.
-    if enabled && cmd.get_env(KEY).is_none() {
+    // sccache is configured separately (for example, Cargo's build.rustc-wrapper).
+    let prefer_sccache = cmd.get_env("AETHER_CARGO_CACHE_MODE") == Some(std::ffi::OsStr::new("sccache"));
+    if enabled && !prefer_sccache && cmd.get_env(KEY).is_none() {
         if let Some(target) = super::worktree_target::for_checkout(cwd) {
             cmd.env(KEY, target);
         }
     }
 }
 
-fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
+fn install_build_shims(base: &Path) -> Option<PathBuf> {
+    if env_lookup(DISABLE_SHIM_ENV).as_deref() == Some("1") {
+        return None;
+    }
+    let bin = std::env::var_os(ORIGINAL_BIN_ENV).map(PathBuf::from).filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf))?;
+    let companion = bin.join(crate::platform_paths::exe("aether-worktrees"));
+    // Missing companion is supported for standalone installs. Never search the checkout or PATH for it.
+    if !std::fs::symlink_metadata(&companion).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    match aether_worktrees::shim::install(&companion, base) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            eprintln!("Could not install terminal build shims: {error}");
+            None
+        }
+    }
+}
+
+fn apply_resource_environment(cmd: &mut CommandBuilder, shim_path: Option<&Path>) {
+    if let Some(shim) = shim_path {
+        let path = cmd.get_env("PATH").into_iter().flat_map(std::env::split_paths);
+        if let Ok(path) = std::env::join_paths(std::iter::once(shim.to_owned()).chain(path.filter(|p| p != shim))) {
+            cmd.env("PATH", path);
+        }
+    }
+}
+
+fn serve(base: &Path, idle: Duration, shim_path: Option<PathBuf>) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let mut secret = [0u8; 32];
@@ -120,6 +171,7 @@ fn serve(base: &Path, idle: Duration) -> std::io::Result<()> {
     let host = Arc::new(Host {
         token,
         info_path,
+        shim_path,
         sessions: Mutex::new(Vec::new()),
         clients: Mutex::new(HashMap::new()),
         next_client: AtomicU64::new(1),
@@ -265,6 +317,7 @@ impl Session {
 struct Host {
     token: String,
     info_path: PathBuf,
+    shim_path: Option<PathBuf>,
     sessions: Mutex<Vec<Arc<Session>>>,
     clients: Mutex<HashMap<u64, Client>>,
     next_client: AtomicU64,
@@ -609,6 +662,7 @@ impl Host {
             cmd.env(key, value);
         }
         apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
+        apply_resource_environment(&mut cmd, self.shim_path.as_deref());
 
         // Serialize shutdown acceptance with the entire spawn transaction.
         let mut life = self.lifecycle.lock().unwrap();

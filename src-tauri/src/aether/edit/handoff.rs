@@ -13,15 +13,14 @@ const CLIPPED: &str = "\n[truncado]";
 /// and said in one line, so its branch can be integrated with `aether-worktrees integrate` without guessing.
 pub(crate) const FINISH: &str = "Deja la rama lista para integrar antes de dar la tarea por terminada:\n\
 - Haz commit de todo tu trabajo en esta rama, en commits pequeños con mensajes Conventional Commits. No dejes cambios sin commitear.\n\
-- Ejecuta la verificación del proyecto y déjala en verde: los pasos de `.aether/project.json` si existe (`verify.quick` mientras trabajas, `verify.full` al final); si no, las pruebas del proyecto. Di qué comando ejecutaste y su resultado.\n\
-- Si el repositorio incluye `scripts/verify.mjs`, usa `node scripts/verify.mjs quick` durante el trabajo y `node scripts/verify.mjs full` antes de integrar.\n\
+- Usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Deja la verificación en verde y comunica qué ejecutaste y el resultado.\n\
 - No integres la rama ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.";
 /// The closing words of a mission that works directly on a folder with no Git: nothing to commit or integrate.
 pub(crate) const FOLDER_FINISH: &str = "Trabajas directamente sobre la carpeta, sin Git: no ejecutes git init ni hagas commits ni crees ramas. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos) y qué no pudiste hacer.";
 /// The same, short enough to follow a task typed straight into the agent (a mission with no handoff file).
-pub(crate) const SHORT_FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto (`.aether/project.json` si existe) y cierra con una línea: RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
-pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama, ejecuta la verificación del proyecto (`.aether/project.json` si existe; si está `scripts/verify.mjs`, usa `node scripts/verify.mjs quick` durante el trabajo y `node scripts/verify.mjs full` antes de integrar) y cierra con una línea: RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
+pub(crate) const SHORT_FINISH_LINE: &str = "Haz commit y deja en verde `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar (o las pruebas del proyecto si no hay pasos). Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
+pub(crate) const FINISH_LINE: &str = "Al terminar: haz commit de tu trabajo en esta rama y deja la verificación en verde. Usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Cierra con RAMA LISTA PARA INTEGRAR: sí o no y qué falta, o SIN CAMBIOS y el motivo.";
 
 /// The fields the model writes, in the order of the handoff; `files_read` and `partial_diff` are Rust's.
 const FIELDS: [&str; 6] = ["objective", "context", "constraints", "format", "plan", "acceptance"];

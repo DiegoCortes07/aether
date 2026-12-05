@@ -96,6 +96,8 @@ extern "system" {
     fn CloseHandle(handle: HANDLE) -> BOOL;
     fn CreateMutexW(attributes: *mut c_void, initial_owner: BOOL, name: *const u16) -> HANDLE;
     fn GetLastError() -> u32;
+    fn GetCurrentProcess() -> HANDLE;
+    fn SetPriorityClass(process: HANDLE, class: u32) -> BOOL;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn CreateProcessW(
         application: *const u16,
@@ -114,6 +116,15 @@ extern "system" {
 #[link(name = "bcrypt")]
 extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+
+/// ConPTY supplies no priority creation flag, so Windows inherits our below-normal class at creation.
+pub(crate) fn lower_pty_host_priority() -> io::Result<()> {
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    if unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn wide(s: &OsStr) -> Vec<u16> {

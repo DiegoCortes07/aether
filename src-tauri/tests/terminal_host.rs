@@ -170,6 +170,126 @@ fn compute(tag: &str) -> (String, String) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_resource_limits_preserve_exec_failure_status_and_parent_priority() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let initial = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    for opt_out in [false, true] {
+        let scratch = Scratch::new("unix-detached-priority");
+        let invalid = scratch.dir.join("codex");
+        std::fs::write(&invalid, "#!/this/aether-test-interpreter-does-not-exist\n").unwrap();
+        std::fs::set_permissions(&invalid, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = scratch.config(60_000);
+        let paths = std::env::join_paths([scratch.dir.as_path(), std::path::Path::new("/bin"), std::path::Path::new("/usr/bin")]).unwrap();
+        config.host_env.extend([("PATH".into(), paths.into_string().unwrap()),
+            ("AETHER_AGENT_NORMAL_PRIORITY".into(), if opt_out { "1" } else { "0" }.into())]);
+        let client = TerminalClient::new(config, Arc::new(|_| {}));
+        let cwd = scratch.dir.to_string_lossy();
+        // portable-pty 0.9 closes fds above stderr just before exec, including Rust's
+        // child-to-parent exec-error pipe. The failed handoff aborts, which portable-pty maps to exit code 1.
+        let failed = client.spawn("codex", &cwd, None, 120, 24).unwrap().id;
+        wait_until("invalid interpreter exit", Duration::from_secs(10), || {
+            client.list().unwrap().iter().any(|s| s.id == failed && !s.alive)
+        });
+        let sessions = client.list().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, failed);
+        assert_eq!(sessions[0].exit_code, Some(1));
+        // The diagnostic comes from Rust's runtime rather than the payload and its wording can change.
+        // Assert the public Spawned -> Exited transition and code, not the runtime's stderr text.
+        let id = client.spawn("test-shell", &cwd, None, 120, 24).unwrap().id;
+        client.write_bytes(&id, b"p=$(ps -o ni= -p $$); printf '\\nAETHER-NICE-%d\\n' \"$((p))\"; exit 0\r").unwrap();
+        let expected = format!("AETHER-NICE-{}", if opt_out { initial } else { (initial + 10).min(19) });
+        wait_until("shell priority and exit", Duration::from_secs(10), || {
+            client.tail(&id, 20).unwrap().iter().any(|line| line.trim() == expected)
+                && client.list().unwrap().iter().any(|s| s.id == id && s.exit_code == Some(0))
+        });
+        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }, initial);
+        client.shutdown_host().unwrap();
+    }
+}
+
+#[test]
+fn resource_limits_are_visible_in_pty_payload_and_honor_opt_outs() {
+    use agent_radar_lib::terminal::protocol::LaunchOptions;
+
+    for (case, normal, disable_shim, cache, threads, explicit_target) in [
+        ("defaults", "0", "0", "", None, None),
+        ("opt-outs", "1", "1", "sccache", Some("7"), None),
+        ("explicit-target", "1", "1", "sccache", Some("1"), Some("user-target")),
+        ("standalone", "1", "0", "", None, None),
+    ] {
+        let scratch = Scratch::new(case);
+        let host_exe = scratch.dir.join(format!("host{}", std::env::consts::EXE_SUFFIX));
+        let companion = scratch.dir.join(format!("aether-worktrees{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(EXE, &host_exe).unwrap();
+        // Only installation and PATH placement are exercised here; the CLI suite executes the aliases.
+        if case != "standalone" {
+            std::fs::write(&companion, b"synthetic companion").unwrap();
+        }
+        let checkout = scratch.dir.join("linked");
+        let admin = scratch.dir.join("repo/.git/worktrees/linked");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(checkout.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        std::fs::write(admin.join("gitdir"), format!("{}\n", checkout.join(".git").display())).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let mut host = Command::new(&host_exe);
+        host.arg(HOST_FLAG).env(ENV_DIR, &scratch.dir).env(ENV_ALLOW_TEST_SHELL, "1")
+            .env("AETHER_AGENT_NORMAL_PRIORITY", normal).env("AETHER_DISABLE_BUILD_SHIM", disable_shim)
+            .env("AETHER_CARGO_CACHE_MODE", cache);
+        for (key, value) in [("RUST_TEST_THREADS", threads), ("CARGO_TARGET_DIR", explicit_target)] {
+            match value {
+                Some(value) => { host.env(key, value); }
+                None => { host.env_remove(key); }
+            }
+        }
+        // A concurrent test can fork while the host copy is open for writing, briefly retaining
+        // that descriptor. Match the real detached client's bounded Linux ETXTBSY retry.
+        #[cfg(unix)]
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut host = loop {
+            match host.spawn() {
+                #[cfg(unix)]
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                result => break result.unwrap(),
+            }
+        };
+        wait_until("test host publication", Duration::from_secs(10), || scratch.host().is_some());
+        let client = TerminalClient::existing(scratch.config(60_000), Arc::new(|_| {}));
+        let options = LaunchOptions { shared_cargo_target: true, ..Default::default() };
+        let id = if case == "standalone" {
+            client.spawn("test-shell", &checkout.to_string_lossy(), None, 240, 24)
+        } else {
+            client.spawn_launch("test-shell", &checkout.to_string_lossy(), None, None, &options, 240, 24)
+        }.unwrap().id;
+        #[cfg(windows)]
+        let probe = r#"powershell -NoProfile -Command "$p=$env:PATH.Split(';')[0]; $s=Test-Path (Join-Path $p '.aether-build-shims'); $t=Split-Path ($env:CARGO_TARGET_DIR+'x') -Leaf; 'LIMITS-'+$s+'-'+$env:RUST_TEST_THREADS+'-'+$t+'-'+(Get-Process -Id $PID).PriorityClass""#;
+        #[cfg(unix)]
+        let probe = r#"s=False; test -f "${PATH%%:*}/.aether-build-shims" && s=True; p=$(ps -o ni= -p $$); printf '\nLIMITS-%s-%s-%sx-%d\n' "$s" "$RUST_TEST_THREADS" "${CARGO_TARGET_DIR##*/}" "$((p))""#;
+        client.write_bytes(&id, format!("{probe}\r").as_bytes()).unwrap();
+        let target = match case { "defaults" => "repo.aether-target", "explicit-target" => "user-target", _ => "" };
+        let expected = format!("LIMITS-{}-{}-{target}x-{}", if disable_shim == "0" && case != "standalone" { "True" } else { "False" },
+            threads.unwrap_or(""), if cfg!(windows) { if normal == "0" { "BelowNormal" } else { "Normal" } }
+            else if normal == "0" { "10" } else { "0" });
+        let start = Instant::now();
+        loop {
+            let tail = client.tail(&id, 30).unwrap();
+            if tail.iter().any(|line| line.trim() == expected) { break; }
+            assert!(start.elapsed() < Duration::from_secs(15), "{case}: expected {expected}, got {tail:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        client.write_bytes(&id, b"exit 7\r").unwrap();
+        wait_until("probe shell exited", Duration::from_secs(10), || client.list().unwrap().iter().any(|s| s.id == id && s.exit_code == Some(7)));
+        client.shutdown_host().unwrap();
+        assert!(host.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn interactive_view_detach_reopen_keeps_id_output_and_allows_detached_control_then_real_exit() {
     let scratch = Scratch::new("interactive-view");
