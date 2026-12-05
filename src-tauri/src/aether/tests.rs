@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 fn synthesis(reply: &str) -> &str {
     let (text, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n")
         .expect("tool-backed reply retains its authoritative source footer");
-    assert!(sources.starts_with("- Aether · World:"), "{sources}");
+    assert!(sources.starts_with("- ") && !sources.contains("Aether · World") && !sources.to_ascii_lowercase().contains("#world"), "{sources}");
     text
 }
 /// Answers with the next canned reply (the last one repeats) and remembers every prompt.
@@ -5162,7 +5162,8 @@ fn independent_verify_actual_tool_sources_and_reset() {
     ]});
     *r.seq.replies.lock().unwrap()=[calls.to_string(),r#"{"say":"Resultado completo."}"#.to_owned()].into_iter().collect();
     let reply=r.aether.say("consulta fuentes").unwrap().reply;
-    for expected in ["Engram · memory_search · proyecto `proj-a` · IDs 17 · available", "memory_context · proyecto `proj-a` · available","read_file · unavailable: sin contenido consultado"] { assert!(reply.contains(expected),"{expected}: {reply}"); }
+    for expected in ["Memoria Engram · búsqueda en proyecto `proj-a` (disponible)", "Memoria Engram · contexto en proyecto `proj-a` (disponible)", "Lectura de archivos (no disponible): sin contenido consultado"] { assert!(reply.contains(expected),"{expected}: {reply}"); }
+    assert!(!reply.contains("memory_search") && !reply.contains("memory_context") && !reply.contains("read_file") && !reply.contains("IDs 17") && !reply.contains("Aether · World"), "{reply}");
     assert!(!reply.contains("FOUND_ME") && !reply.contains("memory fixture") && !reply.contains(&r.folder.to_string_lossy().to_string()));
     assert_eq!(r.says().last(),Some(&reply));
     assert_eq!(fake.calls(),vec!["search:proj-a:decision:5","context:proj-a"]);
@@ -6056,8 +6057,8 @@ fn u1_code_question_about_a_reads_a_and_never_reads_b() {
     u1_script(&r, vec![u1_read(&r.folder, "notes.md"), u1_read(&beta.0, "b-notes.md")], "En notes.md está FOUND_ME.");
     let reply = r.aether.say(&format!("¿Cómo funciona notes.md en {alpha}?")).unwrap().reply;
     assert!(reply.starts_with("En notes.md está FOUND_ME."), "{reply}");
-    assert!(reply.contains("read_file · available: contenido leído (acotado)"), "{reply}");
-    assert!(reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (disponible): contenido leído (acotado)"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply}");
     let prompts = r.prompts();
     assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"explicit\":true"), "{}", prompts[0]);
     assert!(prompts.iter().any(|p| p.contains("FOUND_ME")), "alpha content reached the model");
@@ -6076,8 +6077,8 @@ fn u1_code_question_ambiguous_target_refuses_reads_and_offers_verified_candidate
     let prompts = r.prompts();
     assert!(prompts[0].contains("## Code target (untrusted labels; engine-verified paths)") && prompts[0].contains("\"state\":\"ambiguous\"") && prompts[0].contains("missing_target"), "{}", prompts[0]);
     assert!(prompts[1].contains("refused: ") && prompts[1].contains(&alpha) && prompts[1].contains(&other), "{}", prompts[1]);
-    assert_eq!(reply.matches("read_file · refused: sin contenido consultado").count(), 1, "{reply}");
-    assert!(!reply.contains("available: contenido leído"), "{reply}");
+    assert_eq!(reply.matches("Lectura de archivos (rechazada): sin contenido consultado").count(), 1, "{reply}");
+    assert!(!reply.contains("disponible): contenido leído"), "{reply}");
     u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
     u1_assert_untouched(&r, &r.folder, "FOUND_ME");
     u1_passive(&r);
@@ -6100,9 +6101,9 @@ fn u1_code_question_reports_partial_reads_and_never_shows_failed_reads_as_conten
     std::fs::write(r.folder.join(".env"), "TOKEN=ENV_SECRET_MARKER").unwrap();
     u1_script(&r, vec![u1_read(&r.folder, "big.md"), u1_read(&r.folder, "missing.md"), u1_read(&r.folder, ".env")], "Solo vi el inicio de big.md.");
     let reply = r.aether.say("¿Cómo funciona big.md?").unwrap().reply;
-    assert!(reply.contains("read_file · partial: contenido leído parcialmente (límite de lectura)"), "{reply}");
-    assert!(reply.contains("read_file · unavailable: sin contenido consultado"), "{reply}");
-    assert!(!reply.contains("read_file · available"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (parcial): contenido leído parcialmente (límite de lectura)"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (no disponible): sin contenido consultado"), "{reply}");
+    assert!(!reply.contains("Lectura de archivos (disponible)") && !reply.contains("read_file"), "{reply}");
     assert!(!reply.contains("ENV_SECRET_MARKER") && !r.prompts().iter().any(|p| p.contains("ENV_SECRET_MARKER")));
     u1_passive(&r);
 }
@@ -6145,8 +6146,8 @@ fn u2_say_returns_a_ranged_page_that_fits_the_real_context_and_the_footer_says_o
     let first_end = page["covered"]["endLine"].as_u64().unwrap();
     assert!(first_end < 200 && page["next"].as_str().is_some_and(|c| c.starts_with("c-")), "{raw}");
     assert!(page["text"].as_str().unwrap().starts_with("línea 001: fn función_1()"));
-    assert!(reply.contains(&format!("read_file · partial: líneas 1-{first_end}; falta parte del rango (límite de página)")), "{reply}");
-    assert!(!reply.contains("read_file · available") && !reply.contains("big.rs") && !reply.contains(&*r.folder.to_string_lossy()), "{reply}");
+    assert!(reply.contains(&format!("Lectura de archivos (parcial): líneas 1-{first_end}; falta parte del rango (límite de página)")), "{reply}");
+    assert!(!reply.contains("Lectura de archivos (disponible)") && !reply.contains("read_file") && !reply.contains("big.rs") && !reply.contains(&*r.folder.to_string_lossy()), "{reply}");
     assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
     // The model continues with the opaque cursor: the next page picks up where this one ended and reaches the end.
     let mut cursor = page["next"].as_str().unwrap().to_owned();
@@ -6167,7 +6168,7 @@ fn u2_say_returns_a_ranged_page_that_fits_the_real_context_and_the_footer_says_o
             Some(c) => cursor = c.to_owned(),
             None => {
                 assert_eq!((next["coverage"].as_str(), next["reason"].as_str()), (Some("complete"), None));
-                assert!(reply.contains("read_file · available: líneas") && reply.contains("del rango; no el archivo completo"), "{reply}");
+                assert!(reply.contains("Lectura de archivos (disponible): líneas") && reply.contains("del rango; no el archivo completo"), "{reply}");
                 assert_eq!(end.0, 200);
                 return;
             }
@@ -6187,8 +6188,8 @@ fn u2_say_refuses_an_invalid_range_without_a_source_audit_cursor_or_event_trace(
     assert_eq!(prompt.matches(r#"{"state":"refused","reason":"invalid_range"}"#).count(), 2);
     assert!(!prompt.contains("FORGED_VALUE") || prompt.matches("FORGED_VALUE").count() <= 1, "rejected values are not echoed back in a result");
     assert!(!prompt.contains("FOUND_ME"), "no content reached the model");
-    assert_eq!(reply.matches("read_file · refused: sin contenido consultado").count(), 1, "{reply}");
-    assert!(!reply.contains("available") && !reply.contains("partial") && !reply.contains("FORGED_VALUE"), "{reply}");
+    assert_eq!(reply.matches("Lectura de archivos (rechazada): sin contenido consultado").count(), 1, "{reply}");
+    assert!(!reply.contains("disponible") && !reply.contains("parcial") && !reply.contains("FORGED_VALUE") && !reply.contains("read_file"), "{reply}");
     assert_eq!(r.memory.audit_list(100).len(), audits, "no audit row");
     assert_eq!(r.aether.read_cursors.len(), 0);
     assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
@@ -6209,7 +6210,7 @@ fn u2_say_ranged_reads_keep_the_code_target_and_never_use_the_read_anywhere_perm
     assert!(prompt.contains("refused: el destino de la pregunta es") && prompt.contains(&alpha), "{prompt}");
     assert!(prompt.contains(r#"{"state":"refused","reason":"access_denied"}"#), "an unrecognized folder is denied: {prompt}");
     for marker in ["BETA_ONLY_MARKER", "OUTSIDE_RANGED_MARKER"] { assert!(!r.prompts().iter().any(|p| p.contains(marker)), "{marker}"); }
-    assert!(reply.contains("read_file · available") && reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (disponible)") && reply.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply}");
     assert!(!r.events.lock().unwrap().iter().any(|e| serde_json::to_value(e).unwrap()["type"] == "outsideRead"));
     u1_assert_untouched(&r, &beta.0, "BETA_ONLY_MARKER");
     u1_passive(&r);
@@ -6404,7 +6405,8 @@ fn u4_an_actor_with_an_explicit_explanation_is_read_with_its_attribution_rules_a
     for rule in ["«El agente dijo…» solo con un mensaje o informe público realmente leído", "nunca reconstruyas ni pidas su cadena de pensamiento privada", "capacidad no soportada", "páginas sin leer", "explicación no encontrada"] {
         assert!(p[0].contains(rule), "the contract lacks: {rule}");
     }
-    assert!(reply.contains("session_read · claude · sesión `claude-w2-55bb` · available"), "{reply}");
+    assert!(reply.contains("Historial de sesión (Claude, disponible)"), "{reply}");
+    assert!(!reply.contains("session_read") && !reply.contains("claude-w2-55bb"), "{reply}");
     u1_passive(&r);
 }
 
@@ -6417,8 +6419,9 @@ fn u4_another_actors_explanation_is_marked_and_never_attributed_to_the_asked_act
     assert_eq!(p[1].matches(r#""actorMismatch":"#).count(), 1, "only the other actor's page is marked: {}", p[1]);
     let (own, other) = p[1].split_once("[1.2]").expect("two results");
     assert!(!own.contains(r#""actorMismatch":"#) && other.contains(r#""actorMismatch":"#) && other.contains("Elegí Postgres"), "{}", p[1]);
-    assert!(reply.contains("sesión `claude-w2-55bb` · available: búsqueda en la sesión; sin coincidencias en lo consultado"), "{reply}");
-    assert!(reply.contains("sesión `other-sess-9z` · available"), "{reply}");
+    assert!(reply.contains("Historial de sesión (Claude, disponible): búsqueda en la sesión; sin coincidencias en lo consultado"), "{reply}");
+    assert!(reply.contains("Historial de sesión (Claude, disponible): búsqueda en la sesión; solo las entradas que coinciden"), "{reply}");
+    assert!(!reply.contains("claude-w2-55bb") && !reply.contains("other-sess-9z"), "{reply}");
     assert!(r.aether.thread.focus(r.aether.conversation_key().as_ref()).is_some_and(|f| f.session_id == "claude-w2-55bb"), "the other actor never takes the focus");
     u1_passive(&r);
 }
@@ -6433,9 +6436,10 @@ fn u4_a_source_without_timeline_is_refused_as_unsupported_not_as_missing() {
     let results = r.prompts()[1].clone();
     assert_eq!(results.matches(r#""reason":"unsupported_capability""#).count(), 2, "{results}");
     assert_eq!(results.matches(r#""state":"refused""#).count(), 2, "{results}");
-    assert!(reply.contains("session_read · agy · sesión `native-root` · refused: capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
-    assert!(reply.contains("session_read · opencode · sesión `ses_one` · refused: capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
-    assert!(reply.contains("session_read · claude · sesión `no-such-session` · unavailable: sin página consultada"), "unavailable stays its own state: {reply}");
+    assert!(reply.contains("Historial de sesión (Antigravity, rechazada): capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
+    assert!(reply.contains("Historial de sesión (OpenCode, rechazada): capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
+    assert!(reply.contains("Historial de sesión (Claude, no disponible): sin página consultada"), "unavailable stays its own state: {reply}");
+    assert!(!reply.contains("session_read") && !reply.contains("native-root") && !reply.contains("ses_one") && !reply.contains("no-such-session"), "{reply}");
     // The legacy error text of the session reader is unchanged (a direct caller still gets the error).
     let err = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source":"agy","sessionId":"native-root","view":"index"}) }).unwrap_err();
     assert!(err.starts_with("unsupported source argument"), "{err}");
@@ -6487,7 +6491,7 @@ fn u5_a_provider_timeout_after_a_partial_read_returns_the_evidence_and_a_concret
     assert_eq!(p.prompts.lock().unwrap().len(), 2, "one provider call after the read: no retry loop");
     let cursor = u5_cursor(&r);
     assert!(reply.contains("tiempo agotado"), "{reply}");
-    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("read_file · partial"), "{reply}");
+    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("Lectura de archivos (parcial)"), "{reply}");
     assert!(reply.contains("big.rs") && reply.contains(&cursor), "the reply names the safe reference to resume: {reply}");
     assert!(!reply.contains("línea 001") && !reply.contains(&*r.folder.to_string_lossy()), "no content or absolute path: {reply}");
     assert_eq!(r.says().last(), Some(&reply));
@@ -6543,7 +6547,7 @@ fn only_one_fresh_try_per_turn_and_none_once_a_tool_returned() {
     *p.steps.lock().unwrap() = [Err("timeout"), Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 20.into())])), Err("timeout")].into_iter().collect();
     let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
     assert_eq!(p.prompts.lock().unwrap().len(), 3, "no second fresh try after the read");
-    assert!(reply.starts_with("Me quedé sin tiempo antes de concluir.") && reply.contains("read_file"), "{reply}");
+    assert!(reply.starts_with("Me quedé sin tiempo antes de concluir.") && reply.contains("Lectura de archivos"), "{reply}");
 }
 
 /// odd/tasks/aether-haiku-latency-live-detection.md S6: what the question names is read before the first model step,
@@ -6566,7 +6570,7 @@ fn the_reads_a_question_names_run_before_the_first_step_and_the_answer_lists_the
     assert!(first.contains("línea 001 del README") && first.contains("[0.2] already read (README.md): ") && first.contains("already read (README.md from character "), "then the README");
     assert!(first.contains("línea 260 del README"), "its later pages too, up to three");
     assert!(first.contains("Before your first step Radar already read what your question names") && first.contains("you have no functions to call") && !first.contains("read_file -> "), "data already read, never the shape of a call result");
-    assert!(reply.contains("read_file"), "the reads are sources of the answer: {reply}");
+    assert!(reply.contains("Lectura de archivos"), "the reads are sources of the answer: {reply}");
     // Off (the default of these tests): the first step starts with no results, as before.
     let r = rig(&[r#"{"say":"ok"}"#], none());
     std::fs::write(r.folder.join("README.md"), "# App\n").unwrap();
@@ -6705,7 +6709,8 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
         assert!(announces_work(step), "{step}");
     }
     assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
-    assert!(RULES.contains("about 100 words unless asked for depth"));
+    assert!(RULES.contains("explain with concrete observed detail using all relevant context already available"));
+    assert!(RULES.contains("Never write #world, World, internal tool names"));
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
@@ -6775,7 +6780,7 @@ fn u5_cancellation_keeps_me_detuve_and_only_adds_the_evidence_when_a_tool_return
     *p.steps.lock().unwrap() = [Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 200.into())])), Err("cancelled")].into_iter().collect();
     let reply = r.aether.say("¿Cómo funciona big.rs?").unwrap().reply;
     assert!(reply.starts_with("Me detuve.") && reply.contains("cancelado"), "{reply}");
-    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("read_file · partial"), "{reply}");
+    assert!(reply.contains("### Fuentes consultadas (este turno)") && reply.contains("Lectura de archivos (parcial)"), "{reply}");
     u1_passive(&r);
 }
 
@@ -6813,7 +6818,7 @@ fn u5_resume_after_the_ui_selection_changed_continues_on_the_anchored_destinatio
     assert_eq!((block["path"].as_str(), block["cursor"].as_str()), (Some("big.rs"), Some(cursor.as_str())), "{block}");
     assert!(!block.to_string().contains(&*r.folder.to_string_lossy()), "{block}");
     assert_eq!(u2_tool_json(&prompts[1])["state"], "ok");
-    assert!(reply.contains("read_file · "), "{reply}");
+    assert!(reply.contains("Lectura de archivos ("), "{reply}");
     assert_eq!(u3_destination(&r), destination, "the destination stayed anchored");
     u1_passive(&r);
 }
@@ -6836,7 +6841,7 @@ fn u5_resume_after_the_file_changed_is_stale_clears_the_reference_and_does_not_l
     let last = prompts.last().unwrap();
     assert_eq!(last.matches(r#""reason":"stale_cursor""#).count(), 1, "{last}");
     assert!(last.contains("skipped"), "{last}");
-    assert!(reply.contains("read_file · refused: sin contenido consultado"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply}");
     assert!(u5_continuation(&r).is_none(), "the stale reference is gone");
     *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
     r.aether.say("hola otra vez").unwrap();
@@ -7023,7 +7028,7 @@ fn u6_agent_claim_without_receipt_stays_separate_from_applicable_proof() {
     assert_eq!(v["state"], "verification_receipts", "{v}");
     assert_eq!(v["rows"], serde_json::json!([]));
     assert_eq!((v["linkage"]["applicable"].as_u64(), v["linkage"]["historical"].as_u64()), (Some(0), Some(0)), "{v}");
-    assert!(reply.contains("verification_status · available: sin recibos locales; sin prueba aplicable al estado consultado"), "{reply}");
+    assert!(reply.contains("Recibos de verificación (disponible): sin recibos locales; sin prueba aplicable al estado consultado"), "{reply}");
     assert!(RULES.contains("linkage.status=applicable") && RULES.contains("criterio, costo, alternativa"), "U6 rules present");
     u1_passive(&r);
 }
@@ -7172,7 +7177,7 @@ fn u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset() 
     assert_eq!((t1["state"].as_str(), t1["via"].as_str(), t1["target"]["label"].as_str()), (Some("resolved"), Some("actor"), Some("second-tree")), "{t1}");
     assert_eq!(t1["actor"]["sessionId"].as_str(), Some("claude-w2-55bb"), "{t1}");
     assert!(p1[1].contains("refused: el destino de la pregunta es") && !p1.iter().any(|x| x.contains("FOUND_ME")), "sibling worktree untouched");
-    assert!(reply1.contains("read_file · partial: líneas 1-") && reply1.contains("read_file · refused: sin contenido consultado"), "{reply1}");
+    assert!(reply1.contains("Lectura de archivos (parcial): líneas 1-") && reply1.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply1}");
     let cursor1 = u5_cursor(&r);
 
     // Turn 2 (U3 + U4 + U5 + U6): UI cursor moves elsewhere; follow-up stays anchored on second-tree + claude-w2-55bb.
@@ -7191,7 +7196,7 @@ fn u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset() 
     let link2 = |id: i64| v2["linkage"]["rows"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap().clone();
     assert_eq!(link2(id_second), serde_json::json!({"id": id_second, "status": "applicable", "reason": "snapshot_match"}));
     assert_eq!(link2(id_main), serde_json::json!({"id": id_main, "status": "other_target", "reason": "other_worktree"}));
-    assert!(reply2.contains("session_read · claude · sesión `claude-w2-55bb` · available"), "{reply2}");
+    assert!(reply2.contains("Historial de sesión (Claude, disponible)"), "{reply2}");
     assert!(reply2.contains("1 aplicable(s) al estado consultado, 1 solo histórico(s)"), "{reply2}");
     assert!(!reply2.contains(&cursor1) && !reply2.contains(&*w.0.to_string_lossy()), "no raw cursor or path in footer: {reply2}");
     let cursor2 = u5_cursor(&r);
@@ -7205,7 +7210,7 @@ fn u7_end_to_end_copilot_flow_spans_code_actor_continuation_receipt_and_reset() 
     assert!(p3[1].contains(r#""reason":"stale_cursor""#), "{}", p3[1]);
     let v3 = u6_verify_json(&p3[1]);
     assert_eq!((v3["linkage"]["applicable"].as_u64(), v3["linkage"]["historical"].as_u64()), (Some(0), Some(2)), "{v3}");
-    assert!(reply3.contains("read_file · refused: sin contenido consultado"), "{reply3}");
+    assert!(reply3.contains("Lectura de archivos (rechazada): sin contenido consultado"), "{reply3}");
     assert!(reply3.contains("solo históricos; ninguno aplicable al estado consultado"), "{reply3}");
     assert!(u5_continuation(&r).is_none(), "stale continuation cleared");
 
@@ -7354,8 +7359,8 @@ fn t8_plan_turn_reloads_the_written_handoff_without_exposing_credentials() {
     assert!(prompts[1].contains(r#""untrusted":true"#));
     assert!(prompts.iter().all(|p| !p.contains(T8_SECRET)));
     let (_, footer) = reply.split_once("### Fuentes consultadas (este turno)").unwrap();
-    assert!(footer.contains("Aether · mission_handoff · available:"));
-    assert!(!footer.contains(T8_OBJECTIVE) && !footer.contains("abc123"));
+    assert!(footer.contains("Handoff de misión (disponible):"));
+    assert!(!footer.contains("mission_handoff") && !footer.contains(T8_OBJECTIVE) && !footer.contains("abc123"));
     u1_passive(&r);
 }
 
@@ -7512,9 +7517,9 @@ fn t8_plan_turn_hides_the_argument_and_writes_nothing() {
     u1_script(&r, [hostile, slug].into_iter().map(|mission| json!({"tool":"mission_handoff","args":{"mission":mission}})).collect(), "Listo.");
     let reply = r.aether.say("¿Qué envié en esa misión?").unwrap().reply;
     let (_, footer) = reply.split_once("### Fuentes consultadas (este turno)").unwrap();
-    assert!(footer.contains("mission_handoff · refused: sin contenido consultado"), "{footer}");
-    assert!(footer.contains("mission_handoff · available:"), "{footer}");
-    for value in [hostile, slug, "abc123", "handoffs", T8_OBJECTIVE] {
+    assert!(footer.contains("Handoff de misión (rechazada): sin contenido consultado"), "{footer}");
+    assert!(footer.contains("Handoff de misión (disponible):"), "{footer}");
+    for value in [hostile, slug, "abc123", "handoffs", T8_OBJECTIVE, "mission_handoff"] {
         assert!(!footer.contains(value), "{footer}");
     }
     assert!(!serde_json::to_string(&*r.events.lock().unwrap()).unwrap().contains(hostile));
