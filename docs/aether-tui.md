@@ -193,6 +193,17 @@ sessions/host or disconnects report failure rather than claiming a running agent
 This view connects only to an existing host: it never starts a replacement host.
 Closing the view or Aether only detaches/disconnects, never kills hosted processes.
 
+### See what AETHER sent an agent (`h`, 2026-12-04)
+
+`h` on the radar, with the agent selected, opens the request AETHER sent it in the help window (same size, keys and
+scroll; the input row badge says `HANDOFF`; Esc or `q` closes it). `Aether::sent_request` finds the mission by the
+host terminal it started (`Mission::hosted`) or by the handoff the session's first prompt points to
+(`agents::handoff_mission`), never by a guess. It shows the mission's handoff
+(`%LOCALAPPDATA%agent-radaraetherhandoffs<id>.md`), read with the same guards and redaction as the agents' own
+reads (`HandoffStore::read`, at most 128 KiB, then `[truncado]`), titled `Handoff · <slug> (<id>)`; a handoff of an
+earlier run is titled by its id. A mission without a handoff shows the task it typed, titled
+`Petición enviada · <slug> (<id>)`. A session AETHER did not launch says why in the chat instead.
+
 ## Preparatory observation seam
 
 `observer::event_sink` and `observer::usage_sink` compose the existing shared

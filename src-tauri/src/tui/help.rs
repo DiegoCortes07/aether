@@ -153,24 +153,44 @@ fn inside(area: Rect) -> Rect {
     Rect::new(area.x + 2.min(area.width), area.y + 1.min(area.height), width, height)
 }
 
-/// How far the window in `body` scrolls and how many rows one page is: what the key machine bounds its scroll with
-/// (`State::help_bounds`).
-pub(super) fn bounds(body: Rect) -> (usize, usize) {
-    let inner = inside(area(body));
-    let room = usize::from(inner.height);
-    (lines(usize::from(inner.width)).len().saturating_sub(room), room.max(1))
+/// A document the same window shows instead of the help (`h` on the radar: what AETHER sent the selected agent): its
+/// title and its text, wrapped to the window, with the same keys to scroll and close it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Doc {
+    pub title: String,
+    pub text: String,
 }
 
-/// Draws the help window over whatever `body` shows, from row `scroll` of its lines on (clamped to what fits): only the
-/// cells of its own window change.
-pub(super) fn render(frame: &mut Frame, body: Rect, scroll: usize) {
+/// The bottom border of a document: how to close it and how to move in it.
+pub(super) const DOC_HINT: &str = "Esc o q cierra · ↑ ↓ desplaza";
+
+/// The lines of the window for an inside `width` cells wide: the help, or `doc` wrapped to the width.
+fn content(width: usize, doc: Option<&Doc>) -> Vec<Line<'static>> {
+    match doc {
+        Some(doc) => super::last::wrap(&doc.text, width).into_iter().map(Line::from).collect(),
+        None => lines(width),
+    }
+}
+
+/// How far the window in `body` scrolls and how many rows one page is: what the key machine bounds its scroll with
+/// (`State::help_bounds`). `doc`: the document it shows instead of the help.
+pub(super) fn bounds(body: Rect, doc: Option<&Doc>) -> (usize, usize) {
+    let inner = inside(area(body));
+    let room = usize::from(inner.height);
+    (content(usize::from(inner.width), doc).len().saturating_sub(room), room.max(1))
+}
+
+/// Draws the help window (or `doc` in it) over whatever `body` shows, from row `scroll` of its lines on (clamped to
+/// what fits): only the cells of its own window change.
+pub(super) fn render(frame: &mut Frame, body: Rect, scroll: usize, doc: Option<&Doc>) {
     let area = area(body);
     let inner = inside(area);
-    let lines = lines(usize::from(inner.width));
+    let lines = content(usize::from(inner.width), doc);
     let room = usize::from(inner.height);
+    let (title, hint) = doc.map_or((TITLE, CLOSE_HINT), |d| (d.title.as_str(), DOC_HINT));
     let scroll = scroll.min(lines.len().saturating_sub(room));
     let quiet = Style::new().fg(theme::MUTED);
-    let mut block = theme::panel(TITLE, theme::Halo::Lavender).title_bottom(Span::styled(format!(" {CLOSE_HINT} "), quiet));
+    let mut block = theme::panel(title, theme::Halo::Lavender).title_bottom(Span::styled(format!(" {hint} "), quiet));
     let more = match (scroll > 0, lines.len() > scroll + room) {
         (true, true) => Some("↑ ↓ más"),
         (true, false) => Some("↑ más"),

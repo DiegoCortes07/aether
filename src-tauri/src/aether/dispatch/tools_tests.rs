@@ -3341,3 +3341,39 @@ fn mission_status_carries_a_compact_usage_summary_from_the_ledger() {
     r.memory.usage_record(&row("u3", Some(0.5), (0, 0, 0))).unwrap();
     assert_eq!(usage(), "tokens 2200 · cache hit 50 % · costo estimado: al menos US$0.75 (1 fila sin tarifa)");
 }
+
+/// `h` on the radar: the screen reads back what AETHER sent an agent. A mission without a handoff shows the task it
+/// typed; once its handoff exists, the handoff, redacted as the agents' own reads are. The agent is found by the host
+/// terminal its mission started or by the handoff its first prompt points to, never by a guess.
+#[test]
+fn the_screen_reads_back_what_aether_sent_an_agent_its_handoff_else_its_task() {
+    let r = rig();
+    let hosted = running_mission(&r, "charla");
+    let (id, task) = { let m = &r.aether.missions.lock().unwrap()[0]; (m.request.id.clone(), m.request.task.clone()) };
+    let dir = std::env::temp_dir().join(format!("aether-sent-request-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = crate::aether::edit::handoff::HandoffStore::new(dir.join(".handoffs"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    // No handoff file: the task the mission typed is the request.
+    let sent = r.aether.sent_request(Some(&hosted), None).unwrap();
+    assert_eq!((sent.title.as_str(), sent.text.as_str()), (format!("Petición enviada · charla ({id})").as_str(), task.as_str()));
+    // With its handoff, the handoff itself, found by the terminal or by the prompt that points to it.
+    let path = store.path_for(&id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "# AETHER handoff\n\n## objective\n\nImplementar el selector.\n").unwrap();
+    let pointer = format!("{} {}", crate::aether::agents::HANDOFF_TASK, path.display());
+    for (hosted, prompt) in [(Some(hosted.as_str()), None), (None, Some(pointer.as_str())), (Some(""), Some(pointer.as_str()))] {
+        let sent = r.aether.sent_request(hosted, prompt).unwrap();
+        assert_eq!(sent.title, format!("Handoff · charla ({id})"), "{hosted:?} {prompt:?}");
+        assert_eq!(sent.text, "# AETHER handoff\n\n## objective\n\nImplementar el selector.\n", "{hosted:?} {prompt:?}");
+    }
+    // A handoff of another run: shown by its id. A session AETHER did not launch: nothing, and why.
+    let other = store.path_for("abc123").unwrap();
+    std::fs::write(&other, "otra misión\n").unwrap();
+    let sent = r.aether.sent_request(None, Some(&format!("{} {}", crate::aether::agents::HANDOFF_TASK, other.display()))).unwrap();
+    assert_eq!((sent.title.as_str(), sent.text.as_str()), ("Handoff · abc123", "otra misión\n"));
+    let refused = r.aether.sent_request(Some("no-such-terminal"), Some("arregla el CSS")).unwrap_err();
+    assert!(refused.starts_with("Esta sesión no tiene una petición de AETHER"), "{refused}");
+    r.aether.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

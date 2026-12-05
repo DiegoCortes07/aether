@@ -2500,7 +2500,7 @@ fn shift_tab_in_the_input_switches_plan_mode_even_over_the_command_preview_and_d
 fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_only() {
     for (k, manage) in [
         (ch('n'), Manage::New), (ch('x'), Manage::Close), (ch('R'), Manage::Restart), (ev(K::Char('r'), M::SHIFT, Kind::Press), Manage::Restart),
-        (ch('d'), Manage::Remove), (ch('r'), Manage::Rename),
+        (ch('d'), Manage::Remove), (ch('r'), Manage::Rename), (ch('h'), Manage::Handoff),
         (ch('D'), Manage::ClearRadar), (ev(K::Char('d'), M::SHIFT, Kind::Press), Manage::ClearRadar),
     ] {
         assert_eq!(State::default().handle(k), Action::Manage(manage), "{k:?}");
@@ -2516,9 +2516,11 @@ fn n_x_and_shift_r_ask_the_loop_to_manage_the_selected_terminal_in_navigation_on
     // they do nothing, and AltGr (Ctrl+Alt) on them is no shortcut (Ctrl+Alt+D keeps being rule 2's Ctrl+D).
     let mut window = State::default();
     window.window = true;
-    for c in ['n', 'x', 'R', 'd', 'r'] {
+    for c in ['n', 'x', 'R', 'd', 'r', 'h'] {
         assert_eq!(window.handle(ch(c)), Action::None, "{c} with a window open");
-        assert_eq!(with_modal().handle(ch(c)), Action::None, "{c} under the picker");
+        // Under the picker `h` keeps moving to the previous agent tab (`ModalTab`): none of them manages anything there.
+        let modal = with_modal().handle(ch(c));
+        assert!(!matches!(modal, Action::Manage(_)) && (c == 'h' || modal == Action::None), "{c} under the picker: {modal:?}");
         let altgr = State::default().handle(ev(K::Char(c), M::CONTROL | M::ALT, Kind::Press));
         assert!(!matches!(altgr, Action::Manage(_)), "{c} with AltGr: {altgr:?}");
     }
@@ -3161,4 +3163,20 @@ fn with_the_rail_o_in_either_case_opens_the_detail_enter_selects_and_esc_closes_
     assert_eq!(classic.handle(kev(K::Char('O'), M::SHIFT)), Action::OpenRawTerminal);
     assert_eq!(classic.handle(key(K::Enter)), Action::Select);
     assert_eq!(classic.handle(key(K::Esc)), Action::None);
+}
+
+/// `h` (rule 21): the loop opens what AETHER sent the selected agent in the help window. It scrolls and closes as the
+/// help does, and `?` afterwards opens the help itself, not the document left behind.
+#[test]
+fn a_document_opens_in_the_help_window_closes_like_it_and_never_outlives_it() {
+    let mut s = State::default();
+    s.open_doc(super::super::help::Doc { title: "Handoff · x (abc123)".into(), text: "hola".into() });
+    assert_eq!((s.modal, s.doc().map(|d| d.text.as_str())), (Some(Modal::Legend), Some("hola")));
+    s.help_bounds = (5, 2);
+    assert_eq!(s.handle(key(K::Down)), Action::Redraw);
+    assert_eq!(s.help_scroll(), 1);
+    assert!(!matches!(s.handle(key(K::Esc)), Action::Manage(_)));
+    assert_eq!((s.modal, s.doc()), (None, None), "closed: no document is shown");
+    assert_eq!(s.handle(ch('?')), Action::OpenHelp);
+    assert_eq!((s.modal, s.doc(), s.help_scroll()), (Some(Modal::Legend), None, 0), "the help, at its top");
 }
