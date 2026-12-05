@@ -457,8 +457,14 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let row = |y: u16| q.clone().map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(top).starts_with("╭ Cuotas") && row(top).ends_with("╮"), "{}", row(top));
     assert_eq!(row(top + 1), "│✻ Claude                                │");
-    assert_eq!(row(top + 2), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
-    assert_eq!(row(top + 3), "│ Sem ▋             5% restante  ↻ 3d 11h│");
+    // A clock's value (and whether the 5h reset is tomorrow) depends on the local zone.
+    for (y, prefix, percent, weekly) in [(top + 2, "│ 5h  █████████▎", "58%", false), (top + 3, "│ Sem ▊", "5%", true)] {
+        let line = row(y);
+        let (battery, clock) = line.strip_suffix('│').unwrap().split_once("↻ ").expect("visible reset clock");
+        assert!(battery.starts_with(prefix) && battery.trim_end().ends_with(percent), "{line}");
+        let shape: String = clock.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+        assert!(shape == "00/00 00:00" || (!weekly && shape == "00:00"), "{line}");
+    }
     assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 40 cells\n{text}");
     // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
     let tip = |y: u16| q.clone().map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();
@@ -3132,6 +3138,35 @@ fn a_bare_slash_draws_the_first_commands_just_above_the_input_bar_at_80x24_and_t
         assert!(row.contains(&format!("/{name} ")), "the table's last rows, in order: /{name}\n{text}");
     }
     assert!(!text.contains("/provider "), "the first rows scrolled out:\n{text}");
+}
+
+#[test]
+fn slash_popup_shares_the_composers_left_edge_and_ends_above_it() {
+    use interface::Interface::{Classic, Rail};
+
+    let mut state = State::default();
+    for event in [KeyCode::Char('i'), KeyCode::Char('/')] {
+        state.handle(KeyEvent::new(event, KeyModifiers::NONE));
+    }
+    for (mode, w, h, x, composer_y) in [
+        (Classic, 120, 30, BAR_X, 29),
+        (Classic, 80, 24, 0, 23),
+        (Rail, 120, 30, 28, 25),
+        (Rail, 140, 30, 28, 25),
+    ] {
+        interface::set(mode);
+        let terminal = drawn(w, h, &state);
+        interface::set(Classic);
+        let buf = terminal.backend().buffer();
+        let bottom = composer_y - 1;
+        let top = bottom - 7; // Six suggestions plus the two border rows.
+        let title: String = (x..x + 12).map(|col| buf[(col, top)].symbol()).collect();
+        assert!(title.starts_with("╭ Comandos"), "{mode:?} {w}x{h}, expected popup at ({x}, {top}):\n{}", screen(&terminal));
+        assert_eq!(buf[(x, bottom)].symbol(), "╰", "{mode:?} {w}x{h}");
+        if mode == Rail {
+            assert_eq!(buf[(x, composer_y)].symbol(), "╭", "the composer's top border stays visible");
+        }
+    }
 }
 
 #[test]

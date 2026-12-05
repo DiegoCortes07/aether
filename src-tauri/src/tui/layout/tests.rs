@@ -231,33 +231,53 @@ fn without_chat_the_layout_is_the_everyday_one() {
 
 // ---- T21b: the command preview sits just above the input bar ----
 
+fn preview_with_room(width: u16, height: u16, rows: usize) -> Option<Rect> {
+    let p = Panels {
+        hud: Rect::new(0, 0, 120, 1),
+        input: Rect::new(0, 1 + height, width, 1),
+        ..panels(120, 30)
+    };
+    preview_area(&p, rows)
+}
+
 #[test]
-fn the_preview_hugs_the_bottom_left_of_the_body_with_a_border_row_on_each_side() {
-    let body = Rect::new(0, 1, 120, 28);
-    assert_eq!(preview_area(body, 4), Some(Rect::new(0, 23, 64, 6)), "four rows, borders, bounded width, bottom of the body");
-    assert_eq!(preview_area(body, 1), Some(Rect::new(0, 26, 64, 3)));
-    assert_eq!(preview_area(body, 40), Some(Rect::new(0, 21, 64, 8)), "at most six rows");
-    assert_eq!(preview_area(Rect::new(0, 1, 40, 10), 2), Some(Rect::new(0, 7, 40, 4)), "never wider than the body");
+fn the_preview_hugs_the_composer_with_a_border_row_on_each_side() {
+    assert_eq!(preview_with_room(120, 28, 4), Some(Rect::new(0, 23, 64, 6)), "four rows, borders, bounded width, above the composer");
+    assert_eq!(preview_with_room(120, 28, 1), Some(Rect::new(0, 26, 64, 3)));
+    assert_eq!(preview_with_room(120, 28, 40), Some(Rect::new(0, 21, 64, 8)), "at most six rows");
+    assert_eq!(preview_with_room(40, 10, 2), Some(Rect::new(0, 7, 40, 4)), "never wider than the composer");
 }
 
 #[test]
 fn a_short_or_narrow_body_gets_fewer_rows_or_none_and_never_leaves_the_body() {
-    let body = Rect::new(0, 1, 30, 4);
-    assert_eq!(preview_area(body, 4), Some(Rect::new(0, 1, 30, 4)), "two rows inside the borders");
-    assert_eq!(preview_area(Rect::new(0, 1, 30, 3), 4), Some(Rect::new(0, 1, 30, 3)), "one row");
-    assert_eq!(preview_area(Rect::new(0, 1, 30, 2), 4), None, "no room for a border and a row");
-    assert_eq!(preview_area(Rect::new(0, 1, 12, 20), 4), None, "too narrow");
-    assert_eq!(preview_area(Rect::new(0, 1, 80, 20), 0), None, "nothing to show");
+    assert_eq!(preview_with_room(30, 4, 4), Some(Rect::new(0, 1, 30, 4)), "two rows inside the borders");
+    assert_eq!(preview_with_room(30, 3, 4), Some(Rect::new(0, 1, 30, 3)), "one row");
+    assert_eq!(preview_with_room(30, 2, 4), None, "no room for a border and a row");
+    assert_eq!(preview_with_room(12, 20, 4), None, "too narrow");
+    assert_eq!(preview_with_room(80, 20, 0), None, "nothing to show");
     for (w, h) in [(20, 6), (21, 7), (39, 12), (80, 24), (200, 60)] {
         let Screen::Panels(p) = layout_for(area(w, h), true) else { panic!("{w}x{h}") };
-        let body = Rect::new(p.hud.x, p.hud.y + p.hud.height, p.hud.width, p.input.y - p.hud.y - p.hud.height);
+        let above_composer = Rect::new(p.input.x, p.hud.bottom(), p.input.width, p.input.y - p.hud.bottom());
         for rows in 0..9 {
-            if let Some(a) = preview_area(body, rows) {
-                assert_eq!(a, a.intersection(body), "{w}x{h} rows {rows}");
-                assert_eq!(a.y + a.height, p.input.y, "{w}x{h}: it ends right above the input row");
+            if let Some(a) = preview_area(&p, rows) {
+                assert_eq!(a, a.intersection(above_composer), "{w}x{h} rows {rows}");
+                assert_eq!((a.x, a.bottom()), (p.input.x, p.input.y), "{w}x{h}: flush with the composer");
             }
         }
     }
+}
+
+#[test]
+fn the_preview_tracks_an_attached_terminals_multiline_composer() {
+    for (w, x, width) in [(80, 9, 64), (120, 84, 45)] {
+        let p = attached(Rect::new(9, 8, w, 40), 4, false).unwrap().panels();
+        assert_eq!(preview_area(&p, 6), Some(Rect::new(x, 36, width, 8)), "{w} columns");
+    }
+    use crate::tui::interface::{self, Interface::{Classic, Rail}};
+    interface::set(Rail);
+    let zoomed = attached(Rect::new(9, 8, 120, 40), 4, true).unwrap().panels();
+    interface::set(Classic);
+    assert_eq!(preview_area(&zoomed, 6), None, "no popup without a visible composer");
 }
 
 // ---------- terminal-manager S2: the input bar grows with a multiline draft ----------

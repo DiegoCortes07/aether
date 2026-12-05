@@ -111,9 +111,10 @@ fn argument_navigation_clamps_filters_and_does_not_change_input_until_acceptance
 
 #[test]
 fn real_mouse_routing_and_buffers_work_at_wide_breakpoint_and_narrow_sizes() {
-    use crate::tui::{layout, mouse, provider, screen_for, modal_body};
+    use crate::tui::{interface::{self, Interface::*}, layout, mouse, provider, screen_for};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    for (width, height) in [(180, 50), (140, 40), (80, 24)] {
+    for (mode, width, height) in [(Classic, 180, 50), (Classic, 140, 40), (Classic, 80, 24), (Rail, 140, 40), (Rail, 120, 30)] {
+        interface::set(mode);
         for text in ["/", "/theme ", "/new "] {
             let mut state = input(text);
             let area = ratatui::layout::Rect::new(0, 0, width, height);
@@ -124,7 +125,8 @@ fn real_mouse_routing_and_buffers_work_at_wide_breakpoint_and_narrow_sizes() {
             let preview = state.preview().unwrap();
             let screen = screen_for(area, &state);
             let layout::Screen::Panels(panels) = screen else { panic!("panels must fit") };
-            let popup = layout::preview_area(modal_body(&panels), preview.rows()).unwrap();
+            let popup = layout::preview_area(&panels, preview.rows()).unwrap();
+            assert_eq!(terminal.backend().buffer()[(popup.x + 1, popup.y + 1)].symbol(), "❯", "the click targets the rendered first suggestion");
             let picker = provider::Picker::default();
             let view = mouse::View { area, content: None, modal: false, help: false, chat: true, picker: &picker, preview: Some(&preview), input_rows: 1 };
             let action = mouse::act_with(&view, screen, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: popup.x + 2, row: popup.y + 1, modifiers: KeyModifiers::NONE });
@@ -134,6 +136,7 @@ fn real_mouse_routing_and_buffers_work_at_wide_breakpoint_and_narrow_sizes() {
             assert!(state.input.ends_with(' '));
         }
     }
+    interface::set(Classic);
 }
 
 #[test]

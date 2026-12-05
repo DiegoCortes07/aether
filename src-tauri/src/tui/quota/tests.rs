@@ -43,6 +43,25 @@ fn rows_of(q: &Quota, id: &str) -> Vec<String> {
 
 const WAITING: &str = "Esperando la línea de estado";
 
+/// Expected clock from the OS's calendar fields, independent of the panel's wording and width logic.
+fn clock_at(at: u64, now: u64) -> (bool, String) {
+    let (date, h, m) = local_clock(at).unwrap();
+    let same_day = date == local_clock(now).unwrap().0;
+    let (_, month, day) = date;
+    let date_prefix = if same_day { String::new() } else { format!("{day:02}/{month:02} ") };
+    (same_day, format!("{date_prefix}{h:02}:{m:02}"))
+}
+
+fn short_reset(delta: u64) -> String {
+    format!("↻ {}", clock_at(NOW + delta, NOW).1)
+}
+
+fn word_reset(delta: u64) -> String {
+    let (same_day, clock) = clock_at(NOW + delta, NOW);
+    let prefix = if same_day { "reinicia a las" } else { "reinicia el" };
+    format!("{prefix} {clock}")
+}
+
 // ---------- providers and S13 ----------
 
 #[test]
@@ -138,7 +157,38 @@ fn claude_with_windows_shows_no_status_copy() {
 // ---------- the battery ----------
 
 #[test]
-fn claude_windows_are_batteries_with_remaining_percent_and_the_reset_countdown() {
+fn provider_resets_are_clocks_in_full_and_compact_layouts() {
+    let now = 1_736_942_400_000; // A fixed start, not the wall clock of the test runner.
+    let mut short = window("5 hours", Some(300), 42.0, None);
+    short.resets_at = Some(now + 1);
+    let mut weekly = window("Weekly", Some(10_080), 12.0, None);
+    weekly.resets_at = Some(now + 3 * 24 * 60 * MIN);
+    let usage = [plan(Agent::Claude, vec![short, weekly]), plan(Agent::Codex, vec![window("5 hours", Some(300), 80.0, None)])];
+    let q = quota_model(&usage, None, now);
+    let is_clock = |time: &str| time.len() == 5 && time.as_bytes()[2] == b':' && digit_runs(time).iter().map(String::len).eq([2, 2]);
+    let full = text(&q, 70, 20);
+    let short = full[1].split_once("reinicia a las ").expect("clock next to the short window").1;
+    let weekly = full[2].split_once("reinicia el ").expect("date next to the weekly window").1;
+    assert!(is_clock(short), "{short}");
+    assert_eq!(short, clock_at(now + 1, now).1);
+    assert_eq!(weekly, clock_at(now + 3 * 24 * 60 * MIN, now).1);
+    let (date, clock) = weekly.split_once(' ').unwrap();
+    assert!(date.len() == 5 && date.as_bytes()[2] == b'/' && is_clock(clock), "{weekly}");
+    let compact = text(&q, 70, 3);
+    assert!(compact[0].contains(&format!("58% ↻ {short}")) && compact[0].ends_with(&format!("88% ↻ {weekly}")), "{compact:?}");
+    assert_eq!(compact[1], "⬡ Codex 5h ██         20%");
+    let narrow = text(&q, 38, 3);
+    assert!(narrow[0].contains("58%") && narrow[0].contains("88%") && !narrow[0].contains('↻'), "{narrow:?}");
+    let rail = q.rail_lines(22);
+    assert!(rail[1].to_string().ends_with(&format!("58% ↻ {short}")));
+    assert!(rail[2].to_string().ends_with(&format!("88% ↻ {weekly}")));
+    assert!(rail[1..=2].iter().all(|line| line.width() == 22));
+    assert!(q.rail_line(70).to_string().contains(&format!("58% ↻ {short} · 88% ↻ {weekly}")));
+}
+
+
+#[test]
+fn claude_windows_are_batteries_with_remaining_percent_and_the_reset_clock() {
     let usage = [plan(
         Agent::Claude,
         vec![
@@ -150,7 +200,7 @@ fn claude_windows_are_batteries_with_remaining_percent_and_the_reset_countdown()
     // beside «N% restante».
     assert_eq!(
         rows_of(&model(&usage, None), "claude"),
-        ["5h  ▕█████▊░░░░▏ 58% restante · reinicia en 2h 05m", "Sem ▕████████▊░▏ 87% restante · reinicia en 3d 4h"]
+        [format!("5h  ▕█████▊░░░░▏ 58% restante · {}", word_reset(125 * MIN)), format!("Sem ▕████████▊░▏ 87% restante · {}", word_reset((3 * 24 * 60 + 4 * 60) * MIN))]
     );
 }
 
@@ -253,9 +303,15 @@ fn an_expired_window_reads_reiniciado_with_a_full_bar_and_no_reset() {
 }
 
 #[test]
-fn a_window_without_a_reset_time_shows_no_reset_text() {
-    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 7.0, None)])];
-    assert_eq!(rows_of(&model(&usage, None), "claude")[0], "5h ▕█████████▎▏ 93% restante");
+fn missing_or_invalid_reset_times_show_no_reset_text() {
+    for at in [None, Some(u64::MAX)] {
+        let mut w = window("5 hours", Some(300), 7.0, None);
+        w.resets_at = at;
+        let q = model(&[plan(Agent::Claude, vec![w])], None);
+        assert_eq!(rows_of(&q, "claude")[0], "5h ▕█████████▎▏ 93% restante");
+        assert!(!text(&q, 70, 1)[0].contains('↻'));
+        assert!(!q.rail_line(70).to_string().contains('↻'));
+    }
 }
 
 #[test]
@@ -265,7 +321,7 @@ fn a_window_without_a_finite_percent_reads_sin_lectura_and_has_no_bar() {
 }
 
 #[test]
-fn reset_time_uses_the_fmt_in_steps() {
+fn inbox_countdown_keeps_the_fmt_in_steps() {
     // Minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
     for (ms, expected) in [
         (30 * MIN, "30m"),
@@ -275,8 +331,7 @@ fn reset_time_uses_the_fmt_in_steps() {
         (48 * 60 * MIN, "2d 0h"),
         (50 * 60 * MIN, "2d 2h"),
     ] {
-        let usage = [plan(Agent::Claude, vec![window("x", Some(300), 1.0, Some(ms))])];
-        assert!(rows_of(&model(&usage, None), "claude")[0].ends_with(&format!("· reinicia en {expected}")), "{expected}");
+        assert_eq!(fmt_in(ms), expected);
     }
 }
 
@@ -304,32 +359,32 @@ fn window_labels_are_short_and_the_week_reads_sem() {
 #[test]
 fn the_model_changes_only_when_what_it_shows_changes() {
     let a = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
-    let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 5_000)), window("Weekly", Some(10_080), 12.0, None)])];
+    let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 1)), window("Weekly", Some(10_080), 12.0, None)])];
     let other = [plan(Agent::Claude, vec![window("5 hours", Some(300), 43.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
     assert_eq!(model(&a, None), model(&same_text, None));
     assert_ne!(model(&a, None), model(&other, None));
-    assert_ne!(model(&a, None), quota_model(&a, None, NOW + 2 * MIN));
+    assert_eq!(model(&a, None), quota_model(&a, None, NOW + 1));
+    assert_ne!(model(&a, None), quota_model(&a, None, NOW + 125 * MIN));
 }
 
 // ---------- narrow panels ----------
 
 #[test]
 fn a_battery_keeps_a_good_bar_by_shortening_its_words_and_never_wraps() {
-    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(125 * MIN))])];
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.4, Some(1))])];
     let q = model(&usage, None);
     let b = &batteries(&q, "claude")[0];
     let at = |w: usize| b.row(q.columns(w), w).plain();
+    let (words, short) = (word_reset(1), short_reset(1));
     // Every word and a bar of up to 16 cells, down to 8.
-    assert_eq!(at(52), "5h ▕█████████▎░░░░░░▏ 58% restante · reinicia en 2h 05m");
-    assert_eq!(at(44), "5h ▕████▋░░░▏ 58% restante · reinicia en 2h 05m");
+    assert_eq!(at(54), format!("5h ▕█████████▎░░░░░░▏ 58% restante · {words}"));
+    assert_eq!(at(46), format!("5h ▕████▋░░░▏ 58% restante · {words}"));
     // Then the reset time shortens and the bar grows back.
-    assert_eq!(at(43), "5h ▕█████████▎░░░░░░▏ 58% restante · ↻ 2h 05m");
-    assert_eq!(at(34), "5h ▕████▋░░░▏ 58% restante · ↻ 2h 05m");
-    // Then «restante» goes.
-    assert_eq!(at(33), "5h ▕█████████▎░░░░░░▏ 58% · ↻ 2h 05m");
-    assert_eq!(at(25), "5h ▕████▋░░░▏ 58% · ↻ 2h 05m");
-    // Then the reset time: the words come back while they leave 8 cells of bar.
-    assert_eq!(at(24), "5h ▕████▋░░░▏ 58% restante");
+    assert_eq!(at(45), format!("5h ▕█████████▎░░░░░░▏ 58% restante · {short}"));
+    assert_eq!(at(33), format!("5h ▕████▋░░░▏ 58% restante · {short}"));
+    // Then «restante» goes, then the reset time.
+    assert_eq!(at(32), format!("5h ▕█████████▎░░░░░░▏ 58% · {short}"));
+    assert_eq!(at(24), format!("5h ▕████▋░░░▏ 58% · {short}"));
     assert_eq!(at(23), "5h ▕█████████▎░░░░░░▏ 58%");
     assert_eq!(at(15), "5h ▕████▋░░░▏ 58%");
     // Under 8 cells the bar shrinks down to 4.
@@ -371,8 +426,8 @@ fn every_battery_shares_its_columns_and_the_reset_time_ends_at_the_right_edge() 
     let ends: Vec<usize> = [("58%", 0), (" 5%", 1), ("100%", 2)].iter().map(|(n, i)| end_of(rows[*i], n)).collect();
     assert!(ends.iter().all(|e| *e == ends[0]), "{ends:?}");
     // Every reset time ends at the right edge of the panel.
-    for (row, reset) in rows.iter().zip(["reinicia en 2h 05m", "reinicia en 3d 11h", "reinicia en 42m"]) {
-        assert_eq!(end_of(row, reset), 60, "{row}");
+    for (row, reset) in rows.iter().zip([125 * MIN, 5_000 * MIN, 42 * MIN].map(word_reset)) {
+        assert_eq!(end_of(row, &reset), 60, "{row}");
         assert_eq!(row.width(), 60);
     }
 }
@@ -398,6 +453,22 @@ fn no_row_is_ever_wider_than_the_panel_for_any_width() {
 // ---------- compact (short bands) ----------
 
 #[test]
+fn a_forty_cell_classic_row_keeps_one_whole_reset_and_both_percentages() {
+    let usage = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(1)), window("Weekly", Some(10_080), 12.0, Some(4_320 * MIN))])];
+    let q = model(&usage, None);
+    assert_eq!(text(&q, 40, 3)[0], format!("✻ Claude 5h █▊  58% {}  Sem ██▋ 88%", short_reset(1)));
+}
+
+#[test]
+fn a_seventy_one_cell_rail_summary_keeps_three_of_four_whole_resets() {
+    let windows = |a, b| vec![window("5 hours", Some(300), 42.0, Some(a * MIN)), window("Weekly", Some(10_080), 12.0, Some(b * MIN))];
+    let usage = [plan(Agent::Claude, windows(2_880_u64, 4_320)), plan(Agent::Codex, windows(5_760_u64, 7_200))];
+    let line = model(&usage, None).rail_line(71);
+    assert_eq!(line.to_string(), format!("✻ 58% {} · 88% {}    ⬡ 58% {} · 88%", short_reset(2_880 * MIN), short_reset(4_320 * MIN), short_reset(5_760 * MIN)));
+    assert!(line.width() <= 71);
+}
+
+#[test]
 fn a_short_band_gets_one_row_per_provider_with_every_window() {
     let usage = [
         plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)]),
@@ -407,7 +478,7 @@ fn a_short_band_gets_one_row_per_provider_with_every_window() {
     assert_eq!(
         rows,
         [
-            "✻ Claude 5h █████▊     58%  Sem ████████▊  88%".to_string(),
+            format!("✻ Claude 5h █████▊     58% {}  Sem ████████▊  88%", short_reset(125 * MIN)),
             "⬡ Codex 5h ██         20%".to_string(),
             format!("Antigravity{}sin lectura", " ".repeat(70 - 11 - 11)),
         ]
@@ -484,10 +555,7 @@ fn allowed_runs(usage: &[PlanUsage]) -> Vec<String> {
                 ok.extend([m, m / 60, m / 1440].iter().map(u64::to_string));
             }
             if let Some(r) = w.resets_at.filter(|r| *r > NOW) {
-                let m = ((r - NOW) as f64 / 60_000.0 + 0.5).floor() as u64;
-                let h = m / 60;
-                ok.extend([m, h, m % 60, h / 24, h % 24].iter().map(u64::to_string));
-                ok.push(format!("{:02}", m % 60));
+                ok.extend(digit_runs(&clock_at(r, NOW).1));
             }
             ok.extend(digit_runs(&w.label));
         }
@@ -781,9 +849,12 @@ fn the_rails_quotas_are_hairline_bars_of_what_is_left_amber_under_25_and_ruby_un
     let rows: Vec<String> = lines.iter().map(line_text).collect();
     assert!(rows.iter().all(|row| row.chars().count() <= 22), "{rows:#?}");
     let claude = rows.iter().position(|row| row.ends_with("Claude")).expect("Claude's name");
-    assert_eq!(rows[claude + 1], format!("5h  {}{}  58%", "━".repeat(8), "─".repeat(5)), "{rows:#?}");
+    let reset = short_reset(60 * MIN);
+    let bar_cells = 22 - 3 - 4 - 1 - Line::from(reset.as_str()).width();
+    let filled = (58 * bar_cells + 50) / 100;
+    assert_eq!(rows[claude + 1], format!("5h {}{} 58% {reset}", "━".repeat(filled), "─".repeat(bar_cells - filled)), "{rows:#?}");
     let bar = |row: usize| lines[row].spans.iter().find(|s| s.content.starts_with('━')).map(|s| s.style.fg);
-    let percent = |row: usize| lines[row].spans.last().map(|s| s.style);
+    let percent = |row: usize| lines[row].spans.iter().find(|s| s.content.ends_with('%')).map(|s| s.style);
     assert_eq!(bar(claude + 1), Some(Some(theme::CALM)));
     assert_eq!(bar(claude + 2), Some(Some(theme::AMBER)), "22 % left: amber");
     assert!(percent(claude + 2).unwrap().add_modifier.contains(Modifier::BOLD));
@@ -796,7 +867,7 @@ fn the_rails_quotas_are_hairline_bars_of_what_is_left_amber_under_25_and_ruby_un
     // Without the right column (under 139 columns): one line of numbers, the low ones in colour; providers with nothing to say are left out.
     let line = q.rail_line(79);
     let text = line_text(&line);
-    assert!(text.contains("58% · 22%") && text.contains("5% · 88%") && !text.contains("Antigravity") && !text.contains("sin lectura"), "{text}");
+    assert!(text.contains(&format!("58% {reset} · 22%")) && text.contains("5% · 88%") && !text.contains("Antigravity") && !text.contains("sin lectura"), "{text}");
     assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
     assert!(line.spans.iter().any(|s| s.content == "5%" && s.style.fg == Some(theme::RUBY)));
     assert!(line_text(&q.rail_line(10)).chars().count() <= 10, "cut to its width");
