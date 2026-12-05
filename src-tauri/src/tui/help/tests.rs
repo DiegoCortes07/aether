@@ -8,9 +8,12 @@ fn text(line: &Line) -> String {
 }
 
 /// The help window drawn in a body that is the whole `w`×`h` screen, scrolled to `scroll`.
-fn drawn(w: u16, h: u16, scroll: usize) -> Buffer {
+fn drawn(w: u16, h: u16, scroll: usize) -> Buffer { drawn_doc(w, h, scroll, None) }
+
+/// The same window showing `doc` instead of the help (`None`: the help).
+fn drawn_doc(w: u16, h: u16, scroll: usize, doc: Option<&Doc>) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render(f, f.area(), scroll)).unwrap();
+    terminal.draw(|f| render(f, f.area(), scroll, doc)).unwrap();
     terminal.backend().buffer().clone()
 }
 
@@ -100,7 +103,7 @@ fn the_window_is_centred_with_a_free_row_above_and_below_and_never_larger_than_t
 #[test]
 fn the_bounds_are_what_scrolls_and_one_page_of_the_window_that_is_drawn() {
     let body = Rect::new(0, 0, 120, 28);
-    let (max, page) = bounds(body);
+    let (max, page) = bounds(body, None);
     let inner = area(body).inner(ratatui::layout::Margin::new(2, 1));
     assert_eq!(page, usize::from(inner.height));
     assert_eq!(max, lines(usize::from(inner.width)).len() - page);
@@ -116,8 +119,30 @@ fn the_bounds_are_what_scrolls_and_one_page_of_the_window_that_is_drawn() {
     let top = drawn(120, 28, 0);
     assert!(row(&top, 2).contains(LEGEND_HEADING) && row(&top, 26).contains(" ↓ más ") && !row(&top, 26).contains("↑ más") && !row(&top, 26).contains("↑ ↓ más"), "{}", row(&top, 26));
     // Nothing to scroll in a body without rows; nothing panics in a tiny one.
-    assert_eq!(bounds(Rect::new(0, 0, 0, 0)).1, 1);
+    assert_eq!(bounds(Rect::new(0, 0, 0, 0), None).1, 1);
     for (w, h) in [(0, 0), (1, 1), (3, 3), (5, 2), (20, 4)] {
         drawn(w, h, 3);
     }
+}
+
+#[test]
+fn the_window_shows_a_document_instead_of_the_help_with_its_title_wrapped_and_scrolled_by_the_same_bounds() {
+    let doc = Doc { title: "Handoff · selector (c73095)".into(), text: format!("# AETHER handoff
+
+## objective
+
+{}
+fin", "palabra ".repeat(160)) };
+    let buf = drawn_doc(60, 16, 0, Some(&doc));
+    let all: Vec<String> = (0..buf.area.height).map(|y| row(&buf, y)).collect();
+    assert!(all[1].contains("Handoff · selector (c73095)"), "{all:#?}");
+    assert!(all.iter().any(|r| r.contains("# AETHER handoff")) && all.iter().any(|r| r.contains("## objective")), "{all:#?}");
+    assert!(all.iter().any(|r| r.contains(DOC_HINT)) && !all.iter().any(|r| r.contains(TITLE) && !r.contains("Handoff")), "{all:#?}");
+    assert!(!all.iter().any(|r| r.contains(LEGEND_HEADING)), "the help is not drawn under the document: {all:#?}");
+    // The long line wraps: nothing is cut, and the bounds count the wrapped rows, so its end is reached by scrolling.
+    let (max, _) = bounds(Rect::new(0, 0, 60, 16), Some(&doc));
+    assert!(max > 0);
+    let end = drawn_doc(60, 16, max, Some(&doc));
+    assert!((0..end.area.height).any(|y| row(&end, y).contains("fin")));
+    assert!(bounds(Rect::new(0, 0, 60, 16), None).0 != max, "the help keeps its own bounds");
 }

@@ -354,6 +354,8 @@ struct Followup { task: String, /// Delivered without the user's yes in this cha
     automatic: bool }
 
 mod launch_selection;
+mod sent_request;
+pub(crate) use sent_request::SentRequest;
 mod open_question;
 mod backlog;
 mod background;

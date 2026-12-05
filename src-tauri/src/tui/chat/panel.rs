@@ -175,6 +175,8 @@ fn radar_note(done: &crate::aether::visibility::HideAll) -> String {
 }
 /// An engine without AETHER's tools (a fake) answering a command.
 const NO_DIRECT: &str = "este chat no puede ejecutar comandos de agentes";
+/// Why `h` shows nothing without AETHER: only its missions have a request to read back.
+const NO_SENT: &str = "Sin AETHER no hay peticiones enviadas que ver: solo sus misiones tienen handoff.";
 /// A typed write while a question waits for its answer.
 const QUESTION_FIRST: &str = "Hay una pregunta pendiente: responde sí o no primero.";
 /// The state a command's job starts in, before the tool reports one.
@@ -217,6 +219,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
     /// from memory; empty for engines without missions.
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
+    /// What AETHER sent the agent of host terminal `hosted` or whose first prompt is `prompt` (`Aether::sent_request`).
+    /// An engine without missions has none to show.
+    fn sent_request(&self, _hosted: Option<&str>, _prompt: Option<&str>) -> Result<aether::SentRequest, String> { Err(NO_SENT.to_owned()) }
     /// One of AETHER's agent tools for a command, with no model call (S11; `Aether::run_direct`). Blocking: called on
     /// the turn thread. The default engine has none.
     fn direct(&self, _call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> { Err(NO_DIRECT.to_owned()) }
@@ -312,6 +317,7 @@ impl Engine for aether::Aether {
     }
     fn mission_unchanged(&self, folder: &str) -> Option<String> { aether::Aether::mission_unchanged(self, folder) }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
+    fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
         self.run_direct(call)
     }
@@ -598,6 +604,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The missions that wait for the user, for the Bandeja (bandeja S2): read from the engine's memory, no git.
     pub(in crate::tui) fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> {
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.inbox_missions())
+    }
+
+    /// What AETHER sent an agent, for the help window (`h` on the radar): its handoff, else the task it typed.
+    pub(in crate::tui) fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> {
+        self.engine.as_ref().map_or_else(|| Err(NO_SENT.to_owned()), |engine| engine.sent_request(hosted, prompt))
     }
 
     /// AETHER's question that waits for the user's «sí», for the Bandeja (bandeja S2): only while its keys may answer

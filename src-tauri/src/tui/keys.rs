@@ -304,6 +304,8 @@ pub(crate) enum Manage {
     ClearRadar,
     /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
     Rename,
+    /// `h`: the help window shows what AETHER sent the selected agent (its mission's handoff, else the task it typed).
+    Handoff,
 }
 
 /// What the caller must do after a key. Payloads are consumed from T8 on.
@@ -503,6 +505,9 @@ pub(crate) struct State {
     submitted: Option<Draft>,
     /// The first row of the help window in view (rule 10).
     help_scroll: usize,
+    /// The document the help window shows instead of the help (`h` on the radar, rule 21: what AETHER sent the selected
+    /// agent); `None` while it shows the help.
+    doc: Option<super::help::Doc>,
     /// How far the help window scrolls and how many rows a page is, as the loop measured the window it draws (rule 10);
     /// before the first measure nothing scrolls.
     pub(crate) help_bounds: (usize, usize),
@@ -1346,7 +1351,21 @@ impl State {
     fn open_help(&mut self) -> Action {
         self.modal = Some(Modal::Legend);
         self.help_scroll = 0;
+        self.doc = None;
         Action::OpenHelp
+    }
+
+    /// The help window opens on `doc` instead of the help, at its top: the same keys scroll and close it.
+    pub(crate) fn open_doc(&mut self, doc: super::help::Doc) {
+        self.modal = Some(Modal::Legend);
+        self.help_scroll = 0;
+        self.help_bounds = (0, 1);
+        self.doc = Some(doc);
+    }
+
+    /// The document the open help window shows instead of the help; `None` for the help itself.
+    pub(crate) fn doc(&self) -> Option<&super::help::Doc> {
+        self.doc.as_ref().filter(|_| self.modal == Some(Modal::Legend))
     }
 
     /// The first row of the help window in view, never past `help_bounds` (a smaller screen since the last key).
@@ -1571,6 +1590,7 @@ impl State {
             KeyCode::Char('D') if !self.window => Action::Manage(Manage::ClearRadar),
             KeyCode::Char('d') if !self.window && key.modifiers.contains(KeyModifiers::SHIFT) => Action::Manage(Manage::ClearRadar),
             KeyCode::Char('d') if !self.window => Action::Manage(Manage::Remove),
+            KeyCode::Char('h') if !self.window => Action::Manage(Manage::Handoff),
             // The next or previous hosted terminal (rule 17).
             KeyCode::Char('>') => Action::CycleTerminal(Dir::Down),
             KeyCode::Char('<') => Action::CycleTerminal(Dir::Up),

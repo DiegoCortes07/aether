@@ -467,6 +467,12 @@ impl Board {
     }
 
     /// T2 target metadata only: selecting a row does not attach to or alter its terminal.
+    /// The first prompt the events of session `id` captured: what it was typed first, when capture kept it.
+    fn first_prompt(&self, id: &str) -> Option<&str> {
+        self.events.iter().filter(|e| e.session_id == id && e.kind == crate::model::Kind::Prompt)
+            .find_map(|e| e.text.as_deref().or(e.detail.as_deref()).filter(|t| !t.trim().is_empty()))
+    }
+
     fn selected_terminal(&self) -> Option<&crate::terminal::protocol::SessionInfo> {
         let id = self.selected_session()?;
         self.hosted.iter().find(|s| radar::host_row_id(s) == id)
@@ -1631,9 +1637,30 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
             board.manage = Some(picker::Manage::Rename(picker::Rename::new(&id, &what.unwrap_or_default(), current.as_deref())));
         }
         (keys::Manage::Rename, None) => panel.tell(NOT_HOSTED_RENAME.to_owned()),
+        // The loop opens it (`open_handoff`): it needs the key machine.
+        (keys::Manage::Handoff, _) => return false,
     }
     true
 }
+
+/// `h` on the radar (rule 21): the help window shows what AETHER sent the selected agent (`Aether::sent_request`: its
+/// mission's handoff, else the task it typed), found by its host terminal or by the handoff its first prompt points to;
+/// otherwise the chat says why there is nothing to show.
+fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> bool {
+    let Some(panel) = panel else { return false };
+    let Some(session) = board.selected_session() else {
+        panel.tell(NO_SESSION_HANDOFF.to_owned());
+        return true;
+    };
+    let hosted = board.selected_terminal().map(|s| s.id.clone());
+    match panel.sent_request(hosted.as_deref(), board.first_prompt(session)) {
+        Ok(sent) => state.open_doc(help::Doc { title: sent.title, text: sent.text }),
+        Err(why) => panel.tell(why),
+    }
+    true
+}
+
+const NO_SESSION_HANDOFF: &str = "Selecciona en el radar el agente cuyo handoff quieres ver.";
 
 /// `/alias <agente> [nombre]` (terminal-manager S8), the terminal client's own command: the loop answers it, since the
 /// names are this computer's (`tui-settings.json`), never AETHER's or the host's. The agent is one of the radar's
@@ -2622,6 +2649,7 @@ where
         }
         // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
         let action = match action {
+            Action::Manage(keys::Manage::Handoff) => if open_handoff(&mut state, &board, panel.as_mut()) { Action::Redraw } else { Action::None },
             Action::Manage(manage) => if manage_terminal(manage, &mut board, panel.as_mut()) { Action::Redraw } else { Action::None },
             other => other,
         };
@@ -3029,7 +3057,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 }
             }
             match state.modal {
-                Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll()),
+                Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
                 Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
                 None => {}
             }
@@ -3613,7 +3641,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     match state.modal {
-        Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll()),
+        Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
         Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
         None => {}
     }
@@ -3762,7 +3790,7 @@ fn modal_body(p: &layout::Panels) -> Rect {
 /// the frame is drawn with (the attached one while a terminal is attached).
 fn help_bounds(area: Rect, state: &State, attached: Option<&terminal_view::Attached>) -> (usize, usize) {
     match screen_of(area, state, attached.map(|view| view.zoom)) {
-        Screen::Panels(p) => help::bounds(modal_body(&p)),
+        Screen::Panels(p) => help::bounds(modal_body(&p), state.doc()),
         Screen::TooSmall(_) => (0, 1),
     }
 }
@@ -3943,6 +3971,7 @@ const TAB_CELLS: usize = 4;
 fn mode(state: &State) -> Span<'static> {
     match state.modal {
         // The help window wears the halo of a floating window, like the picker.
+        Some(Modal::Legend) if state.doc().is_some() => return theme::badge("HANDOFF", theme::FOCUS),
         Some(Modal::Legend) => return theme::badge("AYUDA", theme::FOCUS),
         Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
         None => {}

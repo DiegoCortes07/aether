@@ -1909,7 +1909,7 @@ mod visual {
         let p = panels(120, 40);
         let body = modal_body(&p);
         let area = help::area(body);
-        let (max, page) = help::bounds(body);
+        let (max, page) = help::bounds(body, None);
         assert_eq!(page, usize::from(area.height) - 2);
         let mut state = help_open();
         state.help_bounds = (max, page);

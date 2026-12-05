@@ -4,6 +4,8 @@ use crate::assistant::actions::IssuedProposal;
 use crate::terminal::{launch_models, protocol::LaunchOptions};
 
 const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
+/// The same for a launch whose catalog confirms efforts beside the model (Claude Code, Codex): both are chosen.
+const CHOOSE_EFFORT: &str = "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 /// The same for a Gentle Shell launch, whose choice is the three.
 const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 const STALE: &str = "La solicitud de inicio ya no está pendiente.";
@@ -21,6 +23,12 @@ pub(crate) struct View {
     /// Gentle Shell only: the profile and the effort are chosen beside the model. `None` for every other program (the
     /// model alone is chosen, as before) and when there is no model to choose.
     pub gentle: Option<GentleChoice>,
+    /// Every program but Gentle Shell (whose levels are in `gentle`): the efforts each of `models` accepts beside it, in
+    /// the same order, as `recommend_agent` offers them (`dispatch::models::choices`); none where the catalog confirms
+    /// none or the effort is part of the model id (Antigravity). With any, the effort is chosen after the model.
+    pub efforts: Vec<Vec<String>>,
+    /// The effort the request itself asked for (« (solicitado)»), for every program but Gentle Shell.
+    pub effort: Option<String>,
     /// What the recommendation is for, in a few words («para interfaz», «para revisión de un diff · cuota baja en
     /// Claude»): written beside the recommended row, so the reason is read where the choice is made and is about that
     /// row. It names no model. Empty when nothing is recommended.
@@ -163,14 +171,26 @@ pub(super) struct Selection {
     pub expires_at: u64,
 }
 
+impl View {
+    /// Whether the effort is chosen after the model, outside Gentle Shell: some model of the catalog accepts one.
+    pub(crate) fn chooses_effort(&self) -> bool { self.gentle.is_none() && self.efforts.iter().any(|e| !e.is_empty()) }
+
+    /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
+    fn choose_text(&self) -> &'static str {
+        if self.gentle.is_some() { CHOOSE_GENTLE } else if self.chooses_effort() { CHOOSE_EFFORT } else { CHOOSE }
+    }
+}
+
 impl Selection {
     /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
-    pub(super) fn choose_text(&self) -> &'static str { if self.view.gentle.is_some() { CHOOSE_GENTLE } else { CHOOSE } }
+    pub(super) fn choose_text(&self) -> &'static str { self.view.choose_text() }
 
     /// What is being asked, before the model is chosen: the program and, when there is one, the whole task.
     pub(super) fn summary(&self) -> String {
         let (program, _) = self.request.options();
-        let missing = if self.view.gentle.is_some() { "falta elegir perfil, modelo y esfuerzo" } else { "falta elegir modelo" };
+        let missing = if self.view.gentle.is_some() {
+            "falta elegir perfil, modelo y esfuerzo"
+        } else if self.view.chooses_effort() { "falta elegir modelo y esfuerzo" } else { "falta elegir modelo" };
         match &self.request {
             Request::Agent { then, .. } => {
                 let task = then.as_ref().map(|t| format!(" y pasarle esta tarea: «{}»", clean(&t.task, 800))).unwrap_or_default();
@@ -216,7 +236,7 @@ impl Aether {
             view.tabs = tabs;
         }
         let note = view.note.clone();
-        let choose = if view.gentle.is_some() { CHOOSE_GENTLE } else { CHOOSE };
+        let choose = view.choose_text();
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
@@ -275,6 +295,13 @@ impl Aether {
                 profiles,
             })
         } else { None };
+        // Every other program: the efforts of each model, the ones `recommend_agent` offers beside it. An effort carried
+        // by the model id (Antigravity) is chosen with the model and is never offered apart.
+        let in_model = crate::assistant::actions::launch::engine_for(program).is_some_and(crate::assistant::models::effort_is_in_model);
+        let efforts: Vec<Vec<String>> = if gentle_shell || in_model { Vec::new() } else {
+            catalog.iter().map(|c| c.efforts.iter().flatten().map(|e| (*e).to_owned()).collect()).collect()
+        };
+        let effort = if gentle_shell { None } else { options.effort.clone() };
         // Which model suits the task (every program but Gentle Shell, whose profile is what is recommended), and what
         // the recommendation is for.
         let (recommended, brief) = if models.is_empty() { (None, String::new()) } else {
@@ -287,7 +314,7 @@ impl Aether {
         };
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note,
-            gentle, brief, recommended, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
+            gentle, efforts, effort, brief, recommended, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
         };
         (view, catalog)
     }
