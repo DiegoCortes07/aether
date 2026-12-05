@@ -101,6 +101,7 @@ impl Session {
                 // a placeholder per step would fill Thread with "text written" noise.
                 out.push(call);
                 if !text.is_empty() {
+                    message.asks = crate::model::asks_user(&text);
                     if capture { message.text = Some(truncate(&text, 4000)); }
                     else { message.detail = Some(format!("{} characters", text.chars().count())); }
                     out.push(message);

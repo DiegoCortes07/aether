@@ -80,6 +80,9 @@ pub(super) enum Need {
     Permission { tool: Option<String>, detail: Option<String> },
     /// A session ended in an error, or a mission failed: why, when something says it.
     Failed { why: Option<String> },
+    /// A session's turn ended asking the user something, or a question tool waits for the answer: what it asked, when
+    /// text capture kept it. It is answered in the session's own terminal.
+    Asks { what: Option<String> },
     Question(Asked),
     /// A mission's branch that could be integrated as it stood when the mission settled.
     Ready { slug: String, branch: String, ready: Ready },
@@ -92,6 +95,7 @@ impl Need {
         match self {
             Need::Permission { .. } => 0,
             Need::Failed { .. } => 1,
+            Need::Asks { .. } => 1,
             Need::Question(_) => 2,
             Need::Ready { .. } => 3,
             Need::Quota(_) => 4,
@@ -103,6 +107,7 @@ impl Need {
         match self {
             Need::Permission { .. } => ("◆", theme::AMBER),
             Need::Failed { .. } => ("✕", theme::RUBY),
+            Need::Asks { .. } => ("?", theme::AMBER),
             Need::Question(_) => ("?", theme::LAVENDER),
             Need::Ready { .. } => ("↗", theme::EMERALD),
             Need::Quota(low) => ("◔", if low.left < CRITICAL_SHARE { theme::RUBY } else { theme::AMBER }),
@@ -114,6 +119,7 @@ impl Need {
         match self {
             Need::Permission { .. } => "pide permiso".into(),
             Need::Failed { .. } => "se detuvo".into(),
+            Need::Asks { .. } => "te pregunta".into(),
             Need::Question(_) => "pregunta".into(),
             Need::Ready { .. } => "rama lista".into(),
             Need::Quota(low) => format!("cuota {}", low.window),
@@ -125,6 +131,7 @@ impl Need {
         match self {
             Need::Permission { tool, detail } => detail.clone().or_else(|| tool.clone()).unwrap_or_default(),
             Need::Failed { why } => why.clone().unwrap_or_else(|| "con error".into()),
+            Need::Asks { what } => what.clone().unwrap_or_else(|| "espera tu respuesta".into()),
             Need::Question(asked) => asked.what.clone(),
             Need::Ready { ready, .. } => plural(ready.ahead, "commit", "commits"),
             Need::Quota(low) => format!("queda {} %", low.left),
@@ -178,6 +185,13 @@ pub(super) fn items(s: &Sources) -> Vec<Item> {
         let (need, prefix) = if row.state == "waiting-permission" {
             let asked = s.events.iter().rev().find(|e| e.session_id == row.id && e.kind == EventKind::PermissionRequest);
             (Need::Permission { tool: asked.and_then(|e| e.tool.clone()), detail: asked.and_then(|e| e.detail.as_deref()).map(|d| radar::clean(d, 120)) }, "perm")
+        } else if row.state == "waiting-answer" {
+            // The question is the session's own last answer that asked, or the question tool it left open.
+            let asked = s.events.iter().rev().filter(|e| e.session_id == row.id && crate::assistant::in_session_actor(e).is_none())
+                .find(|e| e.asks || (e.kind == EventKind::ToolStart && e.tool.as_deref().is_some_and(crate::model::asks_with_tool)));
+            // A message's detail is only its length when capture is off; a tool's detail is what it asks.
+            let what = asked.and_then(|e| e.text.as_deref().or(e.detail.as_deref().filter(|_| e.kind == EventKind::ToolStart)));
+            (Need::Asks { what: what.map(|what| radar::clean(what, 160)) }, "ask")
         } else {
             let why = last.and_then(|e| e.detail.as_deref().or(e.text.as_deref())).map(|why| radar::clean(why, 160));
             (Need::Failed { why }, "fail")
@@ -495,6 +509,7 @@ pub(super) fn choices(item: &Item, screen: Option<&[String]>) -> Vec<Choice> {
             Some(id) => vec![choice('R', "reiniciar donde quedó", Answer::Command(format!("restart t-{id}")), "pedido a AETHER: reiniciar")],
             None => Vec::new(),
         },
+        Need::Asks { .. } => Vec::new(),
         Need::Question(asked) if asked.danger => vec![choice('n', "no", Answer::Chat("no"), "respondiste: no")],
         Need::Question(_) => vec![choice('s', "sí", Answer::Chat("sí"), "respondiste: sí"), choice('n', "no", Answer::Chat("no"), "respondiste: no")],
         Need::Ready { slug, ready, .. } => vec![choice('\r', &format!("integrar en {}", ready.base), Answer::Command(format!("merge {slug}")), "pedido a AETHER: integrar")],
@@ -833,6 +848,22 @@ fn render_preview(buf: &mut Buffer, area: Rect, entry: &Entry, screen: Option<&[
             y = render_screen(buf, area, y, item, screen);
             if item.hosted.is_some() && screen.is_some() && choices(item, screen).is_empty() {
                 put(buf, area.x, y, right, &[Span::styled("Este formato se responde en su terminal: o la abre.", muted)]);
+                y += 1;
+            }
+        }
+        Need::Asks { what } => {
+            put(buf, area.x, y, right, &[Span::styled("Te pregunta", muted)]);
+            y += 1;
+            if let Some(what) = what {
+                for line in wrap(what, width) {
+                    put(buf, area.x, y, right, &[Span::styled(line, Style::new().fg(theme::TEXT))]);
+                    y += 1;
+                }
+            }
+            y += 1;
+            y = render_screen(buf, area, y, item, screen);
+            if item.hosted.is_some() {
+                put(buf, area.x, y, right, &[Span::styled("Se responde en su terminal: o la abre.", muted)]);
                 y += 1;
             }
         }

@@ -60,6 +60,18 @@ fn find(rows: &[String], needle: &str) -> (u16, u16) {
     panic!("{needle:?} not drawn:\n{}", rows.join("\n"));
 }
 
+/// Like `find`, from the bottom: a word the radar list on the left also says (a sub-agent's role) is found in the detail.
+fn find_last(rows: &[String], needle: &str) -> (u16, u16) {
+    for (y, row) in rows.iter().enumerate().rev() {
+        if let Some(at) = row.rfind(needle) {
+            return (row[..at].chars().count() as u16, y as u16);
+        }
+    }
+    panic!("{needle:?} not drawn:
+{}", rows.join("
+"));
+}
+
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
 }
@@ -271,7 +283,7 @@ fn a_click_on_a_window_of_the_overview_opens_it_and_a_click_on_the_header_opens_
         // The grid lists the sub-agents by role under their count; the one-row layout says the counts alone.
         let sub = if w == 120 { "Explore" } else { "1 corriendo" };
         for (needle, pane) in [(sub, Pane::Subagents), ("2 modificados", Pane::Files), ("corre cargo", Pane::Message)] {
-            let (x, y) = find(&rows, needle);
+            let (x, y) = find_last(&rows, needle);
             assert_eq!(act_on(&b, w, h, false, click(x + 2, y)), Action::Window(Win::Open(pane)), "{w}x{h} {needle}");
         }
         let (x, y) = find(&rows, "✻ claude · claude-opus-5-5");

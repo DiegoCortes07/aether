@@ -357,3 +357,46 @@ fn a_window_whose_reset_has_passed_gives_no_notice() {
     let unknown = usage(Agent::Claude, vec![window("5 hours", 95.0, None)], T0);
     assert_eq!(quota_notices(&unknown, T0).len(), 1, "no reset time is not a reset window");
 }
+
+// ---- a turn that asks or was interrupted (odd/tasks/subagents-and-attention-states.md S2, S3) ----------------
+
+#[test]
+fn a_root_turn_that_ends_asking_waits_for_the_user_instead_of_finishing() {
+    let mut t = TurnTracker::default();
+    t.observe(&ev("s", T0, Kind::Prompt), T0);
+    t.observe(&tool("s", T0 + 1, "Edit"), T0);
+    let mut answer = ev("s", T0 + 2, Kind::Message);
+    answer.asks = true;
+    t.observe(&answer, T0);
+    let notice = t.observe(&ev("s", T0 + 3, Kind::TurnEnd), T0).expect("a question is news");
+    assert_eq!((notice.id.as_str(), notice.kind), (format!("asks:s:{}", T0 + 3).as_str(), NoticeKind::Blocked));
+    // The hook's copy of the answer says it alone.
+    t.observe(&ev("h", T0, Kind::Prompt), T0);
+    t.observe(&tool("h", T0 + 1, "Write"), T0);
+    let mut stop = ev("h", T0 + 2, Kind::TurnEnd);
+    stop.asks = true;
+    assert_eq!(t.observe(&stop, T0).map(|n| n.kind), Some(NoticeKind::Blocked));
+    // A question followed by more work, or a sub-agent's question, still ends in a finished turn.
+    t.observe(&ev("w", T0, Kind::Prompt), T0);
+    t.observe(&answer_of("w", T0 + 1), T0);
+    t.observe(&sub(answer_of("w", T0 + 2)), T0);
+    t.observe(&tool("w", T0 + 3, "Edit"), T0);
+    assert_eq!(t.observe(&ev("w", T0 + 4, Kind::TurnEnd), T0).map(|n| n.kind), Some(NoticeKind::Finished));
+}
+
+fn answer_of(session: &str, ts: u64) -> AgentEvent {
+    let mut e = ev(session, ts, Kind::Message);
+    e.asks = true;
+    e
+}
+
+#[test]
+fn an_interrupted_root_turn_gives_no_notice() {
+    let mut t = TurnTracker::default();
+    t.observe(&ev("s", T0, Kind::Prompt), T0);
+    t.observe(&tool("s", T0 + 1, "Edit"), T0);
+    let mut end = ev("s", T0 + 2, Kind::TurnEnd);
+    end.detail = Some(crate::model::TURN_ABORTED.into());
+    assert_eq!(t.observe(&end, T0), None);
+    assert_eq!(t.len(), 0, "the turn is closed");
+}

@@ -69,7 +69,7 @@ pub(super) fn is_header_id(id: &str) -> bool {
 /// Observed non-idle session states count as active; host process facts alone
 /// establish neither work nor rest.
 pub(super) fn is_active(state: &str) -> bool {
-    !matches!(state, "idle" | "host-alive" | "host-exited" | "host-stale")
+    !matches!(state, "idle" | "interrupted" | "host-alive" | "host-exited" | "host-stale")
 }
 
 /// Whether a `session_rows` state is work in progress: `working` or `running-tool`.
@@ -77,11 +77,11 @@ pub(super) fn is_working(state: &str) -> bool {
     matches!(state, "working" | "running-tool")
 }
 
-/// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission, at any depth (nothing moves
-/// until it is answered), or it is a session that ended in an error. A failed sub-agent is its parent's business: the
-/// radar marks it, but it is not an alert of its own.
+/// Whether a radar row needs the user (tui-constelacion S1, S2): it waits for a permission or for the answer to a question
+/// it asked, at any depth (nothing moves until it is answered), or it is a session that ended in an error. A failed
+/// sub-agent is its parent's business: the radar marks it, but it is not an alert of its own.
 pub(super) fn needs_user(row: &RadarRow) -> bool {
-    row.state == "waiting-permission" || (row.state == "error" && row.depth == 0)
+    matches!(row.state, "waiting-permission" | "waiting-answer") || (row.state == "error" && row.depth == 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

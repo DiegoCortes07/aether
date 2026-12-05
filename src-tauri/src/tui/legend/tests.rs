@@ -4,10 +4,11 @@ use ratatui::style::Modifier;
 use std::collections::HashSet;
 
 /// The legend section of the help window: the sample, then what it means, from the same column on every row.
-const ROWS: [&str; 8] = [
+const ROWS: [&str; 9] = [
     "  ● ✻ claude        trabajando  <1m  una sesión que trabaja",
     "  ⚙ ⬡ codex         ejecutando  <1m  ejecuta una herramienta",
-    "  ◆ ϟ opencode  espera permiso   3m  necesita tu respuesta",
+    "  ◆ ϟ opencode  espera permiso   3m  necesita tu permiso",
+    "  ? ✻ claude       te pregunta   2m  te hizo una pregunta",
     "  ✕ ✦ agy            con error   4m  terminó con un error",
     "  ○ ◈ deepseek       en reposo  50m  en reposo, y hace cuánto",
     "  +2                                 subagentes: se listan al seleccionar su sesión",
@@ -56,6 +57,7 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         session("k2", 1, "claude", "p", "working", 0),
         session("x", 0, "codex", "p", "running-tool", 0),
         session("o", 0, "opencode", "p", "waiting-permission", 3),
+        session("q", 0, "claude", "p", "waiting-answer", 2),
         session("a", 0, "agy", "p", "error", 4),
         RadarRow { unread: true, ..session("d", 0, "deepseek", "p", "idle", 50) },
         session("d2", 0, "deepseek", "p", "idle", 50),

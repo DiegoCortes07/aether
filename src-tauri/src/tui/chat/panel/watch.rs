@@ -143,9 +143,9 @@ fn activity(s: &SessionInfo, state: Option<&str>) -> Option<Activity> {
         return Some(Activity::Exited(s.exit_code));
     }
     match state {
-        Some("waiting-permission") => Some(Activity::Waiting),
+        Some("waiting-permission" | "waiting-answer") => Some(Activity::Waiting),
         Some("working" | "running-tool") => Some(Activity::Working),
-        Some("idle") => Some(Activity::Idle),
+        Some("idle" | "interrupted") => Some(Activity::Idle),
         Some(_) => None,
         None => match s.idle_ms {
             Some(ms) if ms < WORKING_MS => Some(Activity::Working),

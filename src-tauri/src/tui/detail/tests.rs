@@ -622,7 +622,8 @@ fn the_old_fact_lines_the_files_row_and_the_message_rule_are_gone_and_a_project_
     board.act(&Action::Move(Dir::Up), NOW);
     let (buf, panel) = drawn(&board, 120, 40, &State::default());
     let text = rows(&buf, panel);
-    assert_eq!(text[..4], ["proyecto: one", "sesiones: 1", "activos: 1", "selecciona una sesión para ver su detalle"]);
+    // Its sub-agent inside the session (Explore) is listed under it and counted, as every other sub-agent is.
+    assert_eq!(text[..4], ["proyecto: one", "sesiones: 2", "activos: 2", "selecciona una sesión para ver su detalle"]);
     assert!(!text.join("\n").contains("Subagentes") && !text.join("\n").contains('╭'), "{text:?}");
 }
 
@@ -973,6 +974,9 @@ fn the_window_stays_open_for_another_session_and_starts_again_and_a_project_head
     let mut board = after(board_of(events), &[Win::Open(Pane::Message), Win::Step(Dir::Up), Win::Step(Dir::Up)]);
     assert_eq!((nav(&board).pane, nav(&board).scroll), (Some(Pane::Message), 2));
     assert!(board.window_open());
+    // Its sub-agent inside the session is the next line, a session of its own: the window stays open.
+    board.act(&Action::Move(Dir::Down), NOW);
+    assert!(board.window_open());
     // A project header: the summary is drawn, the keys go back to the radar, and the window is only suspended.
     board.act(&Action::Move(Dir::Down), NOW);
     assert!(!board.window_open(), "nothing to show a window for");
@@ -991,8 +995,10 @@ fn the_window_stays_open_for_another_session_and_starts_again_and_a_project_head
     let mut board = after(board, &[Win::Open(Pane::Subagents)]);
     board.act(&Action::Move(Dir::Up), NOW);
     board.act(&Action::Move(Dir::Up), NOW);
+    board.act(&Action::Move(Dir::Up), NOW);
     let mut board = after(board, &[Win::Step(Dir::Down), Win::Enter]);
     assert_eq!((nav(&board).cursor, nav(&board).sub.as_deref()), (1, Some("kid")));
+    board.act(&Action::Move(Dir::Down), NOW);
     board.act(&Action::Move(Dir::Down), NOW);
     board.act(&Action::Move(Dir::Down), NOW);
     assert_eq!((nav(&board).pane, nav(&board).cursor, nav(&board).sub.clone()), (Some(Pane::Subagents), 0, None));

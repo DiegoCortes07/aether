@@ -113,6 +113,49 @@ pub struct AgentEvent {
     /// How sure Aether is that a permission signal is real; absent for every other event, so old wire shapes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<Confidence>,
+    /// On an assistant `Message` (or a `TurnEnd` that carries the final answer): the text ends by asking the user
+    /// something (`asks_user`). Set by the adapter from the text it read, so it holds with text capture off; absent
+    /// (false) on every other event, so old wire shapes are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
+}
+
+/// The `detail` of a `TurnEnd` that the user interrupted (Codex `turn_aborted`, Gentle Shell `aborted`): the turn
+/// stopped without finishing its task.
+pub const TURN_ABORTED: &str = "turn aborted";
+
+/// Tools whose call is a question to the user that waits for the answer (Claude Code `AskUserQuestion` and
+/// `ExitPlanMode`, Codex `request_user_input`, Gentle Shell `ask_user`/`ask_user_question`).
+pub fn asks_with_tool(tool: &str) -> bool {
+    let t = tool.rsplit([':', '.', '/']).next().unwrap_or(tool).to_ascii_lowercase().replace(['_', '-'], "");
+    matches!(t.as_str(), "askuserquestion" | "exitplanmode" | "requestuserinput" | "askuser" | "askquestion")
+}
+
+/// Whether an assistant message ends by asking the user something: its last line is a question, or it is a question
+/// followed only by the options offered (list items or a table). A question in the middle of a message that goes on
+/// with something else does not count.
+pub fn asks_user(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```")).collect();
+    for line in lines.iter().rev().take(12) {
+        let bare = line.trim_end_matches(|c: char| matches!(c, '*' | '_' | '`' | ')' | '"' | '\'' | '»' | '”' | ' '));
+        if bare.ends_with('?') || bare.ends_with('？') {
+            return true;
+        }
+        if !is_option(line) {
+            return false;
+        }
+    }
+    false
+}
+
+/// A line that offers one choice: a list item (`-`, `*`, `•`, `1.`, `2)`, `a)`, `B.`) or a table row.
+fn is_option(line: &str) -> bool {
+    if line.starts_with(['-', '*', '•', '|', '>']) {
+        return true;
+    }
+    let marker: String = line.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    let short = !marker.is_empty() && (marker.chars().all(|c| c.is_ascii_digit()) && marker.len() <= 2 || marker.len() == 1);
+    short && line[marker.len()..].starts_with(['.', ')'])
 }
 
 /// Where a permission signal comes from: the agent's own hook or frame (`native`), or a guess over the text of the
@@ -171,6 +214,7 @@ impl AgentEvent {
             duration_ms: None,
             tokens: None,
             confidence: None,
+            asks: false,
         }
     }
 }
@@ -228,6 +272,49 @@ mod tests {
         let long = reasoning_pulse(&"palabra ".repeat(200)).unwrap();
         assert!(long.chars().count() <= MAX_PULSE_CHARS && long.ends_with('…'), "{long}");
         assert_eq!(reasoning_pulse(&"é".repeat(MAX_PULSE_CHARS)).unwrap().chars().count(), MAX_PULSE_CHARS);
+    }
+
+    #[test]
+    fn a_message_asks_the_user_only_when_it_ends_with_a_question_or_its_options() {
+        for asks in [
+            "Revisé el módulo. ¿Quieres que también actualice los tests?",
+            "Which one do you prefer?\n\n1. Keep the cache\n2. Drop it",
+            "¿Cuál camino tomo?\n- **A)** rápido\n- **B)** seguro",
+            "Should I proceed?**",
+            "¿Lo hago así?\n\n| opción | costo |\n|---|---|\n| A | 1 |",
+            "¿Seguimos？",
+        ] {
+            assert!(asks_user(asks), "{asks}");
+        }
+        for done in [
+            "",
+            "Listo: los 12 tests pasan.",
+            "¿Por qué fallaba? Porque el parser cortaba la línea. Ya está corregido.",
+            "Why did it fail?\n\nThe cache was stale; I cleared it and the build passes.",
+            "```rust\nlet x = a?;\n```\nDone.",
+        ] {
+            assert!(!asks_user(done), "{done}");
+        }
+    }
+
+    #[test]
+    fn question_tools_are_known_by_their_bare_name_on_every_harness() {
+        for tool in ["AskUserQuestion", "ExitPlanMode", "request_user_input", "mcp__pi:ask_user", "ask_user_question"] {
+            assert!(asks_with_tool(tool), "{tool}");
+        }
+        for tool in ["Bash", "Agent", "Task", "user_input_log", "ask"] {
+            assert!(!asks_with_tool(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn asks_is_omitted_when_false_and_named_on_the_wire_when_set() {
+        let mut e = AgentEvent::new(Agent::Claude, "s", 1, Kind::Message);
+        assert!(serde_json::to_value(&e).unwrap().get("asks").is_none());
+        e.asks = true;
+        let wire = serde_json::to_value(&e).unwrap();
+        assert_eq!(wire["asks"], true);
+        assert!(serde_json::from_value::<AgentEvent>(wire).unwrap().asks);
     }
 
     #[test]

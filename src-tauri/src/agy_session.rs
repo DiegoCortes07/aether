@@ -300,6 +300,7 @@ impl AgyParser {
         }
         if user || v["content"].is_string() {
             let mut e = make_event(self, if user { Kind::Prompt } else { Kind::Message }, "content");
+            e.asks = !user && v["content"].as_str().is_some_and(crate::model::asks_user);
             if capture {
                 if let Some((_, prompt_body)) = subagent_prompt {
                     e.text = Some(cap(prompt_body, 4000));
@@ -906,5 +907,21 @@ mod tests {
             (Some("edit_file"), Some("C:\\Users\\dev\\agent-radar\\ui\\app.js (+3/-2)")),
             (Some("write_file"), Some("C:\\Users\\dev\\agent-radar\\README.md (+2)")),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    #[test]
+    fn an_agy_final_answer_that_asks_is_marked_and_the_users_own_question_is_not() {
+        let asks = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Encontré dos opciones.\n¿Cuál prefieres?\n1. A\n2. B"}"#;
+        for capture in [false, true] {
+            let evs = AgyParser::new("t").parse_line(asks, 1, capture);
+            assert!(evs.iter().any(|e| e.kind == Kind::Message && e.asks), "capture {capture}");
+        }
+        let user = r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"¿qué hiciste?"}"#;
+        assert!(AgyParser::new("t").parse_line(user, 1, true).iter().all(|e| !e.asks));
     }
 }

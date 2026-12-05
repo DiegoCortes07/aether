@@ -314,7 +314,7 @@ impl Notifier {
         }
         let notice = self.tracker.lock().unwrap().observe(e, now_ms);
         if let Some(notice) = notice {
-            let hold = e.kind == Kind::TurnEnd && {
+            let hold = e.kind == Kind::TurnEnd && notice.kind == NoticeKind::Finished && {
                 let verifier = self.verifier.lock().unwrap().clone();
                 match (verifier, e.project.as_deref()) {
                     (Some(f), Some(project)) => f(project),

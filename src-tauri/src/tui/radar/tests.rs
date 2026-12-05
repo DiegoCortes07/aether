@@ -178,7 +178,8 @@ fn random_sequences_never_disagree_with_session_rows() {
                 e
             })
             .collect();
-        let rows = session_rows(&events);
+        // The radar lists the sub-agents inside a session as rows of their own (`session_rows_with_actors`).
+        let rows = crate::assistant::session_rows_with_actors(&events);
         let listed = radar(&events, NOW, Coverage::Live);
         for r in &listed.rows {
             let source = rows.iter().find(|x| x.id == r.id).unwrap();
@@ -620,4 +621,41 @@ fn a_session_keeps_its_project_while_it_is_open_or_rested_less_than_thirty_minut
     // A closed terminal and one the host no longer vouches for keep nothing.
     assert!(!keeps_project(&row("host-exited", 0)));
     assert!(!keeps_project(&row("host-stale", 0)));
+}
+
+// ---------- sub-agents of every harness and the new states (odd/tasks/subagents-and-attention-states.md) ----------
+
+#[test]
+fn a_claude_sub_agent_inside_its_parents_session_sits_under_it_and_leaves_when_rested() {
+    let mut start = ev("s1", Kind::SubagentStart, NOW - 5_000);
+    start.call_id = Some("agent-a1".into());
+    let mut read = tool("s1", Kind::ToolStart, NOW - 4_000, "r1");
+    read.actor_id = Some("a1".into());
+    read.actor = Some("Explore".into());
+    let events = vec![with_project(ev("s1", Kind::Prompt, NOW - 6_000), "/work/blog"), start.clone(), read];
+    let r = radar(&events, NOW, Coverage::Live);
+    let shape: Vec<(String, usize, &str)> = r.rows.iter().map(|row| (row.id.clone(), row.depth, row.state)).collect();
+    assert_eq!(shape, vec![("s1".to_string(), 0, "working"), ("s1/agent-a1".to_string(), 1, "running-tool")]);
+    // Its end mark rests it; ten minutes later it leaves the radar like any rested sub-agent.
+    let mut end = ev("s1", Kind::SubagentEnd, NOW - SUBAGENT_REST_MS - 2_000);
+    end.call_id = Some("a1".into());
+    let mut old = events.clone();
+    for e in &mut old { e.ts -= SUBAGENT_REST_MS; }
+    old.push(end);
+    assert_eq!(radar(&old, NOW, Coverage::Live).rows.len(), 1);
+}
+
+#[test]
+fn a_session_asking_or_interrupted_says_so_in_words() {
+    for (state, word) in [("waiting-answer", "esperando tu respuesta"), ("interrupted", "interrumpida")] {
+        assert_eq!(state_word(state), word);
+    }
+    let mut asks = ev("s", Kind::Message, NOW - 2_000);
+    asks.asks = true;
+    let events = vec![ev("s", Kind::Prompt, NOW - 3_000), asks, ev("s", Kind::TurnEnd, NOW - 1_000)];
+    let r = radar(&events, NOW, Coverage::Live);
+    assert_eq!(r.rows[0].word, "esperando tu respuesta");
+    assert!(crate::tui::tree::needs_user(&r.rows[0]), "a question needs the user");
+    let facts = detail(&session_rows(&events), "s", NOW, Coverage::Live, 0).unwrap();
+    assert!(facts.contains(&"motivo: el turno terminó con una pregunta para ti (observado)".to_string()), "{facts:?}");
 }

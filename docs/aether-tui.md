@@ -1679,7 +1679,9 @@ stays one row); the detail panel carries the rest.
 | `working` | trabajando | `aether.rs:213` (private closure, sentence form), shortened for a column |
 | `running-tool` | ejecutando herramienta | same |
 | `waiting-permission` | esperando permiso | same |
+| `waiting-answer` | esperando tu respuesta | the turn ended with a question for the user, or a question tool (`AskUserQuestion`, `ExitPlanMode`, `request_user_input`) waits; needs the user, never «finished» |
 | `idle` | en reposo | same |
+| `interrupted` | interrumpida | the user stopped the turn (Claude Code «[Request interrupted by user», Codex `turn_aborted`, Gentle Shell `aborted`); never «finished» |
 | `error` | con error | same |
 | `ended` | terminada | new (that closure sends it to «activo»); only reachable in the detail |
 | anything else | estado desconocido | neutral, never echoed |
@@ -1694,7 +1696,8 @@ en vivo» (also with no rows). The detail panel's `motivo` keeps three things ap
 (a `session.end` was seen), «falló: error observado» (an `error` was seen), and «observación perdida: no se puede confirmar
 si sigue activa» (the mirror is not live and the session merely looked active). A session that was observed ending or failing
 keeps that fact even when the mirror is later lost; its `observación:` line says «no en vivo, datos posiblemente incompletos».
-An idle session reads «turno completado (observado)», a silent one past the window «sin actividad reciente: no se sabe si
+An idle session reads «turno completado (observado)», one waiting for an answer «el turno terminó con una pregunta para ti
+(observado)», an interrupted one «turno interrumpido antes de terminar (observado)», a silent one past the window «sin actividad reciente: no se sabe si
 terminó». A closed terminal is never reported as a finished task.
 
 **Selection (S14).** By session id: it survives re-ordering; when the selected id leaves the list the row now at its old
@@ -4123,3 +4126,15 @@ longer need you. Also left out is the old summary's line about what some agents 
 
 **Deviation from the prototype.** The prototype's briefing colours its marks. Here the message is a chat output like
 `/help`'s, and its marks `✕ ◆ ✓` take no colour of their own.
+
+**Questions, interruptions and sub-agents of every harness (odd/tasks/subagents-and-attention-states.md).** Each adapter
+marks an assistant message whose text ends by asking the user (`model::asks_user`: its last line is a question, or a
+question followed only by its options) with `asks`, read at parse time so it holds with text capture off. A turn that ends
+on such a message is `waiting-answer`: listed in the Bandeja as «te pregunta», counted as needing the user, and its toast says
+«Está esperando tu respuesta.» instead of «Terminó». A question in a sub-agent's answer is for its parent and is ignored. A
+turn that has ended stays ended against late lines (a transcript copy of the answer, a tool result, an end mark); a prompt,
+a tool, a permission, an error or a model call (a wake-up turn) starts another one. A Claude Code sub-agent lives inside
+its parent's session (`actor_id`): the radar lists it as a child row `<session>/agent-<id>` (`session_rows_with_actors`),
+and its events no longer move its parent's state or model. A Codex sub-agent whose parent was only seen at startup announces
+that parent first, so it is listed under it. A native `agy` terminal is tied to the conversation whose first request it
+started (`console_link`), so one AGY run is one session.

@@ -1873,7 +1873,7 @@ mod visual {
         assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting session is not bold");
         assert_fg(&cells(&buf, area, "espera permiso"), theme::AMBER, "the permission wait");
         assert_fg(&cells(&buf, area, "con error"), theme::RUBY, "the error");
-        let name = cells(&buf, Rect::new(area.x, area.y + 9, area.width, 1), "proyecto");
+        let name = cells(&buf, Rect::new(area.x, area.y + 10, area.width, 1), "proyecto");
         assert_fg(&name, theme::NEUTRAL, "the folded project");
         assert_bold(&name, "the folded project");
         for what in ["una sesión que trabaja", "un proyecto plegado"] {
