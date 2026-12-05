@@ -5218,7 +5218,8 @@ fn ctrl_b_y_in_the_history_copies_the_rows_in_view_not_the_live_screen() {
     let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
     let (frame, _) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel(), ctrl('b'), press(KeyCode::Char('y'))]);
     let copied = clipboard::get().unwrap().unwrap_or_default();
-    let shown: Vec<&str> = frame.lines().filter_map(|row| row.split('│').nth(1)).map(str::trim).filter(|cell| cell.starts_with("linea ")).collect();
+    // The scroll thumb (┃) replaces the right border (│), not a cell of terminal output.
+    let shown: Vec<&str> = frame.lines().filter_map(|row| row.split(['│', '┃']).nth(1)).map(str::trim).filter(|cell| cell.starts_with("linea ")).collect();
     assert_eq!(copied.lines().collect::<Vec<_>>(), shown, "exactly the rows the pane shows\n{frame}");
     assert!(copied.contains("linea 30") && !copied.contains("linea 59"), "{copied}");
     // The history mode (Ctrl+B [) copies what it shows the same way.
