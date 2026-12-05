@@ -44,6 +44,9 @@ mod profile_intent;
 mod first_task_live;
 #[cfg(all(test, windows))] // drives the Windows-only headless observer
 mod eval_live;
+/// Spike (odd/tasks/aether-mcp-spike.md): the read-only tools as a stdio MCP server, over the same headless observer.
+#[cfg(windows)]
+pub mod mcp_serve;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
 #[cfg(test)]
 pub(crate) static REAL_NATIVE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

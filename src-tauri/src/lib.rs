@@ -111,6 +111,11 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     if first == SETUP_FLAG {
         return Some(tui::setup(&args[2..]));
     }
+    // Spike: AETHER's read-only tools as a stdio MCP server (`--mcp-serve --root <folder>`).
+    #[cfg(windows)]
+    if first == aether::mcp_serve::FLAG {
+        return Some(aether::mcp_serve::main(&args[2..]));
+    }
     // So is the headless observer: `--observer --data-root <root>`.
     if first == OBSERVER_FLAG {
         return Some(run_observer(&args[2..]));
