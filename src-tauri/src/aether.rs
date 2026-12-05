@@ -64,6 +64,7 @@ mod missing_sessions;
 mod prefetch;
 mod thread;
 mod research;
+pub(crate) mod console_queue;
 
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4), and for a question about how something works in
@@ -452,7 +453,7 @@ pub struct Aether {
     delegation_reason: Mutex<Option<(PathBuf, edit::Reason)>>,
     /// Database `AetherTurn.id` of the user message that opened the active turn.
     current_turn_id: Mutex<Option<i64>>,
-    console_events: Mutex<Option<std::sync::mpsc::Sender<ConsoleMessage>>>,
+    console_events: Mutex<Option<console_queue::Sender>>,
     /// Consecutive failed verification checks keyed by `(conversation, normalized_project_key)`.
     failed_checks: Mutex<HashMap<(String, String), u8>>,
     #[cfg(test)]
@@ -1585,8 +1586,8 @@ impl Aether {
     }
 
     /// The in-process console replaces its plain event receiver before the first turn.
-    pub(crate) fn console_events(&self) -> std::sync::mpsc::Receiver<ConsoleMessage> {
-        let (tx, rx) = std::sync::mpsc::channel();
+    pub(crate) fn console_events(&self) -> console_queue::Receiver {
+        let (tx, rx) = console_queue::channel();
         *self.console_events.lock().unwrap() = Some(tx);
         rx
     }

@@ -292,7 +292,8 @@ impl Session {
         let mut polled = self.hidden_polled.lock().unwrap_or_else(PoisonError::into_inner);
         if polled.is_some_and(|t| t.elapsed() < HIDDEN_POLL) { return false; }
         *polled = Some(std::time::Instant::now());
-        let now = crate::persistence::read_hidden_ids(&self.memory_db);
+        // A database a writer holds right now is read on a later tick, never waited for here.
+        let Some(now) = crate::persistence::read_hidden_ids(&self.memory_db) else { return false };
         let hidden = self.events.hidden();
         if now == hidden.ids() { return false; }
         hidden.replace_ids(now);
@@ -335,7 +336,9 @@ impl Session {
     fn api_spend(&self, now_ms: u64) -> Vec<crate::persistence::ApiSpend> {
         let mut slot = self.spend.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.0.is_none_or(|read| read.elapsed() >= SPEND_POLL) {
-            *slot = (Some(std::time::Instant::now()), crate::persistence::read_api_spend(&self.memory_db, now_ms));
+            slot.0 = Some(std::time::Instant::now());
+            // Busy: keep the last sums and read again after the next `SPEND_POLL`.
+            if let Some(spend) = crate::persistence::read_api_spend(&self.memory_db, now_ms) { slot.1 = spend; }
         }
         slot.1.clone()
     }

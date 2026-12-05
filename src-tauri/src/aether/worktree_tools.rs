@@ -687,25 +687,6 @@ impl Aether {
         let Ok(programs) = term.programs() else {
             return self.refuse(TOOL, "no se pudo consultar los programas disponibles del host de terminales; reinicia Radar e inténtalo de nuevo");
         };
-        let live = term.list().ok();
-        let active = self
-            .missions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| m.settled.is_none())
-            .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive)))
-            .count();
-        if active + self.active_integrators() >= dispatch_tools::MAX_ACTIVE {
-            return self.refuse(
-                TOOL,
-                &format!(
-                    "ya hay {} misiones en marcha; espera a que alguna termine o detenla con stop_agent",
-                    dispatch_tools::MAX_ACTIVE
-                ),
-            );
-        }
-
         let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         let named = call.text("program");
         let files_text = conflicted_files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");

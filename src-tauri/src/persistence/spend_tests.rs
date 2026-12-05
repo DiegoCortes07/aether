@@ -47,20 +47,38 @@ fn a_call_without_a_price_is_counted_apart_and_never_as_free() {
 }
 
 #[test]
+fn a_locked_database_answers_at_once_instead_of_waiting_for_the_writer() {
+    let dir = std::env::temp_dir().join(format!("agent-radar-spend-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join(DB_FILE);
+    Memory::open(&db).unwrap().record_api_spend("openai-api", "gpt-6.1-sol", NOW, Some(3_240));
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let started = std::time::Instant::now();
+    let read = read_api_spend(&db, NOW);
+    assert!(started.elapsed() < std::time::Duration::from_millis(100), "the terminal's tick waited {:?} for the lock", started.elapsed());
+    assert_eq!(read, None, "a busy database is not 'nothing spent': the terminal keeps the last sums");
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    assert_eq!(of(&read_api_spend(&db, NOW).unwrap(), "openai-api").today_micro_usd, 3_240);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn another_process_reads_what_this_one_wrote_and_an_absent_database_reads_as_nothing() {
     let dir = std::env::temp_dir().join(format!("agent-radar-spend-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join(DB_FILE);
-    assert!(read_api_spend(&db, NOW).is_empty());
+    assert_eq!(read_api_spend(&db, NOW), Some(Vec::new()));
     assert!(!db.exists(), "reading never creates the database");
     {
         let m = Memory::open(&db).unwrap();
         m.record_api_spend("openai-api", "gpt-6.1-sol", NOW, Some(3_240));
-        assert_eq!(read_api_spend(&db, NOW), m.api_spend(NOW), "the read-only reader sees the same sums while the writer is open");
+        assert_eq!(read_api_spend(&db, NOW), Some(m.api_spend(NOW)), "the read-only reader sees the same sums while the writer is open");
     }
-    assert_eq!(of(&read_api_spend(&db, NOW), "openai-api").today_micro_usd, 3_240);
+    assert_eq!(of(&read_api_spend(&db, NOW).unwrap(), "openai-api").today_micro_usd, 3_240);
     // The next local day: nothing today, the month keeps it (NOW is mid-month in every time zone).
-    let tomorrow = read_api_spend(&db, NOW + DAY);
+    let tomorrow = read_api_spend(&db, NOW + DAY).unwrap();
     assert_eq!((of(&tomorrow, "openai-api").today_micro_usd, of(&tomorrow, "openai-api").month_micro_usd), (0, 3_240));
     std::fs::remove_dir_all(&dir).unwrap();
 }

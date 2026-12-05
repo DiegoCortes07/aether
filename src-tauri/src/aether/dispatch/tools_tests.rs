@@ -557,6 +557,21 @@ fn routine_model_mission_uses_saved_autonomy_but_not_unknown_destination_scope()
 }
 
 #[test]
+fn many_missions_run_at_once_without_a_count_cap() {
+    let r = rig();
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() }, 3).unwrap();
+    let slugs = ["uno", "dos", "tres", "cuatro", "cinco"];
+    for slug in slugs {
+        let out = result(r.aether.run_tool(&Call { tool: "dispatch_mission".into(), args: serde_json::json!({"repo":r.repo(), "task":"agrega un test", "slug":slug}) }, 4000));
+        assert!(out.contains("Creé el worktree") && !out.contains("misiones en marcha"), "{slug}: {out}");
+        assert!(r.t.root.join("proj-worktrees").join(slug).is_dir(), "{slug}");
+    }
+    assert_eq!(r.host.spawned.lock().unwrap().len(), slugs.len(), "every mission got its own terminal");
+    assert_eq!(r.memory.audit_list(50).iter().filter(|a| a.action_kind == "aether_dispatch_mission" && a.execution_status == "auto_ok").count(), slugs.len());
+    r.aether.stop_all();
+}
+
+#[test]
 fn external_worktree_groups_with_parent_without_a_mission() {
     let r = rig();
     let external = r.t.root.join("external-tree");

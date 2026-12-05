@@ -859,6 +859,17 @@ fn exit_prunes_oldest_without_removing_live_sessions() {
     client.kill(&keep).unwrap();
 }
 
+#[test]
+fn more_than_eight_sessions_run_at_once_without_a_count_cap() {
+    let scratch = Scratch::new("many");
+    let (client, _) = client(&scratch, 60_000);
+    let cwd = scratch.dir.to_string_lossy();
+    let ids: Vec<String> = (0..10).map(|_| client.spawn("test-shell", &cwd, None, 80, 24).unwrap().id).collect();
+    let list = client.list().unwrap();
+    assert!(ids.iter().all(|id| list.iter().any(|s| &s.id == id && s.alive)));
+    for id in &ids { client.kill(id).unwrap(); }
+}
+
 fn closed_without_reply(port: u16, frame: &[u8]) -> bool {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();

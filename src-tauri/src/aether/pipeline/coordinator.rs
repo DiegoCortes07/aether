@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{self as pl, Gate, MissionPipeline, PipelineStatus, PipelineStep, StepStatus, WorktreeMode, TASK_CHARS};
-use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motive, MAX_ACTIVE};
+use crate::aether::dispatch::tools::{new_shortid, Mission, MissionRequest, Motive};
 use crate::aether::dispatch::worktree::{self, Plan};
 use crate::aether::workspace::Runner;
 use crate::aether::{record_turn, Aether, AetherEvent};
@@ -260,15 +260,12 @@ impl Aether {
         if step.gate == Gate::RequireUserApproval { Verdict::Waits } else { Verdict::Done }
     }
 
-    /// Launches the steps that became ready, in declared order, while there is room for missions and the budget allows.
+    /// Launches the steps that became ready, in declared order, while the budget allows.
     fn launch_ready(&self, memory: &Memory, p: &mut MissionPipeline, missions: &[Mission], epoch: u64) {
         let ready: Vec<String> = pl::ready_steps(p).iter().map(|s| s.step_id.clone()).collect();
         for id in ready {
             // «parar todo» since this tick began: nothing is claimed or launched (the stop also paused the pipeline).
             if self.mission_epoch.load(Ordering::SeqCst) != epoch { return; }
-            let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none()).count() + self.active_integrators();
-            // Held back, not failed: the next settle ticks again.
-            if active >= MAX_ACTIVE { return; }
             // The caps of the project and, for a dependent, those of its parents' missions too.
             let parents: Vec<String> = p.step(&id).map(|s| s.depends_on.iter().filter_map(|d| p.step(d)).filter_map(|d| d.mission_id.clone()).collect()).unwrap_or_default();
             let gate = self.budget_gate_missions(Path::new(&p.repo), &parents, false);

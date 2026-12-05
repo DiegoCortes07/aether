@@ -4,8 +4,8 @@
 //!
 //! Only a store built with `NativeTranscriptStore::feed_scoped` has one. Aether's chat tools and the history CLI build
 //! their own stores and keep reading the file on every call.
-use super::{NativeSource, Streamed, Walked};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
+use super::{NativeSource, Streamed, Walked, FNV_START};
+use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom}, path::PathBuf, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
 
 /// Filtered text kept across every file, in bytes. One file never holds more than `MAX_BYTES` (16 MiB), and a file
 /// over that limit keeps only its "too large" verdict.
@@ -22,7 +22,56 @@ const HASHES: usize = 8;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Key { pub path: PathBuf, pub len: u64, pub modified: SystemTime }
 
-struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)> }
+/// A fast streaming hash of a file's leading bytes, eight at a time (not cryptographic: it tells a local file that
+/// was edited from one that only grew). Its state after any byte count is a value, so a pass that stopped at the end of
+/// a line hands it to the pass that continues from there.
+#[derive(Clone, Copy)]
+pub(super) struct PrefixHash { h: u64, carry: [u8; 8], n: usize }
+/// Equal when the same bytes were hashed: the carry counts only up to `n` (the rest is stale).
+impl PartialEq for PrefixHash { fn eq(&self, o: &Self) -> bool { self.h == o.h && self.n == o.n && self.carry[..self.n] == o.carry[..o.n] } }
+impl PrefixHash {
+    pub(super) fn new() -> Self { Self { h: FNV_START, carry: [0; 8], n: 0 } }
+    pub(super) fn update(&mut self, mut bytes: &[u8]) {
+        let word = |h: u64, w: [u8; 8]| (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if self.n > 0 {
+            let take = (8 - self.n).min(bytes.len());
+            self.carry[self.n..self.n + take].copy_from_slice(&bytes[..take]);
+            self.n += take;
+            bytes = &bytes[take..];
+            if self.n < 8 { return; }
+            self.h = word(self.h, self.carry);
+            self.n = 0;
+        }
+        let words = bytes.chunks_exact(8);
+        let rest = words.remainder();
+        for w in words { self.h = word(self.h, w.try_into().unwrap_or([0; 8])); }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.n = rest.len();
+    }
+}
+
+/// What continuing a kept text over a longer version of its file needs: where the last whole line ended, the filter's
+/// cross-line state at that point, and the hash of every byte before it.
+#[derive(Clone)]
+pub(super) struct Resume { pub consumed: u64, pub calls: HashSet<String>, pub hash: PrefixHash }
+impl Resume {
+    /// Whether the first `consumed` bytes of `file` are exactly the bytes this was taken from. Reads them all, in
+    /// large chunks; a short or failed read is a mismatch. Leaves the handle's position unspecified.
+    pub(super) fn matches(&self, mut file: &fs::File) -> bool {
+        if file.seek(SeekFrom::Start(0)).is_err() { return false; }
+        let (mut hash, mut left) = (PrefixHash::new(), self.consumed);
+        let mut buf = vec![0u8; 1024 * 1024];
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            if file.read_exact(&mut buf[..want]).is_err() { return false; }
+            hash.update(&buf[..want]);
+            left -= want as u64;
+        }
+        hash == self.hash
+    }
+}
+
+struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)>, resume: Option<Resume> }
 
 #[derive(Default)]
 pub(super) struct FeedCache {
@@ -71,7 +120,16 @@ impl FeedCache {
         }
         self.clock += 1;
         self.bytes += size;
-        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, body, size, used: self.clock, hashes: Vec::new() });
+        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, body, size, used: self.clock, hashes: Vec::new(), resume: None });
+    }
+    /// Remembers where the text just kept can be continued from.
+    pub(super) fn keep_resume(&mut self, key: &Key, resume: Resume) {
+        if let Some(kept) = self.kept_mut(key) { kept.resume = Some(resume); }
+    }
+    /// The text kept for an older, shorter version of this path and where to continue it.
+    pub(super) fn resumable(&self, key: &Key) -> Option<(Arc<Streamed>, Resume)> {
+        let kept = self.texts.get(&key.path).filter(|k| k.len < key.len)?;
+        Some((kept.body.clone(), kept.resume.clone()?))
     }
 
     /// The remembered hash state closest below `offset` in this version's text, as (offset, state).

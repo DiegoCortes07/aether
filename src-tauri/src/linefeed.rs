@@ -67,14 +67,17 @@ impl Cursor {
         self.partial.extend_from_slice(&buf);
 
         let mut lines = Vec::new();
-        while let Some(pos) = self.partial.iter().position(|b| *b == b'\n') {
-            let raw: Vec<u8> = self.partial.drain(..=pos).collect();
-            let text = String::from_utf8_lossy(&raw);
+        let mut start = 0;
+        while let Some(len) = self.partial[start..].iter().position(|b| *b == b'\n') {
+            let text = String::from_utf8_lossy(&self.partial[start..start + len]);
             let text = text.trim();
             if !text.is_empty() {
                 lines.push(text.to_owned());
             }
+            start += len + 1;
         }
+        // One move of the unfinished tail, not one per line: a 4 MiB read of short lines stays linear.
+        self.partial.drain(..start);
         if self.partial.len() > MAX_PARTIAL_BYTES {
             self.partial.clear();
         }
@@ -128,6 +131,20 @@ mod tests {
         let mut c = Cursor::at_end(&p);
         std::fs::write(&p, "x\n\n  \ny\n").unwrap();
         assert_eq!(c.poll(&p).lines, vec!["x", "y"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_large_read_returns_every_line_in_order_and_keeps_the_partial_tail() {
+        let (p, dir) = temp_file("big.jsonl");
+        let body: String = (0..20_000).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        append(&p, &format!("{body}  \n{{\"tail\""));
+        let mut c = Cursor::at_start();
+        let lines = c.poll(&p).lines;
+        assert_eq!(lines.len(), 20_000);
+        assert_eq!((lines[0].as_str(), lines[19_999].as_str()), ("{\"n\":0}", "{\"n\":19999}"));
+        append(&p, ":1}\n");
+        assert_eq!(c.poll(&p).lines, vec!["{\"tail\":1}"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

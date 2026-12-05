@@ -79,15 +79,6 @@ impl Aether {
         self.background.running().iter().filter(|j| j.kind == AUDIT).count()
     }
 
-    fn resolve_capacity(&self, term: &dyn Terminals) -> Result<(), String> {
-        let live = term.list().map_err(|_| "no pude consultar las terminales para comprobar el límite de misiones")?;
-        let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none() && live.iter().any(|s| s.id == m.hosted && s.alive)).count();
-        if active + self.active_integrators() >= tools::MAX_ACTIVE {
-            return Err(format!("ya hay {} misiones en marcha (incluidos integradores); espera a que alguna termine o detenla", tools::MAX_ACTIVE));
-        }
-        Ok(())
-    }
-
     pub(super) fn resolve_mission(&self, call: &super::protocol::Call) -> ToolOutcome {
         match self.prepare_resolution(&call.text("mission")) {
             Ok(req) => self.ask_op(Op::ResolveMission(Box::new(req)), vec![]),
@@ -116,7 +107,6 @@ impl Aether {
         let diff = format!("Misión:\n{}\nBase:\n{}", preview(&patch(r, &p.repo, &ancestor, &tip, &files)?), preview(&patch(r, &p.repo, &ancestor, &base, &files)?));
         let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
         if let Some(why) = term.spawn_refusal() { return Err(why.into()); }
-        self.resolve_capacity(&*term)?;
         let programs = term.programs().map_err(|_| "no se pudo consultar los programas disponibles del host de terminales")?;
         let pick = router::choose("", TASK, &programs)?;
         let id = uuid::Uuid::new_v4().simple().to_string()[..6].to_owned();
@@ -137,7 +127,6 @@ impl Aether {
         let result = (|| {
             let engine = self.engine().ok_or("el motor de Aether no está disponible")?;
             let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
-            self.resolve_capacity(&*term)?;
             self.resolve_still_current(&req)?;
             let ticket = self.background.start(AUDIT, &req.mission.plan.repo.to_string_lossy(), &format!("integrador de «{}»", req.slug), now_ms())?;
             let (memory, audit) = self.admit_op(&Op::ResolveMission(Box::new(req.clone())), true)?;

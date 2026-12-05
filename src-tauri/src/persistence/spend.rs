@@ -42,12 +42,10 @@ fn load(conn: &Connection, now_ms: u64) -> Vec<ApiSpend> {
 }
 
 /// The spend as a client that does not own the database reads it (the terminal's quota panel): read-only, and an
-/// absent file or table reads as nothing spent, never as an error on screen.
-pub fn read_api_spend(path: &Path, now_ms: u64) -> Vec<ApiSpend> {
-    use rusqlite::OpenFlags;
-    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return Vec::new() };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    load(&conn, now_ms)
+/// absent file or table reads as nothing spent, never as an error on screen. `None` while a writer holds the
+/// database: the terminal reads this on its UI tick and keeps the last value rather than wait.
+pub fn read_api_spend(path: &Path, now_ms: u64) -> Option<Vec<ApiSpend>> {
+    super::read_without_waiting(path, |conn| load(conn, now_ms))
 }
 
 impl Memory {

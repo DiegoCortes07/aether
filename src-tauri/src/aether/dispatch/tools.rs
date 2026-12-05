@@ -17,8 +17,6 @@ use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
 
-/// Missions still being watched at once; more is refused until one settles.
-pub const MAX_ACTIVE: usize = 3;
 /// Missions remembered by this run (settled ones go first).
 const MAX_KEPT: usize = 16;
 /// Paths named in one diff summary.
@@ -614,12 +612,6 @@ impl Aether {
         let requested_slug = call.text("slug");
         let named_slug = !requested_slug.is_empty();
         let slug = if named_slug { requested_slug } else { worktree::slugify(&task) };
-        // Active = still being watched AND its terminal is still listed and alive: a mission whose task was held
-        // back, or whose watch ended early, must not hold a slot forever.
-        let live = term.list().ok();
-        let active = self.missions.lock().unwrap().iter().filter(|m| m.settled.is_none())
-            .filter(|m| live.as_ref().map_or(true, |list| list.iter().any(|s| s.id == m.hosted && s.alive))).count();
-        if active + self.active_integrators() >= MAX_ACTIVE { return self.refuse(TOOL, &format!("ya hay {MAX_ACTIVE} misiones en marcha; espera a que alguna termine o detenla con stop_agent")); }
         let id = new_shortid();
         let planned = match &folder {
             Some(path) => worktree::valid_slug(&slug).map(|()| worktree::Plan::folder(path.clone(), &slug)),

@@ -107,12 +107,10 @@ fn load(conn: &Connection) -> HashMap<String, bool> {
 }
 
 /// The hidden ids of the database at `path`, read-only: it creates nothing and answers empty when the file or
-/// the table is missing. For a process (the terminal) that must not open `Memory`.
-pub fn read_hidden_ids(path: &Path) -> HashSet<String> {
-    use rusqlite::OpenFlags;
-    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return HashSet::new() };
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    load(&conn).into_keys().collect()
+/// the table is missing. For a process (the terminal) that must not open `Memory`. `None` while a writer holds the
+/// database: the terminal reads this on its UI tick and keeps the set it has rather than wait.
+pub fn read_hidden_ids(path: &Path) -> Option<HashSet<String>> {
+    read_without_waiting(path, |conn| load(conn).into_keys().collect())
 }
 
 impl Memory {
