@@ -4,7 +4,7 @@
 //!
 //! Only a store built with `NativeTranscriptStore::feed_scoped` has one. Aether's chat tools and the history CLI build
 //! their own stores and keep reading the file on every call.
-use super::{fnv, NativeSource, Stopped, Streamed, Walked, FNV_START};
+use super::{NativeSource, Streamed, Walked, FNV_START};
 use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom}, path::PathBuf, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
 
 /// Filtered text kept across every file, in bytes. One file never holds more than `MAX_BYTES` (16 MiB), and a file
@@ -22,33 +22,53 @@ const HASHES: usize = 8;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Key { pub path: PathBuf, pub len: u64, pub modified: SystemTime }
 
-/// Bytes hashed at each end of the part of a file a kept text was filtered from, to tell that file still starts the same.
-const WINDOW: u64 = 64 * 1024;
+/// A fast streaming hash of a file's leading bytes, eight at a time (not cryptographic: it tells a local file that
+/// was edited from one that only grew). Its state after any byte count is a value, so a pass that stopped at the end of
+/// a line hands it to the pass that continues from there.
+#[derive(Clone, Copy)]
+pub(super) struct PrefixHash { h: u64, carry: [u8; 8], n: usize }
+/// Equal when the same bytes were hashed: the carry counts only up to `n` (the rest is stale).
+impl PartialEq for PrefixHash { fn eq(&self, o: &Self) -> bool { self.h == o.h && self.n == o.n && self.carry[..self.n] == o.carry[..o.n] } }
+impl PrefixHash {
+    pub(super) fn new() -> Self { Self { h: FNV_START, carry: [0; 8], n: 0 } }
+    pub(super) fn update(&mut self, mut bytes: &[u8]) {
+        let word = |h: u64, w: [u8; 8]| (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if self.n > 0 {
+            let take = (8 - self.n).min(bytes.len());
+            self.carry[self.n..self.n + take].copy_from_slice(&bytes[..take]);
+            self.n += take;
+            bytes = &bytes[take..];
+            if self.n < 8 { return; }
+            self.h = word(self.h, self.carry);
+            self.n = 0;
+        }
+        let words = bytes.chunks_exact(8);
+        let rest = words.remainder();
+        for w in words { self.h = word(self.h, w.try_into().unwrap_or([0; 8])); }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.n = rest.len();
+    }
+}
 
 /// What continuing a kept text over a longer version of its file needs: where the last whole line ended, the filter's
-/// cross-line state at that point, and hashes of the first and last `WINDOW` bytes before it.
+/// cross-line state at that point, and the hash of every byte before it.
 #[derive(Clone)]
-pub(super) struct Resume { pub consumed: u64, pub calls: HashSet<String>, head: u64, tail: u64 }
+pub(super) struct Resume { pub consumed: u64, pub calls: HashSet<String>, pub hash: PrefixHash }
 impl Resume {
-    /// `None` when nothing whole was read or the file cannot be read back.
-    pub(super) fn at(file: &fs::File, stopped: Stopped) -> Option<Self> {
-        let (head, tail) = windows(file, stopped.consumed)?;
-        Some(Self { consumed: stopped.consumed, calls: stopped.calls, head, tail })
+    /// Whether the first `consumed` bytes of `file` are exactly the bytes this was taken from. Reads them all, in
+    /// large chunks; a short or failed read is a mismatch. Leaves the handle's position unspecified.
+    pub(super) fn matches(&self, mut file: &fs::File) -> bool {
+        if file.seek(SeekFrom::Start(0)).is_err() { return false; }
+        let (mut hash, mut left) = (PrefixHash::new(), self.consumed);
+        let mut buf = vec![0u8; 1024 * 1024];
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            if file.read_exact(&mut buf[..want]).is_err() { return false; }
+            hash.update(&buf[..want]);
+            left -= want as u64;
+        }
+        hash == self.hash
     }
-    pub(super) fn matches(&self, file: &fs::File) -> bool { windows(file, self.consumed) == Some((self.head, self.tail)) }
-}
-/// Hashes of the first and the last `WINDOW` bytes of `file[..end]`; `None` for an empty prefix or a short read.
-fn windows(file: &fs::File, end: u64) -> Option<(u64, u64)> {
-    if end == 0 { return None; }
-    let len = end.min(WINDOW);
-    let at = |start: u64| {
-        let mut buf = vec![0; len as usize];
-        let mut file = file;
-        file.seek(SeekFrom::Start(start)).ok()?;
-        file.read_exact(&mut buf).ok()?;
-        Some(fnv(FNV_START, &buf))
-    };
-    Some((at(0)?, at(end - len)?))
 }
 
 struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)>, resume: Option<Resume> }

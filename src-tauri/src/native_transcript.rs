@@ -319,20 +319,21 @@ impl NativeTranscriptStore {
         };
         let key = feed::Key { path, len, modified };
         if let Some(kept) = feed::lock(cache).text(&key) { return Ok((kept, Some(key))); }
-        // A file that only grew since its text was kept, and still starts with the bytes that text was filtered from
-        // (its first and last 64 KiB before the resume point hash as they did; a bounded check, not every byte):
-        // filter just what was appended after the last whole line. Anything else is filtered again from its start.
-        let prior = feed::lock(cache).resumable(&key).filter(|(_, resume)| resume.matches(&file));
+        // A file that only grew since its text was kept, and whose first `consumed` bytes (up to the end of the last whole
+        // line kept) all hash as they did: filter just what was appended. Anything else is filtered again from its start.
+        // The hash reads the whole prefix, so it runs after the cache lock is released.
+        let resumable = feed::lock(cache).resumable(&key);
+        let prior = resumable.filter(|(_, resume)| resume.matches(&file));
         let (streamed, stopped) = match prior {
             Some((body, resume)) => match (&*body, (&file).seek(SeekFrom::Start(resume.consumed))) {
-                (Streamed::Ok((text, malformed, _)), Ok(_)) => stream(source, &file, Some(Resumed { consumed: resume.consumed, calls: resume.calls, text: text.clone(), malformed: *malformed }))?,
+                (Streamed::Ok((text, malformed, _)), Ok(_)) => stream(source, &file, Some(Resumed { consumed: resume.consumed, calls: resume.calls, hash: resume.hash, text: text.clone(), malformed: *malformed }))?,
                 _ => from_start(source, &file)?,
             },
             // Checking the prefix moved the handle.
             None => from_start(source, &file)?,
         };
         let streamed = Arc::new(streamed);
-        let resume = matches!(&*streamed, Streamed::Ok(..)).then(|| feed::Resume::at(&file, stopped)).flatten();
+        let resume = matches!(&*streamed, Streamed::Ok(..)).then(|| feed::Resume { consumed: stopped.consumed, calls: stopped.calls, hash: stopped.hash }).filter(|r| r.consumed > 0);
         if stamp(&file) != Some((len, modified)) { return Ok((streamed, None)); }
         let mut kept = feed::lock(cache);
         kept.keep_text(&key, streamed.clone());
@@ -452,18 +453,18 @@ fn from_start(source: NativeSource, mut file: &fs::File) -> Result<(Streamed, St
 
 /// What a filter pass carries from one line to the next and so must hand to a pass that continues it: the filtered
 /// text and malformed count so far, and the tool calls whose results are withheld (the filter's only cross-line state).
-pub(super) struct Resumed { pub consumed: u64, pub calls: HashSet<String>, pub text: String, pub malformed: usize }
-/// Where a pass stopped: the bytes up to the end of its last whole line, and the call set at that point.
-pub(super) struct Stopped { pub consumed: u64, pub calls: HashSet<String> }
+pub(super) struct Resumed { pub consumed: u64, pub calls: HashSet<String>, pub hash: feed::PrefixHash, pub text: String, pub malformed: usize }
+/// Where a pass stopped: the bytes up to the end of its last whole line, the call set and the hash of those bytes.
+pub(super) struct Stopped { pub consumed: u64, pub calls: HashSet<String>, pub hash: feed::PrefixHash }
 
 /// `filtered_jsonl_stream`, optionally continuing a pass over the same file from the end of its last whole line;
 /// `file` must then already be positioned at `from.consumed`.
 fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Result<(Streamed, Stopped), String> {
     let start = from.as_ref().map_or(0, |r| r.consumed);
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1 - start));
-    let (mut text, mut malformed, mut incomplete, mut calls) = match from {
-        Some(r) => (r.text, r.malformed, false, r.calls),
-        None => (String::new(), 0usize, false, HashSet::new()),
+    let (mut text, mut malformed, mut incomplete, mut calls, mut hash) = match from {
+        Some(r) => (r.text, r.malformed, false, r.calls, r.hash),
+        None => (String::new(), 0usize, false, HashSet::new(), feed::PrefixHash::new()),
     };
     let mut buf = Vec::new();
     let mut first = start == 0;
@@ -474,7 +475,7 @@ fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Resul
         let n = reader.read_until(b'\n', &mut buf).map_err(|_| "source unreadable")?;
         if n == 0 { break; }
         raw_read = raw_read.saturating_add(n as u64);
-        if raw_read > MAX_RAW_BYTES { return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new() })); }
+        if raw_read > MAX_RAW_BYTES { return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new(), hash: feed::PrefixHash::new() })); }
         let has_nl = buf.ends_with(b"\n");
         let mut slice: &[u8] = if has_nl { &buf[..buf.len() - 1] } else { &buf[..] };
         if first {
@@ -486,6 +487,7 @@ fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Resul
             break;
         }
         consumed = raw_read;
+        hash.update(&buf);
         let line = slice.strip_suffix(b"\r").unwrap_or(slice);
         if line.iter().all(u8::is_ascii_whitespace) { continue; }
         if line.len() > MAX_LINE_BYTES { malformed += 1; continue; }
@@ -495,12 +497,12 @@ fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Resul
         let record = match source { NativeSource::Claude => claude(&raw, &mut calls), NativeSource::Codex => codex(&raw, &mut calls), NativeSource::Agy => sanitize(&raw) };
         let encoded = record.to_string();
         if text.len().saturating_add(encoded.len() + 1) > MAX_BYTES {
-            return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new() }));
+            return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new(), hash: feed::PrefixHash::new() }));
         }
         text.push_str(&encoded);
         text.push('\n');
     }
-    Ok((Streamed::Ok((text, malformed, incomplete)), Stopped { consumed, calls }))
+    Ok((Streamed::Ok((text, malformed, incomplete)), Stopped { consumed, calls, hash }))
 }
 
 

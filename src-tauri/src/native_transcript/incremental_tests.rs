@@ -118,3 +118,37 @@ fn only_the_appended_lines_go_through_the_filter() {
     assert_eq!(second["content"], expected);
     assert_eq!(filtered_bytes(), user(201).len() - 1, "only the new line was filtered for the cursor page");
 }
+
+fn call_for(path: &str) -> String {
+    format!("{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"Read\",\"input\":{{\"file_path\":\"{path}\"}}}}]}}}}\n")
+}
+fn result_of(body: &str) -> String {
+    format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"{body}\"}}]}}}}\n")
+}
+
+/// A tool call far (over 64 KiB) from both ends of the kept prefix, rewritten in place to a sensitive path with the
+/// same length, must still withhold the result appended afterwards, as a fresh read does.
+#[test]
+fn a_tool_call_rewritten_in_the_middle_of_the_kept_prefix_still_withholds_its_result() {
+    let (safe, sensitive) = (format!("C:/p/{}", "safe_x"), format!("C:/p/id_{}", "rsa"));
+    assert_eq!(safe.len(), sensitive.len());
+    let before = format!("{}{}{}", lines(0..3000), call_for(&safe), lines(3000..6000));
+    let (fx, store) = grows_like_a_fresh_read(&before, |fx| {
+        fx.write(&before.replace(&safe, &sensitive));
+        fx.append(&result_of("zzz-secret-body"));
+    });
+    let text = fx.pages(&store).1;
+    assert!(text.contains(WITHHELD) && !text.contains("zzz-secret-body"), "leaked");
+}
+
+/// Same rewrite in the first and in the last line before the resume point, and one byte in the middle of a line.
+#[test]
+fn a_single_byte_changed_anywhere_in_the_kept_prefix_is_filtered_again() {
+    let before = lines(0..4000);
+    for at in [3, before.len() / 2, before.len() - 5] {
+        let mut bytes = before.clone().into_bytes();
+        bytes[at] = if bytes[at] == b'x' { b'y' } else { b'x' };
+        let changed = String::from_utf8(bytes).unwrap();
+        grows_like_a_fresh_read(&before, |fx| { fx.write(&changed); fx.append(&user(4000)); });
+    }
+}
