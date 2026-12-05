@@ -140,6 +140,8 @@ node scripts/verify.mjs
 
 World incluye un árbol de sesiones: cada sesión viva con su último prompt (enmascarado y acotado), la herramienta en curso, los subagentes que lanzó y su actividad reciente, con los subagentes anidados bajo quien los llamó. El detalle completo está en `aether-retained-sources.md` (“What World carries about sessions”). El interruptor «Investigar por su cuenta» solo controla la búsqueda local y las colas de terminal, no `session_read`/`session_list`.
 
+Si preguntas qué hace un agente, qué hizo, por qué o cuánto le falta, un campo vacío en World no cierra la consulta. AETHER debe contrastar las fuentes disponibles de ese agente y citar la que respalda cada conclusión: por ejemplo, el informe de sesión para el motivo declarado y el diff de Git para el cambio observado. Si puede verificar el cambio pero no el motivo, responde con el cambio y «motivo: sin datos». No convierte una lista de tareas en una estimación de tiempo.
+
 ## Proyectos: `project_card`, `scan_projects` y `list_projects` (T5 de aether-full-visibility)
 
 Herramientas de solo lectura y a demanda; no hay indexador ni proceso periódico. Todas devuelven datos locales no confiables (`origin: local:project`).

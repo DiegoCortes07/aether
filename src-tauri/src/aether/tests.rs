@@ -3171,11 +3171,11 @@ fn first_request_guidance_triangulates_agent_work_with_git() {
 fn staff_engineer_diagnosis_reads_engram_architecture_memory_without_depending_on_it() {
     let rules = delivered_status_guidance();
     for phrase in [
-        "Architectural memory: when analysing what an agent is doing or delivered, also read the project's architecture decisions and conventions saved in Engram",
-        "memory_projects to resolve the exact project key when needed, then memory_context and memory_search on the module, feature or decision the agent touches, only with an exact project match.",
-        "say plainly when the changes contradict a previous decision or update it, naming both sources.",
-        "Keep what you observed (Git, sessions, World), what you recall (Engram) and what you infer distinct in natural prose.",
-        "Engram is context, never a gate: if it is offline, partial or has no exact project, say so in one sentence and finish the diagnosis with Git and the sessions; never fail, wait for it or guess a project.",
+        "Architectural memory: in the same parallel steps, read Engram's architecture decisions and conventions for the agent's work and deliverables.",
+        "Resolve the exact key with memory_projects if needed; only on an exact match use memory_context and memory_search for the module, feature or decision.",
+        "Compare changes with prior decisions and conventions; name both sources for contradictions or updates.",
+        "Distinguish observations (Git, sessions, World), recollections (Engram) and inferences in natural prose.",
+        "If Engram is offline, partial or lacks an exact match, say so in one sentence and finish with Git and sessions; never fail, wait or guess a project.",
     ] {
         assert!(rules.contains(phrase), "missing architectural memory step: {phrase}");
     }
@@ -3189,10 +3189,10 @@ fn staff_engineer_exhausts_terminal_transcript_and_diff_before_reporting_unobser
     let rules = delivered_status_guidance();
     for phrase in [
         "Exhaust available evidence before saying unobserved",
-        "call terminal_agents with target (or mission) whenever the agent runs in a Radar terminal",
+        "Call terminal_agents with target (or mission) whenever the agent runs in a Radar terminal",
         "session_read (view \"index\", \"text\", or \"tail\":true, plus subagent actorId when relevant)",
         "git diff/show or read_file to verify what actually changed",
-        "Only report something as unobserved after checking the relevant source and confirming it is genuinely absent.",
+        "For each fact still unsupported, follow every available source relevant to the missing fact for that same agent:",
     ] {
         assert!(rules.contains(phrase), "missing proactive evidence rule: {phrase}");
     }
@@ -3206,8 +3206,8 @@ fn staff_engineer_reads_the_architecture_and_reports_a_delivery_phase() {
     for phrase in [
         "Architectural reading: before warning about scope drift, check whether the edited files are complementary layers of one feature (for example Web UI + Rust TUI, code + tests, or sibling worktrees).",
         "A build failure or a red test while a milestone is being closed is normal operational friction, not drift.",
-        "never invent percentages or assume unobserved tests; report the real phase of the delivery cycle from Git and code (exploration/design, active implementation, verification/closing tests, or clean tree/ready)",
-        "saying naturally what is verified and what is your phase estimate",
+        "no invented percentages or assumed tests.",
+        "From Git and code, distinguish verified facts from the estimated phase in natural prose: exploration/design, active implementation, verification/closing tests, or clean tree/ready.",
     ] {
         assert!(rules.contains(phrase), "missing: {phrase}");
     }
@@ -3218,10 +3218,10 @@ fn staff_engineer_reads_the_architecture_and_reports_a_delivery_phase() {
 fn staff_engineer_answer_goes_from_product_to_detail() {
     let rules = delivered_status_guidance();
     let parts = [
-        "the real goal and the big picture (the problem it solves and the active branch or worktree; never open with bash commands)",
-        "what is already delivered (short, plain-language bullets grouping milestones and the value each adds; only use a commit table `| Commit | Tipo | Descripción | Archivos clave |` when the user asks for commit-level detail)",
-        "what it is doing now (the milestone in progress and its intent in plain words; quote literal commands only for a blocker or a recurring failure)",
-        "the state of the tree and the next step (clean or dirty, what remains, and whether it needs the user's action or is on its way to closing)",
+        "goal, problem solved and active branch/worktree, never commands first",
+        "delivered milestones and their value in short plain bullets; commit table `| Commit | Tipo | Descripción | Archivos clave |` only on request for commit detail",
+        "current milestone and intent in plain words, literal commands only for blockers or recurring failures",
+        "clean/dirty tree and next step: what remains and whether it needs user action or is nearing closure",
     ];
     let at: Vec<usize> = parts.iter().map(|p| rules.find(p).unwrap_or_else(|| panic!("missing answer part: {p}"))).collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "the parts must come in product-to-detail order: {at:?}");
@@ -3255,14 +3255,14 @@ fn explaining_what_an_agent_changed_reads_the_content_and_says_what_and_why() {
     let rules = delivered_status_guidance();
     for phrase in [
         "Explaining what an agent changed (\"¿qué hizo?\", \"explícame los cambios\", \"¿por qué lo cambió?\")",
-        "\"only documentation changed\" or \"no tocó código\" is a category, never an explanation",
-        "read the content of every change: git diff or git show of the changed files (documents included;",
+        "categories like \"only documentation changed\" or \"no tocó código\" aren't explanations",
+        "This turn, read every change with git diff/show (docs too; read_file for long sections)",
         "session_read with \"view\":\"index\" and \"kinds\":[\"prompt\",\"report\",\"reasoning\",\"edit\"]",
-        "WHAT changed in substance (sections, decisions, rules or behavior, before/after when it helps, never just a file name)",
-        "WHY it changed (the task, the agent's report or reasoning; say when it is your inference)",
+        "WHAT changed (sections, decisions, rules or behavior, before/after if helpful, not file names alone)",
+        "WHY (cite the stated reason from the task or public report; distinguish inference)",
         "what it means for the user",
-        "close with a short plain-language paragraph (\"En simple: ...\")",
-        "When the user insists or asks again (\"pero explícame\", \"¿qué hizo??\"), your previous answer was not enough",
+        "Close with a short plain paragraph (\"En simple: ...\")",
+        "If asked again (\"pero explícame\", \"¿qué hizo??\"), read deeper",
         "never repeat or rephrase the previous answer",
     ] {
         assert!(rules.contains(phrase), "missing explanation rule: {phrase}");
@@ -5096,10 +5096,23 @@ fn agent_tree_refuses_unknown_arguments_without_echoing_them_and_stays_bounded()
 }
 
 #[test]
+fn agent_answers_exhaust_relevant_sources_and_cite_each_finding() {
+    let rules = delivered_status_guidance();
+    for phrase in [
+        "follow every available source relevant to the missing fact for that same agent",
+        "Name the source beside each fact",
+        "say «sin datos» only for the part still unsupported",
+        "si sigue sin constar, cita el cambio y di «motivo: sin datos»",
+    ] {
+        assert!(rules.contains(phrase), "missing agent evidence rule: {phrase}");
+    }
+}
+
+#[test]
 fn rules_name_agent_tree_and_keep_agent_status_store_only() {
     assert!(RULES.contains("\"tool\":\"agent_tree\""));
     for phrase in ["encargo registrado; contenido no capturado", "codex no tiene subagentes observables", "ended_result_unobserved",
-        "La tarea «Lee primero el handoff: …» nunca es el objetivo", "Si objective o why son null, o falta la fase, di «sin datos»"] {
+        "La tarea «Lee primero el handoff: …» nunca es el objetivo", "Si objective o why son null, o falta la fase, contrasta la misión y la sesión del mismo agente antes de decir «sin datos»"] {
         assert!(RULES.contains(phrase), "{phrase}");
     }
     assert!(RULES.contains("agent_status y last_failure leen SOLO la evidencia derivada"));
@@ -6692,7 +6705,7 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
         assert!(announces_work(step), "{step}");
     }
     assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
-    assert!(RULES.contains("gets a short answer, about 100 words, unless the user asks to explain in depth"));
+    assert!(RULES.contains("about 100 words unless asked for depth"));
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
@@ -6701,19 +6714,19 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
 #[test]
 fn progress_against_a_task_list_and_a_file_read_are_answered_from_the_code_not_the_plan() {
     for phrase in [
-        "How much is left of a task list that was read, and what a named file does, are not quick",
-        "judge each task against the code read, not against its [x] marks",
+        "For a task list you read, go task by task; for a named file, pass by pass.",
+        "After reading the task list and files written, judge tasks by code, not [x]",
         "| Tarea | Estado | En el código |",
-        "the count of tasks with their code written out of the total (a count from that table, never a made-up percentage)",
-        "a plan states intent, the file states fact",
-        "Markup alone (an element, id or style no code uses yet) does not make a task partial: the task is missing until code does it.",
-        "A claim about the data (a formula, a ratio) only when every row read bears it out.",
-        "Then review it as a careful reviewer would, naming each defect with its function or line, in five passes over the code that exists, defects first: (1) a function, flag or export written and never called, set or listed where it is needed",
-        "(6) each plan detail the code does differently (a signature, a text, a value), then briefly what is missing. Quote each defect's line; one you cannot quote is not one.",
-        "(2) each handler and state flag: does every action respect pause, game over or loading, can a key fire it twice",
-        "Work each one through with the code's own values and give the exact result (NaN, not Infinity",
-        "List only real defects; say none was found when that is so.",
-        "A named file not written yet: say so, then give what the plan specifies for it in detail",
+        "Count tasks with code written out of the total from the table",
+        "explain behavior using code names, not plan intent",
+        "Unused markup (element, id or style) is missing, not partial.",
+        "Claim formulas or ratios only if every row read supports them.",
+        "Review defects first: (1) functions, flags or exports not called, set or listed where needed",
+        "(6) deviations from planned signatures, text or values, then briefly what's missing. Give function or line, quote the offending line",
+        "(2) whether handlers/flags honor pause, game over and loading, or a key can fire twice",
+        "trace actual values to the exact result (NaN, not Infinity)",
+        "Report only proven defects or say none found.",
+        "If a named file isn't written, say so and give the planned signatures, formulas, values and controls as intent.",
         "When reads disagree, the file read whole wins.",
     ] {
         assert!(RULES.contains(phrase), "missing: {phrase}");
