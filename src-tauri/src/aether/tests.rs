@@ -927,7 +927,17 @@ fn first_request_with_replaced_root_withholds_old_git_facts() {
     let outside_index = std::fs::read(outside.join(".git/index")).unwrap();
     let outside_head = std::fs::read(outside.join(".git/HEAD")).unwrap();
     let original = root.with_extension("original");
-    std::fs::rename(&root, &original).unwrap();
+    // A short-lived process (git, an antivirus scan) can still hold the folder open; Windows then refuses
+    // the rename with «Access is denied» for a moment (seen on CI), so retry it for a few seconds.
+    let rename_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::rename(&root, &original) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && std::time::Instant::now() < rename_deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => break result.unwrap(),
+        }
+    }
     r.folder = original;
     let junction = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(&root).arg(&outside).output().unwrap();
     assert!(junction.status.success(), "fixture junction: {}", String::from_utf8_lossy(&junction.stderr));
