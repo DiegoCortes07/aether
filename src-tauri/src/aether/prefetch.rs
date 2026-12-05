@@ -43,36 +43,134 @@ fn name_word(word: &str) -> Option<&str> {
 /// Searches a how-it-works question gets from the README's own names for it.
 const MAX_ANCHORS: usize = 4;
 /// Words of such a question that name no topic of the project.
-const NOT_TOPICS: [&str; 16] = ["funciona", "funcionan", "implementado", "implementada", "implementa", "explícame", "explicame", "detalle",
-    "asistente", "acciones", "proyecto", "aether", "están", "cómo", "como", "sistema"];
+const NOT_TOPICS: [&str; 44] = [
+    "funciona", "funcionan", "implementado", "implementada", "implementa", "explícame", "explicame", "detalle",
+    "asistente", "acciones", "proyecto", "aether", "están", "cómo", "como", "sistema",
+    "respuesta", "respuestas", "construye", "aplica", "ejecuta", "internamente", "intenta", "herramientas",
+    "nativas", "sobre", "puede", "pueden", "donde", "dónde", "entre", "desde", "hasta", "cuál", "cuáles",
+    "cuales", "quién", "quien", "todos", "todas", "hacer", "tiene", "tienen", "motor",
+];
+
+/// Blocks of `readme` that match at least one topic stem of `user`, ordered by distinct matching stems (most relevant first).
+fn ranked_readme_blocks<'a>(user: &str, readme: &'a str) -> Vec<(usize, Vec<&'a str>)> {
+    let lower = user.to_lowercase();
+    let mut stems: Vec<String> = words(&lower).filter(|w| w.chars().count() >= 5 && !NOT_TOPICS.contains(w)).map(|w| w.chars().take(5).collect()).collect();
+    stems.sort();
+    stems.dedup();
+    if stems.is_empty() { return Vec::new(); }
+    let lines: Vec<&str> = readme.lines().collect();
+    let mut blocks: Vec<(usize, usize, Vec<&str>)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].to_lowercase();
+        let hits = stems.iter().filter(|s| line.contains(s.as_str())).count();
+        if hits == 0 { i += 1; continue; }
+        // The line and the bullets nested under it.
+        let indent = lines[i].len() - lines[i].trim_start().len();
+        let mut end = i + 1;
+        while end < lines.len() && !lines[end].trim().is_empty() && lines[end].len() - lines[end].trim_start().len() > indent { end += 1; }
+        let block = lines[i..end].to_vec();
+        let block_lower = block.join("\n").to_lowercase();
+        let score = stems.iter().filter(|s| block_lower.contains(s.as_str())).count();
+        blocks.push((score, i, block));
+        i = end.max(i + 1);
+    }
+    blocks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    blocks.into_iter().map(|(score, _, block)| (score, block)).collect()
+}
+
+/// A backtick token worth searching as a code anchor (constants like `AUTORIZO PELIGRO`, identifiers like
+/// `action_audit_log`, dotfiles like `.env`), excluding shell commands (`npm install -g`, `aether --help`) and HTTP codes (`E404`).
+fn is_anchor_token(name: &str) -> bool {
+    let len = name.chars().count();
+    if name.contains('%') || name.contains(['\\', '/']) { return false; }
+    if name.starts_with('.') && len >= 4 && !name.contains(' ') { return true; }
+    if !(4..=60).contains(&len) { return false; }
+    if name.len() == 4 && name.starts_with('E') && name[1..].bytes().all(|b| b.is_ascii_digit()) { return false; }
+    if name.contains(' ') {
+        // Multi-word anchors must be ALL-CAPS phrases (e.g. `AUTORIZO PELIGRO`), never CLI commands like `npm install -g`.
+        return name.split_whitespace().all(|w| w.chars().all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_'));
+    }
+    true
+}
 
 /// The names the README gives, in backticks, in the blocks about what `user` asks (a line that names one of its topics and
 /// the bullet lines under it): `AUTORIZO PELIGRO`, `action_audit_log`, `.git-credentials` for «frenos, permisos y
 /// auditoría». Topics match by their first five letters, so «auditoría» finds «auditoría» and «audit».
 pub(super) fn anchors(user: &str, readme: &str) -> Vec<String> {
-    let lower = user.to_lowercase();
-    let stems: Vec<String> = words(&lower).filter(|w| w.chars().count() >= 5 && !NOT_TOPICS.contains(w)).map(|w| w.chars().take(5).collect()).collect();
-    if stems.is_empty() { return Vec::new(); }
-    let lines: Vec<&str> = readme.lines().collect();
     let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].to_lowercase();
-        if !stems.iter().any(|s| line.contains(s.as_str())) { i += 1; continue; }
-        // The line and the bullets nested under it.
-        let indent = lines[i].len() - lines[i].trim_start().len();
-        let mut end = i + 1;
-        while end < lines.len() && !lines[end].trim().is_empty() && lines[end].len() - lines[end].trim_start().len() > indent { end += 1; }
-        for block in &lines[i..end] {
-            for (k, piece) in block.split('`').enumerate() {
+    for (_, block) in ranked_readme_blocks(user, readme) {
+        for line in block {
+            for (k, piece) in line.split('`').enumerate() {
                 let name = piece.trim();
-                let usable = k % 2 == 1 && (4..=60).contains(&name.chars().count()) && !name.contains('%') && !name.contains(['\\', '/']) || (k % 2 == 1 && name.starts_with('.') && name.len() >= 4);
-                if usable && !out.iter().any(|o| o == name) { out.push(name.to_owned()); }
+                if k % 2 == 1 && is_anchor_token(name) && !out.iter().any(|o| o == name) {
+                    out.push(name.to_owned());
+                }
             }
         }
-        i = end.max(i + 1);
     }
     out
+}
+
+/// Existing relative project files named in backticks inside the top matching README blocks (e.g. `scripts/verify.mjs`).
+fn anchor_files(user: &str, readme: &str, folder: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, block) in ranked_readme_blocks(user, readme) {
+        for line in block {
+            for (k, piece) in line.split('`').enumerate() {
+                if k % 2 != 1 { continue; }
+                let token = piece.trim();
+                if let Some(rel) = file_word(token).filter(|p| folder.join(p).is_file()) {
+                    if !out.iter().any(|o| o.eq_ignore_ascii_case(&rel)) {
+                        out.push(rel);
+                        if out.len() >= 2 { return out; }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Implementation code files whose filename stem tokens match a distinctive topic word in a how-it-works question
+/// (for example `assistant_agy.rs` when the question asks how `agy` is invoked). Skips test files and generic stems.
+fn topic_code_files(user: &str, folder: &Path) -> Vec<String> {
+    const FILLER: [&str; 31] = [
+        "que", "qué", "los", "las", "del", "por", "con", "una", "uno", "sus", "para", "este", "esta", "esto",
+        "ese", "esa", "eso", "más", "mas", "sin", "hay", "son", "ser", "fue", "ver", "uso", "usa", "pie",
+        "the", "and", "for",
+    ];
+    const GENERIC_STEM: [&str; 16] = [
+        "lib", "main", "mod", "index", "app", "src", "util", "utils", "common", "types", "error", "errors",
+        "config", "state", "data", "test",
+    ];
+    let lower = user.to_lowercase();
+    let mut topics: Vec<&str> = words(&lower)
+        .filter(|w| w.chars().count() >= 3 && !NOT_TOPICS.contains(w) && !FILLER.contains(w) && !GENERIC_STEM.contains(w))
+        .collect();
+    topics.sort_unstable();
+    topics.dedup();
+    if topics.is_empty() { return Vec::new(); }
+    let mut hits: Vec<(usize, usize, u64, String)> = Vec::new();
+    source_files(folder, |file_name, rel, modified| {
+        if !is_code(&rel) { return; }
+        let low_rel = rel.to_ascii_lowercase();
+        let low_name = file_name.to_ascii_lowercase();
+        let stem = low_name.rsplit_once('.').map_or(low_name.as_str(), |(s, _)| s);
+        if stem == "tests" || stem.ends_with("_tests") || stem.ends_with("_test") || stem.ends_with(".test")
+            || low_rel.contains("/tests/") || low_rel.starts_with("tests/")
+        {
+            return;
+        }
+        let tokens: Vec<&str> = stem.split(['_', '-']).filter(|t| t.len() >= 3 && !GENERIC_STEM.contains(t)).collect();
+        let score = topics.iter().filter(|t| tokens.contains(t)).count();
+        if score > 0 {
+            let depth = rel.matches('/').count();
+            hits.push((score, depth, modified, rel));
+        }
+    });
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
+    hits.into_iter().take(2).map(|(_, _, _, rel)| rel).collect()
 }
 
 /// Among `candidates`, the one folder where AETHER's terminal host runs a live agent, for a question about an agent;
@@ -120,7 +218,12 @@ fn ranked(folder: &Path, mut seen: Vec<(String, u64)>) -> Vec<String> {
 /// A question about how something works or is built, or an explicit request for depth.
 pub(super) fn asks_how(user: &str) -> bool {
     let lower = user.to_lowercase();
-    ["cómo funciona", "como funciona", "cómo está implementad", "como esta implementad", "cómo se implementa", "cómo se hace", "explícame", "explicame", "en detalle", "a fondo"].iter().any(|p| lower.contains(p))
+    [
+        "cómo funciona", "como funciona", "cómo está implementad", "como esta implementad",
+        "cómo se implementa", "cómo se hace", "cómo invoca", "como invoca",
+        "cómo construye", "como construye", "cómo maneja", "como maneja",
+        "internamente", "explícame", "explicame", "en detalle", "a fondo",
+    ].iter().any(|p| lower.contains(p))
 }
 
 /// Too short to be a question about the project (a greeting, a thanks, a yes).
@@ -131,10 +234,28 @@ fn asks_why(user: &str) -> bool {
     lower.contains("por qué") || lower.contains("por que") || lower.contains("porqué") || lower.contains(" why")
 }
 
+/// About worktrees, branches or pending integration across fronts.
+fn asks_about_worktrees(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    let hit = words(&lower).any(|w| matches!(w, "worktree" | "worktrees" | "ramas" | "integrar" | "pendiente" | "pendientes"));
+    hit
+}
+
+/// Directly asks about Git branch, local changes or recent commits (e.g. «¿En qué rama estamos y cuáles fueron los últimos commits?»).
+fn asks_about_git(user: &str) -> bool {
+    let lower = user.to_lowercase();
+    asks_about_worktrees(user)
+        || words(&lower).any(|w| matches!(w, "rama" | "commit" | "commits" | "git" | "diff" | "branch" | "branches"))
+        || lower.contains("cambios locales")
+}
+
 /// About an agent's work: what it does, why, how, how much is left.
+/// A code/mechanism question («¿Cómo invoca AETHER ... y qué hace si ...?») that names no agent is about the codebase, not an agent session.
 fn asks_about_an_agent(user: &str) -> bool {
     let lower = user.to_lowercase();
-    words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"))
+    let names_agent = words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"));
+    if asks_how(user) && !names_agent { return false; }
+    names_agent
         || ["está haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace"].iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
 }
 
@@ -281,16 +402,19 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
         }
         // The files its agents wrote, last: what an answer about their work says changed, and how much of the task
         // list is done, read from the files themselves as the user would (kept whole when older results are shortened).
-        let root = folder.to_string_lossy().into_owned();
-        let named: Vec<String> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str().map(str::to_owned)).collect();
-        let mut touched = touched_files(events, folder);
-        // An Antigravity session names its folder late or never (S10: its events carry no project until its history
-        // catches up): the folder's files changed within a working session, so its review reads more than the one file named.
-        if touched.is_empty() && agent_session(events, folder).is_some_and(|i| i.args["source"] == "agy") {
-            touched = ranked(folder, changed_since(folder, crate::collector::now_ms().saturating_sub(CHANGED_WINDOW_MS)));
-        }
-        for path in touched.into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED) {
-            out.push(Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) });
+        // Skip auto-reading unrelated touched files when the question is specifically about worktrees/integration.
+        if !asks_about_worktrees(user) {
+            let root = folder.to_string_lossy().into_owned();
+            let named: Vec<String> = out.iter().filter(|c| c.tool == "read_file").filter_map(|c| c.args["path"].as_str().map(str::to_owned)).collect();
+            let mut touched = touched_files(events, folder);
+            // An Antigravity session names its folder late or never (S10: its events carry no project until its history
+            // catches up): the folder's files changed within a working session, so its review reads more than the one file named.
+            if touched.is_empty() && agent_session(events, folder).is_some_and(|i| i.args["source"] == "agy") {
+                touched = ranked(folder, changed_since(folder, crate::collector::now_ms().saturating_sub(CHANGED_WINDOW_MS)));
+            }
+            for path in touched.into_iter().filter(|p| !named.iter().any(|n| n.eq_ignore_ascii_case(p))).take(MAX_TOUCHED) {
+                out.push(Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) });
+            }
         }
     }
     out
@@ -302,7 +426,8 @@ pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> V
 pub(super) fn answers_from_seeds(user: &str, seeds: &[Call]) -> bool {
     let has = |tool: &str| seeds.iter().any(|c| c.tool == tool);
     // Its session and tree, or (a hosted agent whose session names no folder yet, S10) its live screen.
-    asks_agent_state(user) && ((has("session_read") && has("agent_tree")) || has("terminal_agents"))
+    // Never lock a how-it-works code question to step 1: it needs freedom to search and read implementation files.
+    !asks_how(user) && asks_agent_state(user) && ((has("session_read") && has("agent_tree")) || has("terminal_agents"))
 }
 
 /// «¿Qué está haciendo…?», «¿Por qué está…?», «¿De qué manera lo está ejecutando?», «¿Cuánto le falta…?»: a question
@@ -385,8 +510,9 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
         if let Some(path) = path.filter(|p| files.len() < MAX_FILES && !files.contains(p)) { files.push(path); }
     }
     let mut out: Vec<Call> = files.iter().map(|path| call("read_file", json!({"folder": root, "path": path}))).collect();
-    // A question about the project (not about an agent's work) starts from the project's own overview, as anyone new to it would.
-    if !asks_about_an_agent(user) && !greeting(user) {
+    // A question about the project (not purely about an agent's work or Git status) starts from the project's overview.
+    let git_only = asks_about_git(user) && !asks_how(user) && files.is_empty();
+    if !asks_about_an_agent(user) && !git_only && !greeting(user) {
         if let Some(readme) = READMES.iter().find(|name| folder.join(name).is_file() && !files.iter().any(|f| f.eq_ignore_ascii_case(name))) {
             out.push(call("read_file", json!({"folder": root, "path": readme})));
         }
@@ -408,17 +534,37 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
         // How it works: the code where each thing the README names for this question lives, found on the first step.
         let readme = READMES.iter().map(|name| folder.join(name)).find(|p| p.is_file());
         let text = readme.and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b[..b.len().min(256 * 1024)]).into_owned());
+        let mut seeded_files = 0usize;
+        if let Some(ref readme_text) = text {
+            for rel in anchor_files(user, readme_text, folder) {
+                if !out.iter().any(|c| c.tool == "read_file" && c.args["path"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(&rel))) {
+                    out.push(call("read_file", json!({"folder": root, "path": rel})));
+                    seeded_files += 1;
+                }
+            }
+        }
+        if files.is_empty() && seeded_files == 0 {
+            for rel in topic_code_files(user, folder) {
+                if !out.iter().any(|c| c.tool == "read_file" && c.args["path"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(&rel))) {
+                    out.push(call("read_file", json!({"folder": root, "path": rel})));
+                }
+            }
+        }
         let searched: Vec<String> = out.iter().filter(|c| c.tool == "search").map(|c| c.args["pattern"].as_str().unwrap_or_default().to_owned()).collect();
         for anchor in text.map(|t| anchors(user, &t)).unwrap_or_default().into_iter().filter(|a| !searched.contains(a)).take(MAX_ANCHORS) {
             out.push(call("search", json!({"folder": root, "pattern": anchor})));
         }
     }
-    if asks_about_an_agent(user) {
+    if asks_about_an_agent(user) || asks_about_git(user) {
         // `status --short --branch`, not the git_status tool: the same branch and dirty files in a tenth of the time (the
         // tool also resolves upstreams and worktrees, about two seconds on Windows).
         out.push(call("git", json!({"folder": root, "args": ["status", "--short", "--branch"]})));
         out.push(call("git", json!({"folder": root, "args": ["log", "-n", "5", "--stat"]})));
         out.push(call("git", json!({"folder": root, "args": ["diff", "--stat"]})));
+        if asks_about_worktrees(user) {
+            out.push(call("git", json!({"folder": root, "args": ["worktree", "list"]})));
+            out.push(call("git", json!({"folder": root, "args": ["branch", "-vv"]})));
+        }
     }
     out
 }
@@ -702,5 +848,64 @@ mod tests {
             assert!(asks_about_an_agent(q), "{q}");
             assert!(answers_from_seeds(q, &seeded), "{q}");
         }
+    }
+
+    #[test]
+    fn anchors_rank_topic_blocks_skip_cli_noise_and_read_referenced_files() {
+        let dir = repo();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts").join("verify.mjs"), "// verify\n").unwrap();
+        let readme = "# App\n- Si npm devuelve `E404`, usa `npm install -g` o `aether --help` para ver la respuesta.\n- **Verificación rápida y completa:** corre `scripts/verify.mjs` con `sccache`.\n";
+        std::fs::write(dir.join("README.md"), readme).unwrap();
+        let names = anchors("¿Cómo funciona la verificación rápida y completa en este proyecto y qué comandos ejecuta?", readme);
+        assert_eq!(names, ["sccache"], "skips E404, npm install -g and aether --help");
+        let calls = seeds_in("¿Cómo funciona la verificación rápida y completa en este proyecto y qué comandos ejecuta?", &dir);
+        let shaped = shape(&calls);
+        assert!(shaped.contains(&r#"read_file "scripts/verify.mjs""#.to_owned()), "{shaped:?}");
+        assert!(shaped.contains(&r#"search "sccache""#.to_owned()), "{shaped:?}");
+        assert!(!shaped.iter().any(|s| s.contains("E404") || s.contains("npm install") || s.contains("--help")), "{shaped:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn git_and_worktree_questions_seed_git_state_and_skip_unrelated_touched_files() {
+        let dir = repo();
+        std::fs::write(dir.join("README.md"), "# App\n").unwrap();
+        std::fs::write(dir.join("theme.rs"), "pub const X: u8 = 1;\n").unwrap();
+        let git_q = seeds_in("¿En qué rama estamos en este proyecto, qué cambios locales hay y cuáles fueron los últimos commits?", &dir);
+        let shaped = shape(&git_q);
+        assert_eq!(shaped, [
+            r#"git ["status","--short","--branch"]"#.to_owned(),
+            r#"git ["log","-n","5","--stat"]"#.to_owned(),
+            r#"git ["diff","--stat"]"#.to_owned(),
+        ], "pure git status question skips README noise");
+        let t0 = crate::collector::now_ms() + 60_000;
+        let events = vec![tool_event("live", &dir, t0, "Edit", "theme.rs")];
+        let turn = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
+        let wt_q = seeds("¿Qué hizo el último agente que trabajó en este repositorio o en sus worktrees y qué falta por integrar?", &turn, &events);
+        let wt_shape = shape(&wt_q);
+        assert!(wt_shape.contains(&r#"git ["worktree","list"]"#.to_owned()), "{wt_shape:?}");
+        assert!(wt_shape.contains(&r#"git ["branch","-vv"]"#.to_owned()), "{wt_shape:?}");
+        assert!(wt_q.iter().all(|c| c.tool != "read_file"), "worktree/integration question does not flood prompt with unrelated touched files: {wt_shape:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn how_it_works_question_containing_que_hace_is_not_treated_as_single_step_agent_state() {
+        let q = "¿Cómo invoca AETHER al motor agy internamente y qué hace si intenta usar herramientas nativas?";
+        let read = |tool: &str| Call { tool: tool.into(), args: json!({}) };
+        let seeded = [read("git"), read("session_read"), read("agent_tree")];
+        assert!(asks_how(q));
+        assert!(!asks_about_an_agent(q));
+        assert!(!answers_from_seeds(q, &seeded), "must keep tool steps to read implementation files");
+        let dir = repo();
+        std::fs::create_dir_all(dir.join("src-tauri").join("src")).unwrap();
+        std::fs::write(dir.join("src-tauri").join("src").join("assistant_agy.rs"), "pub struct AgyProvider;\n").unwrap();
+        std::fs::write(dir.join("src-tauri").join("src").join("assistant_agy_tests.rs"), "// tests\n").unwrap();
+        let calls = seeds_in(q, &dir);
+        let shaped = shape(&calls);
+        assert!(shaped.contains(&r#"read_file "src-tauri/src/assistant_agy.rs""#.to_owned()), "{shaped:?}");
+        assert!(!shaped.iter().any(|s| s.contains("assistant_agy_tests.rs")), "skips test files: {shaped:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

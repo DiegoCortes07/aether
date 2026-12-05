@@ -6320,6 +6320,23 @@ fn u3_two_actors_of_one_harness_in_two_trees_are_ambiguous_until_one_is_named() 
 }
 
 #[test]
+fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts() {
+    let (r, w) = u3_rig();
+    // Both trees have claude sessions; naming the project explicitly narrows the tier-2 harness match to that tree.
+    let (_, p) = u3_turn(&r, "¿Cómo invoca main-repo a claude internamente?", None, vec![u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["target"]["label"].as_str()), (Some("resolved"), Some("main-repo")), "{t}");
+    // Even when a harness only exists in the sibling worktree, a how-it-works question naming main-repo resolves to main-repo.
+    let (_, p) = u3_turn(&r, "¿Cómo invoca main-repo al motor codex internamente?", None, vec![u1_read(&r.folder, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["via"].as_str(), t["target"]["label"].as_str()), (Some("resolved"), Some("user"), Some("main-repo")), "{t}");
+    // Without asks_how, asking about codex (which only ran in second-tree) while naming main-repo stays a conflict.
+    let (_, p) = u3_turn(&r, "¿Qué hizo codex en main-repo?", None, vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
+    let t = u3_target(&p[0]);
+    assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("actor_worktree_conflict")), "{t}");
+}
+
+#[test]
 fn u3_a_follow_up_stays_on_the_thread_destination_and_the_radar_cursor_needs_to_be_named() {
     let (r, w) = u3_rig();
     u3_turn(&r, "¿Qué hace el agente codex en notes.md?", None, vec![u1_read(&w.0, "notes.md")]);

@@ -659,7 +659,19 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
     } else { by_path };
     let tiers: Vec<(u8, &Bound)> = bounds.iter().filter_map(|b| b.focus.named_as_actor(user, selected).map(|tier| (tier, b))).collect();
     let strongest = tiers.iter().map(|(tier, _)| *tier).min();
-    let actors: Vec<&Bound> = tiers.into_iter().filter(|(tier, _)| Some(*tier) == strongest).map(|(_, b)| b).collect();
+    let mut actors: Vec<&Bound> = tiers.into_iter().filter(|(tier, _)| Some(*tier) == strongest).map(|(_, b)| b).collect();
+    // When the user explicitly named ONE project/worktree and only matched a generic harness name (tier 2, e.g.
+    // «¿Cómo invoca AETHER al motor agy?» or «¿Qué hizo Claude en proj-a?»), narrow to actors in that project if any
+    // exist, or let a how-it-works code question resolve to the named project instead of failing as multiple actors.
+    if strongest == Some(2) && explicit.len() == 1 {
+        let target = explicit[0];
+        let in_target: Vec<&Bound> = actors.iter().copied().filter(|b| b.trees.contains(target)).collect();
+        if !in_target.is_empty() {
+            actors = in_target;
+        } else if prefetch::asks_how(user) {
+            actors.clear();
+        }
+    }
     if !actors.is_empty() {
         let mut trees: Vec<PathBuf> = Vec::new();
         for tree in actors.iter().flat_map(|b| b.trees.iter()) { if !trees.contains(tree) { trees.push(tree.clone()); } }
@@ -745,7 +757,7 @@ Staff Engineer diagnosis, for what an agent is doing, its goal, what it delivere
 - Never narrate plumbing micro-commands (sed, temporary scripts, escapes) as if they were the agent's goal. Never use bureaucratic templates or defensive sections such as \"Lo que no puedo afirmar:\", \"Lectura de ingeniero (inferencia, no observación):\" or \"No puedo dártelo con honestidad:\"; state any technical uncertainty in direct, natural Spanish. Never add \"Lo que no puedo confirmar:\" or \"Lo que sí veo:\" blocks or unasked-for caveats about unread diffs or unrun tests: mention a gap in one brief clause only if it changes the answer.
 Reply with ONE JSON object and nothing else: {\"say\":\"text for the user\",\"calls\":[{\"tool\":\"name\",\"args\":{...}}]}
 - Put tool calls in \"calls\" (at most 6 per step). Radar runs them and sends you the results; then reply again. When you have what you need, reply with \"say\" and no calls.
-- Every step is a model call: put every search and read you already know you need in the same step, never one call per step, and never ask for a page or a session you already have.
+- Every step is a model call: put every search and read you already know you need in the same step, never one call per step, and never ask for a page or a session you already have. Search once at the repo root instead of overlapping subfolder searches, and read small files whole instead of narrow slices.
 - For chained requests (e.g. «elimina X, luego haz Y, luego mergea Z, luego crea un agente»), put the calls in order in \"calls\", or list the remaining steps not covered by those calls in \"tasks\" (an array of strings). Continue in order without stopping after the first step.
 - A say accompanied by calls is only a brief progress note, never a competing answer. The final say with no calls must consolidate the outcome, requested details and unresolved limits; do not just repeat the last progress note.
 - When your final say asks the user for a decision that is genuinely theirs, or recommends alternatives they must choose between, you may add \"options\" beside \"say\": at most 3 short labels (a few words each, in Spanish), the one you recommend first, for example {\"say\":\"...\",\"options\":[\"Publicar ahora\",\"Esperar a las pruebas\"]}. The question itself stays in \"say\", with your recommendation and why. The user sees each option as a numbered button, and the one they choose comes back as their next message, word for word, so each label must be a complete answer on its own that says what it chooses, never a bare «sí» (Radar drops a label that only says yes). Use options only for that kind of decision: never for your own investigation steps, never for a confirmation Radar asks itself, and never together with calls. A reply with no real decision in it carries no options.
@@ -1144,7 +1156,7 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 /// written from what was read by then.
 const READING_BUDGET: Duration = Duration::from_secs(10);
 /// A question about how something works (`prefetch::asks_how`) reads the code of each part before it answers.
-const DEEP_READING_BUDGET: Duration = Duration::from_secs(15);
+const DEEP_READING_BUDGET: Duration = Duration::from_secs(25);
 /// What every step of such a question is reminded of until its answer. The reads go in `calls`: a note that only said
 /// «read» made Gemini through AGY reach for native functions.
 const DEPTH_NOTE: &str = "
@@ -2347,12 +2359,17 @@ impl Aether {
                     scope.spawn(move || {
                         #[cfg(test)]
                         crate::assistant::availability::tests_host::set(host);
+                        let user_lower = user.to_lowercase();
+                        let multi_page = first.tool == "read_file" && (deep || first.args["path"].as_str().is_some_and(|p| {
+                            let base = crate::assistant::base_name(p).to_ascii_lowercase();
+                            base == "readme.md" || user_lower.contains(&base)
+                        }));
                         let (mut got, mut found, mut next, mut page) = (Vec::new(), response::Sources::default(), Some(first), 1);
                         while let Some(call) = next.take() {
                             if self.stop.load(Ordering::SeqCst) { break; }
                             let ToolOutcome::Result(text) = self.dispatch_call(&call, user, profile, None, context::TOOL_RESULT_BYTES.saturating_sub(128), Some(&mut found)) else { break };
-                            // A cut read goes on to its next page, as the model would ask (a README fits in a few).
-                            if page < prefetch::MAX_PAGES { next = prefetch::next_page(&call, &text); page += 1; }
+                            // Page README and explicitly named files up to MAX_PAGES; auto-guessed touched files keep one page so they never flood the prompt.
+                            if multi_page && page < prefetch::MAX_PAGES { next = prefetch::next_page(&call, &text); page += 1; }
                             got.push((call, text));
                         }
                         (got, found)
