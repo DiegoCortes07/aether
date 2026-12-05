@@ -89,12 +89,12 @@ impl Drop for TurnGuard<'_> {
 impl Aether {
     /// Measure an engine chain (including its optional fallback), without changing its callbacks.
     pub(super) fn measured_call(&self, engine: &EngineSnapshot, prompt: &str,
-        sticky: Option<&'static str>, step: usize, retry: bool,
+        sticky: Option<&'static str>, step: usize, retry: bool, first_only: bool,
     ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let mut extractor = super::protocol::SayStreamExtractor::new();
         let started = Instant::now();
         let mut first_chunk_ms = None;
-        let (result, used) = engine.complete_streaming(prompt, &self.stop, sticky, &mut |chunk| {
+        let mut on_delta = |chunk: &str| {
             if !chunk.is_empty() && first_chunk_ms.is_none() {
                 first_chunk_ms = Some(elapsed(started));
                 self.latency.observe(true);
@@ -103,7 +103,12 @@ impl Aether {
             if !engine.is_direct_api() {
                 extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
             }
-        });
+        };
+        let (result, used) = if first_only {
+            engine.complete_first_streaming(prompt, &self.stop, sticky, &mut on_delta)
+        } else {
+            engine.complete_streaming(prompt, &self.stop, sticky, &mut on_delta)
+        };
         self.latency.record(CallChain {
             step, retry, prompt_bytes: prompt.len(), elapsed_ms: elapsed(started), first_chunk_ms,
             engine: used.engine, fell_back_from: used.fell_back_from,

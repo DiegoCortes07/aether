@@ -322,6 +322,17 @@ pub(crate) enum Scroll {
     Bottom,
 }
 
+/// The fixed local actions in a provider recovery selector. They never submit chat text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderRecovery {
+    Picker,
+    Keep,
+}
+
+impl ProviderRecovery {
+    pub(crate) const BUTTONS: [Self; 2] = [Self::Picker, Self::Keep];
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -352,6 +363,7 @@ pub(crate) enum Action {
     /// `/key` with anything but exactly `deepseek`: refused. The typed text is dropped, never carried.
     KeyRefused,
     OpenProviderModal,
+    ProviderRecovery(ProviderRecovery),
     ModalMove(Dir),
     /// ←/→ (h/l) in a modal: the next (`true`) or previous tab of a launch choice with agent tabs; nothing anywhere else.
     ModalTab(bool),
@@ -518,6 +530,7 @@ pub(crate) struct State {
     /// What the buttons of the chat's open selector do, the first one first (rule 25); `None` for a button that is not
     /// on screen, and empty when no selector is open. The loop sets it before every key.
     pub(crate) choices: Vec<Option<Choice>>,
+    pub(crate) recovery_choices: Vec<Option<ProviderRecovery>>,
     /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
     /// before every key): it never runs a `!` line (rule 24).
     pub(crate) burst_break: bool,
@@ -748,9 +761,10 @@ impl State {
             return None;
         }
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
-        let action = match self.choices.get(button)?.as_ref()? {
-            Choice::Send(text) => Action::Submit(text.clone()),
-            Choice::Focus => Action::FocusInput,
+        let action = match self.choices.get(button).and_then(Option::as_ref) {
+            Some(Choice::Send(text)) => Action::Submit(text.clone()),
+            Some(Choice::Focus) => Action::FocusInput,
+            None => Action::ProviderRecovery((*self.recovery_choices.get(button)?)?),
         };
         self.history_at = None;
         self.history_draft = None;
@@ -764,12 +778,13 @@ impl State {
     fn radar_choice(&mut self, code: KeyCode) -> Option<Action> {
         let KeyCode::Char(c) = code else { return None };
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
-        Some(match self.choices.get(button)?.as_ref()? {
-            Choice::Send(text) => Action::Submit(text.clone()),
-            Choice::Focus => {
+        Some(match self.choices.get(button).and_then(Option::as_ref) {
+            Some(Choice::Send(text)) => Action::Submit(text.clone()),
+            Some(Choice::Focus) => {
                 self.focus = Focus::Input;
                 Action::FocusInput
             }
+            None => Action::ProviderRecovery((*self.recovery_choices.get(button)?)?),
         })
     }
 

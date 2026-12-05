@@ -60,7 +60,7 @@ use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
 use super::{Card, Entry, Log};
-use crate::tui::keys::{Choice, Question, Scroll};
+use crate::tui::keys::{Action, Choice, ProviderRecovery, Question, Scroll};
 use std::collections::VecDeque;
 use crate::tui::provider::Picker;
 use crate::tui::secret::Secret;
@@ -473,6 +473,7 @@ struct Queued {
     text: String,
     session: Option<String>,
     prompt_save: Option<Arc<OnceLock<bool>>>,
+    review_after_failure: bool,
 }
 
 /// The newest question a `Confirm` announced (S14): whether it is dangerous, when it was asked and when it expires (ms
@@ -491,6 +492,7 @@ struct Turn {
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
+    recovery: Option<&'static str>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -1094,7 +1096,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_options(None);
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
+        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None, recovery: None });
         true
     }
 
@@ -1367,7 +1369,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events, exports, spend, quota } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
-        panel.set_console_events(backend.aether.console_events());
+        panel.set_console_events(backend.aether.interactive_console_events());
         (panel.exports, panel.spend, panel.quota) = (Some(exports), Some(spend), Some(quota));
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
         panel.memory_state = backend.aether.memory_status();
@@ -1733,7 +1735,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return Submit::Sent;
         }
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save });
+            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save, review_after_failure: false });
             return Submit::Queued;
         }
         if self.send_now(engine, text, session, prompt_save) { Submit::Sent } else { Submit::Unavailable }
@@ -1797,7 +1799,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// answers a question. True when one was sent. One whose turn could not start is dropped, its error in the log (the
     /// message is still in the input's history).
     fn send_queued(&mut self) -> bool {
-        if self.turn.is_some() || self.queue.is_empty() || self.question_waits() {
+        if self.turn.is_some() || self.queue.is_empty() || self.queued_needs_review() || self.question_waits() {
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
@@ -1848,9 +1850,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.print(("Mientras no estabas".to_owned(), body));
     }
 
-    /// The queue waits for the answer to a question, not for a turn (S14).
+    pub(super) fn queued_needs_review(&self) -> bool {
+        self.queue.front().is_some_and(|queued| queued.review_after_failure)
+    }
+
+    /// A question or provider failure can pause automatic delivery of queued messages.
     pub(in crate::tui) fn queue_paused(&self) -> bool {
-        self.turn.is_none() && !self.queue.is_empty() && self.question_waits()
+        self.turn.is_none() && !self.queue.is_empty() && (self.question_waits() || self.queued_needs_review())
     }
 
     /// Up on an empty input (S14, `keys` rule 19): the newest queued message leaves the queue, to be edited and sent again.
@@ -1896,20 +1902,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// is the inside of AETHER's block, as that frame drew it. A button on several rows has a rectangle for each.
     pub(in crate::tui) fn buttons(&self, inner: ratatui::layout::Rect) -> Vec<(ratatui::layout::Rect, Choice)> {
         let choices = self.choices();
-        self.buttons_on_screen(inner, &choices).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect()
+        self.buttons_on_screen(inner, choices.len()).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect()
     }
 
     /// The buttons of the selector `choices` belongs to that the last frame showed: which button (0 is the first) and
     /// the cells of the screen it was drawn on, one rectangle per row of it in view. What a click and a digit both go
     /// by. None when there is nothing to choose.
-    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, choices: &[Choice]) -> Vec<(usize, ratatui::layout::Rect)> {
-        let Some(area) = self.transcript_area(inner).filter(|_| !choices.is_empty()) else { return Vec::new() };
+    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, count: usize) -> Vec<(usize, ratatui::layout::Rect)> {
+        let Some(area) = self.transcript_area(inner).filter(|_| count > 0) else { return Vec::new() };
         // Whose buttons the choices are: a card's and an answer's options are never mixed up.
         let card = self.question_keys() != Question::None;
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
         let spots = cache.as_ref().map_or(&[][..], |(_, _, spots)| spots.as_slice());
-        spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
+        spots.iter().filter(|spot| spot.card == card && spot.button < count).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
             let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
@@ -1923,8 +1929,35 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// frame drew it.
     pub(in crate::tui) fn choices_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<Choice>> {
         let choices = self.choices();
-        let shown = self.buttons_on_screen(inner, &choices);
+        let shown = self.buttons_on_screen(inner, choices.len());
         choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
+    }
+
+    fn provider_recovery_available(&self) -> bool {
+        self.turn.is_none() && !self.question_waits() && self.log.provider_recovery_open()
+    }
+
+    pub(in crate::tui) fn recovery_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<ProviderRecovery>> {
+        if !self.provider_recovery_available() { return Vec::new(); }
+        let shown = self.buttons_on_screen(inner, ProviderRecovery::BUTTONS.len());
+        ProviderRecovery::BUTTONS.into_iter().enumerate()
+            .map(|(i, choice)| shown.iter().any(|(seen, _)| *seen == i).then_some(choice)).collect()
+    }
+
+    pub(in crate::tui) fn recovery_at(&self, inner: ratatui::layout::Rect, at: ratatui::layout::Position) -> Option<ProviderRecovery> {
+        if !self.provider_recovery_available() { return None; }
+        self.buttons_on_screen(inner, ProviderRecovery::BUTTONS.len()).into_iter()
+            .find_map(|(i, cells)| cells.contains(at).then_some(ProviderRecovery::BUTTONS[i]))
+    }
+
+    pub(in crate::tui) fn consume_provider_recovery(&mut self, choice: ProviderRecovery) -> Action {
+        if !self.provider_recovery_available() { return Action::None; }
+        self.log.close_options(ProviderRecovery::BUTTONS.iter().position(|&button| button == choice));
+        self.rendered.take();
+        match choice {
+            ProviderRecovery::Picker => Action::OpenProviderModal,
+            ProviderRecovery::Keep => Action::Redraw,
+        }
     }
 
     fn sync_launch_approval(&mut self) -> bool {
@@ -2080,6 +2113,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ProviderRecovery { engine })) => {
+                        if let Some(turn) = self.turn.as_mut() { turn.recovery = Some(engine); }
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Diff(diff))) => {
                         self.log.push_diff(&diff);
                         changed = true;
@@ -2170,6 +2207,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
         if let Some(turn) = self.turn.take() {
             let _ = turn.handle.join();
+            if let Some(engine) = turn.recovery {
+                // Render after the final speech (research can still return its collected citations).
+                self.log.offer_provider_recovery(engine);
+                for queued in &mut self.queue { queued.review_after_failure = true; }
+            }
         }
         self.note = None;
         self.note_expires = None;

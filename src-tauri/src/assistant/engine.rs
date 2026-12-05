@@ -469,7 +469,24 @@ impl EngineSnapshot {
         sticky: Option<&'static str>,
         on_delta: &mut dyn FnMut(&str),
     ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.complete_in_order(prompt, stop, &self.order(sticky), on_delta)
+    }
+
+    /// Interactive Radar turns keep the first engine of their ordinary order (including review selection).
+    pub(crate) fn complete_first_streaming(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let order = self.order(sticky);
+        self.complete_in_order(prompt, stop, &order[..1], on_delta)
+    }
+
+    /// Research evidence is summarized by the selected engine only.
+    pub(crate) fn complete_primary(&self, prompt: &str, stop: &AtomicBool) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        let order = self.chosen_order(None);
+        self.complete_in_order(prompt, stop, &order[..1], &mut |_| {})
+    }
+
+    fn complete_in_order(&self, prompt: &str, stop: &AtomicBool, order: &[&'static str], on_delta: &mut dyn FnMut(&str)) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
         for (i, engine) in order.iter().copied().enumerate() {

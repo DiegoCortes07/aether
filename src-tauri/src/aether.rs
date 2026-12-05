@@ -199,6 +199,7 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 pub(crate) enum ConsoleMessage {
     Event(ConsoleEvent),
     Diff(String),
+    ProviderRecovery { engine: &'static str },
     Check { header: String, body: String, truncated: bool },
 }
 
@@ -453,7 +454,7 @@ pub struct Aether {
     delegation_reason: Mutex<Option<(PathBuf, edit::Reason)>>,
     /// Database `AetherTurn.id` of the user message that opened the active turn.
     current_turn_id: Mutex<Option<i64>>,
-    console_events: Mutex<Option<console_queue::Sender>>,
+    console_events: Mutex<Option<(console_queue::Sender, bool)>>,
     /// Consecutive failed verification checks keyed by `(conversation, normalized_project_key)`.
     failed_checks: Mutex<HashMap<(String, String), u8>>,
     #[cfg(test)]
@@ -1586,10 +1587,27 @@ impl Aether {
     }
 
     /// The in-process console replaces its plain event receiver before the first turn.
-    pub(crate) fn console_events(&self) -> console_queue::Receiver {
+    #[cfg(test)]
+    pub(crate) fn console_events(&self) -> console_queue::Receiver { self.bind_console(false) }
+
+    pub(crate) fn interactive_console_events(&self) -> console_queue::Receiver { self.bind_console(true) }
+
+    fn bind_console(&self, interactive: bool) -> console_queue::Receiver {
         let (tx, rx) = console_queue::channel();
-        *self.console_events.lock().unwrap() = Some(tx);
+        *self.console_events.lock().unwrap() = Some((tx, interactive));
         rx
+    }
+
+    fn interactive_provider_recovery(&self) -> bool {
+        self.console_events.lock().unwrap().as_ref().is_some_and(|(_, interactive)| *interactive)
+    }
+
+    /// Offer local next steps after an interactive provider failure, without opening an approval or starting a turn.
+    pub(super) fn offer_provider_recovery(&self, engine: &'static str) {
+        if self.stop.load(Ordering::SeqCst) { return; }
+        if let Some((console, true)) = self.console_events.lock().unwrap().as_ref() {
+            let _ = console.send(ConsoleMessage::ProviderRecovery { engine });
+        }
     }
 
     fn emit(&self, e: AetherEvent) {
@@ -1601,7 +1619,7 @@ impl Aether {
             self.latency.observe(false);
         }
         let console = self.console_events.lock().unwrap();
-        if let Some(console) = console.as_ref() {
+        if let Some((console, _)) = console.as_ref() {
             let _ = console.send(ConsoleMessage::Event(ConsoleEvent { event: e, emitted_at: std::time::Instant::now(), argument, duration_ms }));
         } else {
             drop(console);
@@ -1609,7 +1627,7 @@ impl Aether {
         }
     }
     fn emit_console_block(&self, block: impl FnOnce() -> ConsoleMessage) {
-        if let Some(console) = self.console_events.lock().unwrap().as_ref() {
+        if let Some((console, _)) = self.console_events.lock().unwrap().as_ref() {
             let _ = console.send(block());
         }
     }
@@ -2297,6 +2315,7 @@ impl Aether {
         typed_research: Option<&str>,
     ) -> Result<String, AssistantError> {
         let save_transcript = !engine.is_direct_api();
+        let interactive = delegation_only.is_none() && self.interactive_provider_recovery();
         // The failed-check continuation belongs to its caller: it never publishes prose or changes the queue.
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
@@ -2515,7 +2534,8 @@ impl Aether {
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
-            let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
+            let measured = |prompt: &str, sticky, retry| self.measured_call(engine, prompt, sticky, step, retry, interactive);
+            let (mut attempt, mut used) = measured(&prompt, sticky, false);
             fell_back |= used.fell_back_from.is_some();
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
@@ -2523,11 +2543,14 @@ impl Aether {
                 Err(e) => e.code == "tool_use",
                 Ok(r) => protocol::leaked_native_tools(&r.response),
             };
-            if native(&attempt) && !self.stop.load(Ordering::SeqCst) {
+            let repairs_allowed = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| {
+                !self.stop.load(Ordering::SeqCst) && (!interactive || attempt.is_ok())
+            };
+            if native(&attempt) && repairs_allowed(&attempt) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
+                (attempt, used) = measured(&again, Some(used.engine), true);
                 fell_back |= used.fell_back_from.is_some();
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
@@ -2535,10 +2558,10 @@ impl Aether {
                 }
                 // Twice a native call while evidence is already in front of it (S6: Gemini through AGY on a how-it-works
                 // question): one last ask for the answer from that evidence, with no calls at all, beats no answer.
-                if native(&attempt) && !sources.is_empty() && !self.stop.load(Ordering::SeqCst) {
+                if native(&attempt) && !sources.is_empty() && repairs_allowed(&attempt) {
                     let answer_now = format!("{again}{ANSWER_NOW}");
                     if answer_now.len() <= limit {
-                        (attempt, used) = self.measured_call(engine, &answer_now, Some(used.engine), step, true);
+                        (attempt, used) = measured(&answer_now, Some(used.engine), true);
                         fell_back |= used.fell_back_from.is_some();
                         if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                             attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
@@ -2546,7 +2569,7 @@ impl Aether {
                     }
                 }
             } else if (matches!(&attempt, Err(e) if e.code == "invalid") || matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && !(last && protocol::readable_broken_say(&r.response))))
-                && !self.stop.load(Ordering::SeqCst) {
+                && repairs_allowed(&attempt) {
                 // One unusable reply (DeepSeek's JSON mode sometimes answers with empty content, a broken envelope or a
                 // line of placeholders) must not throw away the steps already done: ask the same step once more. Keep
                 // the prompt identical on provider-level `invalid` (preserves prompt cache); append `FORMAT_REMINDER`
@@ -2556,16 +2579,16 @@ impl Aether {
                 } else {
                     prompt.clone()
                 };
-                (attempt, used) = self.measured_call(engine, &again, sticky, step, true);
+                (attempt, used) = measured(&again, sticky, true);
                 fell_back |= used.fell_back_from.is_some();
                 // Calls written out as text twice are no answer either: they never ran (S5).
                 if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && { let say = protocol::parse_reply(&r.response).say; say == r.response.trim() || protocol::prints_calls(&say) }) {
                     attempt = Err(AssistantError::new("invalid", "el modelo devolvió una respuesta sin contenido utilizable (lo intenté dos veces)"));
                 }
-            } else if matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {
+            } else if !interactive && matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {
                 // Nothing gathered yet, so ending now answers nothing: a stalled provider process gets one fresh try.
                 timeout_retried = true;
-                (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
+                (attempt, used) = measured(&prompt, sticky, true);
                 fell_back |= used.fell_back_from.is_some();
             }
             self.note_engine(&used);
@@ -2573,6 +2596,15 @@ impl Aether {
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
                 Err(e) if e.code == "cancelled" => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
+                Err(e) if interactive => {
+                    if self.stop.load(Ordering::SeqCst) {
+                        return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado")));
+                    }
+                    let why = crate::assistant::clean(&crate::assistant::redact(&e.message), 240);
+                    let msg = format!("No pude continuar con {}: {why}. No cambié de proveedor. No repetiré el turno automáticamente.", used.engine);
+                    self.offer_provider_recovery(used.engine);
+                    return Ok(finish(&sources.finish(&msg, omitted, shortened)));
+                }
                 Err(e) if e.code == "timeout" && !sources.is_empty() => {
                     return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me quedé sin tiempo antes de concluir.", "tiempo agotado")));
                 }
@@ -2594,7 +2626,7 @@ impl Aether {
             let reply = if last && fell_back && delegation_only.is_none() && progress_note(&reply) && !self.stop.load(Ordering::SeqCst) {
                 let answer_now = format!("{prompt}{ANSWER_NOW}");
                 let again = (answer_now.len() <= limit).then(|| {
-                    let (attempt, used) = self.measured_call(engine, &answer_now, sticky, step, true);
+                    let (attempt, used) = measured(&answer_now, sticky, true);
                     self.note_engine(&used);
                     attempt.ok().map(|r| parse_reply(&r.response))
                 }).flatten();

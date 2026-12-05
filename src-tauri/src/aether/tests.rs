@@ -3742,6 +3742,16 @@ fn with_deepseek(p: &Arc<Flaky>, agy_replies: &[&str], engine: &str) -> (Rig, Ar
 }
 
 #[test]
+fn noninteractive_provider_recovery_keeps_the_configured_fallback() {
+    let primary = Flaky::new(1, "timeout");
+    let (r, secondary) = with_deepseek(&primary, &[r#"{"say":"respuesta secundaria"}"#], "deepseek");
+    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta secundaria");
+    assert_eq!(primary.runs(), 1);
+    assert_eq!(secondary.prompts.lock().unwrap().len(), 1);
+    assert!(engine_events(&r).iter().any(|event| matches!(event, AetherEvent::Engine { engine: "agy", fell_back_from: Some("deepseek"), .. })));
+}
+
+#[test]
 fn the_engine_event_has_a_small_stable_shape() {
     let plain = serde_json::to_value(AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }).unwrap();
     assert_eq!(plain, serde_json::json!({"type": "engine", "engine": "deepseek"}));

@@ -192,6 +192,7 @@ to change or delete one, edit or delete its file (there is no delete command).
 - Ordinary chat lines wait in order if a turn is already running. A queued yes/no reply (including «dale» and «mejor no»)
   is discarded when that turn ends: «Descarté tu «sí» en cola: las respuestas a una pregunta se envían cuando la
   pregunta está en pantalla.» Wait for the card and then answer it directly.
+- If a provider fails in ordinary Radar chat, click a recovery button or press its number while it is visible (`1` **Abrir selector de proveedor**, `2` **Mantener proveedor**). Opening the picker does not save anything; selecting a provider there uses the regular picker flow. Keeping the provider only dismisses recovery. Review what ran before writing and submitting a new message. A failed turn is not replayed, and messages already in the queue wait for review: use `↑` on an empty input to take back the latest one. Existing approval cards take priority over recovery.
 - `!<comando>` with the `!` typed first: runs the line in the system shell, in the radar-selected session's folder or
   Aether's, for at most 30 s; the output is shown in the chat and never reaches the model. Details: `docs/aether-tui.md`,
   «The `!` prefix».

@@ -53,6 +53,8 @@ pub(in crate::tui) enum Pick {
     /// It waits for the user: every button is lit and may be chosen.
     #[default]
     Open,
+    /// Local provider recovery, not a model option or an approval.
+    RecoveryOpen,
     /// Answered with this button (0 is the first): it stays lit and the others dim.
     Chosen(usize),
     /// Closed without one of its buttons: the user said something else, a new turn started, it was replaced.
@@ -135,7 +137,7 @@ impl Look {
         let on = Style::new().bg(ground);
         let blank = on.fg(theme::TEXT);
         match pick {
-            Pick::Open => Look {
+            Pick::Open | Pick::RecoveryOpen => Look {
                 planet: on.fg(colour),
                 ring: on.fg(theme::mix(NIGHT, colour, 0.5)),
                 cap: Style::new().fg(colour).bg(theme::mix(NIGHT, colour, 0.2)).add_modifier(Modifier::BOLD),

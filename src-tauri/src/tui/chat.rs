@@ -443,13 +443,30 @@ impl Log {
         })
     }
 
+    pub(super) fn provider_recovery_open(&self) -> bool {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Options { pick, .. } => Some(*pick == Pick::RecoveryOpen),
+            _ => None,
+        }).unwrap_or(false)
+    }
+
+    pub(super) fn offer_provider_recovery(&mut self, engine: &'static str) {
+        self.close_options(None);
+        self.push(Entry::Notice(format!("Falló {engine}. Puedes revisar el proveedor o mantenerlo y decidir qué enviar después.")));
+        let pick = if self.card_waits() { Pick::Closed } else { Pick::RecoveryOpen };
+        self.push_clean(Entry::Options {
+            labels: ["Abrir selector de proveedor", "Mantener proveedor"].map(str::to_owned).into(),
+            pick,
+        });
+    }
+
     /// Closes the options that wait for the user (S2d): with `chosen`, that button of the newest options stays lit;
     /// without, open ones go dim. True when that changed what is drawn.
     pub(super) fn close_options(&mut self, chosen: Option<usize>) -> bool {
         let Some(Entry::Options { pick, .. }) = self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Options { .. })) else { return false };
         let next = match (chosen, *pick) {
             (Some(button), _) => Pick::Chosen(button),
-            (None, Pick::Open) => Pick::Closed,
+            (None, Pick::Open | Pick::RecoveryOpen) => Pick::Closed,
             (None, kept) => kept,
         };
         std::mem::replace(pick, next) != next
@@ -1434,7 +1451,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
             let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
-            if *pick == Pick::Open {
+            if matches!(pick, Pick::Open | Pick::RecoveryOpen) {
                 hits.extend(drawn.hits.iter().map(|hit| selector::Hit { x: hit.x + MARGIN + INDENT, ..*hit }));
             }
             drawn.rows.into_iter().map(|row| {
@@ -1710,15 +1727,16 @@ fn shell_line(line: &str, frame: usize, secs: u64, width: usize) -> Line<'static
 }
 
 /// The queue under the conversation (S14): `en cola (N)` and how to take one back, then the first line of each queued
-/// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. `paused`: a question waits for its
-/// answer, which no queued line gives, so the queue says it waits too. Nothing while the queue is empty.
-fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>> {
+/// message, oldest first, at most `QUEUE_ROWS` of them and a count of the rest. Nothing while the queue is empty.
+fn queue_lines(queued: &[&str], paused: bool, review_after_failure: bool, width: usize) -> Vec<Line<'static>> {
     if queued.is_empty() || width <= 2 * MARGIN {
         return Vec::new();
     }
     let room = width - 2 * MARGIN;
     let quiet = Style::new().fg(MUTED).bg(NIGHT);
-    let why = if paused { " · espera a que respondas la pregunta" } else { " · ↑ edita el último" };
+    let why = if review_after_failure { " · revisa antes de enviar (↑ edita el último)" }
+        else if paused { " · espera a que respondas la pregunta" }
+        else { " · ↑ edita el último" };
     let head = super::commands::clip(&format!("{QUEUE_HEAD} ({}){why}", queued.len()), room);
     let count = head.chars().take_while(|c| *c != ')').count() + 1;
     let (lit, rest): (String, String) = (head.chars().take(count).collect(), head.chars().skip(count).collect());
@@ -1858,7 +1876,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
     let queued = panel.queued();
-    let mut queue = queue_lines(&queued, panel.queue_paused(), width);
+    let mut queue = queue_lines(&queued, panel.queue_paused(), panel.queued_needs_review(), width);
     // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();

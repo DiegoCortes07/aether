@@ -1007,6 +1007,93 @@ impl Provider for Canned {
     }
 }
 
+struct RecoveryProvider {
+    name: &'static str,
+    calls: std::sync::atomic::AtomicUsize,
+    entered: Option<Sender<()>>,
+    release: Option<Mutex<Receiver<()>>>,
+}
+
+impl Provider for RecoveryProvider {
+    fn name(&self) -> &'static str { self.name }
+    fn model(&self) -> String { "canned".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let (Some(entered), Some(release)) = (&self.entered, &self.release) {
+            entered.send(()).unwrap();
+            release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+            return Err(AssistantError::new("timeout", "fallo de prueba"));
+        }
+        Ok(ProviderReply { response: r#"{"say":"respuesta secundaria"}"#.into(), model: self.model(), usage: None })
+    }
+}
+
+struct RecoveryNoKeys;
+impl KeyStore for RecoveryNoKeys {
+    fn get(&self) -> Result<Option<String>, String> { Ok(None) }
+    fn set(&self, _: &str) -> Result<(), String> { panic!("recovery must not write credentials") }
+    fn clear(&self) -> Result<(), String> { panic!("recovery must not clear credentials") }
+}
+
+#[test]
+fn interactive_provider_recovery_never_hops_or_submits_on_choice() {
+    use crate::tui::keys::{Action, ProviderRecovery};
+    let dir = Dir(std::env::temp_dir().join(format!("agent-radar-recovery-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let db = dir.0.join(crate::persistence::DB_FILE);
+    drop(Memory::open(&db).unwrap());
+    let chat = open_chat(&db);
+    let assistant = chat.backend.assistant.clone();
+    let (entered, ready) = channel();
+    let (release, wait) = channel();
+    let primary = Arc::new(RecoveryProvider { name: "openai-api", calls: 0.into(), entered: Some(entered), release: Some(Mutex::new(wait)) });
+    let secondary = Arc::new(RecoveryProvider { name: "deepseek", calls: 0.into(), entered: None, release: None });
+    assistant.set_api(crate::assistant::api::Engine::OpenAi, primary.clone());
+    assistant.set_deepseek(secondary.clone());
+    assistant.set_engine("openai-api", true, 1).unwrap();
+    let saved = assistant.engine_settings();
+    let mut panel = Panel::open_with_keys(chat, Box::new(RecoveryNoKeys));
+
+    for (button, expected) in [(ProviderRecovery::Picker, Action::OpenProviderModal), (ProviderRecovery::Keep, Action::Redraw)] {
+        assert_eq!(panel.submit("hola"), Submit::Sent);
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        if button == ProviderRecovery::Picker {
+            assert_eq!(panel.submit("mensaje en cola"), Submit::Queued);
+        }
+        release.send(()).unwrap();
+        wait_idle(&mut panel);
+        assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
+        let text = all_text(120, 40, &panel);
+        assert!(text.contains("No pude continuar con openai-api") && text.contains("fallo de prueba"), "{text}");
+        assert!(text.contains("Abrir selector de proveedor") && text.contains("Mantener proveedor"), "{text}");
+        let (_, inner) = screen(120, 40, &panel);
+        let visible = panel.recovery_on_screen(inner);
+        assert_eq!(visible, [Some(ProviderRecovery::Picker), Some(ProviderRecovery::Keep)]);
+        let index = usize::from(button == ProviderRecovery::Keep);
+        let (_, rect) = panel.buttons_on_screen(inner, 2).into_iter().find(|(i, _)| *i == index).unwrap();
+        assert_eq!(panel.recovery_at(inner, ratatui::layout::Position::new(rect.x, rect.y)), Some(button));
+        let mut keys = crate::tui::keys::State::default();
+        keys.focus = crate::tui::keys::Focus::Input;
+        keys.recovery_choices = visible;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let digit = if index == 0 { '1' } else { '2' };
+        let Action::ProviderRecovery(chosen) = keys.handle(KeyEvent::new(KeyCode::Char(digit), KeyModifiers::NONE)) else {
+            panic!("recovery must issue a local action, not submit text");
+        };
+        assert_eq!(chosen, button);
+        assert!(keys.input.is_empty());
+        assert_eq!(panel.consume_provider_recovery(chosen), expected);
+        assert_eq!(panel.consume_provider_recovery(button), Action::None, "a consumed choice cannot be replayed");
+        panel.poll();
+        assert_eq!(assistant.engine_settings(), saved);
+        assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(panel.queued(), ["mensaje en cola"]);
+        assert!(panel.queue_paused());
+    }
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 2, "one attempt per explicit message");
+}
+
 struct HealthGate {
     available: AtomicBool,
     calls: std::sync::atomic::AtomicUsize,
@@ -2960,6 +3047,40 @@ fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
 fn offer(tx: &Sender<AetherEvent>, question: &str, labels: &[&str]) {
     tx.send(AetherEvent::Say { text: question.into(), is_final: true }).unwrap();
     tx.send(AetherEvent::Options { options: labels.iter().map(|label| label.to_string()).collect() }).unwrap();
+}
+
+#[test]
+fn recovery_routing_hides_keyboard_actions_under_live_overlay() {
+    use crate::tui::interface::{self, Interface};
+    let saved = interface::current();
+    interface::set(Interface::Rail);
+    let frame = |covered| {
+        let (_, _, mut panel) = fixture(vec![], false);
+        panel.log.offer_provider_recovery("openai-api");
+        let mut events = VecDeque::from([press(KeyCode::Char('i'))]);
+        if covered {
+            events.extend("/live".chars().map(|c| press(KeyCode::Char(c))));
+            events.push_back(press(KeyCode::Enter));
+        }
+        events.push_back(press(KeyCode::Char('1')));
+        let terminal = selection_script(events, panel, 120, 50);
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height).any(|y| (0..buf.area.width).map(|x| buf[(x,y)].symbol()).collect::<String>().contains("Proveedor"))
+    };
+    let (shown, hidden) = (frame(false), frame(true));
+    interface::set(saved);
+    assert!(shown && !hidden, "shown={shown}, hidden={hidden}");
+}
+
+#[test]
+fn model_options_with_recovery_labels_cannot_trigger_local_actions() {
+    let (_fake, tx, mut panel) = fixture(vec![], false);
+    offer(&tx, "¿Qué sigue?", &["Abrir selector de proveedor", "Mantener proveedor"]);
+    panel.poll();
+    let (_, inner) = screen(120, 40, &panel);
+    assert!(panel.recovery_on_screen(inner).is_empty());
+    assert_eq!(panel.consume_provider_recovery(ProviderRecovery::Picker), Action::None);
+    assert_eq!(panel.choices(), [sends("Abrir selector de proveedor"), sends("Mantener proveedor")]);
 }
 
 fn sends(text: &str) -> Choice {
