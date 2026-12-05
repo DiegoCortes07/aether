@@ -1,7 +1,7 @@
 use super::*;
 
-const ASK: &str = "¿Puedes averiguar qué cambió en Node.js?";
-const QUERY: &str = "qué cambió en Node.js";
+const ASK: &str = "¿Qué cambió en Node.js?";
+const QUERY: &str = "Qué cambió en Node.js";
 const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
 const EVIDENCE: &str = r#"{"evidence":[{"title":"Node.js releases","url":"https://nodejs.org/en/blog/release/","source_passage":"The Node.js 24.2.1 release.","publication_date":"2026-12-01T14:05:22+01:00","retrieval_date":"2027-01-02T09:00:00Z"}]}"#;
 
@@ -52,7 +52,8 @@ fn web_research_intent_for_a_clean_topic_can_be_denied_without_transport() {
     let r = rig(&[INTENT], none());
     let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
     let before = r.memory.audit_list(100).len();
-    assert!(r.aether.say(ASK).unwrap().reply.contains("«qué cambió en Node.js»"));
+    assert!(r.aether.say(ASK).unwrap().reply.contains(&format!("«{QUERY}»")));
+    assert_eq!(r.prompts().len(), 1);
     assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
     assert!(r.aether.question_expires().is_none());
     assert!(calls.lock().unwrap().is_empty());
@@ -82,15 +83,20 @@ fn web_research_intent_cannot_carry_data_or_turn_voice_into_a_proposal() {
 #[test]
 fn web_research_intent_will_not_resolve_a_deictic_topic_or_promote_local_results() {
     for (request, script) in [
-        ("¿Puedes averiguar más sobre esto?", vec![INTENT]),
+        ("¿Puedes averiguar más sobre esto?", vec![]),
+        ("¿Qué cambió en esto?", vec![INTENT]),
         (ASK, vec![r#"{"calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#, INTENT, r#"{"say":"No se consultó."}"#]),
     ] {
         let r = rig(&script, none());
         let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
         let before = r.memory.audit_list(100).len();
         let reply = r.aether.say(request).unwrap().reply;
-        if script.len() == 1 { assert!(reply.contains("tema público"), "{reply}"); }
-        else { assert!(reply.contains("No se consultó."), "{reply}"); }
+        if script.len() <= 1 {
+            assert_eq!(reply, "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.");
+            assert_eq!(r.prompts().len(), script.len());
+        } else {
+            assert!(reply.contains("No se consultó."), "{reply}");
+        }
         assert!(r.aether.question_expires().is_none());
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(r.memory.audit_list(100).iter().filter(|a| a.action_kind == "web_search").count(), 0);

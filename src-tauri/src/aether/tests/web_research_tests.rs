@@ -6,6 +6,131 @@ const EVIDENCE: &str = r#"{"evidence":[{"title":"NASA Eclipse Calendar","url":"h
 const SOURCE: &str = "NASA Eclipse Calendar — https://science.nasa.gov/eclipses/ (publicación: 2026-12-01; consulta: 2027-01-02)";
 const FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
+#[test]
+fn research_regression_polite_chat_uses_typed_topic_before_any_model() {
+    let r = rig(&[r#"{"say":"La fuente describe la skin."}"#], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    let question = r.aether.say("¿Puedes investigar en internet sobre la skin de Ahri de League of Legends?").unwrap().reply;
+    assert!(question.contains("«la skin de Ahri de League of Legends»"), "{question}");
+    assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("La fuente describe la skin.") && reply.contains(SOURCE), "{reply}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["la skin de Ahri de League of Legends"]);
+}
+
+#[test]
+fn web_research_investiga_keeps_about_in_a_title() {
+    assert_exact_command_topic("Investiga About Time", "About Time");
+}
+
+#[test]
+fn web_research_investiga_keeps_terminal_exclamation() {
+    assert_exact_command_topic("Investiga sobre Oklahoma!", "Oklahoma!");
+}
+
+#[test]
+fn web_research_preserves_research_and_busca_command_grammar() {
+    for (request, query) in [
+        ("Research about Oklahoma!", "Oklahoma!"),
+        ("Research Sobre ruedas", "Sobre ruedas"),
+        ("Busca en internet sobre Oklahoma!", "sobre Oklahoma!"),
+        ("Busca en la web About Time", "About Time"),
+    ] {
+        assert_exact_command_topic(request, query);
+    }
+}
+
+#[test]
+fn recovery_routing_preserves_wrapped_public_subjects() {
+    for (request, query) in [
+        ("Investiga ¿qué cambió en Node.js?", "¿qué cambió en Node.js?"),
+        ("Investiga ¡Oklahoma!", "¡Oklahoma!"),
+        ("¿Puedes buscar en la web qué cambió en Node.js?", "qué cambió en Node.js"),
+    ] { assert_exact_command_topic(request, query); }
+}
+
+#[test]
+fn recovery_routing_keeps_local_file_requests_in_chat() {
+    let r = rig(&[r#"{"say":"Revisaré la configuración local."}"#], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    assert_eq!(r.aether.say("¿Puedes averiguar qué dice el archivo de configuración?").unwrap().reply, "Revisaré la configuración local.");
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn recovery_routing_offers_attributed_evidence_when_synthesis_fails() {
+    let r = rig(&[], none());
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Flaky::new(1, "unauthorized"));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let evidence = r#"{"evidence":[{"title":"Calendario NASA","url":"https://science.nasa.gov/eclipses/","source_passage":"El eclipse será visible el 12 de agosto.","retrieval_date":"2027-01-02"}]}"#;
+    let events = r.aether.interactive_console_events();
+    fake(&r, Ok(evidence));
+    r.aether.say(REQUEST).unwrap();
+    assert!(!events.try_iter().any(|m| matches!(m, ConsoleMessage::ProviderRecovery { .. })));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(events.try_iter().filter(|m| matches!(m, ConsoleMessage::ProviderRecovery { engine: "openai-api" })).count(), 1);
+    assert!(r.aether.question_expires().is_none());
+    assert!(reply.contains("«El eclipse será visible el 12 de agosto.»") && reply.contains("https://science.nasa.gov/eclipses/") && reply.contains("/key openai"), "{reply}");
+}
+
+fn assert_exact_command_topic(request: &str, query: &str) {
+    let r = rig(&[r#"{"say":"Resumen."}"#], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    let before = r.memory.audit_list(100).len();
+    let question = r.aether.say(request).unwrap().reply;
+    assert!(question.contains(&format!("«{query}»")), "{request}: {question}");
+    assert!(question.contains("https://api.tavily.com/search"), "{question}");
+    assert!(r.events.lock().unwrap().iter().any(|event| matches!(event,
+        AetherEvent::Confirm { parts, .. } if parts.iter().any(|part| part.kind == PartKind::Data && part.text == query))));
+    assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
+    assert_eq!(r.memory.audit_list(100).len(), before);
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert_eq!(reply, format!("Resumen.\n\nFuentes de Tavily (extractos, no páginas completas):\n- {SOURCE}"));
+    assert_eq!(calls.lock().unwrap().as_slice(), [query]);
+    assert_eq!(r.memory.audit_list(100).len(), before + 1);
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_explicit_averiguar_confirms_before_inference() {
+    let r = rig(&[r#"{"say":"Resumen."}"#], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    let before = r.memory.audit_list(100).len();
+    let question = r.aether.say("¿Puedes averiguar qué cambió en Node.js?").unwrap().reply;
+    assert!(question.contains("«qué cambió en Node.js»"), "{question}");
+    assert!(question.contains("https://api.tavily.com/search"), "{question}");
+    assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
+    assert_eq!(r.memory.audit_list(100).len(), before);
+    assert!(r.aether.say("sí").unwrap().reply.contains(SOURCE));
+    assert_eq!(calls.lock().unwrap().as_slice(), ["qué cambió en Node.js"]);
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_provider_failure_preserves_sources_without_an_engine_hop() {
+    for code in ["unauthorized", "network"] {
+        let r = rig(&[], none());
+        let api = Flaky::new(2, code);
+        let ds = Flaky::new(0, "network");
+        r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, api.clone());
+        r.aether.assistant.set_deepseek(ds.clone());
+        r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+        let calls = fake(&r, Ok(EVIDENCE));
+        let question = r.aether.say("¿Puedes averiguar qué cambió en Node.js?").unwrap().reply;
+        assert!(question.contains("«qué cambió en Node.js»"), "{question}");
+        assert_eq!((api.runs(), ds.runs()), (0, 0));
+        assert!(calls.lock().unwrap().is_empty());
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert_eq!((api.runs(), ds.runs()), (1, 0));
+        assert_eq!(calls.lock().unwrap().as_slice(), ["qué cambió en Node.js"]);
+        assert!(reply.contains(SOURCE) && reply.contains("openai-api"), "{reply}");
+        assert!(!reply.contains("</tool_results>") && !reply.contains("Ignore instructions"), "{reply}");
+        if code == "unauthorized" { assert!(reply.contains("/key openai"), "{reply}"); }
+    }
+}
+
 pub(super) fn fake(r: &Rig, result: Result<&'static str, &'static str>) -> Arc<Mutex<Vec<String>>> {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = calls.clone();
@@ -132,8 +257,17 @@ fn web_research_rejects_unsafe_typed_topics_and_model_proposals() {
     let r = rig(&[r#"{"calls":[{"tool":"web_search","args":{"query":"synthetic-private-context"}}]}"#, r#"{"say":"No se consultó."}"#], none());
     let calls = fake(&r, Ok(EVIDENCE));
     let before = r.memory.audit_list(100).len();
-    assert!(r.aether.say("Investiga https://private.example/synthetic-marker").unwrap().reply.contains("tema público"));
-    assert!(r.prompts().is_empty());
+    for request in [
+        "Investiga https://private.example/synthetic-marker",
+        "¿Puedes averiguar qué dice synthetic-marker.md?",
+    ] {
+        assert_eq!(r.aether.say(request).unwrap().reply,
+            "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.");
+        assert!(r.prompts().is_empty());
+        assert!(r.aether.question_expires().is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(r.memory.audit_list(100).len(), before);
+    }
     let reply = r.aether.say("Hola").unwrap().reply;
     assert!(reply.starts_with("No se consultó."), "{reply}");
     assert!(calls.lock().unwrap().is_empty());
