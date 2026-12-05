@@ -1,6 +1,6 @@
 # AETHER TUI: slash commands
 
-Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see the command list, filtered as you type. Each row describes its command; the popup title shows the selected command's usage. Up/Down choose; Tab, Enter on a partial command, or a click completes without executing. Enter on an already recognized command still runs that command. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
+Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see the command list, filtered as you type. The popup opens directly above the input bar and aligns with its left edge. Each row describes its command; the popup title shows the selected command's usage. Up/Down choose; Tab, Enter on a partial command, or a click completes without executing. Enter on an already recognized command still runs that command. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
 
 Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
 

@@ -2167,7 +2167,7 @@ where
                 let size = terminal.size().map_err(io::Error::other)?;
                 let at = Position::new(m.column, m.row);
                 let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
-                    (Some(preview), Screen::Panels(p)) => layout::preview_area(modal_body(&p), preview.rows()),
+                    (Some(preview), Screen::Panels(p)) => layout::preview_area(&p, preview.rows()),
                     _ => None,
                 };
                 let selecting = selection.as_ref().is_some_and(selection::Selection::held) && matches!(m.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
@@ -3022,9 +3022,9 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), theme::SURFACE);
             }
-            // The command preview floats over the lower part of the panels, right above the input bar (T21b).
+            // The command preview floats immediately above the composer.
             if let Some(preview) = state.preview() {
-                if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
+                if let Some(area) = layout::preview_area(&p, preview.rows()) {
                     commands::render(frame, area, &preview);
                 }
             }
@@ -3243,7 +3243,7 @@ fn render_input_box(frame: &mut Frame, input: Rect, focus: bool) -> Rect {
 fn live_screen(screen: Screen, panel: Option<&Panel>) -> Screen {
     match screen {
         Screen::Panels(p) if layout::is_rail(&p) && panel.is_some_and(|panel| panel.live_test.is_open()) => {
-            Screen::Panels(layout::Panels { hud: Rect::default(), radar: Rect::default(), quota: Rect::default(), detail: Rect::default(), aether: Rect::default(), input: p.input })
+            Screen::Panels(layout::Panels { radar: Rect::default(), quota: Rect::default(), detail: Rect::default(), aether: Rect::default(), ..p })
         }
         other => other,
     }
@@ -3608,7 +3608,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     }
     let p = l.panels();
     if let Some(preview) = state.preview() {
-        if let Some(area) = layout::preview_area(modal_body(&p), preview.rows()) {
+        if let Some(area) = layout::preview_area(&p, preview.rows()) {
             commands::render(frame, area, &preview);
         }
     }

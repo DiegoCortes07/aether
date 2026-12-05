@@ -100,7 +100,7 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         };
     }
     if let Some(preview) = view.preview {
-        if let Some(popup) = layout::preview_area(modal_body(&p), preview.rows()).filter(|a| a.contains(at)) {
+        if let Some(popup) = layout::preview_area(&p, preview.rows()).filter(|a| a.contains(at)) {
             return match (wheel, commands::suggestion_at(popup, preview, at)) {
                 (None, Some(i)) => Action::PreviewPick(i),
                 _ => Action::None,

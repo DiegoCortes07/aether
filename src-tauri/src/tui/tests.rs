@@ -3135,6 +3135,35 @@ fn a_bare_slash_draws_the_first_commands_just_above_the_input_bar_at_80x24_and_t
 }
 
 #[test]
+fn slash_popup_shares_the_composers_left_edge_and_ends_above_it() {
+    use interface::Interface::{Classic, Rail};
+
+    let mut state = State::default();
+    for event in [KeyCode::Char('i'), KeyCode::Char('/')] {
+        state.handle(KeyEvent::new(event, KeyModifiers::NONE));
+    }
+    for (mode, w, h, x, composer_y) in [
+        (Classic, 120, 30, BAR_X, 29),
+        (Classic, 80, 24, 0, 23),
+        (Rail, 120, 30, 28, 25),
+        (Rail, 140, 30, 28, 25),
+    ] {
+        interface::set(mode);
+        let terminal = drawn(w, h, &state);
+        interface::set(Classic);
+        let buf = terminal.backend().buffer();
+        let bottom = composer_y - 1;
+        let top = bottom - 7; // Six suggestions plus the two border rows.
+        let title: String = (x..x + 12).map(|col| buf[(col, top)].symbol()).collect();
+        assert!(title.starts_with("╭ Comandos"), "{mode:?} {w}x{h}, expected popup at ({x}, {top}):\n{}", screen(&terminal));
+        assert_eq!(buf[(x, bottom)].symbol(), "╰", "{mode:?} {w}x{h}");
+        if mode == Rail {
+            assert_eq!(buf[(x, composer_y)].symbol(), "╭", "the composer's top border stays visible");
+        }
+    }
+}
+
+#[test]
 fn the_same_popup_opens_in_command_mode_and_follows_the_typed_word() {
     let mut events = vec![press(KeyCode::Char('/'))];
     events.extend(chars("pr"));
