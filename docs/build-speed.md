@@ -45,7 +45,7 @@ Otros hallazgos:
 | Depuración reducida: `line-tables-only` en el crate, ninguna en dependencias | `src-tauri/Cargo.toml`, `[profile.dev]` | Junto con el linker: el crate propio pasa de 145 s a 85 s en frío, y el incremental de 61 s a 20 s. Los pánicos y backtraces conservan archivo y línea; se pierde inspeccionar variables en un depurador. |
 | Linker `rust-lld` | `src-tauri/.cargo/config.toml`, ahora versionado | Ídem. Solo se aplica al compilar desde `src-tauri`: CI compila desde la raíz y no cambia de linker. |
 | Caché de compilación compartida (`sccache` 0.19.0) | La usa `scripts/verify.mjs` si está instalada | Un worktree nuevo compila las dependencias en 74 s en vez de 150 s (240 aciertos de 357). |
-| Un solo comando de verificación y compilación con su entorno | `scripts/verify.mjs quick\|full\|build`, `.aether/project.json` | Fija `TEMP` junto al checkout, así la suite no falla por la ubicación del temporal, y comparte `rust-lld`, `sccache` y el semáforo en `build`. |
+| Un solo comando de verificación y compilación con su entorno | `scripts/verify.mjs quick\|full\|build`, `.aether/project.json` | Fija `TEMP` en una subcarpeta aislada por worktree junto al checkout (`.aether-test-temp/<worktree>`), limpia al iniciar/salir, resume tests fallidos, guarda recibo en `<git-dir>/aether-last-verify.json` y comparte `rust-lld`, `sccache` y el semáforo en `build`. |
 | Semáforo de compilación entre procesos | `scripts/verify.mjs` y `crates/aether-worktrees/src/semaphore.rs` | Limita a 1 compilación/verificación concurrente por defecto con espera visible en `stderr`, sin perder `sccache`. |
 
 ### Misiones de Aether: `target` compartido automático

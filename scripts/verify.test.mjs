@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir } from './verify.mjs';
+import { acquireBuildSlot, environment, extractFailedTests, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
 
 test('quick type-checks both crates and runs the script tests; full runs every test of both and npm test', () => {
   const quick = steps('quick');
@@ -31,9 +31,14 @@ test('the main crate runs from src-tauri, where cargo reads the fast linker conf
   for (const level of ['quick', 'full', 'build']) assert.equal(steps(level)[0][2], 'src-tauri');
 });
 
-test('the temp folder is next to the checkout, never inside it', () => {
+test('the temp folder is next to the checkout, never inside it, and isolated per worktree', () => {
   const checkout = path.join(path.sep, 'work', 'repo');
-  assert.equal(tempDir(checkout), path.join(path.sep, 'work', '.aether-test-temp'));
+  assert.equal(tempDir(checkout), path.join(path.sep, 'work', '.aether-test-temp', 'repo'));
+  const wtA = path.join(path.sep, 'work', 'Aether-worktrees', 'branch-a');
+  const wtB = path.join(path.sep, 'work', 'Aether-worktrees', 'branch-b');
+  assert.notEqual(tempDir(wtA), tempDir(wtB));
+  assert.equal(tempDir(wtA), path.join(path.sep, 'work', 'Aether-worktrees', '.aether-test-temp', 'branch-a'));
+  assert.equal(tempDir(wtB), path.join(path.sep, 'work', 'Aether-worktrees', '.aether-test-temp', 'branch-b'));
 });
 
 test('sccache is used when it is installed and nothing chose a wrapper, and the temp folder is set three ways', () => {
@@ -546,4 +551,63 @@ test('verify usage exits without acquiring a slot or running the plan', () => {
 test('npm test and quick run the same script-test files, so CI and quick never drift', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.deepEqual(pkg.scripts.test.split(/\s+/).slice(2), steps('quick')[2][1].slice(1));
+});
+
+test('extractFailedTests collects Rust and Node failing test names without duplicates', () => {
+  const cargoOutput = [
+    'running 3 tests',
+    'test aether::edit::handoff_tests::every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate ... FAILED',
+    'test aether::tests::ok_case ... ok',
+    'test aether::tests::project_tools_accept_any_path ... FAILED',
+    '',
+    'failures:',
+    '    aether::edit::handoff_tests::every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate',
+    '    aether::tests::project_tools_accept_any_path',
+    '',
+    'test result: FAILED. 1 passed; 2 failed; 0 ignored',
+  ].join('\n');
+  assert.deepEqual(extractFailedTests(cargoOutput), [
+    'aether::edit::handoff_tests::every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate',
+    'aether::tests::project_tools_accept_any_path',
+  ]);
+
+  const nodeOutput = [
+    'ok 1 - passing test',
+    'not ok 2 - fails on windows temp collision',
+    '✖ another failing spec (12.3ms)',
+  ].join('\n');
+  assert.deepEqual(extractFailedTests(nodeOutput), [
+    'fails on windows temp collision',
+    'another failing spec',
+  ]);
+});
+
+test('writeVerifyReceipt persists HEAD-bound verification status under git dir and skips build', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-verify-receipt-'));
+  try {
+    spawnSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+    spawnSync('git', ['add', 'a.txt'], { cwd: repo, stdio: 'ignore' });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+
+    assert.equal(writeVerifyReceipt(repo, { level: 'build', passed: true, failedTests: [] }), null);
+    const written = writeVerifyReceipt(repo, {
+      level: 'full',
+      passed: false,
+      failedTests: ['aether::tests::failing_one'],
+    });
+    assert.ok(written);
+    const data = JSON.parse(fs.readFileSync(written, 'utf8'));
+    assert.equal(data.commit, head);
+    assert.equal(data.dirty, false);
+    assert.equal(data.level, 'full');
+    assert.equal(data.passed, false);
+    assert.deepEqual(data.failedTests, ['aether::tests::failing_one']);
+    assert.equal(typeof data.finishedAt, 'number');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
