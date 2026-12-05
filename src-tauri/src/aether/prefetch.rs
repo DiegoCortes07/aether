@@ -249,18 +249,42 @@ fn asks_about_git(user: &str) -> bool {
         || lower.contains("cambios locales")
 }
 
+/// Harness explicitly named in `user`, when exactly one harness is named (e.g. «gentle shell» -> `"pi"`).
+fn named_harness(user: &str) -> Option<&'static str> {
+    let lower = user.to_lowercase();
+    let tokens: Vec<&str> = words(&lower).collect();
+    let mut found: Option<&'static str> = None;
+    for source in ["pi", "claude", "codex", "agy", "opencode"] {
+        let hit = super::thread::harness_words(source).iter().any(|name| {
+            if name.contains(' ') { lower.contains(name) } else { tokens.contains(name) }
+        });
+        if hit {
+            if found.is_some() { return None; }
+            found = Some(source);
+        }
+    }
+    found
+}
+
 /// About an agent's work: what it does, why, how, how much is left.
-/// A code/mechanism question («¿Cómo invoca AETHER ... y qué hace si ...?») that names no agent is about the codebase, not an agent session.
+/// Accepts Spanish forms with or without accents and explicit harness names («gentle shell», «claude», etc.),
+/// while keeping how-it-works code questions («¿Cómo invoca AETHER al motor agy internamente...?») out of agent mode.
 fn asks_about_an_agent(user: &str) -> bool {
     let lower = user.to_lowercase();
     let names_agent = words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"));
     if asks_how(user) && !names_agent { return false; }
+    let phrases = [
+        "está haciendo", "esta haciendo", "lo está ejecutando", "lo esta ejecutando",
+        "le falta", "está trabajando", "esta trabajando", "qué hizo", "que hizo",
+        "qué hace", "que hace", "en qué está", "en que esta", "cómo va", "como va",
+    ];
     names_agent
-        || ["está haciendo", "lo está ejecutando", "le falta", "está trabajando", "qué hizo", "qué hace"].iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
+        || named_harness(user).is_some()
+        || phrases.iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
 }
 
 /// What a question says when it asks which files an agent changes: «¿qué archivo está tocando?», «¿qué modificó?».
-const TOUCHES: [&str; 6] = ["está tocando", "esta tocando", "modificó", "modifico el", "editó", "cambió el agente"];
+const TOUCHES: [&str; 8] = ["está tocando", "esta tocando", "modificó", "modifico el", "editó", "edito", "cambió el agente", "cambio el agente"];
 
 /// Histories of named files an agent question reads (S8).
 const MAX_HISTORIES: usize = 2;
@@ -370,10 +394,38 @@ fn changed_since(folder: &Path, since: u64) -> Vec<(String, u64)> {
     out
 }
 
-/// The seeds of a turn: nothing unless the code target is resolved to one folder that exists. For a question about an
-/// agent's work, the index of the session observed last in that folder too: every such answer reads it first.
+/// The seeds of a turn: project/file seeds when the code target is resolved to one folder, plus session & tree seeds
+/// for agent questions — including multi-session harness questions («que esta haciendo gentle shell ahora mismo») even
+/// when several sessions span multiple worktrees.
 pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> Vec<Call> {
-    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return Vec::new() };
+    let harness = asks_about_an_agent(user).then(|| named_harness(user)).flatten();
+    if let Some(h) = harness {
+        let hs = harness_seeds(events, Some(h));
+        if !hs.is_empty() {
+            let mut out = Vec::new();
+            if let CodeTarget::Resolved { target: folder, .. } = &target.target {
+                if folder.is_dir() && agent_session(events, folder).is_some_and(|s| s.args["source"] == h) {
+                    out = seeds_in(user, folder);
+                }
+            }
+            out.extend(hs);
+            return out;
+        }
+        // Harness explicitly named but no in-memory events yet (cold observer): list that store directly + agent_tree
+        // instead of falling through to an unrelated harness/folder's files.
+        let mut list_args = json!({"limit": 10});
+        if h != "pi" { list_args["source"] = json!(h); }
+        return vec![
+            Call { tool: "session_list".into(), args: list_args },
+            Call { tool: "agent_tree".into(), args: json!({"limit": 6}) },
+        ];
+    }
+    let Some(folder) = (match &target.target {
+        CodeTarget::Resolved { target, .. } => Some(target),
+        _ => None,
+    }) else {
+        return if asks_about_an_agent(user) { harness_seeds(events, None) } else { Vec::new() };
+    };
     let mut out = seeds_in(user, folder);
     if asks_about_an_agent(user) && folder.is_dir() {
         if let Some(index) = agent_session(events, folder).filter(|i| i.args["source"] == "agy") {
@@ -443,19 +495,52 @@ fn asks_agent_state(user: &str) -> bool {
     lower.contains('?') && STATE.iter().any(|p| lower.contains(p)) && !acts
 }
 
+fn event_source_key(e: &AgentEvent) -> Option<&'static str> {
+    match (e.source.as_deref(), e.agent) {
+        (Some("gentle-shell" | "pi"), _) => Some("pi"),
+        (Some("claude"), _) => Some("claude"),
+        (Some("codex"), _) => Some("codex"),
+        (Some("agy"), _) => Some("agy"),
+        (Some("opencode"), _) => Some("opencode"),
+        (_, Agent::Claude) => Some("claude"),
+        (_, Agent::Codex) => Some("codex"),
+        (_, Agent::Agy) => Some("agy"),
+        (_, Agent::Opencode) => Some("opencode"),
+        _ => None,
+    }
+}
+
+/// Tree + up to 2 newest sessions matching `harness` (or newest observed sessions when `harness` is `None`),
+/// so multi-worktree harness questions («que esta haciendo gentle shell ahora mismo») start with live evidence on step 0.
+fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
+    let mut newest: Vec<(u64, &'static str, &str)> = Vec::new();
+    for e in events {
+        let Some(src) = event_source_key(e) else { continue };
+        if harness.is_some_and(|h| h != src) { continue; }
+        match newest.iter_mut().find(|(_, s, id)| *s == src && *id == e.session_id) {
+            Some(row) => row.0 = row.0.max(e.ts),
+            None => newest.push((e.ts, src, e.session_id.as_str())),
+        }
+    }
+    if newest.is_empty() { return Vec::new(); }
+    newest.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = vec![Call { tool: "agent_tree".into(), args: json!({"limit": 6}) }];
+    for (_, src, id) in newest.into_iter().take(2) {
+        if matches!(src, "agy" | "opencode") {
+            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id}) });
+        } else {
+            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id, "view": "index"}) });
+            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id, "view": "text", "tail": true, "pageChars": 6000}) });
+        }
+    }
+    out
+}
+
 /// `session_read` of the index of the session whose event in `folder` is the newest, from the store that keeps it.
 pub(super) fn agent_session(events: &[AgentEvent], folder: &Path) -> Option<Call> {
     let key = crate::claude_origin::project_key(&folder.to_string_lossy());
     let last = events.iter().filter(|e| e.project.as_deref().map(crate::claude_origin::project_key).as_deref() == Some(key.as_str())).max_by_key(|e| e.ts)?;
-    let source = match (last.source.as_deref(), last.agent) {
-        (Some("gentle-shell" | "pi"), _) => "pi",
-        (Some(other), _) if matches!(other, "claude" | "codex" | "agy" | "opencode") => other,
-        (_, Agent::Claude) => "claude",
-        (_, Agent::Codex) => "codex",
-        (_, Agent::Agy) => "agy",
-        (_, Agent::Opencode) => "opencode",
-        _ => return None,
-    };
+    let source = event_source_key(last)?;
     Some(Call { tool: "session_read".into(), args: json!({"source": source, "sessionId": last.session_id, "view": "index"}) })
 }
 
@@ -906,6 +991,37 @@ mod tests {
         let shaped = shape(&calls);
         assert!(shaped.contains(&r#"read_file "src-tauri/src/assistant_agy.rs""#.to_owned()), "{shaped:?}");
         assert!(!shaped.iter().any(|s| s.contains("assistant_agy_tests.rs")), "skips test files: {shaped:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unaccented_harness_question_seeds_tree_and_harness_sessions_without_readme() {
+        let q = "que esta haciendo gentle shell ahora mismo, con que objetivo";
+        assert!(asks_about_an_agent(q));
+        assert_eq!(named_harness(q), Some("pi"));
+        let dir = repo();
+        std::fs::write(dir.join("README.md"), "# App\n").unwrap();
+        assert!(shape(&seeds_in(q, &dir)).iter().all(|s| !s.contains("README")), "never reads README for a live harness question");
+        let mut gs1 = AgentEvent::new(Agent::Claude, "gs-1", 100, crate::model::Kind::Message);
+        gs1.source = Some("gentle-shell".into());
+        gs1.project = Some("C:/wt/one".into());
+        let mut gs2 = AgentEvent::new(Agent::Agy, "gs-2", 200, crate::model::Kind::Message);
+        gs2.source = Some("gentle-shell".into());
+        gs2.project = Some("C:/wt/two".into());
+        let mut other = AgentEvent::new(Agent::Codex, "cx-1", 300, crate::model::Kind::Message);
+        other.project = Some("C:/wt/three".into());
+        let ambig = TurnTarget { target: CodeTarget::Ambiguous { candidates: vec![dir.clone()], reason: "multiple_actors" }, recognized: vec![dir.clone()] };
+        let calls = seeds(q, &ambig, &[gs1, gs2, other]);
+        assert_eq!(calls[0].tool, "agent_tree");
+        let read_ids: Vec<&str> = calls.iter().filter(|c| c.tool == "session_read").filter_map(|c| c.args["sessionId"].as_str()).collect();
+        assert_eq!(read_ids, ["gs-2", "gs-2", "gs-1", "gs-1"], "reads index + tail of the 2 newest Gentle Shell sessions, ignoring codex");
+        // Cold observer (only agy events in memory when asking about Gentle Shell): seeds session_list + agent_tree, never agy or unrelated files.
+        let mut agy = AgentEvent::new(Agent::Agy, "agy:self", 400, crate::model::Kind::Message);
+        agy.project = Some(dir.to_string_lossy().into_owned());
+        let resolved = TurnTarget { target: CodeTarget::Resolved { target: dir.clone(), via: super::super::Via::Unique, actor: None }, recognized: vec![dir.clone()] };
+        let cold = seeds(q, &resolved, &[agy]);
+        let cold_tools: Vec<&str> = cold.iter().map(|c| c.tool.as_str()).collect();
+        assert_eq!(cold_tools, ["session_list", "agent_tree"], "never reads unrelated agy session or files: {:?}", shape(&cold));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
