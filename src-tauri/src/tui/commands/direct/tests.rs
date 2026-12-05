@@ -159,7 +159,7 @@ fn a_refusal_is_one_sentence_ending_in_the_usage_and_names_commands_not_tools() 
         refusal("no encuentro ningún agente activo «x»; consúltalos con terminal_agents", "send"),
         "No encuentro ningún agente activo «x»; consúltalos con /agents. Uso: /send <agente> <texto>"
     );
-    assert_eq!(refusal("ya hay 3 misiones en marcha; detenla con stop_agent.", "mission"), "Ya hay 3 misiones en marcha; detenla con /stop. Uso: /mission <repo> <tarea>");
+    assert_eq!(refusal("ese worktree ya existe; detén su agente con stop_agent.", "mission"), "Ese worktree ya existe; detén su agente con /stop. Uso: /mission <repo> <tarea>");
 }
 
 #[test]

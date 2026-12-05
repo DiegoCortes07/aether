@@ -317,7 +317,7 @@ del proceso hijo.
 
 | Límite | Valor |
 |--------|-------|
-| sesiones en ejecución | 8 (error `limit`) |
+| sesiones en ejecución | sin límite de cantidad |
 | sesiones finalizadas conservadas | 16, se descartan primero las más antiguas al crear una sesión y cada vez que una termina; las sesiones vivas nunca se podan |
 | historial de pantalla por sesión | 1 MiB de bytes crudos (anillo) |
 | frame de solicitud | 1 MiB (los frames del host pueden llegar a ~1,4 MiB: un snapshot completo) |

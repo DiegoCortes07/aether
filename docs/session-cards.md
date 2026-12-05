@@ -204,7 +204,7 @@ queda para reintentar. Vaciar los eventos (**Borrar**) permite cargarlo otra vez
 El historial reproducido de las tarjetas no reemplaza la actividad en vivo más reciente, no borra una herramienta en ejecución ni incrementa
 los contadores de la ejecución actual. Los archivos de sesión inactivos vinculados se incluyen más allá de la ventana ordinaria de descubrimiento.
 
-Límites: 8 terminales en ejecución, 16 finalizadas conservadas, 1 MiB de historial de pantalla cada una. Solo se ejecutan
+Límites: sin tope de terminales en ejecución, 16 finalizadas conservadas, 1 MiB de historial de pantalla cada una. Solo se ejecutan
 los programas de la lista permitida (Gentle Shell, Claude Code, Codex y OpenCode). Detalles en [Host de terminales](terminal-host.md).
 
 ## Qué comprobar en la ventana real

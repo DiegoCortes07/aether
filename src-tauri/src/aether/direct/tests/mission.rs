@@ -248,7 +248,7 @@ fn resolve_internal_agent_is_not_counted_or_targetable() {
 }
 
 #[test]
-fn resolve_waits_at_trust_without_writing_and_respects_capacity() {
+fn resolve_waits_at_trust_without_writing_and_does_not_cap_missions() {
     let (r, _, s) = active_integrator(Some(vec!["sk-proj-abcdefghijklmnop1234".into(), "Do you trust the files in this folder?".into(), "1. Yes, proceed".into()]));
     let status = || match r.direct("integrator_status", serde_json::json!({})) { Direct::Answer(text) => text, other => panic!("{other:?}") };
     assert!(wait_for(|| status().contains("necesita tu respuesta")));
@@ -257,8 +257,9 @@ fn resolve_waits_at_trust_without_writing_and_respects_capacity() {
     assert!(matches!(r.direct("integrator_prompt", serde_json::json!({"mission":"beta"})), Direct::Answer(a) if a.contains(&s.id)));
     assert!(!r.writes().iter().any(|w| w.starts_with(&format!("{}:", s.id))));
     assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
-    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "at-limit" })), Direct::Answer(_)));
-    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "over-limit" }))).contains("3 misiones en marcha"));
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "second" })), Direct::Answer(_)));
+    // The integrator, "other" and "second" already run: a fourth at once is not refused by count.
+    assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": "third" })), Direct::Answer(_)));
     *r.host.kill_result.lock().unwrap() = Some(Ok(1));
     r.aether.stop_all();
     assert!(wait_for(|| r.writes().contains(&format!("kill {}", s.id))));
@@ -300,12 +301,11 @@ fn resolve_correction_failed_stop_keeps_the_live_terminal_and_repo_reserved_for_
     assert!(r.host.sessions.lock().unwrap().iter().any(|t| t.id == s.id && t.alive));
     assert!(r.audit("aether_resolve_end").is_empty(), "no end without observed exit");
     assert!(refused(&r, || resolve(&r, "beta")).contains("ya hay una operación en segundo plano"));
-    // stop_all ends mission watches; start two more missions to prove the retained integrator still consumes a slot.
+    // stop_all ends mission watches; the retained integrator does not hold back new missions, however many.
     assert!(wait_for(|| row(&r, "other")["state"].as_str().is_some_and(|s| s.contains("parar todo"))));
-    for slug in ["first-after-stop", "second-after-stop"] {
+    for slug in ["first-after-stop", "second-after-stop", "third-after-stop"] {
         assert!(matches!(r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":slug})), Direct::Answer(_)));
     }
-    assert!(refused(&r, || r.direct("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"agrega un test","slug":"no-slot"}))).contains("3 misiones en marcha"));
     let stop = || r.direct("stop_integrator", serde_json::json!({"mission":"beta"}));
     assert!(matches!(stop(), Direct::Asked(_)));
     assert_eq!(r.writes().iter().filter(|w| **w == format!("kill {}", s.id)).count(), 1);

@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 
 /// Largest accepted protocol frame (one JSON line), in bytes.
 pub const MAX_FRAME: usize = 1024 * 1024;
-/// Largest number of sessions whose process is still running.
-pub const MAX_LIVE_SESSIONS: usize = 8;
 /// Exited sessions kept for their scrollback until forgotten; the oldest go first.
 pub const MAX_EXITED_SESSIONS: usize = 16;
 /// Raw scrollback kept per session, in bytes.

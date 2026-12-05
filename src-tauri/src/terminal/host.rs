@@ -9,7 +9,7 @@ use super::base64;
 use super::console;
 use super::mirror::Mirror;
 use super::protocol::{
-    self, ExpectedOwner, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME, MAX_LIVE_SESSIONS,
+    self, ExpectedOwner, HostInfo, ProgramInfo, Ring, SessionInfo, TermError, MAX_EXITED_SESSIONS, MAX_FRAME,
     OUTPUT_CHUNK, OUTPUT_INTERVAL_MS, PROTOCOL_VERSION, SCROLLBACK_BYTES,
 };
 use super::sys::{self, InstanceLock, Job};
@@ -669,11 +669,7 @@ impl Host {
         if life.exiting {
             return Err(TermError::busy());
         }
-        // Hold the list while starting so two spawns cannot both pass the limit.
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.iter().filter(|s| s.state.lock().unwrap().alive).count() >= MAX_LIVE_SESSIONS {
-            return Err(TermError::limit());
-        }
         let pair = portable_pty::native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|_| TermError::spawn_failed())?;
