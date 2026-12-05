@@ -43,12 +43,13 @@ fn name_word(word: &str) -> Option<&str> {
 /// Searches a how-it-works question gets from the README's own names for it.
 const MAX_ANCHORS: usize = 4;
 /// Words of such a question that name no topic of the project.
-const NOT_TOPICS: [&str; 44] = [
+const NOT_TOPICS: [&str; 49] = [
     "funciona", "funcionan", "implementado", "implementada", "implementa", "explícame", "explicame", "detalle",
     "asistente", "acciones", "proyecto", "aether", "están", "cómo", "como", "sistema",
     "respuesta", "respuestas", "construye", "aplica", "ejecuta", "internamente", "intenta", "herramientas",
     "nativas", "sobre", "puede", "pueden", "donde", "dónde", "entre", "desde", "hasta", "cuál", "cuáles",
     "cuales", "quién", "quien", "todos", "todas", "hacer", "tiene", "tienen", "motor",
+    "cuéntame", "cuentame", "mantiene", "guarda", "usamos",
 ];
 
 /// Blocks of `readme` that match at least one topic stem of `user`, ordered by distinct matching stems (most relevant first).
@@ -163,7 +164,9 @@ fn topic_code_files(user: &str, folder: &Path) -> Vec<String> {
             return;
         }
         let tokens: Vec<&str> = stem.split(['_', '-']).filter(|t| t.len() >= 3 && !GENERIC_STEM.contains(t)).collect();
-        let score = topics.iter().filter(|t| tokens.contains(t)).count();
+        let score = topics.iter().filter(|t| {
+            tokens.iter().any(|tok| *tok == **t || (tok.len() >= 5 && t.starts_with(tok)))
+        }).count();
         if score > 0 {
             let depth = rel.matches('/').count();
             hits.push((score, depth, modified, rel));
@@ -222,6 +225,10 @@ pub(super) fn asks_how(user: &str) -> bool {
         "cómo funciona", "como funciona", "cómo está implementad", "como esta implementad",
         "cómo se implementa", "cómo se hace", "cómo invoca", "como invoca",
         "cómo construye", "como construye", "cómo maneja", "como maneja",
+        "cómo mantiene", "como mantiene", "cómo guarda", "como guarda", "cómo persiste", "como persiste",
+        "qué base de datos", "que base de datos", "qué db", "que db",
+        "qué tecnología", "que tecnologia", "qué stack", "que stack",
+        "cuéntame qué base", "cuentame que base", "cuéntame cómo", "cuentame como",
         "internamente", "explícame", "explicame", "en detalle", "a fondo",
     ].iter().any(|p| lower.contains(p))
 }
@@ -272,15 +279,18 @@ fn named_harness(user: &str) -> Option<&'static str> {
 pub(super) fn asks_about_an_agent(user: &str) -> bool {
     let lower = user.to_lowercase();
     let names_agent = words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"));
-    if asks_how(user) && !names_agent { return false; }
-    let phrases = [
+    let live_activity = [
         "está haciendo", "esta haciendo", "lo está ejecutando", "lo esta ejecutando",
-        "le falta", "está trabajando", "esta trabajando", "qué hizo", "que hizo",
-        "qué hace", "que hace", "en qué está", "en que esta", "cómo va", "como va",
+        "le falta", "está trabajando", "esta trabajando", "en qué está", "en que esta",
+        "cómo va", "como va",
     ];
+    let other_agent = ["qué hizo", "que hizo", "qué hace", "que hace"];
+    let has_live = live_activity.iter().any(|p| lower.contains(p));
+    if asks_how(user) && !names_agent && !has_live { return false; }
     names_agent
         || named_harness(user).is_some()
-        || phrases.iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
+        || has_live
+        || other_agent.iter().chain(TOUCHES.iter()).any(|p| lower.contains(p))
 }
 
 /// What a question says when it asks which files an agent changes: «¿qué archivo está tocando?», «¿qué modificó?».
@@ -1079,6 +1089,15 @@ mod tests {
         assert_eq!(follow[0].args["view"], "index");
         assert!(follow[1].args["tail"] == true && follow[1].args.get("view").is_none(), "pi tail uses direct read_tail: {:?}", follow[1]);
         assert!(describe(&cold[0]).contains("Gentle Shell"), "{}", describe(&cold[0]));
+        // Everyday informal phrasings: plural filename token matching and keeping live-agent questions in agent mode.
+        assert!(asks_how("como mantiene aether los terminales abiertos cuando cierro la app"));
+        assert!(asks_how("cuentame que base de datos usamos en este proyecto"));
+        assert!(asks_about_an_agent("cuentame como va gentle shell"));
+        assert!(asks_about_an_agent("explicame que esta haciendo gentle shell"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("terminal_host.rs"), "pub fn run() {}\n").unwrap();
+        let term_seeds = shape(&seeds_in("como mantiene aether los terminales abiertos cuando cierro la app", &dir));
+        assert!(term_seeds.contains(&r#"read_file "src/terminal_host.rs""#.to_owned()), "{term_seeds:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
