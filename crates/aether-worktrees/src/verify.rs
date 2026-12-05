@@ -6,15 +6,16 @@ use crate::{
     semaphore::{self, WaitEvent},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     ffi::{OsStr, OsString},
+    fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError, Sender},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Per-step limit when the config sets none.
@@ -139,6 +140,91 @@ pub struct StepResult {
     pub accelerator: Option<String>,
     /// The last lines the step printed (stdout and stderr together).
     pub output_tail: String,
+    /// Names of failing tests extracted from the step's output (empty when passed or none detected).
+    pub failed_tests: Vec<String>,
+}
+
+/// Lightweight per-worktree receipt written under `<git-dir>/aether-last-verify.json` after `quick` or `full`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReceipt {
+    pub commit: String,
+    pub dirty: bool,
+    pub level: String,
+    pub passed: bool,
+    pub failed_tests: Vec<String>,
+    pub finished_at: u64,
+}
+
+const RECEIPT_FILE: &str = "aether-last-verify.json";
+
+fn git_output(checkout: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(checkout)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn receipt_path(checkout: &Path) -> Option<PathBuf> {
+    let git_dir = git_output(checkout, &["rev-parse", "--git-dir"])?;
+    let path = PathBuf::from(&git_dir);
+    let resolved = if path.is_absolute() { path } else { checkout.join(path) };
+    Some(resolved.join(RECEIPT_FILE))
+}
+
+/// Reads the last verification receipt for `checkout`, if one exists and parses cleanly.
+pub fn read_receipt(checkout: &Path) -> Option<VerifyReceipt> {
+    let path = receipt_path(checkout)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let commit = doc.get("commit")?.as_str()?.to_owned();
+    let dirty = doc.get("dirty")?.as_bool()?;
+    let level = doc.get("level")?.as_str()?.to_owned();
+    let passed = doc.get("passed")?.as_bool()?;
+    let failed_tests = doc
+        .get("failedTests")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let finished_at = doc.get("finishedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some(VerifyReceipt { commit, dirty, level, passed, failed_tests, finished_at })
+}
+
+fn write_receipt(checkout: &Path, report: &Report) {
+    if !matches!(report.level, Level::Quick | Level::Full) || report.steps.is_empty() {
+        return;
+    }
+    let Some(path) = receipt_path(checkout) else { return };
+    let Some(commit) = git_output(checkout, &["rev-parse", "HEAD"]) else { return };
+    let Some(status) = git_output(checkout, &["status", "--porcelain"]) else { return };
+    let mut failed_tests = Vec::new();
+    let mut seen = HashSet::new();
+    for step in &report.steps {
+        for name in &step.failed_tests {
+            if seen.insert(name.clone()) {
+                failed_tests.push(name.clone());
+            }
+        }
+    }
+    let finished_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let payload = serde_json::json!({
+        "commit": commit,
+        "dirty": !status.is_empty(),
+        "level": report.level.token(),
+        "passed": report.outcome() == Outcome::Passed,
+        "failedTests": failed_tests,
+        "finishedAt": finished_at,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let _ = fs::write(path, format!("{text}\n"));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +324,7 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
         }
     }
     drop(guard);
+    write_receipt(checkout, &report);
     report
 }
 
@@ -338,15 +425,17 @@ fn run_step(
 ) -> StepResult {
     let started = Instant::now();
     let mut tail = Tail::default();
-    let mut deliver = |from_stderr: bool, line: String, tail: &mut Tail| {
+    let mut failed_tests = FailedTestCollector::default();
+    let mut deliver = |from_stderr: bool, line: String, tail: &mut Tail, failed_tests: &mut FailedTestCollector| {
         observer(Event::Output { line: &line, from_stderr });
+        failed_tests.push(&line);
         tail.push(line);
     };
 
     let (status, exit_code) = match start_step(checkout, step, plan, accelerator, held_slot) {
         // A step that cannot even start explains why where its output would have been.
         Err(problem) => {
-            deliver(true, problem, &mut tail);
+            deliver(true, problem, &mut tail, &mut failed_tests);
             (StepStatus::Failed, None)
         }
         Ok(mut child) => {
@@ -358,7 +447,7 @@ fn run_step(
             let mut timed_out = false;
             let exit = loop {
                 match lines.recv_timeout(Duration::from_millis(50)) {
-                    Ok((from_stderr, line)) => deliver(from_stderr, line, &mut tail),
+                    Ok((from_stderr, line)) => deliver(from_stderr, line, &mut tail, &mut failed_tests),
                     Err(RecvTimeoutError::Timeout) => {}
                     // Both pipes are closed but the process has not exited yet: wait without spinning.
                     Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(20)),
@@ -374,7 +463,7 @@ fn run_step(
             };
             let drain_until = Instant::now() + DRAIN_GRACE;
             while let Ok((from_stderr, line)) = lines.recv_timeout(drain_until.saturating_duration_since(Instant::now())) {
-                deliver(from_stderr, line, &mut tail);
+                deliver(from_stderr, line, &mut tail, &mut failed_tests);
             }
 
             match (timed_out, exit.and_then(|status| status.code())) {
@@ -384,7 +473,16 @@ fn run_step(
             }
         }
     };
-    StepResult { step: step.clone(), status, exit_code, duration: started.elapsed(), accelerator: applied, output_tail: tail.text() }
+    let failed_tests = if status == StepStatus::Passed { Vec::new() } else { failed_tests.into_vec() };
+    StepResult {
+        step: step.clone(),
+        status,
+        exit_code,
+        duration: started.elapsed(),
+        accelerator: applied,
+        output_tail: tail.text(),
+        failed_tests,
+    }
 }
 
 /// Starts the step's process with piped output, or says why it cannot be started.
@@ -469,5 +567,81 @@ impl Tail {
         let text = text.trim_end().trim_start_matches('\n');
         let excess = text.chars().count().saturating_sub(TAIL_CHARS);
         text.chars().skip(excess).collect()
+    }
+}
+
+/// Collects failing test names from Cargo and Node test runners while output streams.
+#[derive(Default)]
+struct FailedTestCollector {
+    in_rust_failures: bool,
+    seen: HashSet<String>,
+    names: Vec<String>,
+}
+
+impl FailedTestCollector {
+    fn add(&mut self, raw: &str) {
+        let name = raw.trim();
+        if name.is_empty() || !self.seen.insert(name.to_owned()) {
+            return;
+        }
+        self.names.push(name.to_owned());
+    }
+
+    fn push(&mut self, raw_line: &str) {
+        let line = raw_line.trim_end();
+        if self.in_rust_failures {
+            if line.is_empty() || line.starts_with("test result:") {
+                self.in_rust_failures = false;
+            } else {
+                if let Some(rest) = line.strip_prefix("    ") {
+                    if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+                        self.add(rest);
+                    }
+                }
+                return;
+            }
+        }
+        if line == "failures:" {
+            self.in_rust_failures = true;
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("test ") {
+            if let Some((name, after)) = rest.split_once(" ... FAILED") {
+                if !name.is_empty() && !name.chars().any(char::is_whitespace) && (after.is_empty() || after.starts_with(' ')) {
+                    self.add(name);
+                    return;
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix("not ok ") {
+            if let Some((num, name)) = rest.split_once(" - ") {
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    self.add(name);
+                    return;
+                }
+            }
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("✖ ").or_else(|| trimmed.strip_prefix("× ")) {
+            let without_timing = strip_trailing_timing(rest);
+            if !without_timing.ends_with(':') {
+                self.add(without_timing);
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<String> {
+        self.names
+    }
+}
+
+fn strip_trailing_timing(text: &str) -> &str {
+    let Some(stripped) = text.strip_suffix(')') else { return text };
+    let Some((head, timing)) = stripped.rsplit_once(" (") else { return text };
+    let num = timing.strip_suffix("ms").or_else(|| timing.strip_suffix('s'));
+    if num.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+        head
+    } else {
+        text
     }
 }
