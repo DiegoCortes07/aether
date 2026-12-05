@@ -6753,7 +6753,7 @@ fn a_reply_that_only_announces_work_is_asked_once_more_and_a_second_one_stands()
     }
     assert!(!announces_work("Leonardo escribió el módulo de auditoría."), "a word that only starts like one");
     assert!(RULES.contains("explain with concrete observed detail using all relevant context already available"));
-    assert!(RULES.contains("Never write #world, World, internal tool names"));
+    assert!(RULES.contains("Never write #world, World, any tool name"));
     assert!(!announces_work("Son procesos separados porque tienen ciclos de vida distintos."));
 }
 
