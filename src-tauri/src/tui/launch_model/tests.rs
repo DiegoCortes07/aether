@@ -10,6 +10,19 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Enter on the model of a Claude Code launch choice: the model is kept and its effort step (2/2) opens, its cursor on
+/// the model's own default; nothing is chosen yet and the request is still waiting.
+fn enter_the_model(state: &mut State, picker: &mut Picker, panel: &mut Panel, aether: &Aether) {
+    let model = picker.launch_model().map(str::to_owned);
+    let action = state.handle(event::KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE));
+    assert_eq!(action, Action::ModalChoose);
+    act_launch_picker(&action, picker, panel);
+    assert!(aether.launch_approval().is_none() && picker.launch_id().is_some(), "the model alone is not the choice");
+    assert_eq!(picker.launch_model().map(str::to_owned), model, "the effort step is of the model chosen");
+    let under = (0..picker.len()).map(|i| picker.row_text(i)).find(|row| row.starts_with(tree::CURSOR)).unwrap_or_default();
+    assert!(under.contains("por defecto"), "the effort starts on the model's default: {under}");
+}
+
 pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEvent>, entered: Receiver<()>, release: Sender<()>) {
     let mut panel = Panel::new(aether.clone(), events);
     panel.submit("Crea una misión con Claude sin tarea");
@@ -18,8 +31,10 @@ pub(crate) fn test_busy_launch_handoff(aether: Arc<Aether>, events: Receiver<Aet
     let mut picker = Picker::default();
     assert!(sync_launch_picker(&mut state, &mut picker, &panel, true));
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
-    // No family has to be chosen first: the one Enter chooses the model under the cursor.
+    // No family has to be chosen first: Enter keeps the model under the cursor and opens its effort, and the second
+    // Enter chooses both.
     assert!(aether.launch_approval().is_none() && !panel.busy() && picker.launch_id().is_some());
+    enter_the_model(&mut state, &mut picker, &mut panel, &aether);
     let action = state.handle(key(KeyCode::Enter));
     assert_eq!(action, Action::ModalChoose);
     act_launch_picker(&action, &mut picker, &mut panel);
@@ -94,6 +109,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert!(!terminal_keys_allowed(&state, true, false), "an attached terminal cannot receive picker keys");
     assert_eq!(panel.question_keys(), keys::Question::None);
     let key = |code| event::KeyEvent::new(code, event::KeyModifiers::NONE);
+    enter_the_model(&mut state, &mut picker, &mut panel, &aether);
     let action = state.handle(key(KeyCode::Enter));
     assert_eq!(action, Action::ModalChoose);
     act_launch_picker(&action, &mut picker, &mut panel);

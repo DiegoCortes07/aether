@@ -390,6 +390,50 @@ impl Flow {
     }
 }
 
+/// The effort step that follows the model in a launch choice of any program but Gentle Shell (Claude Code, Codex): the
+/// levels the catalog confirms for the model chosen, and a last row that leaves the model's own default. The cursor starts
+/// on what the request asked for, else on that last row: Enter through both launches what the request asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffortChoice {
+    id: String,
+    label: String,
+    engine: &'static str,
+    models: Vec<String>,
+    /// The levels each of `models` accepts, in the same order (`LaunchSelection::efforts`).
+    efforts: Vec<Vec<String>>,
+    /// The effort the request asked for.
+    asked: Option<String>,
+    note: Option<String>,
+    /// The model chosen in the first step; `None` while it is open.
+    model: Option<String>,
+}
+
+impl EffortChoice {
+    /// The levels `model` accepts beside it; empty when the catalog confirms none.
+    fn levels(&self, model: &str) -> &[String] {
+        self.models.iter().position(|m| m == model).and_then(|i| self.efforts.get(i)).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The effort step of `model`.
+    fn step(&self, model: &str) -> ModelStep {
+        let levels = self.levels(model);
+        let mut rows: Vec<ModelRow> = levels.iter().map(|l| ModelRow::plain(l.clone(), l.clone())).collect();
+        // No effort: the agent starts with the model's own default, which the row names when the catalog says it.
+        let unset = match models::default_effort(self.engine, model) {
+            Some(own) => format!("{DEFAULT_EFFORT} (el del modelo: {own})"),
+            None => DEFAULT_EFFORT.to_owned(),
+        };
+        rows.push(ModelRow::plain("", unset));
+        let asked = self.asked.clone().filter(|a| levels.contains(a));
+        let cursor = asked.as_deref().and_then(|a| rows.iter().position(|r| r.name == a)).unwrap_or(rows.len() - 1);
+        ModelStep {
+            engine: self.engine, rows, saved: asked, cursor, top: Cell::new(0), query: None, effort: None,
+            launch: Some((self.id.clone(), format!("Esfuerzo de inicio · {} (2/2)", self.label))),
+            note: self.note.clone(), crumb: crumb(&self.label, vec![model.to_owned()], "Esfuerzo"), why: String::new(), more: false, filter: None,
+        }
+    }
+}
+
 /// The path of a launch choice's step: the agent, what the steps already passed chose, and what this one chooses (its
 /// title's word, in lower case).
 fn crumb(agent: &str, passed: Vec<String>, title: &str) -> Vec<String> {
@@ -484,6 +528,9 @@ pub(super) struct Picker {
     models: Option<ModelStep>,
     /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
     flow: Option<Flow>,
+    /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
+    /// followed by the effort of the model chosen.
+    effort_choice: Option<EffortChoice>,
     /// A launch choice with agent tabs: every agent offered for the task, in its chain's order, each its own choice of
     /// the same request; `tab` is the one open. Empty for every other picker and for a choice of one program alone.
     tabs: Vec<crate::aether::LaunchSelection>,
@@ -519,7 +566,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, tabs: Vec::new(), tab: 0, purpose: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -597,6 +644,7 @@ impl Picker {
             return Self { flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) };
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
+        let chooses_effort = view.chooses_effort();
         let recommended = view.recommended.as_deref();
         // The whole catalogue is always listed; its families only filter it, and no family is made up for its models.
         let filter = Filter::families(engine, &view.models, recommended);
@@ -610,9 +658,15 @@ impl Picker {
         } else {
             None
         };
+        // A catalog that confirms efforts: the effort of the model chosen is the second step.
+        let effort_choice = chooses_effort.then(|| EffortChoice {
+            id: view.id.clone(), label: label.to_owned(), engine, models: rows.iter().map(|r| r.name.to_string()).collect(),
+            efforts: view.efforts, asked: view.effort, note: view.note.clone(), model: None,
+        });
+        let title = if effort_choice.is_some() { format!("Modelo de inicio · {label} (1/2)") } else { format!("Modelo de inicio · {label}") };
         let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, effort: None,
-            launch: Some((view.id, format!("Modelo de inicio · {label}"))), note: view.note, crumb: Vec::new(), why: view.brief, more: false, filter };
-        Self::of_step(step, notice.map(str::to_owned))
+            launch: Some((view.id, title)), note: view.note, crumb: Vec::new(), why: view.brief, more: effort_choice.is_some(), filter };
+        Self { effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }
     }
 
     pub(super) fn launch_id(&self) -> Option<&str> {
@@ -624,9 +678,9 @@ impl Picker {
     #[cfg(test)]
     pub(super) fn launch_model(&self) -> Option<&str> {
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
-        match &self.flow {
-            Some(Flow { profile: None, .. }) => None,
-            Some(Flow { model: Some(model), .. }) => Some(model),
+        match (&self.flow, &self.effort_choice) {
+            (Some(Flow { profile: None, .. }), _) => None,
+            (Some(Flow { model: Some(model), .. }), _) | (_, Some(EffortChoice { model: Some(model), .. })) => Some(model),
             _ => step.current().map(|row| row.name.as_ref()),
         }
     }
@@ -638,6 +692,16 @@ impl Picker {
         let program = self.launch_program().map(str::to_owned);
         let step = self.models.as_ref().filter(|m| m.launch.is_some())?;
         let name = step.current()?.name.to_string();
+        if let Some(choice) = self.effort_choice.as_mut() {
+            // The effort step: the model chosen with this level (empty: the model's default) and no profile.
+            if let Some(model) = &choice.model { return Some(Launch { model: model.clone(), rest: Some((name, String::new())), program }) }
+            // A model without levels launches as before; any other opens its effort step.
+            if choice.levels(&name).is_empty() { return Some(Launch { model: name, rest: None, program }) }
+            self.models = Some(choice.step(&name));
+            choice.model = Some(name);
+            self.notice = None;
+            return None;
+        }
         let Some(flow) = self.flow.as_mut() else { return Some(Launch { model: name, rest: None, program }) };
         match (&flow.profile, &flow.model) {
             (None, _) => flow.profile = Some(name),
@@ -710,6 +774,7 @@ impl Picker {
         self.notice = None;
         self.models = None;
         self.flow = None;
+        self.effort_choice = None;
     }
 
     /// The engine under the cursor of step 1.

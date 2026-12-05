@@ -1568,3 +1568,50 @@ fn a_short_launch_picker_keeps_the_selected_row_on_screen() {
     assert_only_inside(&rows, area);
     assert!(model_rows(&rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "{}", rows.join("\n"));
 }
+
+// ---------- the effort of every other agent: chosen after its model when the catalogue confirms levels ----------
+
+/// `catalog_view` with the efforts of each model, as the engine offers them, and the effort the request asked for.
+fn effort_view(program: &str, asked: Option<&str>) -> crate::aether::LaunchSelection {
+    let efforts = crate::terminal::launch_models::for_program(program).expect("a catalogue").into_iter()
+        .map(|c| c.efforts.unwrap_or_default().into_iter().map(str::to_owned).collect()).collect();
+    crate::aether::LaunchSelection { efforts, effort: asked.map(str::to_owned), ..catalog_view(program, None, None) }
+}
+
+#[test]
+fn a_claude_or_codex_launch_choice_chooses_the_effort_after_the_model() {
+    for (program, label, model, level) in [("claude", "Claude Code", "claude-opus-5-5", "high"), ("codex", "Codex", "gpt-6.2-astra", "high")] {
+        let view = effort_view(program, None);
+        let row = view.models.iter().position(|m| m == model).expect("the model is listed");
+        let levels = view.efforts[row].clone();
+        assert!(levels.iter().any(|l| l == level), "{program}: {levels:?}");
+        let mut p = Picker::for_launch(view.clone());
+        assert!(drawn(100, 30, &p).0.join("\n").contains(&format!("Modelo de inicio · {label} (1/2)")), "{program}");
+        assert!(p.pick(row));
+        // Enter keeps the model and opens its effort: nothing is chosen yet.
+        assert_eq!(p.launch_enter(), None, "{program}");
+        assert_eq!(p.launch_model(), Some(model), "{program}");
+        assert!(drawn(100, 30, &p).0.join("\n").contains(&format!("Esfuerzo de inicio · {label} (2/2)")), "{program}");
+        let mut expected = levels.clone();
+        expected.push("por defecto".into());
+        assert_eq!(row_names(&p), expected, "{program}: the catalogue's levels, then the model's default");
+        // The cursor starts on the default row: Enter launches the model with no effort of its own.
+        assert_eq!(p.clone().launch_enter(), Some(Launch { model: model.into(), rest: Some((String::new(), String::new())), program: None }), "{program}");
+        assert!(p.pick(levels.iter().position(|l| l == level).unwrap()));
+        assert_eq!(p.launch_enter(), Some(Launch { model: model.into(), rest: Some((level.into(), String::new())), program: None }), "{program}");
+    }
+}
+
+#[test]
+fn the_effort_the_request_asked_for_is_preselected_and_a_program_without_levels_still_chooses_the_model_alone() {
+    let mut p = Picker::for_launch(effort_view("codex", Some("low")));
+    let row = row_names(&p).iter().position(|m| m == "gpt-6.2-astra").unwrap();
+    assert!(p.pick(row));
+    assert_eq!(p.launch_enter(), None);
+    assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: Some(("low".into(), String::new())), program: None }));
+    // Antigravity carries its effort in the model id: the engine offers no levels apart, and one Enter launches as before.
+    let view = catalog_view("agy", None, None);
+    assert!(!view.chooses_effort());
+    let mut p = Picker::for_launch(view.clone());
+    assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, program: None }));
+}
