@@ -19,6 +19,9 @@ fn scripted(status: u16, reply: &str, session_reply: Option<&str>, observation_s
         let deadline = std::time::Instant::now() + Duration::from_millis(450);
         while std::time::Instant::now() < deadline {
             let Ok((mut stream, _)) = listener.accept() else { std::thread::sleep(Duration::from_millis(2)); continue };
+            // Only accept is polled. Windows can pass nonblocking mode on to the connection;
+            // read_exact needs to wait for the request, bounded by the existing read timeout.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             let mut bytes = Vec::new();
             let mut byte = [0];
