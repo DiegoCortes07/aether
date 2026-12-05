@@ -559,3 +559,66 @@ fn with_the_rail_a_terminal_opens_full_screen_under_one_row_of_tabs_with_no_bord
     view.focus_terminal();
     assert!(view.bare());
 }
+
+#[test]
+fn input_sent_to_the_child_makes_its_echo_due_and_a_view_at_rest_or_a_refused_key_does_not() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "t1", &sessions);
+    assert!(!view.awaiting_echo(), "nothing was typed yet");
+    // Keys the view keeps (the prefix, a release) send nothing: no echo is due.
+    assert_eq!(view.key(KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release), &sessions), Outcome::None);
+    assert_eq!(view.key(press(KeyCode::Char('b'), KeyModifiers::CONTROL), &sessions), Outcome::Redraw);
+    assert!(!view.awaiting_echo());
+    assert_eq!(view.key(press(KeyCode::Esc, KeyModifiers::NONE), &sessions), Outcome::Redraw);
+    assert!(!view.awaiting_echo(), "a key after the prefix is the view's");
+    // The key also takes the prefix's hint away, so the bar is drawn again.
+    assert_eq!(view.key(press(KeyCode::Char('x'), KeyModifiers::NONE), &sessions), Outcome::Redraw);
+    assert!(view.awaiting_echo(), "a typed key's echo is due");
+    assert!(host.wait(|h| h.writes() == vec![b"x".to_vec()]), "{:?}", host.writes());
+    std::thread::sleep(pane::ECHO_WINDOW);
+    assert!(!view.awaiting_echo(), "once the window passed the loop rests again");
+    assert_eq!(view.paste("hola"), Outcome::Redraw);
+    assert!(view.awaiting_echo(), "a paste is input too");
+}
+
+#[test]
+fn a_pane_read_back_shows_where_its_rows_are_on_its_right_edge_and_the_live_screen_shows_no_thumb() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    // The right edge of the pane's frame, beside its four rows of cells (rows 2–5 of a 40×8 frame).
+    let edge = |rows: &[String]| -> Vec<char> { (2..6).map(|r| rows[r].chars().nth(39).unwrap()).collect() };
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert_eq!(edge(&rows), vec!['│'; 4], "live: the plain frame\n{}", rows.join("\n"));
+    view.mouse(mouse(MouseEventKind::ScrollUp, 10, 3));
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    let near = edge(&rows);
+    assert_eq!(near.iter().filter(|c| **c == '┃').count(), 1, "one row of thumb: {near:?}\n{}", rows.join("\n"));
+    assert!(near[2] == '┃' || near[3] == '┃', "three rows back of a long history is near the bottom: {near:?}");
+    for _ in 0..20 {
+        view.mouse(mouse(MouseEventKind::ScrollUp, 10, 3));
+    }
+    let (rows, _) = drawn(&mut view, &sessions, 40, 8);
+    assert_eq!(edge(&rows)[0], '┃', "all the way back is the top: {:?}", edge(&rows));
+    assert!(rows[1].contains("● test-shell"), "the title says the state and the name: {}", rows[1]);
+}
+
+#[test]
+fn a_pane_without_the_keys_keeps_its_childs_cursor_dimmed_and_the_focused_one_gets_the_real_cursor() {
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"ready")]);
+    let mut view = drawn_view(&host, &sessions, "ready");
+    let draw = |view: &mut Attached| {
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal.draw(|frame| view.render(frame, Rect::new(0, 0, 40, 8), &sessions)).unwrap();
+        (terminal.backend().buffer()[(6, 2)].bg, terminal.get_cursor_position().unwrap())
+    };
+    // «ready» ends at column 5 of the child's first row: cell (6, 2) of the frame.
+    let (bg, cursor) = draw(&mut view);
+    assert_eq!(cursor, ratatui::layout::Position::new(6, 2), "the focused pane places the terminal's cursor");
+    assert_ne!(bg, theme::FAINT);
+    view.focus_chat();
+    let (bg, _) = draw(&mut view);
+    assert_eq!(bg, theme::FAINT, "with the keys in the chat the cursor stays in view, dimmed");
+}

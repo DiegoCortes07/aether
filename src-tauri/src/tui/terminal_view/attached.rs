@@ -112,6 +112,8 @@ pub(crate) struct Attached {
 pub(crate) const PREFIX_HELP: &str = "Tras Ctrl+B: c/Tab chat · n/p pestaña · % dividir · o/flechas cambiar panel · x cerrar panel · [ historial · y copiar lo que se ve · z zoom · d separar · Ctrl+B envía Ctrl+B";
 /// What the history mode says of itself, and when a key has no use there.
 const HISTORY_HELP: &str = "historial: PageUp/PageDown ↑/↓ Home/End · / buscar · n siguiente · Ctrl+B y copia · q o Esc sale";
+/// How often the loop looks for a pane's output while its child's answer to input is due (`awaiting_echo`).
+pub(crate) const ECHO_TICK: Duration = Duration::from_millis(4);
 /// Rows the wheel moves the history per notch, as it moves the chat.
 const WHEEL_ROWS: usize = 3;
 /// The status bar while the prefix waits for its key.
@@ -306,6 +308,13 @@ impl Attached {
     /// Output, an exit or a problem arrived in any pane since the last call: the frame must be drawn again.
     pub(crate) fn take_dirty(&self) -> bool {
         self.panes.iter().fold(false, |dirty, pane| pane.take_dirty() || dirty)
+    }
+
+    /// Some pane's child was sent input it has not had `pane::ECHO_WINDOW` to answer yet: the loop then looks for its
+    /// output every `ECHO_TICK` instead of every `PANE_TICK`, so a typed key's echo is drawn as soon as it arrives while a
+    /// terminal at rest wakes the loop no more often than before.
+    pub(crate) fn awaiting_echo(&self) -> bool {
+        self.panes.iter().any(Pane::awaiting_echo)
     }
 
     /// Detaches every pane. The workers are handed back so Aether can wait for them when it quits.
@@ -612,7 +621,7 @@ impl Attached {
             let halo = if i == self.focused && self.focus == Focus::Terminal { theme::Halo::Cyan } else { theme::Halo::Idle };
             let pane = &mut self.panes[i];
             if !bare {
-                frame.render_widget(theme::panel(&pane.program, halo), outer);
+                frame.render_widget(pane_block(pane, halo, self.aliases.get(&pane.id).map(String::as_str)), outer);
             }
             if !roomy((inner.width, inner.height)) {
                 frame.render_widget(too_small(), inner);
@@ -627,8 +636,18 @@ impl Attached {
             pane.seen = history;
             let (shown, cursor) = pane::paint(&mut pane.term(), pane.scroll, frame.buffer_mut(), inner);
             pane.scroll = shown;
-            if let (Some(position), true) = (cursor, i == self.focused && self.focus == Focus::Terminal) {
-                frame.set_cursor_position(position);
+            match cursor {
+                Some(position) if i == self.focused && self.focus == Focus::Terminal => frame.set_cursor_position(position),
+                // A pane without the keys keeps its child's cursor in view, dimmed: where typing would go.
+                Some(position) => {
+                    if let Some(cell) = frame.buffer_mut().cell_mut(position) {
+                        cell.set_bg(theme::FAINT);
+                    }
+                }
+                None => {}
+            }
+            if !bare {
+                scroll_thumb(frame.buffer_mut(), outer, inner, shown, history);
             }
         }
         if !bare {
@@ -753,6 +772,44 @@ impl Attached {
             }
         }
         Line::from(spans)
+    }
+}
+
+/// A pane's frame: the panel of the theme in the halo's colour, titled with a dot in the terminal's state colour (vivo,
+/// finalizado, desconectada, as the status bar says them) and the name this computer gives it, else its program.
+fn pane_block(pane: &Pane, halo: theme::Halo, alias: Option<&str>) -> ratatui::widgets::Block<'static> {
+    let term = pane.term();
+    let state = match (term.exit, &term.problem) {
+        (Some(_), _) => theme::AMBER,
+        (None, Some(_)) => theme::RUBY,
+        (None, None) => theme::EMERALD,
+    };
+    let name = if halo == theme::Halo::Idle { theme::NEUTRAL } else { halo.color() };
+    // `theme::panel`'s rounded frame, with a title of two colours.
+    ratatui::widgets::Block::bordered()
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::new().fg(halo.color()))
+        .title(Line::from(vec![
+        Span::styled(" ● ", Style::new().fg(state)),
+        Span::styled(format!("{} ", alias.unwrap_or(&pane.program)), Style::new().fg(name).add_modifier(Modifier::BOLD)),
+    ]))
+}
+
+/// Where the rows in view are in a pane's history while it is read back (`shown` rows back of `history`): a thumb on
+/// the frame's right edge, beside the child's cells, as the chat shows its own. The live screen draws none.
+fn scroll_thumb(buf: &mut ratatui::buffer::Buffer, outer: Rect, inner: Rect, shown: usize, history: usize) {
+    let height = usize::from(inner.height);
+    if shown == 0 || history == 0 || height < 3 || outer.width < 2 {
+        return;
+    }
+    let size = (height * height / (height + history)).clamp(1, height - 1);
+    // Every row back moves the thumb up: all the history back puts it at the top of the track.
+    let top = (history - shown.min(history)) * (height - size) / history;
+    let x = outer.x + outer.width - 1;
+    for row in top..top + size {
+        if let Some(cell) = buf.cell_mut((x, inner.y + row as u16)) {
+            cell.set_symbol("┃").set_fg(theme::AMBER);
+        }
     }
 }
 

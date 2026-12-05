@@ -2054,7 +2054,13 @@ where
             }
             None => {
                 (state.burst_break, burst_breaks) = (false, 0);
-                let until_idle = (if attached.is_some() { PANE_TICK } else { TICK }).saturating_sub(idle_at.elapsed());
+                // Input just sent to an attached terminal: its echo is looked for every `ECHO_TICK`, not `PANE_TICK`.
+                let tick = match attached.as_ref() {
+                    Some(view) if view.awaiting_echo() => terminal_view::ECHO_TICK,
+                    Some(_) => PANE_TICK,
+                    None => TICK,
+                };
+                let until_idle = tick.saturating_sub(idle_at.elapsed());
                 // Only while something that moves is on screen does the next frame bound the wait; at rest the loop
                 // wakes as it always did.
                 let moving = board.moving() || panel.as_ref().is_some_and(Panel::moving);

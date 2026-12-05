@@ -154,7 +154,11 @@ ninguna. El historial propio del panel (5000 filas, rueda o `Ctrl+B [`) y la
 selección para copiar son locales: no piden nada al host. Al abrir de nuevo se
 recibe otra instantánea del mismo ID. Mientras la vista está abierta, la consulta de posición del cursor
 del hijo (`ESC [ 6 n`) la responde el panel. Separar, cerrar la vista o cerrar
-Aether no mata el proceso. El chat sigue usando su ruta de mensajes confirmados y
+Aether no mata el proceso. Durante medio segundo tras enviar una tecla, un pegado o la rueda al hijo, el
+panel busca su respuesta cada 4 ms en vez de cada 30 ms, así que el eco se dibuja en cuanto llega. El marco
+del panel lleva en el título un punto del color del estado (vivo, finalizado, desconectada) y el nombre;
+mientras se lee el historial, una marca ámbar en su borde derecho indica a qué altura se está, y un panel
+sin las teclas deja ver atenuado el cursor de su hijo. El chat sigue usando su ruta de mensajes confirmados y
 protegidos para escribir a agentes; la vista solo envía lo que tecleas tú.
 
 **O** (Shift+o) abre la misma terminal en el modo directo de antes, a pantalla
@@ -314,7 +318,7 @@ del proceso hijo.
 | sesiones finalizadas conservadas | 16, se descartan primero las más antiguas al crear una sesión y cada vez que una termina; las sesiones vivas nunca se podan |
 | historial de pantalla por sesión | 1 MiB de bytes crudos (anillo) |
 | frame de solicitud | 1 MiB (los frames del host pueden llegar a ~1,4 MiB: un snapshot completo) |
-| agrupación de salida | como máximo 16 ms o 64 KiB por evento `output` |
+| agrupación de salida | como máximo 16 ms o 64 KiB por evento `output`; la salida que llega tras 16 ms sin enviar nada (el eco de una tecla, un prompt) sale en cuanto se lee, sin esperar al siguiente volcado |
 | clientes | 32; un cliente cuya cola de 512 frames se llena se desconecta |
 
 - El árbol de procesos de cada sesión corre en su propio job object (`KILL_ON_JOB_CLOSE`), asignado
