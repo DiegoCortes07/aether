@@ -131,6 +131,7 @@ pub(super) fn state_glyph(state: &str) -> (&'static str, Color) {
         "working" => ("●", EMERALD),
         "running-tool" => ("⚙", CYAN),
         "waiting-permission" => ("◆", AMBER),
+        "waiting-answer" => ("?", AMBER),
         "error" => ("✕", RUBY),
         _ => ("○", MUTED),
     }

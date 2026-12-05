@@ -109,6 +109,7 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
                         .pointer("/message/model")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    ev.asks = crate::model::asks_user(text);
                     if capture_text {
                         ev.text = Some(truncate(text));
                     } else {
@@ -118,8 +119,27 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
                 }))
                 .collect()
         }
+        // The user stopped the turn (Esc): Claude Code fires no `Stop` for it, the transcript says it. The turn is over
+        // without finishing its task. A sub-agent's own file is not the session's turn.
+        Some("user") if actor.is_none() && interrupted(v.pointer("/message/content")) => {
+            let mut ev = new_event(Kind::TurnEnd);
+            ev.detail = Some(crate::model::TURN_ABORTED.into());
+            vec![ev]
+        }
         _ => Vec::new(),
     }
+}
+
+/// Claude Code's own marker of a turn the user interrupted, as the first text of a user line.
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+fn interrupted(content: Option<&Value>) -> bool {
+    let first = match content {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(items)) => items.iter().find(|b| b.get("type").and_then(Value::as_str) == Some("text")).and_then(|b| b.get("text").and_then(Value::as_str)),
+        _ => None,
+    };
+    first.is_some_and(|t| t.trim_start().starts_with(INTERRUPTED))
 }
 
 /// Tool names by `tool_use_id`, so a result line (which only names the id) ends the tool it belongs to. Bounded.
@@ -191,7 +211,7 @@ pub fn hookless_events(line: &str, now_ms: u64, capture_text: bool, hint: Option
                     Some(Value::Array(items)) => items.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
                     _ => String::new(),
                 };
-                if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
+                if !text.trim().is_empty() && !text.trim_start().starts_with('<') && !text.trim_start().starts_with(INTERRUPTED) {
                     let mut extra = serde_json::Map::new();
                     extra.insert("prompt".into(), text.into());
                     hook("UserPromptSubmit", extra);
@@ -361,5 +381,41 @@ mod tests {
         ] {
             assert!(parse_line(&l, 1, true).is_empty(), "{l}");
         }
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    //! odd/tasks/subagents-and-attention-states.md S2, S3.
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_answer_that_ends_asking_is_marked_with_capture_on_or_off() {
+        let l = json!({"type":"assistant","sessionId":"s1","message":{"model":"m","content":[{"type":"text","text":"Listo el parser.\n¿Quieres que lo publique?"}]}}).to_string();
+        for capture in [false, true] {
+            let evs = parse_line(&l, 1, capture);
+            assert_eq!((evs.len(), evs[0].kind, evs[0].asks), (1, Kind::Message, true), "capture {capture}");
+        }
+        let plain = json!({"type":"assistant","sessionId":"s1","message":{"content":[{"type":"text","text":"Listo."}]}}).to_string();
+        assert!(!parse_line(&plain, 1, false)[0].asks);
+    }
+
+    #[test]
+    fn a_turn_the_user_interrupted_ends_interrupted_and_is_never_a_prompt() {
+        let adapter = crate::adapters::claude::ClaudeAdapter::new();
+        for content in [json!("[Request interrupted by user]"), json!([{"type":"text","text":"[Request interrupted by user for tool use]"}])] {
+            let l = json!({"type":"user","sessionId":"s1","cwd":"C:/p","message":{"role":"user","content":content}}).to_string();
+            for evs in [parse_line(&l, 7, false), hookless_events(&l, 7, true, None, &adapter, &mut ToolNames::default())] {
+                assert_eq!(evs.len(), 1, "{evs:?}");
+                assert_eq!((evs[0].kind, evs[0].detail.as_deref(), evs[0].session_id.as_str()), (Kind::TurnEnd, Some(crate::model::TURN_ABORTED), "s1"));
+            }
+        }
+        // A sub-agent's own file is not the session's turn; an ordinary prompt is still a prompt.
+        let sub = json!({"type":"user","sessionId":"s1","isSidechain":true,"agentId":"a1","message":{"content":"[Request interrupted by user]"}}).to_string();
+        assert!(parse_line(&sub, 7, false).is_empty());
+        let prompt = json!({"type":"user","sessionId":"s1","message":{"content":"arregla el test"}}).to_string();
+        let evs = hookless_events(&prompt, 7, true, None, &adapter, &mut ToolNames::default());
+        assert_eq!(evs.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::Prompt]);
     }
 }

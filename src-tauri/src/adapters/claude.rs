@@ -87,6 +87,10 @@ impl ClaudeAdapter {
             Kind::Prompt if capture_text => {
                 ev.text = payload.get("prompt").and_then(Value::as_str).map(clean_prompt);
             }
+            // The answer the turn stopped on, when the hook carries it: whether it ends asking the user.
+            Kind::TurnEnd => {
+                ev.asks = payload.get("last_assistant_message").and_then(Value::as_str).is_some_and(crate::model::asks_user);
+            }
             _ => {}
         }
 
@@ -524,5 +528,23 @@ mod tests {
             )
             .unwrap();
         assert!(e.detail.unwrap().chars().count() <= 160);
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_stop_whose_last_answer_asks_says_so_and_one_without_it_does_not() {
+        let stop = |extra: Value| {
+            let mut v = json!({"session_id":"s","cwd":"C:/p","hook_event_name":"Stop"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            ClaudeAdapter::new().normalize_with(&v, 1, false).unwrap()
+        };
+        assert!(stop(json!({"last_assistant_message":"Hecho. ¿Sigo con la fase 2?"})).asks);
+        assert!(!stop(json!({"last_assistant_message":"Hecho."})).asks);
+        assert!(!stop(json!({})).asks);
     }
 }

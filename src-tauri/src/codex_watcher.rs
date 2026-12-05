@@ -41,6 +41,9 @@ struct Session {
     effort: Option<String>,
     parent: Option<String>,
     announced: bool,
+    /// Whether the last turn record read said the turn was over (`task_complete`, `turn_aborted`) or open
+    /// (`task_started`); read from history too, so a parent seen only at startup can be announced as it is.
+    rested: Option<bool>,
     tools: HashMap<String, String>,
 }
 impl Session {
@@ -60,6 +63,13 @@ impl Session {
         let field = |name: &str| payload.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let ts = record.get("timestamp").and_then(Value::as_str).and_then(parse_iso_ms).unwrap_or_else(now_ms);
         let mut events = Vec::new();
+        if record.get("type").and_then(Value::as_str) == Some("event_msg") {
+            match payload.get("type").and_then(Value::as_str) {
+                Some("task_started") => self.rested = Some(false),
+                Some("task_complete" | "turn_aborted") => self.rested = Some(true),
+                _ => {}
+            }
+        }
         match record.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
                 if let Some(id) = field("id") {
@@ -89,7 +99,8 @@ impl Session {
                 let context = ["<environment_context>", "<user_context>", "<user_instructions>", "<permissions instructions>", "<system_reminder>"];
                 if text.is_empty() || self.id.is_none() || (kind == Kind::Prompt && context.iter().any(|tag| text.contains(tag))) { return events; }
                 self.announce(ts, &mut events);
-                if let Some(event) = self.event(kind, ts, Some(text)) { events.push(event); }
+                let asks = kind == Kind::Message && crate::model::asks_user(&text);
+                if let Some(mut event) = self.event(kind, ts, Some(text)) { event.asks = asks; events.push(event); }
                 if kind == Kind::Prompt {
                     if let Some(event) = self.event(Kind::ModelCall, ts, None) { events.push(event); }
                 }
@@ -124,7 +135,7 @@ impl Session {
                 if self.id.is_some() {
                     self.announce(ts, &mut events);
                     if let Some(mut event) = self.event(Kind::TurnEnd, ts, None) {
-                        event.detail = Some("turn aborted".into());
+                        event.detail = Some(crate::model::TURN_ABORTED.into());
                         events.push(event);
                     }
                 }
@@ -132,7 +143,11 @@ impl Session {
             Some("event_msg") if live && payload.get("type").and_then(Value::as_str) == Some("task_complete") => {
                 if self.id.is_some() {
                     self.announce(ts, &mut events);
-                    if let Some(event) = self.event(Kind::TurnEnd, ts, None) { events.push(event); }
+                    if let Some(mut event) = self.event(Kind::TurnEnd, ts, None) {
+                        // The final answer rides on the completion too: it decides whether the turn ended asking.
+                        event.asks = field("last_agent_message").is_some_and(|m| crate::model::asks_user(&m));
+                        events.push(event);
+                    }
                 }
             }
             _ => {}
@@ -310,6 +325,24 @@ impl CodexWatcher {
                 }
             }
         }
+        // A sub-agent whose parent thread was only seeded at startup (it has said nothing since) would point at a session
+        // the radar does not list, and be listed alone: its parent is announced first, at rest when its last turn ended.
+        let wanted: HashSet<String> = pending.iter().filter_map(|e| e.parent_session_id.clone()).collect();
+        if !wanted.is_empty() {
+            let mut files = self.files.lock().unwrap();
+            let mut first = Vec::new();
+            for followed in files.values_mut() {
+                let session = &mut followed.session;
+                if session.announced || !session.id.as_ref().is_some_and(|id| wanted.contains(id)) { continue; }
+                let at = pending.iter().filter(|e| e.parent_session_id == session.id).map(|e| e.ts).min().unwrap_or_else(now_ms);
+                session.announce(at, &mut first);
+                if session.rested == Some(true) {
+                    first.extend(session.event(Kind::TurnEnd, at, None));
+                }
+            }
+            first.append(&mut pending);
+            pending = first;
+        }
         for mut event in pending {
             if !self.capture_text.load(Ordering::Relaxed) {
                 event.text = None;
@@ -414,5 +447,68 @@ mod tests {
         w.scan();
         assert!(listed_since_last_call().is_empty());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+
+    const META: &str = r#"{"timestamp":"2026-12-05T10:00:00Z","type":"session_meta","payload":{"id":"T","cwd":"work"}}"#;
+
+    /// odd/tasks/subagents-and-attention-states.md S1, from the shape of real rollouts (cli 0.173): a child's
+    /// `session_meta` names the root in `session_id`, itself in `id` and its parent in `parent_thread_id` and
+    /// `source.subagent.thread_spawn`.
+    #[test]
+    fn a_subagent_of_a_parent_seen_only_at_startup_is_listed_under_that_parent() {
+        let root = std::env::temp_dir().join(format!("codex-sub-{}", uuid::Uuid::new_v4()));
+        let day = root.join("2026/12/05");
+        std::fs::create_dir_all(&day).unwrap();
+        let parent = [
+            r#"{"timestamp":"2026-12-05T10:00:00Z","type":"session_meta","payload":{"session_id":"P","id":"P","cwd":"C:/work","source":"vscode"}}"#,
+            r#"{"timestamp":"2026-12-05T10:00:01Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"timestamp":"2026-12-05T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","arguments":"{}","call_id":"s1"}}"#,
+            r#"{"timestamp":"2026-12-05T10:00:03Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Lancé un subagente."}}"#,
+        ];
+        std::fs::write(day.join("rollout-2026-12-05T10-00-00-P.jsonl"), parent.join("
+") + "
+").unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(false)), vec![root.clone()]);
+        w.follow_once();
+        assert!(events.lock().unwrap().is_empty(), "history is not replayed");
+        let child = [
+            r#"{"timestamp":"2026-12-05T10:01:00Z","type":"session_meta","payload":{"session_id":"P","id":"C","parent_thread_id":"P","cwd":"C:/work","source":{"subagent":{"thread_spawn":{"parent_thread_id":"P","depth":1}}},"thread_source":"subagent"}}"#,
+            r#"{"timestamp":"2026-12-05T10:01:01Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"}}"#,
+        ];
+        std::fs::write(day.join("rollout-2026-12-05T10-01-00-C.jsonl"), child.join("
+") + "
+").unwrap();
+        w.scan();
+        w.follow_once();
+        let seen = events.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        let order: Vec<(&str, Kind)> = seen.iter().map(|e| (e.session_id.as_str(), e.kind)).collect();
+        assert_eq!(order, vec![("P", Kind::SessionStart), ("P", Kind::TurnEnd), ("C", Kind::SessionStart), ("C", Kind::ToolStart)]);
+        assert!(seen.iter().filter(|e| e.session_id == "C").all(|e| e.parent_session_id.as_deref() == Some("P")));
+        let rows = crate::assistant::session_rows_with_actors(&seen);
+        let state = |id: &str| rows.iter().find(|r| r.id == id).map(|r| (r.parent.clone(), r.state));
+        assert_eq!(state("P"), Some((None, "idle")), "the parent is listed, at rest as its last turn left it");
+        assert_eq!(state("C"), Some((Some("P".into()), "running-tool")));
+    }
+
+    #[test]
+    fn a_codex_turn_that_completes_asking_or_is_aborted_says_so() {
+        let mut s = Session::default();
+        s.parse(META, true);
+        let done = s.parse(r#"{"timestamp":"2026-12-05T10:00:01Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"¿Aplico el parche?"}}"#, true);
+        assert!(done.iter().any(|e| e.kind == Kind::TurnEnd && e.asks));
+        let plain = s.parse(r#"{"timestamp":"2026-12-05T10:00:02Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Aplicado."}}"#, true);
+        assert!(plain.iter().any(|e| e.kind == Kind::TurnEnd && !e.asks));
+        let message = s.parse(r#"{"timestamp":"2026-12-05T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"¿Sigo?"}]}}"#, true);
+        assert!(message.iter().any(|e| e.kind == Kind::Message && e.asks));
+        let aborted = s.parse(r#"{"timestamp":"2026-12-05T10:00:04Z","type":"event_msg","payload":{"type":"turn_aborted"}}"#, true);
+        assert!(aborted.iter().any(|e| e.kind == Kind::TurnEnd && e.detail.as_deref() == Some(crate::model::TURN_ABORTED)));
     }
 }

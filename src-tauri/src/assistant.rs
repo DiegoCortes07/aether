@@ -649,13 +649,34 @@ pub(crate) struct SessionRow {
     pub(crate) prompt: Option<String>,
 }
 
+/// The id of the sub-agent that produced `e` inside its parent's own session (Claude Code: the parent's `session_id`,
+/// the sub-agent's `actor_id`). A child that is a session of its own (Gentle Shell, Antigravity, Codex) names its parent
+/// instead and is not one of these.
+pub(crate) fn in_session_actor(e: &AgentEvent) -> Option<String> {
+    (e.agent == crate::model::Agent::Claude && e.parent_session_id.is_none()).then_some(())?;
+    e.actor_id.as_deref().filter(|id| !id.is_empty()).map(crate::model::normalize_agent_id)
+}
+
+/// The `session_rows` state of a turn that ended: interrupted by the user, ended asking the user, or at rest. A
+/// sub-agent's answer goes to the agent that launched it, not to the user: a question in it is not one for the user.
+fn turn_end_state(e: &AgentEvent, asked_last: bool, child: bool) -> &'static str {
+    if e.detail.as_deref() == Some(crate::model::TURN_ABORTED) { "interrupted" } else if !child && (e.asks || asked_last) { "waiting-answer" } else { "idle" }
+}
+
 /// One row per session from its whole in-memory history. Time-independent except for the live window,
 /// so a preview and the request that follows it hash the same unless something happened in between.
+///
+/// States: `working`, `running-tool`, `waiting-permission`, `waiting-answer` (the turn ended asking the user, or a
+/// question tool waits for the answer), `idle` (the turn ended), `interrupted` (the user stopped the turn), `error`,
+/// `ended`. What a sub-agent does inside its parent's session (`in_session_actor`) moves only the parent's clock and
+/// its permission waits, never its state, model or tools: the parent's own `Agent` call says it is busy.
 pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
     let projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
     let mut by: HashMap<&str, SessionRow> = HashMap::new();
     let mut asked: HashMap<&str, u64> = HashMap::new();
+    // Whether the session's last assistant message, since its last prompt or tool, asked the user something.
+    let mut asking: HashMap<&str, bool> = HashMap::new();
     for e in events {
         // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
         let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
@@ -671,6 +692,9 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
         });
         row.first_ts = row.first_ts.min(e.ts);
         row.last_ts = row.last_ts.max(e.ts);
+        if in_session_actor(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
+            continue;
+        }
         if e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
         if e.source.is_some() { row.source = e.source.clone(); }
         if e.model.is_some() { row.model = e.model.clone(); }
@@ -680,32 +704,130 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
             Kind::ToolStart => {
                 row.ended = false;
                 row.open_tools.push((e.call_id.clone(), e.tool.clone().unwrap_or_else(|| "tool".into()), e.detail.clone()));
-                row.state = "running-tool";
+                row.state = open_state(&row.open_tools);
+                asking.insert(e.session_id.as_str(), false);
             }
+            // The result of a tool the ended turn already closed (a late transcript line) is not new work.
+            Kind::ToolEnd if rested(row) => { row.ended = false; }
             Kind::ToolEnd => {
                 match e.call_id.as_ref().and_then(|c| row.open_tools.iter().rposition(|(id, _, _)| id.as_ref() == Some(c))) {
                     Some(i) => { row.open_tools.remove(i); }
                     None => { row.open_tools.pop(); }
                 }
                 row.ended = false;
-                row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" };
+                row.state = open_state(&row.open_tools);
             }
             Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; asked.insert(e.session_id.as_str(), e.ts); }
-            Kind::PermissionResolved => { row.ended = false; row.state = if row.open_tools.is_empty() { "working" } else { "running-tool" }; }
-            Kind::TurnEnd => { row.ended = false; row.state = "idle"; row.open_tools.clear(); }
+            Kind::PermissionResolved => { row.ended = false; row.state = open_state(&row.open_tools); }
+            Kind::TurnEnd => {
+                row.ended = false;
+                row.state = turn_end_state(e, asking.get(e.session_id.as_str()).copied().unwrap_or(false), row.parent.is_some());
+                row.open_tools.clear();
+                asking.insert(e.session_id.as_str(), false);
+            }
             Kind::Error => { row.ended = false; row.state = "error"; }
             Kind::Prompt => {
                 row.ended = false;
                 row.state = "working";
                 row.prompt = e.text.clone().or_else(|| e.detail.clone()).or(row.prompt.take());
+                asking.insert(e.session_id.as_str(), false);
             }
-            _ => { row.ended = false; if row.state != "running-tool" && row.state != "waiting-permission" { row.state = "working"; } }
+            // A turn that ended stays ended until something starts another one (a prompt, a tool, a permission): a late
+            // transcript line of the answer, a model call or a sub-agent's end mark arriving after the `Stop` is not new
+            // work. A late answer that asks still turns the rest into a question.
+            Kind::Message if rested(row) => {
+                row.ended = false;
+                if e.asks && row.state == "idle" && row.parent.is_none() { row.state = "waiting-answer"; }
+            }
+            Kind::Message => {
+                row.ended = false;
+                asking.insert(e.session_id.as_str(), e.asks);
+                if row.state != "waiting-permission" { row.state = open_state(&row.open_tools); }
+            }
+            // A model call is a new turn even without a prompt: the wake-up after a background sub-agent or task ended.
+            Kind::ModelCall if rested(row) => { row.ended = false; row.state = "working"; }
+            _ if rested(row) => { row.ended = false; }
+            _ => { row.ended = false; if row.state != "waiting-permission" { row.state = open_state(&row.open_tools); } }
         }
         if late { row.state = "waiting-permission"; }
     }
     let mut rows: Vec<SessionRow> = order.into_iter().filter_map(|id| by.remove(id)).collect();
     rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
     rows
+}
+
+/// The row id of a sub-agent that lives inside its parent's session (`in_session_actor`): `<session>/agent-<actor>`.
+pub(crate) fn actor_row_id(session: &str, actor: &str) -> String {
+    format!("{session}{ACTOR_ROW}{actor}")
+}
+
+const ACTOR_ROW: &str = "/agent-";
+
+/// The parent session and the sub-agent of an `actor_row_id`; `None` for any other id.
+pub(crate) fn actor_of_row_id(id: &str) -> Option<(&str, &str)> {
+    id.rsplit_once(ACTOR_ROW).filter(|(session, actor)| !session.is_empty() && !actor.is_empty())
+}
+
+/// `session_rows` plus one child row per sub-agent that lives inside its parent's session (Claude Code), so the radar
+/// lists it under its parent as it lists a sub-agent that is a session of its own (Gentle Shell, Antigravity, Codex).
+/// Such a row is read from the sub-agent's own events and from the start and end marks its parent's stream carries for
+/// it (`SubagentStart` / `SubagentEnd`, whose `call_id` is its id): it works from its first event, rests once its end
+/// mark is seen, and ends with its parent. Only the terminal's radar asks for these rows; AETHER's own readings keep
+/// listing such sub-agents inside their session.
+pub(crate) fn session_rows_with_actors(events: &[AgentEvent]) -> Vec<SessionRow> {
+    let mut rows = session_rows(events);
+    let mut own: Vec<AgentEvent> = Vec::new();
+    for e in events {
+        let marked = (e.agent == crate::model::Agent::Claude && e.parent_session_id.is_none() && e.actor_id.is_none()
+            && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd))
+            .then(|| e.call_id.as_deref().filter(|id| !id.is_empty()).map(crate::model::normalize_agent_id))
+            .flatten();
+        let Some(actor) = in_session_actor(e).or(marked.clone()) else { continue };
+        let mut child = e.clone();
+        child.session_id = actor_row_id(&e.session_id, &actor);
+        child.parent_session_id = Some(e.session_id.clone());
+        child.actor = None;
+        child.actor_id = None;
+        if marked.is_some() {
+            // The parent's marks: the start opens the sub-agent, the end is the end of its work.
+            child.kind = if e.kind == Kind::SubagentStart { Kind::SessionStart } else { Kind::TurnEnd };
+            child.call_id = None;
+            child.tool = None;
+        }
+        own.push(child);
+    }
+    if own.is_empty() {
+        return rows;
+    }
+    let ended: HashSet<&str> = rows.iter().filter(|r| r.ended).map(|r| r.id.as_str()).collect();
+    let parents: HashMap<&str, &SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut children = session_rows(&own);
+    for child in &mut children {
+        // It works in its parent's project and for the same harness.
+        if let Some(parent) = child.parent.as_deref().and_then(|p| parents.get(p)) {
+            if child.project.is_none() { child.project = parent.project.clone(); }
+            if child.source.is_none() { child.source = parent.source.clone(); }
+        }
+        if child.parent.as_deref().is_some_and(|p| ended.contains(p)) {
+            child.ended = true;
+            child.state = "ended";
+            child.open_tools.clear();
+        }
+    }
+    rows.extend(children);
+    rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
+    rows
+}
+
+/// Whether the session's turn is over: at rest, asking the user or interrupted, with no tool open (a question tool that
+/// is still open is a turn waiting for its answer, and that answer goes on with the turn).
+fn rested(row: &SessionRow) -> bool {
+    matches!(row.state, "idle" | "waiting-answer" | "interrupted") && row.open_tools.is_empty()
+}
+
+/// The state of a session from its open tools: a question tool open waits for the user's answer.
+fn open_state(open: &[(Option<String>, String, Option<String>)]) -> &'static str {
+    if open.is_empty() { "working" } else if open.iter().any(|(_, tool, _)| crate::model::asks_with_tool(tool)) { "waiting-answer" } else { "running-tool" }
 }
 
 /// Pass 1 of the global context: who is alive and doing what, in at most `OVERVIEW_CHARS`.
@@ -1515,6 +1637,8 @@ pub(crate) fn process_failure(who: &str, failure: crate::opencode_process::Failu
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod states_tests;
 
 /// Sessions whose most recent event is a permission request nobody has answered yet: their agent is
 /// waiting at its own prompt. (Conservative: it stays so until the session emits something else.)

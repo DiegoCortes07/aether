@@ -118,7 +118,9 @@ pub(super) fn word(state: &str) -> &'static str {
         "working" => "trabajando",
         "running-tool" => "ejecutando",
         "waiting-permission" => "espera permiso",
+        "waiting-answer" => "te pregunta",
         "idle" => "en reposo",
+        "interrupted" => "interrumpida",
         "error" => "con error",
         "ended" => "terminada",
         "host-alive" => "abierta",
@@ -185,7 +187,7 @@ fn quiet(selected: bool) -> Style {
 /// The colour that says a session needs a look, when it does.
 fn alert_colour(state: &str) -> Option<Color> {
     match state {
-        "waiting-permission" => Some(theme::AMBER),
+        "waiting-permission" | "waiting-answer" => Some(theme::AMBER),
         "error" => Some(theme::RUBY),
         _ => None,
     }
@@ -229,7 +231,7 @@ pub(super) fn done() -> Span<'static> {
 /// look (a permission wait before an error: it is what stops the work).
 pub(super) fn kids(kids: &[&RadarRow], selected: bool) -> Span<'static> {
     let waits = |state: &str| kids.iter().any(|kid| kid.state == state);
-    let style = match (waits("waiting-permission"), waits("error")) {
+    let style = match (waits("waiting-permission") || waits("waiting-answer"), waits("error")) {
         (true, _) => Style::new().fg(theme::AMBER),
         (false, true) => Style::new().fg(theme::RUBY),
         (false, false) => quiet(selected),
@@ -493,7 +495,7 @@ pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>, travel: &Travel)
 fn doing(row: &RadarRow) -> Doing {
     match row.state {
         "error" => Doing::Failed,
-        "waiting-permission" => Doing::Waiting,
+        "waiting-permission" | "waiting-answer" => Doing::Waiting,
         "working" | "running-tool" => Doing::Working,
         _ => Doing::Idle,
     }
@@ -569,7 +571,7 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
 fn dot(kid: &RadarRow) -> Span<'static> {
     let colour = match kid.state {
         "error" => theme::RUBY,
-        "waiting-permission" => theme::AMBER,
+        "waiting-permission" | "waiting-answer" => theme::AMBER,
         "working" | "running-tool" => theme::CYAN,
         _ => theme::MUTED,
     };

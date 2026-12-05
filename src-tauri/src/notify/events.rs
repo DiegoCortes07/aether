@@ -25,8 +25,9 @@ pub fn agent_key(a: Agent) -> &'static str {
     }
 }
 
-/// An open turn: when it started, how many file changes it has seen and when it last moved.
-struct Turn { started: u64, changes: u32, last: u64 }
+/// An open turn: when it started, how many file changes it has seen, when it last moved and whether its last answer,
+/// since its last tool, asked the user something.
+struct Turn { started: u64, changes: u32, last: u64, asks: bool }
 
 #[derive(Default)]
 pub struct TurnTracker {
@@ -35,7 +36,9 @@ pub struct TurnTracker {
 
 impl TurnTracker {
     /// Follows the root turn of each session. A root turn that ends having changed files, or having run for
-    /// `RELEVANT_MS`, gives a notice; replayed history and sub-agent or child-session turn ends give nothing.
+    /// `RELEVANT_MS`, gives a notice: `Finished`, or `Blocked` (it waits for your answer) when it ended asking the user.
+    /// A turn the user interrupted finished nothing and gives none; replayed history and sub-agent or child-session turn
+    /// ends give nothing either.
     pub fn observe(&mut self, e: &AgentEvent, now_ms: u64) -> Option<Notice> {
         if now_ms.saturating_sub(e.ts) > FRESH_MS {
             return None;
@@ -43,22 +46,33 @@ impl TurnTracker {
         let from_root = e.actor.is_none() && e.actor_id.is_none() && e.parent_session_id.is_none();
         match e.kind {
             Kind::Prompt if from_root => {
-                self.turns.insert(e.session_id.clone(), Turn { started: e.ts, changes: 0, last: e.ts });
+                self.turns.insert(e.session_id.clone(), Turn { started: e.ts, changes: 0, last: e.ts, asks: false });
                 self.evict_oldest();
                 None
             }
             Kind::ToolStart if e.parent_session_id.is_none() => {
                 let modifies = e.tool.as_deref().is_some_and(|t| crate::assistant::classify_file_tool(t) == Some("modified"));
-                if let (true, Some(turn)) = (modifies, self.turns.get_mut(&e.session_id)) {
-                    turn.changes += 1;
-                    turn.last = e.ts;
+                if let Some(turn) = self.turns.get_mut(&e.session_id) {
+                    if modifies {
+                        turn.changes += 1;
+                        turn.last = e.ts;
+                    }
+                    if from_root { turn.asks = false; }
                 }
+                None
+            }
+            Kind::Message if from_root => {
+                if let Some(turn) = self.turns.get_mut(&e.session_id) { turn.asks = e.asks; }
                 None
             }
             Kind::TurnEnd if from_root => {
                 let turn = self.turns.remove(&e.session_id)?;
+                if e.detail.as_deref() == Some(crate::model::TURN_ABORTED) {
+                    return None;
+                }
                 let relevant = turn.changes >= 1 || e.ts.saturating_sub(turn.started) >= RELEVANT_MS;
-                relevant.then(|| Notice::new(&format!("finished:{}:{}", e.session_id, e.ts), NoticeKind::Finished, agent_key(e.agent), e.project.as_deref()))
+                let (tag, kind) = if e.asks || turn.asks { ("asks", NoticeKind::Blocked) } else { ("finished", NoticeKind::Finished) };
+                relevant.then(|| Notice::new(&format!("{tag}:{}:{}", e.session_id, e.ts), kind, agent_key(e.agent), e.project.as_deref()))
             }
             _ => None,
         }

@@ -498,3 +498,22 @@ fn quota_windows_under_the_low_share_are_the_huds_lows() {
     let hud = super::super::hud::hud_model("Observador conectado", &usage, None, NOW);
     assert_eq!(hud.lows(), [Low { agent: "codex", provider: "Codex", window: "5h".into(), left: 3, resets_at: Some(NOW + 60_000) }]);
 }
+
+#[test]
+fn a_session_whose_turn_ended_asking_is_listed_with_its_question() {
+    let mut answer = event("q", EventKind::Message, NOW - 60_000);
+    answer.asks = true;
+    answer.text = Some("¿Publico la versión 2.0?".into());
+    let mut question = event("t", EventKind::ToolStart, NOW - 30_000);
+    question.tool = Some("AskUserQuestion".into());
+    question.detail = Some("¿Qué base de datos uso?".into());
+    let mut quiet = event("c", EventKind::Message, NOW - 10_000);
+    quiet.asks = true;
+    quiet.detail = Some("24 characters".into());
+    let rows = [row("q", 0, "waiting-answer"), row("t", 0, "waiting-answer"), row("c", 0, "waiting-answer")];
+    let events = [answer, question, quiet];
+    let found = items(&sources(&rows, &events, &[], &[], &[], None));
+    let asked: Vec<Option<&str>> = found.iter().map(|i| match &i.need { Need::Asks { what } => what.as_deref(), _ => panic!("{:?}", i.need) }).collect();
+    assert_eq!(asked, vec![Some("¿Publico la versión 2.0?"), Some("¿Qué base de datos uso?"), None], "with capture off the length is not the question");
+    assert!(found.iter().all(|i| i.id.starts_with("ask:") && i.need.line() == "te pregunta"));
+}

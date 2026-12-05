@@ -353,6 +353,7 @@ impl PiParser {
                     if let Some(mut ev) = self.event(ts, Kind::Message) {
                         ev.model = self.reported_model();
                         ev.effort = self.effort.clone();
+                        ev.asks = crate::model::asks_user(text);
                         if capture_text {
                             ev.text = Some(truncate(text, MAX_TEXT_CHARS));
                         } else {
@@ -405,7 +406,8 @@ impl PiParser {
             }
         }
 
-        let closing = match v.pointer("/message/stopReason").and_then(Value::as_str) {
+        let stop = v.pointer("/message/stopReason").and_then(Value::as_str);
+        let closing = match stop {
             Some("stop") | Some("aborted") => Some(Kind::TurnEnd),
             Some("error") => Some(Kind::Error),
             _ => None,
@@ -414,6 +416,9 @@ impl PiParser {
             if let Some(mut ev) = self.event(ts, kind) {
                 if kind == Kind::Error {
                     ev.status = Some(Status::Error);
+                }
+                if stop == Some("aborted") {
+                    ev.detail = Some(crate::model::TURN_ABORTED.into());
                 }
                 out.push(ev);
             }
@@ -819,5 +824,28 @@ mod tests {
         }));
         assert_eq!(evs[1].status, Some(Status::Pending));
         assert_eq!(evs[1].model.as_deref(), Some("gpt-5.3-codex"));
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn answer(stop: &str, text: &str) -> String {
+        json!({"type":"message","timestamp":"2026-12-05T10:00:00Z","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.1-sol","stopReason":stop,
+            "content":[{"type":"text","text":text}]}}).to_string()
+    }
+
+    #[test]
+    fn an_aborted_turn_is_marked_interrupted_and_an_answer_that_asks_is_marked() {
+        let mut p = PiParser::new("file-id");
+        let aborted = p.parse_line(&answer("aborted", "Voy a"), 0, false);
+        let end = aborted.iter().find(|e| e.kind == Kind::TurnEnd).expect("aborted closes the turn");
+        assert_eq!(end.detail.as_deref(), Some(crate::model::TURN_ABORTED));
+        let asks = p.parse_line(&answer("stop", "¿Uso la rama nueva o la vieja?"), 0, false);
+        assert!(asks.iter().any(|e| e.kind == Kind::Message && e.asks));
+        let stop = asks.iter().find(|e| e.kind == Kind::TurnEnd).unwrap();
+        assert_eq!(stop.detail, None, "a normal stop is not an interruption");
     }
 }

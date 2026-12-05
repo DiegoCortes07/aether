@@ -95,7 +95,7 @@ impl Aether {
         };
         let found: Vec<_> = crate::assistant::session_rows(&self.assistant.events())
             .into_iter()
-            .filter(|r| !r.ended && matches!(r.state, "waiting-permission" | "error") && now.saturating_sub(r.last_ts) <= crate::assistant::LIVE_WINDOW_MS)
+            .filter(|r| !r.ended && matches!(r.state, "waiting-permission" | "waiting-answer" | "error") && now.saturating_sub(r.last_ts) <= crate::assistant::LIVE_WINDOW_MS)
             .collect();
         let cut = found.len() > ALERT_ROWS;
         let rows: Vec<Value> = found.into_iter().take(ALERT_ROWS).map(|r| json!({

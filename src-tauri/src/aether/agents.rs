@@ -464,6 +464,14 @@ impl<'a> Ctx<'a> {
         let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
         for r in rows {
+            // A sub-agent inside its parent's session (the terminal's `session_rows_with_actors`) is read from its own
+            // events, and its parent already lists it among its `actors`: it is not a child session as well.
+            if let Some((session, actor)) = assistant::actor_of_row_id(&r.id) {
+                let own: Vec<&AgentEvent> = by_session.get(session).into_iter().flatten().copied()
+                    .filter(|e| assistant::in_session_actor(e).as_deref() == Some(actor)).collect();
+                by_session.insert(r.id.as_str(), own);
+                continue;
+            }
             // A cycle never reaches a root, so its members are simply not listed as children of each other.
             if let Some(p) = r.parent.as_deref().filter(|p| row_map.contains_key(p) && *p != r.id) { children.entry(p).or_default().push(r.id.as_str()); }
         }

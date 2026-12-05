@@ -68,7 +68,9 @@ pub(super) fn state_word(state: &str) -> &'static str {
         "working" => "trabajando",
         "running-tool" => "ejecutando herramienta",
         "waiting-permission" => "esperando permiso",
+        "waiting-answer" => "esperando tu respuesta",
         "idle" => "en reposo",
+        "interrupted" => "interrumpida",
         "error" => "con error",
         "ended" => "terminada",
         "host-alive" => "proceso activo · sin telemetría",
@@ -193,7 +195,7 @@ impl Radar {
 
 #[cfg(test)] // production builds the rows from `session_rows` it already holds (`radar_rows`)
 pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Coverage) -> Radar {
-    radar_rows(&crate::assistant::session_rows(events), now, coverage)
+    radar_rows(&crate::assistant::session_rows_with_actors(events), now, coverage)
 }
 
 /// Rows of `session_rows` inside the live window, each sub-agent right under its listed parent.
@@ -215,7 +217,7 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
             _ => roots.push(i),
         }
     }
-    let rested = |r: &SessionRow| r.state == "idle" && now.saturating_sub(r.last_ts) > SUBAGENT_REST_MS;
+    let rested = |r: &SessionRow| matches!(r.state, "idle" | "interrupted") && now.saturating_sub(r.last_ts) > SUBAGENT_REST_MS;
     let is_child = |r: &SessionRow| r.parent.as_deref().is_some_and(|p| p != r.id && listed.contains(p));
     let mut gone = vec![false; shown.len()];
     // Leaves first: a pass hides the rested sub-agents with nothing listed under them, until a pass hides none.
@@ -283,7 +285,7 @@ pub(super) const RECENT_REST_MS: u64 = 30 * 60_000;
 /// hosted terminal that is alive behind a session that rests is the board's to add: a row does not say who hosts it.
 pub(super) fn keeps_project(row: &RadarRow) -> bool {
     match row.state {
-        "idle" => row.age_ms < RECENT_REST_MS,
+        "idle" | "interrupted" => row.age_ms < RECENT_REST_MS,
         "host-exited" | "host-stale" => false,
         _ => true,
     }
@@ -495,6 +497,8 @@ pub(super) fn detail(rows: &[SessionRow], id: &str, now: u64, coverage: Coverage
         "error" => "falló: error observado",
         _ if !live => "observación perdida: no se puede confirmar si sigue activa",
         "idle" => "turno completado (observado)",
+        "waiting-answer" => "el turno terminó con una pregunta para ti (observado)",
+        "interrupted" => "turno interrumpido antes de terminar (observado)",
         _ if age > LIVE_WINDOW_MS => "sin actividad reciente: no se sabe si terminó",
         _ => "en curso",
     };

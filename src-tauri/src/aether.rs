@@ -897,7 +897,7 @@ const NATIVE_MARKUP: &str = "native_markup";
 /// What to say when the model gives no answer: why, and what AETHER does see right now.
 fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
     let agent = |id: &str| match id { "claude" => "Claude Code", "codex" => "Codex", "agy" => "Antigravity", "opencode" => "OpenCode", "deepseek" => "DeepSeek", other => other }.to_owned();
-    let state = |s: &str| match s { "working" => "trabajando", "running-tool" => "ejecutando una herramienta", "waiting-permission" => "esperando tu permiso", "idle" => "en reposo", "error" => "con un error", _ => "activo" };
+    let state = |s: &str| match s { "working" => "trabajando", "running-tool" => "ejecutando una herramienta", "waiting-permission" => "esperando tu permiso", "waiting-answer" => "esperando tu respuesta", "idle" => "en reposo", "interrupted" => "interrumpida", "error" => "con un error", _ => "activo" };
     let project = |p: &str| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_owned();
     let mut out = format!("No pude pensar ahora: {}.
 ", reason.trim().trim_end_matches('.'));

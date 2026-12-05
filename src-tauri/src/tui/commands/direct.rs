@@ -472,7 +472,7 @@ fn alerts_text(value: &Value) -> (String, String) {
     }
     let mut lines: Vec<String> = rows.iter().map(|row| {
         let who = row["target"].as_str().map(str::to_owned).unwrap_or_else(|| format!("sesión {}", field(row, "session")));
-        let state = if row["state"].as_str() == Some("waiting-permission") { "espera tu permiso" } else { "tiene un error" };
+        let state = match row["state"].as_str() { Some("waiting-permission") => "espera tu permiso", Some("waiting-answer") => "espera tu respuesta", _ => "tiene un error" };
         let project = row["project"].as_str().map(|p| format!(" · {}", base(p))).unwrap_or_default();
         format!("{who} · {}{project} · {state} · {}", field(row, "agent"), ago(row["agoSecs"].as_u64().unwrap_or(0)))
     }).collect();

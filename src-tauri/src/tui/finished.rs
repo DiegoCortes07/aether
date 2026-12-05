@@ -74,8 +74,12 @@ fn working(state: &str) -> bool {
 }
 
 /// The sessions under the root at `at` that still work: its rows follow it, deeper, up to the next root.
+/// A sub-agent that lives inside its parent's session (`assistant::actor_row_id`) is not counted here: its start and
+/// end marks in the parent's own stream already count it (`pending`).
 fn children(rows: &[RadarRow], at: usize) -> usize {
-    rows[at + 1..].iter().take_while(|r| r.depth > 0).filter(|r| working(r.state)).count()
+    rows[at + 1..].iter().take_while(|r| r.depth > 0)
+        .filter(|r| working(r.state) && crate::assistant::actor_of_row_id(&r.id).is_none())
+        .count()
 }
 
 /// A tool call of the session that leaves a process running behind the turn: the input says so. A background sub-agent
@@ -94,17 +98,27 @@ pub(super) fn pending(events: &[AgentEvent], session: &str, now: u64) -> Waits {
     let mut own: Vec<&AgentEvent> = events.iter().filter(|e| e.session_id == session && e.actor_id.is_none()).collect();
     own.sort_by_key(|e| e.ts);
     let mut open: Vec<(String, u64)> = Vec::new();
+    let mut ends: Vec<u64> = Vec::new();
     for event in &own {
         let Some(id) = event.call_id.as_deref().map(normalize_agent_id) else { continue };
         match event.kind {
             Kind::SubagentStart if !open.iter().any(|(known, _)| *known == id) => open.push((id, event.ts)),
-            Kind::SubagentEnd => open.retain(|(known, _)| *known != id),
+            Kind::SubagentEnd => {
+                open.retain(|(known, _)| *known != id);
+                ends.push(event.ts);
+            }
             _ => {}
         }
     }
-    let subagents = open.iter().filter(|(_, started)| now.saturating_sub(*started) <= LIVE_WINDOW_MS).count();
     // The turn that just ended: from its `turn.end` back to the one before it.
     let closing = own.iter().rposition(|e| e.kind == Kind::TurnEnd).unwrap_or(own.len());
+    // A background sub-agent that ended after that turn wakes its parent for another turn (Claude Code tells it so):
+    // with nothing else open, the root still waits for that wake-up turn, or it would be said finished at the end mark
+    // and again when the wake-up turn ends.
+    let last_end = own.get(closing).map(|e| e.ts);
+    let woken = ends.iter().any(|ended| last_end.is_some_and(|t| *ended > t) && now.saturating_sub(*ended) <= LIVE_WINDOW_MS);
+    let running = open.iter().filter(|(_, started)| now.saturating_sub(*started) <= LIVE_WINDOW_MS).count();
+    let subagents = if running == 0 && woken { 1 } else { running };
     let processes = own[..closing].iter().rev().take_while(|e| e.kind != Kind::TurnEnd).filter(|e| launches_process(e)).count();
     Waits { subagents, processes }
 }

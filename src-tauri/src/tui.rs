@@ -220,7 +220,7 @@ fn say_away(panel: &mut Panel, watch: &mut away::Watch, board: &Board) -> bool {
     let waiting: Vec<away::Waiting> = board
         .rows
         .iter()
-        .filter(|row| row.depth == 0 && row.state == "waiting-permission")
+        .filter(|row| row.depth == 0 && matches!(row.state, "waiting-permission" | "waiting-answer"))
         .map(|row| away::Waiting {
             who: theme::display_name(&row.agent, row.source.as_deref()).to_owned(),
             folder: row.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default(),
@@ -850,7 +850,10 @@ impl Board {
         collect(&model.subs, &mut roles);
         for line in &mut tree[star + 1..] {
             match line {
-                tree::TreeLine::Session { row, .. } if row.depth > 0 => row.role = roles.get(&row.id).cloned(),
+                // A sub-agent inside its parent's session is named by its own id in the engine's reading.
+                tree::TreeLine::Session { row, .. } if row.depth > 0 => {
+                    row.role = roles.get(&row.id).or_else(|| crate::assistant::actor_of_row_id(&row.id).and_then(|(_, actor)| roles.get(actor))).cloned()
+                }
                 _ => break,
             }
         }
@@ -858,7 +861,8 @@ impl Board {
 
     fn rebuild(&mut self, now: u64) -> bool {
         let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
-        let rows = crate::assistant::session_rows(&self.events);
+        // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
+        let rows = crate::assistant::session_rows_with_actors(&self.events);
         let mut radar = radar::radar_rows(&rows, now, coverage);
         radar::reconcile_hosted(&mut radar, &self.hosted, now);
         if !self.host_current {

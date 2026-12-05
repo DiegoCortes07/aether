@@ -50,10 +50,11 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
 }
 
 /// The sample sessions, one per state the list says in its own colour.
-const SESSIONS: [(&str, &str, u64, &str); 5] = [
+const SESSIONS: [(&str, &str, u64, &str); 6] = [
     ("claude", "working", 0, "una sesión que trabaja"),
     ("codex", "running-tool", 0, "ejecuta una herramienta"),
-    ("opencode", "waiting-permission", 3, "necesita tu respuesta"),
+    ("opencode", "waiting-permission", 3, "necesita tu permiso"),
+    ("claude", "waiting-answer", 2, "te hizo una pregunta"),
     ("agy", "error", 4, "terminó con un error"),
     ("deepseek", "idle", 50, "en reposo, y hace cuánto"),
 ];

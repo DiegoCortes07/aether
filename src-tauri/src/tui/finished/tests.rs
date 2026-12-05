@@ -159,11 +159,25 @@ fn pending_counts_the_sub_agents_started_and_not_ended() {
     events.push(mark(Kind::SubagentEnd, "x1", 5));
     assert_eq!(pending(&events, "a", NOW), Waits { subagents: 1, processes: 0 });
     events.push(mark(Kind::SubagentEnd, "agent-x2", 6));
+    // Both ended after the turn: the wake-up turn they cause is still awaited, then nothing is.
+    assert_eq!(pending(&events, "a", NOW), Waits { subagents: 1, processes: 0 });
+    events.push(event("a", Kind::TurnEnd, 7));
     assert_eq!(pending(&events, "a", NOW), Waits::default());
     // Another session's sub-agent is not this one's, and a start mark too old to be alive is not waited for.
     assert_eq!(pending(&[AgentEvent { session_id: "b".into(), ..mark(Kind::SubagentStart, "y", 2) }, event("a", Kind::TurnEnd, 3)], "a", NOW), Waits::default());
     let old = crate::assistant::LIVE_WINDOW_MS + NOW;
     assert_eq!(pending(&[mark(Kind::SubagentStart, "z", 1), event("a", Kind::TurnEnd, 2)], "a", old + 2), Waits::default());
+}
+
+/// A sub-agent that ended after the root's turn ended wakes the root for another turn: it is waited for until that turn
+/// ends, so the root is not said finished at the end mark and again after the wake-up.
+#[test]
+fn a_sub_agent_that_ended_after_the_turn_keeps_the_root_waiting_for_its_wake_up_turn() {
+    let mut events = vec![event("a", Kind::Prompt, 1), mark(Kind::SubagentStart, "x1", 2), event("a", Kind::TurnEnd, 3), mark(Kind::SubagentEnd, "x1", 5)];
+    assert_eq!(pending(&events, "a", NOW), Waits { subagents: 1, processes: 0 });
+    events.push(event("a", Kind::ModelCall, 6));
+    events.push(event("a", Kind::TurnEnd, 7));
+    assert_eq!(pending(&events, "a", NOW), Waits::default());
 }
 
 /// S4b: a background process counts when the root itself launched it in the turn that just ended, and only then.
@@ -199,4 +213,14 @@ fn what_a_root_waits_for_is_said_in_words() {
     assert_eq!(Waits { subagents: 0, processes: 1 }.words(), "espera 1 proceso en segundo plano");
     assert_eq!(Waits { subagents: 2, processes: 3 }.words(), "espera 2 subagentes y 3 procesos en segundo plano");
     assert_eq!(Waits::default().words(), "");
+}
+
+#[test]
+fn a_turn_that_ends_asking_or_interrupted_never_finished_a_task() {
+    for state in ["waiting-answer", "interrupted"] {
+        let mut t = Tracker::default();
+        t.observe(&[row("a", 0, "working")], 1, &nothing);
+        t.observe(&[row("a", 0, state)], 2, &nothing);
+        assert!(t.take().is_empty() && !t.marked("a"), "{state}");
+    }
 }
