@@ -62,10 +62,8 @@ pub fn main() -> i32 {
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_millis(DEFAULT_IDLE_MS));
     #[cfg(windows)]
-    if env_lookup(NORMAL_PRIORITY_ENV).as_deref() != Some("1") {
-        if let Err(error) = sys::lower_pty_host_priority() {
-            eprintln!("Could not lower terminal host priority: {error}");
-        }
+    if let Err(error) = sys::set_pty_host_priority(env_lookup(NORMAL_PRIORITY_ENV).as_deref() == Some("1")) {
+        eprintln!("Could not set terminal host priority: {error}");
     }
     // A directly invoked host has no detached-launch pre_exec hook. Apply the same policy here, once.
     #[cfg(unix)]

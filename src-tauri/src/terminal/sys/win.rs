@@ -118,10 +118,14 @@ extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
 }
 
-/// ConPTY supplies no priority creation flag, so Windows inherits our below-normal class at creation.
-pub(crate) fn lower_pty_host_priority() -> io::Result<()> {
+/// ConPTY supplies no priority creation flag, so its programs inherit the host's class at creation.
+/// `normal` sets Normal explicitly: a host started by a below-normal parent would otherwise inherit
+/// that class and pass it on, ignoring the normal-priority opt-out.
+pub(crate) fn set_pty_host_priority(normal: bool) -> io::Result<()> {
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    if unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) } == 0 {
+    let class = if normal { NORMAL_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+    if unsafe { SetPriorityClass(GetCurrentProcess(), class) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

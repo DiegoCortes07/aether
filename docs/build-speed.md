@@ -65,7 +65,7 @@ Para priorizar `sccache`, configura `AETHER_CARGO_CACHE_MODE=sccache` antes de i
 
 ### Prioridad de las terminales y pruebas
 
-Las nuevas terminales de agentes arrancan con prioridad `BelowNormal` en Windows y `nice +10` (hasta 19) en Unix. En Linux también se solicita prioridad baja de E/S; su efecto depende del planificador del disco. La UI no cambia de prioridad. Para conservar la prioridad normal, inicia Aether con `AETHER_AGENT_NORMAL_PRIORITY=1`.
+Las nuevas terminales de agentes arrancan con prioridad `BelowNormal` en Windows y `nice +10` (hasta 19) en Unix. En Linux también se solicita prioridad baja de E/S; su efecto depende del planificador del disco. La UI no cambia de prioridad. Para conservar la prioridad normal, inicia Aether con `AETHER_AGENT_NORMAL_PRIORITY=1`; en Windows el host de terminales fija entonces la prioridad `Normal` aunque Aether se haya iniciado con una más baja.
 
 Al ejecutar `cargo test` mediante el shim, las pruebas reciben `RUST_TEST_THREADS=2` si no se ha elegido un valor. El shim comprueba la configuración Cargo desde el directorio de invocación y `CARGO_HOME`; no cambia el entorno del shell. Respeta el valor del proyecto, la variable heredada y `--test-threads`. Si recibe `--config`, opciones que pueden cambiar el directorio, o encuentra configuración ambigua (por ejemplo `include`), deja la elección a Cargo. No es un límite de memoria ni controla los hilos internos de un compilador. Para que los cambios de entorno surtan efecto, cierra las sesiones y reinicia el host de terminales.
 
