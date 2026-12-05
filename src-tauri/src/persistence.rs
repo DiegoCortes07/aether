@@ -444,6 +444,23 @@ fn merge_files(old: Vec<FileTouch>, new: &[FileTouch]) -> Vec<FileTouch> {
     out
 }
 
+/// Reads the database at `path` read-only for a client that must not wait for it (the terminal's UI tick), under one
+/// shared lock. It creates nothing: an absent or unreadable file reads as `T::default()`. `None` while a writer holds
+/// the database, so the caller keeps what it last read instead of stalling a frame.
+pub(crate) fn read_without_waiting<T: Default>(path: &Path, read: impl FnOnce(&Connection) -> T) -> Option<T> {
+    use rusqlite::{ErrorCode, OpenFlags};
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return Some(T::default()) };
+    if conn.busy_timeout(std::time::Duration::ZERO).is_err() || conn.execute_batch("BEGIN").is_err() { return Some(T::default()); }
+    // The first read takes the shared lock and keeps it until COMMIT: a writer cannot lock the database before `read`.
+    let value = match conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+        Ok(()) => Some(read(&conn)),
+        Err(rusqlite::Error::SqliteFailure(e, _)) if matches!(e.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => None,
+        Err(_) => Some(T::default()),
+    };
+    let _ = conn.execute_batch("COMMIT");
+    value
+}
+
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }

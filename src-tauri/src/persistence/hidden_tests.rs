@@ -159,13 +159,30 @@ fn attaching_loads_what_an_earlier_run_hid() {
 }
 
 #[test]
+fn a_locked_database_answers_the_flag_read_at_once_instead_of_waiting_for_the_writer() {
+    let dir = scratch("locked");
+    let db = dir.join("m.db");
+    Memory::open(&db).unwrap().hide_agent("s1", 5).unwrap();
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let started = std::time::Instant::now();
+    let read = read_hidden_ids(&db);
+    assert!(started.elapsed() < std::time::Duration::from_millis(100), "the terminal's tick waited {:?} for the lock", started.elapsed());
+    assert_eq!(read, None, "a busy database is not an empty set: the terminal keeps the one it has");
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    assert_eq!(read_hidden_ids(&db), Some(["s1".to_string()].into_iter().collect()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn another_process_reads_the_flag_read_only_without_creating_the_database() {
     let dir = scratch("readonly");
     let db = dir.join("m.db");
-    assert!(read_hidden_ids(&db).is_empty());
+    assert_eq!(read_hidden_ids(&db), Some(std::collections::HashSet::new()));
     assert!(!db.exists(), "reading must not create the file");
     Memory::open(&db).unwrap().hide_agent("s1", 5).unwrap();
-    assert_eq!(read_hidden_ids(&db), ["s1".to_string()].into_iter().collect());
+    assert_eq!(read_hidden_ids(&db), Some(["s1".to_string()].into_iter().collect()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
