@@ -198,4 +198,7 @@ fn finish_strips_stray_world_tags_and_duplicate_footers_without_touching_code_fe
 
     let with_url_and_code = "Revisa https://example.com/docs#world y el ejemplo:\n```md\n#world\n```";
     assert_eq!(Sources::default().finish(with_url_and_code, false, false), with_url_and_code);
+    let quoted = "Limpia etiquetas como «#world» o `#world` sin dejar comillas vacías.";
+    let cleaned = Sources::default().finish(quoted, false, false);
+    assert!(!cleaned.contains("#world") && !cleaned.contains("«»") && !cleaned.contains("``"), "{cleaned}");
 }

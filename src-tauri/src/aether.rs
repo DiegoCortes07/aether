@@ -655,21 +655,36 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
         for (name, path) in aliases {
             if let Some(known) = recognized.iter().find(|p| *p == path) { if named(&name.to_lowercase()) && !found.contains(&known) { found.push(known); } }
         }
+        // When no recognized folder or mission alias matched by its own name, match already-recognized worktrees by their
+        // parent repository's name (e.g. asking about «AETHER» while working in a worktree of `Aether`). Only already-recognized
+        // paths are eligible; if several sibling worktrees match, the result stays `multiple_matches`.
+        if found.is_empty() {
+            for known in recognized {
+                if let Some(wp) = workspace::worktree_project(known) {
+                    if named(&label(&wp.parent).to_lowercase()) && !found.contains(&known) {
+                        found.push(known);
+                    }
+                }
+            }
+        }
         found
     } else { by_path };
     let tiers: Vec<(u8, &Bound)> = bounds.iter().filter_map(|b| b.focus.named_as_actor(user, selected).map(|tier| (tier, b))).collect();
     let strongest = tiers.iter().map(|(tier, _)| *tier).min();
     let mut actors: Vec<&Bound> = tiers.into_iter().filter(|(tier, _)| Some(*tier) == strongest).map(|(_, b)| b).collect();
-    // When the user explicitly named ONE project/worktree and only matched a generic harness name (tier 2, e.g.
-    // «¿Cómo invoca AETHER al motor agy?» or «¿Qué hizo Claude en proj-a?»), narrow to actors in that project if any
-    // exist, or let a how-it-works code question resolve to the named project instead of failing as multiple actors.
-    if strongest == Some(2) && explicit.len() == 1 {
-        let target = explicit[0];
-        let in_target: Vec<&Bound> = actors.iter().copied().filter(|b| b.trees.contains(target)).collect();
-        if !in_target.is_empty() {
-            actors = in_target;
-        } else if prefetch::asks_how(user) {
+    // When only a generic harness name matched (tier 2, e.g. «¿Cómo invoca AETHER al motor agy?» or «¿Qué hizo Claude en proj-a?»):
+    // - A how-it-works code question (not asking about an agent) ignores bare tier-2 harness actors so a live session without
+    //   a worktree or in another tree never blocks reading the codebase.
+    // - Otherwise, when the user explicitly named ONE project/worktree, narrow tier-2 actors to that project if any exist.
+    if strongest == Some(2) {
+        if prefetch::asks_how(user) && !prefetch::asks_about_an_agent(user) {
             actors.clear();
+        } else if explicit.len() == 1 {
+            let target = explicit[0];
+            let in_target: Vec<&Bound> = actors.iter().copied().filter(|b| b.trees.contains(target)).collect();
+            if !in_target.is_empty() {
+                actors = in_target;
+            }
         }
     }
     if !actors.is_empty() {
@@ -1236,6 +1251,8 @@ const NOT_LAUNCHED: &str = "No se lanzó ningún agente en este turno: no llegó
 /// «lancé» is left alone (it may be an earlier turn's), and so is «el encargo» or «su despacho», the nouns.
 fn announces_launch(text: &str) -> bool {
     const VERBS: [&str; 17] = ["lanzo", "lanzare", "lanzando", "encargo", "encargare", "delego", "delegare", "despacho", "despachare", "arranco", "arrancare", "iniciare", "pasare", "launching", "dispatching", "delegating", "encargando"];
+    const GERUNDS: [&str; 5] = ["lanzando", "encargando", "launching", "dispatching", "delegating"];
+    const THIRD_PERSON_AUX: [&str; 16] = ["esta", "estan", "estaba", "estaban", "sigue", "siguen", "anda", "andan", "viene", "vienen", "va", "van", "is", "are", "was", "were"];
     const NOUN_TOO: [&str; 2] = ["encargo", "despacho"];
     const DETERMINERS: [&str; 14] = ["el", "un", "su", "este", "ese", "del", "al", "mi", "tu", "cada", "otro", "primer", "nuevo", "mismo"];
     const LAUNCHED: [&str; 11] = ["agente", "agentes", "mision", "misiones", "claude", "codex", "opencode", "antigravity", "agy", "gentle", "worktree"];
@@ -1252,7 +1269,14 @@ fn announces_launch(text: &str) -> bool {
         let words: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
         let has = |set: &[&str]| words.iter().any(|w| set.contains(w));
         let verb = words.iter().enumerate().any(|(i, w)| {
-            VERBS.contains(w) && !(NOUN_TOO.contains(w) && i > 0 && DETERMINERS.contains(&words[i - 1]))
+            if !VERBS.contains(w) { return false; }
+            if NOUN_TOO.contains(w) && i > 0 && DETERMINERS.contains(&words[i - 1]) { return false; }
+            // Third-person progressive («está lanzando», «sigue lanzando», «is launching») describes what an agent is
+            // doing rather than announcing that AETHER itself is launching an agent.
+            if GERUNDS.contains(w) && words[i.saturating_sub(2)..i].iter().any(|prev| THIRD_PERSON_AUX.contains(prev)) {
+                return false;
+            }
+            true
         });
         (verb && has(&LAUNCHED)) || (has(&["radar"]) && has(&RADAR_ASKS))
     })
@@ -2314,8 +2338,9 @@ impl Aether {
         let (mut launched, mut retried, mut retry_note) = (0, false, String::new());
         let mut chain_launch_limit = None;
         // A launch refused twice for the same reason (`same_refusal`): every launch refusal of the turn with its step, and
-        // the tool the turn stopped calling.
+        // the tool the turn stopped calling. Also track turn-invariant read refusals (destination guard) so no model loops.
         let (mut launch_refusals, mut stuck): (Vec<(usize, String, String)>, Option<String>) = (Vec::new(), None);
+        let mut read_refusals: Vec<(usize, String)> = Vec::new();
         // The engine that answered this turn so far: after a hop it stays, so a failing one is not asked again every step.
         let mut sticky: Option<&'static str> = None;
         // Whether any engine call of this turn was answered by a backup after the chosen one failed (`progress_note`).
@@ -2352,7 +2377,7 @@ impl Aether {
             // git command or a session index takes up to a second. Their results come back in the seeds' order.
             #[cfg(test)]
             let host = crate::assistant::availability::tests_host::get();
-            let outcomes: Vec<(Vec<(Call, String)>, response::Sources)> = std::thread::scope(|scope| {
+            let mut outcomes: Vec<(Vec<(Call, String)>, response::Sources)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = seeds.iter().cloned().map(|first| {
                     #[cfg(test)]
                     let host = host.clone();
@@ -2377,6 +2402,34 @@ impl Aether {
                 }).collect();
                 handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
+            // Cold-observer named-harness follow-up: when prefetch ran `session_list` because no in-memory events existed yet
+            // for the named harness, read the newest 1-2 sessions immediately in parallel before step 1 so every model starts
+            // with real session content instead of guessing from an unrelated harness in `agent_tree`.
+            let followups: Vec<Call> = outcomes.iter()
+                .flat_map(|(got, _)| got.iter())
+                .flat_map(|(call, text)| prefetch::session_list_followups(call, text))
+                .collect();
+            if !followups.is_empty() && !self.stop.load(Ordering::SeqCst) {
+                let extra: Vec<(Vec<(Call, String)>, response::Sources)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = followups.iter().cloned().map(|call| {
+                        #[cfg(test)]
+                        let host = host.clone();
+                        scope.spawn(move || {
+                            #[cfg(test)]
+                            crate::assistant::availability::tests_host::set(host);
+                            let mut found = response::Sources::default();
+                            if self.stop.load(Ordering::SeqCst) { return (Vec::new(), found); }
+                            match self.dispatch_call(&call, user, profile, None, context::TOOL_RESULT_BYTES.saturating_sub(128), Some(&mut found)) {
+                                ToolOutcome::Result(text) => (vec![(call, text)], found),
+                                _ => (Vec::new(), found),
+                            }
+                        })
+                    }).collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+                outcomes.extend(extra);
+                seeds.extend(followups);
+            }
             let mut n = 0;
             // Said as data already read, never in the shape of a call result: a model that sees its own call shapes before
             // making any reaches for native functions (S6: Gemini through AGY, twice in a row on four of six questions).
@@ -2699,6 +2752,16 @@ impl Aether {
                                     }
                                     launch_refusals.push((step, tool, why));
                                 }
+                            }
+                        } else if let Some(why) = text.strip_prefix("refused: ").map(|why| clean(why, 160)) {
+                            // A turn-invariant destination-guard refusal («destino ambiguo: ...») cannot clear inside the same turn;
+                            // if the model hits the same refusal again on a later step, end cleanly instead of looping.
+                            if why.starts_with("destino ambiguo:") || why.starts_with("el destino de la pregunta es ") {
+                                if read_refusals.iter().any(|(at, w)| *at < step && *w == why) {
+                                    text.push_str(" [AETHER: this destination refusal cannot change in this turn; do not call more file/search/list tools and answer the user directly with the verified candidates.]");
+                                    synthesis_only = true;
+                                }
+                                read_refusals.push((step, why));
                             }
                         }
                         if launch && !text.starts_with("refused: ") { launched += 1; }

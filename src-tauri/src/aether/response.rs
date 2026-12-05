@@ -229,10 +229,18 @@ fn strip_world_tag(line: &str) -> String {
             let boundary_before = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-' | b'/' | b':'));
             let boundary_after = next.is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'-'));
             if boundary_before && boundary_after {
-                // Also drop enclosing `(` / `[` and matching `)` / `]` when they only wrapped `#world`.
-                if (prev == Some(b'(') && next == Some(b')')) || (prev == Some(b'[') && next == Some(b']')) {
+                // Also drop enclosing brackets/quotes/backticks when they only wrapped `#world`.
+                if (prev == Some(b'(') && next == Some(b')'))
+                    || (prev == Some(b'[') && next == Some(b']'))
+                    || (prev == Some(b'`') && next == Some(b'`'))
+                    || (prev == Some(b'"') && next == Some(b'"'))
+                    || (prev == Some(b'\'') && next == Some(b'\''))
+                {
                     out.pop();
                     i += 7;
+                } else if out.ends_with('«') && line[i + 6..].starts_with('»') {
+                    out.pop();
+                    i += 6 + '»'.len_utf8();
                 } else {
                     i += 6;
                 }

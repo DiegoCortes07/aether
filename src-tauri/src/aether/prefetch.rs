@@ -269,7 +269,7 @@ fn named_harness(user: &str) -> Option<&'static str> {
 /// About an agent's work: what it does, why, how, how much is left.
 /// Accepts Spanish forms with or without accents and explicit harness names («gentle shell», «claude», etc.),
 /// while keeping how-it-works code questions («¿Cómo invoca AETHER al motor agy internamente...?») out of agent mode.
-fn asks_about_an_agent(user: &str) -> bool {
+pub(super) fn asks_about_an_agent(user: &str) -> bool {
     let lower = user.to_lowercase();
     let names_agent = words(&lower).any(|w| matches!(w, "agente" | "agentes" | "agent" | "agents"));
     if asks_how(user) && !names_agent { return false; }
@@ -510,6 +510,25 @@ fn event_source_key(e: &AgentEvent) -> Option<&'static str> {
     }
 }
 
+/// `session_read` calls for one harness session (index + direct tail for `pi`, index + text tail for `claude`/`codex`,
+/// paged read for `agy`/`opencode`). Using direct `tail: true` without `view` on `pi` seeks to the end of large (>16 MiB)
+/// Gentle Shell transcripts instead of hitting the full-timeline cap.
+fn session_read_calls(source: &str, id: &str) -> Vec<Call> {
+    if matches!(source, "agy" | "opencode") {
+        vec![Call { tool: "session_read".into(), args: json!({"source": source, "sessionId": id}) }]
+    } else if source == "pi" {
+        vec![
+            Call { tool: "session_read".into(), args: json!({"source": "pi", "sessionId": id, "view": "index"}) },
+            Call { tool: "session_read".into(), args: json!({"source": "pi", "sessionId": id, "tail": true, "pageChars": 6000}) },
+        ]
+    } else {
+        vec![
+            Call { tool: "session_read".into(), args: json!({"source": source, "sessionId": id, "view": "index"}) },
+            Call { tool: "session_read".into(), args: json!({"source": source, "sessionId": id, "view": "text", "tail": true, "pageChars": 6000}) },
+        ]
+    }
+}
+
 /// Tree + up to 2 newest sessions matching `harness` (or newest observed sessions when `harness` is `None`),
 /// so multi-worktree harness questions («que esta haciendo gentle shell ahora mismo») start with live evidence on step 0.
 fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
@@ -526,14 +545,43 @@ fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
     newest.sort_by(|a, b| b.0.cmp(&a.0));
     let mut out = vec![Call { tool: "agent_tree".into(), args: json!({"limit": 6}) }];
     for (_, src, id) in newest.into_iter().take(2) {
-        if matches!(src, "agy" | "opencode") {
-            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id}) });
-        } else {
-            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id, "view": "index"}) });
-            out.push(Call { tool: "session_read".into(), args: json!({"source": src, "sessionId": id, "view": "text", "tail": true, "pageChars": 6000}) });
-        }
+        out.extend(session_read_calls(src, id));
     }
     out
+}
+
+/// Follow-up `session_read` calls derived from a cold-observer `session_list` prefetch result: picks up to 2 newest
+/// top-level sessions (falling back to any sessions if all have a parent) so step 1 starts with live transcript evidence.
+pub(super) fn session_list_followups(call: &Call, text: &str) -> Vec<Call> {
+    if call.tool != "session_list" { return Vec::new(); }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    let Some(rows) = val["sessions"].as_array() else { return Vec::new() };
+    let source = call.args["source"].as_str().unwrap_or("pi");
+    let mut picked: Vec<&str> = Vec::new();
+    for pass in [true, false] {
+        for row in rows {
+            let Some(id) = row["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let is_root = row["parentSessionId"].is_null();
+            if pass && !is_root { continue; }
+            if !picked.contains(&id) {
+                picked.push(id);
+                if picked.len() >= 2 { break; }
+            }
+        }
+        if picked.len() >= 2 { break; }
+    }
+    picked.into_iter().flat_map(|id| session_read_calls(source, id)).collect()
+}
+
+fn harness_label(source: Option<&str>) -> &'static str {
+    match source {
+        Some("pi" | "gentle-shell") => "Gentle Shell",
+        Some("claude") => "Claude",
+        Some("codex") => "Codex",
+        Some("agy") => "Antigravity",
+        Some("opencode") => "OpenCode",
+        _ => "agent's",
+    }
 }
 
 /// `session_read` of the index of the session whose event in `folder` is the newest, from the store that keeps it.
@@ -557,6 +605,7 @@ pub(super) fn describe(call: &Call) -> String {
         "search" => format!("search for «{}»", text("pattern")),
         "session_read" if call.args["file"].is_string() => format!("the agent's edits of {}, each with the words it wrote before it", text("file")),
         "session_read" => format!("the {} of the agent's session", if call.args["tail"] == true { "latest text" } else { "index" }),
+        "session_list" => format!("the index of recent {} sessions", harness_label(call.args["source"].as_str().or(Some("pi")))),
         "agent_tree" => "the agent tree".to_owned(),
         "terminal_agents" => format!("the screen of the agent's terminal {}, and whether it waits on the user", text("target")),
         other => other.to_owned(),
@@ -1022,6 +1071,14 @@ mod tests {
         let cold = seeds(q, &resolved, &[agy]);
         let cold_tools: Vec<&str> = cold.iter().map(|c| c.tool.as_str()).collect();
         assert_eq!(cold_tools, ["session_list", "agent_tree"], "never reads unrelated agy session or files: {:?}", shape(&cold));
+        // Cold-observer follow-ups read the top 2 root sessions directly (index + direct tail without view for pi).
+        let list_payload = r#"{"sessions":[{"id":"child-1","parentSessionId":"root-1"},{"id":"root-1","parentSessionId":null},{"id":"root-2","parentSessionId":null},{"id":"root-3","parentSessionId":null}]}"#;
+        let follow = session_list_followups(&cold[0], list_payload);
+        let follow_ids: Vec<&str> = follow.iter().filter_map(|c| c.args["sessionId"].as_str()).collect();
+        assert_eq!(follow_ids, ["root-1", "root-1", "root-2", "root-2"], "{follow:?}");
+        assert_eq!(follow[0].args["view"], "index");
+        assert!(follow[1].args["tail"] == true && follow[1].args.get("view").is_none(), "pi tail uses direct read_tail: {:?}", follow[1]);
+        assert!(describe(&cold[0]).contains("Gentle Shell"), "{}", describe(&cold[0]));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

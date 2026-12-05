@@ -2213,11 +2213,15 @@ fn an_answer_that_announces_no_launch_or_asks_the_user_ends_the_turn_as_before()
         "Puedo encargar el arreglo a Claude Code: ¿lo lanzo en una misión aislada?",
         // What the agent did (a preterite), not what AETHER will do (S6: once asked for a launch that nobody wanted).
         "La sesión arrancó hace unos segundos con el encargo de leer el proveedor de Claude Code y lanzó un Read.",
+        // Third-person progressive describes what an agent is running now, never AETHER announcing its own launch.
+        "Ahora mismo está lanzando la misma batería de preguntas en claude, anthropic-api y deepseek para comparar motores.",
     ] {
         let r = rig(&[&serde_json::json!({"say": say}).to_string()], none());
         assert_eq!(r.aether.say("¿cómo va todo?").unwrap().reply, say);
         assert_eq!(r.prompts().len(), 1, "{say}");
     }
+    assert!(announces_launch("Estoy lanzando un agente claude ahora mismo."));
+    assert!(!announces_launch("El agente sigue lanzando pruebas en claude."));
 }
 
 #[test]
@@ -6334,6 +6338,28 @@ fn u3_named_project_disambiguates_bare_harness_topic_without_weakening_conflicts
     let (_, p) = u3_turn(&r, "¿Qué hizo codex en main-repo?", None, vec![u1_read(&r.folder, "notes.md"), u1_read(&w.0, "notes.md")]);
     let t = u3_target(&p[0]);
     assert_eq!((t["state"].as_str(), t["reason"].as_str()), (Some("ambiguous"), Some("actor_worktree_conflict")), "{t}");
+    // Even when a live agy actor has no worktree (actor_without_worktree) and only 1 folder is recognized, a how-it-works
+    // code question mentioning «agy» resolves to the unique recognized folder instead of refusing all code reads.
+    let only = vec![r.folder.clone()];
+    let agy_no_tree = Bound { focus: thread::Focus { source: "agy".into(), session_id: "agy-self".into(), actor: None }, trees: Vec::new() };
+    let target = resolve_code_target("¿Cómo invoca AETHER al motor agy internamente?", &only, &[], &[agy_no_tree], None, None);
+    assert!(matches!(target, CodeTarget::Resolved { target: ref p, via: Via::Unique, actor: None } if p == &r.folder), "{target:?}");
+}
+
+#[test]
+fn u3_repeated_ambiguous_read_refusal_stops_refusal_loop() {
+    let (r, w) = u3_rig();
+    let search_call = serde_json::json!({"say": "", "calls": [{"tool": "search", "args": {"folder": r.folder.to_string_lossy(), "pattern": "foo"}}]}).to_string();
+    let final_say = serde_json::json!({"say": "Elige entre main-repo y second-tree."}).to_string();
+    // Model tries to call search 4 times against an ambiguous target; after the second step hits the same destination refusal,
+    // AETHER forces synthesis_only on step 3 so it ends cleanly instead of burning all steps.
+    *r.seq.replies.lock().unwrap() = [search_call.clone(), search_call.clone(), final_say.clone(), search_call].into_iter().collect();
+    let out = r.aether.say("¿Cómo funciona el buscador en este proyecto?").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3, "stopped on step 3 instead of looping: {}", prompts.len());
+    assert!(prompts[2].contains("this destination refusal cannot change in this turn"), "{}", prompts[2]);
+    assert!(out.reply.contains("Elige entre main-repo y second-tree"), "{}", out.reply);
+    drop(w);
 }
 
 #[test]
